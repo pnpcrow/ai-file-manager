@@ -1,0 +1,351 @@
+use ai_file_manager::ai_agent::{audit_script_security, LargeAiAgent, SecurityRiskLevel};
+use ai_file_manager::ai_needle3::{
+    ConflictDecision, Needle3Engine, OrganizeStrategy, SmartRenameMode,
+};
+use ai_file_manager::config::{AppConfig, Language, ThemeColors};
+use ai_file_manager::fs_engine::{
+    combine_file_parts, compare_directories, compare_two_files, compute_checksums,
+    copy_path_recursive, create_directory, create_empty_or_text_file, delete_path,
+    inspect_zip_archive, move_path, pack_to_zip, read_directory_entries, search_files_recursive,
+    split_file_into_parts, unpack_zip, FileCategory, SortColumn, SortSpec, SyncStatus,
+};
+use ai_file_manager::i18n::I18n;
+use ai_file_manager::image_editor::{apply_image_operation, ImageEditOp, SaveTargetMode};
+use ai_file_manager::preview::{PreviewContent, QuickLookPreview};
+use ai_file_manager::tabs_windows::WindowManager;
+use ai_file_manager::tty::{parse_ansi_spans, TtyManager};
+use eframe::egui;
+use image::{GenericImageView, ImageBuffer, Rgba};
+use std::fs;
+use tempfile::tempdir;
+
+#[test]
+fn test_file_categories_and_commander_operations() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+
+    let img_path = root.join("photo.png");
+    let vid_path = root.join("movie.mp4");
+    let aud_path = root.join("song.mp3");
+    let pdf_path = root.join("manual.pdf");
+    let txt_path = root.join("readme.txt");
+    let code_path = root.join("lib.rs");
+    let zip_path = root.join("bundle.zip");
+
+    create_empty_or_text_file(&txt_path, "Hello AI Commander\nLine 2").unwrap();
+    create_empty_or_text_file(&code_path, "fn main() {}").unwrap();
+    create_empty_or_text_file(&pdf_path, "%PDF-1.7 (Sample PDF text)").unwrap();
+    create_empty_or_text_file(&vid_path, "0000ftypmp42").unwrap();
+    create_empty_or_text_file(&aud_path, "ID3\x03\x00").unwrap();
+
+    assert_eq!(FileCategory::from_path(&img_path, false), FileCategory::Image);
+    assert_eq!(FileCategory::from_path(&vid_path, false), FileCategory::Video);
+    assert_eq!(FileCategory::from_path(&aud_path, false), FileCategory::Audio);
+    assert_eq!(FileCategory::from_path(&pdf_path, false), FileCategory::Pdf);
+    assert_eq!(FileCategory::from_path(&txt_path, false), FileCategory::Text);
+    assert_eq!(FileCategory::from_path(&code_path, false), FileCategory::Code);
+    assert_eq!(
+        FileCategory::from_path(&zip_path, false),
+        FileCategory::Archive
+    );
+
+    // Directory listing and sorting
+    let entries = read_directory_entries(
+        root,
+        SortSpec {
+            column: SortColumn::Name,
+            ascending: true,
+        },
+        "",
+        false,
+    )
+    .unwrap();
+    assert!(entries.len() >= 5);
+
+    // Copy, Move, Checksum, Compare
+    let sub = root.join("subdir");
+    create_directory(&sub).unwrap();
+    let copied_txt = sub.join("readme_copy.txt");
+    copy_path_recursive(&txt_path, &copied_txt).unwrap();
+
+    let cmp_identical = compare_two_files(&txt_path, &copied_txt).unwrap();
+    assert!(cmp_identical.identical);
+    assert_eq!(cmp_identical.left_sha256, cmp_identical.right_sha256);
+
+    let chk = compute_checksums(&txt_path).unwrap();
+    assert!(!chk.sha256.is_empty());
+    assert!(!chk.md5.is_empty());
+
+    // ZIP Pack, Inspect, Unpack
+    let archive_file = root.join("packed.zip");
+    let packed_cnt = pack_to_zip(&[txt_path.clone(), code_path.clone()], &archive_file).unwrap();
+    assert_eq!(packed_cnt, 2);
+
+    let inspected = inspect_zip_archive(&archive_file).unwrap();
+    assert_eq!(inspected.len(), 2);
+
+    let unpacked_dir = root.join("unpacked_out");
+    let unpacked_cnt = unpack_zip(&archive_file, &unpacked_dir).unwrap();
+    assert_eq!(unpacked_cnt, 2);
+    assert!(unpacked_dir.join("readme.txt").exists());
+
+    // Recursive Search (Name & Content)
+    let search_hits = search_files_recursive(root, "readme", "Commander", false, 50);
+    assert!(!search_hits.is_empty());
+
+    // Split & Combine
+    let big_file = root.join("bigdata.bin");
+    let payload = vec![42u8; 5000];
+    fs::write(&big_file, &payload).unwrap();
+    let parts = split_file_into_parts(&big_file, 2048).unwrap();
+    assert_eq!(parts.len(), 3);
+    let combined_file = root.join("bigdata_restored.bin");
+    let total_restored = combine_file_parts(&parts[0], &combined_file).unwrap();
+    assert_eq!(total_restored, 5000);
+
+    // Directory Sync Comparison
+    let sync_items = compare_directories(root, &unpacked_dir).unwrap();
+    assert!(sync_items
+        .iter()
+        .any(|i| i.file_name == "readme.txt" && i.status == SyncStatus::Identical));
+
+    // Delete & Move
+    let moved_code = sub.join("lib_moved.rs");
+    move_path(&code_path, &moved_code).unwrap();
+    assert!(moved_code.exists());
+    delete_path(&moved_code).unwrap();
+    assert!(!moved_code.exists());
+}
+
+#[test]
+fn test_multi_window_and_cross_window_tab_transfers() {
+    let tmp = tempdir().unwrap();
+    let dir_a = tmp.path().join("dir_a");
+    let dir_b = tmp.path().join("dir_b");
+    let dir_c = tmp.path().join("dir_c");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::create_dir_all(&dir_c).unwrap();
+
+    let mut wm = WindowManager::new(dir_a.clone(), false);
+    assert_eq!(wm.windows.len(), 1);
+
+    // Add a second tab in Window 0, Left Pane (pane 0)
+    wm.create_tab_in_window(0, 0, &dir_b, false);
+    assert_eq!(wm.windows[0].panes[0].tabs.len(), 2);
+
+    // Move tab 1 from Left Pane (0) to Right Pane (1)
+    assert!(wm.move_tab_between_panes(0, 0, 1, 1, false));
+    assert_eq!(wm.windows[0].panes[0].tabs.len(), 1);
+    assert_eq!(wm.windows[0].panes[1].tabs.len(), 2);
+
+    // Spawn Window 1
+    wm.spawn_window(dir_c.clone(), dir_a.clone(), false);
+    assert_eq!(wm.windows.len(), 2);
+
+    // Move tab from Window 0 Right Pane to Window 1 Left Pane
+    assert!(wm.move_tab_to_window(0, 1, 1, 1, 0, false));
+    assert_eq!(wm.windows[0].panes[1].tabs.len(), 1);
+    assert_eq!(wm.windows[1].panes[0].tabs.len(), 2);
+
+    // Detach tab into a brand new Window 2
+    let new_win = wm.detach_tab_to_new_window(1, 0, 1, false);
+    assert!(new_win.is_some());
+    assert_eq!(wm.windows.len(), 3);
+}
+
+#[test]
+fn test_image_quick_editor_rotate_resize_and_convert() {
+    let tmp = tempdir().unwrap();
+    let img_path = tmp.path().join("sample.png");
+
+    // Create a 40x20 test RGBA image
+    let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_fn(40, 20, |x, y| {
+        Rgba([(x * 5) as u8, (y * 10) as u8, 128, 255])
+    });
+    img.save(&img_path).unwrap();
+
+    // 1. Rotate 90 CW In-Place -> dimensions should become 20x40
+    let out_rot = apply_image_operation(
+        &img_path,
+        &ImageEditOp::Rotate90Cw,
+        SaveTargetMode::OverwriteInPlace,
+    )
+    .unwrap();
+    assert_eq!(out_rot, img_path);
+    let loaded = image::open(&img_path).unwrap();
+    assert_eq!(loaded.dimensions(), (20, 40));
+
+    // 2. Resize 50% as Copy -> dimensions should become 10x20
+    let out_resized = apply_image_operation(
+        &img_path,
+        &ImageEditOp::ResizePercent(50),
+        SaveTargetMode::SaveAsCopy,
+    )
+    .unwrap();
+    assert!(out_resized.exists());
+    let loaded_res = image::open(&out_resized).unwrap();
+    assert_eq!(loaded_res.dimensions(), (10, 20));
+
+    // 3. Convert format to BMP
+    let out_bmp = apply_image_operation(
+        &img_path,
+        &ImageEditOp::ConvertFormat("bmp".to_string()),
+        SaveTargetMode::SaveAsCopy,
+    )
+    .unwrap();
+    assert!(out_bmp.exists());
+    assert_eq!(out_bmp.extension().and_then(|e| e.to_str()), Some("bmp"));
+}
+
+#[test]
+fn test_needle3_local_ai_organize_rename_and_conflict_resolution() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+
+    let f1 = dir.join("Copy of IMG_20261020_vacation (1).png");
+    let f2 = dir.join("invoice_2026_october.pdf");
+    let f3 = dir.join("main_service.rs");
+    fs::write(&f1, b"fake_png_bytes").unwrap();
+    fs::write(&f2, b"%PDF-1.7 invoice").unwrap();
+    fs::write(&f3, b"pub fn run() {}").unwrap();
+
+    let entries = read_directory_entries(dir, SortSpec::default(), "", false).unwrap();
+    let mut needle3 = Needle3Engine::default();
+
+    // 1. Smart Batch Rename + Undo
+    needle3.rename_mode = SmartRenameMode::SnakeCase;
+    needle3.generate_rename_plan(&entries, true);
+    assert!(!needle3.rename_proposals.is_empty());
+    let renamed_cnt = needle3.execute_rename_plan(true);
+    assert!(renamed_cnt >= 1);
+    let reverted_cnt = needle3.undo_last_rename(true);
+    assert_eq!(reverted_cnt, renamed_cnt);
+    assert!(f1.exists());
+
+    // 2. Auto Folder Classification + Undo
+    let entries = read_directory_entries(dir, SortSpec::default(), "", false).unwrap();
+    needle3.organize_strategy = OrganizeStrategy::Needle3Semantic;
+    needle3.generate_organize_plan(dir, &entries, true);
+    assert_eq!(needle3.organize_proposals.len(), 3);
+    let org_cnt = needle3.execute_organize_plan(true);
+    assert_eq!(org_cnt, 3);
+    let undo_org_cnt = needle3.undo_last_organize(true);
+    assert_eq!(undo_org_cnt, 3);
+    assert!(f1.exists() && f2.exists() && f3.exists());
+
+    // 3. Conflict Resolution Analysis
+    let dup_same = dir.join("main_service_identical.rs");
+    fs::write(&dup_same, b"pub fn run() {}").unwrap();
+    let analysis_identical = Needle3Engine::analyze_conflict(&f3, &dup_same, false, true);
+    assert!(analysis_identical.exact_sha256_match);
+    assert_eq!(analysis_identical.recommended_decision, ConflictDecision::Skip);
+
+    let different_file = dir.join("completely_different.rs");
+    fs::write(
+        &different_file,
+        b"struct DatabaseConnectionPool { url: String, max_conns: usize }",
+    )
+    .unwrap();
+    let analysis_diff = Needle3Engine::analyze_conflict(&f3, &different_file, false, true);
+    assert!(!analysis_diff.exact_sha256_match);
+    assert_eq!(
+        analysis_diff.recommended_decision,
+        ConflictDecision::KeepBothWithSuffix
+    );
+}
+
+#[test]
+fn test_large_ai_agent_and_script_security_gate() {
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path();
+
+    // 1. Safe read-only script
+    let safe_script = "Get-ChildItem -LiteralPath '.' | Format-Table";
+    let audit_safe = audit_script_security(safe_script, ws, true, true);
+    assert_eq!(audit_safe.overall_risk, SecurityRiskLevel::LowSafe);
+    assert!(!audit_safe.blocked_by_policy);
+
+    // 2. Critical recursive forced delete
+    let dangerous_script = "Remove-Item -Path './*' -Recurse -Force";
+    let audit_crit = audit_script_security(dangerous_script, ws, true, true);
+    assert_eq!(audit_crit.overall_risk, SecurityRiskLevel::CriticalDanger);
+    assert!(!audit_crit.findings.is_empty());
+
+    // 3. Outside workspace access blocked by policy
+    let outside_script = "Get-ChildItem C:\\Windows\\System32";
+    let audit_out = audit_script_security(outside_script, ws, true, true);
+    assert!(audit_out.touches_outside_workspace);
+    assert!(audit_out.blocked_by_policy);
+
+    // 4. End-to-end Script Generation into Pending Review Gate
+    let cfg = AppConfig::default();
+    let mut agent = LargeAiAgent::default();
+    agent.prompt_input = "현재 폴더의 확장자별 통계를 보여줘".to_string();
+    agent.request_script_generation(&cfg.ai, ws, ws, &[], &[], true);
+    assert!(agent.pending_review.is_some());
+    let rev = agent.pending_review.as_ref().unwrap();
+    assert_eq!(rev.audit.overall_risk, SecurityRiskLevel::LowSafe);
+}
+
+#[test]
+fn test_tty_ansi_parser_and_session_management() {
+    let spans = parse_ansi_spans(
+        "\x1b[32mSUCCESS:\x1b[0m Build finished",
+        egui::Color32::WHITE,
+    );
+    assert_eq!(spans.len(), 2);
+    assert_eq!(spans[0].text, "SUCCESS:");
+    assert_eq!(spans[1].text, " Build finished");
+
+    let tmp = tempdir().unwrap();
+    let mut tty = TtyManager::new(tmp.path().to_path_buf());
+    assert_eq!(tty.sessions.len(), 1);
+    tty.open_new_session_in_dir(tmp.path().to_path_buf());
+    assert_eq!(tty.sessions.len(), 2);
+}
+
+#[test]
+fn test_i18n_and_theme_presets() {
+    for &lang in Language::all() {
+        let tr = I18n::new(lang);
+        assert!(!tr.app_title().is_empty());
+        assert!(!tr.fn_preview().is_empty());
+        assert!(!tr.needle3_auto_organize().is_empty());
+    }
+    let presets = ThemeColors::presets();
+    assert!(presets.len() >= 5);
+}
+
+#[test]
+fn test_quick_look_preview_modes_and_selection_sync() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+
+    let txt_file = root.join("doc.txt");
+    let pdf_file = root.join("sample.pdf");
+    let media_file = root.join("clip.mp4");
+    fs::write(&txt_file, "Quick Look Text Line 1\nLine 2").unwrap();
+    fs::write(&pdf_file, b"%PDF-1.7 (Hello PDF Preview World)").unwrap();
+    fs::write(&media_file, b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom").unwrap();
+
+    let entries = read_directory_entries(root, SortSpec::default(), "", false).unwrap();
+    let ctx = egui::Context::default();
+    let mut preview = QuickLookPreview::default();
+
+    let txt_entry = entries.iter().find(|e| e.name == "doc.txt").unwrap();
+    preview.toggle(&ctx, Some(txt_entry));
+    assert!(preview.open);
+    assert!(matches!(preview.content, PreviewContent::TextOrCode { .. }));
+
+    // Simulate navigating with Arrow keys or Mouse Click to PDF file -> preview automatically updates
+    let pdf_entry = entries.iter().find(|e| e.name == "sample.pdf").unwrap();
+    preview.sync_with_selection(&ctx, Some(pdf_entry));
+    assert!(matches!(preview.content, PreviewContent::PdfDocument { .. }));
+
+    // Simulate navigating to Media (MP4) file -> preview automatically updates to Media player
+    let media_entry = entries.iter().find(|e| e.name == "clip.mp4").unwrap();
+    preview.sync_with_selection(&ctx, Some(media_entry));
+    assert!(matches!(preview.content, PreviewContent::Media { .. }));
+}
+
