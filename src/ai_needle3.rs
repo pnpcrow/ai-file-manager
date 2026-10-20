@@ -5,7 +5,6 @@ use crate::fs_engine::{
 use crate::i18n::I18n;
 use chrono::{DateTime, Local};
 use eframe::egui;
-use image::GenericImageView;
 use regex::Regex;
 use std::collections::HashSet;
 use std::fs;

@@ -1,0 +1,1147 @@
+use crate::config::{AiConfig, LargeAiProviderType};
+use crate::fs_engine::FileEntry;
+use crate::i18n::I18n;
+use eframe::egui;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SecurityRiskLevel {
+    LowSafe,
+    MediumCaution,
+    HighWarning,
+    CriticalDanger,
+}
+
+impl SecurityRiskLevel {
+    pub fn badge_text(&self, is_ko: bool) -> &'static str {
+        match (self, is_ko) {
+            (Self::LowSafe, true) => "🟢 안전 (LOW RISK - 읽기/생성/복사)",
+            (Self::LowSafe, false) => "🟢 LOW RISK (Safe Read/Create/Copy)",
+            (Self::MediumCaution, true) => "🟡 주의 (MEDIUM RISK - 파일 이동/변경)",
+            (Self::MediumCaution, false) => "🟡 MEDIUM RISK (File Move/Modify)",
+            (Self::HighWarning, true) => "🟠 위험 (HIGH RISK - 파일 삭제/외부 네트워크)",
+            (Self::HighWarning, false) => "🟠 HIGH RISK (Deletion / Network Access)",
+            (Self::CriticalDanger, true) => "🔴 치명적 위험 (CRITICAL - 강제 하위삭제/시스템 변경)",
+            (Self::CriticalDanger, false) => "🔴 CRITICAL RISK (Recursive Delete / System Mod)",
+        }
+    }
+
+    pub fn color(&self) -> egui::Color32 {
+        match self {
+            Self::LowSafe => egui::Color32::from_rgb(52, 211, 153),
+            Self::MediumCaution => egui::Color32::from_rgb(250, 204, 21),
+            Self::HighWarning => egui::Color32::from_rgb(251, 146, 60),
+            Self::CriticalDanger => egui::Color32::from_rgb(248, 113, 113),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SecurityFinding {
+    pub line_number: usize,
+    pub severity: SecurityRiskLevel,
+    pub rule_name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScriptSecurityAudit {
+    pub overall_risk: SecurityRiskLevel,
+    pub findings: Vec<SecurityFinding>,
+    pub touches_outside_workspace: bool,
+    pub blocked_by_policy: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingScriptReview {
+    pub prompt: String,
+    pub provider_used: String,
+    pub explanation: String,
+    pub script_code: String,
+    pub working_dir: PathBuf,
+    pub audit: ScriptSecurityAudit,
+    pub user_confirmed_high_risk: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentExecutionRecord {
+    pub timestamp: String,
+    pub prompt: String,
+    pub script_code: String,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub struct LargeAiAgent {
+    pub prompt_input: String,
+    pub show_settings_panel: bool,
+    pub pending_review: Option<PendingScriptReview>,
+    pub execution_history: Vec<AgentExecutionRecord>,
+    pub status_message: Option<String>,
+}
+
+impl Default for LargeAiAgent {
+    fn default() -> Self {
+        Self {
+            prompt_input: String::new(),
+            show_settings_panel: false,
+            pending_review: None,
+            execution_history: Vec::new(),
+            status_message: None,
+        }
+    }
+}
+
+impl LargeAiAgent {
+    /// Generates a script from the user's prompt using the configured provider,
+    /// then passes it through the mandatory Security Audit Gate for user review.
+    pub fn request_script_generation(
+        &mut self,
+        ai_cfg: &AiConfig,
+        active_dir: &Path,
+        target_dir: &Path,
+        selected_paths: &[PathBuf],
+        entries: &[FileEntry],
+        is_ko: bool,
+    ) {
+        let prompt = self.prompt_input.trim().to_string();
+        if prompt.is_empty() {
+            self.status_message = Some(if is_ko {
+                "프롬프트를 입력해주세요.".to_string()
+            } else {
+                "Please enter a prompt first.".to_string()
+            });
+            return;
+        }
+
+        let (provider_label, explanation, script_code) = match ai_cfg.large_ai_provider {
+            LargeAiProviderType::BuiltInSmartSynthesizer => {
+                let (exp, code) = synthesize_local_agent_script(
+                    &prompt,
+                    active_dir,
+                    target_dir,
+                    selected_paths,
+                    entries,
+                    is_ko,
+                );
+                ("Built-in Smart Agent Synthesizer".to_string(), exp, code)
+            }
+            LargeAiProviderType::LocalOllama => {
+                match call_ollama_api(ai_cfg, &prompt, active_dir, target_dir, selected_paths) {
+                    Ok((exp, code)) => (format!("Ollama ({})", ai_cfg.model_name), exp, code),
+                    Err(err) => {
+                        let (exp, code) = synthesize_local_agent_script(
+                            &prompt,
+                            active_dir,
+                            target_dir,
+                            selected_paths,
+                            entries,
+                            is_ko,
+                        );
+                        (
+                            format!("Ollama Fallback ({})", err),
+                            format!("{}\n(Local synthesizer used as fallback)", exp),
+                            code,
+                        )
+                    }
+                }
+            }
+            LargeAiProviderType::LocalOpenAiCompatible | LargeAiProviderType::OpenAiApi => {
+                match call_openai_compatible_api(
+                    ai_cfg,
+                    &prompt,
+                    active_dir,
+                    target_dir,
+                    selected_paths,
+                ) {
+                    Ok((exp, code)) => (format!("OpenAI API ({})", ai_cfg.model_name), exp, code),
+                    Err(err) => {
+                        let (exp, code) = synthesize_local_agent_script(
+                            &prompt,
+                            active_dir,
+                            target_dir,
+                            selected_paths,
+                            entries,
+                            is_ko,
+                        );
+                        (
+                            format!("API Fallback ({})", err),
+                            format!("{}\n(Local synthesizer used as fallback)", exp),
+                            code,
+                        )
+                    }
+                }
+            }
+            LargeAiProviderType::AnthropicApi => {
+                match call_anthropic_api(ai_cfg, &prompt, active_dir, target_dir, selected_paths) {
+                    Ok((exp, code)) => (format!("Anthropic ({})", ai_cfg.model_name), exp, code),
+                    Err(err) => {
+                        let (exp, code) = synthesize_local_agent_script(
+                            &prompt,
+                            active_dir,
+                            target_dir,
+                            selected_paths,
+                            entries,
+                            is_ko,
+                        );
+                        (format!("Claude Fallback ({})", err), exp, code)
+                    }
+                }
+            }
+            LargeAiProviderType::GeminiApi => {
+                match call_gemini_api(ai_cfg, &prompt, active_dir, target_dir, selected_paths) {
+                    Ok((exp, code)) => (format!("Gemini ({})", ai_cfg.model_name), exp, code),
+                    Err(err) => {
+                        let (exp, code) = synthesize_local_agent_script(
+                            &prompt,
+                            active_dir,
+                            target_dir,
+                            selected_paths,
+                            entries,
+                            is_ko,
+                        );
+                        (format!("Gemini Fallback ({})", err), exp, code)
+                    }
+                }
+            }
+        };
+
+        let audit = audit_script_security(
+            &script_code,
+            active_dir,
+            ai_cfg.block_outside_workspace,
+            is_ko,
+        );
+
+        self.pending_review = Some(PendingScriptReview {
+            prompt,
+            provider_used: provider_label,
+            explanation,
+            script_code,
+            working_dir: active_dir.to_path_buf(),
+            audit,
+            user_confirmed_high_risk: false,
+        });
+        self.status_message = Some(if is_ko {
+            "🔒 보안 검토 게이트: 생성된 스크립트를 아래에서 검토한 후 [승인 및 실행]을 눌러주세요."
+                .to_string()
+        } else {
+            "🔒 Security Gate: Please review the generated script below before approving execution."
+                .to_string()
+        });
+    }
+
+    pub fn re_audit_pending(&mut self, block_outside_workspace: bool, is_ko: bool) {
+        if let Some(rev) = &mut self.pending_review {
+            rev.audit = audit_script_security(
+                &rev.script_code,
+                &rev.working_dir,
+                block_outside_workspace,
+                is_ko,
+            );
+        }
+    }
+
+    pub fn approve_and_execute_pending(&mut self, is_ko: bool) -> bool {
+        let Some(review) = self.pending_review.take() else {
+            return false;
+        };
+
+        let output_res = if cfg!(target_os = "windows") {
+            Command::new("powershell")
+                .args(["-NoLogo", "-NoProfile", "-Command", &review.script_code])
+                .current_dir(&review.working_dir)
+                .output()
+        } else {
+            Command::new("sh")
+                .args(["-c", &review.script_code])
+                .current_dir(&review.working_dir)
+                .output()
+        };
+
+        let timestamp = chrono::Local::now().format("%H:%M:%S").to_string();
+        match output_res {
+            Ok(out) => {
+                let code = out.status.code().unwrap_or(0);
+                let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+                let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+                self.status_message = Some(if code == 0 {
+                    if is_ko {
+                        "✅ 검토된 스크립트가 성공적으로 실행되었습니다.".to_string()
+                    } else {
+                        "✅ Approved script executed successfully.".to_string()
+                    }
+                } else {
+                    format!("⚠ Script exited with code {}", code)
+                });
+                self.execution_history.insert(
+                    0,
+                    AgentExecutionRecord {
+                        timestamp,
+                        prompt: review.prompt,
+                        script_code: review.script_code,
+                        exit_code: code,
+                        stdout,
+                        stderr,
+                    },
+                );
+                true
+            }
+            Err(e) => {
+                self.status_message = Some(format!("❌ Failed to execute script: {}", e));
+                false
+            }
+        }
+    }
+
+    /// Renders the Large AI Agent Sidebar / Panel. Returns `true` if a script was executed so panes refresh.
+    pub fn render_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        ai_cfg: &mut AiConfig,
+        active_dir: &Path,
+        target_dir: &Path,
+        selected_paths: &[PathBuf],
+        entries: &[FileEntry],
+        i18n: &I18n,
+        is_ko: bool,
+    ) -> bool {
+        let mut executed = false;
+
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!("🤖 {}", i18n.large_ai_panel_title()));
+            if ui
+                .small_button(if is_ko {
+                    "⚙ 모델/API 설정"
+                } else {
+                    "⚙ Model/API Config"
+                })
+                .clicked()
+            {
+                self.show_settings_panel = !self.show_settings_panel;
+            }
+        });
+
+        // Provider & Security Settings Collapsible Box
+        if self.show_settings_panel {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.strong(if is_ko {
+                    "대형 AI 모델 제공자 및 API 설정"
+                } else {
+                    "Large AI Provider & API Configuration"
+                });
+                egui::ComboBox::from_id_salt("large_ai_provider_combo")
+                    .selected_text(format!("{:?}", ai_cfg.large_ai_provider))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut ai_cfg.large_ai_provider,
+                            LargeAiProviderType::BuiltInSmartSynthesizer,
+                            if is_ko {
+                                "내장 스마트 스크립트 합성기 (오프라인 즉시 사용)"
+                            } else {
+                                "Built-in Smart Script Synthesizer (Offline)"
+                            },
+                        );
+                        ui.selectable_value(
+                            &mut ai_cfg.large_ai_provider,
+                            LargeAiProviderType::LocalOllama,
+                            "Local LLM — Ollama (http://localhost:11434)",
+                        );
+                        ui.selectable_value(
+                            &mut ai_cfg.large_ai_provider,
+                            LargeAiProviderType::LocalOpenAiCompatible,
+                            "Local LLM — LM Studio / llama.cpp (OpenAI Compatible)",
+                        );
+                        ui.selectable_value(
+                            &mut ai_cfg.large_ai_provider,
+                            LargeAiProviderType::OpenAiApi,
+                            "Cloud API — OpenAI (GPT-4o / o3)",
+                        );
+                        ui.selectable_value(
+                            &mut ai_cfg.large_ai_provider,
+                            LargeAiProviderType::AnthropicApi,
+                            "Cloud API — Anthropic Claude",
+                        );
+                        ui.selectable_value(
+                            &mut ai_cfg.large_ai_provider,
+                            LargeAiProviderType::GeminiApi,
+                            "Cloud API — Google Gemini",
+                        );
+                    });
+
+                if ai_cfg.large_ai_provider != LargeAiProviderType::BuiltInSmartSynthesizer {
+                    ui.horizontal(|ui| {
+                        ui.label("Endpoint:");
+                        ui.text_edit_singleline(&mut ai_cfg.endpoint_url);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Model:");
+                        ui.text_edit_singleline(&mut ai_cfg.model_name);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("API Key:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut ai_cfg.api_key).password(true),
+                        );
+                    });
+                }
+
+                ui.checkbox(
+                    &mut ai_cfg.block_outside_workspace,
+                    if is_ko {
+                        "🛡 현재 작업 폴더 외부 경로 접근 차단 정책"
+                    } else {
+                        "🛡 Block paths outside active directory"
+                    },
+                );
+            });
+        }
+
+        // Workspace Context Badge
+        ui.small(format!(
+            "📂 CWD: {} | Selected: {} items",
+            active_dir.display(),
+            selected_paths.len()
+        ));
+
+        // Quick Prompt Preset Chips
+        ui.horizontal_wrapped(|ui| {
+            let presets = if is_ko {
+                [
+                    (
+                        "📊 확장자별 용량 통계",
+                        "현재 폴더의 파일들을 확장자별로 그룹화해서 개수와 총 용량 통계를 출력해줘",
+                    ),
+                    (
+                        "🗂 날짜별 백업 폴더 복사",
+                        "현재 폴더의 모든 파일을 수정일(YYYY-MM-DD) 기준 하위 폴더를 만들어 안전하게 복사해줘",
+                    ),
+                    (
+                        "🔎 큰 파일 TOP 10 찾기",
+                        "현재 폴더 및 하위 폴더에서 가장 용량이 큰 상위 10개 파일의 이름과 크기를 찾아줘",
+                    ),
+                    (
+                        "🧹 빈 폴더/임시파일 탐색",
+                        "현재 폴더에서 비어있는 폴더나 .tmp, .bak 임시 파일 목록을 조회해줘",
+                    ),
+                ]
+            } else {
+                [
+                    (
+                        "📊 Stats by Extension",
+                        "Group files in current folder by extension and print count and total size",
+                    ),
+                    (
+                        "🗂 Backup by Date",
+                        "Copy files into YYYY-MM-DD subfolders based on modified date",
+                    ),
+                    (
+                        "🔎 Top 10 Largest",
+                        "Find the top 10 largest files in current directory and subdirectories",
+                    ),
+                    (
+                        "🧹 Find Empty/Temp",
+                        "List empty folders and .tmp / .bak temporary files in current directory",
+                    ),
+                ]
+            };
+            for (chip, full_prompt) in presets {
+                if ui.small_button(chip).clicked() {
+                    self.prompt_input = full_prompt.to_string();
+                }
+            }
+        });
+
+        // Multiline Prompt Input Box
+        ui.add(
+            egui::TextEdit::multiline(&mut self.prompt_input)
+                .desired_rows(3)
+                .desired_width(f32::INFINITY)
+                .hint_text(i18n.ai_prompt_placeholder()),
+        );
+
+        if ui
+            .button(
+                egui::RichText::new(format!("🚀 {}", i18n.ai_generate_script_btn()))
+                    .strong()
+                    .color(egui::Color32::from_rgb(56, 189, 248)),
+            )
+            .clicked()
+        {
+            self.request_script_generation(
+                ai_cfg,
+                active_dir,
+                target_dir,
+                selected_paths,
+                entries,
+                is_ko,
+            );
+        }
+
+        if let Some(msg) = &self.status_message {
+            ui.small(msg);
+        }
+
+        ui.separator();
+
+        // Mandatory Script Security Review Gate & Execution History
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let mut trigger_execute = false;
+            let mut trigger_reject = false;
+            let mut script_edited = false;
+
+            if let Some(review) = &mut self.pending_review {
+                egui::Frame::group(ui.style())
+                    .stroke(egui::Stroke::new(1.5_f32, review.audit.overall_risk.color()))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(if is_ko {
+                                "🛡 스크립트 보안 검토 게이트 (실행 전 필수 검토)"
+                            } else {
+                                "🛡 Script Security Review Gate (Mandatory Pre-Execution Check)"
+                            });
+                            ui.small(format!("[{}]", review.provider_used));
+                        });
+
+                        ui.colored_label(
+                            review.audit.overall_risk.color(),
+                            review.audit.overall_risk.badge_text(is_ko),
+                        );
+
+                        ui.label(&review.explanation);
+
+                        if !review.audit.findings.is_empty() {
+                            ui.separator();
+                            ui.strong(if is_ko {
+                                "🔍 정적 보안 분석 탐지 내역:"
+                            } else {
+                                "🔍 Static Security Audit Findings:"
+                            });
+                            for f in &review.audit.findings {
+                                ui.colored_label(
+                                    f.severity.color(),
+                                    format!(
+                                        "• [Line {} | {}] {}",
+                                        f.line_number, f.rule_name, f.description
+                                    ),
+                                );
+                            }
+                        }
+
+                        ui.separator();
+                        ui.label(if is_ko {
+                            "📝 실행할 스크립트 코드 (직접 수정 가능):"
+                        } else {
+                            "📝 Generated Script Code (Editable before execution):"
+                        });
+                        if ui
+                            .add(
+                                egui::TextEdit::multiline(&mut review.script_code)
+                                    .code_editor()
+                                    .desired_rows(9)
+                                    .desired_width(f32::INFINITY),
+                            )
+                            .changed()
+                        {
+                            script_edited = true;
+                        }
+
+                        let needs_high_risk_ack = matches!(
+                            review.audit.overall_risk,
+                            SecurityRiskLevel::HighWarning | SecurityRiskLevel::CriticalDanger
+                        );
+                        if needs_high_risk_ack {
+                            ui.checkbox(
+                                &mut review.user_confirmed_high_risk,
+                                if is_ko {
+                                    "위험 요소(파일 삭제/시스템/외부 접근)를 직접 확인했으며 실행에 동의합니다."
+                                } else {
+                                    "I have reviewed the high-risk operations and authorize execution."
+                                },
+                            );
+                        }
+
+                        let can_execute = !review.audit.blocked_by_policy
+                            && (!needs_high_risk_ack || review.user_confirmed_high_risk);
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_enabled_ui(can_execute, |ui| {
+                                if ui
+                                    .button(
+                                        egui::RichText::new(i18n.ai_approve_execute_btn())
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(52, 211, 153)),
+                                    )
+                                    .clicked()
+                                {
+                                    trigger_execute = true;
+                                }
+                            });
+
+                            if ui
+                                .button(
+                                    egui::RichText::new(i18n.ai_reject_btn())
+                                        .color(egui::Color32::from_rgb(248, 113, 113)),
+                                )
+                                .clicked()
+                            {
+                                trigger_reject = true;
+                            }
+                        });
+                    });
+            }
+
+            if script_edited {
+                self.re_audit_pending(ai_cfg.block_outside_workspace, is_ko);
+            }
+            if trigger_reject {
+                self.pending_review = None;
+                self.status_message = Some(if is_ko {
+                    "✖ 스크립트 실행이 취소 및 폐기되었습니다.".to_string()
+                } else {
+                    "✖ Script rejected and discarded.".to_string()
+                });
+            }
+            if trigger_execute && self.approve_and_execute_pending(is_ko) {
+                executed = true;
+            }
+
+            // Execution History Log
+            if !self.execution_history.is_empty() {
+                ui.add_space(8.0);
+                ui.strong(if is_ko {
+                    "📜 최근 승인 및 실행된 스크립트 결과 로그"
+                } else {
+                    "📜 Executed Script Audit Log"
+                });
+                for rec in &self.execution_history {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(format!("[{}] Exit: {}", rec.timestamp, rec.exit_code));
+                            ui.small(&rec.prompt);
+                        });
+                        if !rec.stdout.trim().is_empty() {
+                            ui.monospace(rec.stdout.trim());
+                        }
+                        if !rec.stderr.trim().is_empty() {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(248, 113, 113),
+                                rec.stderr.trim(),
+                            );
+                        }
+                    });
+                }
+            }
+        });
+
+        executed
+    }
+}
+
+// ============================================================================
+// STATIC SECURITY ANALYZER FOR SCRIPTS
+// ============================================================================
+
+pub fn audit_script_security(
+    script: &str,
+    workspace_dir: &Path,
+    block_outside_workspace: bool,
+    is_ko: bool,
+) -> ScriptSecurityAudit {
+    let mut findings = Vec::new();
+    let mut max_risk = SecurityRiskLevel::LowSafe;
+    let mut touches_outside = false;
+
+    for (idx, line) in script.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let lower = trimmed.to_lowercase();
+
+        // 1. Recursive / Forced Deletion (CRITICAL)
+        if (lower.contains("remove-item") && (lower.contains("-recurse") || lower.contains("-force")))
+            || lower.contains("rm -rf")
+            || lower.contains("del /s")
+            || lower.contains("rd /s")
+            || lower.contains("format-volume")
+        {
+            max_risk = max_risk.max(SecurityRiskLevel::CriticalDanger);
+            findings.push(SecurityFinding {
+                line_number: line_no,
+                severity: SecurityRiskLevel::CriticalDanger,
+                rule_name: "RECURSIVE_FORCE_DELETE".to_string(),
+                description: if is_ko {
+                    "강제 또는 하위 폴더 일괄 삭제 명령이 포함되어 있습니다.".to_string()
+                } else {
+                    "Recursive or forced deletion command detected.".to_string()
+                },
+            });
+        }
+        // 2. Standard File Deletion (HIGH)
+        else if lower.contains("remove-item")
+            || lower.starts_with("rm ")
+            || lower.starts_with("del ")
+            || lower.contains("clear-content")
+        {
+            max_risk = max_risk.max(SecurityRiskLevel::HighWarning);
+            findings.push(SecurityFinding {
+                line_number: line_no,
+                severity: SecurityRiskLevel::HighWarning,
+                rule_name: "FILE_DELETION".to_string(),
+                description: if is_ko {
+                    "파일 또는 컨텐츠 삭제 명령이 감지되었습니다.".to_string()
+                } else {
+                    "File or content deletion command detected.".to_string()
+                },
+            });
+        }
+
+        // 3. Network Calls / Exfiltration (HIGH)
+        if lower.contains("invoke-webrequest")
+            || lower.contains("invoke-restmethod")
+            || lower.contains("curl ")
+            || lower.contains("wget ")
+            || lower.contains("net.webclient")
+            || lower.contains("start-bitstransfer")
+        {
+            max_risk = max_risk.max(SecurityRiskLevel::HighWarning);
+            findings.push(SecurityFinding {
+                line_number: line_no,
+                severity: SecurityRiskLevel::HighWarning,
+                rule_name: "NETWORK_ACCESS".to_string(),
+                description: if is_ko {
+                    "외부 네트워크 통신/다운로드 명령이 포함되어 있습니다.".to_string()
+                } else {
+                    "External network request or download command detected.".to_string()
+                },
+            });
+        }
+
+        // 4. Privilege Escalation / Registry / System (CRITICAL)
+        if lower.contains("-verb runas")
+            || lower.contains("set-executionpolicy")
+            || lower.contains("reg delete")
+            || lower.contains("reg add")
+            || lower.contains("schtasks")
+            || lower.contains("stop-computer")
+        {
+            max_risk = max_risk.max(SecurityRiskLevel::CriticalDanger);
+            findings.push(SecurityFinding {
+                line_number: line_no,
+                severity: SecurityRiskLevel::CriticalDanger,
+                rule_name: "SYSTEM_PRIVILEGE_ESCALATION".to_string(),
+                description: if is_ko {
+                    "관리자 권한 실행 또는 시스템/레지스트리 변경 시도가 감지되었습니다.".to_string()
+                } else {
+                    "System privilege escalation or registry modification detected.".to_string()
+                },
+            });
+        }
+
+        // 5. Move / Rename / Archive Modification (MEDIUM)
+        if lower.contains("move-item")
+            || lower.contains("rename-item")
+            || lower.starts_with("mv ")
+            || lower.contains("set-content")
+            || lower.contains("out-file")
+        {
+            max_risk = max_risk.max(SecurityRiskLevel::MediumCaution);
+            findings.push(SecurityFinding {
+                line_number: line_no,
+                severity: SecurityRiskLevel::MediumCaution,
+                rule_name: "FILE_MUTATION".to_string(),
+                description: if is_ko {
+                    "파일 이동, 이름 변경 또는 덮어쓰기 작업입니다.".to_string()
+                } else {
+                    "File move, rename, or write operation.".to_string()
+                },
+            });
+        }
+
+        // 6. Outside Workspace / System Directory Access check
+        if lower.contains("c:\\windows")
+            || lower.contains("system32")
+            || lower.contains("/etc/")
+            || lower.contains("..\\..\\")
+            || lower.contains("../../")
+        {
+            touches_outside = true;
+            max_risk = max_risk.max(SecurityRiskLevel::HighWarning);
+            findings.push(SecurityFinding {
+                line_number: line_no,
+                severity: SecurityRiskLevel::HighWarning,
+                rule_name: "OUTSIDE_WORKSPACE_PATH".to_string(),
+                description: if is_ko {
+                    format!(
+                        "현재 작업 폴더({}) 외부 또는 시스템 경로 참조가 감지되었습니다.",
+                        workspace_dir.display()
+                    )
+                } else {
+                    format!(
+                        "Reference outside current workspace ({}) or system path detected.",
+                        workspace_dir.display()
+                    )
+                },
+            });
+        }
+    }
+
+    let blocked_by_policy = block_outside_workspace && touches_outside;
+
+    ScriptSecurityAudit {
+        overall_risk: max_risk,
+        findings,
+        touches_outside_workspace: touches_outside,
+        blocked_by_policy,
+    }
+}
+
+// ============================================================================
+// LOCAL SMART SCRIPT SYNTHESIZER & CLOUD / LOCAL LLM API ADAPTERS
+// ============================================================================
+
+fn synthesize_local_agent_script(
+    prompt: &str,
+    active_dir: &Path,
+    target_dir: &Path,
+    selected_paths: &[PathBuf],
+    _entries: &[FileEntry],
+    is_ko: bool,
+) -> (String, String) {
+    let lower = prompt.to_lowercase();
+    let cwd_str = active_dir.to_string_lossy();
+    let dst_str = target_dir.to_string_lossy();
+
+    // Case 1: Extension statistics / summary
+    if lower.contains("통계")
+        || lower.contains("확장자")
+        || lower.contains("ext")
+        || lower.contains("stat")
+        || lower.contains("summary")
+    {
+        let exp = if is_ko {
+            "현재 폴더의 파일들을 확장자별로 그룹화하여 파일 수와 합계 크기를 계산하는 읽기 전용 스크립트입니다.".to_string()
+        } else {
+            "Read-only script grouping files in the active directory by extension with counts and total sizes.".to_string()
+        };
+        let code = format!(
+            "# AI Agent Script: Extension Statistics in '{}'\n\
+             Get-ChildItem -LiteralPath '{}' -File | \n\
+             Group-Object Extension | \n\
+             Select-Object Name, Count, @{{Name='TotalKB';Expression={{[math]::Round(($_.Group | Measure-Object Length -Sum).Sum / 1KB, 1)}}}} | \n\
+             Sort-Object TotalKB -Descending | Format-Table -AutoSize",
+            cwd_str, cwd_str
+        );
+        return (exp, code);
+    }
+
+    // Case 2: Backup / Copy by Date
+    if lower.contains("날짜")
+        || lower.contains("date")
+        || lower.contains("백업")
+        || lower.contains("backup")
+    {
+        let exp = if is_ko {
+            "현재 폴더의 파일들을 수정일(YYYY-MM-DD) 하위 폴더로 안전하게 복사(백업)하는 스크립트입니다.".to_string()
+        } else {
+            "Copies files in the current directory into date-based (YYYY-MM-DD) backup subfolders.".to_string()
+        };
+        let code = format!(
+            "# AI Agent Script: Date-Organized Backup in '{}'\n\
+             $files = Get-ChildItem -LiteralPath '{}' -File\n\
+             foreach ($f in $files) {{\n\
+                 $dateFolder = Join-Path '{}' ($f.LastWriteTime.ToString('yyyy-MM-dd'))\n\
+                 if (!(Test-Path -LiteralPath $dateFolder)) {{\n\
+                     New-Item -ItemType Directory -Path $dateFolder | Out-Null\n\
+                 }}\n\
+                 Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $dateFolder $f.Name)\n\
+             }}\n\
+             Write-Output \"Backup by date completed for $($files.Count) files.\"",
+            cwd_str, cwd_str, cwd_str
+        );
+        return (exp, code);
+    }
+
+    // Case 3: Largest files top N
+    if lower.contains("큰")
+        || lower.contains("용량")
+        || lower.contains("large")
+        || lower.contains("top")
+        || lower.contains("size")
+    {
+        let exp = if is_ko {
+            "현재 폴더 및 하위 폴더에서 가장 용량이 큰 상위 10개 파일을 탐색하는 읽기 전용 스크립트입니다.".to_string()
+        } else {
+            "Read-only script finding the top 10 largest files recursively.".to_string()
+        };
+        let code = format!(
+            "# AI Agent Script: Find Top 10 Largest Files\n\
+             Get-ChildItem -LiteralPath '{}' -File -Recurse -ErrorAction SilentlyContinue | \n\
+             Sort-Object Length -Descending | \n\
+             Select-Object -First 10 Name, @{{Name='SizeKB';Expression={{[math]::Round($_.Length / 1KB, 1)}}}}, DirectoryName | \n\
+             Format-Table -AutoSize",
+            cwd_str
+        );
+        return (exp, code);
+    }
+
+    // Case 4: Archive / Zip
+    if lower.contains("압축") || lower.contains("zip") || lower.contains("archive") {
+        let exp = if is_ko {
+            "선택된 파일(또는 현재 폴더 파일)을 타임스탬프가 포함된 ZIP 압축 파일로 묶는 스크립트입니다.".to_string()
+        } else {
+            "Creates a timestamped ZIP archive of the current files.".to_string()
+        };
+        let code = format!(
+            "# AI Agent Script: Create ZIP Archive\n\
+             $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'\n\
+             $destZip = Join-Path '{}' \"archive_$stamp.zip\"\n\
+             Compress-Archive -Path (Join-Path '{}' '*') -DestinationPath $destZip -Force\n\
+             Write-Output \"Created archive: $destZip\"",
+            cwd_str, cwd_str
+        );
+        return (exp, code);
+    }
+
+    // Case 5: Empty folders or temp files
+    if lower.contains("빈 폴더")
+        || lower.contains("임시")
+        || lower.contains("empty")
+        || lower.contains("temp")
+        || lower.contains("clean")
+    {
+        let exp = if is_ko {
+            "현재 폴더 내 비어 있는 하위 폴더 및 임시 파일(.tmp, .bak, .log)을 검색하여 보고하는 스크립트입니다.".to_string()
+        } else {
+            "Scans for empty subdirectories and temporary (.tmp, .bak, .log) files.".to_string()
+        };
+        let code = format!(
+            "# AI Agent Script: Inspect Empty Folders & Temp Files\n\
+             Write-Output '--- Empty Directories ---'\n\
+             Get-ChildItem -LiteralPath '{}' -Directory | Where-Object {{ ($_.GetFileSystemInfos().Count) -eq 0 }} | Select-Object FullName\n\
+             Write-Output '--- Temporary Files (.tmp, .bak, .log) ---'\n\
+             Get-ChildItem -LiteralPath '{}' -File -Include *.tmp,*.bak,*.log -Recurse | Select-Object Name, Length",
+            cwd_str, cwd_str
+        );
+        return (exp, code);
+    }
+
+    // General purpose customized script with selected files context
+    let selected_list = if selected_paths.is_empty() {
+        format!("# No specific files marked; operating on '{}'", cwd_str)
+    } else {
+        let items: Vec<String> = selected_paths
+            .iter()
+            .take(20)
+            .map(|p| format!("'{}'", p.display()))
+            .collect();
+        format!("$SelectedFiles = @({})", items.join(", "))
+    };
+
+    let exp = if is_ko {
+        format!(
+            "요청하신 프롬프트('{}')를 수행하기 위해 생성된 맞춤 스크립트입니다. 실행 전 아래 코드를 검토하거나 필요에 맞게 수정할 수 있습니다.",
+            prompt
+        )
+    } else {
+        format!(
+            "Synthesized script for prompt ('{}'). Review or customize the code below before approving execution.",
+            prompt
+        )
+    };
+
+    let code = format!(
+        "# AI Agent Generated Script\n\
+         # Request: {}\n\
+         $ActiveDir = '{}'\n\
+         $TargetPaneDir = '{}'\n\
+         {}\n\
+         Set-Location -LiteralPath $ActiveDir\n\
+         Get-ChildItem -LiteralPath $ActiveDir | Select-Object Mode, LastWriteTime, Length, Name | Format-Table -AutoSize",
+        prompt.replace('\n', " "),
+        cwd_str,
+        dst_str,
+        selected_list
+    );
+
+    (exp, code)
+}
+
+fn build_system_instruction(
+    active_dir: &Path,
+    target_dir: &Path,
+    selected_paths: &[PathBuf],
+) -> String {
+    let sel_names: Vec<String> = selected_paths
+        .iter()
+        .take(30)
+        .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()))
+        .collect();
+    format!(
+        "You are an AI File Manager Agent on Windows. Respond ONLY with a PowerShell script that fulfills the user's request.\n\
+         Active Pane Directory: {}\n\
+         Opposite Target Pane Directory: {}\n\
+         Selected Files: {:?}\n\
+         Put a brief comment at the top explaining what the script does, followed by clean PowerShell commands. Do not wrap in markdown backticks.",
+        active_dir.display(),
+        target_dir.display(),
+        sel_names
+    )
+}
+
+fn strip_code_fences(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("```") {
+        let mut lines: Vec<&str> = trimmed.lines().collect();
+        if !lines.is_empty() {
+            lines.remove(0);
+        }
+        if lines.last().map(|l| l.trim().starts_with("```")).unwrap_or(false) {
+            lines.pop();
+        }
+        return lines.join("\n");
+    }
+    trimmed.to_string()
+}
+
+fn call_ollama_api(
+    cfg: &AiConfig,
+    prompt: &str,
+    active_dir: &Path,
+    target_dir: &Path,
+    selected_paths: &[PathBuf],
+) -> Result<(String, String), String> {
+    let url = format!("{}/api/generate", cfg.endpoint_url.trim_end_matches('/'));
+    let sys = build_system_instruction(active_dir, target_dir, selected_paths);
+    let payload = serde_json::json!({
+        "model": cfg.model_name,
+        "system": sys,
+        "prompt": prompt,
+        "stream": false
+    });
+    let resp: serde_json::Value = ureq::post(&url)
+        .timeout(std::time::Duration::from_secs(15))
+        .send_json(payload)
+        .map_err(|e| e.to_string())?
+        .into_json()
+        .map_err(|e| e.to_string())?;
+    let text = resp["response"]
+        .as_str()
+        .ok_or_else(|| "Missing 'response' field from Ollama".to_string())?;
+    Ok((
+        "Generated via Local Ollama LLM".to_string(),
+        strip_code_fences(text),
+    ))
+}
+
+fn call_openai_compatible_api(
+    cfg: &AiConfig,
+    prompt: &str,
+    active_dir: &Path,
+    target_dir: &Path,
+    selected_paths: &[PathBuf],
+) -> Result<(String, String), String> {
+    let base = cfg.endpoint_url.trim_end_matches('/');
+    let url = if base.ends_with("/chat/completions") {
+        base.to_string()
+    } else if base.ends_with("/v1") {
+        format!("{}/chat/completions", base)
+    } else {
+        format!("{}/v1/chat/completions", base)
+    };
+    let sys = build_system_instruction(active_dir, target_dir, selected_paths);
+    let payload = serde_json::json!({
+        "model": cfg.model_name,
+        "temperature": cfg.temperature,
+        "messages": [
+            { "role": "system", "content": sys },
+            { "role": "user", "content": prompt }
+        ]
+    });
+    let mut req = ureq::post(&url).timeout(std::time::Duration::from_secs(20));
+    if !cfg.api_key.trim().is_empty() {
+        req = req.set("Authorization", &format!("Bearer {}", cfg.api_key.trim()));
+    }
+    let resp: serde_json::Value = req
+        .send_json(payload)
+        .map_err(|e| e.to_string())?
+        .into_json()
+        .map_err(|e| e.to_string())?;
+    let text = resp["choices"][0]["message"]["content"]
+        .as_str()
+        .ok_or_else(|| "Invalid OpenAI response format".to_string())?;
+    Ok((
+        "Generated via OpenAI-Compatible LLM".to_string(),
+        strip_code_fences(text),
+    ))
+}
+
+fn call_anthropic_api(
+    cfg: &AiConfig,
+    prompt: &str,
+    active_dir: &Path,
+    target_dir: &Path,
+    selected_paths: &[PathBuf],
+) -> Result<(String, String), String> {
+    let sys = build_system_instruction(active_dir, target_dir, selected_paths);
+    let payload = serde_json::json!({
+        "model": cfg.model_name,
+        "max_tokens": 1024,
+        "system": sys,
+        "messages": [
+            { "role": "user", "content": prompt }
+        ]
+    });
+    let resp: serde_json::Value = ureq::post("https://api.anthropic.com/v1/messages")
+        .timeout(std::time::Duration::from_secs(20))
+        .set("x-api-key", cfg.api_key.trim())
+        .set("anthropic-version", "2023-06-01")
+        .send_json(payload)
+        .map_err(|e| e.to_string())?
+        .into_json()
+        .map_err(|e| e.to_string())?;
+    let text = resp["content"][0]["text"]
+        .as_str()
+        .ok_or_else(|| "Invalid Anthropic response".to_string())?;
+    Ok((
+        "Generated via Anthropic Claude API".to_string(),
+        strip_code_fences(text),
+    ))
+}
+
+fn call_gemini_api(
+    cfg: &AiConfig,
+    prompt: &str,
+    active_dir: &Path,
+    target_dir: &Path,
+    selected_paths: &[PathBuf],
+) -> Result<(String, String), String> {
+    let sys = build_system_instruction(active_dir, target_dir, selected_paths);
+    let url = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
+        cfg.model_name,
+        cfg.api_key.trim()
+    );
+    let payload = serde_json::json!({
+        "contents": [{
+            "parts": [{ "text": format!("{}\n\nUser Request: {}", sys, prompt) }]
+        }]
+    });
+    let resp: serde_json::Value = ureq::post(&url)
+        .timeout(std::time::Duration::from_secs(20))
+        .send_json(payload)
+        .map_err(|e| e.to_string())?
+        .into_json()
+        .map_err(|e| e.to_string())?;
+    let text = resp["candidates"][0]["content"]["parts"][0]["text"]
+        .as_str()
+        .ok_or_else(|| "Invalid Gemini response".to_string())?;
+    Ok((
+        "Generated via Google Gemini API".to_string(),
+        strip_code_fences(text),
+    ))
+}

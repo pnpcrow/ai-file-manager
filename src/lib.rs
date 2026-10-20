@@ -1,3 +1,4 @@
+pub mod ai_agent;
 pub mod ai_needle3;
 pub mod config;
 pub mod fs_engine;
