@@ -1,0 +1,7 @@
+/target
+Cargo.lock
+*.bak
+*.tmp
+.DS_Store
+thumbs.db
+.ai_fm_config.json
