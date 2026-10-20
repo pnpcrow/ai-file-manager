@@ -2071,24 +2071,36 @@ impl eframe::App for AiCommanderApp {
         });
 
         // Built-in TTY Terminal Dock (Bottom, Top, or Floating)
+        // Uses .exact_height(self.config.layout.tty_height) when docked so the panel never auto-expands
         let active_dir_0 = self.active_dir(0);
+        let mut tty_height = self.config.layout.tty_height.clamp(140.0, 520.0);
         match self.config.layout.tty_position {
             DockPosition::Bottom => {
                 egui::TopBottomPanel::bottom("tty_bottom_dock")
-                    .resizable(true)
-                    .default_height(self.config.layout.tty_height)
-                    .min_height(110.0)
+                    .exact_height(tty_height)
                     .show(ctx, |ui| {
-                        self.tty_mgr.render_ui(ui, &active_dir_0, &i18n, is_ko);
+                        self.tty_mgr.render_ui(
+                            ui,
+                            &active_dir_0,
+                            &mut tty_height,
+                            true,
+                            &i18n,
+                            is_ko,
+                        );
                     });
             }
             DockPosition::Top => {
                 egui::TopBottomPanel::top("tty_top_dock")
-                    .resizable(true)
-                    .default_height(self.config.layout.tty_height)
-                    .min_height(110.0)
+                    .exact_height(tty_height)
                     .show(ctx, |ui| {
-                        self.tty_mgr.render_ui(ui, &active_dir_0, &i18n, is_ko);
+                        self.tty_mgr.render_ui(
+                            ui,
+                            &active_dir_0,
+                            &mut tty_height,
+                            true,
+                            &i18n,
+                            is_ko,
+                        );
                     });
             }
             DockPosition::Floating => {
@@ -2098,7 +2110,14 @@ impl eframe::App for AiCommanderApp {
                     .resizable(true)
                     .default_size([720.0, 340.0])
                     .show(ctx, |ui| {
-                        self.tty_mgr.render_ui(ui, &active_dir_0, &i18n, is_ko);
+                        self.tty_mgr.render_ui(
+                            ui,
+                            &active_dir_0,
+                            &mut tty_height,
+                            false,
+                            &i18n,
+                            is_ko,
+                        );
                     });
                 if !open {
                     self.config.layout.tty_position = DockPosition::Hidden;
@@ -2106,6 +2125,7 @@ impl eframe::App for AiCommanderApp {
             }
             _ => {}
         }
+        self.config.layout.tty_height = tty_height;
 
         // Tier 2 Large AI Agent Prompt Sidebar & Script Security Gate
         if self.config.ai.large_ai_enabled {

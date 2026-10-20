@@ -509,10 +509,13 @@ impl TtyManager {
     }
 
     /// Renders the built-in TTY panel (can be docked at Bottom, Top, or inside a Floating window).
+    /// Uses an explicit `panel_height` lock when docked so the panel never auto-expands on its own.
     pub fn render_ui(
         &mut self,
         ui: &mut egui::Ui,
         active_explorer_dir: &Path,
+        panel_height: &mut f32,
+        is_docked: bool,
         i18n: &I18n,
         is_ko: bool,
     ) {
@@ -520,6 +523,30 @@ impl TtyManager {
             let cur_tty_dir = self.active_session_mut().cwd.clone();
             if cur_tty_dir != active_explorer_dir {
                 self.active_session_mut().set_cwd(active_explorer_dir);
+            }
+        }
+
+        // Manual drag-resize handle when docked (prevents any unexpected auto-growth while allowing user drag)
+        if is_docked {
+            let (splitter_rect, splitter_resp) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), 4.0),
+                egui::Sense::drag(),
+            );
+            if splitter_resp.hovered() || splitter_resp.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            }
+            if splitter_resp.hovered() || splitter_resp.dragged() {
+                ui.painter().rect_filled(
+                    splitter_rect,
+                    2.0,
+                    ui.visuals().selection.stroke.color,
+                );
+            }
+            if splitter_resp.dragged() {
+                let delta_y = splitter_resp.drag_delta().y;
+                if delta_y.abs() > 0.0 {
+                    *panel_height = (*panel_height - delta_y).clamp(140.0, 520.0);
+                }
             }
         }
 
@@ -596,13 +623,35 @@ impl TtyManager {
             {
                 self.active_session_mut().lines.clear();
             }
+
+            if is_docked {
+                ui.separator();
+                if ui
+                    .small_button("➖")
+                    .on_hover_text(if is_ko { "터미널 높이 축소" } else { "Decrease TTY height" })
+                    .clicked()
+                {
+                    *panel_height = (*panel_height - 30.0).clamp(140.0, 520.0);
+                }
+                if ui
+                    .small_button("➕")
+                    .on_hover_text(if is_ko { "터미널 높이 확대" } else { "Increase TTY height" })
+                    .clicked()
+                {
+                    *panel_height = (*panel_height + 30.0).clamp(140.0, 520.0);
+                }
+            }
         });
 
         ui.separator();
 
-        // Scrollable Terminal Output Area
+        // Scrollable Terminal Output Area with strictly bounded height (never pushes parent panel)
         let session = self.active_session_mut();
-        let avail_h = (ui.available_height() - 38.0).max(90.0);
+        let scroll_h = if is_docked {
+            (*panel_height - 104.0).max(48.0)
+        } else {
+            (ui.available_height() - 62.0).clamp(90.0, 520.0)
+        };
         egui::Frame::canvas(ui.style())
             .fill(egui::Color32::from_rgb(12, 15, 21))
             .rounding(egui::Rounding::same(6.0))
@@ -610,8 +659,7 @@ impl TtyManager {
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt(format!("tty_output_scroll_{}", session.id))
-                    .max_height(avail_h)
-                    .min_scrolled_height(avail_h)
+                    .max_height(scroll_h)
                     .auto_shrink([false, false])
                     .stick_to_bottom(true)
                     .show(ui, |ui| {

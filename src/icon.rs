@@ -142,7 +142,8 @@ pub fn build_app_icon_data() -> egui::IconData {
     }
 }
 
-/// Saves the Material App Icon as both `assets/app_icon.png` and `assets/app_icon.ico`.
+/// Saves the Material App Icon as both `assets/app_icon.png` and a multi-resolution `assets/app_icon.ico`
+/// (containing 16x16, 32x32, 48x48, 64x64, and 256x256 frames for Windows Explorer & PE resources).
 pub fn save_app_icon_assets(assets_dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(assets_dir).map_err(|e| e.to_string())?;
 
@@ -154,15 +155,89 @@ pub fn save_app_icon_assets(assets_dir: &Path) -> Result<(), String> {
     let png_path = assets_dir.join("app_icon.png");
     img.save(&png_path).map_err(|e| e.to_string())?;
 
-    // Save 64x64 ICO for Windows executable resource embedding
-    let ico_size = 64u32;
-    let ico_rgba = generate_material_icon_rgba(ico_size);
-    let ico_img: ImageBuffer<Rgba<u8>, Vec<u8>> =
-        ImageBuffer::from_raw(ico_size, ico_size, ico_rgba).ok_or("Failed to build ico buffer")?;
+    let ico_bytes = encode_multi_size_ico(&[16, 32, 48, 64, 256]);
     let ico_path = assets_dir.join("app_icon.ico");
-    ico_img.save(&ico_path).map_err(|e| e.to_string())?;
+    std::fs::write(&ico_path, ico_bytes).map_err(|e| e.to_string())?;
 
     Ok(())
+}
+
+fn encode_multi_size_ico(sizes: &[u32]) -> Vec<u8> {
+    let mut frames: Vec<(u32, Vec<u8>)> = Vec::with_capacity(sizes.len());
+
+    for &sz in sizes {
+        let rgba = generate_material_icon_rgba(sz);
+        let and_row_bytes = ((sz + 31) / 32 * 4) as usize;
+        let dib_size = 40 + (sz * sz * 4) as usize + and_row_bytes * (sz as usize);
+        let mut dib = Vec::with_capacity(dib_size);
+
+        // BITMAPINFOHEADER (40 bytes)
+        dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+        dib.extend_from_slice(&(sz as i32).to_le_bytes()); // biWidth
+        dib.extend_from_slice(&((sz * 2) as i32).to_le_bytes()); // biHeight (XOR + AND)
+        dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+        dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+        dib.extend_from_slice(&0u32.to_le_bytes()); // biCompression (BI_RGB)
+        dib.extend_from_slice(&((sz * sz * 4) as u32).to_le_bytes()); // biSizeImage
+        dib.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+        dib.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+        dib.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+        dib.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+
+        // XOR mask: bottom-up BGRA rows
+        for y in (0..sz).rev() {
+            for x in 0..sz {
+                let i = ((y * sz + x) * 4) as usize;
+                let r = rgba[i];
+                let g = rgba[i + 1];
+                let b = rgba[i + 2];
+                let a = rgba[i + 3];
+                dib.extend_from_slice(&[b, g, r, a]);
+            }
+        }
+
+        // AND mask: bottom-up 1-bit transparency mask padded to 32-bit boundaries
+        for y in (0..sz).rev() {
+            let mut row_bytes = vec![0u8; and_row_bytes];
+            for x in 0..sz {
+                let a = rgba[((y * sz + x) * 4 + 3) as usize];
+                if a == 0 {
+                    row_bytes[(x / 8) as usize] |= 0x80 >> (x % 8);
+                }
+            }
+            dib.extend_from_slice(&row_bytes);
+        }
+
+        frames.push((sz, dib));
+    }
+
+    let count = frames.len() as u16;
+    let mut out = Vec::new();
+    // ICONDIR (6 bytes)
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+
+    let mut offset = 6 + (frames.len() * 16) as u32;
+    for (sz, data) in &frames {
+        let dim_byte = if *sz >= 256 { 0u8 } else { *sz as u8 };
+        let len = data.len() as u32;
+        out.push(dim_byte); // bWidth
+        out.push(dim_byte); // bHeight
+        out.push(0); // bColorCount
+        out.push(0); // bReserved
+        out.extend_from_slice(&1u16.to_le_bytes()); // wPlanes
+        out.extend_from_slice(&32u16.to_le_bytes()); // wBitCount
+        out.extend_from_slice(&len.to_le_bytes()); // dwBytesInRes
+        out.extend_from_slice(&offset.to_le_bytes()); // dwImageOffset
+        offset += len;
+    }
+
+    for (_, data) in frames {
+        out.extend_from_slice(&data);
+    }
+
+    out
 }
 
 /// Renders a crisp vector Material Design 3 AI Commander logo badge directly in `egui::Ui`.
