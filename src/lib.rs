@@ -1,3 +1,4 @@
+pub mod ai_needle3;
 pub mod config;
 pub mod fs_engine;
 pub mod i18n;
