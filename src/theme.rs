@@ -1,0 +1,643 @@
+use crate::config::{AppConfig, DockPosition, Language, LayoutConfig, PaneOrientation, ThemeColors};
+use eframe::egui;
+
+pub struct ThemeEngine;
+
+impl ThemeEngine {
+    pub fn to_color32(rgb: [u8; 3]) -> egui::Color32 {
+        egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+    }
+
+    pub fn apply_theme(ctx: &egui::Context, theme: &ThemeColors) {
+        let mut style = (*ctx.style()).clone();
+        let mut visuals = if theme.is_dark {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        };
+
+        let bg_primary = Self::to_color32(theme.bg_primary);
+        let bg_secondary = Self::to_color32(theme.bg_secondary);
+        let bg_panel = Self::to_color32(theme.bg_panel);
+        let bg_selected = Self::to_color32(theme.bg_selected);
+        let bg_hover = Self::to_color32(theme.bg_hover);
+        let text_primary = Self::to_color32(theme.text_primary);
+        let text_secondary = Self::to_color32(theme.text_secondary);
+        let accent = Self::to_color32(theme.accent);
+        let border = Self::to_color32(theme.border);
+
+        visuals.panel_fill = bg_panel;
+        visuals.window_fill = bg_primary;
+        visuals.extreme_bg_color = bg_secondary;
+        visuals.faint_bg_color = bg_secondary;
+        visuals.override_text_color = Some(text_primary);
+        visuals.hyperlink_color = accent;
+        visuals.warn_fg_color = Self::to_color32(theme.warning);
+        visuals.error_fg_color = Self::to_color32(theme.danger);
+
+        let rounding = egui::Rounding::same(theme.corner_radius);
+        visuals.window_rounding = rounding;
+        visuals.menu_rounding = rounding;
+        visuals.window_stroke = egui::Stroke::new(1.0, border);
+
+        visuals.selection.bg_fill = bg_selected;
+        visuals.selection.stroke = egui::Stroke::new(1.0, accent);
+
+        visuals.widgets.noninteractive.bg_fill = bg_primary;
+        visuals.widgets.noninteractive.weak_bg_fill = bg_secondary;
+        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, border);
+        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, text_secondary);
+        visuals.widgets.noninteractive.rounding = rounding;
+
+        visuals.widgets.inactive.bg_fill = bg_secondary;
+        visuals.widgets.inactive.weak_bg_fill = bg_secondary;
+        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, border);
+        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, text_primary);
+        visuals.widgets.inactive.rounding = rounding;
+
+        visuals.widgets.hovered.bg_fill = bg_hover;
+        visuals.widgets.hovered.weak_bg_fill = bg_hover;
+        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.2, accent);
+        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.2, text_primary);
+        visuals.widgets.hovered.rounding = rounding;
+
+        visuals.widgets.active.bg_fill = bg_selected;
+        visuals.widgets.active.weak_bg_fill = bg_selected;
+        visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5, accent);
+        visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5, text_primary);
+        visuals.widgets.active.rounding = rounding;
+
+        style.visuals = visuals;
+        style.spacing.item_spacing = egui::vec2(theme.item_spacing * 1.5, theme.item_spacing);
+
+        let base_size = theme.font_size.clamp(10.0, 24.0);
+        style.text_styles.insert(
+            egui::TextStyle::Body,
+            egui::FontId::new(base_size, egui::FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Button,
+            egui::FontId::new(base_size, egui::FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Monospace,
+            egui::FontId::new((base_size - 0.5).max(10.0), egui::FontFamily::Monospace),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Small,
+            egui::FontId::new((base_size - 2.0).max(9.0), egui::FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Heading,
+            egui::FontId::new(base_size + 4.0, egui::FontFamily::Proportional),
+        );
+
+        ctx.set_style(style);
+    }
+}
+
+#[derive(Default)]
+pub struct ThemeLayoutEditorState {
+    pub open: bool,
+    pub active_tab: usize, // 0: Theme Editor, 1: Layout Editor, 2: JSON Import/Export
+    pub custom_theme_name_input: String,
+    pub json_buffer: String,
+    pub status_message: String,
+}
+
+impl ThemeLayoutEditorState {
+    pub fn render_window(&mut self, ctx: &egui::Context, config: &mut AppConfig) -> bool {
+        if !self.open {
+            return false;
+        }
+
+        let mut changed = false;
+        let is_ko = config.language == Language::Korean;
+        let win_title = if is_ko {
+            "🎨 테마 및 레이아웃 편집기 (Theme & Layout Studio)"
+        } else {
+            "🎨 Theme & Layout Studio"
+        };
+
+        let mut open = self.open;
+        egui::Window::new(win_title)
+            .open(&mut open)
+            .resizable(true)
+            .default_size([640.0, 560.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(
+                            self.active_tab == 0,
+                            if is_ko {
+                                "🎨 테마 색상 & 스타일 편집"
+                            } else {
+                                "🎨 Theme Colors & Style"
+                            },
+                        )
+                        .clicked()
+                    {
+                        self.active_tab = 0;
+                    }
+                    if ui
+                        .selectable_label(
+                            self.active_tab == 1,
+                            if is_ko {
+                                "📐 레이아웃 & 패널 배치 편집"
+                            } else {
+                                "📐 Layout & Dock Editor"
+                            },
+                        )
+                        .clicked()
+                    {
+                        self.active_tab = 1;
+                    }
+                    if ui
+                        .selectable_label(
+                            self.active_tab == 2,
+                            if is_ko {
+                                "💾 테마 JSON 내보내기/가져오기"
+                            } else {
+                                "💾 Theme JSON Export/Import"
+                            },
+                        )
+                        .clicked()
+                    {
+                        self.active_tab = 2;
+                        if self.json_buffer.is_empty() {
+                            self.json_buffer =
+                                serde_json::to_string_pretty(&config.theme).unwrap_or_default();
+                        }
+                    }
+                });
+                ui.separator();
+
+                egui::ScrollArea::vertical().show(ui, |ui| match self.active_tab {
+                    0 => {
+                        if self.render_theme_tab(ui, config, is_ko) {
+                            changed = true;
+                        }
+                    }
+                    1 => {
+                        if self.render_layout_tab(ui, &mut config.layout, is_ko) {
+                            changed = true;
+                        }
+                    }
+                    2 => {
+                        if self.render_json_tab(ui, config, is_ko) {
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                });
+
+                if !self.status_message.is_empty() {
+                    ui.separator();
+                    ui.colored_label(
+                        ThemeEngine::to_color32(config.theme.accent),
+                        &self.status_message,
+                    );
+                }
+            });
+
+        self.open = open;
+        if changed {
+            ThemeEngine::apply_theme(ctx, &config.theme);
+            let _ = config.save();
+        }
+        changed
+    }
+
+    fn render_theme_tab(&mut self, ui: &mut egui::Ui, config: &mut AppConfig, is_ko: bool) -> bool {
+        let mut changed = false;
+
+        ui.label(if is_ko {
+            "프리셋 테마 선택:"
+        } else {
+            "Select Theme Preset:"
+        });
+        ui.horizontal_wrapped(|ui| {
+            for preset in ThemeColors::presets() {
+                let selected = config.theme.name == preset.name;
+                if ui.selectable_label(selected, &preset.name).clicked() {
+                    config.theme = preset;
+                    changed = true;
+                }
+            }
+            for custom in config.custom_themes.clone() {
+                let selected = config.theme.name == custom.name;
+                if ui
+                    .selectable_label(selected, format!("★ {}", custom.name))
+                    .clicked()
+                {
+                    config.theme = custom;
+                    changed = true;
+                }
+            }
+        });
+
+        ui.separator();
+        ui.heading(if is_ko {
+            "세부 색상 및 크기 실시간 편집"
+        } else {
+            "Live Color & Dimension Editor"
+        });
+
+        egui::Grid::new("theme_color_grid")
+            .num_columns(4)
+            .spacing([16.0, 8.0])
+            .striped(true)
+            .show(ui, |ui| {
+                ui.label(if is_ko { "테마 이름" } else { "Theme Name" });
+                changed |= ui.text_edit_singleline(&mut config.theme.name).changed();
+                ui.label(if is_ko { "다크 모드 기반" } else { "Dark Mode Base" });
+                changed |= ui.checkbox(&mut config.theme.is_dark, "").changed();
+                ui.end_row();
+
+                ui.label(if is_ko { "기본 배경색" } else { "Primary BG" });
+                changed |= ui.color_edit_button_srgb(&mut config.theme.bg_primary).changed();
+                ui.label(if is_ko { "보조 배경색" } else { "Secondary BG" });
+                changed |= ui.color_edit_button_srgb(&mut config.theme.bg_secondary).changed();
+                ui.end_row();
+
+                ui.label(if is_ko { "패널 배경색" } else { "Panel BG" });
+                changed |= ui.color_edit_button_srgb(&mut config.theme.bg_panel).changed();
+                ui.label(if is_ko { "선택 항목 배경" } else { "Selected BG" });
+                changed |= ui.color_edit_button_srgb(&mut config.theme.bg_selected).changed();
+                ui.end_row();
+
+                ui.label(if is_ko { "마우스 오버 배경" } else { "Hover BG" });
+                changed |= ui.color_edit_button_srgb(&mut config.theme.bg_hover).changed();
+                ui.label(if is_ko { "강조색 (Accent)" } else { "Accent Color" });
+                changed |= ui.color_edit_button_srgb(&mut config.theme.accent).changed();
+                ui.end_row();
+
+                ui.label(if is_ko { "기본 텍스트 색상" } else { "Primary Text" });
+                changed |= ui.color_edit_button_srgb(&mut config.theme.text_primary).changed();
+                ui.label(if is_ko { "보조 텍스트 색상" } else { "Secondary Text" });
+                changed |= ui.color_edit_button_srgb(&mut config.theme.text_secondary).changed();
+                ui.end_row();
+
+                ui.label(if is_ko { "테두리 색상" } else { "Border Color" });
+                changed |= ui.color_edit_button_srgb(&mut config.theme.border).changed();
+                ui.label(if is_ko { "성공 표시 색상" } else { "Success Color" });
+                changed |= ui.color_edit_button_srgb(&mut config.theme.success).changed();
+                ui.end_row();
+
+                ui.label(if is_ko { "경고 표시 색상" } else { "Warning Color" });
+                changed |= ui.color_edit_button_srgb(&mut config.theme.warning).changed();
+                ui.label(if is_ko { "위험/오류 색상" } else { "Danger Color" });
+                changed |= ui.color_edit_button_srgb(&mut config.theme.danger).changed();
+                ui.end_row();
+            });
+
+        ui.separator();
+        egui::Grid::new("theme_metrics_grid")
+            .num_columns(2)
+            .spacing([16.0, 8.0])
+            .show(ui, |ui| {
+                ui.label(if is_ko { "기본 글꼴 크기 (px)" } else { "Font Size (px)" });
+                changed |= ui
+                    .add(egui::Slider::new(&mut config.theme.font_size, 11.0..=22.0))
+                    .changed();
+                ui.end_row();
+
+                ui.label(if is_ko { "파일 행 높이 (px)" } else { "File Row Height (px)" });
+                changed |= ui
+                    .add(egui::Slider::new(&mut config.theme.row_height, 18.0..=40.0))
+                    .changed();
+                ui.end_row();
+
+                ui.label(if is_ko { "아이콘 크기 배율" } else { "Icon Scale" });
+                changed |= ui
+                    .add(egui::Slider::new(&mut config.theme.icon_scale, 0.8..=1.8))
+                    .changed();
+                ui.end_row();
+
+                ui.label(if is_ko { "모서리 둥글기 (Radius)" } else { "Corner Radius" });
+                changed |= ui
+                    .add(egui::Slider::new(&mut config.theme.corner_radius, 0.0..=14.0))
+                    .changed();
+                ui.end_row();
+
+                ui.label(if is_ko { "요소 간격 (Spacing)" } else { "Item Spacing" });
+                changed |= ui
+                    .add(egui::Slider::new(&mut config.theme.item_spacing, 1.0..=10.0))
+                    .changed();
+                ui.end_row();
+            });
+
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(if is_ko {
+                "커스텀 테마로 저장:"
+            } else {
+                "Save as Custom Theme:"
+            });
+            ui.text_edit_singleline(&mut self.custom_theme_name_input);
+            if ui
+                .button(if is_ko { "💾 테마 저장" } else { "💾 Save Theme" })
+                .clicked()
+            {
+                let name = if self.custom_theme_name_input.trim().is_empty() {
+                    format!("Custom {}", config.custom_themes.len() + 1)
+                } else {
+                    self.custom_theme_name_input.trim().to_string()
+                };
+                let mut saved = config.theme.clone();
+                saved.name = name.clone();
+                config.theme.name = name.clone();
+                config.custom_themes.retain(|t| t.name != name);
+                config.custom_themes.push(saved);
+                self.status_message = format!("Saved theme '{}'", name);
+                changed = true;
+            }
+        });
+
+        changed
+    }
+
+    fn render_layout_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        layout: &mut LayoutConfig,
+        is_ko: bool,
+    ) -> bool {
+        let mut changed = false;
+
+        ui.heading(if is_ko {
+            "탐색기 패널 분할 방식 (Commander Pane Mode)"
+        } else {
+            "Commander Pane Orientation"
+        });
+        ui.horizontal_wrapped(|ui| {
+            changed |= ui
+                .radio_value(
+                    &mut layout.pane_orientation,
+                    PaneOrientation::HorizontalDual,
+                    if is_ko {
+                        "◫ 좌/우 2분할 (기본 Commander)"
+                    } else {
+                        "◫ Left/Right Dual Pane"
+                    },
+                )
+                .changed();
+            changed |= ui
+                .radio_value(
+                    &mut layout.pane_orientation,
+                    PaneOrientation::VerticalDual,
+                    if is_ko {
+                        "⬒ 상/하 2분할"
+                    } else {
+                        "⬒ Top/Bottom Dual Pane"
+                    },
+                )
+                .changed();
+            changed |= ui
+                .radio_value(
+                    &mut layout.pane_orientation,
+                    PaneOrientation::SinglePane,
+                    if is_ko {
+                        "⬜ 단일 패널 (Single)"
+                    } else {
+                        "⬜ Single Pane"
+                    },
+                )
+                .changed();
+            changed |= ui
+                .radio_value(
+                    &mut layout.pane_orientation,
+                    PaneOrientation::TriplePane,
+                    if is_ko {
+                        "⫼ 3분할 패널 (Triple Commander)"
+                    } else {
+                        "⫼ Triple Pane"
+                    },
+                )
+                .changed();
+        });
+
+        ui.separator();
+        ui.heading(if is_ko {
+            "AI 에이전트 프롬프트 영역 및 내장 터미널(TTY) 위치"
+        } else {
+            "AI Agent Sidebar & Built-in TTY Dock Position"
+        });
+
+        egui::Grid::new("dock_positions_grid")
+            .num_columns(2)
+            .spacing([16.0, 10.0])
+            .show(ui, |ui| {
+                ui.label(if is_ko {
+                    "AI 에이전트 프롬프트 위치:"
+                } else {
+                    "AI Prompt Panel Position:"
+                });
+                ui.horizontal(|ui| {
+                    changed |= ui
+                        .selectable_value(
+                            &mut layout.ai_sidebar_position,
+                            DockPosition::Right,
+                            if is_ko { "우측 도킹" } else { "Right Dock" },
+                        )
+                        .changed();
+                    changed |= ui
+                        .selectable_value(
+                            &mut layout.ai_sidebar_position,
+                            DockPosition::Left,
+                            if is_ko { "좌측 도킹" } else { "Left Dock" },
+                        )
+                        .changed();
+                    changed |= ui
+                        .selectable_value(
+                            &mut layout.ai_sidebar_position,
+                            DockPosition::Floating,
+                            if is_ko { "독립 창" } else { "Floating" },
+                        )
+                        .changed();
+                    changed |= ui
+                        .selectable_value(
+                            &mut layout.ai_sidebar_position,
+                            DockPosition::Hidden,
+                            if is_ko { "숨김" } else { "Hidden" },
+                        )
+                        .changed();
+                });
+                ui.end_row();
+
+                ui.label(if is_ko {
+                    "내장 TTY 터미널 위치:"
+                } else {
+                    "Built-in TTY Terminal Position:"
+                });
+                ui.horizontal(|ui| {
+                    changed |= ui
+                        .selectable_value(
+                            &mut layout.tty_position,
+                            DockPosition::Bottom,
+                            if is_ko { "하단 도킹" } else { "Bottom Dock" },
+                        )
+                        .changed();
+                    changed |= ui
+                        .selectable_value(
+                            &mut layout.tty_position,
+                            DockPosition::Top,
+                            if is_ko { "상단 도킹" } else { "Top Dock" },
+                        )
+                        .changed();
+                    changed |= ui
+                        .selectable_value(
+                            &mut layout.tty_position,
+                            DockPosition::Floating,
+                            if is_ko { "독립 창" } else { "Floating" },
+                        )
+                        .changed();
+                    changed |= ui
+                        .selectable_value(
+                            &mut layout.tty_position,
+                            DockPosition::Hidden,
+                            if is_ko { "숨김" } else { "Hidden" },
+                        )
+                        .changed();
+                });
+                ui.end_row();
+
+                ui.label(if is_ko { "AI 사이드바 너비" } else { "AI Sidebar Width" });
+                changed |= ui
+                    .add(egui::Slider::new(&mut layout.ai_sidebar_width, 260.0..=620.0))
+                    .changed();
+                ui.end_row();
+
+                ui.label(if is_ko { "내장 터미널 높이" } else { "TTY Dock Height" });
+                changed |= ui
+                    .add(egui::Slider::new(&mut layout.tty_height, 120.0..=500.0))
+                    .changed();
+                ui.end_row();
+            });
+
+        ui.separator();
+        ui.heading(if is_ko {
+            "UI 구성 요소 및 컬럼 표시 설정"
+        } else {
+            "UI Chrome & File List Columns"
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            changed |= ui
+                .checkbox(
+                    &mut layout.show_toolbar,
+                    if is_ko { "상단 툴바 표시" } else { "Show Toolbar" },
+                )
+                .changed();
+            changed |= ui
+                .checkbox(
+                    &mut layout.show_drive_bar,
+                    if is_ko { "드라이브 바 표시" } else { "Show Drive Bar" },
+                )
+                .changed();
+            changed |= ui
+                .checkbox(
+                    &mut layout.show_breadcrumbs,
+                    if is_ko { "경로 탐색 바 표시" } else { "Show Breadcrumbs" },
+                )
+                .changed();
+            changed |= ui
+                .checkbox(
+                    &mut layout.show_function_key_bar,
+                    if is_ko {
+                        "하단 기능키 바 (F3~F8) 표시"
+                    } else {
+                        "Show Function Key Bar (F3-F8)"
+                    },
+                )
+                .changed();
+            changed |= ui
+                .checkbox(
+                    &mut layout.show_status_bar,
+                    if is_ko { "상태 표시줄" } else { "Show Status Bar" },
+                )
+                .changed();
+            changed |= ui
+                .checkbox(
+                    &mut layout.show_hidden_files,
+                    if is_ko { "숨김 파일 표시" } else { "Show Hidden Files" },
+                )
+                .changed();
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            changed |= ui
+                .checkbox(
+                    &mut layout.show_ext_column,
+                    if is_ko { "확장자 컬럼" } else { "Extension Column" },
+                )
+                .changed();
+            changed |= ui
+                .checkbox(
+                    &mut layout.show_category_column,
+                    if is_ko { "종류 컬럼" } else { "Category Column" },
+                )
+                .changed();
+            changed |= ui
+                .checkbox(
+                    &mut layout.show_size_column,
+                    if is_ko { "크기 컬럼" } else { "Size Column" },
+                )
+                .changed();
+            changed |= ui
+                .checkbox(
+                    &mut layout.show_date_column,
+                    if is_ko { "수정일 컬럼" } else { "Modified Date Column" },
+                )
+                .changed();
+        });
+
+        changed
+    }
+
+    fn render_json_tab(&mut self, ui: &mut egui::Ui, config: &mut AppConfig, is_ko: bool) -> bool {
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            if ui
+                .button(if is_ko {
+                    "현재 테마 JSON 새로고침"
+                } else {
+                    "Refresh Current Theme JSON"
+                })
+                .clicked()
+            {
+                self.json_buffer = serde_json::to_string_pretty(&config.theme).unwrap_or_default();
+            }
+            if ui
+                .button(if is_ko {
+                    "JSON에서 테마 적용"
+                } else {
+                    "Apply Theme from JSON"
+                })
+                .clicked()
+            {
+                match serde_json::from_str::<ThemeColors>(&self.json_buffer) {
+                    Ok(parsed) => {
+                        config.theme = parsed;
+                        self.status_message = if is_ko {
+                            "JSON 테마가 성공적으로 적용되었습니다.".to_string()
+                        } else {
+                            "Theme applied from JSON successfully.".to_string()
+                        };
+                        changed = true;
+                    }
+                    Err(e) => {
+                        self.status_message = format!("JSON Error: {}", e);
+                    }
+                }
+            }
+        });
+        ui.add(
+            egui::TextEdit::multiline(&mut self.json_buffer)
+                .code_editor()
+                .desired_rows(16)
+                .desired_width(f32::INFINITY),
+        );
+        changed
+    }
+}
