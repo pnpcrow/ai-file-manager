@@ -1,4 +1,6 @@
+use ai_file_manager::app::AiCommanderApp;
 use eframe::egui;
+use std::path::PathBuf;
 
 pub fn configure_system_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
@@ -36,17 +38,23 @@ pub fn configure_system_fonts(ctx: &egui::Context) {
 }
 
 fn main() -> eframe::Result<()> {
+    let initial_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1480.0, 920.0])
-            .with_min_inner_size([960.0, 620.0])
-            .with_title("AI Commander File Manager"),
+            .with_inner_size([1560.0, 940.0])
+            .with_min_inner_size([980.0, 640.0])
+            .with_title("AI Commander File Manager — Dual-Pane + TTY + Needle3 & AI Agent"),
         ..Default::default()
     };
 
-    eframe::run_simple_native("AI Commander File Manager", options, move |ctx, _frame| {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("AI Commander File Manager Initializing...");
-        });
-    })
+    eframe::run_native(
+        "AI Commander File Manager",
+        options,
+        Box::new(move |cc| {
+            configure_system_fonts(&cc.egui_ctx);
+            egui_extras::install_image_loaders(&cc.egui_ctx);
+            Ok(Box::new(AiCommanderApp::new(initial_dir)))
+        }),
+    )
 }
