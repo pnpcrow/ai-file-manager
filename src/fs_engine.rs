@@ -146,32 +146,25 @@ impl FileCategory {
 
 pub fn render_file_icon_badge(ui: &mut egui::Ui, category: FileCategory, scale: f32) {
     let color = category.badge_color();
-    let w = (26.0 * scale).clamp(20.0, 42.0);
-    let h = (20.0 * scale).clamp(16.0, 34.0);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
+    let w = (22.0 * scale).clamp(18.0, 36.0);
+    let h = (20.0 * scale).clamp(16.0, 32.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
+    let _ = resp.on_hover_text(category.label(true));
     if !ui.is_rect_visible(rect) {
         return;
     }
 
     let painter = ui.painter();
-    let rounding = egui::Rounding::same(5.5 * scale.clamp(0.8, 1.4));
-    // Material 3 Tonal Container fill + soft outline
+    let rounding = egui::Rounding::same(4.5 * scale.clamp(0.8, 1.4));
+    // Subtle soft tint without any border box
     painter.rect_filled(
         rect,
         rounding,
-        egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 38),
-    );
-    painter.rect_stroke(
-        rect,
-        rounding,
-        egui::Stroke::new(
-            0.9_f32,
-            egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 120),
-        ),
+        egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 24),
     );
 
     let c = rect.center();
-    let stroke = egui::Stroke::new(1.4_f32 * scale.clamp(0.85, 1.3), color);
+    let stroke = egui::Stroke::new(1.45_f32 * scale.clamp(0.85, 1.3), color);
 
     match category {
         FileCategory::ParentDir => {

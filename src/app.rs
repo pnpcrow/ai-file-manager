@@ -1,6 +1,9 @@
 use crate::ai_agent::LargeAiAgent;
 use crate::ai_needle3::Needle3Engine;
-use crate::config::{AppConfig, DockPosition, Language, PaneOrientation};
+use crate::config::{
+    AppConfig, BuiltInMenuSection, CustomMenuCommandType, DockPosition, Language, PaneOrientation,
+    ToolbarActionKind,
+};
 use crate::fs_engine::{
     combine_file_parts, compare_directories, compare_two_files, compute_checksums,
     copy_path_recursive, create_directory, create_empty_or_text_file, delete_path, format_bytes,
@@ -14,6 +17,7 @@ use crate::preview::QuickLookPreview;
 use crate::tabs_windows::WindowManager;
 use crate::theme::{ThemeEngine, ThemeLayoutEditorState};
 use crate::tty::TtyManager;
+use crate::ui_icons::{explorer_action_button, VectorIcon};
 use eframe::egui;
 use std::path::PathBuf;
 
@@ -338,13 +342,277 @@ impl AiCommanderApp {
         self.preview.sync_with_selection(ctx, current_sel.as_ref());
     }
 
+    fn execute_toolbar_action(
+        &mut self,
+        action: ToolbarActionKind,
+        ctx: &egui::Context,
+        win_idx: usize,
+    ) {
+        let is_ko = self.config.language == Language::Korean;
+        let show_hidden = self.config.layout.show_hidden_files;
+
+        match action {
+            ToolbarActionKind::NewFolder => {
+                self.modal = ModalDialog::CreateFolder {
+                    parent_dir: self.active_dir(win_idx),
+                    folder_name: "New_Folder".to_string(),
+                };
+            }
+            ToolbarActionKind::NewFile => {
+                self.modal = ModalDialog::CreateFile {
+                    parent_dir: self.active_dir(win_idx),
+                    file_name: "notes.txt".to_string(),
+                    initial_content: String::new(),
+                };
+            }
+            ToolbarActionKind::Copy => {
+                self.perform_copy_or_move(win_idx, false);
+            }
+            ToolbarActionKind::Move => {
+                self.perform_copy_or_move(win_idx, true);
+            }
+            ToolbarActionKind::Delete => {
+                if let Some(win) = self.window_mgr.windows.get(win_idx) {
+                    let targets = win.active_pane().active_tab().actionable_paths();
+                    if !targets.is_empty() {
+                        self.modal = ModalDialog::ConfirmDelete { targets };
+                    }
+                }
+            }
+            ToolbarActionKind::QuickPreview => {
+                let sel = self.selected_entry(win_idx);
+                self.preview.toggle(ctx, sel.as_ref());
+            }
+            ToolbarActionKind::SearchFiles => {
+                self.modal = ModalDialog::FileSearchModal {
+                    root_dir: self.active_dir(win_idx),
+                    name_query: String::new(),
+                    content_query: String::new(),
+                    use_regex: false,
+                    results: Vec::new(),
+                };
+            }
+            ToolbarActionKind::PackZip => {
+                let paths = self.window_mgr.windows[win_idx]
+                    .active_pane()
+                    .active_tab()
+                    .actionable_paths();
+                if !paths.is_empty() {
+                    let out_zip = self.active_dir(win_idx).join("archive.zip");
+                    if let Ok(cnt) = pack_to_zip(&paths, &out_zip) {
+                        self.status_text =
+                            format!("Packed {} files into {}", cnt, out_zip.display());
+                        self.window_mgr.refresh_all_windows(show_hidden);
+                    }
+                }
+            }
+            ToolbarActionKind::DirectorySync => {
+                let left_dir = self.window_mgr.windows[win_idx].panes[0]
+                    .active_tab()
+                    .current_dir
+                    .clone();
+                let right_dir = self.window_mgr.windows[win_idx].panes[1]
+                    .active_tab()
+                    .current_dir
+                    .clone();
+                if let Ok(entries) = compare_directories(&left_dir, &right_dir) {
+                    self.modal = ModalDialog::DirectorySyncView {
+                        left_dir,
+                        right_dir,
+                        entries,
+                    };
+                }
+            }
+            ToolbarActionKind::FileCompare => {
+                let l_sel = self.window_mgr.windows[win_idx].panes[0]
+                    .active_tab()
+                    .selected_entry()
+                    .cloned();
+                let r_sel = self.window_mgr.windows[win_idx].panes[1]
+                    .active_tab()
+                    .selected_entry()
+                    .cloned();
+                if let (Some(l), Some(r)) = (l_sel, r_sel) {
+                    if let Ok(result) = compare_two_files(&l.path, &r.path) {
+                        self.modal = ModalDialog::FileCompareView { result };
+                    }
+                }
+            }
+            ToolbarActionKind::Checksum => {
+                let paths = self.window_mgr.windows[win_idx]
+                    .active_pane()
+                    .active_tab()
+                    .actionable_paths();
+                let items: Vec<FileChecksumInfo> = paths
+                    .iter()
+                    .filter_map(|p| compute_checksums(p).ok())
+                    .collect();
+                if !items.is_empty() {
+                    self.modal = ModalDialog::ChecksumsView { items };
+                }
+            }
+            ToolbarActionKind::AiOrganize => {
+                let dir = self.active_dir(win_idx);
+                let entries = self.window_mgr.windows[win_idx]
+                    .active_pane()
+                    .active_tab()
+                    .entries
+                    .clone();
+                self.needle3.generate_organize_plan(&dir, &entries, is_ko);
+                self.needle3.open_modal = true;
+                self.needle3.active_tab = 0;
+            }
+            ToolbarActionKind::AiRename => {
+                let entries = self.window_mgr.windows[win_idx]
+                    .active_pane()
+                    .active_tab()
+                    .entries
+                    .clone();
+                self.needle3.generate_rename_plan(&entries, is_ko);
+                self.needle3.open_modal = true;
+                self.needle3.active_tab = 1;
+            }
+            ToolbarActionKind::AiConflict => {
+                self.needle3.open_modal = true;
+                self.needle3.active_tab = 2;
+            }
+            ToolbarActionKind::AiModelHub => {
+                self.needle3.open_modal = true;
+                self.needle3.active_tab = 3;
+            }
+            ToolbarActionKind::AiSidebarToggle => {
+                self.config.layout.ai_sidebar_position = match self.config.layout.ai_sidebar_position
+                {
+                    DockPosition::Hidden => DockPosition::Right,
+                    _ => DockPosition::Hidden,
+                };
+                let _ = self.config.save();
+            }
+            ToolbarActionKind::OpenTerminal => {
+                let dir = self.active_dir(win_idx);
+                self.tty_mgr.active_session_mut().set_cwd(&dir);
+                self.config.layout.tty_position = match self.config.layout.tty_position {
+                    DockPosition::Hidden => DockPosition::Bottom,
+                    _ => DockPosition::Hidden,
+                };
+                let _ = self.config.save();
+            }
+            ToolbarActionKind::PaneModeToggle => {
+                self.config.layout.pane_orientation = match self.config.layout.pane_orientation {
+                    PaneOrientation::SinglePane => PaneOrientation::HorizontalDual,
+                    _ => PaneOrientation::SinglePane,
+                };
+                let _ = self.config.save();
+            }
+            ToolbarActionKind::NewWindow => {
+                let l = self.active_dir(win_idx);
+                let r = self.target_dir(win_idx);
+                self.window_mgr.spawn_window(l, r, show_hidden);
+            }
+        }
+    }
+
+    fn execute_custom_command(
+        &mut self,
+        cmd: &CustomMenuCommandType,
+        ctx: &egui::Context,
+        win_idx: usize,
+    ) {
+        let show_hidden = self.config.layout.show_hidden_files;
+        match cmd {
+            CustomMenuCommandType::BuiltInAction(act) => {
+                self.execute_toolbar_action(*act, ctx, win_idx);
+            }
+            CustomMenuCommandType::NavigateToPath(path_str) => {
+                let target = PathBuf::from(path_str);
+                if target.exists() {
+                    self.window_mgr.windows[win_idx]
+                        .active_pane_mut()
+                        .active_tab_mut()
+                        .navigate_to(target, show_hidden);
+                }
+            }
+            CustomMenuCommandType::ShellCommand(shell_cmd) => {
+                let dir = self.active_dir(win_idx);
+                self.tty_mgr.active_session_mut().set_cwd(&dir);
+                self.tty_mgr.active_session_mut().execute_command(shell_cmd);
+                if self.config.layout.tty_position == DockPosition::Hidden {
+                    self.config.layout.tty_position = DockPosition::Bottom;
+                }
+            }
+        }
+    }
+
+    fn icon_for_toolbar_action(
+        &self,
+        action: ToolbarActionKind,
+    ) -> (VectorIcon, Option<egui::Color32>, bool) {
+        let accent = ThemeEngine::to_color32(self.config.theme.accent);
+        let success = ThemeEngine::to_color32(self.config.theme.success);
+        let warning = ThemeEngine::to_color32(self.config.theme.warning);
+        let danger = ThemeEngine::to_color32(self.config.theme.danger);
+
+        match action {
+            ToolbarActionKind::NewFolder => (VectorIcon::NewFolder, Some(warning), false),
+            ToolbarActionKind::NewFile => (VectorIcon::NewFile, None, false),
+            ToolbarActionKind::Copy => (VectorIcon::Copy, None, false),
+            ToolbarActionKind::Move => (VectorIcon::Move, None, false),
+            ToolbarActionKind::Delete => (VectorIcon::Delete, Some(danger), false),
+            ToolbarActionKind::QuickPreview => (
+                VectorIcon::PreviewEye,
+                Some(accent),
+                self.preview.open,
+            ),
+            ToolbarActionKind::SearchFiles => (VectorIcon::Search, None, false),
+            ToolbarActionKind::PackZip => (VectorIcon::ArchiveZip, Some(warning), false),
+            ToolbarActionKind::DirectorySync => (VectorIcon::SyncDirs, Some(accent), false),
+            ToolbarActionKind::FileCompare => (VectorIcon::CompareDiff, None, false),
+            ToolbarActionKind::Checksum => (VectorIcon::ChecksumHash, None, false),
+            ToolbarActionKind::AiOrganize => (VectorIcon::AiOrganize, Some(success), false),
+            ToolbarActionKind::AiRename => (VectorIcon::AiRename, Some(accent), false),
+            ToolbarActionKind::AiConflict => (
+                VectorIcon::AiConflict,
+                Some(warning),
+                !self.needle3.pending_conflicts.is_empty(),
+            ),
+            ToolbarActionKind::AiModelHub => (VectorIcon::AiModelHub, Some(success), false),
+            ToolbarActionKind::AiSidebarToggle => (
+                VectorIcon::AiSidebar,
+                Some(accent),
+                self.config.layout.ai_sidebar_position != DockPosition::Hidden,
+            ),
+            ToolbarActionKind::OpenTerminal => (
+                VectorIcon::Terminal,
+                None,
+                self.config.layout.tty_position != DockPosition::Hidden,
+            ),
+            ToolbarActionKind::PaneModeToggle => {
+                let is_dual = self.config.layout.pane_orientation != PaneOrientation::SinglePane;
+                (
+                    if is_dual {
+                        VectorIcon::DualPane
+                    } else {
+                        VectorIcon::SinglePane
+                    },
+                    None,
+                    is_dual,
+                )
+            }
+            ToolbarActionKind::NewWindow => (VectorIcon::NewWindow, None, false),
+        }
+    }
+
     fn render_top_menu_and_toolbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, win_idx: usize) {
         let i18n = I18n::new(self.config.language);
         let is_ko = self.config.language == Language::Korean;
         let show_hidden = self.config.layout.show_hidden_files;
+        let sections_snapshot = self.config.menubar.sections.clone();
+        let custom_entries_snapshot = self.config.menubar.custom_entries.clone();
+        let mut pending_builtin_action: Option<ToolbarActionKind> = None;
+        let mut pending_custom_cmd: Option<CustomMenuCommandType> = None;
 
         egui::menu::bar(ui, |ui| {
-            crate::icon::draw_material_app_logo(ui, 22.0);
+            crate::icon::draw_material_app_logo(ui, 20.0);
             ui.add_space(4.0);
             let title_resp = ui.add(
                 egui::Label::new(
@@ -355,366 +623,537 @@ impl AiCommanderApp {
                 .sense(egui::Sense::click_and_drag()),
             );
             ThemeEngine::handle_titlebar_drag(ctx, &title_resp);
-            ui.separator();
+            ui.add_space(6.0);
 
-            // 1. File Menu
-            ui.menu_button(format!("📁 {}", i18n.menu_file()), |ui| {
-                if ui.button(i18n.menu_new_window()).clicked() {
-                    let l = self.active_dir(win_idx);
-                    let r = self.target_dir(win_idx);
-                    self.window_mgr.spawn_window(l, r, show_hidden);
-                    ui.close_menu();
+            // Render user-configured Menu Bar sections in order
+            for sec_item in &sections_snapshot {
+                if !sec_item.visible {
+                    continue;
                 }
-                if ui.button(i18n.menu_new_tab()).clicked() {
-                    let dir = self.active_dir(win_idx);
-                    let p = self.window_mgr.windows[win_idx].active_pane;
-                    self.window_mgr
-                        .create_tab_in_window(win_idx, p, &dir, show_hidden);
-                    ui.close_menu();
+                match sec_item.section {
+                    BuiltInMenuSection::File => {
+                        ui.menu_button(sec_item.section.label(is_ko), |ui| {
+                            ui.set_min_width(210.0);
+                            if ui.button(i18n.menu_new_tab()).clicked() {
+                                let dir = self.active_dir(win_idx);
+                                let p = self.window_mgr.windows[win_idx].active_pane;
+                                self.window_mgr
+                                    .create_tab_in_window(win_idx, p, &dir, show_hidden);
+                                ui.close_menu();
+                            }
+                            if ui.button(i18n.menu_new_window()).clicked() {
+                                pending_builtin_action = Some(ToolbarActionKind::NewWindow);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button(i18n.fn_f7_mkdir()).clicked() {
+                                pending_builtin_action = Some(ToolbarActionKind::NewFolder);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button(if is_ko {
+                                    "새 텍스트 파일 만들기 (Shift+F4)"
+                                } else {
+                                    "New Text File (Shift+F4)"
+                                })
+                                .clicked()
+                            {
+                                pending_builtin_action = Some(ToolbarActionKind::NewFile);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui
+                                .button(if is_ko {
+                                    "새로고침 (F2)"
+                                } else {
+                                    "Refresh All (F2)"
+                                })
+                                .clicked()
+                            {
+                                self.window_mgr.refresh_all_windows(show_hidden);
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                    BuiltInMenuSection::Edit => {
+                        ui.menu_button(sec_item.section.label(is_ko), |ui| {
+                            ui.set_min_width(210.0);
+                            if ui.button(i18n.fn_f5_copy()).clicked() {
+                                pending_builtin_action = Some(ToolbarActionKind::Copy);
+                                ui.close_menu();
+                            }
+                            if ui.button(i18n.fn_f6_move()).clicked() {
+                                pending_builtin_action = Some(ToolbarActionKind::Move);
+                                ui.close_menu();
+                            }
+                            if ui.button(i18n.fn_f8_delete()).clicked() {
+                                pending_builtin_action = Some(ToolbarActionKind::Delete);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui
+                                .button(if is_ko {
+                                    "전체 선택 (Ctrl+A)"
+                                } else {
+                                    "Select All (Ctrl+A)"
+                                })
+                                .clicked()
+                            {
+                                self.window_mgr.windows[win_idx]
+                                    .active_pane_mut()
+                                    .active_tab_mut()
+                                    .select_all_files();
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button(if is_ko {
+                                    "선택 반전 (Num*)"
+                                } else {
+                                    "Invert Selection (Num*)"
+                                })
+                                .clicked()
+                            {
+                                self.window_mgr.windows[win_idx]
+                                    .active_pane_mut()
+                                    .active_tab_mut()
+                                    .invert_selection();
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                    BuiltInMenuSection::View => {
+                        ui.menu_button(sec_item.section.label(is_ko), |ui| {
+                            ui.set_min_width(240.0);
+                            if ui
+                                .button(if is_ko {
+                                    "Quick Look 미리보기 창 (Space)"
+                                } else {
+                                    "Quick Look Preview (Space)"
+                                })
+                                .clicked()
+                            {
+                                pending_builtin_action = Some(ToolbarActionKind::QuickPreview);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            let is_single =
+                                self.config.layout.pane_orientation == PaneOrientation::SinglePane;
+                            if ui
+                                .selectable_label(
+                                    is_single,
+                                    if is_ko {
+                                        "일반 탐색기 모드 (단일 패널)"
+                                    } else {
+                                        "Standard Explorer (Single Pane)"
+                                    },
+                                )
+                                .clicked()
+                            {
+                                self.config.layout.pane_orientation = PaneOrientation::SinglePane;
+                                let _ = self.config.save();
+                                ui.close_menu();
+                            }
+                            if ui
+                                .selectable_label(
+                                    !is_single,
+                                    if is_ko {
+                                        "듀얼 커맨더 모드 (좌/우 2패널)"
+                                    } else {
+                                        "Dual-Pane Commander Mode"
+                                    },
+                                )
+                                .clicked()
+                            {
+                                self.config.layout.pane_orientation =
+                                    PaneOrientation::HorizontalDual;
+                                let _ = self.config.save();
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui
+                                .checkbox(
+                                    &mut self.config.layout.show_button_labels,
+                                    if is_ko {
+                                        "아이콘 옆에 텍스트 라벨 표시"
+                                    } else {
+                                        "Show Button Text Labels"
+                                    },
+                                )
+                                .changed()
+                            {
+                                let _ = self.config.save();
+                            }
+                            if ui
+                                .checkbox(
+                                    &mut self.config.layout.borderless_buttons,
+                                    if is_ko {
+                                        "버튼 테두리 제거 (모던 플랫 스타일)"
+                                    } else {
+                                        "Borderless Flat Buttons"
+                                    },
+                                )
+                                .changed()
+                            {
+                                let _ = self.config.save();
+                            }
+                            ui.separator();
+                            let _ = ui.checkbox(
+                                &mut self.config.layout.show_toolbar,
+                                if is_ko { "빠른 실행 툴바 표시" } else { "Show Action Toolbar" },
+                            );
+                            let _ = ui.checkbox(
+                                &mut self.config.layout.show_drive_bar,
+                                if is_ko { "드라이브/즐겨찾기 바 표시" } else { "Show Drive Bar" },
+                            );
+                            let _ = ui.checkbox(
+                                &mut self.config.layout.show_breadcrumbs,
+                                if is_ko { "경로 브레드크럼 바 표시" } else { "Show Breadcrumbs" },
+                            );
+                            let _ = ui.checkbox(
+                                &mut self.config.layout.show_function_key_bar,
+                                if is_ko {
+                                    "하단 기능키 바 (F3~F8) 표시"
+                                } else {
+                                    "Show Bottom Function Bar (F3-F8)"
+                                },
+                            );
+                            if ui
+                                .checkbox(
+                                    &mut self.config.layout.show_hidden_files,
+                                    if is_ko { "숨김 파일 표시" } else { "Show Hidden Files" },
+                                )
+                                .changed()
+                            {
+                                let sh = self.config.layout.show_hidden_files;
+                                self.window_mgr.refresh_all_windows(sh);
+                                let _ = self.config.save();
+                            }
+                            ui.separator();
+                            if ui
+                                .button(if is_ko {
+                                    "메뉴바 및 툴바 구성 편집..."
+                                } else {
+                                    "Customize Menu Bar & Toolbar..."
+                                })
+                                .clicked()
+                            {
+                                self.theme_editor.open = true;
+                                self.theme_editor.active_tab = 2;
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                    BuiltInMenuSection::Tools => {
+                        ui.menu_button(sec_item.section.label(is_ko), |ui| {
+                            ui.set_min_width(230.0);
+                            if ui
+                                .button(if is_ko {
+                                    "파일 및 본문 검색 (Alt+F7)"
+                                } else {
+                                    "Find Files & Content (Alt+F7)"
+                                })
+                                .clicked()
+                            {
+                                pending_builtin_action = Some(ToolbarActionKind::SearchFiles);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button(if is_ko {
+                                    "좌/우 폴더 비교 및 동기화"
+                                } else {
+                                    "Compare & Sync Directories"
+                                })
+                                .clicked()
+                            {
+                                pending_builtin_action = Some(ToolbarActionKind::DirectorySync);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button(if is_ko {
+                                    "좌/우 파일 상세 비교 (SHA-256 & Diff)"
+                                } else {
+                                    "Compare Left & Right File (Diff)"
+                                })
+                                .clicked()
+                            {
+                                pending_builtin_action = Some(ToolbarActionKind::FileCompare);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button(if is_ko {
+                                    "SHA-256 / MD5 체크섬 계산"
+                                } else {
+                                    "Calculate SHA-256 / MD5 Checksums"
+                                })
+                                .clicked()
+                            {
+                                pending_builtin_action = Some(ToolbarActionKind::Checksum);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui
+                                .button(if is_ko {
+                                    "선택 항목 ZIP 압축 (Alt+F5)"
+                                } else {
+                                    "Pack Selected to ZIP (Alt+F5)"
+                                })
+                                .clicked()
+                            {
+                                pending_builtin_action = Some(ToolbarActionKind::PackZip);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button(if is_ko {
+                                    "현재 폴더에서 내장 터미널 열기"
+                                } else {
+                                    "Open Built-in Terminal Here"
+                                })
+                                .clicked()
+                            {
+                                pending_builtin_action = Some(ToolbarActionKind::OpenTerminal);
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                    BuiltInMenuSection::AiAgents => {
+                        ui.menu_button(sec_item.section.label(is_ko), |ui| {
+                            ui.set_min_width(250.0);
+                            ui.small(if is_ko {
+                                "Needle3 내장 초고속 의사결정 AI"
+                            } else {
+                                "Needle3 Embedded Fast Decision AI"
+                            });
+                            if ui.button(i18n.needle3_auto_organize()).clicked() {
+                                pending_builtin_action = Some(ToolbarActionKind::AiOrganize);
+                                ui.close_menu();
+                            }
+                            if ui.button(i18n.needle3_smart_rename()).clicked() {
+                                pending_builtin_action = Some(ToolbarActionKind::AiRename);
+                                ui.close_menu();
+                            }
+                            if ui.button(i18n.needle3_conflict_resolver()).clicked() {
+                                pending_builtin_action = Some(ToolbarActionKind::AiConflict);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button(if is_ko {
+                                    "내장 AI 런타임 & 경량 모델 허브 (Model Hub)"
+                                } else {
+                                    "Embedded AI Runtime & Model Hub"
+                                })
+                                .clicked()
+                            {
+                                pending_builtin_action = Some(ToolbarActionKind::AiModelHub);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            ui.small(if is_ko {
+                                "대형 AI 에이전트 & 스크립트 보안 게이트"
+                            } else {
+                                "Large AI Agent & Script Security Gate"
+                            });
+                            if ui
+                                .button(if is_ko {
+                                    "AI 프롬프트 사이드바 표시/숨기기"
+                                } else {
+                                    "Toggle Large AI Prompt Sidebar"
+                                })
+                                .clicked()
+                            {
+                                pending_builtin_action = Some(ToolbarActionKind::AiSidebarToggle);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button(if is_ko {
+                                    "로컬 LLM (Ollama) / 클라우드 API 설정..."
+                                } else {
+                                    "Configure Local LLM & Cloud AI API..."
+                                })
+                                .clicked()
+                            {
+                                if self.config.layout.ai_sidebar_position == DockPosition::Hidden {
+                                    self.config.layout.ai_sidebar_position = DockPosition::Right;
+                                }
+                                self.large_ai.show_settings_panel = true;
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                    BuiltInMenuSection::Bookmarks => {
+                        ui.menu_button(sec_item.section.label(is_ko), |ui| {
+                            ui.set_min_width(210.0);
+                            let cur_dir = self.active_dir(win_idx);
+                            let already = self.config.bookmarks.contains(&cur_dir);
+                            if ui
+                                .button(if already {
+                                    if is_ko {
+                                        "현재 폴더 즐겨찾기 해제"
+                                    } else {
+                                        "Remove Current Folder Bookmark"
+                                    }
+                                } else if is_ko {
+                                    "+ 현재 폴더 즐겨찾기 추가"
+                                } else {
+                                    "+ Bookmark Current Folder"
+                                })
+                                .clicked()
+                            {
+                                if already {
+                                    self.config.bookmarks.retain(|p| p != &cur_dir);
+                                } else {
+                                    self.config.bookmarks.push(cur_dir);
+                                }
+                                let _ = self.config.save();
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            for bm in self.config.bookmarks.clone() {
+                                let label = bm.to_string_lossy().to_string();
+                                if ui.button(label).clicked() {
+                                    self.window_mgr.windows[win_idx]
+                                        .active_pane_mut()
+                                        .active_tab_mut()
+                                        .navigate_to(bm, show_hidden);
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    }
+                    BuiltInMenuSection::Terminal => {
+                        ui.menu_button(sec_item.section.label(is_ko), |ui| {
+                            ui.set_min_width(210.0);
+                            if ui.button(i18n.tty_new_in_current_dir()).clicked() {
+                                let dir = self.active_dir(win_idx);
+                                self.tty_mgr.open_new_session_in_dir(dir);
+                                if self.config.layout.tty_position == DockPosition::Hidden {
+                                    self.config.layout.tty_position = DockPosition::Bottom;
+                                }
+                                ui.close_menu();
+                            }
+                            if ui.button(i18n.tty_sync_dir()).clicked() {
+                                let dir = self.active_dir(win_idx);
+                                self.tty_mgr.active_session_mut().set_cwd(&dir);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button(if is_ko {
+                                    "내장 터미널 표시/숨기기 토글"
+                                } else {
+                                    "Toggle Built-in TTY Dock"
+                                })
+                                .clicked()
+                            {
+                                pending_builtin_action = Some(ToolbarActionKind::OpenTerminal);
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                    BuiltInMenuSection::Settings => {
+                        ui.menu_button(sec_item.section.label(is_ko), |ui| {
+                            ui.set_min_width(230.0);
+                            if ui
+                                .button(if is_ko {
+                                    "메뉴바 및 툴바 구성 편집..."
+                                } else {
+                                    "Customize Menu Bar & Toolbar..."
+                                })
+                                .clicked()
+                            {
+                                self.theme_editor.open = true;
+                                self.theme_editor.active_tab = 2;
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button(if is_ko {
+                                    "테마 및 레이아웃 스튜디오..."
+                                } else {
+                                    "Theme & Layout Studio..."
+                                })
+                                .clicked()
+                            {
+                                self.theme_editor.open = true;
+                                self.theme_editor.active_tab = 0;
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            ui.menu_button(
+                                if is_ko { "테마 프리셋 변경" } else { "Theme Presets" },
+                                |ui| {
+                                    for preset in crate::config::ThemeColors::presets() {
+                                        if ui
+                                            .selectable_label(
+                                                self.config.theme.name == preset.name,
+                                                &preset.name,
+                                            )
+                                            .clicked()
+                                        {
+                                            self.config.theme = preset;
+                                            ThemeEngine::apply_theme(ctx, &self.config.theme);
+                                            let _ = self.config.save();
+                                            ui.close_menu();
+                                        }
+                                    }
+                                },
+                            );
+                            ui.menu_button(i18n.menu_language(), |ui| {
+                                for &lang in Language::all() {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.config.language,
+                                            lang,
+                                            lang.display_name(),
+                                        )
+                                        .clicked()
+                                    {
+                                        let _ = self.config.save();
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                        });
+                    }
                 }
-                ui.separator();
-                if ui
-                    .button(if is_ko {
-                        "📄 새 텍스트 파일 만들기 (Shift+F4)"
-                    } else {
-                        "📄 New Text File (Shift+F4)"
-                    })
-                    .clicked()
-                {
-                    self.modal = ModalDialog::CreateFile {
-                        parent_dir: self.active_dir(win_idx),
-                        file_name: "notes.txt".to_string(),
-                        initial_content: String::new(),
-                    };
-                    ui.close_menu();
-                }
-                if ui.button(i18n.fn_f7_mkdir()).clicked() {
-                    self.modal = ModalDialog::CreateFolder {
-                        parent_dir: self.active_dir(win_idx),
-                        folder_name: "New_Folder".to_string(),
-                    };
-                    ui.close_menu();
-                }
-                ui.separator();
-                if ui
-                    .button(if is_ko {
-                        "🔄 전체 새로고침 (F2)"
-                    } else {
-                        "🔄 Refresh All (F2)"
-                    })
-                    .clicked()
-                {
-                    self.window_mgr.refresh_all_windows(show_hidden);
-                    ui.close_menu();
-                }
-            });
+            }
 
-            // 2. Commander Tools Menu
-            ui.menu_button(format!("🛠 {}", i18n.menu_commander()), |ui| {
-                if ui
-                    .button(if is_ko {
-                        "🔍 파일 및 본문 검색 (Alt+F7)"
-                    } else {
-                        "🔍 Find Files & Content (Alt+F7)"
-                    })
-                    .clicked()
-                {
-                    self.modal = ModalDialog::FileSearchModal {
-                        root_dir: self.active_dir(win_idx),
-                        name_query: String::new(),
-                        content_query: String::new(),
-                        use_regex: false,
-                        results: Vec::new(),
-                    };
-                    ui.close_menu();
+            // Render user-created Custom Menu Bar items directly on the menu bar
+            for custom in &custom_entries_snapshot {
+                if !custom.show_in_menubar {
+                    continue;
                 }
                 if ui
-                    .button(if is_ko {
-                        "🔄 좌/우 폴더 비교 및 동기화 (Directory Sync)"
-                    } else {
-                        "🔄 Compare & Sync Left/Right Directories"
-                    })
+                    .button(&custom.label)
+                    .on_hover_text(&custom.tooltip)
                     .clicked()
                 {
-                    let left_dir = self.window_mgr.windows[win_idx].panes[0]
-                        .active_tab()
-                        .current_dir
-                        .clone();
-                    let right_dir = self.window_mgr.windows[win_idx].panes[1]
-                        .active_tab()
-                        .current_dir
-                        .clone();
-                    if let Ok(entries) = compare_directories(&left_dir, &right_dir) {
-                        self.modal = ModalDialog::DirectorySyncView {
-                            left_dir,
-                            right_dir,
-                            entries,
-                        };
-                    }
-                    ui.close_menu();
+                    pending_custom_cmd = Some(custom.command.clone());
                 }
-                if ui
-                    .button(if is_ko {
-                        "⚖ 좌/우 선택된 두 파일 상세 비교 (SHA-256 & Diff)"
-                    } else {
-                        "⚖ Compare Selected Left & Right File (Diff)"
-                    })
-                    .clicked()
-                {
-                    let l_sel = self.window_mgr.windows[win_idx].panes[0]
-                        .active_tab()
-                        .selected_entry()
-                        .cloned();
-                    let r_sel = self.window_mgr.windows[win_idx].panes[1]
-                        .active_tab()
-                        .selected_entry()
-                        .cloned();
-                    if let (Some(l), Some(r)) = (l_sel, r_sel) {
-                        if let Ok(result) = compare_two_files(&l.path, &r.path) {
-                            self.modal = ModalDialog::FileCompareView { result };
-                        }
-                    }
-                    ui.close_menu();
-                }
-                if ui
-                    .button(if is_ko {
-                        "🔢 SHA-256 / MD5 체크섬 계산"
-                    } else {
-                        "🔢 Calculate SHA-256 / MD5 Checksums"
-                    })
-                    .clicked()
-                {
-                    let paths = self.window_mgr.windows[win_idx]
-                        .active_pane()
-                        .active_tab()
-                        .actionable_paths();
-                    let items: Vec<FileChecksumInfo> = paths
-                        .iter()
-                        .filter_map(|p| compute_checksums(p).ok())
-                        .collect();
-                    if !items.is_empty() {
-                        self.modal = ModalDialog::ChecksumsView { items };
-                    }
-                    ui.close_menu();
-                }
-                ui.separator();
-                if ui
-                    .button(if is_ko {
-                        "📦 선택 항목 ZIP 압축 (Alt+F5)"
-                    } else {
-                        "📦 Pack Selected to ZIP (Alt+F5)"
-                    })
-                    .clicked()
-                {
-                    let paths = self.window_mgr.windows[win_idx]
-                        .active_pane()
-                        .active_tab()
-                        .actionable_paths();
-                    if !paths.is_empty() {
-                        let out_zip = self.active_dir(win_idx).join("archive.zip");
-                        if let Ok(cnt) = pack_to_zip(&paths, &out_zip) {
-                            self.status_text = format!("Packed {} files into {}", cnt, out_zip.display());
-                            self.window_mgr.refresh_all_windows(show_hidden);
-                        }
-                    }
-                    ui.close_menu();
-                }
-                if ui
-                    .button(if is_ko {
-                        "✅ 전체 선택 (Ctrl+A / Num+)"
-                    } else {
-                        "✅ Select All (Ctrl+A)"
-                    })
-                    .clicked()
-                {
-                    self.window_mgr.windows[win_idx]
-                        .active_pane_mut()
-                        .active_tab_mut()
-                        .select_all_files();
-                    ui.close_menu();
-                }
-                if ui
-                    .button(if is_ko {
-                        "🔀 선택 반전 (Num*)"
-                    } else {
-                        "🔀 Invert Selection (Num*)"
-                    })
-                    .clicked()
-                {
-                    self.window_mgr.windows[win_idx]
-                        .active_pane_mut()
-                        .active_tab_mut()
-                        .invert_selection();
-                    ui.close_menu();
-                }
-            });
+            }
 
-            // 3. AI Agents Menu (Tier 1 Needle3 + Tier 2 Large LLM)
-            ui.menu_button(format!("🧠 {}", i18n.menu_ai_agents()), |ui| {
-                ui.label(
-                    egui::RichText::new("Tier 1: Needle3 Local Micro-Model")
-                        .small()
-                        .strong(),
-                );
-                if ui
-                    .button(format!("📂 {}", i18n.needle3_auto_organize()))
-                    .clicked()
-                {
-                    let dir = self.active_dir(win_idx);
-                    let entries = self.window_mgr.windows[win_idx]
-                        .active_pane()
-                        .active_tab()
-                        .entries
-                        .clone();
-                    self.needle3.generate_organize_plan(&dir, &entries, is_ko);
-                    self.needle3.open_modal = true;
-                    self.needle3.active_tab = 0;
-                    ui.close_menu();
-                }
-                if ui
-                    .button(format!("✨ {}", i18n.needle3_smart_rename()))
-                    .clicked()
-                {
-                    let entries = self.window_mgr.windows[win_idx]
-                        .active_pane()
-                        .active_tab()
-                        .entries
-                        .clone();
-                    self.needle3.generate_rename_plan(&entries, is_ko);
-                    self.needle3.open_modal = true;
-                    self.needle3.active_tab = 1;
-                    ui.close_menu();
-                }
-                if ui
-                    .button(format!("⚖ {}", i18n.needle3_conflict_resolver()))
-                    .clicked()
-                {
-                    self.needle3.open_modal = true;
-                    self.needle3.active_tab = 2;
-                    ui.close_menu();
-                }
-                if ui
-                    .button(if is_ko {
-                        "⚡ 내장 AI 런타임 & 경량 모델 다운로드 허브 (Model Hub)"
-                    } else {
-                        "⚡ Embedded AI Runtime & Model Download Hub"
-                    })
-                    .clicked()
-                {
-                    self.needle3.open_modal = true;
-                    self.needle3.active_tab = 3;
-                    ui.close_menu();
-                }
-
-                ui.separator();
-                ui.label(
-                    egui::RichText::new("Tier 2: Large AI Agent + Script Security Gate")
-                        .small()
-                        .strong(),
-                );
-                if ui
-                    .button(if is_ko {
-                        "🤖 대형 AI 프롬프트 패널 토글"
-                    } else {
-                        "🤖 Toggle Large AI Prompt Sidebar"
-                    })
-                    .clicked()
-                {
-                    self.config.layout.ai_sidebar_position =
-                        match self.config.layout.ai_sidebar_position {
-                            DockPosition::Hidden => DockPosition::Right,
-                            _ => DockPosition::Hidden,
-                        };
-                    let _ = self.config.save();
-                    ui.close_menu();
-                }
-                if ui
-                    .button(if is_ko {
-                        "⚙ 로컬 LLM (Ollama) / AI API 설정"
-                    } else {
-                        "⚙ Configure Local LLM & Cloud AI API"
-                    })
-                    .clicked()
-                {
-                    if self.config.layout.ai_sidebar_position == DockPosition::Hidden {
-                        self.config.layout.ai_sidebar_position = DockPosition::Right;
-                    }
-                    self.large_ai.show_settings_panel = true;
-                    ui.close_menu();
-                }
-            });
-
-            // 4. Built-in Terminal (TTY) Menu
-            ui.menu_button(format!("💻 {}", i18n.menu_terminal()), |ui| {
-                if ui.button(i18n.tty_new_in_current_dir()).clicked() {
-                    let dir = self.active_dir(win_idx);
-                    self.tty_mgr.open_new_session_in_dir(dir);
-                    if self.config.layout.tty_position == DockPosition::Hidden {
-                        self.config.layout.tty_position = DockPosition::Bottom;
-                    }
-                    ui.close_menu();
-                }
-                if ui.button(i18n.tty_sync_dir()).clicked() {
-                    let dir = self.active_dir(win_idx);
-                    self.tty_mgr.active_session_mut().set_cwd(&dir);
-                    ui.close_menu();
-                }
-                if ui
-                    .button(if is_ko {
-                        "🗔 내장 터미널 표시/숨기기 토글"
-                    } else {
-                        "🗔 Toggle Built-in TTY Dock"
-                    })
-                    .clicked()
-                {
-                    self.config.layout.tty_position = match self.config.layout.tty_position {
-                        DockPosition::Hidden => DockPosition::Bottom,
-                        _ => DockPosition::Hidden,
-                    };
-                    let _ = self.config.save();
-                    ui.close_menu();
-                }
-            });
-
-            // 5. Theme & Layout Menu
-            ui.menu_button(format!("🎨 {}", i18n.menu_theme_layout()), |ui| {
-                if ui
-                    .button(if is_ko {
-                        "🎨 테마 및 레이아웃 편집 스튜디오 열기..."
-                    } else {
-                        "🎨 Open Theme & Layout Studio..."
-                    })
-                    .clicked()
-                {
-                    self.theme_editor.open = true;
-                    ui.close_menu();
-                }
-                ui.separator();
-                for preset in crate::config::ThemeColors::presets() {
-                    if ui
-                        .selectable_label(self.config.theme.name == preset.name, &preset.name)
-                        .clicked()
-                    {
-                        self.config.theme = preset;
-                        ThemeEngine::apply_theme(ctx, &self.config.theme);
-                        let _ = self.config.save();
-                        ui.close_menu();
-                    }
-                }
-            });
-
-            // 6. Language Menu
-            ui.menu_button(format!("🌐 {}", i18n.menu_language()), |ui| {
-                for &lang in Language::all() {
-                    if ui
-                        .selectable_value(&mut self.config.language, lang, lang.display_name())
-                        .clicked()
-                    {
-                        let _ = self.config.save();
-                        ui.close_menu();
-                    }
-                }
-            });
+            // Quick "+" button right on the Menu Bar to add/hide menus
+            if explorer_action_button(
+                ui,
+                VectorIcon::CustomizeSliders,
+                if is_ko {
+                    "메뉴바 및 툴바 편집"
+                } else {
+                    "Customize Menu Bar"
+                },
+                "",
+                if is_ko {
+                    "상단 메뉴바의 메뉴와 툴바 아이콘을 추가·숨기기·순서 변경합니다"
+                } else {
+                    "Add, hide, or reorder top menus and toolbar icons"
+                },
+                false,
+                true,
+                self.theme_editor.open && self.theme_editor.active_tab == 2,
+                None,
+            )
+            .clicked()
+            {
+                self.theme_editor.open = true;
+                self.theme_editor.active_tab = 2;
+            }
 
             // Interactive Chromeless Titlebar Drag Area
             let drag_w = (ui.available_width() - 96.0).max(20.0);
@@ -759,66 +1198,136 @@ impl AiCommanderApp {
             });
         });
 
-        // Quick Action Toolbar
+        // Modern Explorer Action Toolbar (Vector Icons, Borderless Option, Show/Hide Labels + Rich Hover Tooltips)
         if self.config.layout.show_toolbar {
-            ui.separator();
+            ui.add_space(1.0);
+            let show_labels = self.config.layout.show_button_labels;
+            let borderless = self.config.layout.borderless_buttons;
+            let toolbar_snapshot = self.config.menubar.toolbar_items.clone();
+
             ui.horizontal_wrapped(|ui| {
-                if ui.button(format!("👁 {}", i18n.fn_preview())).clicked() {
-                    let sel = self.selected_entry(win_idx);
-                    self.preview.toggle(ctx, sel.as_ref());
-                }
-                if ui
-                    .button(format!("📂 {}", i18n.needle3_auto_organize()))
+                ui.spacing_mut().item_spacing.x = 3.0;
+
+                for item in &toolbar_snapshot {
+                    if !item.visible {
+                        continue;
+                    }
+                    let (icon, tint, active) = self.icon_for_toolbar_action(item.action);
+                    if explorer_action_button(
+                        ui,
+                        icon,
+                        item.action.label(is_ko),
+                        item.action.shortcut(),
+                        item.action.description(is_ko),
+                        show_labels,
+                        borderless,
+                        active,
+                        tint,
+                    )
                     .clicked()
-                {
-                    let dir = self.active_dir(win_idx);
-                    let entries = self.window_mgr.windows[win_idx]
-                        .active_pane()
-                        .active_tab()
-                        .entries
-                        .clone();
-                    self.needle3.generate_organize_plan(&dir, &entries, is_ko);
-                    self.needle3.open_modal = true;
-                    self.needle3.active_tab = 0;
-                }
-                if ui
-                    .button(format!("✨ {}", i18n.needle3_smart_rename()))
-                    .clicked()
-                {
-                    let entries = self.window_mgr.windows[win_idx]
-                        .active_pane()
-                        .active_tab()
-                        .entries
-                        .clone();
-                    self.needle3.generate_rename_plan(&entries, is_ko);
-                    self.needle3.open_modal = true;
-                    self.needle3.active_tab = 1;
-                }
-                if ui.button(format!("💻 {}", i18n.tty_new_in_current_dir())).clicked() {
-                    let dir = self.active_dir(win_idx);
-                    self.tty_mgr.open_new_session_in_dir(dir);
-                    if self.config.layout.tty_position == DockPosition::Hidden {
-                        self.config.layout.tty_position = DockPosition::Bottom;
+                    {
+                        pending_builtin_action = Some(item.action);
                     }
                 }
-                if ui.button(format!("🗔 {}", i18n.menu_new_window())).clicked() {
-                    let l = self.active_dir(win_idx);
-                    let r = self.target_dir(win_idx);
-                    self.window_mgr.spawn_window(l, r, show_hidden);
+
+                // User-added Custom Toolbar buttons
+                for custom in &custom_entries_snapshot {
+                    if !custom.show_in_toolbar {
+                        continue;
+                    }
+                    if explorer_action_button(
+                        ui,
+                        VectorIcon::CustomBolt,
+                        &custom.label,
+                        "Custom",
+                        &custom.tooltip,
+                        show_labels,
+                        borderless,
+                        false,
+                        Some(ThemeEngine::to_color32(self.config.theme.accent)),
+                    )
+                    .clicked()
+                    {
+                        pending_custom_cmd = Some(custom.command.clone());
+                    }
                 }
-                if ui.button("🔍 Search").clicked() {
-                    self.modal = ModalDialog::FileSearchModal {
-                        root_dir: self.active_dir(win_idx),
-                        name_query: String::new(),
-                        content_query: String::new(),
-                        use_regex: false,
-                        results: Vec::new(),
-                    };
-                }
-                if ui.button("🎨 Theme/Layout").clicked() {
-                    self.theme_editor.open = true;
-                }
+
+                // Right-side Quick View & Customization Controls
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+
+                    if explorer_action_button(
+                        ui,
+                        VectorIcon::ThemePalette,
+                        if is_ko { "테마 및 레이아웃" } else { "Theme & Layout" },
+                        "",
+                        if is_ko {
+                            "색상 테마, 폰트 크기, 패널 레이아웃을 편집합니다"
+                        } else {
+                            "Customize color theme, font size, and pane layout"
+                        },
+                        show_labels,
+                        borderless,
+                        self.theme_editor.open && self.theme_editor.active_tab == 0,
+                        None,
+                    )
+                    .clicked()
+                    {
+                        self.theme_editor.open = true;
+                        self.theme_editor.active_tab = 0;
+                    }
+
+                    if explorer_action_button(
+                        ui,
+                        VectorIcon::CustomizeSliders,
+                        if is_ko { "메뉴/툴바 편집" } else { "Customize UI" },
+                        "",
+                        if is_ko {
+                            "메뉴바 및 툴바의 항목을 추가하거나 숨깁니다"
+                        } else {
+                            "Add or hide menu bar and toolbar buttons"
+                        },
+                        show_labels,
+                        borderless,
+                        self.theme_editor.open && self.theme_editor.active_tab == 2,
+                        None,
+                    )
+                    .clicked()
+                    {
+                        self.theme_editor.open = true;
+                        self.theme_editor.active_tab = 2;
+                    }
+
+                    if explorer_action_button(
+                        ui,
+                        VectorIcon::LabelsToggle,
+                        if is_ko { "아이콘 라벨 표시" } else { "Button Labels" },
+                        "",
+                        if is_ko {
+                            "클릭하여 버튼의 텍스트 라벨을 숨기거나 표시합니다 (라벨 숨김 시 마우스 오버 툴팁으로 안내)"
+                        } else {
+                            "Toggle text labels next to icons (tooltips always shown on hover)"
+                        },
+                        show_labels,
+                        borderless,
+                        self.config.layout.show_button_labels,
+                        None,
+                    )
+                    .clicked()
+                    {
+                        self.config.layout.show_button_labels =
+                            !self.config.layout.show_button_labels;
+                        let _ = self.config.save();
+                    }
+                });
             });
+        }
+
+        if let Some(act) = pending_builtin_action {
+            self.execute_toolbar_action(act, ctx, win_idx);
+        }
+        if let Some(cmd) = pending_custom_cmd {
+            self.execute_custom_command(&cmd, ctx, win_idx);
         }
     }
 
@@ -982,13 +1491,33 @@ impl AiCommanderApp {
             ))
             .inner_margin(egui::Margin::same(10.0));
 
+        let show_labels = self.config.layout.show_button_labels;
+        let borderless = self.config.layout.borderless_buttons;
+
         frame.show(ui, |ui| {
             // 1. Material Filter Chips — Drive & Bookmark Bar
             if self.config.layout.show_drive_bar {
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
                     for drv in &self.available_drives {
                         let label = drv.to_string_lossy().to_string();
-                        if ui.small_button(format!("💾 {}", label)).clicked() {
+                        if explorer_action_button(
+                            ui,
+                            VectorIcon::DriveDisk,
+                            &label,
+                            if is_ko {
+                                "드라이브로 이동"
+                            } else {
+                                "Switch to drive"
+                            },
+                            "",
+                            true,
+                            borderless,
+                            false,
+                            None,
+                        )
+                        .clicked()
+                        {
                             self.window_mgr.windows[win_idx].active_pane = pane_idx;
                             deferred_actions.push(DeferredPaneAction::Navigate(
                                 win_idx,
@@ -1002,7 +1531,20 @@ impl AiCommanderApp {
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or("Bookmark");
-                        if ui.small_button(format!("★ {}", name)).clicked() {
+                        let full_bm = bm.display().to_string();
+                        if explorer_action_button(
+                            ui,
+                            VectorIcon::BookmarkStar,
+                            name,
+                            &full_bm,
+                            "",
+                            true,
+                            borderless,
+                            false,
+                            Some(accent),
+                        )
+                        .clicked()
+                        {
                             self.window_mgr.windows[win_idx].active_pane = pane_idx;
                             deferred_actions.push(DeferredPaneAction::Navigate(
                                 win_idx,
@@ -1030,11 +1572,13 @@ impl AiCommanderApp {
                 for (t_idx, tab) in pane.tabs.iter_mut().enumerate() {
                     let is_cur_tab = t_idx == pane.active_tab;
                     let tab_text = if is_cur_tab {
-                        egui::RichText::new(format!("📁 {}", tab.title())).strong()
+                        egui::RichText::new(tab.title()).strong()
                     } else {
                         egui::RichText::new(tab.title())
                     };
-                    let resp = ui.selectable_label(is_cur_tab, tab_text);
+                    let resp = ui
+                        .selectable_label(is_cur_tab, tab_text)
+                        .on_hover_text(tab.current_dir.display().to_string());
                     if is_cur_tab {
                         // Material 3 Active Tab Bottom Indicator Pill
                         let r = resp.rect;
@@ -1107,7 +1651,19 @@ impl AiCommanderApp {
                     });
                 }
 
-                if ui.small_button("➕").on_hover_text(i18n.menu_new_tab()).clicked() {
+                if explorer_action_button(
+                    ui,
+                    VectorIcon::Plus,
+                    if is_ko { "새 탭" } else { "New Tab" },
+                    i18n.menu_new_tab(),
+                    "Ctrl+T",
+                    show_labels,
+                    borderless,
+                    false,
+                    Some(accent),
+                )
+                .clicked()
+                {
                     create_new_tab = true;
                 }
             });
@@ -1155,29 +1711,96 @@ impl AiCommanderApp {
             // 3. Navigation, Breadcrumbs & Filter Bar
             let tab = self.window_mgr.windows[win_idx].panes[pane_idx].active_tab_mut();
             ui.horizontal(|ui| {
-                if ui.small_button("◀").on_hover_text("Back").clicked() {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if explorer_action_button(
+                    ui,
+                    VectorIcon::Back,
+                    if is_ko { "뒤로" } else { "Back" },
+                    if is_ko {
+                        "이전 폴더로 이동"
+                    } else {
+                        "Go back to previous directory"
+                    },
+                    "Alt+Left",
+                    show_labels,
+                    borderless,
+                    false,
+                    None,
+                )
+                .clicked()
+                {
                     tab.go_back(show_hidden);
                 }
-                if ui.small_button("▶").on_hover_text("Forward").clicked() {
+                if explorer_action_button(
+                    ui,
+                    VectorIcon::Forward,
+                    if is_ko { "앞으로" } else { "Forward" },
+                    if is_ko {
+                        "다음 폴더로 이동"
+                    } else {
+                        "Go forward to next directory"
+                    },
+                    "Alt+Right",
+                    show_labels,
+                    borderless,
+                    false,
+                    None,
+                )
+                .clicked()
+                {
                     tab.go_forward(show_hidden);
                 }
-                if ui.small_button("⬆").on_hover_text("Parent Directory").clicked() {
+                if explorer_action_button(
+                    ui,
+                    VectorIcon::UpDir,
+                    if is_ko { "상위" } else { "Up" },
+                    if is_ko {
+                        "상위 폴더로 이동"
+                    } else {
+                        "Go to parent directory"
+                    },
+                    "Backspace",
+                    show_labels,
+                    borderless,
+                    false,
+                    None,
+                )
+                .clicked()
+                {
                     tab.go_up(show_hidden);
+                }
+                if explorer_action_button(
+                    ui,
+                    VectorIcon::Refresh,
+                    if is_ko { "새로고침" } else { "Refresh" },
+                    if is_ko {
+                        "폴더 목록 새로고침"
+                    } else {
+                        "Refresh folder contents"
+                    },
+                    "F5",
+                    show_labels,
+                    borderless,
+                    false,
+                    None,
+                )
+                .clicked()
+                {
+                    tab.refresh(show_hidden);
                 }
                 let path_resp = ui.add(
                     egui::TextEdit::singleline(&mut tab.path_input)
-                        .desired_width((ui.available_width() - 130.0).max(100.0)),
+                        .desired_width((ui.available_width() - 125.0).max(90.0)),
                 );
                 if path_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     let target = PathBuf::from(tab.path_input.trim());
                     tab.navigate_to(target, show_hidden);
                 }
-                ui.label("🔍");
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut tab.filter_query)
-                            .desired_width(90.0)
-                            .hint_text("Filter..."),
+                            .desired_width(105.0)
+                            .hint_text(if is_ko { "필터..." } else { "Filter..." }),
                     )
                     .changed()
                 {
@@ -1330,15 +1953,18 @@ impl AiCommanderApp {
                                 ThemeEngine::to_color32(self.config.theme.text_primary)
                             };
 
-                            let row_label = format!(
-                                "{} {}",
-                                entry.category.icon_glyph(),
-                                entry.name
-                            );
-                            let resp = ui.selectable_label(
-                                is_selected,
-                                egui::RichText::new(row_label).color(name_color),
-                            );
+                            let resp = ui
+                                .selectable_label(
+                                    is_selected,
+                                    egui::RichText::new(&entry.name).color(name_color),
+                                )
+                                .on_hover_text(format!(
+                                    "{}\n{}  |  {}  |  {}",
+                                    entry.path.display(),
+                                    entry.category.label(is_ko),
+                                    entry.formatted_size(),
+                                    &entry.modified_str
+                                ));
 
                             if resp.clicked() {
                                 tab.selected_idx = idx;

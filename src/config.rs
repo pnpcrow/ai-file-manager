@@ -76,7 +76,12 @@ pub enum DockPosition {
     Hidden,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LayoutConfig {
     pub pane_orientation: PaneOrientation,
     pub ai_sidebar_position: DockPosition,
@@ -94,6 +99,11 @@ pub struct LayoutConfig {
     pub show_date_column: bool,
     pub show_category_column: bool,
     pub split_ratio: f32,
+    /// When false (default), toolbar and header buttons show only crisp vector icons and display full labels on hover tooltip.
+    pub show_button_labels: bool,
+    /// When true (default), buttons use a modern borderless flat/ghost design with smooth hover highlights.
+    #[serde(default = "default_true")]
+    pub borderless_buttons: bool,
 }
 
 impl Default for LayoutConfig {
@@ -101,13 +111,13 @@ impl Default for LayoutConfig {
         Self {
             pane_orientation: PaneOrientation::HorizontalDual,
             ai_sidebar_position: DockPosition::Right,
-            ai_sidebar_width: 360.0,
+            ai_sidebar_width: 350.0,
             tty_position: DockPosition::Bottom,
-            tty_height: 210.0,
+            tty_height: 200.0,
             show_toolbar: true,
             show_drive_bar: true,
-            show_breadcrumbs: true,
-            show_function_key_bar: true,
+            show_breadcrumbs: false,
+            show_function_key_bar: false,
             show_status_bar: true,
             show_hidden_files: false,
             show_ext_column: true,
@@ -115,6 +125,388 @@ impl Default for LayoutConfig {
             show_date_column: true,
             show_category_column: true,
             split_ratio: 0.5,
+            show_button_labels: false,
+            borderless_buttons: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BuiltInMenuSection {
+    File,
+    Edit,
+    View,
+    Tools,
+    AiAgents,
+    Bookmarks,
+    Terminal,
+    Settings,
+}
+
+impl BuiltInMenuSection {
+    pub fn label(&self, is_ko: bool) -> &'static str {
+        match (self, is_ko) {
+            (Self::File, true) => "파일",
+            (Self::File, false) => "File",
+            (Self::Edit, true) => "편집",
+            (Self::Edit, false) => "Edit",
+            (Self::View, true) => "보기",
+            (Self::View, false) => "View",
+            (Self::Tools, true) => "도구",
+            (Self::Tools, false) => "Tools",
+            (Self::AiAgents, true) => "AI",
+            (Self::AiAgents, false) => "AI",
+            (Self::Bookmarks, true) => "즐겨찾기",
+            (Self::Bookmarks, false) => "Bookmarks",
+            (Self::Terminal, true) => "터미널",
+            (Self::Terminal, false) => "Terminal",
+            (Self::Settings, true) => "설정",
+            (Self::Settings, false) => "Settings",
+        }
+    }
+
+    pub fn description(&self, is_ko: bool) -> &'static str {
+        match (self, is_ko) {
+            (Self::File, true) => "새 탭, 새 창, 새 파일/폴더 만들기, 새로고침",
+            (Self::File, false) => "New tab, new window, new file/folder, refresh",
+            (Self::Edit, true) => "복사(F5), 이동/이름변경(F6), 삭제(F8), 전체 선택, 선택 반전",
+            (Self::Edit, false) => "Copy (F5), Move/Rename (F6), Delete (F8), Select All, Invert",
+            (Self::View, true) => "미리보기(Space), 단일/듀얼 패널 전환, 버튼 라벨/테두리 옵션, 표시 줄 설정",
+            (Self::View, false) => "Quick Look (Space), Single/Dual pane, button label/border options, bars",
+            (Self::Tools, true) => "검색(Alt+F7), 폴더 동기화, 파일 비교(Diff), 체크섬(SHA-256), ZIP 압축/해제, 분할/병합",
+            (Self::Tools, false) => "Find files, Directory Sync, File Diff, SHA-256 Checksum, ZIP, Split/Combine",
+            (Self::AiAgents, true) => "Needle3 자동 분류·이름 정리·충돌 해결, 경량 모델 허브, 대형 AI 프롬프트",
+            (Self::AiAgents, false) => "Needle3 Auto Organize, Smart Rename, Conflict Resolver, Model Hub, Large AI",
+            (Self::Bookmarks, true) => "자주 쓰는 폴더 및 드라이브 빠른 이동",
+            (Self::Bookmarks, false) => "Quick navigation to bookmarked folders and drives",
+            (Self::Terminal, true) => "현재 폴더 내장 터미널(TTY) 열기, 경로 동기화, 도킹 토글",
+            (Self::Terminal, false) => "Built-in TTY session in current directory, sync path, toggle dock",
+            (Self::Settings, true) => "테마/레이아웃 스튜디오, 메뉴바 사용자 지정, 다국어(Language) 변경",
+            (Self::Settings, false) => "Theme/Layout Studio, Menu Bar Customizer, Language selection",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MenuSectionItem {
+    pub section: BuiltInMenuSection,
+    pub visible: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolbarActionKind {
+    NewFolder,
+    NewFile,
+    Copy,
+    Move,
+    Delete,
+    QuickPreview,
+    SearchFiles,
+    PackZip,
+    DirectorySync,
+    FileCompare,
+    Checksum,
+    AiOrganize,
+    AiRename,
+    AiConflict,
+    AiModelHub,
+    AiSidebarToggle,
+    OpenTerminal,
+    PaneModeToggle,
+    NewWindow,
+}
+
+impl ToolbarActionKind {
+    pub fn all() -> &'static [ToolbarActionKind] {
+        &[
+            Self::NewFolder,
+            Self::NewFile,
+            Self::Copy,
+            Self::Move,
+            Self::Delete,
+            Self::QuickPreview,
+            Self::SearchFiles,
+            Self::PackZip,
+            Self::DirectorySync,
+            Self::FileCompare,
+            Self::Checksum,
+            Self::AiOrganize,
+            Self::AiRename,
+            Self::AiConflict,
+            Self::AiModelHub,
+            Self::AiSidebarToggle,
+            Self::OpenTerminal,
+            Self::PaneModeToggle,
+            Self::NewWindow,
+        ]
+    }
+
+    pub fn label(&self, is_ko: bool) -> &'static str {
+        match (self, is_ko) {
+            (Self::NewFolder, true) => "새 폴더",
+            (Self::NewFolder, false) => "New Folder",
+            (Self::NewFile, true) => "새 파일",
+            (Self::NewFile, false) => "New File",
+            (Self::Copy, true) => "복사",
+            (Self::Copy, false) => "Copy",
+            (Self::Move, true) => "이동",
+            (Self::Move, false) => "Move",
+            (Self::Delete, true) => "삭제",
+            (Self::Delete, false) => "Delete",
+            (Self::QuickPreview, true) => "미리보기",
+            (Self::QuickPreview, false) => "Preview",
+            (Self::SearchFiles, true) => "검색",
+            (Self::SearchFiles, false) => "Search",
+            (Self::PackZip, true) => "ZIP 압축",
+            (Self::PackZip, false) => "Pack ZIP",
+            (Self::DirectorySync, true) => "폴더 동기화",
+            (Self::DirectorySync, false) => "Sync Dirs",
+            (Self::FileCompare, true) => "파일 비교",
+            (Self::FileCompare, false) => "Compare",
+            (Self::Checksum, true) => "해시/체크섬",
+            (Self::Checksum, false) => "Checksum",
+            (Self::AiOrganize, true) => "AI 자동 분류",
+            (Self::AiOrganize, false) => "AI Organize",
+            (Self::AiRename, true) => "AI 이름 정리",
+            (Self::AiRename, false) => "AI Rename",
+            (Self::AiConflict, true) => "AI 충돌 해결",
+            (Self::AiConflict, false) => "AI Conflict",
+            (Self::AiModelHub, true) => "AI 모델 허브",
+            (Self::AiModelHub, false) => "Model Hub",
+            (Self::AiSidebarToggle, true) => "AI 에이전트",
+            (Self::AiSidebarToggle, false) => "AI Sidebar",
+            (Self::OpenTerminal, true) => "터미널",
+            (Self::OpenTerminal, false) => "Terminal",
+            (Self::PaneModeToggle, true) => "패널 전환",
+            (Self::PaneModeToggle, false) => "Pane Mode",
+            (Self::NewWindow, true) => "새 창",
+            (Self::NewWindow, false) => "New Window",
+        }
+    }
+
+    pub fn shortcut(&self) -> &'static str {
+        match self {
+            Self::NewFolder => "F7",
+            Self::NewFile => "Shift+F4",
+            Self::Copy => "F5",
+            Self::Move => "F6",
+            Self::Delete => "F8 / Del",
+            Self::QuickPreview => "Space",
+            Self::SearchFiles => "Alt+F7",
+            Self::PackZip => "Alt+F5",
+            Self::DirectorySync => "",
+            Self::FileCompare => "",
+            Self::Checksum => "SHA-256",
+            Self::AiOrganize => "Needle3",
+            Self::AiRename => "Needle3",
+            Self::AiConflict => "Needle3",
+            Self::AiModelHub => "Runtime",
+            Self::AiSidebarToggle => "Prompt",
+            Self::OpenTerminal => "TTY",
+            Self::PaneModeToggle => "1x / 2x",
+            Self::NewWindow => "Ctrl+N",
+        }
+    }
+
+    pub fn description(&self, is_ko: bool) -> &'static str {
+        match (self, is_ko) {
+            (Self::NewFolder, true) => "현재 폴더에 새 하위 폴더를 생성합니다",
+            (Self::NewFolder, false) => "Create a new folder in the active directory",
+            (Self::NewFile, true) => "현재 폴더에 새 텍스트/문서 파일을 생성합니다",
+            (Self::NewFile, false) => "Create a new text file in the active directory",
+            (Self::Copy, true) => "선택한 파일/폴더를 반대쪽 패널로 복사합니다",
+            (Self::Copy, false) => "Copy selected items to the target pane",
+            (Self::Move, true) => "선택한 파일/폴더를 이동하거나 이름을 변경합니다",
+            (Self::Move, false) => "Move or rename selected items",
+            (Self::Delete, true) => "선택한 파일/폴더를 삭제합니다",
+            (Self::Delete, false) => "Delete selected items",
+            (Self::QuickPreview, true) => "선택한 파일을 Quick Look 미리보기 창에서 즉시 확인합니다",
+            (Self::QuickPreview, false) => "Open selected item in Quick Look Preview window",
+            (Self::SearchFiles, true) => "파일 이름 및 본문 내용(정규식 지원)으로 하위 폴더를 검색합니다",
+            (Self::SearchFiles, false) => "Search files by name and content recursively",
+            (Self::PackZip, true) => "선택한 항목들을 ZIP 아카이브로 압축합니다",
+            (Self::PackZip, false) => "Compress selected items into a ZIP archive",
+            (Self::DirectorySync, true) => "좌/우 패널 폴더를 비교하고 동기화합니다",
+            (Self::DirectorySync, false) => "Compare and synchronize left and right directories",
+            (Self::FileCompare, true) => "좌/우 선택된 두 파일의 SHA-256 해시 및 라인별 Diff를 비교합니다",
+            (Self::FileCompare, false) => "Compare selected left and right files line-by-line",
+            (Self::Checksum, true) => "선택한 파일들의 SHA-256 및 MD5 체크섬을 계산합니다",
+            (Self::Checksum, false) => "Calculate SHA-256 and MD5 checksums for selected files",
+            (Self::AiOrganize, true) => "내장 Needle3 AI 및 템플릿으로 현재 폴더의 파일을 자동 분류합니다",
+            (Self::AiOrganize, false) => "Auto-classify files in current folder using Needle3 AI templates",
+            (Self::AiRename, true) => "내장 Needle3 AI로 파일 이름을 일괄 정규화·정리합니다",
+            (Self::AiRename, false) => "Batch clean and standardize filenames using Needle3 AI",
+            (Self::AiConflict, true) => "중복/충돌 파일을 분석하고 템플릿 정책으로 해결합니다",
+            (Self::AiConflict, false) => "Scan and resolve duplicate or colliding files with Needle3",
+            (Self::AiModelHub, true) => "내장 AI 런타임 상태 확인 및 경량 모델(.n3m/.gguf)을 다운로드·적용합니다",
+            (Self::AiModelHub, false) => "Manage embedded AI runtime and download lightweight models",
+            (Self::AiSidebarToggle, true) => "대형 AI 프롬프트 입력 및 보안 스크립트 검토 패널을 여닫습니다",
+            (Self::AiSidebarToggle, false) => "Toggle Large AI prompt & script security review sidebar",
+            (Self::OpenTerminal, true) => "현재 디렉토리 경로에서 즉시 내장 터미널(TTY)을 엽니다",
+            (Self::OpenTerminal, false) => "Open or toggle built-in terminal in current directory",
+            (Self::PaneModeToggle, true) => "일반 탐색기(단일 패널) 모드와 듀얼 커맨더(2패널) 모드를 전환합니다",
+            (Self::PaneModeToggle, false) => "Switch between Single-Pane Explorer and Dual-Pane Commander mode",
+            (Self::NewWindow, true) => "새로운 탐색기 윈도우를 추가로 엽니다",
+            (Self::NewWindow, false) => "Open a new file manager window",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolbarItemConfig {
+    pub action: ToolbarActionKind,
+    pub visible: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CustomMenuCommandType {
+    BuiltInAction(ToolbarActionKind),
+    NavigateToPath(String),
+    ShellCommand(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomMenuEntry {
+    pub id: String,
+    pub label: String,
+    pub tooltip: String,
+    pub show_in_menubar: bool,
+    pub show_in_toolbar: bool,
+    pub command: CustomMenuCommandType,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MenuBarConfig {
+    pub sections: Vec<MenuSectionItem>,
+    pub toolbar_items: Vec<ToolbarItemConfig>,
+    pub custom_entries: Vec<CustomMenuEntry>,
+}
+
+impl Default for MenuBarConfig {
+    fn default() -> Self {
+        Self {
+            sections: vec![
+                MenuSectionItem {
+                    section: BuiltInMenuSection::File,
+                    visible: true,
+                },
+                MenuSectionItem {
+                    section: BuiltInMenuSection::Edit,
+                    visible: true,
+                },
+                MenuSectionItem {
+                    section: BuiltInMenuSection::View,
+                    visible: true,
+                },
+                MenuSectionItem {
+                    section: BuiltInMenuSection::Tools,
+                    visible: true,
+                },
+                MenuSectionItem {
+                    section: BuiltInMenuSection::AiAgents,
+                    visible: true,
+                },
+                MenuSectionItem {
+                    section: BuiltInMenuSection::Bookmarks,
+                    visible: true,
+                },
+                MenuSectionItem {
+                    section: BuiltInMenuSection::Terminal,
+                    visible: false, // Accessible in Tools/View or Toolbar; can be enabled in Menubar anytime
+                },
+                MenuSectionItem {
+                    section: BuiltInMenuSection::Settings,
+                    visible: true,
+                },
+            ],
+            toolbar_items: vec![
+                ToolbarItemConfig {
+                    action: ToolbarActionKind::NewFolder,
+                    visible: true,
+                },
+                ToolbarItemConfig {
+                    action: ToolbarActionKind::NewFile,
+                    visible: false,
+                },
+                ToolbarItemConfig {
+                    action: ToolbarActionKind::Copy,
+                    visible: true,
+                },
+                ToolbarItemConfig {
+                    action: ToolbarActionKind::Move,
+                    visible: true,
+                },
+                ToolbarItemConfig {
+                    action: ToolbarActionKind::Delete,
+                    visible: true,
+                },
+                ToolbarItemConfig {
+                    action: ToolbarActionKind::QuickPreview,
+                    visible: true,
+                },
+                ToolbarItemConfig {
+                    action: ToolbarActionKind::SearchFiles,
+                    visible: true,
+                },
+                ToolbarItemConfig {
+                    action: ToolbarActionKind::PackZip,
+                    visible: false,
+                },
+                ToolbarItemConfig {
+                    action: ToolbarActionKind::DirectorySync,
+                    visible: false,
+                },
+                ToolbarItemConfig {
+                    action: ToolbarActionKind::FileCompare,
+                    visible: false,
+                },
+                ToolbarItemConfig {
+                    action: ToolbarActionKind::Checksum,
+                    visible: false,
+                },
+                ToolbarItemConfig {
+                    action: ToolbarActionKind::AiOrganize,
+                    visible: true,
+                },
+                ToolbarItemConfig {
+                    action: ToolbarActionKind::AiRename,
+                    visible: true,
+                },
+                ToolbarItemConfig {
+                    action: ToolbarActionKind::AiConflict,
+                    visible: false,
+                },
+                ToolbarItemConfig {
+                    action: ToolbarActionKind::AiModelHub,
+                    visible: true,
+                },
+                ToolbarItemConfig {
+                    action: ToolbarActionKind::AiSidebarToggle,
+                    visible: true,
+                },
+                ToolbarItemConfig {
+                    action: ToolbarActionKind::OpenTerminal,
+                    visible: true,
+                },
+                ToolbarItemConfig {
+                    action: ToolbarActionKind::PaneModeToggle,
+                    visible: true,
+                },
+                ToolbarItemConfig {
+                    action: ToolbarActionKind::NewWindow,
+                    visible: false,
+                },
+            ],
+            custom_entries: vec![
+                CustomMenuEntry {
+                    id: "custom_git_status".to_string(),
+                    label: "Git Status".to_string(),
+                    tooltip: "현재 폴더의 Git 저장소 상태(git status -sb)를 터미널에 출력합니다".to_string(),
+                    show_in_menubar: true,
+                    show_in_toolbar: false,
+                    command: CustomMenuCommandType::ShellCommand("git status -sb".to_string()),
+                },
+            ],
         }
     }
 }
@@ -398,11 +790,13 @@ impl Default for AiConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     pub language: Language,
     pub theme: ThemeColors,
     pub custom_themes: Vec<ThemeColors>,
     pub layout: LayoutConfig,
+    pub menubar: MenuBarConfig,
     pub ai: AiConfig,
     pub bookmarks: Vec<PathBuf>,
 }
@@ -427,6 +821,7 @@ impl Default for AppConfig {
             theme: ThemeColors::material_you_dark(),
             custom_themes: Vec::new(),
             layout: LayoutConfig::default(),
+            menubar: MenuBarConfig::default(),
             ai: AiConfig::default(),
             bookmarks,
         }
@@ -445,7 +840,10 @@ impl AppConfig {
     pub fn load() -> Self {
         let path = Self::config_file_path();
         if let Ok(data) = std::fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str::<Self>(&data) {
+            if let Ok(mut cfg) = serde_json::from_str::<Self>(&data) {
+                if cfg.menubar.sections.is_empty() || cfg.menubar.toolbar_items.is_empty() {
+                    cfg.menubar = MenuBarConfig::default();
+                }
                 return cfg;
             }
         }

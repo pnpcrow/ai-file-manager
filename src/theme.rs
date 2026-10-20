@@ -1,4 +1,7 @@
-use crate::config::{AppConfig, DockPosition, Language, LayoutConfig, PaneOrientation, ThemeColors};
+use crate::config::{
+    AppConfig, CustomMenuCommandType, CustomMenuEntry, DockPosition, Language, LayoutConfig,
+    MenuBarConfig, PaneOrientation, ThemeColors, ToolbarActionKind,
+};
 use eframe::egui;
 
 pub struct ThemeEngine;
@@ -61,37 +64,38 @@ impl ThemeEngine {
 
         visuals.widgets.noninteractive.bg_fill = bg_primary;
         visuals.widgets.noninteractive.weak_bg_fill = bg_secondary;
-        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(0.8_f32, border);
+        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(0.6_f32, border);
         visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, text_secondary);
         visuals.widgets.noninteractive.rounding = rounding;
 
+        // Modern Explorer Borderless Ghost Button Styling (no box outline when idle)
         visuals.widgets.inactive.bg_fill = bg_secondary;
-        visuals.widgets.inactive.weak_bg_fill = bg_secondary;
-        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(0.8_f32, border);
+        visuals.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+        visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
         visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, text_primary);
         visuals.widgets.inactive.rounding = rounding;
 
         visuals.widgets.hovered.bg_fill = bg_hover;
         visuals.widgets.hovered.weak_bg_fill = bg_hover;
-        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.2_f32, accent);
-        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.2_f32, text_primary);
+        visuals.widgets.hovered.bg_stroke = egui::Stroke::NONE;
+        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.1_f32, text_primary);
         visuals.widgets.hovered.rounding = rounding;
 
         visuals.widgets.active.bg_fill = bg_selected;
         visuals.widgets.active.weak_bg_fill = bg_selected;
-        visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5_f32, accent);
-        visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5_f32, text_primary);
+        visuals.widgets.active.bg_stroke = egui::Stroke::NONE;
+        visuals.widgets.active.fg_stroke = egui::Stroke::new(1.2_f32, text_primary);
         visuals.widgets.active.rounding = rounding;
 
         visuals.widgets.open.bg_fill = bg_selected;
         visuals.widgets.open.weak_bg_fill = bg_selected;
-        visuals.widgets.open.bg_stroke = egui::Stroke::new(1.2_f32, accent);
-        visuals.widgets.open.fg_stroke = egui::Stroke::new(1.2_f32, text_primary);
+        visuals.widgets.open.bg_stroke = egui::Stroke::NONE;
+        visuals.widgets.open.fg_stroke = egui::Stroke::new(1.1_f32, text_primary);
         visuals.widgets.open.rounding = rounding;
 
         style.visuals = visuals;
-        style.spacing.item_spacing = egui::vec2(theme.item_spacing * 1.6, theme.item_spacing);
-        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        style.spacing.item_spacing = egui::vec2(theme.item_spacing * 1.3, theme.item_spacing);
+        style.spacing.button_padding = egui::vec2(8.0, 4.0);
         style.spacing.window_margin = egui::Margin::same(12.0);
         style.spacing.menu_margin = egui::Margin::same(8.0);
 
@@ -196,13 +200,39 @@ impl ThemeEngine {
     }
 }
 
-#[derive(Default)]
 pub struct ThemeLayoutEditorState {
     pub open: bool,
-    pub active_tab: usize, // 0: Theme Editor, 1: Layout Editor, 2: JSON Import/Export
+    pub active_tab: usize, // 0: Theme Editor, 1: Layout Editor, 2: Menu Bar & Toolbar Customizer, 3: JSON Import/Export
     pub custom_theme_name_input: String,
     pub json_buffer: String,
     pub status_message: String,
+    // Custom Menu & Toolbar Item Builder state
+    pub new_menu_label: String,
+    pub new_menu_tooltip: String,
+    pub new_menu_in_menubar: bool,
+    pub new_menu_in_toolbar: bool,
+    pub new_menu_cmd_kind: usize, // 0: BuiltInAction, 1: NavigateToPath, 2: ShellCommand
+    pub new_menu_builtin_action: ToolbarActionKind,
+    pub new_menu_param: String,
+}
+
+impl Default for ThemeLayoutEditorState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            active_tab: 0,
+            custom_theme_name_input: String::new(),
+            json_buffer: String::new(),
+            status_message: String::new(),
+            new_menu_label: String::new(),
+            new_menu_tooltip: String::new(),
+            new_menu_in_menubar: true,
+            new_menu_in_toolbar: true,
+            new_menu_cmd_kind: 0,
+            new_menu_builtin_action: ToolbarActionKind::DirectorySync,
+            new_menu_param: String::new(),
+        }
+    }
 }
 
 impl ThemeLayoutEditorState {
@@ -214,25 +244,25 @@ impl ThemeLayoutEditorState {
         let mut changed = false;
         let is_ko = config.language == Language::Korean;
         let win_title = if is_ko {
-            "🎨 테마 및 레이아웃 편집기 (Theme & Layout Studio)"
+            "🎛 인터페이스 · 메뉴바 · 테마 편집 스튜디오 (UI & Menu Customizer)"
         } else {
-            "🎨 Theme & Layout Studio"
+            "🎛 UI, Menu Bar & Theme Studio"
         };
 
         let mut open = self.open;
         egui::Window::new(win_title)
             .open(&mut open)
             .resizable(true)
-            .default_size([640.0, 560.0])
+            .default_size([720.0, 600.0])
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .selectable_label(
                             self.active_tab == 0,
                             if is_ko {
-                                "🎨 테마 색상 & 스타일 편집"
+                                "🎨 테마 & 스타일"
                             } else {
-                                "🎨 Theme Colors & Style"
+                                "🎨 Theme & Style"
                             },
                         )
                         .clicked()
@@ -243,9 +273,9 @@ impl ThemeLayoutEditorState {
                         .selectable_label(
                             self.active_tab == 1,
                             if is_ko {
-                                "📐 레이아웃 & 패널 배치 편집"
+                                "📐 레이아웃 & 버튼 디자인"
                             } else {
-                                "📐 Layout & Dock Editor"
+                                "📐 Layout & Button Style"
                             },
                         )
                         .clicked()
@@ -256,14 +286,27 @@ impl ThemeLayoutEditorState {
                         .selectable_label(
                             self.active_tab == 2,
                             if is_ko {
-                                "💾 테마 JSON 내보내기/가져오기"
+                                "🎛 메뉴바 & 툴바 구성 편집"
                             } else {
-                                "💾 Theme JSON Export/Import"
+                                "🎛 Customize Menu Bar & Toolbar"
                             },
                         )
                         .clicked()
                     {
                         self.active_tab = 2;
+                    }
+                    if ui
+                        .selectable_label(
+                            self.active_tab == 3,
+                            if is_ko {
+                                "💾 JSON 내보내기/가져오기"
+                            } else {
+                                "💾 JSON Export/Import"
+                            },
+                        )
+                        .clicked()
+                    {
+                        self.active_tab = 3;
                         if self.json_buffer.is_empty() {
                             self.json_buffer =
                                 serde_json::to_string_pretty(&config.theme).unwrap_or_default();
@@ -284,6 +327,11 @@ impl ThemeLayoutEditorState {
                         }
                     }
                     2 => {
+                        if self.render_menubar_customizer_tab(ui, config, is_ko) {
+                            changed = true;
+                        }
+                    }
+                    3 => {
                         if self.render_json_tab(ui, config, is_ko) {
                             changed = true;
                         }
@@ -617,6 +665,35 @@ impl ThemeLayoutEditorState {
 
         ui.separator();
         ui.heading(if is_ko {
+            "버튼 디자인 및 아이콘 라벨 표시 설정"
+        } else {
+            "Button Style & Icon Label Options"
+        });
+        ui.horizontal_wrapped(|ui| {
+            changed |= ui
+                .checkbox(
+                    &mut layout.borderless_buttons,
+                    if is_ko {
+                        "✨ 버튼 테두리 숨김 (모던 탐색기 플랫 버튼 디자인)"
+                    } else {
+                        "✨ Borderless Flat Explorer Buttons"
+                    },
+                )
+                .changed();
+            changed |= ui
+                .checkbox(
+                    &mut layout.show_button_labels,
+                    if is_ko {
+                        "🏷 아이콘 옆에 텍스트 라벨 함께 표시 (해제 시 아이콘만 표시하고 마우스 오버 시 툴팁 표시)"
+                    } else {
+                        "🏷 Show Text Labels Next to Icons (Uncheck for compact icon-only + hover tooltips)"
+                    },
+                )
+                .changed();
+        });
+
+        ui.separator();
+        ui.heading(if is_ko {
             "UI 구성 요소 및 컬럼 표시 설정"
         } else {
             "UI Chrome & File List Columns"
@@ -690,6 +767,357 @@ impl ThemeLayoutEditorState {
                     if is_ko { "수정일 컬럼" } else { "Modified Date Column" },
                 )
                 .changed();
+        });
+
+        changed
+    }
+
+    fn render_menubar_customizer_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        config: &mut AppConfig,
+        is_ko: bool,
+    ) -> bool {
+        let mut changed = false;
+
+        // 1. Quick Button & Label Display Mode
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.strong(if is_ko {
+                "🔘 버튼 스타일 및 아이콘 라벨 옵션"
+            } else {
+                "🔘 Button Visual Style & Icon Labels"
+            });
+            ui.horizontal_wrapped(|ui| {
+                changed |= ui
+                    .checkbox(
+                        &mut config.layout.borderless_buttons,
+                        if is_ko {
+                            "버튼 테두리 제거 (평소에는 테두리 없이 깔끔하게 표시, 마우스 오버 시 하이라이트)"
+                        } else {
+                            "Borderless Buttons (Flat explorer style, highlight on hover)"
+                        },
+                    )
+                    .changed();
+            });
+            ui.horizontal_wrapped(|ui| {
+                changed |= ui
+                    .checkbox(
+                        &mut config.layout.show_button_labels,
+                        if is_ko {
+                            "툴바 아이콘에 텍스트 라벨 함께 표시 (체크 해제 시 아이콘만 컴팩트하게 표시하며, 마우스를 올리면 툴팁으로 기능 이름과 단축키를 안내)"
+                        } else {
+                            "Show text labels next to toolbar icons (Uncheck for compact icon-only mode with hover tooltips)"
+                        },
+                    )
+                    .changed();
+            });
+        });
+
+        ui.add_space(6.0);
+
+        // 2. Top Menu Bar Sections (Show/Hide & Reorder)
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(if is_ko {
+                    "📋 상단 메뉴바 항목 구성 (표시/숨기기 및 순서 변경)"
+                } else {
+                    "📋 Top Menu Bar Sections (Show/Hide & Reorder)"
+                });
+                if ui
+                    .small_button(if is_ko {
+                        "↺ 기본 메뉴바 복원"
+                    } else {
+                        "↺ Reset Menu Bar"
+                    })
+                    .clicked()
+                {
+                    config.menubar.sections = MenuBarConfig::default().sections;
+                    changed = true;
+                }
+            });
+            ui.small(if is_ko {
+                "필요하지 않은 메뉴는 체크를 해제해 숨기거나, ▲/▼ 버튼으로 상단 메뉴바의 순서를 자유롭게 변경할 수 있습니다."
+            } else {
+                "Uncheck menus to hide them from the top bar, or use ▲/▼ to reorder them."
+            });
+
+            let mut swap_sec: Option<(usize, usize)> = None;
+            let sec_len = config.menubar.sections.len();
+            egui::Grid::new("menubar_sections_custom_grid")
+                .striped(true)
+                .num_columns(4)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    for (idx, item) in config.menubar.sections.iter_mut().enumerate() {
+                        if ui.checkbox(&mut item.visible, "").changed() {
+                            changed = true;
+                        }
+                        ui.strong(item.section.label(is_ko));
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(idx > 0, egui::Button::new("▲").small())
+                                .on_hover_text(if is_ko { "위로 이동" } else { "Move Up" })
+                                .clicked()
+                            {
+                                swap_sec = Some((idx, idx - 1));
+                            }
+                            if ui
+                                .add_enabled(idx + 1 < sec_len, egui::Button::new("▼").small())
+                                .on_hover_text(if is_ko { "아래로 이동" } else { "Move Down" })
+                                .clicked()
+                            {
+                                swap_sec = Some((idx, idx + 1));
+                            }
+                        });
+                        ui.small(item.section.description(is_ko));
+                        ui.end_row();
+                    }
+                });
+            if let Some((a, b)) = swap_sec {
+                config.menubar.sections.swap(a, b);
+                changed = true;
+            }
+        });
+
+        ui.add_space(6.0);
+
+        // 3. Action Toolbar Icons (Show/Hide & Reorder)
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(if is_ko {
+                    "🛠 상단 빠른 실행 툴바 아이콘 구성 (추가/숨기기 및 순서 변경)"
+                } else {
+                    "🛠 Quick Action Toolbar Buttons (Add/Hide & Reorder)"
+                });
+                if ui
+                    .small_button(if is_ko {
+                        "↺ 기본 툴바 복원"
+                    } else {
+                        "↺ Reset Toolbar"
+                    })
+                    .clicked()
+                {
+                    config.menubar.toolbar_items = MenuBarConfig::default().toolbar_items;
+                    changed = true;
+                }
+            });
+
+            let mut swap_tb: Option<(usize, usize)> = None;
+            let tb_len = config.menubar.toolbar_items.len();
+            egui::Grid::new("toolbar_items_custom_grid")
+                .striped(true)
+                .num_columns(5)
+                .spacing([10.0, 4.0])
+                .show(ui, |ui| {
+                    for (idx, item) in config.menubar.toolbar_items.iter_mut().enumerate() {
+                        if ui.checkbox(&mut item.visible, "").changed() {
+                            changed = true;
+                        }
+                        ui.strong(item.action.label(is_ko));
+                        ui.colored_label(
+                            ui.visuals().hyperlink_color,
+                            item.action.shortcut(),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(idx > 0, egui::Button::new("▲").small())
+                                .clicked()
+                            {
+                                swap_tb = Some((idx, idx - 1));
+                            }
+                            if ui
+                                .add_enabled(idx + 1 < tb_len, egui::Button::new("▼").small())
+                                .clicked()
+                            {
+                                swap_tb = Some((idx, idx + 1));
+                            }
+                        });
+                        ui.small(item.action.description(is_ko));
+                        ui.end_row();
+                    }
+                });
+            if let Some((a, b)) = swap_tb {
+                config.menubar.toolbar_items.swap(a, b);
+                changed = true;
+            }
+        });
+
+        ui.add_space(6.0);
+
+        // 4. User Custom Menu & Toolbar Item Creator
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.strong(if is_ko {
+                "➕ 사용자 정의 메뉴 / 툴바 버튼 직접 추가"
+            } else {
+                "➕ Add Custom Menu or Toolbar Item"
+            });
+            ui.small(if is_ko {
+                "자주 쓰는 내장 기능, 특정 폴더 이동, 또는 사용자 셸 명령을 상단 메뉴바나 툴바에 직접 추가할 수 있습니다."
+            } else {
+                "Add custom built-in commands, folder shortcuts, or shell scripts to the Menu Bar or Toolbar."
+            });
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(if is_ko { "이름:" } else { "Label:" });
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_menu_label)
+                        .desired_width(120.0)
+                        .hint_text(if is_ko { "예: 코드 열기" } else { "e.g. Open Code" }),
+                );
+                ui.label(if is_ko { "툴팁 설명:" } else { "Tooltip:" });
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_menu_tooltip)
+                        .desired_width(180.0)
+                        .hint_text(if is_ko {
+                            "마우스 오버 시 표시될 설명"
+                        } else {
+                            "Hover description"
+                        }),
+                );
+                ui.checkbox(
+                    &mut self.new_menu_in_menubar,
+                    if is_ko { "메뉴바에 표시" } else { "In Menu Bar" },
+                );
+                ui.checkbox(
+                    &mut self.new_menu_in_toolbar,
+                    if is_ko { "툴바에 표시" } else { "In Toolbar" },
+                );
+            });
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(if is_ko { "동작 유형:" } else { "Action Type:" });
+                ui.selectable_value(
+                    &mut self.new_menu_cmd_kind,
+                    0,
+                    if is_ko { "내장 기능 실행" } else { "Built-in Command" },
+                );
+                ui.selectable_value(
+                    &mut self.new_menu_cmd_kind,
+                    1,
+                    if is_ko { "특정 폴더로 이동" } else { "Open Folder Path" },
+                );
+                ui.selectable_value(
+                    &mut self.new_menu_cmd_kind,
+                    2,
+                    if is_ko { "셸 명령 실행 (TTY)" } else { "Run Shell Command" },
+                );
+            });
+
+            ui.horizontal_wrapped(|ui| {
+                match self.new_menu_cmd_kind {
+                    0 => {
+                        egui::ComboBox::from_id_salt("custom_menu_builtin_combo")
+                            .selected_text(self.new_menu_builtin_action.label(is_ko))
+                            .show_ui(ui, |ui| {
+                                for &act in ToolbarActionKind::all() {
+                                    ui.selectable_value(
+                                        &mut self.new_menu_builtin_action,
+                                        act,
+                                        format!("{} ({})", act.label(is_ko), act.description(is_ko)),
+                                    );
+                                }
+                            });
+                    }
+                    1 => {
+                        ui.label(if is_ko { "폴더 경로:" } else { "Folder Path:" });
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.new_menu_param)
+                                .desired_width(240.0)
+                                .hint_text("C:\\Develop"),
+                        );
+                    }
+                    _ => {
+                        ui.label(if is_ko { "셸 명령어:" } else { "Command:" });
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.new_menu_param)
+                                .desired_width(240.0)
+                                .hint_text("git status -sb"),
+                        );
+                    }
+                }
+
+                if ui
+                    .button(
+                        egui::RichText::new(if is_ko {
+                            "➕ 메뉴/버튼 추가"
+                        } else {
+                            "➕ Add Item"
+                        })
+                        .strong(),
+                    )
+                    .clicked()
+                {
+                    let label = if self.new_menu_label.trim().is_empty() {
+                        if self.new_menu_cmd_kind == 0 {
+                            self.new_menu_builtin_action.label(is_ko).to_string()
+                        } else {
+                            "Custom Action".to_string()
+                        }
+                    } else {
+                        self.new_menu_label.trim().to_string()
+                    };
+                    let tooltip = if self.new_menu_tooltip.trim().is_empty() {
+                        if self.new_menu_cmd_kind == 0 {
+                            self.new_menu_builtin_action.description(is_ko).to_string()
+                        } else {
+                            self.new_menu_param.trim().to_string()
+                        }
+                    } else {
+                        self.new_menu_tooltip.trim().to_string()
+                    };
+                    let cmd = match self.new_menu_cmd_kind {
+                        0 => CustomMenuCommandType::BuiltInAction(self.new_menu_builtin_action),
+                        1 => CustomMenuCommandType::NavigateToPath(self.new_menu_param.trim().to_string()),
+                        _ => CustomMenuCommandType::ShellCommand(self.new_menu_param.trim().to_string()),
+                    };
+                    let id = format!("custom_{}", config.menubar.custom_entries.len() + 1);
+                    config.menubar.custom_entries.push(CustomMenuEntry {
+                        id,
+                        label,
+                        tooltip,
+                        show_in_menubar: self.new_menu_in_menubar,
+                        show_in_toolbar: self.new_menu_in_toolbar,
+                        command: cmd,
+                    });
+                    self.new_menu_label.clear();
+                    self.new_menu_tooltip.clear();
+                    changed = true;
+                }
+            });
+
+            if !config.menubar.custom_entries.is_empty() {
+                ui.separator();
+                let mut remove_idx: Option<usize> = None;
+                for (idx, entry) in config.menubar.custom_entries.iter_mut().enumerate() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(&entry.label);
+                        ui.small(format!("({})", entry.tooltip));
+                        changed |= ui
+                            .checkbox(
+                                &mut entry.show_in_menubar,
+                                if is_ko { "메뉴바" } else { "Menu Bar" },
+                            )
+                            .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut entry.show_in_toolbar,
+                                if is_ko { "툴바" } else { "Toolbar" },
+                            )
+                            .changed();
+                        if ui
+                            .small_button("🗑")
+                            .on_hover_text(if is_ko { "삭제" } else { "Delete" })
+                            .clicked()
+                        {
+                            remove_idx = Some(idx);
+                        }
+                    });
+                }
+                if let Some(r_idx) = remove_idx {
+                    config.menubar.custom_entries.remove(r_idx);
+                    changed = true;
+                }
+            }
         });
 
         changed

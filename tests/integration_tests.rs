@@ -487,5 +487,61 @@ fn test_embedded_needle3_runtime_and_model_packs() {
     assert_eq!(rt.active_needle3_model.model_id, "needle3-pro-v3.5");
 }
 
+#[test]
+fn test_explorer_ui_and_menubar_customization() {
+    use ai_file_manager::config::{BuiltInMenuSection, CustomMenuCommandType, CustomMenuEntry};
+
+    let mut cfg = AppConfig::default();
+
+    // 1. Default Explorer UI settings: borderless icon buttons with labels hidden (shown via tooltip)
+    assert!(!cfg.layout.show_button_labels);
+    assert!(cfg.layout.borderless_buttons);
+
+    // 2. Standard File Explorer menu sections are present and customizable
+    assert_eq!(cfg.menubar.sections.len(), 8);
+    assert_eq!(cfg.menubar.sections[0].section, BuiltInMenuSection::File);
+    assert_eq!(cfg.menubar.sections[1].section, BuiltInMenuSection::Edit);
+    assert_eq!(cfg.menubar.sections[2].section, BuiltInMenuSection::View);
+    assert!(cfg.menubar.sections[0].visible);
+    assert!(cfg.menubar.sections[1].visible);
+    assert!(cfg.menubar.sections[2].visible);
+
+    // 3. Every toolbar action has valid label and tooltip description in Korean and English
+    for item in &cfg.menubar.toolbar_items {
+        assert!(!item.action.label(true).is_empty());
+        assert!(!item.action.label(false).is_empty());
+        assert!(!item.action.description(true).is_empty());
+        assert!(!item.action.description(false).is_empty());
+    }
+
+    // 4. Customize: hide Tools menu, toggle button labels ON, add a custom menu/toolbar item
+    let initial_custom_len = cfg.menubar.custom_entries.len();
+    cfg.menubar.sections[3].visible = false;
+    cfg.layout.show_button_labels = true;
+    cfg.menubar.custom_entries.push(CustomMenuEntry {
+        id: "custom-git-status".to_string(),
+        label: "Git Status".to_string(),
+        tooltip: "Run git status in integrated TTY".to_string(),
+        show_in_menubar: true,
+        show_in_toolbar: true,
+        command: CustomMenuCommandType::ShellCommand("git status".to_string()),
+    });
+    let second_action = cfg.menubar.toolbar_items[1].action;
+    cfg.menubar.toolbar_items.swap(0, 1);
+
+    // Round-trip JSON serialization
+    let json = serde_json::to_string_pretty(&cfg).unwrap();
+    let restored: AppConfig = serde_json::from_str(&json).unwrap();
+    assert!(!restored.menubar.sections[3].visible);
+    assert!(restored.layout.show_button_labels);
+    assert_eq!(restored.menubar.custom_entries.len(), initial_custom_len + 1);
+    assert_eq!(
+        restored.menubar.custom_entries.last().unwrap().label,
+        "Git Status"
+    );
+    assert_eq!(restored.menubar.toolbar_items[0].action, second_action);
+}
+
+
 
 
