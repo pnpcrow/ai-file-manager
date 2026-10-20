@@ -250,8 +250,15 @@ impl LargeAiAgent {
         };
 
         let output_res = if cfg!(target_os = "windows") {
+            let wrapped = format!(
+                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; \
+                 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+                 $OutputEncoding = [System.Text.Encoding]::UTF8; \
+                 & {{ {} }} | Out-String -Stream -Width 160",
+                review.script_code
+            );
             let mut cmd = Command::new("powershell");
-            cmd.args(["-NoLogo", "-NoProfile", "-Command", &review.script_code])
+            cmd.args(["-NoLogo", "-NoProfile", "-Command", &wrapped])
                 .current_dir(&review.working_dir);
             #[cfg(target_os = "windows")]
             {
@@ -270,8 +277,8 @@ impl LargeAiAgent {
         match output_res {
             Ok(out) => {
                 let code = out.status.code().unwrap_or(0);
-                let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-                let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+                let stdout = crate::tty::decode_console_bytes(&out.stdout);
+                let stderr = crate::tty::decode_console_bytes(&out.stderr);
                 self.status_message = Some(if code == 0 {
                     if is_ko {
                         "✅ 검토된 스크립트가 성공적으로 실행되었습니다.".to_string()

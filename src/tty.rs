@@ -312,13 +312,21 @@ impl TtySession {
         thread::spawn(move || {
             let mut command = match shell_kind {
                 ShellKind::PowerShell => {
+                    let wrapped_ps = format!(
+                        "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; \
+                         [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+                         $OutputEncoding = [System.Text.Encoding]::UTF8; \
+                         & {{ {} }} | Out-String -Stream -Width 160",
+                        cmd
+                    );
                     let mut c = Command::new("powershell");
-                    c.args(["-NoLogo", "-NoProfile", "-Command", &cmd]);
+                    c.args(["-NoLogo", "-NoProfile", "-Command", &wrapped_ps]);
                     c
                 }
                 ShellKind::Cmd => {
+                    let wrapped_cmd = format!("chcp 65001 >nul & {}", cmd);
                     let mut c = Command::new("cmd");
-                    c.args(["/C", &cmd]);
+                    c.args(["/C", &wrapped_cmd]);
                     c
                 }
                 ShellKind::BashOrSh => {
@@ -348,11 +356,14 @@ impl TtySession {
                     let cancel_out = Arc::clone(&cancel_clone);
                     let out_handle = thread::spawn(move || {
                         if let Some(out) = stdout {
-                            let reader = BufReader::new(out);
-                            for line in reader.lines().map_while(Result::ok) {
-                                if cancel_out.load(Ordering::Relaxed) {
+                            let mut reader = BufReader::new(out);
+                            let mut raw_buf = Vec::new();
+                            while let Ok(n) = reader.read_until(b'\n', &mut raw_buf) {
+                                if n == 0 || cancel_out.load(Ordering::Relaxed) {
                                     break;
                                 }
+                                let line = decode_console_bytes(&raw_buf);
+                                raw_buf.clear();
                                 let _ = tx_out.send(TtyEvent::StdoutLine(line));
                             }
                         }
@@ -362,11 +373,14 @@ impl TtySession {
                     let cancel_err = Arc::clone(&cancel_clone);
                     let err_handle = thread::spawn(move || {
                         if let Some(err) = stderr {
-                            let reader = BufReader::new(err);
-                            for line in reader.lines().map_while(Result::ok) {
-                                if cancel_err.load(Ordering::Relaxed) {
+                            let mut reader = BufReader::new(err);
+                            let mut raw_buf = Vec::new();
+                            while let Ok(n) = reader.read_until(b'\n', &mut raw_buf) {
+                                if n == 0 || cancel_err.load(Ordering::Relaxed) {
                                     break;
                                 }
+                                let line = decode_console_bytes(&raw_buf);
+                                raw_buf.clear();
                                 let _ = tx_err.send(TtyEvent::StderrLine(line));
                             }
                         }
@@ -588,21 +602,26 @@ impl TtyManager {
 
         // Scrollable Terminal Output Area
         let session = self.active_session_mut();
-        let avail_h = (ui.available_height() - 34.0).max(60.0);
+        let avail_h = (ui.available_height() - 38.0).max(90.0);
         egui::Frame::canvas(ui.style())
-            .fill(egui::Color32::from_rgb(10, 12, 16))
-            .inner_margin(egui::Margin::same(6.0))
+            .fill(egui::Color32::from_rgb(12, 15, 21))
+            .rounding(egui::Rounding::same(6.0))
+            .inner_margin(egui::Margin::same(8.0))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
+                    .id_salt(format!("tty_output_scroll_{}", session.id))
                     .max_height(avail_h)
+                    .min_scrolled_height(avail_h)
+                    .auto_shrink([false, false])
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         for line in &session.lines {
                             ui.horizontal_wrapped(|ui| {
                                 for span in &line.spans {
-                                    let mut rt =
-                                        egui::RichText::new(&span.text).monospace().color(span.color);
+                                    let mut rt = egui::RichText::new(&span.text)
+                                        .monospace()
+                                        .color(span.color);
                                     if span.bold {
                                         rt = rt.strong();
                                     }
@@ -622,7 +641,7 @@ impl TtyManager {
             let input_resp = ui.add(
                 egui::TextEdit::singleline(&mut session.input_line)
                     .font(egui::TextStyle::Monospace)
-                    .desired_width(ui.available_width() - 90.0)
+                    .desired_width((ui.available_width() - 90.0).max(120.0))
                     .hint_text(if is_ko {
                         "명령어 입력 (Enter 실행, ↑/↓ 기록, Tab 자동완성)..."
                     } else {
@@ -630,13 +649,16 @@ impl TtyManager {
                     }),
             );
 
-            if input_resp.has_focus() {
-                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    let cmd = session.input_line.clone();
-                    session.input_line.clear();
-                    session.execute_command(&cmd);
-                    input_resp.request_focus();
-                } else if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+            let enter_pressed = (input_resp.lost_focus() || input_resp.has_focus())
+                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+            if enter_pressed {
+                let cmd = session.input_line.clone();
+                session.input_line.clear();
+                session.execute_command(&cmd);
+                input_resp.request_focus();
+            } else if input_resp.has_focus() {
+                if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
                     if !session.history.is_empty() {
                         let next_idx = match session.history_cursor {
                             Some(c) => c.saturating_sub(1),
@@ -667,7 +689,23 @@ impl TtyManager {
                 let cmd = session.input_line.clone();
                 session.input_line.clear();
                 session.execute_command(&cmd);
+                input_resp.request_focus();
             }
         });
     }
+}
+
+/// Decodes console output bytes safely:
+/// 1. Tries strict UTF-8 first
+/// 2. Falls back to CP949 / EUC-KR (standard Korean Windows console encoding) so Korean output never breaks
+pub fn decode_console_bytes(raw: &[u8]) -> String {
+    let trimmed = raw
+        .strip_suffix(b"\r\n")
+        .or_else(|| raw.strip_suffix(b"\n"))
+        .unwrap_or(raw);
+    if let Ok(utf8_str) = std::str::from_utf8(trimmed) {
+        return utf8_str.to_string();
+    }
+    let (cow, _, _) = encoding_rs::EUC_KR.decode(trimmed);
+    cow.into_owned()
 }

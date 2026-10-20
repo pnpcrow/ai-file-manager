@@ -299,10 +299,33 @@ fn test_tty_ansi_parser_and_session_management() {
     assert_eq!(spans[1].text, " Build finished");
 
     let tmp = tempdir().unwrap();
+    let sample_file = tmp.path().join("tty_test_한글파일.txt");
+    fs::write(&sample_file, "hello tty").unwrap();
+
     let mut tty = TtyManager::new(tmp.path().to_path_buf());
     assert_eq!(tty.sessions.len(), 1);
     tty.open_new_session_in_dir(tmp.path().to_path_buf());
     assert_eq!(tty.sessions.len(), 2);
+
+    // Execute 'dir' in the active session and wait for completion
+    let session = tty.active_session_mut();
+    let initial_lines = session.lines.len();
+    session.execute_command("dir");
+    for _ in 0..100 {
+        session.poll_output();
+        if !session.is_running {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(session.lines.len() > initial_lines + 1);
+    let combined_out: String = session
+        .lines
+        .iter()
+        .flat_map(|l| l.spans.iter().map(|s| s.text.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(combined_out.contains("tty_test_한글파일.txt"));
 }
 
 #[test]
