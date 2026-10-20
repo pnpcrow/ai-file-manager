@@ -144,11 +144,59 @@ pub struct ThemeColors {
 
 impl Default for ThemeColors {
     fn default() -> Self {
-        Self::cyber_dark()
+        Self::material_you_dark()
     }
 }
 
 impl ThemeColors {
+    pub fn material_you_dark() -> Self {
+        Self {
+            name: "Material You Dark (M3)".to_string(),
+            is_dark: true,
+            bg_primary: [17, 19, 24],       // M3 Surface #111318
+            bg_secondary: [29, 32, 38],     // M3 Surface Container #1D2026
+            bg_panel: [23, 25, 31],         // M3 Surface Container Low #17191F
+            bg_selected: [40, 71, 119],     // M3 Primary/Secondary Container #284777
+            bg_hover: [38, 43, 52],         // M3 Surface Container High #262B34
+            text_primary: [226, 226, 233],  // M3 On Surface #E2E2E9
+            text_secondary: [196, 198, 208],// M3 On Surface Variant #C4C6D0
+            accent: [168, 199, 250],        // M3 Primary #A8C7FA
+            border: [68, 71, 78],           // M3 Outline Variant #44474E
+            success: [109, 213, 140],       // M3 Tertiary Green
+            warning: [255, 185, 81],        // M3 Warning Amber
+            danger: [255, 180, 171],        // M3 Error #FFB4AB
+            font_size: 14.0,
+            row_height: 28.0,
+            icon_scale: 1.05,
+            corner_radius: 8.0,
+            item_spacing: 5.0,
+        }
+    }
+
+    pub fn material_you_light() -> Self {
+        Self {
+            name: "Material You Light (M3)".to_string(),
+            is_dark: false,
+            bg_primary: [249, 249, 255],    // M3 Surface #F9F9FF
+            bg_secondary: [237, 237, 244],  // M3 Surface Container #EDEDF4
+            bg_panel: [243, 243, 250],      // M3 Surface Container Low #F3F3FA
+            bg_selected: [214, 227, 255],   // M3 Secondary Container #D6E3FF
+            bg_hover: [226, 226, 236],      // M3 Surface Container High
+            text_primary: [25, 28, 32],     // M3 On Surface #191C20
+            text_secondary: [68, 71, 78],   // M3 On Surface Variant #44474E
+            accent: [40, 94, 167],          // M3 Primary #285EA7
+            border: [196, 198, 208],        // M3 Outline Variant #C4C6D0
+            success: [20, 108, 46],
+            warning: [181, 106, 0],
+            danger: [186, 26, 26],
+            font_size: 14.0,
+            row_height: 28.0,
+            icon_scale: 1.05,
+            corner_radius: 8.0,
+            item_spacing: 5.0,
+        }
+    }
+
     pub fn cyber_dark() -> Self {
         Self {
             name: "Cyber Commander Dark".to_string(),
@@ -271,6 +319,8 @@ impl ThemeColors {
 
     pub fn presets() -> Vec<Self> {
         vec![
+            Self::material_you_dark(),
+            Self::material_you_light(),
             Self::cyber_dark(),
             Self::classic_commander(),
             Self::catppuccin_mocha(),
@@ -374,7 +424,7 @@ impl Default for AppConfig {
         }
         Self {
             language: Language::Korean,
-            theme: ThemeColors::cyber_dark(),
+            theme: ThemeColors::material_you_dark(),
             custom_themes: Vec::new(),
             layout: LayoutConfig::default(),
             ai: AiConfig::default(),

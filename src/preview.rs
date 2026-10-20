@@ -263,7 +263,8 @@ impl QuickLookPreview {
         let builder = egui::ViewportBuilder::default()
             .with_title(&title)
             .with_inner_size([840.0, 650.0])
-            .with_min_inner_size([480.0, 380.0]);
+            .with_min_inner_size([480.0, 380.0])
+            .with_icon(std::sync::Arc::new(crate::icon::build_app_icon_data()));
 
         ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, class| {
             if vp_ctx.input(|i| i.viewport().close_requested()) {

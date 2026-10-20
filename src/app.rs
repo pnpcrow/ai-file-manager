@@ -344,6 +344,15 @@ impl AiCommanderApp {
         let show_hidden = self.config.layout.show_hidden_files;
 
         egui::menu::bar(ui, |ui| {
+            crate::icon::draw_material_app_logo(ui, 22.0);
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(i18n.app_title())
+                    .strong()
+                    .color(ThemeEngine::to_color32(self.config.theme.accent)),
+            );
+            ui.separator();
+
             // 1. File Menu
             ui.menu_button(format!("📁 {}", i18n.menu_file()), |ui| {
                 if ui.button(i18n.menu_new_window()).clicked() {
@@ -905,12 +914,18 @@ impl AiCommanderApp {
             .map(|(idx, w)| (idx, w.title.clone()))
             .collect();
 
+        let card_radius = (self.config.theme.corner_radius + 3.0).min(16.0);
         let frame = egui::Frame::group(ui.style())
-            .stroke(egui::Stroke::new(if is_active_pane { 1.8_f32 } else { 1.0_f32 }, border_color))
-            .inner_margin(egui::Margin::same(6.0));
+            .fill(ThemeEngine::to_color32(self.config.theme.bg_primary))
+            .rounding(egui::Rounding::same(card_radius))
+            .stroke(egui::Stroke::new(
+                if is_active_pane { 1.6_f32 } else { 0.9_f32 },
+                border_color,
+            ))
+            .inner_margin(egui::Margin::same(10.0));
 
         frame.show(ui, |ui| {
-            // 1. Drive & Bookmark Bar
+            // 1. Material Filter Chips — Drive & Bookmark Bar
             if self.config.layout.show_drive_bar {
                 ui.horizontal_wrapped(|ui| {
                     for drv in &self.available_drives {
@@ -939,9 +954,10 @@ impl AiCommanderApp {
                         }
                     }
                 });
+                ui.add_space(2.0);
             }
 
-            // 2. Multi-Tab Bar with Cross-Pane and Cross-Window Tab Transfer Context Menu
+            // 2. Material 3 Multi-Tab Bar with Active Indicator Line & Cross-Window Context Menu
             let mut tab_to_close: Option<usize> = None;
             let mut tab_to_duplicate: Option<PathBuf> = None;
             let mut move_tab_other_pane: Option<usize> = None;
@@ -955,7 +971,21 @@ impl AiCommanderApp {
                 let num_tabs = pane.tabs.len();
                 for (t_idx, tab) in pane.tabs.iter_mut().enumerate() {
                     let is_cur_tab = t_idx == pane.active_tab;
-                    let resp = ui.selectable_label(is_cur_tab, tab.title());
+                    let tab_text = if is_cur_tab {
+                        egui::RichText::new(format!("📁 {}", tab.title())).strong()
+                    } else {
+                        egui::RichText::new(tab.title())
+                    };
+                    let resp = ui.selectable_label(is_cur_tab, tab_text);
+                    if is_cur_tab {
+                        // Material 3 Active Tab Bottom Indicator Pill
+                        let r = resp.rect;
+                        ui.painter().hline(
+                            (r.left() + 4.0)..=(r.right() - 4.0),
+                            r.bottom() - 1.0,
+                            egui::Stroke::new(2.4_f32, accent),
+                        );
+                    }
                     if resp.clicked() {
                         pane.active_tab = t_idx;
                         activate_this_pane = true;
@@ -1983,7 +2013,8 @@ impl AiCommanderApp {
             let title = self.window_mgr.windows[win_idx].title.clone();
             let builder = egui::ViewportBuilder::default()
                 .with_title(&title)
-                .with_inner_size([1150.0, 720.0]);
+                .with_inner_size([1150.0, 720.0])
+                .with_icon(std::sync::Arc::new(crate::icon::build_app_icon_data()));
 
             ctx.show_viewport_immediate(vp_id, builder, |ctx, _class| {
                 if ctx.input(|i| i.viewport().close_requested()) {

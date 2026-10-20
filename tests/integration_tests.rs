@@ -349,3 +349,17 @@ fn test_quick_look_preview_modes_and_selection_sync() {
     assert!(matches!(preview.content, PreviewContent::Media { .. }));
 }
 
+#[test]
+fn test_material_app_icon_generation() {
+    let icon_data = ai_file_manager::icon::build_app_icon_data();
+    assert_eq!(icon_data.width, 64);
+    assert_eq!(icon_data.height, 64);
+    assert_eq!(icon_data.rgba.len(), 64 * 64 * 4);
+
+    let assets_dir = std::path::Path::new("assets");
+    ai_file_manager::icon::save_app_icon_assets(assets_dir).unwrap();
+    assert!(assets_dir.join("app_icon.png").exists());
+    assert!(assets_dir.join("app_icon.ico").exists());
+}
+
+

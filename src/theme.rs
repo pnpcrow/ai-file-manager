@@ -36,22 +36,38 @@ impl ThemeEngine {
         visuals.error_fg_color = Self::to_color32(theme.danger);
 
         let rounding = egui::Rounding::same(theme.corner_radius);
-        visuals.window_rounding = rounding;
+        let card_rounding = egui::Rounding::same((theme.corner_radius + 3.0).min(16.0));
+        visuals.window_rounding = card_rounding;
         visuals.menu_rounding = rounding;
         visuals.window_stroke = egui::Stroke::new(1.0_f32, border);
+
+        // Material Design 3 Elevation Shadows
+        let shadow_alpha = if theme.is_dark { 110 } else { 40 };
+        visuals.window_shadow = egui::epaint::Shadow {
+            offset: egui::vec2(0.0, 4.0),
+            blur: 14.0,
+            spread: 1.0,
+            color: egui::Color32::from_black_alpha(shadow_alpha),
+        };
+        visuals.popup_shadow = egui::epaint::Shadow {
+            offset: egui::vec2(0.0, 3.0),
+            blur: 10.0,
+            spread: 0.5,
+            color: egui::Color32::from_black_alpha(shadow_alpha),
+        };
 
         visuals.selection.bg_fill = bg_selected;
         visuals.selection.stroke = egui::Stroke::new(1.0_f32, accent);
 
         visuals.widgets.noninteractive.bg_fill = bg_primary;
         visuals.widgets.noninteractive.weak_bg_fill = bg_secondary;
-        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, border);
+        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(0.8_f32, border);
         visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, text_secondary);
         visuals.widgets.noninteractive.rounding = rounding;
 
         visuals.widgets.inactive.bg_fill = bg_secondary;
         visuals.widgets.inactive.weak_bg_fill = bg_secondary;
-        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, border);
+        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(0.8_f32, border);
         visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, text_primary);
         visuals.widgets.inactive.rounding = rounding;
 
@@ -67,8 +83,17 @@ impl ThemeEngine {
         visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5_f32, text_primary);
         visuals.widgets.active.rounding = rounding;
 
+        visuals.widgets.open.bg_fill = bg_selected;
+        visuals.widgets.open.weak_bg_fill = bg_selected;
+        visuals.widgets.open.bg_stroke = egui::Stroke::new(1.2_f32, accent);
+        visuals.widgets.open.fg_stroke = egui::Stroke::new(1.2_f32, text_primary);
+        visuals.widgets.open.rounding = rounding;
+
         style.visuals = visuals;
-        style.spacing.item_spacing = egui::vec2(theme.item_spacing * 1.5, theme.item_spacing);
+        style.spacing.item_spacing = egui::vec2(theme.item_spacing * 1.6, theme.item_spacing);
+        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        style.spacing.window_margin = egui::Margin::same(12.0);
+        style.spacing.menu_margin = egui::Margin::same(8.0);
 
         let base_size = theme.font_size.clamp(10.0, 24.0);
         style.text_styles.insert(

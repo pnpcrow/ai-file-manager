@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use ai_file_manager::app::AiCommanderApp;
+use ai_file_manager::icon::{build_app_icon_data, save_app_icon_assets};
 use eframe::egui;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub fn configure_system_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
@@ -41,12 +43,14 @@ pub fn configure_system_fonts(ctx: &egui::Context) {
 
 fn main() -> eframe::Result<()> {
     let initial_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let _ = save_app_icon_assets(Path::new("assets"));
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1560.0, 940.0])
             .with_min_inner_size([980.0, 640.0])
-            .with_title("AI Commander File Manager — Dual-Pane + TTY + Needle3 & AI Agent"),
+            .with_title("AI Commander File Manager — Material Design Edition")
+            .with_icon(Arc::new(build_app_icon_data())),
         ..Default::default()
     };
 
