@@ -40,6 +40,7 @@ pub struct ImageQuickEditState {
     pub contrast_delta: f32,
     pub last_status: Option<String>,
     pub bound_path: Option<PathBuf>,
+    pub show_overlay_tools: bool,
 }
 
 impl Default for ImageQuickEditState {
@@ -54,6 +55,7 @@ impl Default for ImageQuickEditState {
             contrast_delta: 15.0,
             last_status: None,
             bound_path: None,
+            show_overlay_tools: true,
         }
     }
 }
@@ -331,160 +333,286 @@ pub fn render_image_context_menu(
     result
 }
 
-/// Renders the Image Quick Edit toolbar inside the Quick Look Preview Window
-pub fn render_preview_image_toolbar(
-    ui: &mut egui::Ui,
+/// Renders a compact, floating Material 3 Overlay Pill Bar over the bottom of the Image Preview canvas.
+/// Takes zero layout space from the image viewer and provides 1-click Rotate, Flip, Resize popover,
+/// Filters/Save-mode popover, and Zoom controls.
+pub fn render_preview_image_overlay(
+    ctx: &egui::Context,
     image_path: &Path,
+    img_w: u32,
+    img_h: u32,
+    fit_to_window: &mut bool,
+    image_zoom: &mut f32,
     state: &mut ImageQuickEditState,
     i18n: &I18n,
     is_ko: bool,
 ) -> Option<Result<PathBuf, String>> {
     let mut triggered = None;
 
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(format!("🎨 {}", i18n.image_quick_edit()));
-            ui.separator();
-            ui.radio_value(
-                &mut state.save_mode,
-                SaveTargetMode::OverwriteInPlace,
-                if is_ko {
-                    "원본 덮어쓰기"
-                } else {
-                    "Overwrite In-Place"
-                },
-            );
-            ui.radio_value(
-                &mut state.save_mode,
-                SaveTargetMode::SaveAsCopy,
-                if is_ko {
-                    "새 사본으로 저장"
-                } else {
-                    "Save as Copy"
-                },
-            );
-        });
+    egui::Area::new(egui::Id::new("preview_image_floating_overlay_pill"))
+        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -14.0))
+        .order(egui::Order::Foreground)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let pill_frame = egui::Frame::none()
+                .fill(egui::Color32::from_rgba_unmultiplied(15, 19, 28, 224))
+                .rounding(egui::Rounding::same(22.0))
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    egui::Color32::from_rgba_unmultiplied(99, 102, 241, 140),
+                ))
+                .inner_margin(egui::Margin::symmetric(12.0, 6.0));
 
-        ui.horizontal_wrapped(|ui| {
-            if ui.button(i18n.rotate_ccw()).clicked() {
-                triggered = Some(apply_image_operation(
-                    image_path,
-                    &ImageEditOp::Rotate90Ccw,
-                    state.save_mode,
-                ));
-            }
-            if ui.button(i18n.rotate_cw()).clicked() {
-                triggered = Some(apply_image_operation(
-                    image_path,
-                    &ImageEditOp::Rotate90Cw,
-                    state.save_mode,
-                ));
-            }
-            if ui.button(i18n.rotate_180()).clicked() {
-                triggered = Some(apply_image_operation(
-                    image_path,
-                    &ImageEditOp::Rotate180,
-                    state.save_mode,
-                ));
-            }
-            if ui.button(i18n.flip_horizontal()).clicked() {
-                triggered = Some(apply_image_operation(
-                    image_path,
-                    &ImageEditOp::FlipHorizontal,
-                    state.save_mode,
-                ));
-            }
-            if ui.button(i18n.flip_vertical()).clicked() {
-                triggered = Some(apply_image_operation(
-                    image_path,
-                    &ImageEditOp::FlipVertical,
-                    state.save_mode,
-                ));
-            }
-            if ui
-                .button(if is_ko { "🌑 흑백" } else { "🌑 Gray" })
-                .clicked()
-            {
-                triggered = Some(apply_image_operation(
-                    image_path,
-                    &ImageEditOp::Grayscale,
-                    state.save_mode,
-                ));
-            }
-            if ui
-                .button(if is_ko { "☀ 밝기+" } else { "☀ Bright+" })
-                .clicked()
-            {
-                triggered = Some(apply_image_operation(
-                    image_path,
-                    &ImageEditOp::Brightness(20),
-                    state.save_mode,
-                ));
-            }
-            if ui
-                .button(if is_ko { "🌙 밝기-" } else { "🌙 Bright-" })
-                .clicked()
-            {
-                triggered = Some(apply_image_operation(
-                    image_path,
-                    &ImageEditOp::Brightness(-20),
-                    state.save_mode,
-                ));
-            }
-        });
+            pill_frame.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
 
-        ui.horizontal_wrapped(|ui| {
-            ui.label(i18n.quick_resize());
-            for pct in [25u32, 50, 75, 150, 200] {
-                if ui.small_button(format!("{}%", pct)).clicked() {
-                    triggered = Some(apply_image_operation(
-                        image_path,
-                        &ImageEditOp::ResizePercent(pct),
-                        state.save_mode,
-                    ));
-                }
-            }
-            ui.separator();
-            ui.label("W:");
-            ui.add(
-                egui::DragValue::new(&mut state.custom_width)
-                    .range(1..=16384)
-                    .speed(4.0),
-            );
-            ui.label("H:");
-            ui.add(
-                egui::DragValue::new(&mut state.custom_height)
-                    .range(1..=16384)
-                    .speed(4.0),
-            );
-            ui.checkbox(
-                &mut state.preserve_aspect,
-                if is_ko { "비율 유지" } else { "Lock Aspect" },
-            );
-            if ui
-                .button(if is_ko {
-                    "리사이즈 적용"
-                } else {
-                    "Apply Resize"
-                })
-                .clicked()
-            {
-                triggered = Some(apply_image_operation(
-                    image_path,
-                    &ImageEditOp::ResizeExact {
-                        width: state.custom_width,
-                        height: state.custom_height,
-                        preserve_aspect: state.preserve_aspect,
-                    },
-                    state.save_mode,
-                ));
-            }
-        });
+                    // Toggle button to collapse/expand the floating overlay tools
+                    let toggle_label = if state.show_overlay_tools {
+                        "🎨"
+                    } else if is_ko {
+                        "🎨 편집/줌"
+                    } else {
+                        "🎨 Edit/Zoom"
+                    };
+                    if ui
+                        .small_button(toggle_label)
+                        .on_hover_text(if is_ko {
+                            "오버레이 편집 바 접기/펼치기"
+                        } else {
+                            "Toggle Overlay Edit Bar"
+                        })
+                        .clicked()
+                    {
+                        state.show_overlay_tools = !state.show_overlay_tools;
+                    }
 
-        if let Some(status) = &state.last_status {
-            ui.small(status);
-        }
-    });
+                    if !state.show_overlay_tools {
+                        ui.small(
+                            egui::RichText::new(format!("{}×{}", img_w, img_h))
+                                .color(egui::Color32::from_rgb(148, 163, 184)),
+                        );
+                        return;
+                    }
+
+                    ui.separator();
+
+                    // 1-Click Rotate & Flip Icon Buttons
+                    if ui
+                        .button("↺")
+                        .on_hover_text(i18n.rotate_ccw())
+                        .clicked()
+                    {
+                        triggered = Some(apply_image_operation(
+                            image_path,
+                            &ImageEditOp::Rotate90Ccw,
+                            state.save_mode,
+                        ));
+                    }
+                    if ui
+                        .button("↻")
+                        .on_hover_text(i18n.rotate_cw())
+                        .clicked()
+                    {
+                        triggered = Some(apply_image_operation(
+                            image_path,
+                            &ImageEditOp::Rotate90Cw,
+                            state.save_mode,
+                        ));
+                    }
+                    if ui
+                        .button("↔")
+                        .on_hover_text(i18n.flip_horizontal())
+                        .clicked()
+                    {
+                        triggered = Some(apply_image_operation(
+                            image_path,
+                            &ImageEditOp::FlipHorizontal,
+                            state.save_mode,
+                        ));
+                    }
+                    if ui
+                        .button("↕")
+                        .on_hover_text(i18n.flip_vertical())
+                        .clicked()
+                    {
+                        triggered = Some(apply_image_operation(
+                            image_path,
+                            &ImageEditOp::FlipVertical,
+                            state.save_mode,
+                        ));
+                    }
+
+                    // Compact Resize Popover Menu
+                    ui.menu_button(if is_ko { "📐 크기" } else { "📐 Resize" }, |ui| {
+                        ui.set_min_width(210.0);
+                        ui.small(if is_ko {
+                            "빠른 비율 리사이즈"
+                        } else {
+                            "Quick Scale"
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            for pct in [25u32, 50, 75, 150, 200] {
+                                if ui.small_button(format!("{}%", pct)).clicked() {
+                                    triggered = Some(apply_image_operation(
+                                        image_path,
+                                        &ImageEditOp::ResizePercent(pct),
+                                        state.save_mode,
+                                    ));
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                        ui.separator();
+                        ui.small(if is_ko {
+                            "해상도 직접 지정"
+                        } else {
+                            "Custom Dimensions"
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("W");
+                            ui.add(
+                                egui::DragValue::new(&mut state.custom_width)
+                                    .range(1..=16384)
+                                    .speed(4.0),
+                            );
+                            ui.label("× H");
+                            ui.add(
+                                egui::DragValue::new(&mut state.custom_height)
+                                    .range(1..=16384)
+                                    .speed(4.0),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.checkbox(
+                                &mut state.preserve_aspect,
+                                if is_ko { "비율 유지" } else { "Aspect" },
+                            );
+                            if ui
+                                .button(if is_ko { "적용" } else { "Apply" })
+                                .clicked()
+                            {
+                                triggered = Some(apply_image_operation(
+                                    image_path,
+                                    &ImageEditOp::ResizeExact {
+                                        width: state.custom_width,
+                                        height: state.custom_height,
+                                        preserve_aspect: state.preserve_aspect,
+                                    },
+                                    state.save_mode,
+                                ));
+                                ui.close_menu();
+                            }
+                        });
+                    });
+
+                    // Compact Filter & Save Target Popover Menu
+                    ui.menu_button(if is_ko { "✨ 효과" } else { "✨ Filter" }, |ui| {
+                        ui.set_min_width(180.0);
+                        ui.small(if is_ko { "저장 방식" } else { "Save Mode" });
+                        ui.radio_value(
+                            &mut state.save_mode,
+                            SaveTargetMode::OverwriteInPlace,
+                            if is_ko { "원본 덮어쓰기" } else { "Overwrite" },
+                        );
+                        ui.radio_value(
+                            &mut state.save_mode,
+                            SaveTargetMode::SaveAsCopy,
+                            if is_ko { "사본으로 저장" } else { "Save Copy" },
+                        );
+                        ui.separator();
+                        if ui
+                            .button(if is_ko { "🌑 흑백 변환" } else { "🌑 Grayscale" })
+                            .clicked()
+                        {
+                            triggered = Some(apply_image_operation(
+                                image_path,
+                                &ImageEditOp::Grayscale,
+                                state.save_mode,
+                            ));
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button(if is_ko { "🌗 색상 반전" } else { "🌗 Invert" })
+                            .clicked()
+                        {
+                            triggered = Some(apply_image_operation(
+                                image_path,
+                                &ImageEditOp::Invert,
+                                state.save_mode,
+                            ));
+                            ui.close_menu();
+                        }
+                        ui.horizontal(|ui| {
+                            if ui
+                                .small_button(if is_ko { "☀ 밝기+" } else { "☀ Bright+" })
+                                .clicked()
+                            {
+                                triggered = Some(apply_image_operation(
+                                    image_path,
+                                    &ImageEditOp::Brightness(20),
+                                    state.save_mode,
+                                ));
+                                ui.close_menu();
+                            }
+                            if ui
+                                .small_button(if is_ko { "🌙 밝기-" } else { "🌙 Bright-" })
+                                .clicked()
+                            {
+                                triggered = Some(apply_image_operation(
+                                    image_path,
+                                    &ImageEditOp::Brightness(-20),
+                                    state.save_mode,
+                                ));
+                                ui.close_menu();
+                            }
+                        });
+                        ui.separator();
+                        ui.small(if is_ko { "포맷 변환 (사본)" } else { "Convert Format" });
+                        ui.horizontal(|ui| {
+                            for fmt in ["png", "jpg", "webp", "bmp"] {
+                                if ui.small_button(fmt.to_uppercase()).clicked() {
+                                    triggered = Some(apply_image_operation(
+                                        image_path,
+                                        &ImageEditOp::ConvertFormat(fmt.to_string()),
+                                        SaveTargetMode::SaveAsCopy,
+                                    ));
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    });
+
+                    ui.separator();
+
+                    // Compact Zoom & Fit Controls inside the same overlay pill
+                    let fit_label = if is_ko { "맞춤" } else { "Fit" };
+                    if ui.selectable_label(*fit_to_window, fit_label).clicked() {
+                        *fit_to_window = !*fit_to_window;
+                    }
+                    if !*fit_to_window {
+                        if ui.small_button("➖").clicked() {
+                            *image_zoom = (*image_zoom - 0.25).clamp(0.1, 5.0);
+                        }
+                        if ui
+                            .small_button(format!("{:.0}%", *image_zoom * 100.0))
+                            .on_hover_text("100% Reset")
+                            .clicked()
+                        {
+                            *image_zoom = 1.0;
+                        }
+                        if ui.small_button("➕").clicked() {
+                            *image_zoom = (*image_zoom + 0.25).clamp(0.1, 5.0);
+                        }
+                    }
+
+                    ui.small(
+                        egui::RichText::new(format!("{}×{}", img_w, img_h))
+                            .color(egui::Color32::from_rgb(148, 163, 184)),
+                    );
+                });
+            });
+        });
 
     triggered
 }

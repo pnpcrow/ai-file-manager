@@ -2,7 +2,7 @@ use crate::fs_engine::{
     format_bytes, inspect_zip_archive, FileCategory, FileEntry, ZipEntryInfo,
 };
 use crate::i18n::I18n;
-use crate::image_editor::{render_preview_image_toolbar, ImageQuickEditState};
+use crate::image_editor::{render_preview_image_overlay, ImageQuickEditState};
 use eframe::egui;
 use image::GenericImageView;
 use std::fs;
@@ -262,8 +262,8 @@ impl QuickLookPreview {
         let vp_id = egui::ViewportId::from_hash_of("macos_finder_quick_look_native_window");
         let builder = egui::ViewportBuilder::default()
             .with_title(&title)
-            .with_inner_size([840.0, 650.0])
-            .with_min_inner_size([480.0, 380.0])
+            .with_inner_size([660.0, 480.0])
+            .with_min_inner_size([380.0, 280.0])
             .with_icon(std::sync::Arc::new(crate::icon::build_app_icon_data()));
 
         ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, class| {
@@ -288,7 +288,7 @@ impl QuickLookPreview {
                     .id(egui::Id::new("macos_finder_quick_look_window_fallback"))
                     .open(&mut embedded_open)
                     .resizable(true)
-                    .default_size([760.0, 600.0])
+                    .default_size([640.0, 460.0])
                     .show(vp_ctx, |ui| {
                         if self.render_preview_body(ui, vp_ctx, i18n, is_ko, &mut win_open) {
                             disk_modified = true;
@@ -331,535 +331,416 @@ impl QuickLookPreview {
             return false;
         };
 
-        // Header Metadata Bar + Navigation & Close Controls
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.heading(format!("{} {}", entry.category.icon_glyph(), entry.name));
-                ui.separator();
-                ui.label(
-                    egui::RichText::new(entry.category.label(is_ko))
-                        .color(entry.category.badge_color())
-                        .strong(),
+        // Slim 1-Line Minimal Header Bar (details tucked into ℹ hover tooltip)
+        ui.horizontal(|ui| {
+            ui.strong(format!("{} {}", entry.category.icon_glyph(), entry.name));
+            if !entry.is_dir {
+                ui.small(
+                    egui::RichText::new(entry.formatted_size())
+                        .color(egui::Color32::from_rgb(148, 163, 184)),
                 );
-                if !entry.is_dir {
-                    ui.separator();
-                    ui.label(format!("📏 {}", entry.formatted_size()));
+            }
+            let info_tooltip = format!(
+                "{}: {}\n{}: {}\n{}: {}",
+                if is_ko { "분류" } else { "Type" },
+                entry.category.label(is_ko),
+                if is_ko { "수정일" } else { "Modified" },
+                entry.modified_str,
+                if is_ko { "경로" } else { "Path" },
+                entry.path.display()
+            );
+            ui.small_button("ℹ").on_hover_text(info_tooltip);
+
+            if let Some(banner) = &self.status_banner {
+                ui.colored_label(egui::Color32::from_rgb(52, 211, 153), banner);
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("✖")
+                    .on_hover_text("Space / Esc")
+                    .clicked()
+                {
+                    *win_open = false;
                 }
-                if !entry.modified_str.is_empty() {
-                    ui.separator();
-                    ui.label(format!("🕒 {}", entry.modified_str));
+                if ui
+                    .small_button("▶")
+                    .on_hover_text(if is_ko { "다음 항목 (↓)" } else { "Next (↓)" })
+                    .clicked()
+                {
+                    self.pending_cursor_delta = 1;
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .button(if is_ko {
-                            "✖ 닫기 (Space/Esc)"
+                if ui
+                    .small_button("◀")
+                    .on_hover_text(if is_ko { "이전 항목 (↑)" } else { "Prev (↑)" })
+                    .clicked()
+                {
+                    self.pending_cursor_delta = -1;
+                }
+            });
+        });
+
+        ui.separator();
+
+        let mut reload_requested = false;
+        let mut new_status: Option<String> = None;
+
+        match &mut self.content {
+            PreviewContent::None => {
+                ui.label("No preview available.");
+            }
+            PreviewContent::Directory {
+                folder_count,
+                file_count,
+                total_size,
+                category_counts: _,
+                sample_items,
+            } => {
+                ui.horizontal(|ui| {
+                    ui.small(format!(
+                        "📁 {} {}   📄 {} {}   💾 {}",
+                        if is_ko { "폴더" } else { "Folders" },
+                        folder_count,
+                        if is_ko { "파일" } else { "Files" },
+                        file_count,
+                        format_bytes(*total_size)
+                    ));
+                });
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for item in sample_items.iter() {
+                            ui.monospace(item);
+                        }
+                    });
+            }
+            PreviewContent::Image {
+                width,
+                height,
+                color_type: _,
+                rgb_histogram: _,
+            } => {
+                let w = *width;
+                let h = *height;
+
+                // Full-bleed Image Canvas occupying 100% of remaining preview window area
+                egui::Frame::canvas(ui.style())
+                    .fill(egui::Color32::from_rgb(11, 14, 20))
+                    .rounding(egui::Rounding::same(8.0))
+                    .inner_margin(egui::Margin::same(4.0))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::both()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if let Some(tex) = &self.image_texture {
+                                    let avail = ui.available_size();
+                                    let display_size = if self.fit_to_window {
+                                        let scale_x =
+                                            (avail.x - 12.0).max(64.0) / w.max(1) as f32;
+                                        let scale_y =
+                                            (avail.y - 12.0).max(64.0) / h.max(1) as f32;
+                                        let scale = scale_x.min(scale_y).min(2.5);
+                                        egui::vec2(w as f32 * scale, h as f32 * scale)
+                                    } else {
+                                        egui::vec2(
+                                            w as f32 * self.image_zoom,
+                                            h as f32 * self.image_zoom,
+                                        )
+                                    };
+                                    ui.centered_and_justified(|ui| {
+                                        ui.image((tex.id(), display_size));
+                                    });
+                                }
+                            });
+                    });
+
+                // Compact Floating Overlay Pill Bar at bottom-center of image preview
+                if let Some(op_res) = render_preview_image_overlay(
+                    ctx,
+                    &entry.path,
+                    w,
+                    h,
+                    &mut self.fit_to_window,
+                    &mut self.image_zoom,
+                    &mut self.image_edit_state,
+                    i18n,
+                    is_ko,
+                ) {
+                    match op_res {
+                        Ok(saved_path) => {
+                            let fname = saved_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("saved");
+                            new_status = Some(format!("✓ {}", fname));
+                            disk_modified = true;
+                            reload_requested = true;
+                        }
+                        Err(err) => {
+                            new_status = Some(format!("❌ {}", err));
+                        }
+                    }
+                }
+            }
+            PreviewContent::PdfDocument {
+                version,
+                page_count,
+                metadata: _,
+                pages_text,
+                current_page,
+            } => {
+                ui.horizontal(|ui| {
+                    ui.small(format!("📕 PDF v{}", version));
+                    ui.separator();
+                    if ui.small_button("◀").clicked() && *current_page > 0 {
+                        *current_page -= 1;
+                    }
+                    ui.small(format!(
+                        "{} / {}",
+                        (*current_page + 1).min((*page_count).max(1)),
+                        (*page_count).max(1)
+                    ));
+                    if ui.small_button("▶").clicked() && *current_page + 1 < pages_text.len() {
+                        *current_page += 1;
+                    }
+                });
+
+                let page_str = pages_text
+                    .get(*current_page)
+                    .map(|s| s.as_str())
+                    .unwrap_or("(No extractable text on this page)");
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut page_str.to_string())
+                                .font(egui::TextStyle::Monospace)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(20)
+                                .interactive(false),
+                        );
+                    });
+            }
+            PreviewContent::Media {
+                media_kind,
+                container_info,
+                estimated_duration_secs,
+                bitrate_kbps,
+                sample_rate_hz,
+                channels,
+                waveform_bars,
+            } => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.small(format!(
+                        "🎬 {} · {} · {:.1}s · ~{} kbps",
+                        media_kind, container_info, *estimated_duration_secs, bitrate_kbps
+                    ));
+                    if *sample_rate_hz > 0 {
+                        ui.small(format!("· {} Hz ({} ch)", sample_rate_hz, channels));
+                    }
+                });
+
+                ui.add_space(6.0);
+                let (wave_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width().max(260.0), 96.0),
+                    egui::Sense::click(),
+                );
+                if ui.is_rect_visible(wave_rect) {
+                    let painter = ui.painter();
+                    painter.rect_filled(
+                        wave_rect,
+                        egui::Rounding::same(6.0),
+                        egui::Color32::from_rgb(15, 18, 26),
+                    );
+                    let n = waveform_bars.len().max(1);
+                    let bw = wave_rect.width() / n as f32;
+                    let progress_ratio = if *estimated_duration_secs > 0.0 {
+                        (self.media_position_secs / *estimated_duration_secs).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    for (i, &amp) in waveform_bars.iter().enumerate() {
+                        let bar_pos = i as f32 / n as f32;
+                        let bh = (amp.clamp(0.08, 1.0)) * (wave_rect.height() - 14.0);
+                        let cy = wave_rect.center().y;
+                        let r = egui::Rect::from_min_max(
+                            egui::pos2(
+                                wave_rect.left() + i as f32 * bw + 1.0,
+                                cy - bh * 0.5,
+                            ),
+                            egui::pos2(
+                                wave_rect.left() + (i + 1) as f32 * bw - 1.0,
+                                cy + bh * 0.5,
+                            ),
+                        );
+                        let color = if bar_pos <= progress_ratio {
+                            egui::Color32::from_rgb(56, 189, 248)
                         } else {
-                            "✖ Close (Space/Esc)"
+                            egui::Color32::from_rgb(71, 85, 105)
+                        };
+                        painter.rect_filled(r, egui::Rounding::same(2.0), color);
+                    }
+                }
+
+                if self.media_playing {
+                    let dt = ctx.input(|i| i.stable_dt).min(0.1);
+                    self.media_position_secs += dt;
+                    if self.media_position_secs >= *estimated_duration_secs {
+                        self.media_position_secs = 0.0;
+                        self.media_playing = false;
+                    }
+                    ctx.request_repaint();
+                }
+
+                let max_dur = (*estimated_duration_secs).max(1.0);
+                ui.horizontal(|ui| {
+                    let btn_text = if self.media_playing { "⏸" } else { "▶" };
+                    if ui.button(btn_text).clicked() {
+                        self.media_playing = !self.media_playing;
+                    }
+                    if ui.button("⏹").clicked() {
+                        self.media_playing = false;
+                        self.media_position_secs = 0.0;
+                    }
+                    ui.add(
+                        egui::Slider::new(&mut self.media_position_secs, 0.0..=max_dur)
+                            .suffix("s"),
+                    );
+                    if ui
+                        .small_button(if is_ko {
+                            "🗔 외부 플레이어"
+                        } else {
+                            "🗔 Open Player"
                         })
                         .clicked()
                     {
-                        *win_open = false;
-                    }
-                    if ui
-                        .small_button(if is_ko { "▼ 다음 항목" } else { "▼ Next" })
-                        .clicked()
-                    {
-                        self.pending_cursor_delta = 1;
-                    }
-                    if ui
-                        .small_button(if is_ko { "▲ 이전 항목" } else { "▲ Prev" })
-                        .clicked()
-                    {
-                        self.pending_cursor_delta = -1;
+                        let _ = open_with_system_default(&entry.path);
                     }
                 });
-            });
-            ui.small(entry.path.to_string_lossy().to_string());
-        });
-
-                if let Some(banner) = &self.status_banner {
-                    ui.colored_label(egui::Color32::from_rgb(52, 211, 153), banner);
-                }
-
-                ui.separator();
-
-                let mut reload_requested = false;
-                let mut new_status: Option<String> = None;
-
-                match &mut self.content {
-                    PreviewContent::None => {
-                        ui.label("No preview available.");
-                    }
-                    PreviewContent::Directory {
-                        folder_count,
-                        file_count,
-                        total_size,
-                        category_counts,
-                        sample_items,
-                    } => {
-                        ui.heading(if is_ko {
-                            "📁 폴더 요약 정보 (Folder Quick Look)"
-                        } else {
-                            "📁 Folder Quick Look Summary"
-                        });
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label(format!(
-                                "📁 {}: {}",
-                                if is_ko { "하위 폴더" } else { "Subfolders" },
-                                folder_count
-                            ));
-                            ui.separator();
-                            ui.label(format!(
-                                "📄 {}: {}",
-                                if is_ko { "파일 수" } else { "Files" },
-                                file_count
-                            ));
-                            ui.separator();
-                            ui.label(format!(
-                                "💾 {}: {}",
-                                if is_ko { "합계 크기" } else { "Total Size" },
-                                format_bytes(*total_size)
-                            ));
-                        });
-                        ui.separator();
-                        ui.strong(if is_ko {
-                            "파일 종류별 분포:"
-                        } else {
-                            "File Type Breakdown:"
-                        });
-                        for (cat, cnt) in category_counts.iter() {
-                            ui.horizontal(|ui| {
-                                ui.colored_label(
-                                    cat.badge_color(),
-                                    format!("{} {}", cat.icon_glyph(), cat.label(is_ko)),
-                                );
-                                ui.label(format!("{} items", cnt));
-                            });
-                        }
-                        ui.separator();
-                        ui.strong(if is_ko {
-                            "내부 항목 미리보기:"
-                        } else {
-                            "Items Inside Folder:"
-                        });
-                        egui::ScrollArea::vertical()
-                            .max_height(260.0)
-                            .show(ui, |ui| {
-                                for item in sample_items.iter() {
-                                    ui.monospace(item);
-                                }
-                            });
-                    }
-                    PreviewContent::Image {
-                        width,
-                        height,
-                        color_type,
-                        rgb_histogram,
-                    } => {
-                        let w = *width;
-                        let h = *height;
-                        let ct = color_type.clone();
-                        let hist = *rgb_histogram;
-
-                        // Image Quick Edit Menu / Toolbar embedded right inside Quick Look!
-                        if let Some(op_res) = render_preview_image_toolbar(
-                            ui,
-                            &entry.path,
-                            &mut self.image_edit_state,
-                            i18n,
-                            is_ko,
-                        ) {
-                            match op_res {
-                                Ok(saved_path) => {
-                                    new_status = Some(format!(
-                                        "✅ Image saved: {}",
-                                        saved_path.display()
-                                    ));
-                                    disk_modified = true;
-                                    reload_requested = true;
-                                }
-                                Err(err) => {
-                                    new_status = Some(format!("❌ Image edit error: {}", err));
-                                }
-                            }
-                        }
-
-                        ui.horizontal(|ui| {
-                            ui.label(format!("📐 {} × {} px ({})", w, h, ct));
-                            ui.separator();
-                            ui.checkbox(
-                                &mut self.fit_to_window,
-                                if is_ko { "창 크기에 맞춤" } else { "Fit to Window" },
-                            );
-                            if !self.fit_to_window {
-                                ui.add(
-                                    egui::Slider::new(&mut self.image_zoom, 0.1..=4.0)
-                                        .text("Zoom"),
-                                );
-                            }
-                        });
-
-                        // Render RGB mini histogram bar
-                        ui.horizontal(|ui| {
-                            ui.small("RGB Histogram:");
-                            let max_v = (*hist.iter().max().unwrap_or(&1)).max(1) as f32;
-                            let (rect, _) = ui.allocate_exact_size(
-                                egui::vec2(192.0, 22.0),
-                                egui::Sense::hover(),
-                            );
-                            let painter = ui.painter();
-                            painter.rect_filled(
-                                rect,
-                                egui::Rounding::same(2.0),
-                                egui::Color32::from_rgb(20, 22, 28),
-                            );
-                            let bar_w = rect.width() / 24.0;
-                            for (i, &val) in hist.iter().enumerate() {
-                                let ratio = (val as f32 / max_v).clamp(0.05, 1.0);
-                                let bh = ratio * (rect.height() - 2.0);
-                                let x0 = rect.left() + i as f32 * bar_w;
-                                let bar_rect = egui::Rect::from_min_max(
-                                    egui::pos2(x0, rect.bottom() - bh),
-                                    egui::pos2(x0 + bar_w - 1.0, rect.bottom()),
-                                );
-                                let c = if i < 8 {
-                                    egui::Color32::from_rgb(248, 113, 113)
-                                } else if i < 16 {
-                                    egui::Color32::from_rgb(52, 211, 153)
+            }
+            PreviewContent::TextOrCode {
+                text,
+                line_count,
+                word_count,
+                char_count,
+                editable_buffer,
+                is_editing,
+            } => {
+                ui.horizontal(|ui| {
+                    ui.small(format!("{} lines", line_count));
+                    ui.separator();
+                    ui.label("🔍");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.text_search_query)
+                            .desired_width(120.0)
+                            .hint_text(if is_ko { "검색..." } else { "Find..." }),
+                    );
+                    ui.separator();
+                    ui.checkbox(is_editing, if is_ko { "✏ 편집" } else { "✏ Edit" });
+                    if *is_editing
+                        && ui
+                            .small_button(if is_ko { "💾 저장" } else { "💾 Save" })
+                            .clicked()
+                    {
+                        match fs::write(&entry.path, editable_buffer.as_bytes()) {
+                            Ok(_) => {
+                                *text = editable_buffer.clone();
+                                *line_count = text.lines().count();
+                                *word_count = text.split_whitespace().count();
+                                *char_count = text.chars().count();
+                                new_status = Some(if is_ko {
+                                    "✓ 저장됨".to_string()
                                 } else {
-                                    egui::Color32::from_rgb(56, 189, 248)
-                                };
-                                painter.rect_filled(bar_rect, egui::Rounding::ZERO, c);
-                            }
-                        });
-
-                        ui.separator();
-                        egui::ScrollArea::both().show(ui, |ui| {
-                            if let Some(tex) = &self.image_texture {
-                                let avail = ui.available_size();
-                                let display_size = if self.fit_to_window {
-                                    let scale_x = (avail.x - 16.0).max(64.0) / w.max(1) as f32;
-                                    let scale_y = (avail.y - 16.0).max(64.0) / h.max(1) as f32;
-                                    let scale = scale_x.min(scale_y).min(2.0);
-                                    egui::vec2(w as f32 * scale, h as f32 * scale)
-                                } else {
-                                    egui::vec2(
-                                        w as f32 * self.image_zoom,
-                                        h as f32 * self.image_zoom,
-                                    )
-                                };
-                                ui.centered_and_justified(|ui| {
-                                    ui.image((tex.id(), display_size));
+                                    "✓ Saved".to_string()
                                 });
+                                disk_modified = true;
                             }
-                        });
+                            Err(e) => {
+                                new_status = Some(format!("❌ {}", e));
+                            }
+                        }
                     }
-                    PreviewContent::PdfDocument {
-                        version,
-                        page_count,
-                        metadata,
-                        pages_text,
-                        current_page,
-                    } => {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.strong(format!("📕 PDF v{} | {} Pages", version, page_count));
-                            ui.separator();
-                            if ui.button("◀ Prev Page").clicked() && *current_page > 0 {
-                                *current_page -= 1;
-                            }
-                            ui.label(format!(
-                                "Page {} / {}",
-                                (*current_page + 1).min((*page_count).max(1)),
-                                (*page_count).max(1)
-                            ));
-                            if ui.button("Next Page ▶").clicked()
-                                && *current_page + 1 < pages_text.len()
-                            {
-                                *current_page += 1;
-                            }
-                        });
+                });
 
-                        if !metadata.is_empty() {
-                            ui.horizontal_wrapped(|ui| {
-                                for (k, v) in metadata.iter() {
-                                    ui.small(format!("{}: {}  ", k, v));
-                                }
-                            });
-                        }
-                        ui.separator();
-
-                        let page_str = pages_text
-                            .get(*current_page)
-                            .map(|s| s.as_str())
-                            .unwrap_or("(No extractable text on this page)");
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            egui::Frame::canvas(ui.style())
-                                .inner_margin(egui::Margin::same(14.0))
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::TextEdit::multiline(&mut page_str.to_string())
-                                            .font(egui::TextStyle::Monospace)
-                                            .desired_width(f32::INFINITY)
-                                            .desired_rows(22)
-                                            .interactive(false),
-                                    );
-                                });
-                        });
-                    }
-                    PreviewContent::Media {
-                        media_kind,
-                        container_info,
-                        estimated_duration_secs,
-                        bitrate_kbps,
-                        sample_rate_hz,
-                        channels,
-                        waveform_bars,
-                    } => {
-                        ui.heading(format!("🎬 {} Media Quick Look Player", media_kind));
-                        ui.label(format!("Container / Stream: {}", container_info));
-                        ui.horizontal(|ui| {
-                            ui.label(format!(
-                                "⏱ Duration: {:.1}s",
-                                *estimated_duration_secs
-                            ));
-                            ui.separator();
-                            ui.label(format!("📶 Bitrate: ~{} kbps", bitrate_kbps));
-                            if *sample_rate_hz > 0 {
-                                ui.separator();
-                                ui.label(format!(
-                                    "🔊 {} Hz ({} ch)",
-                                    sample_rate_hz, channels
-                                ));
-                            }
-                        });
-
-                        ui.add_space(8.0);
-                        // Waveform / Spectrum Visualizer
-                        let (wave_rect, _) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width().max(320.0), 110.0),
-                            egui::Sense::click(),
-                        );
-                        if ui.is_rect_visible(wave_rect) {
-                            let painter = ui.painter();
-                            painter.rect_filled(
-                                wave_rect,
-                                egui::Rounding::same(6.0),
-                                egui::Color32::from_rgb(15, 18, 26),
-                            );
-                            let n = waveform_bars.len().max(1);
-                            let bw = wave_rect.width() / n as f32;
-                            let progress_ratio = if *estimated_duration_secs > 0.0 {
-                                (self.media_position_secs / *estimated_duration_secs).clamp(0.0, 1.0)
-                            } else {
-                                0.0
-                            };
-                            for (i, &amp) in waveform_bars.iter().enumerate() {
-                                let bar_pos = i as f32 / n as f32;
-                                let bh = (amp.clamp(0.08, 1.0)) * (wave_rect.height() - 16.0);
-                                let cy = wave_rect.center().y;
-                                let r = egui::Rect::from_min_max(
-                                    egui::pos2(
-                                        wave_rect.left() + i as f32 * bw + 1.0,
-                                        cy - bh * 0.5,
-                                    ),
-                                    egui::pos2(
-                                        wave_rect.left() + (i + 1) as f32 * bw - 1.0,
-                                        cy + bh * 0.5,
-                                    ),
-                                );
-                                let color = if bar_pos <= progress_ratio {
-                                    egui::Color32::from_rgb(56, 189, 248)
-                                } else {
-                                    egui::Color32::from_rgb(71, 85, 105)
-                                };
-                                painter.rect_filled(r, egui::Rounding::same(2.0), color);
-                            }
-                        }
-
-                        if self.media_playing {
-                            let dt = ctx.input(|i| i.stable_dt).min(0.1);
-                            self.media_position_secs += dt;
-                            if self.media_position_secs >= *estimated_duration_secs {
-                                self.media_position_secs = 0.0;
-                                self.media_playing = false;
-                            }
-                            ctx.request_repaint();
-                        }
-
-                        let max_dur = (*estimated_duration_secs).max(1.0);
-                        ui.horizontal(|ui| {
-                            let btn_text = if self.media_playing {
-                                "⏸ Pause"
-                            } else {
-                                "▶ Play Preview"
-                            };
-                            if ui.button(btn_text).clicked() {
-                                self.media_playing = !self.media_playing;
-                            }
-                            if ui.button("⏹ Stop").clicked() {
-                                self.media_playing = false;
-                                self.media_position_secs = 0.0;
-                            }
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if *is_editing {
                             ui.add(
-                                egui::Slider::new(&mut self.media_position_secs, 0.0..=max_dur)
-                                    .suffix("s"),
-                            );
-                            if ui
-                                .button(if is_ko {
-                                    "🗔 OS 기본 미디어 플레이어로 열기"
-                                } else {
-                                    "🗔 Open in OS Media Player"
-                                })
-                                .clicked()
-                            {
-                                let _ = open_with_system_default(&entry.path);
-                            }
-                        });
-                    }
-                    PreviewContent::TextOrCode {
-                        text,
-                        line_count,
-                        word_count,
-                        char_count,
-                        editable_buffer,
-                        is_editing,
-                    } => {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(format!(
-                                "Lines: {} | Words: {} | Chars: {}",
-                                line_count, word_count, char_count
-                            ));
-                            ui.separator();
-                            ui.label("🔍");
-                            ui.text_edit_singleline(&mut self.text_search_query);
-                            ui.separator();
-                            ui.checkbox(
-                                is_editing,
-                                if is_ko {
-                                    "✏ 빠른 편집 모드"
-                                } else {
-                                    "✏ Quick Edit Mode"
-                                },
-                            );
-                            if *is_editing
-                                && ui
-                                    .button(if is_ko {
-                                        "💾 파일 저장"
-                                    } else {
-                                        "💾 Save File"
-                                    })
-                                    .clicked()
-                            {
-                                match fs::write(&entry.path, editable_buffer.as_bytes()) {
-                                    Ok(_) => {
-                                        *text = editable_buffer.clone();
-                                        *line_count = text.lines().count();
-                                        *word_count = text.split_whitespace().count();
-                                        *char_count = text.chars().count();
-                                        new_status = Some(if is_ko {
-                                            "✅ 텍스트 파일이 저장되었습니다.".to_string()
-                                        } else {
-                                            "✅ File saved successfully.".to_string()
-                                        });
-                                        disk_modified = true;
-                                    }
-                                    Err(e) => {
-                                        new_status = Some(format!("❌ Save error: {}", e));
-                                    }
-                                }
-                            }
-                        });
-                        ui.separator();
-
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            if *is_editing {
-                                ui.add(
-                                    egui::TextEdit::multiline(editable_buffer)
-                                        .code_editor()
-                                        .desired_rows(24)
-                                        .desired_width(f32::INFINITY),
-                                );
-                            } else {
-                                let query = self.text_search_query.trim().to_lowercase();
-                                for (idx, line) in text.lines().take(1200).enumerate() {
-                                    if !query.is_empty()
-                                        && !line.to_lowercase().contains(&query)
-                                    {
-                                        continue;
-                                    }
-                                    ui.horizontal(|ui| {
-                                        ui.colored_label(
-                                            egui::Color32::from_rgb(100, 116, 139),
-                                            format!("{:>4} │", idx + 1),
-                                        );
-                                        ui.monospace(line);
-                                    });
-                                }
-                            }
-                        });
-                    }
-                    PreviewContent::Archive {
-                        entries,
-                        total_uncompressed,
-                        total_compressed,
-                    } => {
-                        ui.horizontal(|ui| {
-                            ui.strong(format!("📦 Archive Entries: {}", entries.len()));
-                            ui.separator();
-                            ui.label(format!(
-                                "Uncompressed: {} | Compressed: {}",
-                                format_bytes(*total_uncompressed),
-                                format_bytes(*total_compressed)
-                            ));
-                        });
-                        ui.separator();
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            egui::Grid::new("zip_preview_grid")
-                                .striped(true)
-                                .num_columns(3)
-                                .show(ui, |ui| {
-                                    ui.strong("Entry Path");
-                                    ui.strong("Original Size");
-                                    ui.strong("Compressed");
-                                    ui.end_row();
-                                    for item in entries.iter() {
-                                        ui.monospace(&item.name);
-                                        ui.label(format_bytes(item.uncompressed_size));
-                                        ui.label(format_bytes(item.compressed_size));
-                                        ui.end_row();
-                                    }
-                                });
-                        });
-                    }
-                    PreviewContent::BinaryHex {
-                        hex_dump,
-                        head_bytes,
-                    } => {
-                        ui.label(format!(
-                            "🗎 Binary / Hex Inspector (Showing first {} bytes)",
-                            head_bytes
-                        ));
-                        ui.separator();
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::multiline(&mut hex_dump.clone())
-                                    .font(egui::TextStyle::Monospace)
-                                    .desired_width(f32::INFINITY)
+                                egui::TextEdit::multiline(editable_buffer)
+                                    .code_editor()
                                     .desired_rows(22)
-                                    .interactive(false),
+                                    .desired_width(f32::INFINITY),
                             );
-                        });
-                    }
-                }
+                        } else {
+                            let query = self.text_search_query.trim().to_lowercase();
+                            for (idx, line) in text.lines().take(1200).enumerate() {
+                                if !query.is_empty() && !line.to_lowercase().contains(&query) {
+                                    continue;
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(100, 116, 139),
+                                        format!("{:>4} │", idx + 1),
+                                    );
+                                    ui.monospace(line);
+                                });
+                            }
+                        }
+                    });
+            }
+            PreviewContent::Archive {
+                entries,
+                total_uncompressed,
+                total_compressed: _,
+            } => {
+                ui.small(format!(
+                    "📦 {} items · {}",
+                    entries.len(),
+                    format_bytes(*total_uncompressed)
+                ));
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::Grid::new("zip_preview_grid")
+                            .striped(true)
+                            .num_columns(2)
+                            .show(ui, |ui| {
+                                for item in entries.iter() {
+                                    ui.monospace(&item.name);
+                                    ui.small(format_bytes(item.uncompressed_size));
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            }
+            PreviewContent::BinaryHex {
+                hex_dump,
+                head_bytes,
+            } => {
+                ui.small(format!("🗎 Hex ({} B)", head_bytes));
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut hex_dump.clone())
+                                .font(egui::TextStyle::Monospace)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(20)
+                                .interactive(false),
+                        );
+                    });
+            }
+        }
 
-                if let Some(st) = new_status {
-                    self.status_banner = Some(st.clone());
-                    self.image_edit_state.last_status = Some(st);
-                }
-                if reload_requested {
-                    self.force_reload(ctx);
-                }
+        if let Some(st) = new_status {
+            self.status_banner = Some(st.clone());
+            self.image_edit_state.last_status = Some(st);
+        }
+        if reload_requested {
+            self.force_reload(ctx);
+        }
         disk_modified
     }
 }
