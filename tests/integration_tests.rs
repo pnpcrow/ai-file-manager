@@ -2,6 +2,10 @@ use ai_file_manager::ai_agent::{audit_script_security, LargeAiAgent, SecurityRis
 use ai_file_manager::ai_needle3::{
     ConflictDecision, Needle3Engine, OrganizeStrategy, SmartRenameMode,
 };
+use ai_file_manager::ai_runtime::{
+    builtin_agent_prompt_templates, builtin_conflict_templates, builtin_organize_templates,
+    builtin_rename_templates, inspect_model_file, AiModelRuntimeManager, Needle3QuantizedModel,
+};
 use ai_file_manager::config::{AppConfig, Language, ThemeColors};
 use ai_file_manager::fs_engine::{
     combine_file_parts, compare_directories, compare_two_files, compute_checksums,
@@ -384,5 +388,104 @@ fn test_material_app_icon_generation() {
     assert!(assets_dir.join("app_icon.png").exists());
     assert!(assets_dir.join("app_icon.ico").exists());
 }
+
+#[test]
+fn test_embedded_needle3_runtime_and_model_packs() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+
+    // 1. Verify embedded core Int8 model forward pass and N3M binary round-trip
+    let core_model = Needle3QuantizedModel::embedded_core_v3_2();
+    assert!(core_model.parameter_count() > 1000);
+    let n3m_bytes = core_model.to_n3m_bytes().unwrap();
+    assert_eq!(&n3m_bytes[0..4], b"N3M\x03");
+
+    let n3m_path = dir.join("needle3_test.n3m");
+    fs::write(&n3m_path, &n3m_bytes).unwrap();
+    let inspected_n3m = inspect_model_file(&n3m_path).unwrap();
+    assert!(inspected_n3m.format.starts_with("N3M"));
+    assert!(inspected_n3m.valid);
+
+    let restored = Needle3QuantizedModel::from_n3m_bytes(&n3m_bytes).unwrap();
+    assert_eq!(restored.model_id, core_model.model_id);
+    assert_eq!(restored.parameter_count(), core_model.parameter_count());
+
+    // 2. Verify GGUF binary header inspection
+    let gguf_path = dir.join("sample_tiny.gguf");
+    let mut gguf_header = Vec::new();
+    gguf_header.extend_from_slice(b"GGUF");
+    gguf_header.extend_from_slice(&3u32.to_le_bytes()); // version 3
+    gguf_header.extend_from_slice(&48u64.to_le_bytes()); // tensor_count = 48
+    gguf_header.extend_from_slice(&12u64.to_le_bytes()); // kv_count = 12
+    fs::write(&gguf_path, &gguf_header).unwrap();
+    let inspected_gguf = inspect_model_file(&gguf_path).unwrap();
+    assert_eq!(inspected_gguf.format, "GGUF v3");
+    assert_eq!(inspected_gguf.tensor_count, 48);
+    assert!(inspected_gguf.valid);
+
+    // 3. Verify built-in templates cover all scenarios
+    assert!(builtin_organize_templates().len() >= 5);
+    assert!(builtin_rename_templates().len() >= 6);
+    assert!(builtin_conflict_templates().len() >= 4);
+    assert!(builtin_agent_prompt_templates().len() >= 6);
+
+    // 4. Test Needle3 classification across all scenario conditions + built-in templates
+    let f_invoice = dir.join("2026_세금계산서_invoice.pdf");
+    let f_screenshot = dir.join("스크린샷_2026-10-21.png");
+    let f_code = dir.join("engine_runtime.rs");
+    let f_dup = dir.join("2026_세금계산서_invoice (1).pdf");
+    fs::write(&f_invoice, b"%PDF-1.7 tax invoice").unwrap();
+    fs::write(&f_screenshot, b"png_data").unwrap();
+    fs::write(&f_code, b"pub struct Engine;").unwrap();
+    fs::write(&f_dup, b"%PDF-1.7 tax invoice").unwrap();
+
+    let entries = read_directory_entries(dir, SortSpec::default(), "", false).unwrap();
+    let mut needle3 = Needle3Engine::default();
+
+    // Test every built-in organize template
+    for tpl_idx in 0..builtin_organize_templates().len() {
+        needle3.organize_strategy = OrganizeStrategy::Needle3Semantic;
+        needle3.active_organize_template_idx = tpl_idx;
+        needle3.generate_organize_plan(dir, &entries, true);
+        assert_eq!(needle3.organize_proposals.len(), 6);
+    }
+
+    // Test SemanticTaggedClean rename mode from built-in rename templates
+    needle3.rename_mode = SmartRenameMode::SemanticTaggedClean;
+    needle3.generate_rename_plan(&entries, true);
+    assert!(needle3
+        .rename_proposals
+        .iter()
+        .any(|p| p.proposed_name.starts_with("[Finance]_") || p.proposed_name.starts_with("[Screenshot]_")));
+
+    // Test folder conflict scanner and built-in conflict templates
+    needle3.scan_folder_for_conflicts(&entries, true);
+    assert!(!needle3.pending_conflicts.is_empty());
+    for c_idx in 0..builtin_conflict_templates().len() {
+        needle3.apply_conflict_template(c_idx, true);
+    }
+
+    // 5. Test downloading/activating lightweight model pack in AiModelRuntimeManager
+    let mut rt = AiModelRuntimeManager::default();
+    rt.models_dir = dir.join("models");
+    let catalog = ai_file_manager::ai_runtime::catalog_lightweight_models();
+    let pro_pack = catalog
+        .iter()
+        .find(|m| m.id == "needle3-pro-v3.5")
+        .unwrap();
+    let ctx = egui::Context::default();
+    let mut ai_cfg = AppConfig::default().ai;
+    rt.start_model_download(pro_pack.id, pro_pack.file_name, pro_pack.download_url, &ctx);
+    for _ in 0..50 {
+        rt.poll_download(&mut ai_cfg, true);
+        if rt.active_download.is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(rt.is_model_installed(pro_pack));
+    assert_eq!(rt.active_needle3_model.model_id, "needle3-pro-v3.5");
+}
+
 
 

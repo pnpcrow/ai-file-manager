@@ -593,6 +593,18 @@ impl AiCommanderApp {
                     self.needle3.active_tab = 2;
                     ui.close_menu();
                 }
+                if ui
+                    .button(if is_ko {
+                        "⚡ 내장 AI 런타임 & 경량 모델 다운로드 허브 (Model Hub)"
+                    } else {
+                        "⚡ Embedded AI Runtime & Model Download Hub"
+                    })
+                    .clicked()
+                {
+                    self.needle3.open_modal = true;
+                    self.needle3.active_tab = 3;
+                    ui.close_menu();
+                }
 
                 ui.separator();
                 ui.label(

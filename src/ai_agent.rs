@@ -418,48 +418,11 @@ impl LargeAiAgent {
             selected_paths.len()
         ));
 
-        // Quick Prompt Preset Chips
+        // Quick Prompt Preset Chips (Built-in Agent Templates)
         ui.horizontal_wrapped(|ui| {
-            let presets = if is_ko {
-                [
-                    (
-                        "📊 확장자별 용량 통계",
-                        "현재 폴더의 파일들을 확장자별로 그룹화해서 개수와 총 용량 통계를 출력해줘",
-                    ),
-                    (
-                        "🗂 날짜별 백업 폴더 복사",
-                        "현재 폴더의 모든 파일을 수정일(YYYY-MM-DD) 기준 하위 폴더를 만들어 안전하게 복사해줘",
-                    ),
-                    (
-                        "🔎 큰 파일 TOP 10 찾기",
-                        "현재 폴더 및 하위 폴더에서 가장 용량이 큰 상위 10개 파일의 이름과 크기를 찾아줘",
-                    ),
-                    (
-                        "🧹 빈 폴더/임시파일 탐색",
-                        "현재 폴더에서 비어있는 폴더나 .tmp, .bak 임시 파일 목록을 조회해줘",
-                    ),
-                ]
-            } else {
-                [
-                    (
-                        "📊 Stats by Extension",
-                        "Group files in current folder by extension and print count and total size",
-                    ),
-                    (
-                        "🗂 Backup by Date",
-                        "Copy files into YYYY-MM-DD subfolders based on modified date",
-                    ),
-                    (
-                        "🔎 Top 10 Largest",
-                        "Find the top 10 largest files in current directory and subdirectories",
-                    ),
-                    (
-                        "🧹 Find Empty/Temp",
-                        "List empty folders and .tmp / .bak temporary files in current directory",
-                    ),
-                ]
-            };
-            for (chip, full_prompt) in presets {
+            for tpl in crate::ai_runtime::builtin_agent_prompt_templates() {
+                let chip = if is_ko { tpl.badge_ko } else { tpl.badge_en };
+                let full_prompt = if is_ko { tpl.prompt_ko } else { tpl.prompt_en };
                 if ui.small_button(chip).clicked() {
                     self.prompt_input = full_prompt.to_string();
                 }
@@ -937,6 +900,55 @@ fn synthesize_local_agent_script(
              Get-ChildItem -LiteralPath '{}' -Directory | Where-Object {{ ($_.GetFileSystemInfos().Count) -eq 0 }} | Select-Object FullName\n\
              Write-Output '--- Temporary Files (.tmp, .bak, .log) ---'\n\
              Get-ChildItem -LiteralPath '{}' -File -Include *.tmp,*.bak,*.log -Recurse | Select-Object Name, Length",
+            cwd_str, cwd_str
+        );
+        return (exp, code);
+    }
+
+    // Case 6: SHA-256 Duplicate File Detection
+    if lower.contains("sha-256")
+        || lower.contains("sha256")
+        || lower.contains("중복")
+        || lower.contains("duplicate")
+        || lower.contains("해시")
+    {
+        let exp = if is_ko {
+            "현재 폴더 내 파일들의 SHA-256 해시를 계산하여 완전히 동일한 중복 파일 그룹을 탐색하는 읽기 전용 스크립트입니다.".to_string()
+        } else {
+            "Read-only script computing SHA-256 hashes to find identical duplicate file groups.".to_string()
+        };
+        let code = format!(
+            "# AI Agent Script: SHA-256 Duplicate File Finder\n\
+             $dups = Get-ChildItem -LiteralPath '{}' -File | Get-FileHash -Algorithm SHA256 | Group-Object Hash | Where-Object {{ $_.Count -gt 1 }}\n\
+             if ($dups.Count -eq 0) {{\n\
+                 Write-Output 'No exact SHA-256 duplicate files found.'\n\
+             }} else {{\n\
+                 foreach ($g in $dups) {{\n\
+                     Write-Output \"=== Duplicate Group (SHA256: $($g.Name.Substring(0,16))...) ===\"\n\
+                     $g.Group | Select-Object Path, Algorithm | Format-Table -AutoSize\n\
+                 }}\n\
+             }}",
+            cwd_str
+        );
+        return (exp, code);
+    }
+
+    // Case 7: CSV Inventory Export
+    if lower.contains("csv")
+        || lower.contains("인벤토리")
+        || lower.contains("inventory")
+        || lower.contains("리포트")
+    {
+        let exp = if is_ko {
+            "현재 폴더의 모든 파일 목록(이름, 크기, 수정일, 확장자)을 file_inventory.csv로 내보내는 스크립트입니다.".to_string()
+        } else {
+            "Exports an inventory of all files in the current folder to file_inventory.csv.".to_string()
+        };
+        let code = format!(
+            "# AI Agent Script: Export File Inventory to CSV\n\
+             $csvPath = Join-Path '{}' 'file_inventory.csv'\n\
+             Get-ChildItem -LiteralPath '{}' -File | Select-Object Name, Extension, Length, LastWriteTime | Export-Csv -LiteralPath $csvPath -NoTypeInformation -Encoding UTF8\n\
+             Write-Output \"Exported file inventory to: $csvPath\"",
             cwd_str, cwd_str
         );
         return (exp, code);
