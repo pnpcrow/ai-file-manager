@@ -119,6 +119,81 @@ impl ThemeEngine {
 
         ctx.set_style(style);
     }
+
+    /// Draws a subtle outer border and handles 8-direction edge/corner resizing for chromeless windows (`with_decorations(false)`).
+    pub fn render_chromeless_window_frame(ctx: &egui::Context, border_color: egui::Color32) {
+        let screen_rect = ctx.screen_rect();
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+
+        // Crisp 1px outer frame border so chromeless windows stand out cleanly
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("chromeless_window_outer_border"),
+        ));
+        if !is_maximized {
+            painter.rect_stroke(
+                screen_rect.shrink(0.5),
+                egui::Rounding::same(6.0),
+                egui::Stroke::new(1.2_f32, border_color),
+            );
+        }
+
+        if is_maximized {
+            return;
+        }
+
+        // 8-direction edge and corner resize hit-testing
+        let grab_margin = 5.0_f32;
+        let corner_margin = 10.0_f32;
+        if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
+            let left = (pos.x - screen_rect.left()).abs() <= grab_margin;
+            let right = (screen_rect.right() - pos.x).abs() <= grab_margin;
+            let top = (pos.y - screen_rect.top()).abs() <= grab_margin;
+            let bottom = (screen_rect.bottom() - pos.y).abs() <= grab_margin;
+
+            let c_left = (pos.x - screen_rect.left()).abs() <= corner_margin;
+            let c_right = (screen_rect.right() - pos.x).abs() <= corner_margin;
+            let c_top = (pos.y - screen_rect.top()).abs() <= corner_margin;
+            let c_bottom = (screen_rect.bottom() - pos.y).abs() <= corner_margin;
+
+            let resize_dir = if c_left && c_top {
+                Some((egui::ResizeDirection::NorthWest, egui::CursorIcon::ResizeNwSe))
+            } else if c_right && c_top {
+                Some((egui::ResizeDirection::NorthEast, egui::CursorIcon::ResizeNeSw))
+            } else if c_left && c_bottom {
+                Some((egui::ResizeDirection::SouthWest, egui::CursorIcon::ResizeNeSw))
+            } else if c_right && c_bottom {
+                Some((egui::ResizeDirection::SouthEast, egui::CursorIcon::ResizeNwSe))
+            } else if left {
+                Some((egui::ResizeDirection::West, egui::CursorIcon::ResizeWest))
+            } else if right {
+                Some((egui::ResizeDirection::East, egui::CursorIcon::ResizeEast))
+            } else if top {
+                Some((egui::ResizeDirection::North, egui::CursorIcon::ResizeNorth))
+            } else if bottom {
+                Some((egui::ResizeDirection::South, egui::CursorIcon::ResizeSouth))
+            } else {
+                None
+            };
+
+            if let Some((dir, cursor)) = resize_dir {
+                ctx.set_cursor_icon(cursor);
+                if ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary)) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+                }
+            }
+        }
+    }
+
+    /// Handles dragging and double-click maximize on a chromeless titlebar response.
+    pub fn handle_titlebar_drag(ctx: &egui::Context, resp: &egui::Response) {
+        if resp.double_clicked() {
+            let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+        } else if resp.drag_started_by(egui::PointerButton::Primary) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+    }
 }
 
 #[derive(Default)]

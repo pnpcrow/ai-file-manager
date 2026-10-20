@@ -262,6 +262,7 @@ impl QuickLookPreview {
         let vp_id = egui::ViewportId::from_hash_of("macos_finder_quick_look_native_window");
         let builder = egui::ViewportBuilder::default()
             .with_title(&title)
+            .with_decorations(false)
             .with_inner_size([660.0, 480.0])
             .with_min_inner_size([380.0, 280.0])
             .with_icon(std::sync::Arc::new(crate::icon::build_app_icon_data()));
@@ -303,6 +304,10 @@ impl QuickLookPreview {
                         disk_modified = true;
                     }
                 });
+                crate::theme::ThemeEngine::render_chromeless_window_frame(
+                    vp_ctx,
+                    egui::Color32::from_rgb(71, 85, 105),
+                );
             }
         });
 
@@ -331,9 +336,17 @@ impl QuickLookPreview {
             return false;
         };
 
-        // Slim 1-Line Minimal Header Bar (details tucked into ℹ hover tooltip)
+        // Slim 1-Line Chromeless Title & Drag Bar (details tucked into ℹ hover tooltip)
         ui.horizontal(|ui| {
-            ui.strong(format!("{} {}", entry.category.icon_glyph(), entry.name));
+            let title_resp = ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!("{} {}", entry.category.icon_glyph(), entry.name))
+                        .strong(),
+                )
+                .sense(egui::Sense::click_and_drag()),
+            );
+            crate::theme::ThemeEngine::handle_titlebar_drag(ctx, &title_resp);
+
             if !entry.is_dir {
                 ui.small(
                     egui::RichText::new(entry.formatted_size())
@@ -355,13 +368,27 @@ impl QuickLookPreview {
                 ui.colored_label(egui::Color32::from_rgb(52, 211, 153), banner);
             }
 
+            // Interactive middle drag strip for moving the chromeless preview window
+            let drag_w = (ui.available_width() - 106.0).max(16.0);
+            let (_, drag_resp) =
+                ui.allocate_exact_size(egui::vec2(drag_w, 22.0), egui::Sense::click_and_drag());
+            crate::theme::ThemeEngine::handle_titlebar_drag(ctx, &drag_resp);
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .small_button("✖")
-                    .on_hover_text("Space / Esc")
+                    .small_button("✕")
+                    .on_hover_text("Close (Space / Esc)")
                     .clicked()
                 {
                     *win_open = false;
+                }
+                let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                if ui
+                    .small_button(if is_max { "❐" } else { "□" })
+                    .on_hover_text(if is_ko { "최대화/복원" } else { "Maximize" })
+                    .clicked()
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
                 }
                 if ui
                     .small_button("▶")

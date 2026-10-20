@@ -1,11 +1,12 @@
+use crate::fs_engine::{format_bytes, read_directory_entries, SortSpec};
 use crate::i18n::I18n;
 use crate::tabs_windows::strip_windows_unc_prefix;
 use eframe::egui;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +134,195 @@ pub enum TtyEvent {
     Finished(i32),
 }
 
+const DONE_MARKER: &str = "__AICMD_DONE__";
+
+struct PersistentShell {
+    shell_kind: ShellKind,
+    stdin_tx: mpsc::Sender<String>,
+    child_pid: u32,
+    stop_flag: Arc<AtomicBool>,
+}
+
+impl PersistentShell {
+    fn spawn(
+        shell_kind: ShellKind,
+        initial_cwd: &Path,
+        event_tx: mpsc::Sender<TtyEvent>,
+        repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    ) -> Option<Self> {
+        let mut command = match shell_kind {
+            ShellKind::PowerShell => {
+                let mut c = Command::new("powershell");
+                c.args(["-NoLogo", "-NoProfile", "-NoExit", "-Command", "-"]);
+                c
+            }
+            ShellKind::Cmd => {
+                let mut c = Command::new("cmd");
+                c.args(["/Q", "/K"]);
+                c
+            }
+            ShellKind::BashOrSh => Command::new("sh"),
+        };
+
+        command
+            .current_dir(initial_cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+
+        let mut child = command.spawn().ok()?;
+        let child_pid = child.id();
+        let mut stdin = child.stdin.take()?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let (stdin_tx, stdin_rx) = mpsc::channel::<String>();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
+        // Pre-warm UTF-8 console encoding immediately on shell startup
+        let init_line = match shell_kind {
+            ShellKind::PowerShell => Some(
+                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; \
+                 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+                 $OutputEncoding = [System.Text.Encoding]::UTF8; \
+                 function prompt { '' }\n"
+                    .to_string(),
+            ),
+            ShellKind::Cmd => Some("chcp 65001 >nul\r\n".to_string()),
+            ShellKind::BashOrSh => None,
+        };
+        if let Some(init) = init_line {
+            let _ = stdin.write_all(init.as_bytes());
+            let _ = stdin.flush();
+        }
+
+        // Stdin writer thread
+        let stop_in = Arc::clone(&stop_flag);
+        thread::spawn(move || {
+            while let Ok(line) = stdin_rx.recv() {
+                if stop_in.load(Ordering::Relaxed) {
+                    break;
+                }
+                if stdin.write_all(line.as_bytes()).is_err() || stdin.flush().is_err() {
+                    break;
+                }
+            }
+            let _ = child.kill();
+        });
+
+        // Stdout streaming reader thread (with immediate UI repaint wakeup)
+        let tx_out = event_tx.clone();
+        let stop_out = Arc::clone(&stop_flag);
+        let ctx_out = Arc::clone(&repaint_ctx);
+        thread::spawn(move || {
+            if let Some(out) = stdout {
+                let mut reader = BufReader::new(out);
+                let mut raw_buf = Vec::new();
+                while let Ok(n) = reader.read_until(b'\n', &mut raw_buf) {
+                    if n == 0 || stop_out.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let line = decode_console_bytes(&raw_buf);
+                    raw_buf.clear();
+                    if line.contains(DONE_MARKER) {
+                        let _ = tx_out.send(TtyEvent::Finished(0));
+                    } else {
+                        let _ = tx_out.send(TtyEvent::StdoutLine(line));
+                    }
+                    if let Ok(guard) = ctx_out.lock() {
+                        if let Some(ctx) = guard.as_ref() {
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+        });
+
+        // Stderr streaming reader thread (with immediate UI repaint wakeup)
+        let tx_err = event_tx;
+        let stop_err = Arc::clone(&stop_flag);
+        let ctx_err = repaint_ctx;
+        thread::spawn(move || {
+            if let Some(err) = stderr {
+                let mut reader = BufReader::new(err);
+                let mut raw_buf = Vec::new();
+                while let Ok(n) = reader.read_until(b'\n', &mut raw_buf) {
+                    if n == 0 || stop_err.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let line = decode_console_bytes(&raw_buf);
+                    raw_buf.clear();
+                    let _ = tx_err.send(TtyEvent::StderrLine(line));
+                    if let Ok(guard) = ctx_err.lock() {
+                        if let Some(ctx) = guard.as_ref() {
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+        });
+
+        Some(Self {
+            shell_kind,
+            stdin_tx,
+            child_pid,
+            stop_flag,
+        })
+    }
+
+    fn send_command(&self, cwd: &Path, cmd: &str) -> bool {
+        let cwd_str = cwd.to_string_lossy();
+        let payload = match self.shell_kind {
+            ShellKind::PowerShell => {
+                let escaped_cwd = cwd_str.replace('\'', "''");
+                format!(
+                    "Set-Location -LiteralPath '{}'; & {{ {} }} | Out-String -Stream -Width 160; [Console]::Out.WriteLine('{}')\n",
+                    escaped_cwd, cmd, DONE_MARKER
+                )
+            }
+            ShellKind::Cmd => {
+                format!(
+                    "cd /d \"{}\" & {} & echo {}\r\n",
+                    cwd_str, cmd, DONE_MARKER
+                )
+            }
+            ShellKind::BashOrSh => {
+                format!(
+                    "cd \"{}\" && {}; echo {}\n",
+                    cwd_str, cmd, DONE_MARKER
+                )
+            }
+        };
+        self.stdin_tx.send(payload).is_ok()
+    }
+
+    fn terminate(&self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            let _ = Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &self.child_pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x08000000)
+                .spawn();
+        }
+    }
+}
+
+impl Drop for PersistentShell {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
 pub struct TtySession {
     pub id: usize,
     pub title: String,
@@ -143,15 +333,15 @@ pub struct TtySession {
     pub history: Vec<String>,
     pub history_cursor: Option<usize>,
     pub is_running: bool,
-    pub rx: Option<mpsc::Receiver<TtyEvent>>,
-    pub cancel_flag: Option<Arc<AtomicBool>>,
+    pub rx: mpsc::Receiver<TtyEvent>,
+    event_tx: mpsc::Sender<TtyEvent>,
+    repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    persistent_shell: Option<PersistentShell>,
 }
 
 impl TtySession {
     pub fn new(id: usize, cwd: PathBuf, shell: ShellKind) -> Self {
-        let clean_cwd = strip_windows_unc_prefix(
-            std::fs::canonicalize(&cwd).unwrap_or(cwd),
-        );
+        let clean_cwd = strip_windows_unc_prefix(std::fs::canonicalize(&cwd).unwrap_or(cwd));
         let folder_name = clean_cwd
             .file_name()
             .and_then(|n| n.to_str())
@@ -170,9 +360,18 @@ impl TtySession {
             egui::Color32::from_rgb(56, 189, 248),
         ));
         lines.push(TerminalLine::plain(
-            "Type commands directly, use Tab to autocomplete filenames, or 'cd <dir>' to navigate.",
+            "Instant Console Engine active. Type commands directly, use Tab to autocomplete, or 'cd <dir>' to navigate.",
             egui::Color32::from_rgb(148, 163, 184),
         ));
+
+        let (event_tx, rx) = mpsc::channel();
+        let repaint_ctx = Arc::new(Mutex::new(None));
+        let persistent_shell = PersistentShell::spawn(
+            shell,
+            &clean_cwd,
+            event_tx.clone(),
+            Arc::clone(&repaint_ctx),
+        );
 
         Self {
             id,
@@ -184,8 +383,28 @@ impl TtySession {
             history: Vec::new(),
             history_cursor: None,
             is_running: false,
-            rx: None,
-            cancel_flag: None,
+            rx,
+            event_tx,
+            repaint_ctx,
+            persistent_shell,
+        }
+    }
+
+    fn ensure_shell_ready(&mut self) {
+        let needs_respawn = match &self.persistent_shell {
+            Some(ps) => ps.shell_kind != self.shell || ps.stop_flag.load(Ordering::Relaxed),
+            None => true,
+        };
+        if needs_respawn {
+            if let Some(old) = self.persistent_shell.take() {
+                old.terminate();
+            }
+            self.persistent_shell = PersistentShell::spawn(
+                self.shell,
+                &self.cwd,
+                self.event_tx.clone(),
+                Arc::clone(&self.repaint_ctx),
+            );
         }
     }
 
@@ -215,39 +434,191 @@ impl TtySession {
 
     pub fn poll_output(&mut self) -> bool {
         let mut updated = false;
-        let mut finished = false;
-        if let Some(rx) = &self.rx {
-            while let Ok(ev) = rx.try_recv() {
-                updated = true;
-                match ev {
-                    TtyEvent::StdoutLine(s) => {
-                        self.lines.push(TerminalLine::from_ansi(&s, false));
+        while let Ok(ev) = self.rx.try_recv() {
+            updated = true;
+            match ev {
+                TtyEvent::StdoutLine(s) => {
+                    self.lines.push(TerminalLine::from_ansi(&s, false));
+                }
+                TtyEvent::StderrLine(s) => {
+                    self.lines.push(TerminalLine::from_ansi(&s, true));
+                }
+                TtyEvent::Finished(code) => {
+                    if code != 0 {
+                        self.lines.push(TerminalLine::plain(
+                            format!("[Process exited with code {}]", code),
+                            egui::Color32::from_rgb(251, 191, 36),
+                        ));
                     }
-                    TtyEvent::StderrLine(s) => {
-                        self.lines.push(TerminalLine::from_ansi(&s, true));
-                    }
-                    TtyEvent::Finished(code) => {
-                        if code != 0 {
-                            self.lines.push(TerminalLine::plain(
-                                format!("[Process exited with code {}]", code),
-                                egui::Color32::from_rgb(251, 191, 36),
-                            ));
-                        }
-                        finished = true;
-                    }
+                    self.is_running = false;
                 }
             }
-        }
-        if finished {
-            self.is_running = false;
-            self.rx = None;
-            self.cancel_flag = None;
         }
         if self.lines.len() > 2000 {
             let drain = self.lines.len() - 2000;
             self.lines.drain(0..drain);
         }
         updated
+    }
+
+    /// Executes common filesystem & inspection commands natively in < 0.5ms for zero-latency feedback.
+    /// Returns `true` if handled natively, or `false` to forward to the persistent shell process.
+    fn try_execute_fast_builtin(&mut self, cmd: &str) -> bool {
+        // Any command with pipes, redirection, backgrounding, or chained statements goes to real shell
+        if cmd.contains('|')
+            || cmd.contains('>')
+            || cmd.contains('<')
+            || cmd.contains(';')
+            || cmd.contains('&')
+        {
+            return false;
+        }
+
+        let parts: Vec<&str> = cmd.split_whitespace().collect();
+        let Some(&verb) = parts.first() else {
+            return true;
+        };
+        let verb_lower = verb.to_ascii_lowercase();
+
+        match verb_lower.as_str() {
+            "pwd" | "gl" | "get-location" if parts.len() == 1 => {
+                self.lines.push(TerminalLine::plain(
+                    self.cwd.display().to_string(),
+                    egui::Color32::from_rgb(226, 232, 240),
+                ));
+                true
+            }
+            "ls" | "dir" | "ll" | "gci" | "get-childitem" => {
+                // If option flags (like -Recurse, -Force, /s, /w) are passed, delegate to real shell
+                if parts
+                    .iter()
+                    .skip(1)
+                    .any(|p| p.starts_with('-') || p.starts_with('/'))
+                {
+                    return false;
+                }
+                let target_dir = if let Some(arg) = parts.get(1) {
+                    let cleaned = arg.trim_matches('"').trim_matches('\'');
+                    let p = Path::new(cleaned);
+                    if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        self.cwd.join(p)
+                    }
+                } else {
+                    self.cwd.clone()
+                };
+
+                match read_directory_entries(&target_dir, SortSpec::default(), "", true) {
+                    Ok(entries) => {
+                        self.lines.push(TerminalLine::plain(
+                            format!(" Directory of {}", target_dir.display()),
+                            egui::Color32::from_rgb(148, 163, 184),
+                        ));
+                        self.lines.push(TerminalLine::plain(
+                            format!(
+                                "{:<7} {:<17} {:>11}  {}",
+                                "Mode", "LastWriteTime", "Length", "Name"
+                            ),
+                            egui::Color32::from_rgb(100, 116, 139),
+                        ));
+                        self.lines.push(TerminalLine::plain(
+                            "------- ----------------- -----------  ------------------------",
+                            egui::Color32::from_rgb(71, 85, 105),
+                        ));
+
+                        let mut dir_cnt = 0usize;
+                        let mut file_cnt = 0usize;
+                        let mut total_bytes = 0u64;
+
+                        for e in entries {
+                            if e.name == ".." {
+                                continue;
+                            }
+                            let mode = if e.is_dir { "d----" } else { "-a---" };
+                            let size_str = if e.is_dir {
+                                dir_cnt += 1;
+                                "<DIR>".to_string()
+                            } else {
+                                file_cnt += 1;
+                                total_bytes += e.size;
+                                format_bytes(e.size)
+                            };
+                            let color = if e.is_dir {
+                                egui::Color32::from_rgb(56, 189, 248)
+                            } else {
+                                e.category.badge_color()
+                            };
+                            self.lines.push(TerminalLine {
+                                spans: vec![
+                                    AnsiSpan {
+                                        text: format!(
+                                            "{:<7} {:<17} {:>11}  ",
+                                            mode, e.modified_str, size_str
+                                        ),
+                                        color: egui::Color32::from_rgb(203, 213, 225),
+                                        bold: false,
+                                    },
+                                    AnsiSpan {
+                                        text: format!("{} {}", e.category.icon_glyph(), e.name),
+                                        color,
+                                        bold: e.is_dir,
+                                    },
+                                ],
+                                is_error: false,
+                            });
+                        }
+
+                        self.lines.push(TerminalLine::plain(
+                            format!(
+                                "   {} File(s) ({}) | {} Dir(s)",
+                                file_cnt,
+                                format_bytes(total_bytes),
+                                dir_cnt
+                            ),
+                            egui::Color32::from_rgb(148, 163, 184),
+                        ));
+                    }
+                    Err(e) => {
+                        self.lines.push(TerminalLine::plain(
+                            format!("ls/dir error: {}", e),
+                            egui::Color32::from_rgb(248, 113, 113),
+                        ));
+                    }
+                }
+                true
+            }
+            "cat" | "type" | "gc" | "get-content" if parts.len() == 2 => {
+                let arg = parts[1].trim_matches('"').trim_matches('\'');
+                if arg.starts_with('-') || arg.starts_with('/') {
+                    return false;
+                }
+                let path = if Path::new(arg).is_absolute() {
+                    PathBuf::from(arg)
+                } else {
+                    self.cwd.join(arg)
+                };
+                match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        let text = decode_console_bytes(&bytes);
+                        for line in text.lines().take(500) {
+                            self.lines.push(TerminalLine::plain(
+                                line.to_string(),
+                                egui::Color32::from_rgb(226, 232, 240),
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        self.lines.push(TerminalLine::plain(
+                            format!("{}: {}", path.display(), e),
+                            egui::Color32::from_rgb(248, 113, 113),
+                        ));
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn execute_command(&mut self, raw_cmd: &str) {
@@ -299,129 +670,47 @@ impl TtySession {
             return;
         }
 
-        let (tx, rx) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_clone = Arc::clone(&cancel);
-        let cwd_clone = self.cwd.clone();
-        let shell_kind = self.shell;
+        // Instant zero-latency fast path (<0.5ms) for ls, dir, pwd, cat/type
+        if self.try_execute_fast_builtin(&cmd) {
+            return;
+        }
 
+        // Otherwise execute via the warm persistent shell session
+        self.ensure_shell_ready();
         self.is_running = true;
-        self.rx = Some(rx);
-        self.cancel_flag = Some(cancel);
+        let cwd_snapshot = self.cwd.clone();
+        let sent = if let Some(ps) = &self.persistent_shell {
+            ps.send_command(&cwd_snapshot, &cmd)
+        } else {
+            false
+        };
 
-        thread::spawn(move || {
-            let mut command = match shell_kind {
-                ShellKind::PowerShell => {
-                    let wrapped_ps = format!(
-                        "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; \
-                         [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-                         $OutputEncoding = [System.Text.Encoding]::UTF8; \
-                         & {{ {} }} | Out-String -Stream -Width 160",
-                        cmd
-                    );
-                    let mut c = Command::new("powershell");
-                    c.args(["-NoLogo", "-NoProfile", "-Command", &wrapped_ps]);
-                    c
-                }
-                ShellKind::Cmd => {
-                    let wrapped_cmd = format!("chcp 65001 >nul & {}", cmd);
-                    let mut c = Command::new("cmd");
-                    c.args(["/C", &wrapped_cmd]);
-                    c
-                }
-                ShellKind::BashOrSh => {
-                    let mut c = Command::new("sh");
-                    c.args(["-c", &cmd]);
-                    c
-                }
-            };
-
-            command
-                .current_dir(&cwd_clone)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        if !sent {
+            // Fallback respawn if persistent shell pipe was closed
+            self.persistent_shell = None;
+            self.ensure_shell_ready();
+            if let Some(ps) = &self.persistent_shell {
+                let _ = ps.send_command(&cwd_snapshot, &cmd);
+            } else {
+                self.is_running = false;
+                self.lines.push(TerminalLine::plain(
+                    "Failed to dispatch command to shell session.",
+                    egui::Color32::from_rgb(248, 113, 113),
+                ));
             }
-
-            match command.spawn() {
-                Ok(mut child) => {
-                    let stdout = child.stdout.take();
-                    let stderr = child.stderr.take();
-
-                    let tx_out = tx.clone();
-                    let cancel_out = Arc::clone(&cancel_clone);
-                    let out_handle = thread::spawn(move || {
-                        if let Some(out) = stdout {
-                            let mut reader = BufReader::new(out);
-                            let mut raw_buf = Vec::new();
-                            while let Ok(n) = reader.read_until(b'\n', &mut raw_buf) {
-                                if n == 0 || cancel_out.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                let line = decode_console_bytes(&raw_buf);
-                                raw_buf.clear();
-                                let _ = tx_out.send(TtyEvent::StdoutLine(line));
-                            }
-                        }
-                    });
-
-                    let tx_err = tx.clone();
-                    let cancel_err = Arc::clone(&cancel_clone);
-                    let err_handle = thread::spawn(move || {
-                        if let Some(err) = stderr {
-                            let mut reader = BufReader::new(err);
-                            let mut raw_buf = Vec::new();
-                            while let Ok(n) = reader.read_until(b'\n', &mut raw_buf) {
-                                if n == 0 || cancel_err.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                let line = decode_console_bytes(&raw_buf);
-                                raw_buf.clear();
-                                let _ = tx_err.send(TtyEvent::StderrLine(line));
-                            }
-                        }
-                    });
-
-                    let status_code = loop {
-                        if cancel_clone.load(Ordering::Relaxed) {
-                            let _ = child.kill();
-                            break -1;
-                        }
-                        match child.try_wait() {
-                            Ok(Some(status)) => break status.code().unwrap_or(0),
-                            Ok(None) => thread::sleep(std::time::Duration::from_millis(25)),
-                            Err(_) => break -1,
-                        }
-                    };
-
-                    let _ = out_handle.join();
-                    let _ = err_handle.join();
-                    let _ = tx.send(TtyEvent::Finished(status_code));
-                }
-                Err(e) => {
-                    let _ = tx.send(TtyEvent::StderrLine(format!(
-                        "Failed to start shell {}: {}",
-                        shell_kind.label(),
-                        e
-                    )));
-                    let _ = tx.send(TtyEvent::Finished(-1));
-                }
-            }
-        });
+        }
     }
 
     pub fn kill_running(&mut self) {
-        if let Some(flag) = &self.cancel_flag {
-            flag.store(true, Ordering::Relaxed);
+        if let Some(old) = self.persistent_shell.take() {
+            old.terminate();
         }
+        self.is_running = false;
         self.lines.push(TerminalLine::plain(
-            "^C (Interrupt sent)",
+            "^C (Interrupted — shell reset)",
             egui::Color32::from_rgb(248, 113, 113),
         ));
+        self.ensure_shell_ready();
     }
 
     pub fn tab_autocomplete(&mut self) {
@@ -496,6 +785,11 @@ impl TtyManager {
         let mut any_running = false;
         let mut any_updated = false;
         for session in &mut self.sessions {
+            if let Ok(mut guard) = session.repaint_ctx.lock() {
+                if guard.is_none() {
+                    *guard = Some(ctx.clone());
+                }
+            }
             if session.poll_output() {
                 any_updated = true;
             }
@@ -504,7 +798,7 @@ impl TtyManager {
             }
         }
         if any_running || any_updated {
-            ctx.request_repaint_after(std::time::Duration::from_millis(40));
+            ctx.request_repaint_after(std::time::Duration::from_millis(8));
         }
     }
 

@@ -346,11 +346,15 @@ impl AiCommanderApp {
         egui::menu::bar(ui, |ui| {
             crate::icon::draw_material_app_logo(ui, 22.0);
             ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new(i18n.app_title())
-                    .strong()
-                    .color(ThemeEngine::to_color32(self.config.theme.accent)),
+            let title_resp = ui.add(
+                egui::Label::new(
+                    egui::RichText::new(i18n.app_title())
+                        .strong()
+                        .color(ThemeEngine::to_color32(self.config.theme.accent)),
+                )
+                .sense(egui::Sense::click_and_drag()),
             );
+            ThemeEngine::handle_titlebar_drag(ctx, &title_resp);
             ui.separator();
 
             // 1. File Menu
@@ -697,6 +701,48 @@ impl AiCommanderApp {
                         let _ = self.config.save();
                         ui.close_menu();
                     }
+                }
+            });
+
+            // Interactive Chromeless Titlebar Drag Area
+            let drag_w = (ui.available_width() - 96.0).max(20.0);
+            let (_, drag_resp) =
+                ui.allocate_exact_size(egui::vec2(drag_w, 24.0), egui::Sense::click_and_drag());
+            ThemeEngine::handle_titlebar_drag(ctx, &drag_resp);
+
+            // Chromeless Window Controls (Minimize, Maximize/Restore, Close)
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button(
+                        egui::RichText::new("✕").color(egui::Color32::from_rgb(248, 113, 113)),
+                    )
+                    .on_hover_text(if is_ko { "닫기" } else { "Close" })
+                    .clicked()
+                {
+                    if win_idx == 0 {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    } else if let Some(w) = self.window_mgr.windows.get_mut(win_idx) {
+                        w.open = false;
+                    }
+                }
+                let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                if ui
+                    .button(if is_max { "❐" } else { "□" })
+                    .on_hover_text(if is_ko {
+                        "최대화 / 원래 크기로"
+                    } else {
+                        "Maximize / Restore"
+                    })
+                    .clicked()
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                }
+                if ui
+                    .button("─")
+                    .on_hover_text(if is_ko { "최소화" } else { "Minimize" })
+                    .clicked()
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
             });
         });
@@ -2013,9 +2059,11 @@ impl AiCommanderApp {
             let title = self.window_mgr.windows[win_idx].title.clone();
             let builder = egui::ViewportBuilder::default()
                 .with_title(&title)
+                .with_decorations(false)
                 .with_inner_size([1150.0, 720.0])
                 .with_icon(std::sync::Arc::new(crate::icon::build_app_icon_data()));
 
+            let border_color = ThemeEngine::to_color32(self.config.theme.border);
             ctx.show_viewport_immediate(vp_id, builder, |ctx, _class| {
                 if ctx.input(|i| i.viewport().close_requested()) {
                     self.window_mgr.windows[win_idx].open = false;
@@ -2031,6 +2079,7 @@ impl AiCommanderApp {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     self.render_commander_panes(ui, ctx, win_idx);
                 });
+                ThemeEngine::render_chromeless_window_frame(ctx, border_color);
             });
         }
 
@@ -2258,5 +2307,11 @@ impl eframe::App for AiCommanderApp {
 
         // Secondary Multi-Window Viewports
         self.render_secondary_windows(ctx);
+
+        // Chromeless Window Outer Border & Edge/Corner Resize Handles
+        ThemeEngine::render_chromeless_window_frame(
+            ctx,
+            ThemeEngine::to_color32(self.config.theme.border),
+        );
     }
 }

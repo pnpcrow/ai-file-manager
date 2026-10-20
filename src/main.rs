@@ -47,6 +47,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_decorations(false)
             .with_inner_size([1560.0, 940.0])
             .with_min_inner_size([980.0, 640.0])
             .with_title("AI Commander File Manager — Material Design Edition")
