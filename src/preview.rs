@@ -73,6 +73,7 @@ pub struct QuickLookPreview {
     pub media_position_secs: f32,
     pub text_search_query: String,
     pub status_banner: Option<String>,
+    pub pending_cursor_delta: isize,
 }
 
 impl Default for QuickLookPreview {
@@ -90,6 +91,7 @@ impl Default for QuickLookPreview {
             media_position_secs: 0.0,
             text_search_query: String::new(),
             status_banner: None,
+            pending_cursor_delta: 0,
         }
     }
 }
@@ -236,8 +238,9 @@ impl QuickLookPreview {
         }
     }
 
-    /// Renders the Quick Look Preview Window. Returns `true` if a file on disk was modified
-    /// (e.g., via Quick Image Edit or inline text save) so the explorer panes can refresh.
+    /// Renders the Quick Look Preview in a separate native OS window (Viewport).
+    /// Returns `true` if a file on disk was modified (e.g., via Quick Image Edit or inline text save)
+    /// so the explorer panes can refresh.
     pub fn render_window(&mut self, ctx: &egui::Context, i18n: &I18n, is_ko: bool) -> bool {
         if !self.open {
             return false;
@@ -256,44 +259,122 @@ impl QuickLookPreview {
             i18n.preview_window_title().to_string()
         };
 
-        egui::Window::new(title)
-            .id(egui::Id::new("macos_finder_quick_look_window"))
-            .open(&mut win_open)
-            .resizable(true)
-            .default_size([760.0, 600.0])
-            .min_width(460.0)
-            .min_height(360.0)
-            .show(ctx, |ui| {
-                let Some(entry) = self.current_entry.clone() else {
-                    ui.label(if is_ko {
-                        "선택된 파일이나 폴더가 없습니다."
-                    } else {
-                        "No file or folder selected."
-                    });
-                    return;
-                };
+        let vp_id = egui::ViewportId::from_hash_of("macos_finder_quick_look_native_window");
+        let builder = egui::ViewportBuilder::default()
+            .with_title(&title)
+            .with_inner_size([840.0, 650.0])
+            .with_min_inner_size([480.0, 380.0]);
 
-                // Header Metadata Bar
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.heading(format!("{} {}", entry.category.icon_glyph(), entry.name));
-                        ui.separator();
-                        ui.label(
-                            egui::RichText::new(entry.category.label(is_ko))
-                                .color(entry.category.badge_color())
-                                .strong(),
-                        );
-                        if !entry.is_dir {
-                            ui.separator();
-                            ui.label(format!("📏 {}", entry.formatted_size()));
-                        }
-                        if !entry.modified_str.is_empty() {
-                            ui.separator();
-                            ui.label(format!("🕒 {}", entry.modified_str));
+        ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, class| {
+            if vp_ctx.input(|i| i.viewport().close_requested()) {
+                win_open = false;
+            }
+            if !vp_ctx.wants_keyboard_input() {
+                vp_ctx.input(|i| {
+                    if i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Escape) {
+                        win_open = false;
+                    } else if i.key_pressed(egui::Key::ArrowDown) {
+                        self.pending_cursor_delta = 1;
+                    } else if i.key_pressed(egui::Key::ArrowUp) {
+                        self.pending_cursor_delta = -1;
+                    }
+                });
+            }
+
+            if class == egui::ViewportClass::Embedded {
+                let mut embedded_open = win_open;
+                egui::Window::new(&title)
+                    .id(egui::Id::new("macos_finder_quick_look_window_fallback"))
+                    .open(&mut embedded_open)
+                    .resizable(true)
+                    .default_size([760.0, 600.0])
+                    .show(vp_ctx, |ui| {
+                        if self.render_preview_body(ui, vp_ctx, i18n, is_ko, &mut win_open) {
+                            disk_modified = true;
                         }
                     });
-                    ui.small(entry.path.to_string_lossy().to_string());
+                if !embedded_open {
+                    win_open = false;
+                }
+            } else {
+                egui::CentralPanel::default().show(vp_ctx, |ui| {
+                    if self.render_preview_body(ui, vp_ctx, i18n, is_ko, &mut win_open) {
+                        disk_modified = true;
+                    }
                 });
+            }
+        });
+
+        self.open = win_open;
+        if !self.open {
+            self.media_playing = false;
+        }
+        disk_modified
+    }
+
+    fn render_preview_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        i18n: &I18n,
+        is_ko: bool,
+        win_open: &mut bool,
+    ) -> bool {
+        let mut disk_modified = false;
+        let Some(entry) = self.current_entry.clone() else {
+            ui.label(if is_ko {
+                "선택된 파일이나 폴더가 없습니다."
+            } else {
+                "No file or folder selected."
+            });
+            return false;
+        };
+
+        // Header Metadata Bar + Navigation & Close Controls
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.heading(format!("{} {}", entry.category.icon_glyph(), entry.name));
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(entry.category.label(is_ko))
+                        .color(entry.category.badge_color())
+                        .strong(),
+                );
+                if !entry.is_dir {
+                    ui.separator();
+                    ui.label(format!("📏 {}", entry.formatted_size()));
+                }
+                if !entry.modified_str.is_empty() {
+                    ui.separator();
+                    ui.label(format!("🕒 {}", entry.modified_str));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button(if is_ko {
+                            "✖ 닫기 (Space/Esc)"
+                        } else {
+                            "✖ Close (Space/Esc)"
+                        })
+                        .clicked()
+                    {
+                        *win_open = false;
+                    }
+                    if ui
+                        .small_button(if is_ko { "▼ 다음 항목" } else { "▼ Next" })
+                        .clicked()
+                    {
+                        self.pending_cursor_delta = 1;
+                    }
+                    if ui
+                        .small_button(if is_ko { "▲ 이전 항목" } else { "▲ Prev" })
+                        .clicked()
+                    {
+                        self.pending_cursor_delta = -1;
+                    }
+                });
+            });
+            ui.small(entry.path.to_string_lossy().to_string());
+        });
 
                 if let Some(banner) = &self.status_banner {
                     ui.colored_label(egui::Color32::from_rgb(52, 211, 153), banner);
@@ -778,9 +859,6 @@ impl QuickLookPreview {
                 if reload_requested {
                     self.force_reload(ctx);
                 }
-            });
-
-        self.open = win_open;
         disk_modified
     }
 }

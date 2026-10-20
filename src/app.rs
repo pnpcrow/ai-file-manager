@@ -2162,9 +2162,18 @@ impl eframe::App for AiCommanderApp {
             self.render_commander_panes(ui, ctx, 0);
         });
 
-        // macOS Finder-Style Quick Look Preview Window (toggled via Space)
+        // macOS Finder-Style Quick Look Preview in a separate native OS Window (toggled via Space)
         if self.preview.render_window(ctx, &i18n, is_ko) {
             self.window_mgr.refresh_all_windows(show_hidden);
+        }
+        if self.preview.pending_cursor_delta != 0 {
+            let delta = self.preview.pending_cursor_delta;
+            self.preview.pending_cursor_delta = 0;
+            if let Some(win) = self.window_mgr.windows.get_mut(0) {
+                win.active_pane_mut().active_tab_mut().move_cursor(delta);
+            }
+            let current_sel = self.selected_entry(0);
+            self.preview.sync_with_selection(ctx, current_sel.as_ref());
         }
 
         // Tier 1 Local AI ("Needle3") Studio Window
