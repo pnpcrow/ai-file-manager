@@ -1,0 +1,490 @@
+use crate::i18n::I18n;
+use eframe::egui;
+use image::{imageops::FilterType, DynamicImage, GenericImageView};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub enum ImageEditOp {
+    Rotate90Cw,
+    Rotate90Ccw,
+    Rotate180,
+    FlipHorizontal,
+    FlipVertical,
+    ResizePercent(u32),
+    ResizeExact {
+        width: u32,
+        height: u32,
+        preserve_aspect: bool,
+    },
+    Grayscale,
+    Invert,
+    Brightness(i32),
+    Contrast(f32),
+    ConvertFormat(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveTargetMode {
+    OverwriteInPlace,
+    SaveAsCopy,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImageQuickEditState {
+    pub custom_width: u32,
+    pub custom_height: u32,
+    pub preserve_aspect: bool,
+    pub save_mode: SaveTargetMode,
+    pub target_format: String,
+    pub brightness_delta: i32,
+    pub contrast_delta: f32,
+    pub last_status: Option<String>,
+    pub bound_path: Option<PathBuf>,
+}
+
+impl Default for ImageQuickEditState {
+    fn default() -> Self {
+        Self {
+            custom_width: 1280,
+            custom_height: 720,
+            preserve_aspect: true,
+            save_mode: SaveTargetMode::OverwriteInPlace,
+            target_format: "png".to_string(),
+            brightness_delta: 15,
+            contrast_delta: 15.0,
+            last_status: None,
+            bound_path: None,
+        }
+    }
+}
+
+impl ImageQuickEditState {
+    pub fn sync_dimensions(&mut self, path: &Path, width: u32, height: u32) {
+        if self.bound_path.as_deref() != Some(path) {
+            self.bound_path = Some(path.to_path_buf());
+            self.custom_width = width.max(1);
+            self.custom_height = height.max(1);
+        }
+    }
+}
+
+pub fn apply_image_operation(
+    source_path: &Path,
+    op: &ImageEditOp,
+    save_mode: SaveTargetMode,
+) -> Result<PathBuf, String> {
+    let img = image::open(source_path)
+        .map_err(|e| format!("Failed to decode image {}: {}", source_path.display(), e))?;
+    let (orig_w, orig_h) = img.dimensions();
+
+    let transformed: DynamicImage = match op {
+        ImageEditOp::Rotate90Cw => img.rotate90(),
+        ImageEditOp::Rotate90Ccw => img.rotate270(),
+        ImageEditOp::Rotate180 => img.rotate180(),
+        ImageEditOp::FlipHorizontal => img.fliph(),
+        ImageEditOp::FlipVertical => img.flipv(),
+        ImageEditOp::ResizePercent(pct) => {
+            let p = (*pct).clamp(1, 800);
+            let nw = ((orig_w as u64 * p as u64) / 100).max(1) as u32;
+            let nh = ((orig_h as u64 * p as u64) / 100).max(1) as u32;
+            img.resize_exact(nw, nh, FilterType::Lanczos3)
+        }
+        ImageEditOp::ResizeExact {
+            width,
+            height,
+            preserve_aspect,
+        } => {
+            let nw = (*width).max(1);
+            let nh = (*height).max(1);
+            if *preserve_aspect {
+                img.resize(nw, nh, FilterType::Lanczos3)
+            } else {
+                img.resize_exact(nw, nh, FilterType::Lanczos3)
+            }
+        }
+        ImageEditOp::Grayscale => img.grayscale(),
+        ImageEditOp::Invert => {
+            let mut copy = img.clone();
+            copy.invert();
+            copy
+        }
+        ImageEditOp::Brightness(delta) => img.brighten(*delta),
+        ImageEditOp::Contrast(c) => img.adjust_contrast(*c),
+        ImageEditOp::ConvertFormat(_) => img,
+    };
+
+    let parent = source_path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = source_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("image");
+    let orig_ext = source_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("png");
+
+    let out_path = match op {
+        ImageEditOp::ConvertFormat(new_ext) => {
+            parent.join(format!("{}_converted.{}", stem, new_ext.trim_start_matches('.')))
+        }
+        _ => match save_mode {
+            SaveTargetMode::OverwriteInPlace => source_path.to_path_buf(),
+            SaveTargetMode::SaveAsCopy => {
+                let suffix = match op {
+                    ImageEditOp::Rotate90Cw => "rot90cw",
+                    ImageEditOp::Rotate90Ccw => "rot90ccw",
+                    ImageEditOp::Rotate180 => "rot180",
+                    ImageEditOp::FlipHorizontal => "fliph",
+                    ImageEditOp::FlipVertical => "flipv",
+                    ImageEditOp::ResizePercent(p) => {
+                        return save_image_to_disk(
+                            &transformed,
+                            &parent.join(format!("{}_{}pct.{}", stem, p, orig_ext)),
+                        );
+                    }
+                    ImageEditOp::ResizeExact { width, height, .. } => {
+                        return save_image_to_disk(
+                            &transformed,
+                            &parent.join(format!("{}_{}x{}.{}", stem, width, height, orig_ext)),
+                        );
+                    }
+                    ImageEditOp::Grayscale => "gray",
+                    ImageEditOp::Invert => "invert",
+                    ImageEditOp::Brightness(_) => "bright",
+                    ImageEditOp::Contrast(_) => "contrast",
+                    ImageEditOp::ConvertFormat(_) => "conv",
+                };
+                parent.join(format!("{}_{}.{}", stem, suffix, orig_ext))
+            }
+        },
+    };
+
+    save_image_to_disk(&transformed, &out_path)
+}
+
+fn save_image_to_disk(img: &DynamicImage, out_path: &Path) -> Result<PathBuf, String> {
+    img.save(out_path)
+        .map_err(|e| format!("Failed to save image to {}: {}", out_path.display(), e))?;
+    Ok(out_path.to_path_buf())
+}
+
+/// Renders the Image Quick Edit submenu inside a right-click Context Menu
+pub fn render_image_context_menu(
+    ui: &mut egui::Ui,
+    image_path: &Path,
+    i18n: &I18n,
+    is_ko: bool,
+) -> Option<Result<PathBuf, String>> {
+    let mut result = None;
+
+    ui.menu_button(format!("🎨 {}", i18n.image_quick_edit()), |ui| {
+        ui.label(
+            egui::RichText::new(if is_ko {
+                "즉시 회전 및 반전 (원본 저장)"
+            } else {
+                "Quick Rotate & Flip (In-Place)"
+            })
+            .small()
+            .strong(),
+        );
+        if ui.button(i18n.rotate_cw()).clicked() {
+            result = Some(apply_image_operation(
+                image_path,
+                &ImageEditOp::Rotate90Cw,
+                SaveTargetMode::OverwriteInPlace,
+            ));
+            ui.close_menu();
+        }
+        if ui.button(i18n.rotate_ccw()).clicked() {
+            result = Some(apply_image_operation(
+                image_path,
+                &ImageEditOp::Rotate90Ccw,
+                SaveTargetMode::OverwriteInPlace,
+            ));
+            ui.close_menu();
+        }
+        if ui.button(i18n.rotate_180()).clicked() {
+            result = Some(apply_image_operation(
+                image_path,
+                &ImageEditOp::Rotate180,
+                SaveTargetMode::OverwriteInPlace,
+            ));
+            ui.close_menu();
+        }
+        if ui.button(i18n.flip_horizontal()).clicked() {
+            result = Some(apply_image_operation(
+                image_path,
+                &ImageEditOp::FlipHorizontal,
+                SaveTargetMode::OverwriteInPlace,
+            ));
+            ui.close_menu();
+        }
+        if ui.button(i18n.flip_vertical()).clicked() {
+            result = Some(apply_image_operation(
+                image_path,
+                &ImageEditOp::FlipVertical,
+                SaveTargetMode::OverwriteInPlace,
+            ));
+            ui.close_menu();
+        }
+
+        ui.separator();
+        ui.label(
+            egui::RichText::new(if is_ko {
+                "빠른 리사이즈 (사본 저장)"
+            } else {
+                "Quick Resize (Save as Copy)"
+            })
+            .small()
+            .strong(),
+        );
+        for pct in [25u32, 50, 75, 150, 200] {
+            let label = if is_ko {
+                format!("📐 {}% 크기로 리사이즈 (사본)", pct)
+            } else {
+                format!("📐 Resize to {}% (Copy)", pct)
+            };
+            if ui.button(label).clicked() {
+                result = Some(apply_image_operation(
+                    image_path,
+                    &ImageEditOp::ResizePercent(pct),
+                    SaveTargetMode::SaveAsCopy,
+                ));
+                ui.close_menu();
+            }
+        }
+        for (w, h, tag) in [
+            (1920u32, 1080u32, "FHD 1920x1080"),
+            (1280, 720, "HD 1280x720"),
+            (800, 600, "Web 800x600"),
+            (512, 512, "Icon 512x512"),
+        ] {
+            if ui.button(format!("📐 {}", tag)).clicked() {
+                result = Some(apply_image_operation(
+                    image_path,
+                    &ImageEditOp::ResizeExact {
+                        width: w,
+                        height: h,
+                        preserve_aspect: true,
+                    },
+                    SaveTargetMode::SaveAsCopy,
+                ));
+                ui.close_menu();
+            }
+        }
+
+        ui.separator();
+        ui.label(
+            egui::RichText::new(if is_ko {
+                "색상 효과 및 포맷 변환 (사본)"
+            } else {
+                "Filters & Format Conversion (Copy)"
+            })
+            .small()
+            .strong(),
+        );
+        if ui
+            .button(if is_ko {
+                "🌑 흑백 변환 (Grayscale)"
+            } else {
+                "🌑 Grayscale"
+            })
+            .clicked()
+        {
+            result = Some(apply_image_operation(
+                image_path,
+                &ImageEditOp::Grayscale,
+                SaveTargetMode::SaveAsCopy,
+            ));
+            ui.close_menu();
+        }
+        if ui
+            .button(if is_ko {
+                "🌗 색상 반전 (Invert)"
+            } else {
+                "🌗 Invert Colors"
+            })
+            .clicked()
+        {
+            result = Some(apply_image_operation(
+                image_path,
+                &ImageEditOp::Invert,
+                SaveTargetMode::SaveAsCopy,
+            ));
+            ui.close_menu();
+        }
+        for fmt in ["png", "jpg", "webp", "bmp"] {
+            if ui
+                .button(format!("🔄 Convert -> .{}", fmt.to_uppercase()))
+                .clicked()
+            {
+                result = Some(apply_image_operation(
+                    image_path,
+                    &ImageEditOp::ConvertFormat(fmt.to_string()),
+                    SaveTargetMode::SaveAsCopy,
+                ));
+                ui.close_menu();
+            }
+        }
+    });
+
+    result
+}
+
+/// Renders the Image Quick Edit toolbar inside the Quick Look Preview Window
+pub fn render_preview_image_toolbar(
+    ui: &mut egui::Ui,
+    image_path: &Path,
+    state: &mut ImageQuickEditState,
+    i18n: &I18n,
+    is_ko: bool,
+) -> Option<Result<PathBuf, String>> {
+    let mut triggered = None;
+
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!("🎨 {}", i18n.image_quick_edit()));
+            ui.separator();
+            ui.radio_value(
+                &mut state.save_mode,
+                SaveTargetMode::OverwriteInPlace,
+                if is_ko {
+                    "원본 덮어쓰기"
+                } else {
+                    "Overwrite In-Place"
+                },
+            );
+            ui.radio_value(
+                &mut state.save_mode,
+                SaveTargetMode::SaveAsCopy,
+                if is_ko {
+                    "새 사본으로 저장"
+                } else {
+                    "Save as Copy"
+                },
+            );
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(i18n.rotate_ccw()).clicked() {
+                triggered = Some(apply_image_operation(
+                    image_path,
+                    &ImageEditOp::Rotate90Ccw,
+                    state.save_mode,
+                ));
+            }
+            if ui.button(i18n.rotate_cw()).clicked() {
+                triggered = Some(apply_image_operation(
+                    image_path,
+                    &ImageEditOp::Rotate90Cw,
+                    state.save_mode,
+                ));
+            }
+            if ui.button(i18n.rotate_180()).clicked() {
+                triggered = Some(apply_image_operation(
+                    image_path,
+                    &ImageEditOp::Rotate180,
+                    state.save_mode,
+                ));
+            }
+            if ui.button(i18n.flip_horizontal()).clicked() {
+                triggered = Some(apply_image_operation(
+                    image_path,
+                    &ImageEditOp::FlipHorizontal,
+                    state.save_mode,
+                ));
+            }
+            if ui.button(i18n.flip_vertical()).clicked() {
+                triggered = Some(apply_image_operation(
+                    image_path,
+                    &ImageEditOp::FlipVertical,
+                    state.save_mode,
+                ));
+            }
+            if ui
+                .button(if is_ko { "🌑 흑백" } else { "🌑 Gray" })
+                .clicked()
+            {
+                triggered = Some(apply_image_operation(
+                    image_path,
+                    &ImageEditOp::Grayscale,
+                    state.save_mode,
+                ));
+            }
+            if ui
+                .button(if is_ko { "☀ 밝기+" } else { "☀ Bright+" })
+                .clicked()
+            {
+                triggered = Some(apply_image_operation(
+                    image_path,
+                    &ImageEditOp::Brightness(20),
+                    state.save_mode,
+                ));
+            }
+            if ui
+                .button(if is_ko { "🌙 밝기-" } else { "🌙 Bright-" })
+                .clicked()
+            {
+                triggered = Some(apply_image_operation(
+                    image_path,
+                    &ImageEditOp::Brightness(-20),
+                    state.save_mode,
+                ));
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(i18n.quick_resize());
+            for pct in [25u32, 50, 75, 150, 200] {
+                if ui.small_button(format!("{}%", pct)).clicked() {
+                    triggered = Some(apply_image_operation(
+                        image_path,
+                        &ImageEditOp::ResizePercent(pct),
+                        state.save_mode,
+                    ));
+                }
+            }
+            ui.separator();
+            ui.label("W:");
+            ui.add(
+                egui::DragValue::new(&mut state.custom_width)
+                    .range(1..=16384)
+                    .speed(4.0),
+            );
+            ui.label("H:");
+            ui.add(
+                egui::DragValue::new(&mut state.custom_height)
+                    .range(1..=16384)
+                    .speed(4.0),
+            );
+            ui.checkbox(
+                &mut state.preserve_aspect,
+                if is_ko { "비율 유지" } else { "Lock Aspect" },
+            );
+            if ui
+                .button(if is_ko {
+                    "리사이즈 적용"
+                } else {
+                    "Apply Resize"
+                })
+                .clicked()
+            {
+                triggered = Some(apply_image_operation(
+                    image_path,
+                    &ImageEditOp::ResizeExact {
+                        width: state.custom_width,
+                        height: state.custom_height,
+                        preserve_aspect: state.preserve_aspect,
+                    },
+                    state.save_mode,
+                ));
+            }
+        });
+
+        if let Some(status) = &state.last_status {
+            ui.small(status);
+        }
+    });
+
+    triggered
+}

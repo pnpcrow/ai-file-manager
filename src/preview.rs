@@ -1,0 +1,1064 @@
+use crate::fs_engine::{
+    format_bytes, inspect_zip_archive, FileCategory, FileEntry, ZipEntryInfo,
+};
+use crate::i18n::I18n;
+use crate::image_editor::{render_preview_image_toolbar, ImageQuickEditState};
+use eframe::egui;
+use image::GenericImageView;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub enum PreviewContent {
+    None,
+    Directory {
+        folder_count: usize,
+        file_count: usize,
+        total_size: u64,
+        category_counts: Vec<(FileCategory, usize)>,
+        sample_items: Vec<String>,
+    },
+    Image {
+        width: u32,
+        height: u32,
+        color_type: String,
+        rgb_histogram: [u32; 24],
+    },
+    TextOrCode {
+        text: String,
+        line_count: usize,
+        word_count: usize,
+        char_count: usize,
+        editable_buffer: String,
+        is_editing: bool,
+    },
+    PdfDocument {
+        version: String,
+        page_count: usize,
+        metadata: Vec<(String, String)>,
+        pages_text: Vec<String>,
+        current_page: usize,
+    },
+    Media {
+        media_kind: String, // "Video" or "Audio"
+        container_info: String,
+        estimated_duration_secs: f32,
+        bitrate_kbps: u32,
+        sample_rate_hz: u32,
+        channels: u16,
+        waveform_bars: Vec<f32>,
+    },
+    Archive {
+        entries: Vec<ZipEntryInfo>,
+        total_uncompressed: u64,
+        total_compressed: u64,
+    },
+    BinaryHex {
+        hex_dump: String,
+        head_bytes: usize,
+    },
+}
+
+pub struct QuickLookPreview {
+    pub open: bool,
+    pub current_path: Option<PathBuf>,
+    pub current_entry: Option<FileEntry>,
+    pub content: PreviewContent,
+    pub image_texture: Option<egui::TextureHandle>,
+    pub image_zoom: f32,
+    pub fit_to_window: bool,
+    pub image_edit_state: ImageQuickEditState,
+    pub media_playing: bool,
+    pub media_position_secs: f32,
+    pub text_search_query: String,
+    pub status_banner: Option<String>,
+}
+
+impl Default for QuickLookPreview {
+    fn default() -> Self {
+        Self {
+            open: false,
+            current_path: None,
+            current_entry: None,
+            content: PreviewContent::None,
+            image_texture: None,
+            image_zoom: 1.0,
+            fit_to_window: true,
+            image_edit_state: ImageQuickEditState::default(),
+            media_playing: false,
+            media_position_secs: 0.0,
+            text_search_query: String::new(),
+            status_banner: None,
+        }
+    }
+}
+
+impl QuickLookPreview {
+    pub fn toggle(&mut self, ctx: &egui::Context, selected: Option<&FileEntry>) {
+        self.open = !self.open;
+        if self.open {
+            if let Some(entry) = selected {
+                self.load_entry(ctx, entry, true);
+            }
+        } else {
+            self.media_playing = false;
+        }
+    }
+
+    /// Called every frame or when selection changes in the active pane so Arrow keys / Mouse clicks
+    /// immediately update the Quick Look Preview Window (macOS Finder behavior).
+    pub fn sync_with_selection(&mut self, ctx: &egui::Context, selected: Option<&FileEntry>) {
+        if !self.open {
+            return;
+        }
+        let Some(entry) = selected else {
+            return;
+        };
+        if self.current_path.as_ref() != Some(&entry.path) {
+            self.load_entry(ctx, entry, false);
+        }
+    }
+
+    pub fn force_reload(&mut self, ctx: &egui::Context) {
+        if let Some(entry) = self.current_entry.clone() {
+            if let Some(refreshed) = FileEntry::from_path(entry.path.clone()) {
+                self.load_entry(ctx, &refreshed, true);
+            } else {
+                self.load_entry(ctx, &entry, true);
+            }
+        }
+    }
+
+    pub fn load_entry(&mut self, ctx: &egui::Context, entry: &FileEntry, force: bool) {
+        if !force && self.current_path.as_ref() == Some(&entry.path) {
+            return;
+        }
+        self.current_path = Some(entry.path.clone());
+        self.current_entry = Some(entry.clone());
+        self.image_texture = None;
+        self.media_playing = false;
+        self.media_position_secs = 0.0;
+        self.status_banner = None;
+
+        if entry.category == FileCategory::ParentDir || entry.is_dir {
+            self.content = load_directory_preview(&entry.path);
+            return;
+        }
+
+        match entry.category {
+            FileCategory::Image => {
+                self.load_image_preview(ctx, &entry.path);
+            }
+            FileCategory::Pdf => {
+                self.content = load_pdf_preview(&entry.path);
+            }
+            FileCategory::Video | FileCategory::Audio => {
+                self.content = load_media_preview(&entry.path, entry.category, entry.size);
+            }
+            FileCategory::Text | FileCategory::Code | FileCategory::Document => {
+                self.content = load_text_or_doc_preview(&entry.path);
+            }
+            FileCategory::Archive => {
+                if entry.extension.eq_ignore_ascii_case("zip") {
+                    if let Ok(entries) = inspect_zip_archive(&entry.path) {
+                        let total_uncompressed = entries.iter().map(|e| e.uncompressed_size).sum();
+                        let total_compressed = entries.iter().map(|e| e.compressed_size).sum();
+                        self.content = PreviewContent::Archive {
+                            entries,
+                            total_uncompressed,
+                            total_compressed,
+                        };
+                        return;
+                    }
+                }
+                self.content = load_hex_preview(&entry.path);
+            }
+            FileCategory::Executable | FileCategory::Binary => {
+                self.content = load_hex_preview(&entry.path);
+            }
+            FileCategory::ParentDir | FileCategory::Directory => {
+                self.content = load_directory_preview(&entry.path);
+            }
+        }
+    }
+
+    fn load_image_preview(&mut self, ctx: &egui::Context, path: &Path) {
+        match image::open(path) {
+            Ok(img) => {
+                let (w, h) = img.dimensions();
+                let color_type = format!("{:?}", img.color());
+                let rgba = img.to_rgba8();
+                let raw = rgba.as_flat_samples();
+
+                let mut hist = [0u32; 24];
+                let bytes = raw.as_slice();
+                let step = (bytes.len() / 4 / 4000).max(1) * 4;
+                let mut idx = 0;
+                while idx + 2 < bytes.len() {
+                    let r_bin = (bytes[idx] as usize * 8) / 256;
+                    let g_bin = (bytes[idx + 1] as usize * 8) / 256;
+                    let b_bin = (bytes[idx + 2] as usize * 8) / 256;
+                    hist[r_bin.min(7)] += 1;
+                    hist[8 + g_bin.min(7)] += 1;
+                    hist[16 + b_bin.min(7)] += 1;
+                    idx += step;
+                }
+
+                // Downscale texture if > 2048px for smooth GPU memory
+                let display_img = if w > 2048 || h > 2048 {
+                    img.thumbnail(2048, 2048).to_rgba8()
+                } else {
+                    rgba
+                };
+                let (dw, dh) = display_img.dimensions();
+                let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                    [dw as usize, dh as usize],
+                    display_img.as_flat_samples().as_slice(),
+                );
+                let tex = ctx.load_texture(
+                    format!("preview_img_{}", path.display()),
+                    color_image,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.image_texture = Some(tex);
+                self.image_edit_state.sync_dimensions(path, w, h);
+                self.content = PreviewContent::Image {
+                    width: w,
+                    height: h,
+                    color_type,
+                    rgb_histogram: hist,
+                };
+            }
+            Err(_) => {
+                self.content = load_hex_preview(path);
+            }
+        }
+    }
+
+    /// Renders the Quick Look Preview Window. Returns `true` if a file on disk was modified
+    /// (e.g., via Quick Image Edit or inline text save) so the explorer panes can refresh.
+    pub fn render_window(&mut self, ctx: &egui::Context, i18n: &I18n, is_ko: bool) -> bool {
+        if !self.open {
+            return false;
+        }
+
+        let mut disk_modified = false;
+        let mut win_open = self.open;
+        let title = if let Some(entry) = &self.current_entry {
+            format!(
+                "{} — {} {}",
+                i18n.preview_window_title(),
+                entry.category.icon_glyph(),
+                entry.name
+            )
+        } else {
+            i18n.preview_window_title().to_string()
+        };
+
+        egui::Window::new(title)
+            .id(egui::Id::new("macos_finder_quick_look_window"))
+            .open(&mut win_open)
+            .resizable(true)
+            .default_size([760.0, 600.0])
+            .min_width(460.0)
+            .min_height(360.0)
+            .show(ctx, |ui| {
+                let Some(entry) = self.current_entry.clone() else {
+                    ui.label(if is_ko {
+                        "선택된 파일이나 폴더가 없습니다."
+                    } else {
+                        "No file or folder selected."
+                    });
+                    return;
+                };
+
+                // Header Metadata Bar
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.heading(format!("{} {}", entry.category.icon_glyph(), entry.name));
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(entry.category.label(is_ko))
+                                .color(entry.category.badge_color())
+                                .strong(),
+                        );
+                        if !entry.is_dir {
+                            ui.separator();
+                            ui.label(format!("📏 {}", entry.formatted_size()));
+                        }
+                        if !entry.modified_str.is_empty() {
+                            ui.separator();
+                            ui.label(format!("🕒 {}", entry.modified_str));
+                        }
+                    });
+                    ui.small(entry.path.to_string_lossy().to_string());
+                });
+
+                if let Some(banner) = &self.status_banner {
+                    ui.colored_label(egui::Color32::from_rgb(52, 211, 153), banner);
+                }
+
+                ui.separator();
+
+                let mut reload_requested = false;
+                let mut new_status: Option<String> = None;
+
+                match &mut self.content {
+                    PreviewContent::None => {
+                        ui.label("No preview available.");
+                    }
+                    PreviewContent::Directory {
+                        folder_count,
+                        file_count,
+                        total_size,
+                        category_counts,
+                        sample_items,
+                    } => {
+                        ui.heading(if is_ko {
+                            "📁 폴더 요약 정보 (Folder Quick Look)"
+                        } else {
+                            "📁 Folder Quick Look Summary"
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(format!(
+                                "📁 {}: {}",
+                                if is_ko { "하위 폴더" } else { "Subfolders" },
+                                folder_count
+                            ));
+                            ui.separator();
+                            ui.label(format!(
+                                "📄 {}: {}",
+                                if is_ko { "파일 수" } else { "Files" },
+                                file_count
+                            ));
+                            ui.separator();
+                            ui.label(format!(
+                                "💾 {}: {}",
+                                if is_ko { "합계 크기" } else { "Total Size" },
+                                format_bytes(*total_size)
+                            ));
+                        });
+                        ui.separator();
+                        ui.strong(if is_ko {
+                            "파일 종류별 분포:"
+                        } else {
+                            "File Type Breakdown:"
+                        });
+                        for (cat, cnt) in category_counts.iter() {
+                            ui.horizontal(|ui| {
+                                ui.colored_label(
+                                    cat.badge_color(),
+                                    format!("{} {}", cat.icon_glyph(), cat.label(is_ko)),
+                                );
+                                ui.label(format!("{} items", cnt));
+                            });
+                        }
+                        ui.separator();
+                        ui.strong(if is_ko {
+                            "내부 항목 미리보기:"
+                        } else {
+                            "Items Inside Folder:"
+                        });
+                        egui::ScrollArea::vertical()
+                            .max_height(260.0)
+                            .show(ui, |ui| {
+                                for item in sample_items.iter() {
+                                    ui.monospace(item);
+                                }
+                            });
+                    }
+                    PreviewContent::Image {
+                        width,
+                        height,
+                        color_type,
+                        rgb_histogram,
+                    } => {
+                        let w = *width;
+                        let h = *height;
+                        let ct = color_type.clone();
+                        let hist = *rgb_histogram;
+
+                        // Image Quick Edit Menu / Toolbar embedded right inside Quick Look!
+                        if let Some(op_res) = render_preview_image_toolbar(
+                            ui,
+                            &entry.path,
+                            &mut self.image_edit_state,
+                            i18n,
+                            is_ko,
+                        ) {
+                            match op_res {
+                                Ok(saved_path) => {
+                                    new_status = Some(format!(
+                                        "✅ Image saved: {}",
+                                        saved_path.display()
+                                    ));
+                                    disk_modified = true;
+                                    reload_requested = true;
+                                }
+                                Err(err) => {
+                                    new_status = Some(format!("❌ Image edit error: {}", err));
+                                }
+                            }
+                        }
+
+                        ui.horizontal(|ui| {
+                            ui.label(format!("📐 {} × {} px ({})", w, h, ct));
+                            ui.separator();
+                            ui.checkbox(
+                                &mut self.fit_to_window,
+                                if is_ko { "창 크기에 맞춤" } else { "Fit to Window" },
+                            );
+                            if !self.fit_to_window {
+                                ui.add(
+                                    egui::Slider::new(&mut self.image_zoom, 0.1..=4.0)
+                                        .text("Zoom"),
+                                );
+                            }
+                        });
+
+                        // Render RGB mini histogram bar
+                        ui.horizontal(|ui| {
+                            ui.small("RGB Histogram:");
+                            let max_v = (*hist.iter().max().unwrap_or(&1)).max(1) as f32;
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(192.0, 22.0),
+                                egui::Sense::hover(),
+                            );
+                            let painter = ui.painter();
+                            painter.rect_filled(
+                                rect,
+                                egui::Rounding::same(2.0),
+                                egui::Color32::from_rgb(20, 22, 28),
+                            );
+                            let bar_w = rect.width() / 24.0;
+                            for (i, &val) in hist.iter().enumerate() {
+                                let ratio = (val as f32 / max_v).clamp(0.05, 1.0);
+                                let bh = ratio * (rect.height() - 2.0);
+                                let x0 = rect.left() + i as f32 * bar_w;
+                                let bar_rect = egui::Rect::from_min_max(
+                                    egui::pos2(x0, rect.bottom() - bh),
+                                    egui::pos2(x0 + bar_w - 1.0, rect.bottom()),
+                                );
+                                let c = if i < 8 {
+                                    egui::Color32::from_rgb(248, 113, 113)
+                                } else if i < 16 {
+                                    egui::Color32::from_rgb(52, 211, 153)
+                                } else {
+                                    egui::Color32::from_rgb(56, 189, 248)
+                                };
+                                painter.rect_filled(bar_rect, egui::Rounding::ZERO, c);
+                            }
+                        });
+
+                        ui.separator();
+                        egui::ScrollArea::both().show(ui, |ui| {
+                            if let Some(tex) = &self.image_texture {
+                                let avail = ui.available_size();
+                                let display_size = if self.fit_to_window {
+                                    let scale_x = (avail.x - 16.0).max(64.0) / w.max(1) as f32;
+                                    let scale_y = (avail.y - 16.0).max(64.0) / h.max(1) as f32;
+                                    let scale = scale_x.min(scale_y).min(2.0);
+                                    egui::vec2(w as f32 * scale, h as f32 * scale)
+                                } else {
+                                    egui::vec2(
+                                        w as f32 * self.image_zoom,
+                                        h as f32 * self.image_zoom,
+                                    )
+                                };
+                                ui.centered_and_justified(|ui| {
+                                    ui.image((tex.id(), display_size));
+                                });
+                            }
+                        });
+                    }
+                    PreviewContent::PdfDocument {
+                        version,
+                        page_count,
+                        metadata,
+                        pages_text,
+                        current_page,
+                    } => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(format!("📕 PDF v{} | {} Pages", version, page_count));
+                            ui.separator();
+                            if ui.button("◀ Prev Page").clicked() && *current_page > 0 {
+                                *current_page -= 1;
+                            }
+                            ui.label(format!(
+                                "Page {} / {}",
+                                (*current_page + 1).min((*page_count).max(1)),
+                                (*page_count).max(1)
+                            ));
+                            if ui.button("Next Page ▶").clicked()
+                                && *current_page + 1 < pages_text.len()
+                            {
+                                *current_page += 1;
+                            }
+                        });
+
+                        if !metadata.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                for (k, v) in metadata.iter() {
+                                    ui.small(format!("{}: {}  ", k, v));
+                                }
+                            });
+                        }
+                        ui.separator();
+
+                        let page_str = pages_text
+                            .get(*current_page)
+                            .map(|s| s.as_str())
+                            .unwrap_or("(No extractable text on this page)");
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            egui::Frame::canvas(ui.style())
+                                .inner_margin(egui::Margin::same(14.0))
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut page_str.to_string())
+                                            .font(egui::TextStyle::Monospace)
+                                            .desired_width(f32::INFINITY)
+                                            .desired_rows(22)
+                                            .interactive(false),
+                                    );
+                                });
+                        });
+                    }
+                    PreviewContent::Media {
+                        media_kind,
+                        container_info,
+                        estimated_duration_secs,
+                        bitrate_kbps,
+                        sample_rate_hz,
+                        channels,
+                        waveform_bars,
+                    } => {
+                        ui.heading(format!("🎬 {} Media Quick Look Player", media_kind));
+                        ui.label(format!("Container / Stream: {}", container_info));
+                        ui.horizontal(|ui| {
+                            ui.label(format!(
+                                "⏱ Duration: {:.1}s",
+                                *estimated_duration_secs
+                            ));
+                            ui.separator();
+                            ui.label(format!("📶 Bitrate: ~{} kbps", bitrate_kbps));
+                            if *sample_rate_hz > 0 {
+                                ui.separator();
+                                ui.label(format!(
+                                    "🔊 {} Hz ({} ch)",
+                                    sample_rate_hz, channels
+                                ));
+                            }
+                        });
+
+                        ui.add_space(8.0);
+                        // Waveform / Spectrum Visualizer
+                        let (wave_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width().max(320.0), 110.0),
+                            egui::Sense::click(),
+                        );
+                        if ui.is_rect_visible(wave_rect) {
+                            let painter = ui.painter();
+                            painter.rect_filled(
+                                wave_rect,
+                                egui::Rounding::same(6.0),
+                                egui::Color32::from_rgb(15, 18, 26),
+                            );
+                            let n = waveform_bars.len().max(1);
+                            let bw = wave_rect.width() / n as f32;
+                            let progress_ratio = if *estimated_duration_secs > 0.0 {
+                                (self.media_position_secs / *estimated_duration_secs).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            for (i, &amp) in waveform_bars.iter().enumerate() {
+                                let bar_pos = i as f32 / n as f32;
+                                let bh = (amp.clamp(0.08, 1.0)) * (wave_rect.height() - 16.0);
+                                let cy = wave_rect.center().y;
+                                let r = egui::Rect::from_min_max(
+                                    egui::pos2(
+                                        wave_rect.left() + i as f32 * bw + 1.0,
+                                        cy - bh * 0.5,
+                                    ),
+                                    egui::pos2(
+                                        wave_rect.left() + (i + 1) as f32 * bw - 1.0,
+                                        cy + bh * 0.5,
+                                    ),
+                                );
+                                let color = if bar_pos <= progress_ratio {
+                                    egui::Color32::from_rgb(56, 189, 248)
+                                } else {
+                                    egui::Color32::from_rgb(71, 85, 105)
+                                };
+                                painter.rect_filled(r, egui::Rounding::same(2.0), color);
+                            }
+                        }
+
+                        if self.media_playing {
+                            let dt = ctx.input(|i| i.stable_dt).min(0.1);
+                            self.media_position_secs += dt;
+                            if self.media_position_secs >= *estimated_duration_secs {
+                                self.media_position_secs = 0.0;
+                                self.media_playing = false;
+                            }
+                            ctx.request_repaint();
+                        }
+
+                        let max_dur = (*estimated_duration_secs).max(1.0);
+                        ui.horizontal(|ui| {
+                            let btn_text = if self.media_playing {
+                                "⏸ Pause"
+                            } else {
+                                "▶ Play Preview"
+                            };
+                            if ui.button(btn_text).clicked() {
+                                self.media_playing = !self.media_playing;
+                            }
+                            if ui.button("⏹ Stop").clicked() {
+                                self.media_playing = false;
+                                self.media_position_secs = 0.0;
+                            }
+                            ui.add(
+                                egui::Slider::new(&mut self.media_position_secs, 0.0..=max_dur)
+                                    .suffix("s"),
+                            );
+                            if ui
+                                .button(if is_ko {
+                                    "🗔 OS 기본 미디어 플레이어로 열기"
+                                } else {
+                                    "🗔 Open in OS Media Player"
+                                })
+                                .clicked()
+                            {
+                                let _ = open_with_system_default(&entry.path);
+                            }
+                        });
+                    }
+                    PreviewContent::TextOrCode {
+                        text,
+                        line_count,
+                        word_count,
+                        char_count,
+                        editable_buffer,
+                        is_editing,
+                    } => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(format!(
+                                "Lines: {} | Words: {} | Chars: {}",
+                                line_count, word_count, char_count
+                            ));
+                            ui.separator();
+                            ui.label("🔍");
+                            ui.text_edit_singleline(&mut self.text_search_query);
+                            ui.separator();
+                            ui.checkbox(
+                                is_editing,
+                                if is_ko {
+                                    "✏ 빠른 편집 모드"
+                                } else {
+                                    "✏ Quick Edit Mode"
+                                },
+                            );
+                            if *is_editing
+                                && ui
+                                    .button(if is_ko {
+                                        "💾 파일 저장"
+                                    } else {
+                                        "💾 Save File"
+                                    })
+                                    .clicked()
+                            {
+                                match fs::write(&entry.path, editable_buffer.as_bytes()) {
+                                    Ok(_) => {
+                                        *text = editable_buffer.clone();
+                                        *line_count = text.lines().count();
+                                        *word_count = text.split_whitespace().count();
+                                        *char_count = text.chars().count();
+                                        new_status = Some(if is_ko {
+                                            "✅ 텍스트 파일이 저장되었습니다.".to_string()
+                                        } else {
+                                            "✅ File saved successfully.".to_string()
+                                        });
+                                        disk_modified = true;
+                                    }
+                                    Err(e) => {
+                                        new_status = Some(format!("❌ Save error: {}", e));
+                                    }
+                                }
+                            }
+                        });
+                        ui.separator();
+
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            if *is_editing {
+                                ui.add(
+                                    egui::TextEdit::multiline(editable_buffer)
+                                        .code_editor()
+                                        .desired_rows(24)
+                                        .desired_width(f32::INFINITY),
+                                );
+                            } else {
+                                let query = self.text_search_query.trim().to_lowercase();
+                                for (idx, line) in text.lines().take(1200).enumerate() {
+                                    if !query.is_empty()
+                                        && !line.to_lowercase().contains(&query)
+                                    {
+                                        continue;
+                                    }
+                                    ui.horizontal(|ui| {
+                                        ui.colored_label(
+                                            egui::Color32::from_rgb(100, 116, 139),
+                                            format!("{:>4} │", idx + 1),
+                                        );
+                                        ui.monospace(line);
+                                    });
+                                }
+                            }
+                        });
+                    }
+                    PreviewContent::Archive {
+                        entries,
+                        total_uncompressed,
+                        total_compressed,
+                    } => {
+                        ui.horizontal(|ui| {
+                            ui.strong(format!("📦 Archive Entries: {}", entries.len()));
+                            ui.separator();
+                            ui.label(format!(
+                                "Uncompressed: {} | Compressed: {}",
+                                format_bytes(*total_uncompressed),
+                                format_bytes(*total_compressed)
+                            ));
+                        });
+                        ui.separator();
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            egui::Grid::new("zip_preview_grid")
+                                .striped(true)
+                                .num_columns(3)
+                                .show(ui, |ui| {
+                                    ui.strong("Entry Path");
+                                    ui.strong("Original Size");
+                                    ui.strong("Compressed");
+                                    ui.end_row();
+                                    for item in entries.iter() {
+                                        ui.monospace(&item.name);
+                                        ui.label(format_bytes(item.uncompressed_size));
+                                        ui.label(format_bytes(item.compressed_size));
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                    }
+                    PreviewContent::BinaryHex {
+                        hex_dump,
+                        head_bytes,
+                    } => {
+                        ui.label(format!(
+                            "🗎 Binary / Hex Inspector (Showing first {} bytes)",
+                            head_bytes
+                        ));
+                        ui.separator();
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut hex_dump.clone())
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(22)
+                                    .interactive(false),
+                            );
+                        });
+                    }
+                }
+
+                if let Some(st) = new_status {
+                    self.status_banner = Some(st.clone());
+                    self.image_edit_state.last_status = Some(st);
+                }
+                if reload_requested {
+                    self.force_reload(ctx);
+                }
+            });
+
+        self.open = win_open;
+        disk_modified
+    }
+}
+
+pub fn open_with_system_default(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &path.to_string_lossy()])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+fn load_directory_preview(dir: &Path) -> PreviewContent {
+    let mut folder_count = 0usize;
+    let mut file_count = 0usize;
+    let mut total_size = 0u64;
+    let mut cat_map = std::collections::BTreeMap::new();
+    let mut sample_items = Vec::new();
+
+    if let Ok(rd) = fs::read_dir(dir) {
+        for item in rd.flatten() {
+            if let Some(entry) = FileEntry::from_path(item.path()) {
+                if entry.is_dir {
+                    folder_count += 1;
+                } else {
+                    file_count += 1;
+                    total_size += entry.size;
+                }
+                *cat_map.entry(entry.category).or_insert(0usize) += 1;
+                if sample_items.len() < 80 {
+                    sample_items.push(format!(
+                        "{} {:<36} {:>10}",
+                        entry.category.icon_glyph(),
+                        entry.name,
+                        entry.formatted_size()
+                    ));
+                }
+            }
+        }
+    }
+
+    PreviewContent::Directory {
+        folder_count,
+        file_count,
+        total_size,
+        category_counts: cat_map.into_iter().collect(),
+        sample_items,
+    }
+}
+
+fn load_text_or_doc_preview(path: &Path) -> PreviewContent {
+    let Ok(mut file) = fs::File::open(path) else {
+        return PreviewContent::None;
+    };
+    let mut buf = vec![0u8; 262_144]; // Read up to 256 KB
+    let n = file.read(&mut buf).unwrap_or(0);
+    buf.truncate(n);
+
+    let text = String::from_utf8(buf.clone())
+        .unwrap_or_else(|_| String::from_utf8_lossy(&buf).to_string());
+    let line_count = text.lines().count();
+    let word_count = text.split_whitespace().count();
+    let char_count = text.chars().count();
+
+    PreviewContent::TextOrCode {
+        editable_buffer: text.clone(),
+        text,
+        line_count,
+        word_count,
+        char_count,
+        is_editing: false,
+    }
+}
+
+fn load_pdf_preview(path: &Path) -> PreviewContent {
+    let mut version = "1.x".to_string();
+    let mut pages_text = Vec::new();
+    let mut metadata = Vec::new();
+
+    if let Ok(doc) = lopdf::Document::load(path) {
+        version = doc.version.clone();
+        let pages = doc.get_pages();
+        let page_numbers: Vec<u32> = pages.keys().copied().collect();
+        let total_pages = page_numbers.len();
+
+        for &page_num in page_numbers.iter().take(50) {
+            let extracted = doc
+                .extract_text(&[page_num])
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if extracted.is_empty() {
+                pages_text.push(format!(
+                    "[Page {} / {}]\n(Page contains vector graphics/streams or embedded fonts)",
+                    page_num, total_pages
+                ));
+            } else {
+                pages_text.push(format!("[Page {} / {}]\n\n{}", page_num, total_pages, extracted));
+            }
+        }
+
+        if pages_text.is_empty() {
+            pages_text.push(extract_fallback_pdf_strings(path));
+        }
+
+        return PreviewContent::PdfDocument {
+            version,
+            page_count: total_pages.max(1),
+            metadata,
+            pages_text,
+            current_page: 0,
+        };
+    }
+
+    // Fallback raw PDF parser if lopdf encounters non-standard xref
+    let raw_text = extract_fallback_pdf_strings(path);
+    metadata.push(("Parser".to_string(), "Raw Stream Extractor".to_string()));
+    pages_text.push(raw_text);
+    PreviewContent::PdfDocument {
+        version,
+        page_count: 1,
+        metadata,
+        pages_text,
+        current_page: 0,
+    }
+}
+
+fn extract_fallback_pdf_strings(path: &Path) -> String {
+    let Ok(bytes) = fs::read(path) else {
+        return "Unable to read PDF file.".to_string();
+    };
+    let lossy = String::from_utf8_lossy(&bytes);
+    let mut lines = Vec::new();
+    for segment in lossy.split('(').skip(1).take(300) {
+        if let Some(end) = segment.find(')') {
+            let candidate = &segment[..end];
+            if candidate.len() >= 2
+                && candidate
+                    .chars()
+                    .all(|c| c.is_ascii_graphic() || c == ' ')
+            {
+                lines.push(candidate.to_string());
+            }
+        }
+    }
+    if lines.is_empty() {
+        format!("PDF Document ({} bytes)", bytes.len())
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn load_media_preview(path: &Path, cat: FileCategory, file_size: u64) -> PreviewContent {
+    let media_kind = if cat == FileCategory::Video {
+        "Video".to_string()
+    } else {
+        "Audio".to_string()
+    };
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_uppercase();
+
+    let mut head = vec![0u8; 65536];
+    let mut n = 0usize;
+    if let Ok(mut f) = fs::File::open(path) {
+        n = f.read(&mut head).unwrap_or(0);
+    }
+    head.truncate(n);
+
+    let mut sample_rate_hz = 44100u32;
+    let mut channels = 2u16;
+    let mut bitrate_kbps = if cat == FileCategory::Video { 2500 } else { 192 };
+    let mut container_info = format!("{} Media Stream", ext);
+
+    // Inspect WAV RIFF header if applicable
+    if head.len() >= 44 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" {
+        channels = u16::from_le_bytes([head[22], head[23]]);
+        sample_rate_hz = u32::from_le_bytes([head[24], head[25], head[26], head[27]]);
+        let byte_rate = u32::from_le_bytes([head[28], head[29], head[30], head[31]]);
+        if byte_rate > 0 {
+            bitrate_kbps = (byte_rate * 8) / 1000;
+        }
+        container_info = "RIFF WAVE PCM Audio".to_string();
+    } else if head.len() >= 12 && &head[4..8] == b"ftyp" {
+        let brand = String::from_utf8_lossy(&head[8..12]).trim().to_string();
+        container_info = format!("ISO BMFF / MP4 Container (brand: {})", brand);
+    } else if head.len() >= 3 && &head[0..3] == b"ID3" {
+        container_info = format!("MPEG Audio Layer III (ID3v2.{})", head.get(3).unwrap_or(&3));
+    }
+
+    let estimated_duration_secs = if bitrate_kbps > 0 {
+        ((file_size as f32 * 8.0) / (bitrate_kbps as f32 * 1000.0)).clamp(1.0, 36000.0)
+    } else {
+        60.0
+    };
+
+    // Compute 64-bar waveform envelope from sampled file bytes
+    let mut waveform_bars = Vec::with_capacity(64);
+    if head.is_empty() {
+        waveform_bars.resize(64, 0.25);
+    } else {
+        let chunk_len = (head.len() / 64).max(1);
+        for i in 0..64 {
+            let start = (i * chunk_len).min(head.len().saturating_sub(1));
+            let end = ((i + 1) * chunk_len).min(head.len());
+            let slice = &head[start..end];
+            let avg_dev: f32 = if slice.is_empty() {
+                0.2
+            } else {
+                let sum: u32 = slice
+                    .iter()
+                    .map(|&b| (b as i32 - 128).unsigned_abs())
+                    .sum();
+                (sum as f32 / (slice.len() as f32 * 128.0)).clamp(0.1, 0.98)
+            };
+            waveform_bars.push(avg_dev);
+        }
+    }
+
+    PreviewContent::Media {
+        media_kind,
+        container_info,
+        estimated_duration_secs,
+        bitrate_kbps,
+        sample_rate_hz,
+        channels,
+        waveform_bars,
+    }
+}
+
+fn load_hex_preview(path: &Path) -> PreviewContent {
+    let Ok(mut f) = fs::File::open(path) else {
+        return PreviewContent::None;
+    };
+    let mut buf = vec![0u8; 4096];
+    let n = f.read(&mut buf).unwrap_or(0);
+    buf.truncate(n);
+
+    let mut out = String::new();
+    for (row_idx, chunk) in buf.chunks(16).enumerate() {
+        out.push_str(&format!("{:08X}  ", row_idx * 16));
+        for i in 0..16 {
+            if let Some(b) = chunk.get(i) {
+                out.push_str(&format!("{:02X} ", b));
+            } else {
+                out.push_str("   ");
+            }
+            if i == 7 {
+                out.push(' ');
+            }
+        }
+        out.push_str(" │");
+        for &b in chunk {
+            let c = if (0x20..=0x7E).contains(&b) {
+                b as char
+            } else {
+                '.'
+            };
+            out.push(c);
+        }
+        out.push_str("│\n");
+    }
+
+    PreviewContent::BinaryHex {
+        hex_dump: out,
+        head_bytes: n,
+    }
+}
