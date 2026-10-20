@@ -1,0 +1,502 @@
+use crate::fs_engine::{
+    read_directory_entries, FileCategory, FileEntry, SortColumn, SortSpec,
+};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct TabState {
+    pub id: u64,
+    pub current_dir: PathBuf,
+    pub path_input: String,
+    pub entries: Vec<FileEntry>,
+    pub selected_idx: usize,
+    pub marked_paths: HashSet<PathBuf>,
+    pub sort: SortSpec,
+    pub filter_query: String,
+    pub history_back: Vec<PathBuf>,
+    pub history_forward: Vec<PathBuf>,
+    pub locked: bool,
+    pub last_error: Option<String>,
+}
+
+impl TabState {
+    pub fn new(id: u64, initial_dir: PathBuf, show_hidden: bool) -> Self {
+        let dir = if initial_dir.exists() && initial_dir.is_dir() {
+            initial_dir
+        } else {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        };
+        let path_input = dir.to_string_lossy().to_string();
+        let mut tab = Self {
+            id,
+            current_dir: dir,
+            path_input,
+            entries: Vec::new(),
+            selected_idx: 0,
+            marked_paths: HashSet::new(),
+            sort: SortSpec::default(),
+            filter_query: String::new(),
+            history_back: Vec::new(),
+            history_forward: Vec::new(),
+            locked: false,
+            last_error: None,
+        };
+        tab.refresh(show_hidden);
+        tab
+    }
+
+    pub fn title(&self) -> String {
+        let base = self
+            .current_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| self.current_dir.to_string_lossy().to_string());
+        if self.locked {
+            format!("🔒 {}", base)
+        } else {
+            base
+        }
+    }
+
+    pub fn refresh(&mut self, show_hidden: bool) {
+        match read_directory_entries(&self.current_dir, self.sort, &self.filter_query, show_hidden)
+        {
+            Ok(list) => {
+                self.entries = list;
+                if self.entries.is_empty() {
+                    self.selected_idx = 0;
+                } else if self.selected_idx >= self.entries.len() {
+                    self.selected_idx = self.entries.len() - 1;
+                }
+                self.last_error = None;
+            }
+            Err(e) => {
+                self.last_error = Some(e);
+            }
+        }
+    }
+
+    pub fn navigate_to(&mut self, target_dir: PathBuf, show_hidden: bool) {
+        if !target_dir.exists() || !target_dir.is_dir() {
+            self.last_error = Some(format!("Directory not found: {}", target_dir.display()));
+            return;
+        }
+        let canonical = std::fs::canonicalize(&target_dir).unwrap_or(target_dir);
+        let cleaned = strip_windows_unc_prefix(canonical);
+        if cleaned != self.current_dir {
+            self.history_back.push(self.current_dir.clone());
+            self.history_forward.clear();
+            self.current_dir = cleaned;
+            self.path_input = self.current_dir.to_string_lossy().to_string();
+            self.selected_idx = 0;
+            self.marked_paths.clear();
+            self.refresh(show_hidden);
+        }
+    }
+
+    pub fn go_back(&mut self, show_hidden: bool) {
+        if let Some(prev) = self.history_back.pop() {
+            self.history_forward.push(self.current_dir.clone());
+            self.current_dir = prev;
+            self.path_input = self.current_dir.to_string_lossy().to_string();
+            self.selected_idx = 0;
+            self.marked_paths.clear();
+            self.refresh(show_hidden);
+        }
+    }
+
+    pub fn go_forward(&mut self, show_hidden: bool) {
+        if let Some(next) = self.history_forward.pop() {
+            self.history_back.push(self.current_dir.clone());
+            self.current_dir = next;
+            self.path_input = self.current_dir.to_string_lossy().to_string();
+            self.selected_idx = 0;
+            self.marked_paths.clear();
+            self.refresh(show_hidden);
+        }
+    }
+
+    pub fn go_up(&mut self, show_hidden: bool) {
+        if let Some(parent) = self.current_dir.parent().map(|p| p.to_path_buf()) {
+            self.navigate_to(parent, show_hidden);
+        }
+    }
+
+    pub fn selected_entry(&self) -> Option<&FileEntry> {
+        self.entries.get(self.selected_idx)
+    }
+
+    pub fn move_cursor(&mut self, delta: isize) -> Option<PathBuf> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let len = self.entries.len() as isize;
+        let next = (self.selected_idx as isize + delta).clamp(0, len - 1) as usize;
+        self.selected_idx = next;
+        self.selected_entry().map(|e| e.path.clone())
+    }
+
+    pub fn toggle_mark_current(&mut self) {
+        let Some(entry) = self.entries.get(self.selected_idx).cloned() else {
+            return;
+        };
+        if entry.category == FileCategory::ParentDir {
+            return;
+        }
+        if !self.marked_paths.remove(&entry.path) {
+            self.marked_paths.insert(entry.path);
+        }
+        if self.selected_idx + 1 < self.entries.len() {
+            self.selected_idx += 1;
+        }
+    }
+
+    pub fn select_all_files(&mut self) {
+        for e in &self.entries {
+            if e.category != FileCategory::ParentDir {
+                self.marked_paths.insert(e.path.clone());
+            }
+        }
+    }
+
+    pub fn invert_selection(&mut self) {
+        for e in &self.entries {
+            if e.category == FileCategory::ParentDir {
+                continue;
+            }
+            if !self.marked_paths.remove(&e.path) {
+                self.marked_paths.insert(e.path.clone());
+            }
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.marked_paths.clear();
+    }
+
+    pub fn actionable_paths(&self) -> Vec<PathBuf> {
+        if !self.marked_paths.is_empty() {
+            self.entries
+                .iter()
+                .filter(|e| self.marked_paths.contains(&e.path))
+                .map(|e| e.path.clone())
+                .collect()
+        } else if let Some(entry) = self.selected_entry() {
+            if entry.category != FileCategory::ParentDir {
+                vec![entry.path.clone()]
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn toggle_sort(&mut self, col: SortColumn, show_hidden: bool) {
+        if self.sort.column == col {
+            self.sort.ascending = !self.sort.ascending;
+        } else {
+            self.sort.column = col;
+            self.sort.ascending = true;
+        }
+        self.refresh(show_hidden);
+    }
+}
+
+pub fn strip_windows_unc_prefix(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(stripped) = s.strip_prefix("\\\\?\\") {
+        PathBuf::from(stripped)
+    } else {
+        path
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PaneState {
+    pub tabs: Vec<TabState>,
+    pub active_tab: usize,
+}
+
+impl PaneState {
+    pub fn new(initial_tab: TabState) -> Self {
+        Self {
+            tabs: vec![initial_tab],
+            active_tab: 0,
+        }
+    }
+
+    pub fn active_tab(&self) -> &TabState {
+        let idx = self.active_tab.min(self.tabs.len().saturating_sub(1));
+        &self.tabs[idx]
+    }
+
+    pub fn active_tab_mut(&mut self) -> &mut TabState {
+        let idx = self.active_tab.min(self.tabs.len().saturating_sub(1));
+        self.active_tab = idx;
+        &mut self.tabs[idx]
+    }
+
+    pub fn add_tab(&mut self, tab: TabState) {
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+    }
+
+    pub fn close_tab(&mut self, idx: usize) -> Option<TabState> {
+        if self.tabs.len() <= 1 || idx >= self.tabs.len() {
+            return None;
+        }
+        if self.tabs[idx].locked {
+            return None;
+        }
+        let removed = self.tabs.remove(idx);
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        }
+        Some(removed)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CommanderWindow {
+    pub window_id: usize,
+    pub title: String,
+    pub panes: [PaneState; 3], // 0: Left, 1: Right, 2: Third (for TriplePane mode)
+    pub active_pane: usize,    // 0, 1, or 2
+    pub open: bool,
+}
+
+impl CommanderWindow {
+    pub fn new(
+        window_id: usize,
+        title: String,
+        left_tab: TabState,
+        right_tab: TabState,
+        third_tab: TabState,
+    ) -> Self {
+        Self {
+            window_id,
+            title,
+            panes: [
+                PaneState::new(left_tab),
+                PaneState::new(right_tab),
+                PaneState::new(third_tab),
+            ],
+            active_pane: 0,
+            open: true,
+        }
+    }
+
+    pub fn active_pane(&self) -> &PaneState {
+        &self.panes[self.active_pane.min(2)]
+    }
+
+    pub fn active_pane_mut(&mut self) -> &mut PaneState {
+        let idx = self.active_pane.min(2);
+        &mut self.panes[idx]
+    }
+
+    pub fn target_pane(&self) -> &PaneState {
+        let target_idx = if self.active_pane == 0 { 1 } else { 0 };
+        &self.panes[target_idx]
+    }
+
+    pub fn target_pane_mut(&mut self) -> &mut PaneState {
+        let target_idx = if self.active_pane == 0 { 1 } else { 0 };
+        &mut self.panes[target_idx]
+    }
+
+    pub fn refresh_all(&mut self, show_hidden: bool) {
+        for pane in &mut self.panes {
+            for tab in &mut pane.tabs {
+                tab.refresh(show_hidden);
+            }
+        }
+    }
+}
+
+pub struct WindowManager {
+    pub windows: Vec<CommanderWindow>,
+    next_tab_id: u64,
+    next_window_id: usize,
+}
+
+impl WindowManager {
+    pub fn new(initial_dir: PathBuf, show_hidden: bool) -> Self {
+        let clean_dir = strip_windows_unc_prefix(
+            std::fs::canonicalize(&initial_dir).unwrap_or(initial_dir),
+        );
+        let second_dir = dirs::home_dir().unwrap_or_else(|| clean_dir.clone());
+        let mut mgr = Self {
+            windows: Vec::new(),
+            next_tab_id: 1,
+            next_window_id: 0,
+        };
+        mgr.spawn_window(clean_dir, second_dir, show_hidden);
+        mgr
+    }
+
+    pub fn alloc_tab_id(&mut self) -> u64 {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        id
+    }
+
+    pub fn spawn_window(
+        &mut self,
+        left_dir: PathBuf,
+        right_dir: PathBuf,
+        show_hidden: bool,
+    ) -> usize {
+        let win_id = self.next_window_id;
+        self.next_window_id += 1;
+        let t1 = TabState::new(self.alloc_tab_id(), left_dir.clone(), show_hidden);
+        let t2 = TabState::new(self.alloc_tab_id(), right_dir, show_hidden);
+        let t3 = TabState::new(self.alloc_tab_id(), left_dir, show_hidden);
+        let title = if win_id == 0 {
+            "AI Commander - Main Window".to_string()
+        } else {
+            format!("AI Commander - Window #{}", win_id + 1)
+        };
+        self.windows
+            .push(CommanderWindow::new(win_id, title, t1, t2, t3));
+        win_id
+    }
+
+    pub fn create_tab_in_window(
+        &mut self,
+        win_idx: usize,
+        pane_idx: usize,
+        dir: &Path,
+        show_hidden: bool,
+    ) {
+        let tab_id = self.alloc_tab_id();
+        if let Some(win) = self.windows.get_mut(win_idx) {
+            if let Some(pane) = win.panes.get_mut(pane_idx) {
+                pane.add_tab(TabState::new(tab_id, dir.to_path_buf(), show_hidden));
+            }
+        }
+    }
+
+    pub fn move_tab_between_panes(
+        &mut self,
+        win_idx: usize,
+        from_pane: usize,
+        tab_idx: usize,
+        to_pane: usize,
+        show_hidden: bool,
+    ) -> bool {
+        if from_pane == to_pane {
+            return false;
+        }
+        let fallback_tab_id = self.alloc_tab_id();
+        let Some(win) = self.windows.get_mut(win_idx) else {
+            return false;
+        };
+        if from_pane >= 3 || to_pane >= 3 || tab_idx >= win.panes[from_pane].tabs.len() {
+            return false;
+        }
+
+        let current_dir = win.panes[from_pane].tabs[tab_idx].current_dir.clone();
+        let moved_tab = win.panes[from_pane].tabs.remove(tab_idx);
+        if win.panes[from_pane].tabs.is_empty() {
+            win.panes[from_pane]
+                .tabs
+                .push(TabState::new(fallback_tab_id, current_dir, show_hidden));
+            win.panes[from_pane].active_tab = 0;
+        } else if win.panes[from_pane].active_tab >= win.panes[from_pane].tabs.len() {
+            win.panes[from_pane].active_tab = win.panes[from_pane].tabs.len() - 1;
+        }
+
+        win.panes[to_pane].add_tab(moved_tab);
+        win.active_pane = to_pane;
+        true
+    }
+
+    pub fn move_tab_to_window(
+        &mut self,
+        from_win_idx: usize,
+        from_pane: usize,
+        tab_idx: usize,
+        to_win_idx: usize,
+        to_pane: usize,
+        show_hidden: bool,
+    ) -> bool {
+        if from_win_idx == to_win_idx {
+            return self.move_tab_between_panes(
+                from_win_idx,
+                from_pane,
+                tab_idx,
+                to_pane,
+                show_hidden,
+            );
+        }
+        if from_win_idx >= self.windows.len() || to_win_idx >= self.windows.len() {
+            return false;
+        }
+        if from_pane >= 3
+            || to_pane >= 3
+            || tab_idx >= self.windows[from_win_idx].panes[from_pane].tabs.len()
+        {
+            return false;
+        }
+
+        let fallback_tab_id = self.alloc_tab_id();
+        let fallback_dir =
+            self.windows[from_win_idx].panes[from_pane].tabs[tab_idx].current_dir.clone();
+        let moved_tab = self.windows[from_win_idx].panes[from_pane]
+            .tabs
+            .remove(tab_idx);
+
+        if self.windows[from_win_idx].panes[from_pane].tabs.is_empty() {
+            self.windows[from_win_idx].panes[from_pane].tabs.push(
+                TabState::new(fallback_tab_id, fallback_dir, show_hidden),
+            );
+            self.windows[from_win_idx].panes[from_pane].active_tab = 0;
+        } else if self.windows[from_win_idx].panes[from_pane].active_tab
+            >= self.windows[from_win_idx].panes[from_pane].tabs.len()
+        {
+            self.windows[from_win_idx].panes[from_pane].active_tab =
+                self.windows[from_win_idx].panes[from_pane].tabs.len() - 1;
+        }
+
+        self.windows[to_win_idx].panes[to_pane].add_tab(moved_tab);
+        self.windows[to_win_idx].active_pane = to_pane;
+        true
+    }
+
+    pub fn detach_tab_to_new_window(
+        &mut self,
+        from_win_idx: usize,
+        from_pane: usize,
+        tab_idx: usize,
+        show_hidden: bool,
+    ) -> Option<usize> {
+        if from_win_idx >= self.windows.len()
+            || from_pane >= 3
+            || tab_idx >= self.windows[from_win_idx].panes[from_pane].tabs.len()
+        {
+            return None;
+        }
+        let dir = self.windows[from_win_idx].panes[from_pane].tabs[tab_idx]
+            .current_dir
+            .clone();
+        let new_win_id = self.spawn_window(dir.clone(), dir, show_hidden);
+        let new_win_idx = self.windows.len() - 1;
+        let _ = self.move_tab_to_window(from_win_idx, from_pane, tab_idx, new_win_idx, 0, show_hidden);
+        // Remove the initial placeholder tab 0 in the new window so the detached tab is the primary one
+        if self.windows[new_win_idx].panes[0].tabs.len() > 1 {
+            self.windows[new_win_idx].panes[0].tabs.remove(0);
+            self.windows[new_win_idx].panes[0].active_tab = 0;
+        }
+        Some(new_win_id)
+    }
+
+    pub fn refresh_all_windows(&mut self, show_hidden: bool) {
+        for win in &mut self.windows {
+            win.refresh_all(show_hidden);
+        }
+    }
+}

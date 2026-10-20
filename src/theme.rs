@@ -38,33 +38,33 @@ impl ThemeEngine {
         let rounding = egui::Rounding::same(theme.corner_radius);
         visuals.window_rounding = rounding;
         visuals.menu_rounding = rounding;
-        visuals.window_stroke = egui::Stroke::new(1.0, border);
+        visuals.window_stroke = egui::Stroke::new(1.0_f32, border);
 
         visuals.selection.bg_fill = bg_selected;
-        visuals.selection.stroke = egui::Stroke::new(1.0, accent);
+        visuals.selection.stroke = egui::Stroke::new(1.0_f32, accent);
 
         visuals.widgets.noninteractive.bg_fill = bg_primary;
         visuals.widgets.noninteractive.weak_bg_fill = bg_secondary;
-        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, border);
-        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, text_secondary);
+        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, border);
+        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, text_secondary);
         visuals.widgets.noninteractive.rounding = rounding;
 
         visuals.widgets.inactive.bg_fill = bg_secondary;
         visuals.widgets.inactive.weak_bg_fill = bg_secondary;
-        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, border);
-        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, text_primary);
+        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, border);
+        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, text_primary);
         visuals.widgets.inactive.rounding = rounding;
 
         visuals.widgets.hovered.bg_fill = bg_hover;
         visuals.widgets.hovered.weak_bg_fill = bg_hover;
-        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.2, accent);
-        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.2, text_primary);
+        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.2_f32, accent);
+        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.2_f32, text_primary);
         visuals.widgets.hovered.rounding = rounding;
 
         visuals.widgets.active.bg_fill = bg_selected;
         visuals.widgets.active.weak_bg_fill = bg_selected;
-        visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5, accent);
-        visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5, text_primary);
+        visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5_f32, accent);
+        visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5_f32, text_primary);
         visuals.widgets.active.rounding = rounding;
 
         style.visuals = visuals;
