@@ -250,10 +250,15 @@ impl LargeAiAgent {
         };
 
         let output_res = if cfg!(target_os = "windows") {
-            Command::new("powershell")
-                .args(["-NoLogo", "-NoProfile", "-Command", &review.script_code])
-                .current_dir(&review.working_dir)
-                .output()
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoLogo", "-NoProfile", "-Command", &review.script_code])
+                .current_dir(&review.working_dir);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+            }
+            cmd.output()
         } else {
             Command::new("sh")
                 .args(["-c", &review.script_code])

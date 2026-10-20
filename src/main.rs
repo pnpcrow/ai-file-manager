@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use ai_file_manager::app::AiCommanderApp;
 use eframe::egui;
 use std::path::PathBuf;
