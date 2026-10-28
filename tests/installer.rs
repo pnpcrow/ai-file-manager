@@ -1089,6 +1089,255 @@ fn installed_state_is_written_atomically_and_checked_when_read() {
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
+// Review follow-ups: more edges of fetch, unpack and cleanup
+// ---------------------------------------------------------------------------
+
+/// Writes a `.part` of `bytes` with a matching `.part.json`, as a paused download would.
+fn leave_part(layout: &Layout, a: &Artifact, bytes: &[u8]) {
+    fs::create_dir_all(layout.downloads_dir()).unwrap();
+    fs::write(layout.part(&a.sha256), bytes).unwrap();
+    let meta = fetch::PartMeta {
+        feature: "classify".to_string(),
+        name: a.name.clone(),
+        size: a.size,
+        sha256: a.sha256.clone(),
+        revision: None,
+        etag: None,
+    };
+    fs::write(
+        layout.part_meta(&a.sha256),
+        serde_json::to_vec(&meta).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_refused_resume_range_deletes_the_partial_file_and_starts_over() {
+    let data = body(5000, 21);
+    let d = data.clone();
+    let srv = serve(move |req, _| match range_start(req) {
+        Some(_) => Reply::new(416, vec![]),
+        None => Reply::new(200, d.clone()),
+    });
+    let tmp = tempdir().unwrap();
+    let layout = Layout::new(tmp.path().to_path_buf());
+    let a = art(&srv.base, "/m.gguf", &data, false);
+    leave_part(&layout, &a, &data[..100]);
+    fetcher()
+        .fetch(&layout, &a, "classify", &Control::default())
+        .unwrap();
+    let seen = srv.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "one refused resume, then one full download");
+    assert_eq!(range_start(&seen[0]), Some(100));
+    assert_eq!(range_start(&seen[1]), None);
+    assert_eq!(fs::read(layout.blob(&a.sha256)).unwrap(), data);
+}
+
+#[test]
+fn a_partial_file_longer_than_the_pinned_size_is_deleted_first() {
+    let data = body(5000, 22);
+    let d = data.clone();
+    let srv = serve(move |req, _| match range_start(req) {
+        Some(_) => Reply::new(416, vec![]),
+        None => Reply::new(200, d.clone()),
+    });
+    let tmp = tempdir().unwrap();
+    let layout = Layout::new(tmp.path().to_path_buf());
+    let a = art(&srv.base, "/m.gguf", &data, false);
+    leave_part(&layout, &a, &[7u8; 5010]);
+    fetcher()
+        .fetch(&layout, &a, "classify", &Control::default())
+        .unwrap();
+    let seen = srv.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "no resume is tried past the end");
+    assert_eq!(range_start(&seen[0]), None);
+    assert_eq!(fs::read(layout.blob(&a.sha256)).unwrap(), data);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_partial_file_that_is_a_link_is_never_written_through() {
+    let data = body(5000, 23);
+    let d = data.clone();
+    let srv = serve(move |req, _| match range_start(req) {
+        Some(s) => Reply::new(206, d[s as usize..].to_vec()).header(
+            "Content-Range",
+            &format!("bytes {}-{}/{}", s, d.len() - 1, d.len()),
+        ),
+        None => Reply::new(200, d.clone()),
+    });
+    let tmp = tempdir().unwrap();
+    let layout = Layout::new(tmp.path().join("data"));
+    let a = art(&srv.base, "/m.gguf", &data, false);
+    leave_part(&layout, &a, &data[..100]);
+    let outside = tmp.path().join("outside.txt");
+
+    // A symbolic link: replaced, the file it points to stays as it was.
+    fs::write(&outside, &data[..100]).unwrap();
+    fs::remove_file(layout.part(&a.sha256)).unwrap();
+    std::os::unix::fs::symlink(&outside, layout.part(&a.sha256)).unwrap();
+    fetcher()
+        .fetch(&layout, &a, "classify", &Control::default())
+        .unwrap();
+    assert_eq!(fs::read(&outside).unwrap(), &data[..100]);
+    assert_eq!(fs::read(layout.blob(&a.sha256)).unwrap(), data);
+
+    // A hard link to a file outside: also replaced, not appended to.
+    fs::remove_file(layout.blob(&a.sha256)).unwrap();
+    leave_part(&layout, &a, &data[..100]);
+    fs::remove_file(layout.part(&a.sha256)).unwrap();
+    fs::hard_link(&outside, layout.part(&a.sha256)).unwrap();
+    fetcher()
+        .fetch(&layout, &a, "classify", &Control::default())
+        .unwrap();
+    assert_eq!(fs::read(&outside).unwrap(), &data[..100]);
+    assert_eq!(fs::read(layout.blob(&a.sha256)).unwrap(), data);
+    let seen = srv.seen.lock().unwrap();
+    assert!(
+        seen.iter().all(|r| range_start(r).is_none()),
+        "a linked partial file is never resumed"
+    );
+}
+
+#[test]
+fn a_status_check_notices_a_file_of_the_wrong_size() {
+    let w = world(24);
+    assert_eq!(install(&w, Feature::Classify), InstallOutcome::Installed);
+    let st = InstalledState::load(&w.layout).unwrap();
+    let model = &w.manifest.features[0].files[0];
+    let mut f = fs::OpenOptions::new()
+        .append(true)
+        .open(w.layout.blob(&model.sha256))
+        .unwrap();
+    f.write_all(b"x").unwrap();
+    drop(f);
+    assert_eq!(
+        installer::feature_status(&w.layout, &w.manifest, &st, Feature::Classify),
+        FeatureStatus::Damaged(model.name.clone())
+    );
+}
+
+#[test]
+fn cancel_keeps_a_shared_partial_file_another_feature_started() {
+    let w = world(25);
+    let model = w.manifest.features[0].files[0].clone();
+    let license = w.manifest.features[0].files[1].clone();
+    leave_part(&w.layout, &model, &[1; 10]);
+    leave_part(&w.layout, &license, &[1; 5]);
+    let mut meta = fetch::read_meta(&w.layout.part_meta(&license.sha256)).unwrap();
+    meta.feature = Feature::Script.id().to_string();
+    fs::write(
+        w.layout.part_meta(&license.sha256),
+        serde_json::to_vec(&meta).unwrap(),
+    )
+    .unwrap();
+    let ctl = Control::default();
+    ctl.stop.store(fetch::CANCEL, Ordering::Relaxed);
+    let out = installer::run_install(
+        &w.layout,
+        &w.manifest,
+        Feature::Classify,
+        &fetcher(),
+        &ok_check,
+        &ctl,
+    );
+    assert_eq!(out, InstallOutcome::Cancelled);
+    assert!(!w.layout.part(&model.sha256).exists(), "its own is deleted");
+    assert!(
+        w.layout.part(&license.sha256).exists(),
+        "the other feature's is kept"
+    );
+}
+
+#[test]
+fn cleanup_removes_leftover_staging_and_old_runtime_folders() {
+    let w = world(26);
+    assert_eq!(install(&w, Feature::Classify), InstallOutcome::Installed);
+    let rt = w.layout.runtime_root();
+    for d in [".staging-abc", ".old-def", "staging-mine", "old-mine"] {
+        fs::create_dir_all(rt.join(d).join("sub")).unwrap();
+        fs::write(rt.join(d).join("sub/f"), b"1234").unwrap();
+    }
+    let st = InstalledState::load(&w.layout).unwrap();
+    let lock = InstallLock::try_acquire(&w.layout).unwrap();
+    let freed = installer::collect_garbage(&w.layout, &lock, &st, &Default::default()).unwrap();
+    assert_eq!(freed, 8);
+    assert_eq!(
+        names_in(&rt),
+        vec!["llama-b1-test-x64", "old-mine", "staging-mine"]
+    );
+}
+
+#[test]
+fn zip_links_dot_dot_inside_names_and_a_missing_server_file_are_refused() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("runtime");
+
+    // A symbolic link entry.
+    let z = tmp.path().join("link.zip");
+    let mut zw = zip::ZipWriter::new(fs::File::create(&z).unwrap());
+    let opts = zip::write::SimpleFileOptions::default();
+    zw.start_file("llama-server.exe", opts).unwrap();
+    zw.write_all(b"s").unwrap();
+    zw.add_symlink("ggml.dll", "llama-server.exe", opts)
+        .unwrap();
+    zw.finish().unwrap();
+    let spec = spec_for(&z, ArchiveKind::Zip, "llama-server.exe", 100);
+    let err = install_runtime(&z, &spec, &root, &ok_check).unwrap_err();
+    assert!(err.contains("Symbolic link"), "{}", err);
+    assert!(names_in(&root).is_empty());
+
+    // `sub/../x` stays inside the folder, so zip's own check lets it through; the
+    // second check refuses every `..`.
+    let z = tmp.path().join("dotdot-inside.zip");
+    zip_file(&z, &[("llama-server.exe", b"s"), ("sub/../x.dll", b"x")]);
+    let spec = spec_for(&z, ArchiveKind::Zip, "llama-server.exe", 100);
+    let err = install_runtime(&z, &spec, &root, &ok_check).unwrap_err();
+    assert!(err.contains("Unsafe path"), "{}", err);
+    assert!(names_in(&root).is_empty());
+
+    // The server path names a folder, not a file.
+    let z = tmp.path().join("dir.zip");
+    zip_file(&z, &[("bin/llama-server.exe/readme.txt", b"s")]);
+    let spec = spec_for(&z, ArchiveKind::Zip, "bin/llama-server.exe", 100);
+    let check_ran = std::cell::Cell::new(false);
+    let check = |_: &Path, _: &RuntimeSpec| {
+        check_ran.set(true);
+        Ok("x".to_string())
+    };
+    let err = install_runtime(&z, &spec, &root, &check).unwrap_err();
+    assert!(err.contains("has no"), "{}", err);
+    assert!(!check_ran.get(), "nothing is run");
+    assert!(names_in(&root).is_empty());
+}
+
+#[test]
+fn a_failed_move_into_place_puts_the_old_runtime_back() {
+    let tmp = tempdir().unwrap();
+    let z = tmp.path().join("rt.zip");
+    zip_file(&z, &[("llama-server.exe", b"new")]);
+    let spec = spec_for(&z, ArchiveKind::Zip, "llama-server.exe", 100);
+    let root = tmp.path().join("runtime");
+    let target = install_runtime(&z, &spec, &root, &ok_check).unwrap();
+    fs::write(target.join("llama-server.exe"), b"old").unwrap();
+
+    // The check deletes the staging folder, so the move into place fails.
+    let sabotage = |exe: &Path, _: &RuntimeSpec| {
+        fs::remove_dir_all(exe.parent().unwrap()).unwrap();
+        Ok("x".to_string())
+    };
+    let err = install_runtime(&z, &spec, &root, &sabotage).unwrap_err();
+    assert!(err.contains("into place"), "{}", err);
+    assert_eq!(fs::read(target.join("llama-server.exe")).unwrap(), b"old");
+    assert_eq!(names_in(&root), vec!["llama-b1-test-x64"]);
+
+    // A normal replace leaves only the new copy.
+    install_runtime(&z, &spec, &root, &ok_check).unwrap();
+    assert_eq!(fs::read(target.join("llama-server.exe")).unwrap(), b"new");
+    assert_eq!(names_in(&root), vec!["llama-b1-test-x64"]);
+}
+
+// ---------------------------------------------------------------------------
 // One lock across windows and processes
 // ---------------------------------------------------------------------------
 

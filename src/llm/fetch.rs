@@ -213,7 +213,7 @@ impl Fetcher {
             remove_part(layout, &art.sha256);
         }
         let mut have = match fs::symlink_metadata(&part) {
-            Ok(m) if m.is_file() => m.len(),
+            Ok(m) if m.is_file() && is_single_link(&part) => m.len(),
             Ok(_) => {
                 remove_part(layout, &art.sha256);
                 0
@@ -262,7 +262,7 @@ impl Fetcher {
                 0
             }
             416 => {
-                // Nothing left to send for this start: the length on disk decides.
+                // The server will not resume from here: start the file over.
                 remove_part(layout, &art.sha256);
                 return Attempt::Retry {
                     why: "the server refused the resume range".to_string(),
@@ -478,17 +478,41 @@ fn finish(layout: &Layout, art: &Artifact, hasher: Option<Sha256>) -> Attempt {
 }
 
 /// Opens the `.part` for writing at `start`, feeding the bytes already there into
-/// `hasher`. `start == 0` truncates it.
+/// `hasher`. `start == 0` replaces whatever is at the path with a new file. A `.part`
+/// that is not a plain file with one name (a link to another file) is refused, so no
+/// write lands outside `downloads/`.
 fn open_part(path: &Path, start: u64, hasher: &mut Sha256) -> io::Result<File> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
     if start == 0 {
-        file.set_len(0)?;
-        return Ok(file);
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        return OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path);
+    }
+    let not_plain = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the partial file is not a plain file",
+        )
+    };
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(not_plain());
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(path)?;
+    if link_count(&file)? != 1 {
+        return Err(not_plain());
     }
     let mut buf = vec![0u8; BUF_SIZE];
     let mut left = start;
@@ -508,6 +532,40 @@ fn open_part(path: &Path, start: u64, hasher: &mut Sha256) -> io::Result<File> {
     file.set_len(start)?;
     file.seek(SeekFrom::Start(start))?;
     Ok(file)
+}
+
+fn is_single_link(path: &Path) -> bool {
+    File::open(path)
+        .and_then(|f| link_count(&f))
+        .is_ok_and(|n| n == 1)
+}
+
+#[cfg(unix)]
+fn link_count(file: &File) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    #[allow(clippy::unnecessary_cast)]
+    Ok(file.metadata()?.nlink() as u64)
+}
+
+#[cfg(windows)]
+fn link_count(file: &File) -> io::Result<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is valid plain data.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is owned by `file` and open; `info` is writable.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(u64::from(info.nNumberOfLinks))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn link_count(_file: &File) -> io::Result<u64> {
+    Ok(1)
 }
 
 fn io_failure(art: &Artifact, e: io::Error) -> Attempt {
@@ -558,4 +616,29 @@ fn sleep_unless_stopped(d: Duration, ctl: &Control) -> bool {
         left -= s;
     }
     !ctl.stop_requested()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::manifest::ArtifactKind;
+
+    #[test]
+    fn a_full_disk_pauses_and_other_write_errors_fail() {
+        let art = Artifact {
+            name: "m.gguf".to_string(),
+            url: "https://example.invalid/m.gguf".to_string(),
+            size: 1,
+            sha256: "0".repeat(64),
+            hf: None,
+            kind: ArtifactKind::Model,
+        };
+        let full = io_failure(&art, io::Error::from(io::ErrorKind::StorageFull));
+        assert!(
+            matches!(&full, Attempt::Fatal(FetchError::Paused(m)) if m.contains("disk is full")),
+            "a full disk keeps the partial file for later"
+        );
+        let other = io_failure(&art, io::Error::from(io::ErrorKind::PermissionDenied));
+        assert!(matches!(other, Attempt::Fatal(FetchError::Failed(_))));
+    }
 }

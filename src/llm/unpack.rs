@@ -17,14 +17,16 @@ use super::manifest::{ArchiveKind, RuntimeSpec};
 /// Slack over the measured unpacked size before an archive counts as too big.
 const SIZE_SLACK: u64 = 1024 * 1024;
 const VERSION_TIMEOUT: Duration = Duration::from_secs(30);
+const RENAME_TRIES: u32 = 4;
 
 /// Runs the unpacked server's version check. Production uses [`run_version_check`];
 /// tests pass their own.
 pub type VersionCheck<'a> = &'a dyn Fn(&Path, &RuntimeSpec) -> Result<String, String>;
 
 /// Unpacks `archive` (already verified) and moves it to `runtime/<spec.dir_name()>`.
-/// Returns that folder. On any error nothing is left under `runtime/` but what was
-/// there before.
+/// Returns that folder. On any error `runtime/` is left as it was (a copy in the way is
+/// put back); only an emptied `.staging-*` or `.old-*` folder may remain, which the
+/// next cleanup removes.
 pub fn install_runtime(
     archive: &Path,
     spec: &RuntimeSpec,
@@ -51,26 +53,54 @@ pub fn install_runtime(
 
     let target = runtime_root.join(spec.dir_name());
     let staged = staging.keep();
-    if fs::symlink_metadata(&target).is_ok() {
-        // Replace a damaged copy: move it aside first, since a folder cannot be
-        // renamed onto an existing one on every system.
-        let aside = tempfile::Builder::new()
-            .prefix(".old-")
-            .tempdir_in(runtime_root)
-            .map_err(|e| format!("Cannot create a folder: {}", e))?
-            .keep();
-        let _ = fs::remove_dir(&aside);
-        if let Err(e) = fs::rename(&target, &aside) {
+    // A damaged copy in the way is moved aside (a folder cannot be renamed onto an
+    // existing one on every system), the new one moved in, and only then is the old
+    // one deleted. If the move in fails, the old copy is put back.
+    let aside = if fs::symlink_metadata(&target).is_ok() {
+        let aside = runtime_root.join(format!(
+            ".old-{}",
+            staged
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix(".staging-"))
+                .unwrap_or("runtime")
+        ));
+        if let Err(e) = rename_with_retry(&target, &aside) {
             let _ = fs::remove_dir_all(&staged);
             return Err(format!("Cannot move the old runtime aside: {}", e));
         }
-        let _ = fs::remove_dir_all(&aside);
-    }
-    if let Err(e) = fs::rename(&staged, &target) {
+        Some(aside)
+    } else {
+        None
+    };
+    if let Err(e) = rename_with_retry(&staged, &target) {
         let _ = fs::remove_dir_all(&staged);
+        if let Some(aside) = &aside {
+            let _ = fs::rename(aside, &target);
+        }
         return Err(format!("Cannot move the runtime into place: {}", e));
     }
+    if let Some(aside) = aside {
+        let _ = fs::remove_dir_all(aside);
+    }
     Ok(target)
+}
+
+/// `fs::rename`, tried again a few times over about a second: on Windows a virus
+/// scanner or indexer briefly holding a fresh file makes a folder rename fail.
+fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    let mut last = None;
+    for i in 0..RENAME_TRIES {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied => {
+                last = Some(e);
+                std::thread::sleep(Duration::from_millis(100 * (i as u64 + 1)));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| io::Error::other("rename failed")))
 }
 
 /// A relative path made only of normal components.
