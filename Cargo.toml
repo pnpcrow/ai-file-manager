@@ -37,14 +37,17 @@ zeroize = "1"
 # Runtime archives for macOS and Linux are .tar.gz.
 tar = { version = "0.4", default-features = false }
 flate2 = "1"
+# The key for the local llama-server.
+getrandom = "0.2"
 
 [target.'cfg(unix)'.dependencies]
-# statvfs for free disk space.
+# statvfs for free disk space; signals and parent-death signals for llama-server.
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-# GetDiskFreeSpaceExW for free disk space.
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
+# GetDiskFreeSpaceExW for free disk space; Job objects and process lookups for
+# llama-server.
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 
 [build-dependencies]
