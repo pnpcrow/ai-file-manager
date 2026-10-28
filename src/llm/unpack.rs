@@ -76,7 +76,7 @@ pub fn install_runtime(
     if let Err(e) = rename_with_retry(&staged, &target) {
         let _ = fs::remove_dir_all(&staged);
         if let Some(aside) = &aside {
-            let _ = fs::rename(aside, &target);
+            let _ = rename_with_retry(aside, &target);
         }
         return Err(format!("Cannot move the runtime into place: {}", e));
     }
@@ -95,7 +95,9 @@ fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
             Ok(()) => return Ok(()),
             Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied => {
                 last = Some(e);
-                std::thread::sleep(Duration::from_millis(100 * (i as u64 + 1)));
+                if i + 1 < RENAME_TRIES {
+                    std::thread::sleep(Duration::from_millis(100 * (i as u64 + 1)));
+                }
             }
             Err(e) => return Err(e),
         }
