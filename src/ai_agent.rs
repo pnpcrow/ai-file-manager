@@ -1159,29 +1159,97 @@ fn call_gemini_api_at(
     ))
 }
 
-/// Removes secrets from text that may be shown to the user: every occurrence of `api_key`
-/// and the value of any `key=` query parameter (case-insensitive, so `api_key=`, `Key=`).
+/// Keys shorter than this are not replaced as bare text: a short value such as `abc`
+/// would also hit unrelated words. They are still masked as parameter values.
+pub const MIN_REDACT_KEY_LEN: usize = 8;
+
+/// Parameter names (case-insensitive) whose `name=value` value is masked. The whole
+/// name before `=` must match, so `monkey=` or `tokens=` are left alone.
+const SECRET_PARAM_NAMES: &[&str] = &[
+    "key",
+    "api_key",
+    "apikey",
+    "api-key",
+    "token",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "password",
+    "passwd",
+    "client_secret",
+];
+
+const REDACTED: &str = "[REDACTED]";
+
+/// Removes secrets from text that may be shown to the user:
+/// - every occurrence of `api_key` when it is at least [`MIN_REDACT_KEY_LEN`] chars,
+/// - the value of `key=`, `api_key=`, `token=`, `access_token=`, `password=` and the
+///   other [`SECRET_PARAM_NAMES`] (case-insensitive),
+/// - URL userinfo: `scheme://user:pass@host` becomes `scheme://[REDACTED]@host`.
 pub fn redact_secrets(text: &str, api_key: &str) -> String {
-    const MASK: &str = "[REDACTED]";
     let key = api_key.trim();
-    let text = if key.is_empty() {
-        text.to_string()
+    let text = if key.chars().count() >= MIN_REDACT_KEY_LEN {
+        text.replace(key, REDACTED)
     } else {
-        text.replace(key, MASK)
+        text.to_string()
     };
-    let lower = text.to_ascii_lowercase();
+    redact_secret_params(&redact_url_userinfo(&text))
+}
+
+fn redact_url_userinfo(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut pos = 0;
-    while let Some(found) = lower[pos..].find("key=") {
-        let value_start = pos + found + "key=".len();
-        out.push_str(&text[pos..value_start]);
-        let value_len = text[value_start..]
-            .find(|c: char| c.is_whitespace() || "&#/\"'()<>,;".contains(c))
-            .unwrap_or(text.len() - value_start);
-        if value_len > 0 {
-            out.push_str(MASK);
+    while let Some(found) = text[pos..].find("://") {
+        let authority_start = pos + found + "://".len();
+        let authority_len = text[authority_start..]
+            .find(|c: char| c.is_whitespace() || "/?#\"'<>()".contains(c))
+            .unwrap_or(text.len() - authority_start);
+        let authority = &text[authority_start..authority_start + authority_len];
+        out.push_str(&text[pos..authority_start]);
+        match authority.rfind('@') {
+            Some(at) if at > 0 => {
+                out.push_str(REDACTED);
+                out.push_str(&authority[at..]);
+            }
+            _ => out.push_str(authority),
         }
+        pos = authority_start + authority_len;
+    }
+    out.push_str(&text[pos..]);
+    out
+}
+
+fn redact_secret_params(text: &str) -> String {
+    let is_name_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    let mut search = 0;
+    while let Some(found) = text[search..].find('=') {
+        let eq = search + found;
+        let mut name_start = eq;
+        while name_start > 0 && is_name_char(bytes[name_start - 1]) {
+            name_start -= 1;
+        }
+        let name = &text[name_start..eq];
+        let value_start = eq + 1;
+        search = value_start;
+        if !SECRET_PARAM_NAMES
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+        let value_len = text[value_start..]
+            .find(|c: char| c.is_whitespace() || "&#\"'()<>,;".contains(c))
+            .unwrap_or(text.len() - value_start);
+        if value_len == 0 {
+            continue;
+        }
+        out.push_str(&text[pos..value_start]);
+        out.push_str(REDACTED);
         pos = value_start + value_len;
+        search = pos;
     }
     out.push_str(&text[pos..]);
     out
@@ -1281,5 +1349,62 @@ mod tests {
         );
         assert_eq!(redact_secrets("no secrets here", ""), "no secrets here");
         assert_eq!(redact_secrets("trailing key=", ""), "trailing key=");
+    }
+
+    #[test]
+    fn redact_secrets_masks_token_password_and_url_userinfo() {
+        let raw =
+            "GET https://u:hunter2pass@api.example.com/v1?access_token=AT-1&token=T-2&page=3 \
+                   failed; password=p@ss/word, refresh_token=RT-3 API_KEY=K-4";
+        let out = redact_secrets(raw, "");
+        for leaked in [
+            "hunter2pass",
+            "AT-1",
+            "T-2",
+            "p@ss",
+            "ss/word",
+            "RT-3",
+            "K-4",
+            "u:",
+        ] {
+            assert!(!out.contains(leaked), "{} leaked: {}", leaked, out);
+        }
+        assert!(
+            out.contains("https://[REDACTED]@api.example.com/v1?access_token=[REDACTED]"),
+            "{}",
+            out
+        );
+        assert!(out.contains("&token=[REDACTED]&page=3"), "{}", out);
+        assert!(out.contains("password=[REDACTED],"), "{}", out);
+        assert!(out.contains("failed;"), "{}", out);
+
+        // A token-only userinfo (`https://TOKEN@host`) is masked too.
+        assert_eq!(
+            redact_secrets("clone https://ghp_abcdef@github.com/o/r", ""),
+            "clone https://[REDACTED]@github.com/o/r"
+        );
+    }
+
+    #[test]
+    fn redact_secrets_leaves_unrelated_text_and_short_keys_alone() {
+        let plain = "monkey=banana tokens=5 keyboard=us passwords=2 x=1 a==b \
+                     mailto:me@example.com http://example.com/@user user@host:22 한국어=값";
+        assert_eq!(redact_secrets(plain, ""), plain);
+
+        // A short key is not replaced as bare text (it would hit ordinary words)...
+        assert_eq!(redact_secrets("the cat sat", "cat"), "the cat sat");
+        assert_eq!(redact_secrets("abc1234 ok", "abc1234"), "abc1234 ok");
+        // ...but is still masked where it appears as a secret parameter value.
+        assert_eq!(redact_secrets("?key=cat&x=1", "cat"), "?key=[REDACTED]&x=1");
+        // At the minimum length the bare key is replaced.
+        assert_eq!(
+            redact_secrets("got abcd1234 ok", "abcd1234"),
+            "got [REDACTED] ok"
+        );
+        // Korean text around a masked value stays intact.
+        assert_eq!(
+            redact_secrets("오류: token=비밀값 다시 시도", ""),
+            "오류: token=[REDACTED] 다시 시도"
+        );
     }
 }
