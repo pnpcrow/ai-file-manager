@@ -902,7 +902,7 @@ fn test_external_ai_error_text_never_shows_api_key() {
     const SECRET: &str = "sk-TESTSECRET-0123456789";
     let tmp = tempdir().unwrap();
     let mut ai_cfg = AppConfig::default().ai;
-    ai_cfg.api_key = SECRET.to_string();
+    ai_cfg.api_key = SECRET.into();
     // The transport error echoes this URL, which carries the key twice.
     ai_cfg.endpoint_url = format!("http://127.0.0.1:9/?key={0}&token={0}", SECRET);
     ai_cfg.large_ai_provider = LargeAiProviderType::LocalOllama;

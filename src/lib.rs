@@ -9,6 +9,7 @@ pub mod icon;
 pub mod image_editor;
 pub mod model_download;
 pub mod preview;
+pub mod secrets;
 pub mod tabs_windows;
 pub mod theme;
 pub mod tty;

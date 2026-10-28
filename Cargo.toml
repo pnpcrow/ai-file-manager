@@ -27,6 +27,8 @@ tempfile = "3.13"
 dunce = "1.0"
 unicode-normalization = "0.1"
 unicode-general-category = "1.0"
+keyring = "4.2"
+zeroize = "1"
 
 
 [build-dependencies]

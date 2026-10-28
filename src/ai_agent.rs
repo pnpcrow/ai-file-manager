@@ -160,7 +160,7 @@ impl LargeAiAgent {
             Ok(v) => v,
             Err(err) => {
                 // Transport errors can echo the request URL; never show a key.
-                let err = redact_secrets(&err, &ai_cfg.api_key);
+                let err = redact_secrets(&err, ai_cfg.api_key.expose());
                 self.pending_review = None;
                 self.status_message = Some(if is_ko {
                     format!("❌ 스크립트 생성 실패 (외부 AI 연결): {}", err)
@@ -364,6 +364,9 @@ impl LargeAiAgent {
                             egui::TextEdit::singleline(&mut ai_cfg.api_key).password(true),
                         );
                     });
+                    if let Some(notice) = ai_cfg.key_notice(is_ko) {
+                        ui.small(notice);
+                    }
                 }
 
                 ui.checkbox(
@@ -1053,8 +1056,11 @@ fn call_openai_compatible_api(
         ]
     });
     let mut req = ureq::post(&url).timeout(std::time::Duration::from_secs(20));
-    if !cfg.api_key.trim().is_empty() {
-        req = req.set("Authorization", &format!("Bearer {}", cfg.api_key.trim()));
+    if !cfg.api_key.expose().trim().is_empty() {
+        req = req.set(
+            "Authorization",
+            &format!("Bearer {}", cfg.api_key.expose().trim()),
+        );
     }
     let resp: serde_json::Value = req
         .send_json(payload)
@@ -1088,7 +1094,7 @@ fn call_anthropic_api(
     });
     let resp: serde_json::Value = ureq::post("https://api.anthropic.com/v1/messages")
         .timeout(std::time::Duration::from_secs(20))
-        .set("x-api-key", cfg.api_key.trim())
+        .set("x-api-key", cfg.api_key.expose().trim())
         .set("anthropic-version", "2023-06-01")
         .send_json(payload)
         .map_err(|e| e.to_string())?
@@ -1145,7 +1151,7 @@ fn call_gemini_api_at(
     });
     let resp: serde_json::Value = ureq::post(&url)
         .timeout(std::time::Duration::from_secs(20))
-        .set("x-goog-api-key", cfg.api_key.trim())
+        .set("x-goog-api-key", cfg.api_key.expose().trim())
         .send_json(payload)
         .map_err(|e| e.to_string())?
         .into_json()
@@ -1477,7 +1483,7 @@ mod tests {
     fn gemini_key_goes_in_header_and_never_in_error_text() {
         let (base, server) = one_shot_server("HTTP/1.1 403 Forbidden");
         let cfg = AiConfig {
-            api_key: SECRET.to_string(),
+            api_key: SECRET.into(),
             model_name: "gemini-test".to_string(),
             ..AiConfig::default()
         };
