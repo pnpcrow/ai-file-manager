@@ -811,7 +811,8 @@ pub enum FeatureRoute {
     External(String),
 }
 
-/// Which connection each AI feature uses.
+/// Which connection each AI feature uses. Everything is off by default; only a migrated
+/// version 0 config with `local_ai_enabled` gets `classify: Local`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct AiRoutes {
@@ -819,6 +820,17 @@ pub struct AiRoutes {
     pub vision: FeatureRoute,
     pub script: FeatureRoute,
     pub embed: FeatureRoute,
+}
+
+impl AiRoutes {
+    /// The classify route to use now: `Local` without a usable local model falls back to
+    /// `Off` (rule-based sorting) instead of failing.
+    pub fn effective_classify(&self, local_model_available: bool) -> FeatureRoute {
+        match &self.classify {
+            FeatureRoute::Local if !local_model_available => FeatureRoute::Off,
+            other => other.clone(),
+        }
+    }
 }
 
 /// Where the API key of the script connection came from, for the notices in the UI.
@@ -1083,10 +1095,8 @@ impl Default for AiConfig {
             temperature: 0.2,
             config_version: AI_CONFIG_VERSION,
             connections: Vec::new(),
-            routes: AiRoutes {
-                classify: FeatureRoute::Local,
-                ..AiRoutes::default()
-            },
+            // New users start with every AI feature off (plan 3.7.4).
+            routes: AiRoutes::default(),
             legacy_key_in_file: None,
             key_status: KeyStatus::NoKey,
             key_snapshot: SecretString::default(),

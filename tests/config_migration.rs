@@ -2,7 +2,7 @@
 //! connections, routes and the key store.
 
 use ai_file_manager::config::{
-    openai_compatible_base_url, AppConfig, ConnectionPreset, FeatureRoute, KeyStatus,
+    openai_compatible_base_url, AiRoutes, AppConfig, ConnectionPreset, FeatureRoute, KeyStatus,
     LargeAiProviderType, LegacyKeyChoice, AI_CONFIG_VERSION, LEGACY_CONNECTION_ID,
 };
 use ai_file_manager::secrets::{KeyStore, KeyStoreHandle, MemoryKeyStore};
@@ -375,5 +375,58 @@ fn openai_compatible_base_url_keeps_the_request_url() {
     ];
     for (endpoint, base) in cases {
         assert_eq!(openai_compatible_base_url(endpoint), base, "{}", endpoint);
+    }
+}
+
+#[test]
+fn new_config_has_all_routes_off() {
+    let all_off = AiRoutes::default();
+    assert_eq!(all_off.classify, FeatureRoute::Off);
+    assert_eq!(AppConfig::default().ai.routes, all_off);
+
+    // Still off after the first save and the next load.
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let store = Arc::new(MemoryKeyStore::new());
+    let mut cfg = load(&path, &store);
+    assert_eq!(cfg.ai.routes, all_off);
+    cfg.save_with_key_store(&path).unwrap();
+    let again = load(&path, &store);
+    assert_eq!(again.ai.routes, all_off);
+    assert!(again.ai.connections.is_empty());
+    assert_eq!(again.ai.config_version, AI_CONFIG_VERSION);
+}
+
+#[test]
+fn legacy_local_ai_flag_decides_only_the_classify_route() {
+    // (local_ai_enabled in the file, expected classify route)
+    let cases = [
+        (Some(true), FeatureRoute::Local),
+        (Some(false), FeatureRoute::Off),
+        // Missing: the old default was on.
+        (None, FeatureRoute::Local),
+    ];
+    for (flag, classify) in cases {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut ai = serde_json::json!({
+            "large_ai_provider": "BuiltInSmartSynthesizer",
+            "model_name": "m"
+        });
+        if let Some(flag) = flag {
+            ai["local_ai_enabled"] = serde_json::json!(flag);
+        }
+        let json = serde_json::json!({ "ai": ai });
+        fs::write(&path, json.to_string()).unwrap();
+
+        let cfg = load(&path, &Arc::new(MemoryKeyStore::new()));
+        let expected = AiRoutes {
+            classify: classify.clone(),
+            ..AiRoutes::default()
+        };
+        assert_eq!(cfg.ai.routes, expected, "local_ai_enabled = {:?}", flag);
+        // Without a usable local model, classify quietly falls back to off.
+        assert_eq!(cfg.ai.routes.effective_classify(false), FeatureRoute::Off);
+        assert_eq!(cfg.ai.routes.effective_classify(true), classify);
     }
 }
