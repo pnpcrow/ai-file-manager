@@ -1,12 +1,16 @@
+use crate::ai_connection::{AiEndpoint, ChatRequest};
 use crate::fs_engine::FileCategory;
 use crate::llm::fetch::{self, Fetcher};
 use crate::llm::installer::{self, FeatureStatus, InstallJob, InstallOutcome, InstallPlan};
+use crate::llm::launch::Role;
 use crate::llm::legacy::{self, LegacyModels};
 use crate::llm::lock;
 use crate::llm::manifest::{self, ArtifactKind, Feature, Manifest};
 use crate::llm::store::{InstalledState, Layout};
+use crate::llm::supervisor::{self, RuntimeState};
 use eframe::egui;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 // ============================================================================
@@ -293,11 +297,26 @@ pub fn builtin_agent_prompt_templates() -> Vec<BuiltInAgentPromptTemplate> {
 }
 
 // ============================================================================
-// 2. LOCAL AI FEATURES: ON-DEMAND INSTALLER (NO SERVER STARTED YET)
+// 2. LOCAL AI FEATURES: ON-DEMAND INSTALLER AND THE LOCAL SERVER'S STATUS
 // ============================================================================
 
 /// How often the hub re-reads `installed.json` and file sizes while it is shown.
 const STATUS_TTL: Duration = Duration::from_secs(2);
+
+/// How long removing or rolling back waits for this process's server to end.
+const STOP_WAIT: Duration = Duration::from_secs(10);
+
+/// Ends this process's local AI server before its files are changed. Returns false
+/// when it did not end in time (the change is still tried; a file in use then fails).
+pub fn stop_runtime(layout: &Layout) -> bool {
+    supervisor::existing(&layout.root).is_none_or(|s| s.stop_all_and_wait(STOP_WAIT))
+}
+
+/// A "try it" run of one role, done off the UI thread.
+struct Trial {
+    role: Role,
+    result: Arc<Mutex<Option<Result<String, String>>>>,
+}
 
 /// What the user is being asked right now.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -308,8 +327,8 @@ pub enum HubDialog {
     Remove { feature: Feature, freed: u64 },
 }
 
-/// The local AI tab: one card per feature, installed on demand. Nothing is downloaded
-/// until the user agrees on the consent screen, and no model is run yet.
+/// The local AI tab: one card per feature, installed on demand, and the local server's
+/// status. Nothing is downloaded until the user agrees on the consent screen.
 pub struct ModelInstallerHub {
     /// `None` when no per-user data folder is known: installing is then disabled.
     pub layout: Option<Layout>,
@@ -326,6 +345,7 @@ pub struct ModelInstallerHub {
     /// When the launch was last tried to be counted while another window held the
     /// install lock.
     start_tried: Option<Instant>,
+    trial: Option<Trial>,
 }
 
 impl Default for ModelInstallerHub {
@@ -349,6 +369,7 @@ impl ModelInstallerHub {
             state: None,
             started: false,
             start_tried: None,
+            trial: None,
         }
     }
 
@@ -457,6 +478,16 @@ impl ModelInstallerHub {
         let feature = job.feature;
         self.job = None;
         self.refresh();
+        if matches!(outcome, InstallOutcome::Installed) {
+            // The next use starts the new files.
+            if let Some(s) = self
+                .layout
+                .as_ref()
+                .and_then(|l| supervisor::existing(&l.root))
+            {
+                s.stop_all();
+            }
+        }
         let label = feature.label(is_ko);
         self.banner = Some(match outcome {
             InstallOutcome::Installed => {
@@ -510,9 +541,9 @@ impl ModelInstallerHub {
 
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.small(if is_ko {
-                "기능을 켤 때 그 기능에 필요한 파일(llama.cpp 서버와 LFM 모델)만 받습니다. 받기 전에 크기와 라이선스를 보여 주고 동의를 묻습니다. 이번 버전은 설치만 하며, 모델 실행은 다음 버전에서 연결됩니다. 지금 파일 분류는 규칙으로 동작합니다."
+                "기능을 켤 때 그 기능에 필요한 파일(llama.cpp 서버와 LFM 모델)만 받습니다. 받기 전에 크기와 라이선스를 보여 주고 동의를 묻습니다. 설치한 모델은 쓸 때 이 컴퓨터 안에서만(127.0.0.1) 실행되고, 한 번에 하나만 올려 두며 15분 동안 쓰지 않으면 내립니다. 기능별 연결은 다음 버전에서 이루어지며, 지금 파일 분류는 규칙으로 동작합니다."
             } else {
-                "Each feature downloads only the files it needs (the llama.cpp server and an LFM model), after showing sizes and the license and asking you. This version only installs them; running the models comes in the next version. File classification uses rules for now."
+                "Each feature downloads only the files it needs (the llama.cpp server and an LFM model), after showing sizes and the license and asking you. Installed models run only on this computer (127.0.0.1) when used, one at a time, and are unloaded after 15 minutes unused. Features are connected to them in the next version; file classification uses rules for now."
             });
         });
 
@@ -545,6 +576,7 @@ impl ModelInstallerHub {
         }
 
         self.render_job(ui, ctx, is_ko);
+        self.render_runtime(ui, ctx, &layout, is_ko);
 
         if let Some(dialog) = self.dialog.clone() {
             egui::Frame::group(ui.style()).show(ui, |ui| match dialog {
@@ -661,6 +693,215 @@ impl ModelInstallerHub {
             job.control.stop.store(code, Ordering::Relaxed);
         }
         ctx.request_repaint_after(Duration::from_millis(100));
+    }
+
+    /// The local server: what runs, the last error, "unload all", "retry", a try-it
+    /// button per role, and the end of the server's log.
+    fn render_runtime(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        layout: &Layout,
+        is_ko: bool,
+    ) {
+        let sup = supervisor::existing(&layout.root);
+        let status = sup.as_ref().map(|s| s.status());
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(if is_ko { "로컬 AI 서버" } else { "Local AI server" });
+                let state = status.as_ref().map_or(RuntimeState::Stopped, |s| s.state.clone());
+                let (color, text) = match &state {
+                    RuntimeState::Stopped => (
+                        egui::Color32::GRAY,
+                        if is_ko { "꺼짐".to_string() } else { "Off".to_string() },
+                    ),
+                    RuntimeState::Starting(r) => (
+                        egui::Color32::from_rgb(250, 204, 21),
+                        if is_ko {
+                            format!("{} 모델 올리는 중…", r.label(true))
+                        } else {
+                            format!("Loading the {} model…", r.label(false))
+                        },
+                    ),
+                    RuntimeState::Ready(r) => (
+                        egui::Color32::from_rgb(52, 211, 153),
+                        if is_ko {
+                            format!("● {} 모델 실행 중", r.label(true))
+                        } else {
+                            format!("● {} model running", r.label(false))
+                        },
+                    ),
+                    RuntimeState::Restarting(r) => (
+                        egui::Color32::from_rgb(250, 204, 21),
+                        if is_ko {
+                            format!("{} 서버가 멈춰 다시 시작하는 중…", r.label(true))
+                        } else {
+                            format!("The {} server stopped; starting it again…", r.label(false))
+                        },
+                    ),
+                    RuntimeState::Failed(r) => (
+                        egui::Color32::from_rgb(248, 113, 113),
+                        if is_ko {
+                            format!("⚠ {} 서버가 계속 실패해 멈춤", r.label(true))
+                        } else {
+                            format!("⚠ The {} server kept failing and was stopped", r.label(false))
+                        },
+                    ),
+                };
+                ui.colored_label(color, text);
+                if let Some(s) = &status {
+                    if let (Some(pid), Some(port)) = (s.pid, s.port) {
+                        ui.small(format!("pid {} · 127.0.0.1:{}", pid, port));
+                    }
+                    if s.in_flight > 0 {
+                        ui.small(if is_ko {
+                            format!("요청 {}건 처리 중", s.in_flight)
+                        } else {
+                            format!("{} requests running", s.in_flight)
+                        });
+                    }
+                }
+                if let Some(sup) = &sup {
+                    if !matches!(state, RuntimeState::Stopped | RuntimeState::Failed(_))
+                        && ui
+                            .small_button(if is_ko {
+                                "⏏ 지금 모두 내리기"
+                            } else {
+                                "⏏ Unload all now"
+                            })
+                            .on_hover_text(if is_ko {
+                                "실행 중인 모델을 메모리에서 내립니다. 처리 중인 요청은 실패합니다. 다음에 쓸 때 다시 올립니다."
+                            } else {
+                                "Unloads the running model from memory. Running requests fail. It is loaded again when next used."
+                            })
+                            .clicked()
+                    {
+                        sup.stop_all();
+                    }
+                    if let RuntimeState::Failed(r) = state {
+                        if ui
+                            .small_button(if is_ko { "↻ 다시 시도" } else { "↻ Retry" })
+                            .clicked()
+                        {
+                            sup.retry(r);
+                        }
+                    }
+                }
+            });
+            if let Some(s) = &status {
+                if let Some(e) = &s.last_error {
+                    ui.small(e.message(is_ko));
+                }
+                if let Some(n) = &s.notice {
+                    ui.colored_label(egui::Color32::from_rgb(250, 204, 21), n.message(is_ko));
+                }
+            }
+            self.render_trial(ui, ctx, layout, is_ko);
+            if let Some(s) = &status {
+                if !s.log_tail.is_empty() {
+                    egui::CollapsingHeader::new(if is_ko {
+                        "서버 기록 (마지막 줄들)"
+                    } else {
+                        "Server log (last lines)"
+                    })
+                    .id_salt("aifm-runtime-log")
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(140.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                for line in &s.log_tail {
+                                    ui.monospace(line);
+                                }
+                            });
+                        ui.small(layout.runtime_log().display().to_string());
+                    });
+                }
+            }
+        });
+        if status
+            .as_ref()
+            .is_some_and(|s| s.state != RuntimeState::Stopped)
+        {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+
+    /// "Try it": loads a role's model and asks it for a short answer, in the background.
+    fn render_trial(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        layout: &Layout,
+        is_ko: bool,
+    ) {
+        let running = self
+            .trial
+            .as_ref()
+            .is_some_and(|t| t.result.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        ui.horizontal_wrapped(|ui| {
+            ui.small(if is_ko { "시험 실행:" } else { "Try it:" });
+            for role in Role::ALL {
+                if ui
+                    .add_enabled(!running, egui::Button::new(role.label(is_ko)).small())
+                    .on_hover_text(if is_ko {
+                        "설치한 모델을 올려 짧은 답을 받아 봅니다."
+                    } else {
+                        "Loads the installed model and asks it for a short answer."
+                    })
+                    .clicked()
+                {
+                    let result = Arc::new(Mutex::new(None));
+                    let out = result.clone();
+                    let sup = supervisor::for_layout(layout);
+                    let ctx = ctx.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("llama-trial".into())
+                        .spawn(move || {
+                            let answer =
+                                sup.endpoint(role)
+                                    .map_err(|e| e.message(is_ko))
+                                    .and_then(|ep| {
+                                        ep.chat(&ChatRequest {
+                                            system: String::new(),
+                                            user: "Reply with OK.".into(),
+                                            image_data_url: None,
+                                            max_tokens: Some(16),
+                                        })
+                                        .map_err(|e| e.to_string())
+                                    });
+                            *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(answer);
+                            ctx.request_repaint();
+                        });
+                    if spawned.is_ok() {
+                        self.trial = Some(Trial { role, result });
+                    }
+                }
+            }
+        });
+        if let Some(t) = &self.trial {
+            let result = t.result.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let label = t.role.label(is_ko);
+            match result {
+                None => {
+                    ui.small(if is_ko {
+                        format!("⏳ {} 모델에 묻는 중…", label)
+                    } else {
+                        format!("⏳ Asking the {} model…", label)
+                    });
+                }
+                Some(Ok(answer)) => {
+                    ui.small(if is_ko {
+                        format!("✅ {} 모델 답: {}", label, answer.trim())
+                    } else {
+                        format!("✅ The {} model answered: {}", label, answer.trim())
+                    });
+                }
+                Some(Err(e)) => {
+                    ui.colored_label(egui::Color32::from_rgb(248, 113, 113), format!("❌ {}", e));
+                }
+            }
+        }
     }
 
     fn render_consent(
@@ -822,6 +1063,7 @@ impl ModelInstallerHub {
         });
         if let Some(delete) = choice {
             self.dialog = None;
+            stop_runtime(layout);
             self.banner = Some(match installer::remove_feature(layout, feature, delete) {
                 Ok(bytes) if delete => {
                     if is_ko {
@@ -926,6 +1168,7 @@ impl ModelInstallerHub {
                             .clicked()
                         {
                             if let Ok(st) = state {
+                                stop_runtime(layout);
                                 self.banner = Some(match installer::reverify(layout, st, feature) {
                                     Err(e) => format!("❌ {}", lock::localize(&e, is_ko)),
                                     Ok(bad) => match (bad.is_empty(), is_ko) {
@@ -942,6 +1185,7 @@ impl ModelInstallerHub {
                     if has_previous
                         && ui.button(if is_ko { "↩ 이전 버전으로" } else { "↩ Roll back" }).clicked()
                     {
+                        stop_runtime(layout);
                         self.banner = Some(match installer::roll_back(layout, feature) {
                             Ok(_) if is_ko => "↩ 이전 버전으로 돌아갔습니다.".to_string(),
                             Ok(_) => "↩ Rolled back to the previous version.".to_string(),

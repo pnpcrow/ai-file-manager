@@ -2802,6 +2802,11 @@ impl AiCommanderApp {
 }
 
 impl eframe::App for AiCommanderApp {
+    /// Ends the local AI server so none is left running after the app closes.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        crate::llm::supervisor::shutdown_all();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.fonts_initialized {
             ThemeEngine::apply_theme(ctx, &self.config.theme);

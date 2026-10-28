@@ -6,6 +6,7 @@
 
 use ai_file_manager::ai_connection::{AiEndpoint, ChatRequest};
 use ai_file_manager::llm::child::{self, PidRecord};
+use ai_file_manager::llm::installer;
 use ai_file_manager::llm::launch::{plan_launch, NotReady, Role};
 use ai_file_manager::llm::lock::RuntimeLock;
 use ai_file_manager::llm::manifest::Feature;
@@ -766,3 +767,21 @@ fn servers_left_by_a_crashed_run_are_ended() {
     }
 }
 
+/// Turning a feature off ends this process's server before its files are deleted.
+#[test]
+fn removing_a_feature_ends_its_server_first() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = supervisor::register(config(&w.layout, &["ok"], &seen));
+    let ep = sup.endpoint(Role::Script).unwrap();
+    let pid = pid_of(&sup);
+    drop(ep);
+    assert!(ai_file_manager::ai_runtime::stop_runtime(&w.layout));
+    assert!(gone(pid));
+    assert_eq!(sup.status().state, RuntimeState::Stopped);
+    installer::remove_feature(&w.layout, Feature::Script, true).unwrap();
+    let state = InstalledState::load(&w.layout).unwrap();
+    assert!(state.record(Feature::Script).is_none());
+    supervisor::shutdown_all();
+}
