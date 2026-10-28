@@ -70,7 +70,7 @@ fn stale_temp_files_from_a_crashed_save_are_removed_on_load() {
 #[cfg(unix)]
 #[test]
 fn read_only_folder_with_a_writable_config_is_written_in_place() {
-    use ai_file_manager::config::write_file_atomically;
+    use ai_file_manager::config::write_file_atomically_with_recovery_dir;
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempdir().unwrap();
@@ -85,15 +85,73 @@ fn read_only_folder_with_a_writable_config_is_written_in_place() {
         return;
     }
 
-    let result = write_file_atomically(&path, b"{\"new\": true}");
+    let recovery = dir.path().join("recovery");
+    let write = |data: &[u8]| write_file_atomically_with_recovery_dir(&path, data, Some(&recovery));
+    let result = write(b"{\"new\": true}");
     let entries: Vec<_> = fs::read_dir(&folder).unwrap().collect();
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
     result.unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"{\"new\": true}");
     assert_eq!(entries.len(), 1, "nothing else was created in the folder");
+    assert_eq!(mode(&path), 0o600);
+    assert_eq!(
+        fs::read_dir(&recovery).unwrap().count(),
+        0,
+        "backup left behind"
+    );
 
     // A read-only file in such a folder is still refused.
     fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
-    assert!(write_file_atomically(&path, b"x").is_err());
+    assert!(write(b"x").is_err());
     assert_eq!(fs::read(&path).unwrap(), b"{\"new\": true}");
+}
+
+#[cfg(unix)]
+#[test]
+fn stale_temp_files_next_to_a_symlinked_config_target_are_removed() {
+    let dir = tempdir().unwrap();
+    let real_dir = dir.path().join("dotfiles");
+    fs::create_dir(&real_dir).unwrap();
+    let real = real_dir.join("aifm.json");
+    fs::write(&real, b"{}").unwrap();
+    let link = dir.path().join("config.json");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    let stale = real_dir.join(".aifm.json.x1Y2z3.tmp");
+    fs::File::create(&stale)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(2 * 60 * 60))
+        .unwrap();
+    load(&link);
+    assert!(!stale.exists());
+    assert!(real.exists() && link.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn existing_backups_are_made_owner_only_on_load() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    fs::write(&path, b"{}").unwrap();
+    let names = [
+        "config.json.bak",
+        "config.json.1700000000.bak",
+        "config.json.v0.bak",
+    ];
+    for name in names {
+        let p = dir.path().join(name);
+        fs::write(&p, b"{}").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let other = dir.path().join("notes.bak");
+    fs::write(&other, b"x").unwrap();
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o644)).unwrap();
+
+    load(&path);
+    for name in names {
+        assert_eq!(mode(&dir.path().join(name)), 0o600, "{}", name);
+    }
+    assert_eq!(mode(&other), 0o644, "an unrelated file was changed");
 }

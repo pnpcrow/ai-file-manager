@@ -1379,6 +1379,11 @@ pub struct AppConfig {
     /// constructor uses no store, so tests never touch the real one.
     #[serde(skip)]
     pub key_store: KeyStoreHandle,
+    /// Set on load when an in-place save (see [`write_file_atomically`]) left its safety
+    /// backup behind: that save was interrupted or could not be rolled back, and the
+    /// backup holds the contents from before it.
+    #[serde(skip)]
+    pub in_place_backup_left: Option<PathBuf>,
 }
 
 /// Timestamped backups (`config.json.<secs>.bak`) kept next to the config. The first
@@ -1410,6 +1415,7 @@ impl Default for AppConfig {
             bookmarks,
             save_blocked_for: None,
             key_store: KeyStoreHandle::default(),
+            in_place_backup_left: None,
         }
     }
 }
@@ -1445,6 +1451,7 @@ impl AppConfig {
         if migrated {
             Self::backup_before_migration(path);
         }
+        cfg.in_place_backup_left = recovery_dir().and_then(|dir| in_place_backup_left(path, &dir));
         let key_moved = cfg.attach_api_key();
         if (migrated || key_moved) && cfg.save_blocked_for.is_none() {
             let _ = cfg.save_to(path);
@@ -1649,6 +1656,13 @@ impl AppConfig {
     /// [`Self::load_from`], and whether the AI settings were migrated.
     fn read_and_migrate(path: &Path) -> (Self, bool) {
         remove_stale_temp_files(path, STALE_TEMP_AGE);
+        // A symlinked config is saved through temp files next to its target.
+        if let Ok(real) = std::fs::canonicalize(path) {
+            if real != path {
+                remove_stale_temp_files(&real, STALE_TEMP_AGE);
+            }
+        }
+        restrict_backup_permissions(path);
         let data = match std::fs::read(path) {
             Ok(data) => data,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Self::default(), false),
@@ -1684,6 +1698,19 @@ impl AppConfig {
 
     /// Why saving is blocked, if it is: the config could not be loaded and its backup
     /// failed, so writing would overwrite the only copy of the user's settings.
+    /// A warning about a safety backup left by an interrupted in-place save, if any.
+    pub fn in_place_backup_notice(&self, is_ko: bool) -> Option<String> {
+        let p = self.in_place_backup_left.as_ref()?.display();
+        Some(if is_ko {
+            format!(
+                "⚠ 이전 설정 저장이 끝나지 않았을 수 있습니다. 저장 전 내용이 {}에 있습니다.",
+                p
+            )
+        } else {
+            format!("⚠ An earlier settings save may not have finished. The contents from before it are in {}.", p)
+        })
+    }
+
     pub fn save_blocked_reason(&self) -> Option<String> {
         self.save_blocked_for.as_ref().map(|p| {
             format!(
@@ -1877,14 +1904,19 @@ impl AppConfig {
 ///   without delete sharing (an editor or a virus scanner), so that case is retried a
 ///   few times before giving up.
 pub fn write_file_atomically(path: &Path, data: &[u8]) -> Result<(), String> {
+    write_file_atomically_with_recovery_dir(path, data, recovery_dir().as_deref())
+}
+
+/// [`write_file_atomically`] with the folder for the in-place fallback's safety backup
+/// (normally [`recovery_dir`]). Without one, the fallback is not used.
+pub fn write_file_atomically_with_recovery_dir(
+    path: &Path,
+    data: &[u8],
+    recovery_dir: Option<&Path>,
+) -> Result<(), String> {
     use std::io::Write;
 
-    let target = match std::fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => {
-            std::fs::canonicalize(path).map_err(|e| e.to_string())?
-        }
-        _ => path.to_path_buf(),
-    };
+    let target = resolve_symlink(path).map_err(|e| e.to_string())?;
     if let Ok(m) = std::fs::metadata(&target) {
         if m.is_file() && m.permissions().readonly() {
             return Err(format!(
@@ -1908,7 +1940,10 @@ pub fn write_file_atomically(path: &Path, data: &[u8]) -> Result<(), String> {
     {
         Ok(tmp) => tmp,
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && target.is_file() => {
-            return write_in_place(&target, data);
+            let Some(recovery_dir) = recovery_dir else {
+                return Err(e.to_string());
+            };
+            return write_in_place(&target, data, recovery_dir, &overwrite_file);
         }
         Err(e) => return Err(e.to_string()),
     };
@@ -1995,45 +2030,152 @@ pub fn remove_stale_temp_files(path: &Path, max_age: std::time::Duration) {
     }
 }
 
+/// `path`, or the file it links to.
+fn resolve_symlink(path: &Path) -> std::io::Result<PathBuf> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(path),
+        _ => Ok(path.to_path_buf()),
+    }
+}
+
+/// Folder for safety backups of in-place saves: `<local data dir>/ai-file-manager/recovery`
+/// (for example `~/.local/share/ai-file-manager/recovery` or
+/// `%LOCALAPPDATA%\ai-file-manager\recovery`), else `~/.ai-file-manager/recovery`. It is
+/// outside the system temp folder so the backup survives a reboot.
+pub fn recovery_dir() -> Option<PathBuf> {
+    dirs::data_local_dir()
+        .map(|d| d.join("ai-file-manager"))
+        .or_else(|| dirs::home_dir().map(|h| h.join(".ai-file-manager")))
+        .map(|d| d.join("recovery"))
+}
+
+/// Where the in-place save of `target` keeps its safety backup inside `recovery_dir`:
+/// the file name plus a hash of the full path, so two configs never share one.
+pub fn in_place_backup_path(target: &Path, recovery_dir: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(target.to_string_lossy().as_bytes());
+    let short: String = hash[..8].iter().map(|b| format!("{:02x}", b)).collect();
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    recovery_dir.join(format!("{}-{}.inplace.bak", name, short))
+}
+
+/// The safety backup an interrupted in-place save of `path` left in `recovery_dir`.
+pub fn in_place_backup_left(path: &Path, recovery_dir: &Path) -> Option<PathBuf> {
+    let target = resolve_symlink(path).ok()?;
+    let backup = in_place_backup_path(&target, recovery_dir);
+    backup.is_file().then_some(backup)
+}
+
+/// On Unix, makes existing backups next to `path` (`config.json.bak`,
+/// `config.json.<n>.bak`, `config.json.v0.bak`) readable by the owner only. Older
+/// versions created them with the umask. Best effort.
+fn restrict_backup_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            return;
+        };
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        let prefix = format!("{}.", name.to_string_lossy());
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let file_name = file_name.to_string_lossy();
+            if !(file_name.starts_with(&prefix) && file_name.ends_with(".bak")) {
+                continue;
+            }
+            // `symlink_metadata`: never follow a link and change some other file.
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if meta.is_file() && meta.permissions().mode() & 0o077 != 0 {
+                let _ = std::fs::set_permissions(
+                    entry.path(),
+                    std::fs::Permissions::from_mode(meta.permissions().mode() & 0o700),
+                );
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Truncates `target` and writes `bytes` into it, then syncs it.
+fn overwrite_file(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(target)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
 /// Fallback for a folder where new files cannot be created but the file itself is
 /// writable (for example a read-only config folder with a writable config.json).
-/// The old contents are first copied to a backup in the system temp folder; only
-/// after that copy succeeded is the file overwritten in place. If the write fails,
-/// the old contents are written back; if even that fails, the backup is kept.
-/// This is not atomic: a crash in the middle can leave a partial file, recoverable
-/// from the backup.
-fn write_in_place(target: &Path, data: &[u8]) -> Result<(), String> {
+///
+/// 1. The old contents are saved to [`in_place_backup_path`] in `recovery_dir` (owner
+///    only on Unix), replacing an older backup of the same file.
+/// 2. Only after that succeeded is the file overwritten with `write`.
+/// 3. On success the backup is removed and, on Unix, the file is made owner-only.
+///    If the write fails the old contents are written back and the backup removed;
+///    if even that fails the backup is kept and the error names it.
+///
+/// This is not atomic: a crash between 2 and 3 can leave a partial file. The backup then
+/// stays, and the next load reports it ([`AppConfig::in_place_backup_notice`]).
+fn write_in_place(
+    target: &Path,
+    data: &[u8],
+    recovery_dir: &Path,
+    write: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>,
+) -> Result<(), String> {
     use std::io::Write;
 
     let old = std::fs::read(target).map_err(|e| e.to_string())?;
-    let mut backup = tempfile::Builder::new()
-        .prefix("ai-file-manager-config-")
-        .suffix(".bak")
-        .tempfile()
-        .map_err(|e| format!("cannot back up before writing in place: {e}"))?;
-    backup
-        .write_all(&old)
-        .and_then(|_| backup.as_file().sync_all())
-        .map_err(|e| format!("cannot back up before writing in place: {e}"))?;
+    let backup_path = in_place_backup_path(target, recovery_dir);
+    let backup = (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(recovery_dir)?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".inplace.")
+            .suffix(TEMP_SUFFIX)
+            .tempfile_in(recovery_dir)?;
+        tmp.write_all(&old)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&backup_path).map_err(|e| e.error)?;
+        sync_dir(recovery_dir);
+        Ok(())
+    })();
+    backup.map_err(|e| format!("cannot back up before writing in place: {e}"))?;
 
-    let write = |bytes: &[u8]| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(target)?;
-        file.write_all(bytes)?;
-        file.sync_all()
-    };
-    match write(data) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            if write(&old).is_err() {
-                let kept = backup.keep().map(|(_, p)| p);
-                if let Ok(p) = kept {
-                    return Err(format!("{e}; previous contents saved in {}", p.display()));
-                }
+    match write(target, data) {
+        Ok(()) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o600));
             }
-            Err(e.to_string())
+            let _ = std::fs::remove_file(&backup_path);
+            Ok(())
+        }
+        Err(e) => {
+            if write(target, &old).is_ok() {
+                let _ = std::fs::remove_file(&backup_path);
+                return Err(e.to_string());
+            }
+            Err(format!(
+                "{e}; the previous contents are in {}",
+                backup_path.display()
+            ))
         }
     }
 }
@@ -2051,6 +2193,61 @@ fn sync_dir(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_place_write_rolls_back_a_failed_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("config.json");
+        let recovery = tmp.path().join("recovery");
+        std::fs::write(&target, b"old contents").unwrap();
+
+        // The first write leaves a partial file and fails; the rollback works.
+        let calls = std::cell::Cell::new(0);
+        let failing_once = |p: &Path, bytes: &[u8]| -> std::io::Result<()> {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                std::fs::write(p, &bytes[..3])?;
+                return Err(std::io::Error::other("disk full"));
+            }
+            overwrite_file(p, bytes)
+        };
+        let err = write_in_place(&target, b"new contents", &recovery, &failing_once).unwrap_err();
+        assert!(err.contains("disk full"), "{}", err);
+        assert_eq!(std::fs::read(&target).unwrap(), b"old contents");
+        assert!(!in_place_backup_path(&target, &recovery).exists());
+
+        // Write and rollback both fail: the backup stays and is reported on load.
+        let always_failing = |p: &Path, _: &[u8]| -> std::io::Result<()> {
+            std::fs::write(p, b"par")?;
+            Err(std::io::Error::other("disk full"))
+        };
+        let err = write_in_place(&target, b"new contents", &recovery, &always_failing).unwrap_err();
+        let backup = in_place_backup_path(&target, &recovery);
+        assert!(err.contains(&backup.display().to_string()), "{}", err);
+        assert_eq!(std::fs::read(&backup).unwrap(), b"old contents");
+        assert_eq!(
+            in_place_backup_left(&target, &recovery),
+            Some(backup.clone())
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&backup).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // A successful write removes the backup and makes the file owner-only.
+        std::fs::write(&target, b"old contents").unwrap();
+        write_in_place(&target, b"new contents", &recovery, &overwrite_file).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new contents");
+        assert_eq!(in_place_backup_left(&target, &recovery), None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
 
     #[test]
     fn exhausted_backup_retries_block_saving() {
