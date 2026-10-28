@@ -582,7 +582,11 @@ fn test_download_catalog_pins_and_safe_model_paths() {
     assert!(rt.model_file_path("C:\\escape.gguf").is_err());
     assert!(rt.model_file_path("CON.gguf").is_err());
     let ok = rt.model_file_path("model.gguf").unwrap();
-    assert!(ok.starts_with(rt.models_dir.canonicalize().unwrap()));
+    assert!(ok.is_absolute());
+    assert_eq!(
+        ok.parent().unwrap(),
+        dunce::canonicalize(&rt.models_dir).unwrap()
+    );
 
     // A remote file with the wrong size is not reported as installed, and activation
     // re-verifies the pinned SHA-256 instead of trusting the file.
@@ -627,4 +631,138 @@ fn test_real_pinned_download_smollm2() {
     )
     .unwrap();
     assert_eq!(fs::metadata(path).unwrap().len(), spec.expected_size);
+}
+
+#[test]
+fn test_download_thread_panic_still_finishes_task() {
+    use ai_file_manager::ai_runtime::{DownloadFinishGuard, DownloadTaskState};
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::{Arc, Mutex};
+
+    let finished = Arc::new(AtomicBool::new(false));
+    let result_msg = Arc::new(Mutex::new(None));
+    let mut rt = AiModelRuntimeManager {
+        active_download: Some(DownloadTaskState {
+            model_id: "x".to_string(),
+            file_name: "x.gguf".to_string(),
+            downloaded_bytes: Arc::new(AtomicU64::new(0)),
+            total_bytes: Arc::new(AtomicU64::new(0)),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            finished: Arc::clone(&finished),
+            result_msg: Arc::clone(&result_msg),
+        }),
+        ..Default::default()
+    };
+    let (f, r) = (Arc::clone(&finished), Arc::clone(&result_msg));
+    let joined = std::thread::spawn(move || {
+        let _guard = DownloadFinishGuard {
+            finished: f,
+            result_msg: r,
+            on_finish: None,
+        };
+        panic!("simulated crash in the download thread");
+    })
+    .join();
+    assert!(joined.is_err());
+    assert!(finished.load(std::sync::atomic::Ordering::Acquire));
+
+    let mut ai_cfg = AppConfig::default().ai;
+    rt.poll_download(&mut ai_cfg, false);
+    assert!(rt.active_download.is_none(), "UI must not stay stuck");
+    let banner = rt.status_banner.clone().unwrap_or_default();
+    assert!(banner.contains("crashed"), "{}", banner);
+}
+
+#[test]
+fn test_is_model_installed_does_not_touch_disk_layout() {
+    let tmp = tempdir().unwrap();
+    let models = tmp.path().join("not-created-yet");
+    let rt = AiModelRuntimeManager {
+        models_dir: models.clone(),
+        ..Default::default()
+    };
+    let catalog = ai_file_manager::ai_runtime::catalog_lightweight_models();
+    for spec in &catalog {
+        if !spec.is_builtin_embedded {
+            assert!(!rt.is_model_installed(spec));
+        }
+    }
+    assert!(
+        !models.exists(),
+        "a per-frame check must not create directories"
+    );
+
+    // Results are cached until invalidated.
+    let pro = catalog.iter().find(|m| m.id == "needle3-pro-v3.5").unwrap();
+    fs::create_dir_all(&models).unwrap();
+    fs::write(models.join(pro.file_name), vec![1u8; 128]).unwrap();
+    assert!(!rt.is_model_installed(pro), "cached answer expected");
+    rt.invalidate_install_cache();
+    assert!(rt.is_model_installed(pro));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_symlinked_model_file_is_not_installed() {
+    let tmp = tempdir().unwrap();
+    let models = tmp.path().join("models");
+    fs::create_dir_all(&models).unwrap();
+    let outside = tmp.path().join("outside.n3m");
+    fs::write(&outside, vec![1u8; 128]).unwrap();
+    let catalog = ai_file_manager::ai_runtime::catalog_lightweight_models();
+    let pro = catalog.iter().find(|m| m.id == "needle3-pro-v3.5").unwrap();
+    std::os::unix::fs::symlink(&outside, models.join(pro.file_name)).unwrap();
+    let rt = AiModelRuntimeManager {
+        models_dir: models,
+        ..Default::default()
+    };
+    assert!(!rt.is_model_installed(pro));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_builtin_pack_install_replaces_preplanted_hardlink() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = tempdir().unwrap();
+    let models = tmp.path().join("models");
+    fs::create_dir_all(&models).unwrap();
+    let victim = tmp.path().join("victim.txt");
+    fs::write(&victim, b"do not touch").unwrap();
+    let catalog = ai_file_manager::ai_runtime::catalog_lightweight_models();
+    let pro = catalog.iter().find(|m| m.id == "needle3-pro-v3.5").unwrap();
+    let target = models.join(pro.file_name);
+    fs::hard_link(&victim, &target).unwrap();
+    fs::hard_link(&victim, models.join(format!("{}.part", pro.file_name))).unwrap();
+
+    let mut rt = AiModelRuntimeManager {
+        models_dir: models.clone(),
+        ..Default::default()
+    };
+    let ctx = egui::Context::default();
+    let mut ai_cfg = AppConfig::default().ai;
+    rt.start_model_download(pro, &ctx);
+    for _ in 0..100 {
+        rt.poll_download(&mut ai_cfg, false);
+        if rt.active_download.is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(rt.active_download.is_none());
+    assert_eq!(fs::read(&victim).unwrap(), b"do not touch");
+    let meta = fs::symlink_metadata(&target).unwrap();
+    assert!(meta.file_type().is_file());
+    assert_eq!(meta.nlink(), 1);
+    assert!(rt.is_model_installed(pro));
+    let leftovers = fs::read_dir(&models)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(ai_file_manager::model_download::TEMP_PREFIX)
+        })
+        .count();
+    assert_eq!(leftovers, 0);
 }

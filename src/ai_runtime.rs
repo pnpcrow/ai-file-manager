@@ -3,13 +3,15 @@ use crate::fs_engine::FileCategory;
 use crate::model_download::{self, DownloadProgress, ExpectedFile};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 // ============================================================================
 // 1. EMBEDDED QUANTIZED NEEDLE3 NEURAL RUNTIME & TENSOR FORMAT (.n3m / .gguf)
@@ -1003,6 +1005,45 @@ pub struct DownloadTaskState {
     pub result_msg: Arc<Mutex<Option<Result<PathBuf, String>>>>,
 }
 
+/// Owned by the download thread. Dropping it (normal return *or* panic unwind) always marks
+/// the task finished, so the UI never waits forever; if no result was stored, it records an
+/// error. The temporary download file is removed by `tempfile` during the same unwind.
+pub struct DownloadFinishGuard {
+    pub finished: Arc<AtomicBool>,
+    pub result_msg: Arc<Mutex<Option<Result<PathBuf, String>>>>,
+    pub on_finish: Option<egui::Context>,
+}
+
+impl DownloadFinishGuard {
+    /// Stores the thread's result; the guard still has to be dropped to publish it.
+    pub fn set_result(&self, res: Result<PathBuf, String>) {
+        let mut slot = self.result_msg.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(res);
+    }
+}
+
+impl Drop for DownloadFinishGuard {
+    fn drop(&mut self) {
+        {
+            let mut slot = self.result_msg.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(Err(if thread::panicking() {
+                    "Download thread crashed".to_string()
+                } else {
+                    "Download thread ended without a result".to_string()
+                }));
+            }
+        }
+        self.finished.store(true, Ordering::Release);
+        if let Some(ctx) = &self.on_finish {
+            ctx.request_repaint();
+        }
+    }
+}
+
+/// How long `is_model_installed` answers from cache before touching the disk again.
+const INSTALL_CHECK_TTL: Duration = Duration::from_secs(2);
+
 pub struct AiModelRuntimeManager {
     pub models_dir: PathBuf,
     pub active_backend: RuntimeBackendKind,
@@ -1013,6 +1054,8 @@ pub struct AiModelRuntimeManager {
     pub last_latency_micros: u64,
     pub active_download: Option<DownloadTaskState>,
     pub status_banner: Option<String>,
+    /// `is_model_installed` results per catalog id, so the UI does not stat files every frame.
+    pub installed_cache: RefCell<HashMap<String, (Instant, bool)>>,
 }
 
 impl Default for AiModelRuntimeManager {
@@ -1024,8 +1067,13 @@ impl Default for AiModelRuntimeManager {
         // Also persist the embedded core model to `models/needle3-core-int8-v3.2.n3m` so users can inspect it
         if let Ok(bytes) = embedded.to_n3m_bytes() {
             let core_path = models_dir.join("needle3-core-int8-v3.2.n3m");
-            if !core_path.exists() {
-                let _ = fs::write(&core_path, bytes);
+            // Never write through a planted symlink/hard link: only create the file when no
+            // regular file is there, and do it via a fresh temp file + rename.
+            let is_regular = fs::symlink_metadata(&core_path)
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false);
+            if !is_regular {
+                let _ = model_download::write_bytes_via_temp(&core_path, &bytes);
             }
         }
 
@@ -1039,34 +1087,61 @@ impl Default for AiModelRuntimeManager {
             last_latency_micros: 18,
             active_download: None,
             status_banner: None,
+            installed_cache: RefCell::new(HashMap::new()),
         }
     }
 }
 
 impl AiModelRuntimeManager {
     /// Path of a catalog file inside `models_dir`; rejects names that would escape it.
+    ///
+    /// Creates `models_dir` and canonicalizes it, so call it for actions (download,
+    /// activate), not every frame; the UI uses [`Self::is_model_installed`].
     pub fn model_file_path(&self, file_name: &str) -> Result<PathBuf, String> {
         fs::create_dir_all(&self.models_dir)
             .map_err(|e| format!("Cannot create {}: {}", self.models_dir.display(), e))?;
         model_download::safe_child_path(&self.models_dir, file_name)
     }
 
-    /// Cheap check used by the UI. Remote files must have exactly the pinned size; the
-    /// SHA-256 is checked again (streamed) before a file is activated.
+    /// Cheap, cached check used by the UI every frame. It does not create directories or
+    /// canonicalize; it only `lstat`s `models_dir/<name>` at most every
+    /// [`INSTALL_CHECK_TTL`]. Remote files must be regular files with exactly the pinned
+    /// size; the SHA-256 is checked again (streamed) before a file is activated.
     pub fn is_model_installed(&self, spec: &DownloadableModelSpec) -> bool {
         if spec.is_builtin_embedded {
             return true;
         }
-        let Ok(p) = self.model_file_path(spec.file_name) else {
+        if let Some((at, installed)) = self.installed_cache.borrow().get(spec.id) {
+            if at.elapsed() < INSTALL_CHECK_TTL {
+                return *installed;
+            }
+        }
+        let installed = self.check_installed_on_disk(spec);
+        self.installed_cache
+            .borrow_mut()
+            .insert(spec.id.to_string(), (Instant::now(), installed));
+        installed
+    }
+
+    fn check_installed_on_disk(&self, spec: &DownloadableModelSpec) -> bool {
+        let Ok(name) = model_download::normalize_file_name(spec.file_name) else {
             return false;
         };
-        let Ok(meta) = fs::metadata(&p) else {
+        let Ok(meta) = fs::symlink_metadata(self.models_dir.join(name)) else {
             return false;
         };
+        if !meta.file_type().is_file() {
+            return false;
+        }
         match spec.expected_file() {
             Some(expected) => meta.len() == expected.size,
             None => meta.len() > 64,
         }
+    }
+
+    /// Forgets cached `is_model_installed` results (after a download, activation, ...).
+    pub fn invalidate_install_cache(&self) {
+        self.installed_cache.borrow_mut().clear();
     }
 
     /// Activates an installed catalog entry after re-checking its pinned size and SHA-256.
@@ -1076,6 +1151,7 @@ impl AiModelRuntimeManager {
         ai_cfg: &mut AiConfig,
         is_ko: bool,
     ) -> Result<String, String> {
+        self.invalidate_install_cache();
         let result = self.model_file_path(spec.file_name).and_then(|path| {
             if let Some(expected) = spec.expected_file() {
                 model_download::verify_file(&path, expected)?;
@@ -1227,8 +1303,15 @@ impl AiModelRuntimeManager {
         let url_owned = spec.download_url.to_string();
         let model_id_owned = model_id.to_string();
         let egui_ctx = ctx.clone();
+        self.invalidate_install_cache();
 
         thread::spawn(move || {
+            // Declared first so it is dropped last, even if anything below panics.
+            let guard = DownloadFinishGuard {
+                finished,
+                result_msg,
+                on_finish: Some(egui_ctx.clone()),
+            };
             let res = if let Some(expected) = expected {
                 let repaint = || egui_ctx.request_repaint();
                 model_download::download_verified(
@@ -1253,33 +1336,30 @@ impl AiModelRuntimeManager {
                         let len = bytes.len() as u64;
                         total_bytes.store(len, Ordering::Relaxed);
                         downloaded_bytes.store(len, Ordering::Relaxed);
-                        fs::write(&target_path, &bytes)
-                            .map(|_| target_path)
-                            .map_err(|e| e.to_string())
+                        model_download::write_bytes_via_temp(&target_path, &bytes)
                     }
                     Err(e) => Err(e),
                 }
             };
 
-            if let Ok(mut guard) = result_msg.lock() {
-                *guard = Some(res);
-            }
-            finished.store(true, Ordering::Relaxed);
-            egui_ctx.request_repaint();
+            guard.set_result(res);
         });
     }
 
     pub fn poll_download(&mut self, ai_cfg: &mut AiConfig, is_ko: bool) {
         let mut completed_path: Option<Result<PathBuf, String>> = None;
         if let Some(task) = &self.active_download {
-            if task.finished.load(Ordering::Relaxed) {
-                if let Ok(mut guard) = task.result_msg.lock() {
-                    completed_path = guard.take();
-                }
+            if task.finished.load(Ordering::Acquire) {
+                let mut slot = task.result_msg.lock().unwrap_or_else(|e| e.into_inner());
+                completed_path =
+                    Some(slot.take().unwrap_or_else(|| {
+                        Err("Download thread ended without a result".to_string())
+                    }));
             }
         }
         if let Some(res) = completed_path {
             self.active_download = None;
+            self.invalidate_install_cache();
             match res {
                 Ok(path) => {
                     // The download was already size- and SHA-256-verified while streaming.

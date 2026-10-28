@@ -1,17 +1,23 @@
 //! Verified model downloads.
 //!
 //! Every catalog download is pinned to an expected byte size and SHA-256 digest.
-//! Bytes are hashed while they stream to `<file name>.part`; the part file is only
-//! renamed into place when both the size and the digest match. File names that come
-//! from a catalog (or, later, from a model) must pass [`safe_child_path`] before they
-//! are joined onto a directory.
+//! Bytes are hashed while they stream to a freshly created temporary file with a random
+//! name in the target directory; the temporary file is only renamed onto the target when
+//! both the size and the digest match. Because the temporary file is created exclusively
+//! (`O_EXCL`) and the final step is a rename, pre-planted symlinks or hard links are never
+//! written through, and the target always ends up as a new regular file.
+//!
+//! File names that come from a catalog (or, later, from a model) must pass
+//! [`safe_child_path`] before they are joined onto a directory.
 
 use sha2::{Digest, Sha256};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
+use unicode_general_category::{get_general_category, GeneralCategory};
+use unicode_normalization::UnicodeNormalization;
 
 /// Buffer size for hashing files that are already on disk.
 const HASH_BUF_SIZE: usize = 1024 * 1024;
@@ -19,6 +25,9 @@ const HASH_BUF_SIZE: usize = 1024 * 1024;
 const DOWNLOAD_BUF_SIZE: usize = 64 * 1024;
 /// Longest file name accepted, in bytes (NTFS/ext4 limit).
 const MAX_FILE_NAME_BYTES: usize = 255;
+/// Prefix and suffix of the temporary files downloads are written to.
+pub const TEMP_PREFIX: &str = ".aifm-dl-";
+pub const TEMP_SUFFIX: &str = ".part";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Applies to each read, not to the whole transfer, so slow links can finish large files.
@@ -41,18 +50,44 @@ pub struct DownloadProgress<'a> {
     pub on_chunk: &'a (dyn Fn() + Sync),
 }
 
-const WINDOWS_RESERVED_NAMES: [&str; 22] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-];
+/// Device names Windows reserves regardless of extension (`NUL.txt` is still `NUL`).
+const WINDOWS_RESERVED_NAMES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
 
-/// Checks that `name` is a single plain file name that is safe on Windows, macOS and Linux.
+/// `COM0`–`COM9`, `LPT0`–`LPT9`, including the superscript digits `¹ ² ³` Windows also maps.
+fn is_reserved_port_name(stem_upper: &str) -> bool {
+    let rest = stem_upper
+        .strip_prefix("COM")
+        .or_else(|| stem_upper.strip_prefix("LPT"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let mut chars = rest.chars();
+    matches!(
+        (chars.next(), chars.next()),
+        (Some('0'..='9' | '¹' | '²' | '³'), None)
+    )
+}
+
+/// True for an 8.3 short-name alias such as `PROGRA~1` or `MODEL~12.GGU`, which Windows
+/// may resolve to a different, existing long name.
+fn looks_like_short_name(name: &str) -> bool {
+    let chars: Vec<char> = name.chars().collect();
+    chars
+        .windows(2)
+        .any(|w| w[0] == '~' && w[1].is_ascii_digit())
+}
+
+/// Returns the NFC form of `name` if it is a single plain file name that is safe on
+/// Windows, macOS and Linux.
 ///
-/// Rejects empty names, `.`/`..`, path separators (`/`, `\`), drive or stream colons (`C:`,
-/// `a:b`), absolute and UNC paths, control characters, characters Windows forbids
-/// (`<>"|?*`), trailing dots or spaces, Windows device names (`CON`, `NUL.txt`, `COM1`, ...)
-/// and names longer than 255 bytes.
-pub fn validate_file_name(name: &str) -> Result<(), String> {
+/// The name is NFC-normalized first and every check runs on the normalized form. Rejects
+/// empty names, `.`/`..`, path separators (`/`, `\`), drive or stream colons (`C:`, `a:b`),
+/// absolute and UNC paths, control characters, Unicode format characters (`U+202E`,
+/// `U+200B`, ...), characters Windows forbids (`<>"|?*`), trailing dots or spaces, Windows
+/// device names with any extension (`CON`, `NUL.txt`, `COM¹`, `CONIN$`, ...), 8.3
+/// short-name aliases (`~1`) and names longer than 255 bytes.
+pub fn normalize_file_name(name: &str) -> Result<String, String> {
+    let name: String = name.nfc().collect();
     if name.is_empty() {
         return Err("File name is empty".to_string());
     }
@@ -62,39 +97,50 @@ pub fn validate_file_name(name: &str) -> Result<(), String> {
             MAX_FILE_NAME_BYTES
         ));
     }
-    if let Some(c) = name.chars().find(|c| {
-        matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*') || c.is_control()
+    if let Some(c) = name.chars().find(|&c| {
+        matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+            || c.is_control()
+            || get_general_category(c) == GeneralCategory::Format
     }) {
-        return Err(format!("File name contains a forbidden character {:?}", c));
+        return Err(format!(
+            "File name contains a forbidden character U+{:04X}",
+            c as u32
+        ));
     }
     if name.ends_with('.') || name.ends_with(' ') {
         return Err("File name must not end with a dot or a space".to_string());
     }
-    let mut components = Path::new(name).components();
+    let mut components = Path::new(&name).components();
     match (components.next(), components.next()) {
-        (Some(Component::Normal(only)), None) if only == name => {}
+        (Some(Component::Normal(only)), None) if only == name.as_str() => {}
         _ => return Err("File name must be a single path component".to_string()),
     }
     let stem = name.split('.').next().unwrap_or("").trim_end();
-    if WINDOWS_RESERVED_NAMES
-        .iter()
-        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
-    {
+    let stem_upper = stem.to_uppercase();
+    if WINDOWS_RESERVED_NAMES.contains(&stem_upper.as_str()) || is_reserved_port_name(&stem_upper) {
         return Err(format!("File name uses a reserved device name ({})", stem));
     }
-    Ok(())
+    if looks_like_short_name(&name) {
+        return Err("File name looks like an 8.3 short name (~digit)".to_string());
+    }
+    Ok(name)
 }
 
-/// Joins `name` onto `base` only if the result stays directly inside `base`.
+/// Checks a file name; see [`normalize_file_name`].
+pub fn validate_file_name(name: &str) -> Result<(), String> {
+    normalize_file_name(name).map(|_| ())
+}
+
+/// Joins the NFC form of `name` onto `base` only if the result stays directly inside `base`.
 ///
-/// `base` must exist. Besides [`validate_file_name`], this canonicalizes `base` and the
-/// joined path's parent and refuses an existing symlink at the target.
+/// `base` must exist. Besides [`normalize_file_name`], this canonicalizes `base` and refuses
+/// an existing symlink at the target. The returned path is absolute and, on Windows, free
+/// of the `\\?\` prefix (via `dunce`), so it can be shown to users and stored in config.
 pub fn safe_child_path(base: &Path, name: &str) -> Result<PathBuf, String> {
-    validate_file_name(name)?;
-    let canonical_base = base
-        .canonicalize()
+    let name = normalize_file_name(name)?;
+    let canonical_base = dunce::canonicalize(base)
         .map_err(|e| format!("Cannot resolve {}: {}", base.display(), e))?;
-    let joined = canonical_base.join(name);
+    let joined = canonical_base.join(&name);
     let parent = joined
         .parent()
         .ok_or_else(|| "Joined path has no parent".to_string())?;
@@ -107,18 +153,6 @@ pub fn safe_child_path(base: &Path, name: &str) -> Result<PathBuf, String> {
         }
     }
     Ok(joined)
-}
-
-/// The temporary path a download is written to: `<file name>.part` next to `target`.
-///
-/// Appending (instead of replacing the extension) keeps `a.gguf` and `a.bin` apart.
-pub fn part_path(target: &Path) -> PathBuf {
-    let mut name = target
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_default();
-    name.push(".part");
-    target.with_file_name(name)
 }
 
 /// Hashes a file with a fixed 1 MiB buffer; memory use does not depend on file size.
@@ -181,10 +215,48 @@ pub fn require_https(url: &str) -> Result<(), String> {
     }
 }
 
+/// Writes a new file at `target` through a temporary file in the same directory.
+///
+/// The temporary file gets a random name and is created exclusively, so it never follows a
+/// pre-planted symlink or hard link, and two writers never share it. `write` fills it; then
+/// it is flushed with `sync_all` and renamed onto `target`, which replaces whatever entry
+/// was there (including a symlink or hard link) instead of writing through it. On any error
+/// or panic the temporary file is deleted and `target` is left untouched.
+pub fn write_file_via_temp<F>(target: &Path, write: F) -> Result<PathBuf, String>
+where
+    F: FnOnce(&mut File) -> Result<(), String>,
+{
+    let dir = target
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temp = tempfile::Builder::new()
+        .prefix(TEMP_PREFIX)
+        .suffix(TEMP_SUFFIX)
+        .tempfile_in(dir)
+        .map_err(|e| format!("Cannot create a temporary file in {}: {}", dir.display(), e))?;
+    write(temp.as_file_mut())?;
+    temp.as_file()
+        .sync_all()
+        .map_err(|e| format!("Cannot flush download to disk: {}", e))?;
+    temp.persist(target)
+        .map_err(|e| format!("Cannot move download into place: {}", e.error))?;
+    Ok(target.to_path_buf())
+}
+
+/// [`write_file_via_temp`] for an in-memory buffer (e.g. a generated built-in pack).
+pub fn write_bytes_via_temp(target: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    write_file_via_temp(target, |f| {
+        f.write_all(bytes)
+            .map_err(|e| format!("Write error: {}", e))
+    })
+}
+
 /// Downloads `url` to `target`, accepting it only if its size and SHA-256 match `expected`.
 ///
-/// On any failure (HTTP error, wrong `Content-Length`, too many bytes, cancel, size or hash
-/// mismatch) the `.part` file is removed and `target` is left untouched.
+/// Redirects to non-https URLs are refused. On any failure (HTTP error, wrong
+/// `Content-Length`, too many bytes, cancel, size or hash mismatch) the temporary file is
+/// removed and `target` is left untouched.
 pub fn download_verified(
     url: &str,
     target: &Path,
@@ -192,16 +264,17 @@ pub fn download_verified(
     progress: &DownloadProgress<'_>,
 ) -> Result<PathBuf, String> {
     require_https(url)?;
-    fetch_verified(url, target, expected, progress)
+    fetch_verified(url, target, expected, progress, true)
 }
 
-/// Same as [`download_verified`] without the scheme check, so tests can use a local
-/// plain-HTTP server.
+/// [`download_verified`] with the https requirement as a parameter, so tests can use a
+/// local plain-HTTP server.
 fn fetch_verified(
     url: &str,
     target: &Path,
     expected: ExpectedFile<'_>,
     progress: &DownloadProgress<'_>,
+    https_only: bool,
 ) -> Result<PathBuf, String> {
     if expected.sha256_hex.len() != 64
         || !expected.sha256_hex.chars().all(|c| c.is_ascii_hexdigit())
@@ -209,6 +282,7 @@ fn fetch_verified(
         return Err("Expected SHA-256 is not a 64-character hex digest".to_string());
     }
     let agent = ureq::AgentBuilder::new()
+        .https_only(https_only)
         .timeout_connect(CONNECT_TIMEOUT)
         .timeout_read(READ_TIMEOUT)
         .build();
@@ -234,38 +308,24 @@ fn fetch_verified(
     write_verified(&mut reader, target, expected, progress)
 }
 
-/// Streams `reader` into `<target>.part`, hashing as it goes, then renames into place.
+/// Streams `reader` into a temporary file, hashing as it goes, then renames it onto `target`.
 fn write_verified<R: Read>(
     reader: &mut R,
     target: &Path,
     expected: ExpectedFile<'_>,
     progress: &DownloadProgress<'_>,
 ) -> Result<PathBuf, String> {
-    let part = part_path(target);
-    let result = stream_to_part(reader, &part, expected, progress).and_then(|()| {
-        fs::rename(&part, target).map_err(|e| format!("Cannot move download into place: {}", e))
-    });
-    match result {
-        Ok(()) => Ok(target.to_path_buf()),
-        Err(e) => {
-            let _ = fs::remove_file(&part);
-            Err(e)
-        }
-    }
+    write_file_via_temp(target, |out| {
+        stream_verified(reader, out, expected, progress)
+    })
 }
 
-fn stream_to_part<R: Read>(
+fn stream_verified<R: Read>(
     reader: &mut R,
-    part: &Path,
+    out: &mut File,
     expected: ExpectedFile<'_>,
     progress: &DownloadProgress<'_>,
 ) -> Result<(), String> {
-    let mut out = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(part)
-        .map_err(|e| format!("Cannot create {}: {}", part.display(), e))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; DOWNLOAD_BUF_SIZE];
     let mut received = 0u64;
@@ -300,10 +360,7 @@ fn stream_to_part<R: Read>(
             expected.size, received
         ));
     }
-    check_digest(&hex::encode(hasher.finalize()), expected.sha256_hex)?;
-    out.sync_all()
-        .map_err(|e| format!("Cannot flush download to disk: {}", e))?;
-    Ok(())
+    check_digest(&hex::encode(hasher.finalize()), expected.sha256_hex)
 }
 
 #[cfg(test)]
@@ -368,6 +425,21 @@ mod tests {
             let _ = stream.write_all(&body);
         });
         format!("http://{}/model.gguf", addr)
+    }
+
+    /// Fails if `dir` still contains a download temporary file.
+    fn assert_no_temp_files(dir: &Path) {
+        let leftovers: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(TEMP_PREFIX) || n.ends_with(TEMP_SUFFIX))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temporary files left: {:?}",
+            leftovers
+        );
     }
 
     // ---- file name validation -------------------------------------------------------
@@ -478,18 +550,6 @@ mod tests {
         std::os::unix::fs::symlink(outside.path().join("x"), tmp.path().join("model.gguf"))
             .unwrap();
         assert!(safe_child_path(tmp.path(), "model.gguf").is_err());
-    }
-
-    #[test]
-    fn part_path_appends_instead_of_replacing_extension() {
-        assert_eq!(
-            part_path(Path::new("/m/a.gguf")),
-            PathBuf::from("/m/a.gguf.part")
-        );
-        assert_ne!(
-            part_path(Path::new("a.gguf")),
-            part_path(Path::new("a.bin"))
-        );
     }
 
     #[test]
@@ -629,6 +689,7 @@ mod tests {
                 sha256_hex: sha,
             },
             &progress(&c),
+            false,
         );
         (tmp, target, res)
     }
@@ -641,17 +702,35 @@ mod tests {
             run_download(body.clone(), Some(body.len()), body.len() as u64, &sha);
         assert_eq!(res.unwrap(), target);
         assert_eq!(fs::read(&target).unwrap(), body);
-        assert!(!part_path(&target).exists());
+        assert_no_temp_files(target.parent().unwrap());
     }
 
     #[test]
     fn download_rejects_content_length_mismatch() {
-        let body = b"short".to_vec();
-        let sha = digest(&body);
-        let (_tmp, target, res) = run_download(body.clone(), Some(body.len()), 99, &sha);
-        assert!(res.unwrap_err().contains("Size mismatch"));
+        // Header and body both larger than expected: must fail on the header, before any
+        // byte is written.
+        let body = vec![3u8; 200];
+        let sha = digest(&body[..100]);
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("model.gguf");
+        let url = serve_once(body.clone(), Some(body.len()));
+        let c = Counters::new();
+        let err = fetch_verified(
+            &url,
+            &target,
+            ExpectedFile {
+                size: 100,
+                sha256_hex: &sha,
+            },
+            &progress(&c),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("server reports 200 bytes"), "{}", err);
+        assert_eq!(c.downloaded.load(Ordering::Relaxed), 0);
+        assert_eq!(c.total.load(Ordering::Relaxed), 0);
         assert!(!target.exists());
-        assert!(!part_path(&target).exists());
+        assert_no_temp_files(tmp.path());
     }
 
     #[test]
@@ -661,7 +740,7 @@ mod tests {
         let (_tmp, target, res) = run_download(body, None, 99, &sha);
         assert!(res.unwrap_err().contains("Size mismatch"));
         assert!(!target.exists());
-        assert!(!part_path(&target).exists());
+        assert_no_temp_files(target.parent().unwrap());
     }
 
     #[test]
@@ -671,7 +750,7 @@ mod tests {
         let (_tmp, target, res) = run_download(body, None, 1000, &sha);
         assert!(res.unwrap_err().contains("more than the expected"));
         assert!(!target.exists());
-        assert!(!part_path(&target).exists());
+        assert_no_temp_files(target.parent().unwrap());
     }
 
     #[test]
@@ -691,10 +770,11 @@ mod tests {
                 sha256_hex: &wrong,
             },
             &progress(&c),
+            false,
         );
         assert!(res.unwrap_err().contains("SHA-256 mismatch"));
         assert_eq!(fs::read(&target).unwrap(), b"previous good file");
-        assert!(!part_path(&target).exists());
+        assert_no_temp_files(target.parent().unwrap());
     }
 
     #[test]
@@ -722,7 +802,7 @@ mod tests {
     }
 
     #[test]
-    fn cancel_removes_part_file() {
+    fn cancel_removes_temp_file() {
         let tmp = tempfile::tempdir().unwrap();
         let target = tmp.path().join("model.gguf");
         let c = Arc::new(Counters::new());
@@ -751,7 +831,7 @@ mod tests {
         assert_eq!(res.unwrap_err(), "Cancelled by user");
         assert!(c.downloaded.load(Ordering::Relaxed) > 0);
         assert!(!target.exists());
-        assert!(!part_path(&target).exists());
+        assert_no_temp_files(target.parent().unwrap());
     }
 
     #[test]
@@ -770,9 +850,336 @@ mod tests {
                 sha256_hex: &sha,
             },
             &progress(&c),
+            false,
         )
         .unwrap();
         assert_eq!(c.downloaded.load(Ordering::Relaxed), 300_000);
         assert_eq!(c.total.load(Ordering::Relaxed), 300_000);
+    }
+
+    // ---- extended name rules ------------------------------------------------------------
+
+    #[test]
+    fn normalizes_names_to_nfc() {
+        // "모델" typed as decomposed jamo (NFD) and "é" as e + combining acute.
+        let nfd_ko = "\u{1106}\u{1169}\u{1103}\u{1166}\u{11AF}.gguf";
+        assert_eq!(normalize_file_name(nfd_ko).unwrap(), "모델.gguf");
+        assert_eq!(
+            normalize_file_name("cafe\u{301}.gguf").unwrap(),
+            "café.gguf"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let p = safe_child_path(tmp.path(), "cafe\u{301}.gguf").unwrap();
+        assert_eq!(p.file_name().unwrap(), "café.gguf");
+    }
+
+    #[test]
+    fn rejects_extended_windows_device_names() {
+        for name in [
+            "COM0",
+            "com0.gguf",
+            "LPT0.txt",
+            "COM¹",
+            "com².gguf",
+            "LPT³.bin",
+            "CONIN$",
+            "conin$.txt",
+            "CONOUT$.log.gz",
+            "NUL .txt",
+        ] {
+            assert!(
+                validate_file_name(name).is_err(),
+                "{} should be rejected",
+                name
+            );
+        }
+        for name in ["COM10.gguf", "LPT.txt", "COMx", "CONINX.txt", "COM¹0"] {
+            assert!(
+                validate_file_name(name).is_ok(),
+                "{} should be accepted",
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unicode_format_characters() {
+        for name in [
+            "model\u{202E}fuggg.exe",
+            "mo\u{200B}del.gguf",
+            "\u{FEFF}model.gguf",
+            "model\u{2066}.gguf",
+            "soft\u{AD}hyphen.gguf",
+            "tag\u{E0041}.gguf",
+        ] {
+            assert!(
+                validate_file_name(name).is_err(),
+                "{:?} should be rejected",
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_8_3_short_name_aliases() {
+        for name in ["PROGRA~1", "MODEL~12.GGU", "smollm~1.gguf", "a.b~3"] {
+            assert!(
+                validate_file_name(name).is_err(),
+                "{} should be rejected",
+                name
+            );
+        }
+        for name in ["model~x.gguf", "~model.gguf", "model~.gguf"] {
+            assert!(
+                validate_file_name(name).is_ok(),
+                "{} should be accepted",
+                name
+            );
+        }
+    }
+
+    // ---- https-only agent ----------------------------------------------------------------
+
+    #[test]
+    fn https_only_agent_refuses_plain_http() {
+        // The production agent is built with https_only(true); ureq applies it to every
+        // hop, including redirect targets. A plain-http URL must be refused before any
+        // connection is made, so no server is needed here.
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("model.gguf");
+        let c = Counters::new();
+        let sha = digest(b"x");
+        let err = fetch_verified(
+            "http://127.0.0.1:9/model.gguf",
+            &target,
+            ExpectedFile {
+                size: 1,
+                sha256_hex: &sha,
+            },
+            &progress(&c),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.to_lowercase().contains("https"), "{}", err);
+        assert!(!target.exists());
+    }
+
+    /// Serves a 302 redirect to `location`.
+    fn serve_redirect(location: String) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                if line == "\r\n" {
+                    break;
+                }
+                line.clear();
+            }
+            let head = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                location
+            );
+            let _ = stream.write_all(head.as_bytes());
+        });
+        format!("http://{}/model.gguf", addr)
+    }
+
+    #[test]
+    fn redirects_are_followed_by_the_download_agent() {
+        // Sanity check that the redirect path is exercised by the same agent settings.
+        let body = b"redirected payload".to_vec();
+        let sha = digest(&body);
+        let final_url = serve_once(body.clone(), Some(body.len()));
+        let first = serve_redirect(final_url);
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("model.gguf");
+        let c = Counters::new();
+        fetch_verified(
+            &first,
+            &target,
+            ExpectedFile {
+                size: body.len() as u64,
+                sha256_hex: &sha,
+            },
+            &progress(&c),
+            false,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), body);
+    }
+
+    // ---- temporary file safety -------------------------------------------------------------
+
+    fn good_body() -> (Vec<u8>, String) {
+        let body = b"GGUF genuine model bytes".to_vec();
+        let sha = digest(&body);
+        (body, sha)
+    }
+
+    fn download_into(dir: &Path, body: &[u8], sha: &str) -> Result<PathBuf, String> {
+        let target = dir.join("model.gguf");
+        let url = serve_once(body.to_vec(), Some(body.len()));
+        let c = Counters::new();
+        fetch_verified(
+            &url,
+            &target,
+            ExpectedFile {
+                size: body.len() as u64,
+                sha256_hex: sha,
+            },
+            &progress(&c),
+            false,
+        )
+    }
+
+    #[test]
+    fn download_replaces_an_existing_target_file() {
+        let base = tempfile::tempdir().unwrap();
+        fs::write(base.path().join("model.gguf"), b"old corrupted file").unwrap();
+        let (body, sha) = good_body();
+        let target = download_into(base.path(), &body, &sha).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), body);
+        assert_no_temp_files(base.path());
+    }
+
+    #[cfg(unix)]
+    fn assert_regular_single_link(path: &Path, body: &[u8]) {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(path).unwrap();
+        assert!(
+            meta.file_type().is_file(),
+            "{} is not a regular file",
+            path.display()
+        );
+        assert_eq!(meta.nlink(), 1, "{} is still hard-linked", path.display());
+        assert_eq!(fs::read(path).unwrap(), body);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preplanted_part_symlink_is_not_followed() {
+        let base = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim.txt");
+        fs::write(&victim, b"do not touch").unwrap();
+        let planted = base.path().join("model.gguf.part");
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+
+        let (body, sha) = good_body();
+        let target = download_into(base.path(), &body, &sha).unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"do not touch");
+        assert_regular_single_link(&target, &body);
+        // The planted link is not ours; it is left as it was.
+        assert!(fs::symlink_metadata(&planted)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preplanted_part_hardlink_is_not_written_through() {
+        let base = tempfile::tempdir().unwrap();
+        let victim = base.path().join("victim.txt");
+        fs::write(&victim, b"do not touch").unwrap();
+        fs::hard_link(&victim, base.path().join("model.gguf.part")).unwrap();
+
+        let (body, sha) = good_body();
+        let target = download_into(base.path(), &body, &sha).unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"do not touch");
+        assert_regular_single_link(&target, &body);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preplanted_target_symlink_is_replaced_not_followed() {
+        let base = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim.txt");
+        fs::write(&victim, b"do not touch").unwrap();
+        std::os::unix::fs::symlink(&victim, base.path().join("model.gguf")).unwrap();
+        // Also a dangling link: following it would create a file outside the base.
+        let dangling = outside.path().join("created-outside.txt");
+        std::os::unix::fs::symlink(&dangling, base.path().join("pack.n3m")).unwrap();
+
+        let (body, sha) = good_body();
+        let target = download_into(base.path(), &body, &sha).unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"do not touch");
+        assert_regular_single_link(&target, &body);
+
+        let pack = write_bytes_via_temp(&base.path().join("pack.n3m"), b"N3M1 pack").unwrap();
+        assert!(!dangling.exists());
+        assert_regular_single_link(&pack, b"N3M1 pack");
+        assert_no_temp_files(base.path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preplanted_target_hardlink_is_replaced_not_written_through() {
+        let base = tempfile::tempdir().unwrap();
+        let victim = base.path().join("victim.txt");
+        fs::write(&victim, b"do not touch").unwrap();
+        fs::hard_link(&victim, base.path().join("model.gguf")).unwrap();
+        fs::hard_link(&victim, base.path().join("pack.n3m")).unwrap();
+
+        let (body, sha) = good_body();
+        let target = download_into(base.path(), &body, &sha).unwrap();
+        let pack = write_bytes_via_temp(&base.path().join("pack.n3m"), b"N3M1 pack").unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"do not touch");
+        assert_regular_single_link(&target, &body);
+        assert_regular_single_link(&pack, b"N3M1 pack");
+    }
+
+    #[test]
+    fn concurrent_writers_use_distinct_temp_files() {
+        let base = tempfile::tempdir().unwrap();
+        let target = base.path().join("model.gguf");
+        let a = tempfile::Builder::new()
+            .prefix(TEMP_PREFIX)
+            .suffix(TEMP_SUFFIX)
+            .tempfile_in(base.path())
+            .unwrap();
+        // A second writer while the first temp file is still open must not clash with it.
+        write_bytes_via_temp(&target, b"second").unwrap();
+        assert!(a.path().exists());
+        assert_ne!(a.path(), target.as_path());
+        drop(a);
+        assert_eq!(fs::read(&target).unwrap(), b"second");
+        assert_no_temp_files(base.path());
+    }
+
+    #[test]
+    fn panic_while_streaming_removes_temp_file() {
+        let base = tempfile::tempdir().unwrap();
+        let target = base.path().join("model.gguf");
+        let c = Counters::new();
+        let boom = || panic!("simulated failure in the download thread");
+        let sha = digest(b"unused");
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut reader = Synthetic {
+                remaining: 1024 * 1024,
+                reads: 0,
+            };
+            let _ = write_verified(
+                &mut reader,
+                &target,
+                ExpectedFile {
+                    size: 1024 * 1024,
+                    sha256_hex: &sha,
+                },
+                &DownloadProgress {
+                    downloaded_bytes: &c.downloaded,
+                    total_bytes: &c.total,
+                    cancel_flag: &c.cancel,
+                    on_chunk: &boom,
+                },
+            );
+        }));
+        assert!(res.is_err());
+        assert!(!target.exists());
+        assert_no_temp_files(base.path());
     }
 }
