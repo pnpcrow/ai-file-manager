@@ -1899,7 +1899,13 @@ impl AppConfig {
         let mut out = self.clone();
         out.ai.sync_connections_from_legacy();
         let json = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
-        write_file_atomically(path, json.as_bytes())
+        // A plaintext key still waiting for the user's decision keeps the file owner-only.
+        let mode = if out.ai.legacy_key_in_file.is_some() {
+            FileMode::OwnerOnly
+        } else {
+            FileMode::KeepExisting
+        };
+        write_file(path, json.as_bytes(), recovery_dir().as_deref(), mode)
     }
 }
 
@@ -1911,6 +1917,8 @@ impl AppConfig {
 ///
 /// - A symlinked `path` is resolved first, so the link stays and its target is replaced.
 /// - A read-only `path` is not replaced (a plain write would have failed too).
+/// - On Unix an existing file keeps its mode, minus write access for group and others.
+///   A new file is readable by the owner only.
 /// - On Windows `rename` replaces an existing file (`MoveFileExW` with
 ///   `MOVEFILE_REPLACE_EXISTING`). It fails while another process holds the file open
 ///   without delete sharing (an editor or a virus scanner), so that case is retried a
@@ -1926,9 +1934,64 @@ pub fn write_file_atomically_with_recovery_dir(
     data: &[u8],
     recovery_dir: Option<&Path>,
 ) -> Result<(), String> {
+    write_file(path, data, recovery_dir, FileMode::KeepExisting)
+}
+
+/// The Unix mode a rewritten file gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileMode {
+    /// An existing file keeps its mode without group/other write; a new file is 0600.
+    KeepExisting,
+    /// Always 0600 (the file holds a secret).
+    OwnerOnly,
+}
+
+impl FileMode {
+    /// The mode for `target`, read before it is replaced.
+    #[cfg(unix)]
+    fn for_target(self, target: &Path) -> Option<u32> {
+        use std::os::unix::fs::PermissionsExt;
+        let existing = std::fs::metadata(target)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.permissions().mode() & 0o777 & !0o022);
+        Some(match self {
+            Self::KeepExisting => existing.unwrap_or(0o600),
+            Self::OwnerOnly => 0o600,
+        })
+    }
+
+    /// Windows: files inherit the folder's ACL.
+    #[cfg(not(unix))]
+    fn for_target(self, _target: &Path) -> Option<u32> {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn set_mode(file: &Path, mode: Option<u32>) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    match mode {
+        Some(mode) => std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)),
+        None => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+fn set_mode(_file: &Path, _mode: Option<u32>) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn write_file(
+    path: &Path,
+    data: &[u8],
+    recovery_dir: Option<&Path>,
+    file_mode: FileMode,
+) -> Result<(), String> {
     use std::io::Write;
 
     let target = resolve_symlink(path).map_err(|e| e.to_string())?;
+    let mode = file_mode.for_target(&target);
     if let Ok(m) = std::fs::metadata(&target) {
         if m.is_file() && m.permissions().readonly() {
             return Err(format!(
@@ -1955,12 +2018,13 @@ pub fn write_file_atomically_with_recovery_dir(
             let Some(recovery_dir) = recovery_dir else {
                 return Err(e.to_string());
             };
-            return write_in_place(&target, data, recovery_dir, &overwrite_file);
+            return write_in_place(&target, data, recovery_dir, mode, &overwrite_file);
         }
         Err(e) => return Err(e.to_string()),
     };
     tmp.write_all(data)
         .and_then(|_| tmp.as_file().sync_all())
+        .and_then(|_| set_mode(tmp.path(), mode))
         .map_err(|e| e.to_string())?;
 
     let attempts = if cfg!(windows) { 5 } else { 1 };
@@ -2139,7 +2203,7 @@ fn overwrite_file(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// 1. The old contents are saved to [`in_place_backup_path`] in `recovery_dir` (owner
 ///    only on Unix), replacing an older backup of the same file.
 /// 2. Only after that succeeded is the file overwritten with `write`.
-/// 3. On success the backup is removed and, on Unix, the file is made owner-only.
+/// 3. On success the backup is removed and, on Unix, the file gets `mode`.
 ///    If the write fails the old contents are written back and the backup removed;
 ///    if even that fails the backup is kept and the error names it.
 ///
@@ -2149,6 +2213,7 @@ fn write_in_place(
     target: &Path,
     data: &[u8],
     recovery_dir: &Path,
+    mode: Option<u32>,
     write: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>,
 ) -> Result<(), String> {
     use std::io::Write;
@@ -2171,11 +2236,7 @@ fn write_in_place(
 
     match write(target, data) {
         Ok(()) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o600));
-            }
+            let _ = set_mode(target, mode);
             let _ = std::fs::remove_file(&backup_path);
             Ok(())
         }
@@ -2223,7 +2284,8 @@ mod tests {
             }
             overwrite_file(p, bytes)
         };
-        let err = write_in_place(&target, b"new contents", &recovery, &failing_once).unwrap_err();
+        let err =
+            write_in_place(&target, b"new contents", &recovery, None, &failing_once).unwrap_err();
         assert!(err.contains("disk full"), "{}", err);
         assert_eq!(std::fs::read(&target).unwrap(), b"old contents");
         assert!(!in_place_backup_path(&target, &recovery).exists());
@@ -2233,7 +2295,8 @@ mod tests {
             std::fs::write(p, b"par")?;
             Err(std::io::Error::other("disk full"))
         };
-        let err = write_in_place(&target, b"new contents", &recovery, &always_failing).unwrap_err();
+        let err =
+            write_in_place(&target, b"new contents", &recovery, None, &always_failing).unwrap_err();
         let backup = in_place_backup_path(&target, &recovery);
         assert!(err.contains(&backup.display().to_string()), "{}", err);
         assert_eq!(std::fs::read(&backup).unwrap(), b"old contents");
@@ -2248,9 +2311,10 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
 
-        // A successful write removes the backup and makes the file owner-only.
+        // A successful write removes the backup and sets the given mode.
         std::fs::write(&target, b"old contents").unwrap();
-        write_in_place(&target, b"new contents", &recovery, &overwrite_file).unwrap();
+        let mode = cfg!(unix).then_some(0o600);
+        write_in_place(&target, b"new contents", &recovery, mode, &overwrite_file).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"new contents");
         assert_eq!(in_place_backup_left(&target, &recovery), None);
         #[cfg(unix)]
