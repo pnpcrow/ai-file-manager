@@ -2343,13 +2343,9 @@ impl AiCommanderApp {
 
     /// Asks what to do with a plaintext API key that could not be moved to the key store.
     fn render_legacy_key_prompt(&mut self, ctx: &egui::Context) {
+        self.legacy_key_prompt_open =
+            legacy_key_prompt_stays_open(self.legacy_key_prompt_open, &self.config.ai);
         if !self.legacy_key_prompt_open {
-            return;
-        }
-        // A key typed and saved meanwhile replaces the plaintext key; then there is
-        // nothing left to ask.
-        if !self.config.ai.needs_legacy_key_decision() {
-            self.legacy_key_prompt_open = false;
             return;
         }
         let is_ko = self.config.language == Language::Korean;
@@ -3026,5 +3022,42 @@ impl eframe::App for AiCommanderApp {
             ctx,
             ThemeEngine::to_color32(self.config.theme.border),
         );
+    }
+}
+
+/// Whether the plaintext-key dialog stays open this frame. It closes once nothing is left
+/// to decide, for example after a different key was typed and saved.
+fn legacy_key_prompt_stays_open(open: bool, ai: &crate::config::AiConfig) -> bool {
+    open && ai.needs_legacy_key_decision()
+}
+
+#[cfg(test)]
+mod legacy_key_prompt_tests {
+    use super::legacy_key_prompt_stays_open;
+    use crate::config::AppConfig;
+    use crate::secrets::{KeyStoreHandle, MemoryKeyStore};
+    use std::sync::Arc;
+
+    #[test]
+    fn dialog_closes_once_a_new_key_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let json = serde_json::json!({ "ai": {
+            "large_ai_provider": "OpenAiApi",
+            "endpoint_url": "https://api.openai.com/v1",
+            "api_key": "sk-legacy-0123456789",
+            "model_name": "g"
+        }});
+        std::fs::write(&path, json.to_string()).unwrap();
+        let store = Arc::new(MemoryKeyStore::failing());
+        let mut cfg = AppConfig::load_with_key_store(&path, KeyStoreHandle(store.clone()));
+
+        assert!(legacy_key_prompt_stays_open(true, &cfg.ai));
+        assert!(!legacy_key_prompt_stays_open(false, &cfg.ai), "reopened");
+
+        store.set_failing(false);
+        cfg.ai.api_key = "sk-replacement-0123456789".into();
+        cfg.save_with_key_store(&path).unwrap();
+        assert!(!legacy_key_prompt_stays_open(true, &cfg.ai));
     }
 }
