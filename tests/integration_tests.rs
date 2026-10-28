@@ -229,7 +229,7 @@ fn test_needle3_local_ai_organize_rename_and_conflict_resolution() {
 
     // 2. Auto Folder Classification + Undo
     let entries = read_directory_entries(dir, SortSpec::default(), "", false).unwrap();
-    needle3.organize_strategy = OrganizeStrategy::Needle3Semantic;
+    needle3.organize_strategy = OrganizeStrategy::TemplateRules;
     needle3.generate_organize_plan(dir, &entries, true);
     assert_eq!(needle3.organize_proposals.len(), 3);
     let org_cnt = needle3.execute_organize_plan(true);
@@ -418,7 +418,7 @@ fn test_builtin_templates_and_rule_classification() {
 
     // Test every built-in organize template
     for tpl_idx in 0..builtin_organize_templates().len() {
-        needle3.organize_strategy = OrganizeStrategy::Needle3Semantic;
+        needle3.organize_strategy = OrganizeStrategy::TemplateRules;
         needle3.active_organize_template_idx = tpl_idx;
         needle3.generate_organize_plan(dir, &entries, true);
         assert_eq!(needle3.organize_proposals.len(), 6);
