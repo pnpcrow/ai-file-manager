@@ -1202,17 +1202,50 @@ fn every_change_waits_for_the_one_lock() {
         busy.clone().map(|()| 0)
     );
     let before = fs::read(w.layout.state_file()).unwrap();
-    assert_eq!(
-        installer::on_app_start(&w.layout),
-        Ok(()),
-        "skipped quietly"
-    );
+    assert_eq!(installer::on_app_start(&w.layout), busy, "counted later");
     assert_eq!(fs::read(w.layout.state_file()).unwrap(), before);
     assert_eq!(blob_count(&w.layout), 2);
     drop(held);
     assert!(InstallLock::try_acquire(&w.layout).is_ok(), "free again");
+    assert_eq!(installer::on_app_start(&w.layout), Ok(()));
+    assert_eq!(
+        InstalledState::load(&w.layout).unwrap().launches,
+        st.launches + 1,
+        "the launch is counted once the lock is free"
+    );
     assert_eq!(lock::localize(lock::BUSY, true), lock::busy_message(true));
     assert_eq!(lock::localize("other", true), "other");
+}
+
+/// A window that opens while another one installs counts its launch once the other
+/// one is done.
+#[test]
+fn a_launch_during_another_install_is_counted_later() {
+    use ai_file_manager::ai_runtime::ModelInstallerHub;
+    use eframe::egui;
+    let w = world(29);
+    assert_eq!(install(&w, Feature::Classify), InstallOutcome::Installed);
+    let launches = || InstalledState::load(&w.layout).unwrap().launches;
+    let before = launches();
+    let mut hub = ModelInstallerHub::new(Some(w.layout.clone()));
+    let ctx = egui::Context::default();
+    let mut draw = || {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| hub.render(ui, ctx, true));
+        });
+    };
+    let held = InstallLock::try_acquire(&w.layout).unwrap();
+    draw();
+    assert_eq!(launches(), before, "not counted while the lock is held");
+    drop(held);
+    draw();
+    assert_eq!(launches(), before, "tried again only after a pause");
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    draw();
+    assert_eq!(launches(), before + 1);
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    draw();
+    assert_eq!(launches(), before + 1, "counted once");
 }
 
 // ---------------------------------------------------------------------------

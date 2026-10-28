@@ -323,6 +323,9 @@ pub struct ModelInstallerHub {
     pub legacy: Option<Vec<LegacyModels>>,
     state: Option<(Instant, Result<InstalledState, String>)>,
     started: bool,
+    /// When the launch was last tried to be counted while another window held the
+    /// install lock.
+    start_tried: Option<Instant>,
 }
 
 impl Default for ModelInstallerHub {
@@ -345,6 +348,7 @@ impl ModelInstallerHub {
             legacy: None,
             state: None,
             started: false,
+            start_tried: None,
         }
     }
 
@@ -373,22 +377,33 @@ impl ModelInstallerHub {
     }
 
     /// Once per app run: counts the launch (drops old previous versions). Writes only
-    /// when something is installed.
-    fn start_once(&mut self) {
-        if self.started {
-            return;
-        }
-        self.started = true;
-        if let Some(layout) = &self.layout {
-            if let Err(e) = installer::on_app_start(layout) {
-                self.banner = Some(format!("❌ {}", e));
-            }
-        }
+    /// when something is installed. While another window holds the install lock the
+    /// launch is counted later, tried again every [`STATUS_TTL`]; returns whether it is
+    /// still waiting.
+    fn start_once(&mut self) -> bool {
         if self.legacy.is_none() {
             let root = self.layout.as_ref().map(|l| l.root.clone());
             self.legacy = Some(legacy::find_for_this_run(root.as_deref()));
         }
+        if self.started {
+            return false;
+        }
+        if self.start_tried.is_some_and(|at| at.elapsed() < STATUS_TTL) {
+            return true;
+        }
+        if let Some(layout) = &self.layout {
+            match installer::on_app_start(layout) {
+                Err(e) if e == lock::BUSY => {
+                    self.start_tried = Some(Instant::now());
+                    return true;
+                }
+                Err(e) => self.banner = Some(format!("❌ {}", e)),
+                Ok(()) => {}
+            }
+        }
+        self.started = true;
         self.refresh();
+        false
     }
 
     /// Opens the consent screen for `feature`. Reads sizes and free space only.
@@ -488,7 +503,9 @@ impl ModelInstallerHub {
 
     /// Renders the tab.
     pub fn render(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, is_ko: bool) {
-        self.start_once();
+        if self.start_once() {
+            ctx.request_repaint_after(STATUS_TTL);
+        }
         self.poll_job(is_ko);
 
         egui::Frame::group(ui.style()).show(ui, |ui| {

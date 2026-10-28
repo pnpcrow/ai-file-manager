@@ -563,17 +563,14 @@ pub fn clear_partial_downloads(layout: &Layout) -> Result<u64, String> {
 
 /// Called once per app start: counts the launch and drops previous versions kept
 /// long enough (their files are deleted if nothing uses them). Creates nothing when
-/// nothing is installed. Skipped when another window holds the [`InstallLock`]; that
-/// window did it when it started.
+/// nothing is installed. When another window holds the [`InstallLock`] this returns
+/// `Err(lock::BUSY)` without counting, and the caller tries again later, so every
+/// launch is counted once.
 pub fn on_app_start(layout: &Layout) -> Result<(), String> {
     if !layout.state_file().exists() {
         return Ok(());
     }
-    let lock = match InstallLock::try_acquire(layout) {
-        Ok(l) => l,
-        Err(e) if e == super::lock::BUSY => return Ok(()),
-        Err(e) => return Err(e),
-    };
+    let lock = InstallLock::try_acquire(layout)?;
     let mut state = InstalledState::load(layout)?;
     let had_previous = state
         .features
