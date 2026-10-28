@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrganizeStrategy {
-    Needle3Semantic,
+    TemplateRules,
     ByFileCategory,
     ByModifiedYearMonth,
     ByProjectPrefix,
@@ -29,14 +29,14 @@ pub enum OrganizeStrategy {
 impl OrganizeStrategy {
     pub fn label(&self, is_ko: bool) -> &'static str {
         match (self, is_ko) {
-            (Self::Needle3Semantic, true) => "🧠 Needle3 시맨틱 스마트 분류 (이름 키워드+종류)",
-            (Self::Needle3Semantic, false) => "🧠 Needle3 Semantic Smart Classify",
+            (Self::TemplateRules, true) => "🗂 템플릿 규칙 분류 (이름 키워드+종류)",
+            (Self::TemplateRules, false) => "🗂 Template Rule Classify (name keywords + type)",
             (Self::ByFileCategory, true) => "📂 파일 종류별 분류 (이미지/문서/코드/미디어)",
             (Self::ByFileCategory, false) => "📂 By File Category",
             (Self::ByModifiedYearMonth, true) => "📅 수정 연월별 분류 (YYYY-MM)",
             (Self::ByModifiedYearMonth, false) => "📅 By Modified Date (YYYY-MM)",
-            (Self::ByProjectPrefix, true) => "🏷 파일명 공통 주제/접두어 클러스터링",
-            (Self::ByProjectPrefix, false) => "🏷 By Project / Prefix Cluster",
+            (Self::ByProjectPrefix, true) => "🏷 파일명 첫 단어(접두어)별 분류",
+            (Self::ByProjectPrefix, false) => "🏷 By Filename Prefix (first word)",
         }
     }
 }
@@ -58,9 +58,10 @@ pub struct OrganizeProposal {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SmartRenameMode {
-    Needle3AutoClean,
+    AutoClean,
     DatePrefixedClean,
     SemanticTaggedClean,
+    DateTaggedClean,
     SnakeCase,
     KebabCase,
     TitleCase,
@@ -70,12 +71,14 @@ pub enum SmartRenameMode {
 impl SmartRenameMode {
     pub fn label(&self, is_ko: bool) -> &'static str {
         match (self, is_ko) {
-            (Self::Needle3AutoClean, true) => "✨ Needle3 불필요 토큰 제거 & 표준화",
-            (Self::Needle3AutoClean, false) => "✨ Needle3 Auto Clean & Normalize",
+            (Self::AutoClean, true) => "✨ 불필요 토큰 제거 & 표준화",
+            (Self::AutoClean, false) => "✨ Auto Clean & Normalize",
             (Self::DatePrefixedClean, true) => "📅 날짜 접두어 + 클린 파일명 (YYYY-MM-DD_name)",
             (Self::DatePrefixedClean, false) => "📅 Date-Prefixed Clean (YYYY-MM-DD_name)",
-            (Self::SemanticTaggedClean, true) => "🏷 시맨틱 태그 부여 ([분류]_파일명)",
-            (Self::SemanticTaggedClean, false) => "🏷 Semantic Tag ([Tag]_name)",
+            (Self::SemanticTaggedClean, true) => "🏷 키워드 태그 부여 ([분류]_파일명)",
+            (Self::SemanticTaggedClean, false) => "🏷 Keyword Tag ([Tag]_name)",
+            (Self::DateTaggedClean, true) => "🗂 날짜 + 키워드 태그 (YYYY-MM-DD_[분류]_파일명)",
+            (Self::DateTaggedClean, false) => "🗂 Date + Keyword Tag (YYYY-MM-DD_[Tag]_name)",
             (Self::SnakeCase, true) => "🐍 스네이크 케이스 (snake_case)",
             (Self::SnakeCase, false) => "🐍 snake_case",
             (Self::KebabCase, true) => "🍢 케밥 케이스 (kebab-case)",
@@ -143,7 +146,7 @@ pub struct ConflictItemAnalysis {
 
 pub struct Needle3Engine {
     pub open_modal: bool,
-    pub active_tab: usize, // 0: Auto Organize, 1: Smart Rename, 2: Conflict Resolver, 3: AI Runtime & Model Hub
+    pub active_tab: usize, // 0: Auto Organize, 1: Batch Rename, 2: Conflict Resolver, 3: Model Downloads
     pub runtime: AiModelRuntimeManager,
     // Organize state
     pub active_organize_template_idx: usize,
@@ -171,11 +174,11 @@ impl Default for Needle3Engine {
             active_tab: 0,
             runtime: AiModelRuntimeManager::default(),
             active_organize_template_idx: 0,
-            organize_strategy: OrganizeStrategy::Needle3Semantic,
+            organize_strategy: OrganizeStrategy::TemplateRules,
             organize_proposals: Vec::new(),
             organize_undo_stack: Vec::new(),
             active_rename_template_idx: 0,
-            rename_mode: SmartRenameMode::Needle3AutoClean,
+            rename_mode: SmartRenameMode::AutoClean,
             rename_custom_prefix: String::new(),
             rename_custom_find: String::new(),
             rename_custom_replace: String::new(),
@@ -204,7 +207,7 @@ impl Needle3Engine {
                 continue;
             }
             let (subfolder, confidence, reason) =
-                if self.organize_strategy == OrganizeStrategy::Needle3Semantic {
+                if self.organize_strategy == OrganizeStrategy::TemplateRules {
                     // Template rules first; anything they do not cover falls back to the
                     // file-kind rule. No model runs here: every reason names its rule.
                     tpl.and_then(|t| template_rule_match(t, entry, is_ko))
@@ -251,9 +254,9 @@ impl Needle3Engine {
         }
         self.organize_proposals.clear();
         self.status_message = Some(if is_ko {
-            format!("✅ Needle3가 {}개 파일을 폴더별로 자동 분류했습니다.", count)
+            format!("✅ {}개 파일을 폴더별로 분류했습니다.", count)
         } else {
-            format!("✅ Needle3 organized {} files into folders.", count)
+            format!("✅ Organized {} files into folders.", count)
         });
         count
     }
@@ -352,9 +355,9 @@ impl Needle3Engine {
         }
         self.rename_proposals.clear();
         self.status_message = Some(if is_ko {
-            format!("✅ Needle3가 {}개 파일 이름을 일괄 정리했습니다.", count)
+            format!("✅ {}개 파일 이름을 일괄 정리했습니다.", count)
         } else {
-            format!("✅ Needle3 renamed {} files.", count)
+            format!("✅ Renamed {} files.", count)
         });
         count
     }
@@ -564,9 +567,9 @@ impl Needle3Engine {
         }
 
         self.status_message = Some(if is_ko {
-            format!("✅ Needle3가 {}건의 파일 이름 충돌을 처리했습니다.", resolved)
+            format!("✅ {}건의 파일 이름 충돌을 처리했습니다.", resolved)
         } else {
-            format!("✅ Needle3 resolved {} file conflicts.", resolved)
+            format!("✅ Resolved {} file conflicts.", resolved)
         });
         resolved
     }
@@ -687,7 +690,7 @@ impl Needle3Engine {
                 "✅ 현재 폴더에서 중복되거나 이름이 충돌하는 파일 쌍이 발견되지 않았습니다.".to_string()
             } else {
                 format!(
-                    "🔍 현재 폴더에서 중복/유사 충돌 후보 {}건을 발견하여 Needle3 분석을 완료했습니다.",
+                    "🔍 현재 폴더에서 중복/유사 충돌 후보 {}건을 찾아 해시·유사도 분석을 마쳤습니다.",
                     self.pending_conflicts.len()
                 )
             }
@@ -701,7 +704,7 @@ impl Needle3Engine {
         });
     }
 
-    /// Renders the Needle3 Local AI Studio Window (Auto Organize, Smart Rename, Conflict Resolver, Runtime & Model Hub)
+    /// Renders the local organize tools window (rule-based organize, rename, conflict resolver, model downloads)
     pub fn render_window(
         &mut self,
         ctx: &egui::Context,
@@ -744,7 +747,7 @@ impl Needle3Engine {
                         ui.checkbox(
                             &mut ai_cfg.local_ai_auto_conflict_check,
                             if is_ko {
-                                "복사/이동 충돌 시 자동 Needle3 분석"
+                                "복사/이동 충돌 시 자동 분석"
                             } else {
                                 "Auto-Analyze Copy/Move Conflicts"
                             },
@@ -790,9 +793,9 @@ impl Needle3Engine {
                         .selectable_label(
                             self.active_tab == 3,
                             if is_ko {
-                                "⚡ AI 런타임 & 모델 다운로드 (Model Hub)"
+                                "⚡ AI 모델 다운로드 (실행은 예정)"
                             } else {
-                                "⚡ AI Runtime & Model Hub"
+                                "⚡ AI Model Downloads (running planned)"
                             },
                         )
                         .clicked()
@@ -853,7 +856,7 @@ impl Needle3Engine {
                     "📋 Built-in Organize Templates:"
                 });
                 for (idx, tpl) in templates.iter().enumerate() {
-                    let active = self.organize_strategy == OrganizeStrategy::Needle3Semantic
+                    let active = self.organize_strategy == OrganizeStrategy::TemplateRules
                         && self.active_organize_template_idx == idx;
                     let label = if is_ko { tpl.name_ko } else { tpl.name_en };
                     if ui
@@ -862,12 +865,12 @@ impl Needle3Engine {
                         .clicked()
                     {
                         self.active_organize_template_idx = idx;
-                        self.organize_strategy = OrganizeStrategy::Needle3Semantic;
+                        self.organize_strategy = OrganizeStrategy::TemplateRules;
                         self.generate_organize_plan(current_dir, entries, is_ko);
                     }
                 }
             });
-            if self.organize_strategy == OrganizeStrategy::Needle3Semantic {
+            if self.organize_strategy == OrganizeStrategy::TemplateRules {
                 if let Some(tpl) = templates.get(self.active_organize_template_idx) {
                     ui.small(
                         egui::RichText::new(if is_ko { tpl.desc_ko } else { tpl.desc_en })
@@ -880,7 +883,7 @@ impl Needle3Engine {
         ui.horizontal_wrapped(|ui| {
             ui.label(if is_ko { "분류 전략:" } else { "Strategy:" });
             for strat in [
-                OrganizeStrategy::Needle3Semantic,
+                OrganizeStrategy::TemplateRules,
                 OrganizeStrategy::ByFileCategory,
                 OrganizeStrategy::ByModifiedYearMonth,
                 OrganizeStrategy::ByProjectPrefix,
@@ -954,7 +957,7 @@ impl Needle3Engine {
                         "Target Folder"
                     });
                     ui.strong(if is_ko { "신뢰도" } else { "Confidence" });
-                    ui.strong(if is_ko { "Needle3 판단 근거" } else { "Reasoning" });
+                    ui.strong(if is_ko { "분류 근거" } else { "Reason" });
                     ui.end_row();
 
                     for prop in &mut self.organize_proposals {
@@ -997,8 +1000,7 @@ impl Needle3Engine {
                         self.active_rename_template_idx = idx;
                         self.rename_custom_prefix = tpl.prefix.to_string();
                         self.rename_mode = if tpl.semantic_tag && tpl.prepend_date {
-                            self.rename_custom_prefix = "[Needle3]_".to_string();
-                            SmartRenameMode::DatePrefixedClean
+                            SmartRenameMode::DateTaggedClean
                         } else if tpl.semantic_tag {
                             SmartRenameMode::SemanticTaggedClean
                         } else if tpl.prepend_date {
@@ -1009,7 +1011,7 @@ impl Needle3Engine {
                                 "kebab" => SmartRenameMode::KebabCase,
                                 "title" => SmartRenameMode::TitleCase,
                                 "seq" => SmartRenameMode::SequentialNumbered,
-                                _ => SmartRenameMode::Needle3AutoClean,
+                                _ => SmartRenameMode::AutoClean,
                             }
                         };
                         self.generate_rename_plan(entries, is_ko);
@@ -1026,9 +1028,10 @@ impl Needle3Engine {
 
         ui.horizontal_wrapped(|ui| {
             for mode in [
-                SmartRenameMode::Needle3AutoClean,
+                SmartRenameMode::AutoClean,
                 SmartRenameMode::DatePrefixedClean,
                 SmartRenameMode::SemanticTaggedClean,
+                SmartRenameMode::DateTaggedClean,
                 SmartRenameMode::SnakeCase,
                 SmartRenameMode::KebabCase,
                 SmartRenameMode::TitleCase,
@@ -1074,7 +1077,7 @@ impl Needle3Engine {
                 .button(if is_ko {
                     "🔍 이름 변환 미리보기 생성"
                 } else {
-                    "🔍 Preview Smart Rename"
+                    "🔍 Preview Rename"
                 })
                 .clicked()
             {
@@ -1124,7 +1127,7 @@ impl Needle3Engine {
                     ui.strong("✔");
                     ui.strong(if is_ko { "현재 이름" } else { "Current Name" });
                     ui.strong(if is_ko {
-                        "Needle3 정리 후 이름"
+                        "정리 후 이름"
                     } else {
                         "Proposed Clean Name"
                     });
@@ -1201,9 +1204,9 @@ impl Needle3Engine {
 
         if self.pending_conflicts.is_empty() {
             ui.label(if is_ko {
-                "현재 대기 중인 파일 충돌이 없습니다. 파일 복사(F5)/이동(F6) 중 동일한 이름의 파일이 발견되면 Needle3가 해시, 이미지 지각 해시(Perceptual Hash), 텍스트 유사도, 수정 시각을 즉시 비교하여 이곳에 최적의 해결책을 제안합니다. 위 버튼으로 현재 폴더 내 중복/복사본 충돌도 즉시 검사할 수 있습니다."
+                "현재 대기 중인 파일 충돌이 없습니다. 파일 복사(F5)/이동(F6) 중 동일한 이름의 파일이 발견되면 SHA-256 해시, 이미지 지각 해시(aHash), 텍스트 단어 유사도(Jaccard), 수정 시각을 규칙으로 비교해 이곳에 처리 방법을 추천합니다. 위 버튼으로 현재 폴더 내 중복/복사본 충돌도 즉시 검사할 수 있습니다."
             } else {
-                "No pending file conflicts. When a filename collision occurs during Copy (F5) or Move (F6), Needle3 compares SHA-256, perceptual image hash, text similarity, and timestamps to recommend the optimal resolution here. You can also click the button above to scan the current folder for duplicates."
+                "No pending file conflicts. When a filename collision occurs during Copy (F5) or Move (F6), the app compares SHA-256, image average hash, text word overlap (Jaccard), and timestamps with fixed rules and recommends a resolution here. You can also click the button above to scan the current folder for duplicates."
             });
             return false;
         }
@@ -1211,21 +1214,21 @@ impl Needle3Engine {
         ui.horizontal_wrapped(|ui| {
             ui.strong(if is_ko {
                 format!(
-                    "⚠ {}건의 파일 이름 충돌이 감지되었습니다. Needle3의 분석 결과를 확인하고 처리 방법을 결정하세요:",
+                    "⚠ {}건의 파일 이름 충돌이 감지되었습니다. 분석 결과를 확인하고 처리 방법을 결정하세요:",
                     self.pending_conflicts.len()
                 )
             } else {
                 format!(
-                    "⚠ {} filename conflicts detected. Review Needle3's analysis and confirm:",
+                    "⚠ {} filename conflicts detected. Review the analysis and confirm:",
                     self.pending_conflicts.len()
                 )
             });
 
             if ui
                 .button(if is_ko {
-                    "🧠 모두 Needle3 추천값으로 설정"
+                    "✔ 모두 추천값으로 설정"
                 } else {
-                    "🧠 Set All to Needle3 Recommendation"
+                    "✔ Set All to Recommendation"
                 })
                 .clicked()
             {
@@ -1269,7 +1272,7 @@ impl Needle3Engine {
                         ui.colored_label(
                             badge_color,
                             format!(
-                                "유사도(Similarity): {:.0}% | Needle3 신뢰도: {:.0}%",
+                                "유사도(Similarity): {:.0}% | 규칙 신뢰도: {:.0}%",
                                 item.content_similarity * 100.0,
                                 item.confidence * 100.0
                             ),
@@ -1364,7 +1367,9 @@ fn classify_single_file(
     is_ko: bool,
 ) -> (String, f32, String) {
     match strategy {
-        OrganizeStrategy::ByFileCategory => {
+        // TemplateRules never reaches here with its own name: generate_organize_plan tries the
+        // template rules first and falls back to the file-kind rule below.
+        OrganizeStrategy::ByFileCategory | OrganizeStrategy::TemplateRules => {
             let folder = match entry.category {
                 FileCategory::Image => "Images",
                 FileCategory::Video => "Videos",
@@ -1420,123 +1425,6 @@ fn classify_single_file(
                     format!("Clustered by prefix token '{}'", clean_token)
                 },
             )
-        }
-        OrganizeStrategy::Needle3Semantic => {
-            let lower = entry.name.to_lowercase();
-            // Semantic keyword rules + category fusion
-            if lower.contains("screenshot")
-                || lower.contains("스크린샷")
-                || lower.contains("캡처")
-                || lower.starts_with("scr_")
-            {
-                return (
-                    "Media/Screenshots".to_string(),
-                    0.96,
-                    "Needle3 detected screenshot token + image signature".to_string(),
-                );
-            }
-            if lower.starts_with("img_")
-                || lower.starts_with("dsc_")
-                || lower.starts_with("pxl_")
-                || lower.contains("photo")
-            {
-                return (
-                    "Media/Camera_Photos".to_string(),
-                    0.95,
-                    "Needle3 detected camera naming pattern (IMG/DSC/PXL)".to_string(),
-                );
-            }
-            if lower.contains("invoice")
-                || lower.contains("receipt")
-                || lower.contains("영수증")
-                || lower.contains("세금")
-                || lower.contains("견적")
-                || lower.contains("계약")
-                || lower.contains("contract")
-            {
-                return (
-                    "Documents/Finance_Contracts".to_string(),
-                    0.94,
-                    "Needle3 semantic match: financial/contract document keywords".to_string(),
-                );
-            }
-            if lower.contains("report")
-                || lower.contains("보고서")
-                || lower.contains("기획")
-                || lower.contains("proposal")
-                || lower.contains("발표")
-            {
-                return (
-                    "Documents/Reports_Proposals".to_string(),
-                    0.92,
-                    "Needle3 semantic match: report/proposal document".to_string(),
-                );
-            }
-            if lower.contains("setup")
-                || lower.contains("installer")
-                || lower.contains("설치")
-                || entry.category == FileCategory::Executable
-            {
-                return (
-                    "Software/Installers_Binaries".to_string(),
-                    0.93,
-                    "Needle3 semantic match: executable/installer package".to_string(),
-                );
-            }
-            if lower.contains("backup")
-                || lower.contains("백업")
-                || lower.contains("archive")
-                || entry.category == FileCategory::Archive
-            {
-                return (
-                    "Archives_Backups".to_string(),
-                    0.94,
-                    "Needle3 semantic match: compressed archive or backup".to_string(),
-                );
-            }
-
-            match entry.category {
-                FileCategory::Image => (
-                    "Media/Images_Graphics".to_string(),
-                    0.90,
-                    "Needle3 visual asset classification".to_string(),
-                ),
-                FileCategory::Video => (
-                    "Media/Videos".to_string(),
-                    0.94,
-                    "Needle3 video container classification".to_string(),
-                ),
-                FileCategory::Audio => (
-                    "Media/Audio_Music".to_string(),
-                    0.94,
-                    "Needle3 audio stream classification".to_string(),
-                ),
-                FileCategory::Pdf => (
-                    "Documents/PDF_Library".to_string(),
-                    0.91,
-                    "Needle3 PDF document classification".to_string(),
-                ),
-                FileCategory::Document => (
-                    "Documents/Office_Docs".to_string(),
-                    0.91,
-                    "Needle3 office document classification".to_string(),
-                ),
-                FileCategory::Code => (
-                    "Workspace/Source_Code".to_string(),
-                    0.95,
-                    "Needle3 source code & config classification".to_string(),
-                ),
-                FileCategory::Text => (
-                    "Documents/Notes_Logs".to_string(),
-                    0.89,
-                    "Needle3 text/markdown note classification".to_string(),
-                ),
-                _ => (
-                    "Misc_Other".to_string(),
-                    0.75,
-                    "Needle3 fallback general classification".to_string(),
-                ),
-            }
         }
     }
 }
@@ -1600,7 +1488,7 @@ pub fn compute_needle3_smart_name(
     };
 
     let transformed_stem = match mode {
-        SmartRenameMode::Needle3AutoClean => base_words.join("_"),
+        SmartRenameMode::AutoClean => base_words.join("_"),
         SmartRenameMode::DatePrefixedClean => {
             let joined = base_words.join("_");
             if joined.starts_with(&date_prefix) {
@@ -1616,6 +1504,19 @@ pub fn compute_needle3_smart_name(
                 joined
             } else {
                 format!("{}_{}", tag, joined)
+            }
+        }
+        SmartRenameMode::DateTaggedClean => {
+            let tag = infer_semantic_tag(entry);
+            let joined = base_words.join("_");
+            let rest = joined
+                .strip_prefix(date_prefix.as_str())
+                .map(|r| r.trim_start_matches('_'))
+                .unwrap_or(&joined);
+            if rest.starts_with('[') {
+                format!("{}_{}", date_prefix, rest)
+            } else {
+                format!("{}_{}_{}", date_prefix, tag, rest)
             }
         }
         SmartRenameMode::SnakeCase => base_words

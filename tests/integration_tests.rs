@@ -229,7 +229,7 @@ fn test_needle3_local_ai_organize_rename_and_conflict_resolution() {
 
     // 2. Auto Folder Classification + Undo
     let entries = read_directory_entries(dir, SortSpec::default(), "", false).unwrap();
-    needle3.organize_strategy = OrganizeStrategy::Needle3Semantic;
+    needle3.organize_strategy = OrganizeStrategy::TemplateRules;
     needle3.generate_organize_plan(dir, &entries, true);
     assert_eq!(needle3.organize_proposals.len(), 3);
     let org_cnt = needle3.execute_organize_plan(true);
@@ -400,7 +400,7 @@ fn test_builtin_templates_and_rule_classification() {
     assert!(builtin_conflict_templates().len() >= 4);
     assert!(builtin_agent_prompt_templates().len() >= 6);
 
-    // 4. Test Needle3 classification across all scenario conditions + built-in templates
+    // 4. Test rule classification across all scenario conditions + built-in templates
     let f_invoice = dir.join("2026_세금계산서_invoice.pdf");
     let f_screenshot = dir.join("스크린샷_2026-10-21.png");
     let f_code = dir.join("engine_runtime.rs");
@@ -418,7 +418,7 @@ fn test_builtin_templates_and_rule_classification() {
 
     // Test every built-in organize template
     for tpl_idx in 0..builtin_organize_templates().len() {
-        needle3.organize_strategy = OrganizeStrategy::Needle3Semantic;
+        needle3.organize_strategy = OrganizeStrategy::TemplateRules;
         needle3.active_organize_template_idx = tpl_idx;
         needle3.generate_organize_plan(dir, &entries, true);
         assert_eq!(needle3.organize_proposals.len(), 6);
@@ -454,6 +454,26 @@ fn test_builtin_templates_and_rule_classification() {
         .rename_proposals
         .iter()
         .any(|p| p.proposed_name.starts_with("[Finance]_") || p.proposed_name.starts_with("[Screenshot]_")));
+
+    // The date + tag template adds a real keyword tag after the date, not a fixed marker.
+    needle3.rename_mode = SmartRenameMode::DateTaggedClean;
+    needle3.rename_custom_prefix.clear();
+    needle3.generate_rename_plan(&entries, true);
+    assert!(!needle3.rename_proposals.is_empty());
+    for p in &needle3.rename_proposals {
+        let name = &p.proposed_name;
+        let date_ok = name.len() > 12
+            && name.as_bytes()[4] == b'-'
+            && name.as_bytes()[7] == b'-'
+            && &name[10..12] == "_[";
+        assert!(date_ok, "{}", name);
+        assert!(!name.contains("Needle3"), "{}", name);
+    }
+    assert!(needle3
+        .rename_proposals
+        .iter()
+        .any(|p| p.proposed_name.contains("_[Finance]_")
+            || p.proposed_name.contains("_[Screenshot]_")));
 
     // Test folder conflict scanner and built-in conflict templates
     needle3.scan_folder_for_conflicts(&entries, true);
@@ -976,4 +996,225 @@ fn test_unparseable_config_is_backed_up_before_defaults() {
         .collect();
     assert_eq!(extra.len(), 1, "{:?}", extra);
     assert_eq!(fs::read(tmp.path().join(&extra[0])).unwrap(), broken2);
+}
+
+fn config_backups(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("config.json.") && n.ends_with(".bak"))
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn test_same_broken_config_is_backed_up_only_once() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("config.json");
+    let broken = b"{ broken";
+    fs::write(&path, broken).unwrap();
+    for _ in 0..5 {
+        let cfg = AppConfig::load_from(&path);
+        assert!(cfg.save_blocked_reason().is_none());
+    }
+    let expected = vec!["config.json.bak".to_string()];
+    assert_eq!(config_backups(tmp.path()), expected);
+    let bak = fs::read(tmp.path().join("config.json.bak")).unwrap();
+    assert_eq!(bak, broken);
+}
+
+#[test]
+fn test_config_backups_are_capped_and_first_is_kept() {
+    use ai_file_manager::config::MAX_TIMESTAMPED_CONFIG_BACKUPS;
+
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("config.json");
+    let total = MAX_TIMESTAMPED_CONFIG_BACKUPS + 4;
+    for i in 0..total {
+        fs::write(&path, format!("broken #{}", i)).unwrap();
+        let _ = AppConfig::load_from(&path);
+    }
+    let backups = config_backups(tmp.path());
+    let kept = MAX_TIMESTAMPED_CONFIG_BACKUPS + 1;
+    assert_eq!(backups.len(), kept, "{:?}", backups);
+    // The first backup is never pruned.
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("config.json.bak")).unwrap(),
+        "broken #0"
+    );
+    // The newest broken file is among the kept backups; the oldest stamped ones are gone.
+    let contents: Vec<String> = backups
+        .iter()
+        .map(|n| fs::read_to_string(tmp.path().join(n)).unwrap())
+        .collect();
+    let newest = format!("broken #{}", total - 1);
+    assert!(contents.contains(&newest), "{:?}", contents);
+    let pruned = "broken #1".to_string();
+    assert!(!contents.contains(&pruned), "{:?}", contents);
+}
+
+#[test]
+fn test_concurrent_loads_never_delete_each_others_backup() {
+    use std::sync::{Arc, Barrier};
+
+    let broken: &[u8] = b"{ broken config shared by two app instances";
+    for round in 0..300 {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        fs::write(&path, broken).unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let barrier = Arc::clone(&barrier);
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    AppConfig::load_from(&path)
+                })
+            })
+            .collect();
+        let configs: Vec<AppConfig> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+        // Loading never touches the original.
+        assert_eq!(fs::read(&path).unwrap(), broken, "round {}", round);
+        let has_backup = || {
+            config_backups(tmp.path())
+                .iter()
+                .any(|n| fs::read(tmp.path().join(n)).unwrap() == broken)
+        };
+        for cfg in &configs {
+            if cfg.save_blocked_reason().is_none() {
+                // An instance that may save must leave a full backup behind.
+                assert!(
+                    has_backup(),
+                    "round {}: {:?}",
+                    round,
+                    config_backups(tmp.path())
+                );
+                cfg.save_to(&path).unwrap();
+                assert!(has_backup(), "round {}", round);
+            } else {
+                assert!(cfg.save_to(&path).is_err(), "round {}", round);
+            }
+        }
+    }
+}
+
+#[test]
+fn test_config_is_not_overwritten_when_backup_fails() {
+    let tmp = tempdir().unwrap();
+    // `config.json` is a directory: it exists but cannot be read, so it cannot be backed up.
+    let path = tmp.path().join("config.json");
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("keep.txt"), b"user data").unwrap();
+
+    let cfg = AppConfig::load_from(&path);
+    assert!(cfg.save_blocked_reason().is_some());
+    assert!(cfg.save_to(&path).is_err());
+    assert!(path.is_dir());
+    assert_eq!(fs::read(path.join("keep.txt")).unwrap(), b"user data");
+    assert!(config_backups(tmp.path()).is_empty());
+
+    // Saving somewhere else is still allowed.
+    let other = tmp.path().join("other.json");
+    cfg.save_to(&other).unwrap();
+    assert!(other.is_file());
+
+    // The guard itself: a blocked path keeps its bytes even when it is a writable file.
+    let file = tmp.path().join("settings.json");
+    fs::write(&file, b"{ user's broken but only copy").unwrap();
+    let blocked = AppConfig {
+        save_blocked_for: Some(file.clone()),
+        ..AppConfig::default()
+    };
+    let err = blocked.save_to(&file).unwrap_err();
+    assert!(err.contains("not overwriting"), "{}", err);
+    assert_eq!(fs::read(&file).unwrap(), b"{ user's broken but only copy");
+}
+
+#[test]
+fn test_user_visible_ai_text_makes_no_inflated_claims() {
+    use ai_file_manager::ai_runtime::catalog_lightweight_models;
+    use ai_file_manager::config::{BuiltInMenuSection, ToolbarActionKind};
+
+    let mut texts: Vec<String> = Vec::new();
+    for is_ko in [true, false] {
+        for s in [
+            OrganizeStrategy::TemplateRules,
+            OrganizeStrategy::ByFileCategory,
+            OrganizeStrategy::ByModifiedYearMonth,
+            OrganizeStrategy::ByProjectPrefix,
+        ] {
+            texts.push(s.label(is_ko).to_string());
+        }
+        for m in [
+            SmartRenameMode::AutoClean,
+            SmartRenameMode::DatePrefixedClean,
+            SmartRenameMode::SemanticTaggedClean,
+            SmartRenameMode::DateTaggedClean,
+            SmartRenameMode::SnakeCase,
+            SmartRenameMode::KebabCase,
+            SmartRenameMode::TitleCase,
+            SmartRenameMode::SequentialNumbered,
+        ] {
+            texts.push(m.label(is_ko).to_string());
+        }
+        for kind in ToolbarActionKind::all() {
+            texts.push(kind.label(is_ko).to_string());
+            texts.push(kind.description(is_ko).to_string());
+        }
+        texts.push(BuiltInMenuSection::AiAgents.label(is_ko).to_string());
+        texts.push(BuiltInMenuSection::AiAgents.description(is_ko).to_string());
+    }
+    for t in builtin_organize_templates() {
+        texts.extend([t.name_ko, t.name_en, t.desc_ko, t.desc_en].map(String::from));
+    }
+    for t in builtin_rename_templates() {
+        texts.extend([t.name_ko, t.name_en, t.desc_ko, t.desc_en, t.prefix].map(String::from));
+    }
+    for t in builtin_conflict_templates() {
+        texts.extend([t.name_ko, t.name_en, t.desc_ko, t.desc_en].map(String::from));
+    }
+    for m in catalog_lightweight_models() {
+        texts.extend([m.tier_label_ko, m.tier_label_en, m.desc_ko, m.desc_en].map(String::from));
+    }
+    for lang in Language::all() {
+        let i18n = I18n::new(*lang);
+        texts.extend(
+            [
+                i18n.needle3_title(),
+                i18n.needle3_auto_organize(),
+                i18n.needle3_smart_rename(),
+                i18n.needle3_conflict_resolver(),
+            ]
+            .map(String::from),
+        );
+    }
+
+    let banned = [
+        "Needle3",
+        "신경망",
+        "Neural",
+        "neural",
+        "Int8",
+        "앙상블",
+        "Ensemble",
+        "0ms",
+        "초고속",
+        "Ultra-fast",
+        "Embedded",
+        "내장 AI",
+        "시맨틱",
+        "Semantic",
+        "의사결정",
+        "지능형",
+        "실행할 수 있는",
+    ];
+    for text in &texts {
+        for word in banned {
+            assert!(!text.contains(word), "{:?} contains {:?}", text, word);
+        }
+    }
 }

@@ -292,7 +292,7 @@ pub fn paint_vector_icon(
             painter.circle_filled(r, s * 0.16, color);
         }
         VectorIcon::AiModelHub => {
-            // Neural chip square with pins
+            // Chip square with pins
             let chip = Rect::from_center_size(center, Vec2::new(s * 0.92, s * 0.92));
             painter.rect_stroke(chip, Rounding::same(2.0), stroke);
             painter.circle_filled(center, s * 0.16, color);
