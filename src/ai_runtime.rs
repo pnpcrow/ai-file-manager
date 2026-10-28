@@ -63,8 +63,8 @@ pub fn builtin_organize_templates() -> Vec<BuiltInOrganizeTemplate> {
             id: "tpl_org_smart_standard",
             name_ko: "🧠 표준 올인원 시맨틱 분류 (기본 내장)",
             name_en: "🧠 Standard All-in-One Semantic Organize",
-            desc_ko: "파일 이름 문맥과 종류(이미지/문서/재무/코드/압축/설치파일)를 결합해 자동으로 최적의 하위 폴더로 정리합니다.",
-            desc_en: "Combines filename semantics and file signatures to classify into structured folders.",
+            desc_ko: "파일 이름 키워드와 종류(이미지/문서/재무/코드/압축/설치파일) 규칙으로 하위 폴더를 정합니다.",
+            desc_en: "Picks subfolders by filename keyword and file type rules.",
             folder_rules: vec![
                 ("Media/Screenshots", &["screenshot", "스크린샷", "캡처", "capture", "scr_"], Some(FileCategory::Image)),
                 ("Media/Camera_Photos", &["img_", "dsc_", "pxl_", "photo", "사진"], Some(FileCategory::Image)),
@@ -705,9 +705,9 @@ impl AiModelRuntimeManager {
                 },
             );
             ui.small(if is_ko {
-                "로컬 AI 실행 런타임이 아직 없습니다. 파일 분류는 규칙(확장자·이름·경로·날짜)으로 동작합니다. 아래 파일은 받아서 크기와 SHA-256만 검증합니다."
+                "로컬 AI 실행 런타임이 아직 없습니다. 파일 분류는 규칙(이름 키워드·파일 종류·확장자)으로 동작합니다. 아래 파일은 받아서 크기와 SHA-256만 검증합니다."
             } else {
-                "No local AI runtime yet. File classification uses rules (extension, name, path, date). Files below are only downloaded and checked for size and SHA-256."
+                "No local AI runtime yet. File classification uses rules (name keywords, file type, extension). Files below are only downloaded and checked for size and SHA-256."
             });
         });
 

@@ -29,7 +29,7 @@ pub enum OrganizeStrategy {
 impl OrganizeStrategy {
     pub fn label(&self, is_ko: bool) -> &'static str {
         match (self, is_ko) {
-            (Self::Needle3Semantic, true) => "🧠 Needle3 시맨틱 스마트 분류 (이름+문맥+종류)",
+            (Self::Needle3Semantic, true) => "🧠 Needle3 시맨틱 스마트 분류 (이름 키워드+종류)",
             (Self::Needle3Semantic, false) => "🧠 Needle3 Semantic Smart Classify",
             (Self::ByFileCategory, true) => "📂 파일 종류별 분류 (이미지/문서/코드/미디어)",
             (Self::ByFileCategory, false) => "📂 By File Category",
