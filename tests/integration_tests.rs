@@ -1103,6 +1103,70 @@ fn test_concurrent_loads_never_delete_each_others_backup() {
 }
 
 #[test]
+fn test_config_save_replaces_file_atomically() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("config.json");
+    fs::write(&path, b"{ \"old\": true }").unwrap();
+
+    let cfg = AppConfig {
+        language: Language::English,
+        ..AppConfig::default()
+    };
+    cfg.save_to(&path).unwrap();
+    let saved = AppConfig::load_from(&path);
+    assert_eq!(saved.language, Language::English);
+    // Only the config is left: no temporary file stays next to it.
+    let names: Vec<String> = fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["config.json".to_string()]);
+
+    // If the replace step fails, the old file is untouched and the temp file is gone.
+    // (A directory in the way makes the rename fail on every platform.)
+    let blocked = tmp.path().join("blocked.json");
+    fs::create_dir(&blocked).unwrap();
+    fs::write(blocked.join("keep.txt"), b"user data").unwrap();
+    assert!(cfg.save_to(&blocked).is_err());
+    assert_eq!(fs::read(blocked.join("keep.txt")).unwrap(), b"user data");
+    let leftovers: Vec<_> = fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "{:?}", leftovers);
+}
+
+#[test]
+fn test_config_save_keeps_read_only_file_and_symlink() {
+    let tmp = tempdir().unwrap();
+    let cfg = AppConfig::default();
+
+    // A read-only config is not replaced, as a plain write would not have replaced it.
+    let ro = tmp.path().join("ro.json");
+    fs::write(&ro, b"{ \"mine\": 1 }").unwrap();
+    let mut perms = fs::metadata(&ro).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&ro, perms).unwrap();
+    let err = cfg.save_to(&ro).unwrap_err();
+    assert!(err.contains("read-only"), "{}", err);
+    assert_eq!(fs::read(&ro).unwrap(), b"{ \"mine\": 1 }");
+
+    // A symlinked config (e.g. from a dotfiles repo) stays a link; its target is updated.
+    #[cfg(unix)]
+    {
+        let real = tmp.path().join("real.json");
+        fs::write(&real, b"{}").unwrap();
+        let link = tmp.path().join("config.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        cfg.save_to(&link).unwrap();
+        let meta = fs::symlink_metadata(&link).unwrap();
+        assert!(meta.file_type().is_symlink());
+        assert!(fs::read_to_string(&real).unwrap().contains("\"language\""));
+    }
+}
+
+#[test]
 fn test_config_is_not_overwritten_when_backup_fails() {
     let tmp = tempdir().unwrap();
     // `config.json` is a directory: it exists but cannot be read, so it cannot be backed up.

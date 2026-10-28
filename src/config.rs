@@ -935,8 +935,15 @@ impl AppConfig {
     }
 
     fn defaults_after_failed_load(path: &Path) -> Self {
+        Self::defaults_after_failed_load_with(path, Self::create_backup_file)
+    }
+
+    fn defaults_after_failed_load_with(
+        path: &Path,
+        create: impl FnMut(&Path) -> std::io::Result<std::fs::File>,
+    ) -> Self {
         let mut cfg = Self::default();
-        if Self::backup_unreadable(path).is_err() {
+        if Self::backup_unreadable(path, create).is_err() {
             cfg.save_blocked_for = Some(path.to_path_buf());
         }
         cfg
@@ -1034,7 +1041,10 @@ impl AppConfig {
     /// Several app instances may do this at once. A backup name another instance just
     /// created (`AlreadyExists`) is never removed; this instance checks again and picks
     /// the next free name. Only a file this call created and failed to fill is removed.
-    fn backup_unreadable(path: &Path) -> Result<(), String> {
+    fn backup_unreadable(
+        path: &Path,
+        mut create: impl FnMut(&Path) -> std::io::Result<std::fs::File>,
+    ) -> Result<(), String> {
         use std::io::Write;
 
         const ATTEMPTS: usize = 3;
@@ -1052,11 +1062,7 @@ impl AppConfig {
             }
 
             let dest = Self::backup_path(path);
-            let mut f = match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&dest)
-            {
+            let mut f = match create(&dest) {
                 Ok(f) => f,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     // Another instance owns `dest`; leave it alone and try again.
@@ -1082,6 +1088,14 @@ impl AppConfig {
         Err(last_err)
     }
 
+    /// Creates a backup file that must not exist yet (`create_new`).
+    fn create_backup_file(dest: &Path) -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dest)
+    }
+
     pub fn save(&self) -> Result<(), String> {
         self.save_to(&Self::config_file_path())
     }
@@ -1094,6 +1108,115 @@ impl AppConfig {
             let _ = std::fs::create_dir_all(parent);
         }
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(path, json).map_err(|e| e.to_string())
+        write_file_atomically(path, json.as_bytes())
+    }
+}
+
+/// Replaces `path` with `data` without ever leaving a partly written file there.
+///
+/// The bytes go to a temporary file in the same directory, which is flushed to disk and
+/// then renamed over `path`. If anything fails (for example a full disk), the temporary
+/// file is removed and `path` keeps its old content.
+///
+/// - A symlinked `path` is resolved first, so the link stays and its target is replaced.
+/// - A read-only `path` is not replaced (a plain write would have failed too).
+/// - On Windows `rename` replaces an existing file (`MoveFileExW` with
+///   `MOVEFILE_REPLACE_EXISTING`). It fails while another process holds the file open
+///   without delete sharing (an editor or a virus scanner), so that case is retried a
+///   few times before giving up.
+pub fn write_file_atomically(path: &Path, data: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            std::fs::canonicalize(path).map_err(|e| e.to_string())?
+        }
+        _ => path.to_path_buf(),
+    };
+    if let Ok(m) = std::fs::metadata(&target) {
+        if m.is_file() && m.permissions().readonly() {
+            return Err(format!(
+                "{} is read-only; not replacing it",
+                target.display()
+            ));
+        }
+    }
+    let dir = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&format!(".{}.", name))
+        .suffix(".tmp")
+        .tempfile_in(&dir)
+        .map_err(|e| e.to_string())?;
+    tmp.write_all(data)
+        .and_then(|_| tmp.as_file().sync_all())
+        .map_err(|e| e.to_string())?;
+
+    let attempts = if cfg!(windows) { 5 } else { 1 };
+    let mut tmp = Some(tmp);
+    for attempt in 1..=attempts {
+        let file = tmp.take().expect("temp file is kept until it is persisted");
+        match file.persist(&target) {
+            Ok(_) => {
+                sync_dir(&dir);
+                return Ok(());
+            }
+            Err(e) => {
+                let retry =
+                    attempt < attempts && e.error.kind() == std::io::ErrorKind::PermissionDenied;
+                if !retry {
+                    // Dropping `e.file` removes the temporary file.
+                    return Err(e.error.to_string());
+                }
+                tmp = Some(e.file);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
+    unreachable!("the last attempt always returns")
+}
+
+/// Makes a rename durable on Unix by syncing the directory entry. Best effort.
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exhausted_backup_retries_block_saving() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        std::fs::write(&path, b"{ broken").unwrap();
+
+        // Every backup name is taken by "another instance" at the moment it is created.
+        let mut calls = 0;
+        let taken = |_: &Path| -> std::io::Result<std::fs::File> {
+            calls += 1;
+            Err(std::io::ErrorKind::AlreadyExists.into())
+        };
+        assert!(AppConfig::backup_unreadable(&path, taken).is_err());
+        assert_eq!(calls, 3);
+
+        let taken = |_: &Path| -> std::io::Result<std::fs::File> {
+            Err(std::io::ErrorKind::AlreadyExists.into())
+        };
+        let cfg = AppConfig::defaults_after_failed_load_with(&path, taken);
+        assert_eq!(cfg.save_blocked_for.as_deref(), Some(path.as_path()));
+        assert!(cfg.save_to(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{ broken");
     }
 }
