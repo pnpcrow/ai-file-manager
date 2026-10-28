@@ -1645,6 +1645,57 @@ fn escaped_json_string_end(b: &[u8], start: usize) -> Option<usize> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_worker_that_stops_without_answering_is_reported_as_a_failure() {
+        for is_ko in [false, true] {
+            let (tx, rx) = mpsc::channel::<Result<String, AiError>>();
+            drop(tx);
+            let mut agent = LargeAiAgent {
+                job: Some(ScriptJob {
+                    rx,
+                    prompt: "p".to_string(),
+                    working_dir: PathBuf::from("."),
+                    label: "conn (m)".to_string(),
+                }),
+                ..LargeAiAgent::default()
+            };
+            agent.poll(&AiConfig::default(), is_ko);
+            assert!(!agent.is_busy());
+            assert!(agent.pending_review.is_none());
+            assert!(agent.can_retry);
+            let msg = agent.status_message.clone().unwrap_or_default();
+            assert!(msg.contains("worker stopped"), "{}", msg);
+            assert!(
+                msg.contains(if is_ko {
+                    "스크립트 생성 실패"
+                } else {
+                    "failed"
+                }),
+                "{}",
+                msg
+            );
+        }
+    }
+
+    #[test]
+    fn the_rule_template_script_is_labelled_in_the_users_language() {
+        let dir = std::env::temp_dir();
+        for (is_ko, tag) in [(true, "[규칙 템플릿] "), (false, "[Rule template] ")] {
+            let mut agent = LargeAiAgent {
+                prompt_input: "Move all PDFs into a Documents folder".to_string(),
+                ..LargeAiAgent::default()
+            };
+            agent.request_script_generation(&AiConfig::default(), &dir, &dir, &[], &[], is_ko);
+            let review = agent.pending_review.expect("rule template script");
+            assert!(
+                review.explanation.starts_with(tag),
+                "{}",
+                review.explanation
+            );
+            assert_eq!(review.provider_used, "Rule template script");
+        }
+    }
+
     const SECRET: &str = "AIzaTESTSECRET0123456789";
 
     #[test]
