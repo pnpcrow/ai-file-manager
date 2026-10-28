@@ -975,17 +975,17 @@ pub struct AiConfig {
 
     pub large_ai_enabled: bool,
     /// The script connection (`routes.script`) seen as the old single-provider fields, so
-    /// the existing call code and settings UI work unchanged. Read from version 0 files
-    /// and never written; [`Self::sync_connections_from_legacy`] copies edits back.
-    #[serde(skip_serializing)]
+    /// the existing call code and settings UI work unchanged. Read from version 0 files;
+    /// in later files they are ignored on load (the connections are the source) but
+    /// still written for one version, so going back to the previous release keeps the
+    /// provider settings. [`Self::sync_connections_from_legacy`] copies edits back.
+    /// TODO(next release): stop writing them.
     pub large_ai_provider: LargeAiProviderType,
-    #[serde(skip_serializing)]
     pub endpoint_url: String,
     /// API key of the script connection, from the key store or the environment. Never
     /// written to config.json.
     #[serde(skip_serializing)]
     pub api_key: SecretString,
-    #[serde(skip_serializing)]
     pub model_name: String,
     pub require_script_review: bool,
     pub block_outside_workspace: bool,

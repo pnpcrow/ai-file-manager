@@ -140,12 +140,18 @@ fn legacy_provider_configs_migrate_per_table() {
         assert_eq!(ai.model_name, "m-1");
         assert_eq!(cfg.language, ai_file_manager::config::Language::English);
 
-        // Written back in the new format only.
+        // Written back in the new format, plus the old provider fields (never the key)
+        // for one version, so the previous release still finds its settings.
         let text = fs::read_to_string(&path).unwrap();
-        for old in ["large_ai_provider", "endpoint_url", "model_name", "api_key"] {
-            let field = format!("\"{}\"", old);
-            assert!(!text.contains(&field), "{} still in {}", old, text);
-        }
+        assert!(!text.contains("\"api_key\""), "{}", text);
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let old_ai = &json["ai"];
+        assert_eq!(
+            old_ai["large_ai_provider"],
+            serde_json::to_value(&ai.large_ai_provider).unwrap()
+        );
+        assert_eq!(old_ai["endpoint_url"], ai.endpoint_url.as_str());
+        assert_eq!(old_ai["model_name"], "m-1");
     }
 
     // The rule template needs no connection; the script feature is off.
@@ -595,4 +601,60 @@ fn key_written_late_after_a_timeout_is_deleted_on_the_next_run() {
     assert!(!fs::read_to_string(&path)
         .unwrap()
         .contains("stale_key_in_store"));
+}
+
+#[test]
+fn previous_release_still_finds_its_provider_settings() {
+    // (provider, endpoint as the previous release wrote it, endpoint written back).
+    // Gemini and Anthropic calls never read the endpoint, in either release, so there
+    // the migrated base URL is written back instead.
+    let cases = [
+        (
+            "OpenAiApi",
+            "https://api.openai.com/v1",
+            "https://api.openai.com/v1",
+        ),
+        (
+            "LocalOllama",
+            "http://localhost:11434",
+            "http://localhost:11434",
+        ),
+        (
+            "LocalOpenAiCompatible",
+            "http://127.0.0.1:1234/v1",
+            "http://127.0.0.1:1234/v1",
+        ),
+        (
+            "GeminiApi",
+            "https://generativelanguage.googleapis.com",
+            "https://generativelanguage.googleapis.com/v1beta/openai/",
+        ),
+        (
+            "BuiltInSmartSynthesizer",
+            "http://localhost:11434",
+            "http://localhost:11434",
+        ),
+    ];
+    for (provider, endpoint, written) in cases {
+        let dir = tempdir().unwrap();
+        let path = write_v0(&dir, provider, endpoint, "m-1", KEY);
+        let store = Arc::new(MemoryKeyStore::new());
+        let mut cfg = load(&path, &store);
+        cfg.save_with_key_store(&path).unwrap();
+
+        // What the previous release reads back.
+        let json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let ai = &json["ai"];
+        assert_eq!(ai["large_ai_provider"], provider);
+        assert_eq!(ai["endpoint_url"], written, "{}", provider);
+        assert_eq!(ai["model_name"], "m-1");
+        assert_eq!(ai["local_ai_enabled"], true);
+        assert!(ai.get("api_key").is_none(), "plaintext key written back");
+
+        // And this release reads it again without change.
+        let again = load(&path, &store);
+        assert_eq!(again.ai.connections, cfg.ai.connections);
+        assert_eq!(again.ai.routes, cfg.ai.routes);
+    }
 }
