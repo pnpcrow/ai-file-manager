@@ -169,6 +169,7 @@ pub fn url_origin(base: &str) -> String {
     format!("{}://{}:{}", u.scheme(), host, port)
 }
 
+#[cfg(feature = "test-support")]
 thread_local! {
     static EXTERNAL_FOR_TESTS: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -176,7 +177,8 @@ thread_local! {
 
 /// While the returned guard lives, [`is_loopback`] treats `host` as external on the
 /// calling thread. Only for tests: it lets a test server on this computer stand in
-/// for an external one on every OS.
+/// for an external one on every OS. Built only with the `test-support` feature.
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub fn treat_as_external_for_tests(host: &str) -> ExternalForTests {
     let host = host.to_ascii_lowercase();
@@ -185,9 +187,11 @@ pub fn treat_as_external_for_tests(host: &str) -> ExternalForTests {
 }
 
 /// See [`treat_as_external_for_tests`].
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub struct ExternalForTests(String);
 
+#[cfg(feature = "test-support")]
 impl Drop for ExternalForTests {
     fn drop(&mut self) {
         EXTERNAL_FOR_TESTS.with(|h| {
@@ -210,6 +214,7 @@ pub fn is_loopback(base: &str) -> bool {
     else {
         return false;
     };
+    #[cfg(feature = "test-support")]
     if EXTERNAL_FOR_TESTS.with(|h| h.borrow().contains(&url_host(base))) {
         return false;
     }
