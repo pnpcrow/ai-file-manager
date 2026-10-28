@@ -4,7 +4,7 @@ use ai_file_manager::ai_needle3::{
 };
 use ai_file_manager::ai_runtime::{
     builtin_agent_prompt_templates, builtin_conflict_templates, builtin_organize_templates,
-    builtin_rename_templates, inspect_model_file, AiModelRuntimeManager, Needle3QuantizedModel,
+    builtin_rename_templates, AiModelRuntimeManager,
 };
 use ai_file_manager::config::{AppConfig, Language, ThemeColors};
 use ai_file_manager::fs_engine::{
@@ -390,38 +390,9 @@ fn test_material_app_icon_generation() {
 }
 
 #[test]
-fn test_embedded_needle3_runtime_and_model_packs() {
+fn test_builtin_templates_and_rule_classification() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path();
-
-    // 1. Verify embedded core Int8 model forward pass and N3M binary round-trip
-    let core_model = Needle3QuantizedModel::embedded_core_v3_2();
-    assert!(core_model.parameter_count() > 1000);
-    let n3m_bytes = core_model.to_n3m_bytes().unwrap();
-    assert_eq!(&n3m_bytes[0..4], b"N3M\x03");
-
-    let n3m_path = dir.join("needle3_test.n3m");
-    fs::write(&n3m_path, &n3m_bytes).unwrap();
-    let inspected_n3m = inspect_model_file(&n3m_path).unwrap();
-    assert!(inspected_n3m.format.starts_with("N3M"));
-    assert!(inspected_n3m.valid);
-
-    let restored = Needle3QuantizedModel::from_n3m_bytes(&n3m_bytes).unwrap();
-    assert_eq!(restored.model_id, core_model.model_id);
-    assert_eq!(restored.parameter_count(), core_model.parameter_count());
-
-    // 2. Verify GGUF binary header inspection
-    let gguf_path = dir.join("sample_tiny.gguf");
-    let mut gguf_header = Vec::new();
-    gguf_header.extend_from_slice(b"GGUF");
-    gguf_header.extend_from_slice(&3u32.to_le_bytes()); // version 3
-    gguf_header.extend_from_slice(&48u64.to_le_bytes()); // tensor_count = 48
-    gguf_header.extend_from_slice(&12u64.to_le_bytes()); // kv_count = 12
-    fs::write(&gguf_path, &gguf_header).unwrap();
-    let inspected_gguf = inspect_model_file(&gguf_path).unwrap();
-    assert_eq!(inspected_gguf.format, "GGUF v3");
-    assert_eq!(inspected_gguf.tensor_count, 48);
-    assert!(inspected_gguf.valid);
 
     // 3. Verify built-in templates cover all scenarios
     assert!(builtin_organize_templates().len() >= 5);
@@ -438,6 +409,9 @@ fn test_embedded_needle3_runtime_and_model_packs() {
     fs::write(&f_screenshot, b"png_data").unwrap();
     fs::write(&f_code, b"pub struct Engine;").unwrap();
     fs::write(&f_dup, b"%PDF-1.7 tax invoice").unwrap();
+    // Two files no template keyword matches; they go through the file-kind rule.
+    fs::write(dir.join("sample_tiny.gguf"), b"GGUF\x03\x00\x00\x00").unwrap();
+    fs::write(dir.join("weights_0001.bin"), [0u8; 16]).unwrap();
 
     let entries = read_directory_entries(dir, SortSpec::default(), "", false).unwrap();
     let mut needle3 = Needle3Engine::default();
@@ -448,7 +422,30 @@ fn test_embedded_needle3_runtime_and_model_packs() {
         needle3.active_organize_template_idx = tpl_idx;
         needle3.generate_organize_plan(dir, &entries, true);
         assert_eq!(needle3.organize_proposals.len(), 6);
+        // Every result is rule-based and says which rule matched.
+        for p in &needle3.organize_proposals {
+            assert!(p.reason.contains("규칙:"), "{}: {}", p.file_name, p.reason);
+            assert!(!p.reason.contains("신경망"), "{}", p.reason);
+        }
     }
+
+    // Standard template: keyword rule for the screenshot, extension rule for the code file.
+    needle3.active_organize_template_idx = 0;
+    needle3.generate_organize_plan(dir, &entries, true);
+    let find = |name: &str| {
+        needle3
+            .organize_proposals
+            .iter()
+            .find(|p| p.file_name == name)
+            .unwrap()
+            .clone()
+    };
+    let shot = find("스크린샷_2026-10-21.png");
+    assert_eq!(shot.target_subfolder, "Media/Screenshots");
+    assert!(shot.reason.contains("'스크린샷'"), "{}", shot.reason);
+    let code = find("engine_runtime.rs");
+    assert_eq!(code.target_subfolder, "Source_Code");
+    assert!(code.reason.contains("확장자 .rs"), "{}", code.reason);
 
     // Test SemanticTaggedClean rename mode from built-in rename templates
     needle3.rename_mode = SmartRenameMode::SemanticTaggedClean;
@@ -464,27 +461,6 @@ fn test_embedded_needle3_runtime_and_model_packs() {
     for c_idx in 0..builtin_conflict_templates().len() {
         needle3.apply_conflict_template(c_idx, true);
     }
-
-    // 5. Test downloading/activating lightweight model pack in AiModelRuntimeManager
-    let mut rt = AiModelRuntimeManager::default();
-    rt.models_dir = dir.join("models");
-    let catalog = ai_file_manager::ai_runtime::catalog_lightweight_models();
-    let pro_pack = catalog
-        .iter()
-        .find(|m| m.id == "needle3-pro-v3.5")
-        .unwrap();
-    let ctx = egui::Context::default();
-    let mut ai_cfg = AppConfig::default().ai;
-    rt.start_model_download(pro_pack, &ctx);
-    for _ in 0..50 {
-        rt.poll_download(&mut ai_cfg, true);
-        if rt.active_download.is_none() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(rt.is_model_installed(pro_pack));
-    assert_eq!(rt.active_needle3_model.model_id, "needle3-pro-v3.5");
 }
 
 #[test]
@@ -543,40 +519,41 @@ fn test_explorer_ui_and_menubar_customization() {
 }
 
 
-
-
-
 #[test]
 fn test_download_catalog_pins_and_safe_model_paths() {
     use ai_file_manager::ai_runtime::catalog_lightweight_models;
-    use ai_file_manager::model_download::{require_https, validate_file_name};
+    use ai_file_manager::model_download::{normalize_file_name, require_https, validate_file_name};
 
-    for spec in catalog_lightweight_models() {
+    let catalog = catalog_lightweight_models();
+    assert!(!catalog.is_empty());
+    for spec in &catalog {
         validate_file_name(spec.file_name).unwrap();
-        if spec.is_remote() {
-            require_https(spec.download_url).unwrap();
-            assert!(
-                !spec.download_url.contains("/resolve/main/"),
-                "{} must be pinned to a commit",
-                spec.id
-            );
-            assert!(spec.download_url.ends_with(spec.file_name));
-            assert!(spec.expected_size > 0, "{} has no pinned size", spec.id);
-            assert_eq!(spec.expected_sha256.len(), 64, "{}", spec.id);
-            assert!(spec
-                .expected_sha256
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
-        } else {
-            assert!(spec.expected_file().is_none());
-        }
+        // The UI compares catalog names with names on disk; both must already be NFC.
+        assert_eq!(
+            normalize_file_name(spec.file_name).unwrap(),
+            spec.file_name,
+            "{} file name is not normalized",
+            spec.id
+        );
+        require_https(spec.download_url).unwrap();
+        assert!(
+            !spec.download_url.contains("/resolve/main/"),
+            "{} must be pinned to a commit",
+            spec.id
+        );
+        assert!(spec.download_url.ends_with(spec.file_name));
+        assert!(spec.file_name.ends_with(".gguf"), "{}", spec.id);
+        assert_eq!(spec.format, "GGUF");
+        assert!(spec.expected_size > 0, "{} has no pinned size", spec.id);
+        assert_eq!(spec.expected_sha256.len(), 64, "{}", spec.id);
+        assert!(spec
+            .expected_sha256
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
     }
 
     let tmp = tempdir().unwrap();
-    let mut rt = AiModelRuntimeManager {
-        models_dir: tmp.path().join("models"),
-        ..Default::default()
-    };
+    let rt = AiModelRuntimeManager::new(tmp.path().join("models"));
     assert!(rt.model_file_path("../escape.gguf").is_err());
     assert!(rt.model_file_path("..\\escape.gguf").is_err());
     assert!(rt.model_file_path("C:\\escape.gguf").is_err());
@@ -588,19 +565,22 @@ fn test_download_catalog_pins_and_safe_model_paths() {
         dunce::canonicalize(&rt.models_dir).unwrap()
     );
 
-    // A remote file with the wrong size is not reported as installed, and activation
-    // re-verifies the pinned SHA-256 instead of trusting the file.
-    let catalog = catalog_lightweight_models();
+    // A file with the wrong size is not reported as downloaded.
     let smol = catalog.iter().find(|m| m.id == "smollm2-135m-q4").unwrap();
     let path = rt.model_file_path(smol.file_name).unwrap();
     fs::write(&path, b"GGUF not the real model").unwrap();
     assert!(!rt.is_model_installed(smol));
-    let mut ai_cfg = AppConfig::default().ai;
-    let err = rt
-        .activate_catalog_model(smol, &mut ai_cfg, false)
-        .unwrap_err();
-    assert!(err.contains("Size mismatch"), "{}", err);
-    assert!(rt.active_gguf_path.is_none());
+}
+
+#[test]
+fn test_default_runtime_manager_writes_nothing() {
+    let rt = AiModelRuntimeManager::default();
+    assert!(
+        rt.models_dir.is_absolute(),
+        "models dir must not depend on the working directory: {}",
+        rt.models_dir.display()
+    );
+    assert!(rt.active_download.is_none());
 }
 
 /// Downloads the real 105 MB SmolLM2 file from its pinned URL and checks size + SHA-256.
@@ -621,7 +601,7 @@ fn test_real_pinned_download_smollm2() {
     let path = download_verified(
         spec.download_url,
         &target,
-        spec.expected_file().unwrap(),
+        spec.expected_file(),
         &DownloadProgress {
             downloaded_bytes: &done,
             total_bytes: &total,
@@ -633,72 +613,134 @@ fn test_real_pinned_download_smollm2() {
     assert_eq!(fs::metadata(path).unwrap().len(), spec.expected_size);
 }
 
+fn temp_files_in(dir: &std::path::Path) -> usize {
+    fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(ai_file_manager::model_download::TEMP_PREFIX)
+        })
+        .count()
+}
+
+/// Drives the real download thread body (`run_download_job`, which `start_model_download`
+/// spawns) with a fetch function that panics halfway through writing the temp file.
 #[test]
 fn test_download_thread_panic_still_finishes_task() {
-    use ai_file_manager::ai_runtime::{DownloadFinishGuard, DownloadTaskState};
-    use std::sync::atomic::{AtomicBool, AtomicU64};
-    use std::sync::{Arc, Mutex};
+    use ai_file_manager::ai_runtime::{catalog_lightweight_models, run_download_job};
+    use ai_file_manager::model_download::write_file_via_temp;
+    use std::io::Write;
 
-    let finished = Arc::new(AtomicBool::new(false));
-    let result_msg = Arc::new(Mutex::new(None));
-    let mut rt = AiModelRuntimeManager {
-        active_download: Some(DownloadTaskState {
-            model_id: "x".to_string(),
-            file_name: "x.gguf".to_string(),
-            downloaded_bytes: Arc::new(AtomicU64::new(0)),
-            total_bytes: Arc::new(AtomicU64::new(0)),
-            cancel_flag: Arc::new(AtomicBool::new(false)),
-            finished: Arc::clone(&finished),
-            result_msg: Arc::clone(&result_msg),
-        }),
-        ..Default::default()
-    };
-    let (f, r) = (Arc::clone(&finished), Arc::clone(&result_msg));
+    let tmp = tempdir().unwrap();
+    let mut rt = AiModelRuntimeManager::new(tmp.path().join("models"));
+    let catalog = catalog_lightweight_models();
+    let spec = &catalog[0];
+    let target = rt.model_file_path(spec.file_name).unwrap();
+    let job = rt.begin_download(spec, target.clone(), None);
+    let finished = std::sync::Arc::clone(&rt.active_download.as_ref().unwrap().finished);
+
     let joined = std::thread::spawn(move || {
-        let _guard = DownloadFinishGuard {
-            finished: f,
-            result_msg: r,
-            on_finish: None,
-        };
-        panic!("simulated crash in the download thread");
+        run_download_job(job, |_url, target, _expected, progress| {
+            write_file_via_temp(target, |f| {
+                f.write_all(b"partial model bytes").unwrap();
+                (progress.on_chunk)();
+                panic!("simulated crash in the download thread");
+            })
+        })
     })
     .join();
     assert!(joined.is_err());
     assert!(finished.load(std::sync::atomic::Ordering::Acquire));
 
-    let mut ai_cfg = AppConfig::default().ai;
-    rt.poll_download(&mut ai_cfg, false);
+    rt.poll_download(false);
     assert!(rt.active_download.is_none(), "UI must not stay stuck");
     let banner = rt.status_banner.clone().unwrap_or_default();
     assert!(banner.contains("crashed"), "{}", banner);
+    assert!(!target.exists());
+    assert_eq!(temp_files_in(&rt.models_dir), 0, "temp file left behind");
+}
+
+#[test]
+fn test_download_job_success_reports_verified_without_activation() {
+    use ai_file_manager::ai_runtime::{catalog_lightweight_models, run_download_job};
+    use ai_file_manager::model_download::write_bytes_via_temp;
+
+    let tmp = tempdir().unwrap();
+    let mut rt = AiModelRuntimeManager::new(tmp.path().join("models"));
+    let catalog = catalog_lightweight_models();
+    let spec = &catalog[0];
+    let target = rt.model_file_path(spec.file_name).unwrap();
+    let job = rt.begin_download(spec, target.clone(), None);
+    std::thread::spawn(move || {
+        run_download_job(job, |_url, target, _expected, _progress| {
+            write_bytes_via_temp(target, b"GGUF\x03\x00\x00\x00")
+        })
+    })
+    .join()
+    .unwrap();
+    rt.poll_download(true);
+    assert!(rt.active_download.is_none());
+    let banner = rt.status_banner.clone().unwrap_or_default();
+    assert!(banner.contains("검증 완료"), "{}", banner);
+    assert!(target.exists());
+}
+
+#[test]
+fn test_stale_temp_cleanup_skips_while_downloading() {
+    use ai_file_manager::ai_runtime::catalog_lightweight_models;
+    use ai_file_manager::model_download::{TEMP_PREFIX, TEMP_SUFFIX};
+
+    let tmp = tempdir().unwrap();
+    let models = tmp.path().join("models");
+    fs::create_dir_all(&models).unwrap();
+    let stale = models.join(format!("{}crash{}", TEMP_PREFIX, TEMP_SUFFIX));
+    fs::write(&stale, b"left by a crash").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&stale)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+        .unwrap();
+
+    let mut rt = AiModelRuntimeManager::new(models.clone());
+    let catalog = catalog_lightweight_models();
+    let job = rt.begin_download(&catalog[0], models.join(catalog[0].file_name), None);
+    assert_eq!(rt.cleanup_stale_downloads(), 0, "a download is in progress");
+    assert!(stale.exists());
+
+    drop(job);
+    rt.active_download = None;
+    assert_eq!(rt.cleanup_stale_downloads(), 1);
+    assert!(!stale.exists());
 }
 
 #[test]
 fn test_is_model_installed_does_not_touch_disk_layout() {
     let tmp = tempdir().unwrap();
     let models = tmp.path().join("not-created-yet");
-    let rt = AiModelRuntimeManager {
-        models_dir: models.clone(),
-        ..Default::default()
-    };
+    let rt = AiModelRuntimeManager::new(models.clone());
     let catalog = ai_file_manager::ai_runtime::catalog_lightweight_models();
     for spec in &catalog {
-        if !spec.is_builtin_embedded {
-            assert!(!rt.is_model_installed(spec));
-        }
+        assert!(!rt.is_model_installed(spec));
     }
     assert!(
         !models.exists(),
         "a per-frame check must not create directories"
     );
 
-    // Results are cached until invalidated.
-    let pro = catalog.iter().find(|m| m.id == "needle3-pro-v3.5").unwrap();
+    // Results are cached until invalidated. A sparse file of the pinned size counts as
+    // downloaded (the SHA-256 is checked while downloading).
+    let smol = catalog.iter().find(|m| m.id == "smollm2-135m-q4").unwrap();
     fs::create_dir_all(&models).unwrap();
-    fs::write(models.join(pro.file_name), vec![1u8; 128]).unwrap();
-    assert!(!rt.is_model_installed(pro), "cached answer expected");
+    fs::File::create(models.join(smol.file_name))
+        .unwrap()
+        .set_len(smol.expected_size)
+        .unwrap();
+    assert!(!rt.is_model_installed(smol), "cached answer expected");
     rt.invalidate_install_cache();
-    assert!(rt.is_model_installed(pro));
+    assert!(rt.is_model_installed(smol));
 }
 
 #[cfg(unix)]
@@ -707,21 +749,23 @@ fn test_symlinked_model_file_is_not_installed() {
     let tmp = tempdir().unwrap();
     let models = tmp.path().join("models");
     fs::create_dir_all(&models).unwrap();
-    let outside = tmp.path().join("outside.n3m");
-    fs::write(&outside, vec![1u8; 128]).unwrap();
     let catalog = ai_file_manager::ai_runtime::catalog_lightweight_models();
-    let pro = catalog.iter().find(|m| m.id == "needle3-pro-v3.5").unwrap();
-    std::os::unix::fs::symlink(&outside, models.join(pro.file_name)).unwrap();
-    let rt = AiModelRuntimeManager {
-        models_dir: models,
-        ..Default::default()
-    };
-    assert!(!rt.is_model_installed(pro));
+    let smol = catalog.iter().find(|m| m.id == "smollm2-135m-q4").unwrap();
+    let outside = tmp.path().join("outside.gguf");
+    fs::File::create(&outside)
+        .unwrap()
+        .set_len(smol.expected_size)
+        .unwrap();
+    std::os::unix::fs::symlink(&outside, models.join(smol.file_name)).unwrap();
+    let rt = AiModelRuntimeManager::new(models);
+    assert!(!rt.is_model_installed(smol));
 }
 
 #[cfg(unix)]
 #[test]
-fn test_builtin_pack_install_replaces_preplanted_hardlink() {
+fn test_download_job_replaces_preplanted_hardlink() {
+    use ai_file_manager::ai_runtime::run_download_job;
+    use ai_file_manager::model_download::write_bytes_via_temp;
     use std::os::unix::fs::MetadataExt;
 
     let tmp = tempdir().unwrap();
@@ -730,39 +774,114 @@ fn test_builtin_pack_install_replaces_preplanted_hardlink() {
     let victim = tmp.path().join("victim.txt");
     fs::write(&victim, b"do not touch").unwrap();
     let catalog = ai_file_manager::ai_runtime::catalog_lightweight_models();
-    let pro = catalog.iter().find(|m| m.id == "needle3-pro-v3.5").unwrap();
-    let target = models.join(pro.file_name);
+    let spec = &catalog[0];
+    let target = models.join(spec.file_name);
     fs::hard_link(&victim, &target).unwrap();
-    fs::hard_link(&victim, models.join(format!("{}.part", pro.file_name))).unwrap();
 
-    let mut rt = AiModelRuntimeManager {
-        models_dir: models.clone(),
-        ..Default::default()
-    };
-    let ctx = egui::Context::default();
-    let mut ai_cfg = AppConfig::default().ai;
-    rt.start_model_download(pro, &ctx);
-    for _ in 0..100 {
-        rt.poll_download(&mut ai_cfg, false);
-        if rt.active_download.is_none() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    let mut rt = AiModelRuntimeManager::new(models.clone());
+    let path = rt.model_file_path(spec.file_name).unwrap();
+    let job = rt.begin_download(spec, path, None);
+    std::thread::spawn(move || {
+        run_download_job(job, |_url, target, _expected, _progress| {
+            write_bytes_via_temp(target, b"GGUF new model")
+        })
+    })
+    .join()
+    .unwrap();
+    rt.poll_download(false);
     assert!(rt.active_download.is_none());
     assert_eq!(fs::read(&victim).unwrap(), b"do not touch");
     let meta = fs::symlink_metadata(&target).unwrap();
     assert!(meta.file_type().is_file());
     assert_eq!(meta.nlink(), 1);
-    assert!(rt.is_model_installed(pro));
-    let leftovers = fs::read_dir(&models)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .starts_with(ai_file_manager::model_download::TEMP_PREFIX)
-        })
-        .count();
-    assert_eq!(leftovers, 0);
+    assert_eq!(fs::read(&target).unwrap(), b"GGUF new model");
+    assert_eq!(temp_files_in(&models), 0);
+}
+
+#[test]
+fn test_legacy_config_with_needle3_fields_loads_and_keeps_settings() {
+    use ai_file_manager::config::LargeAiProviderType;
+
+    let mut cfg = AppConfig::default();
+    cfg.language = Language::English;
+    cfg.layout.show_button_labels = !cfg.layout.show_button_labels;
+    let show_labels = cfg.layout.show_button_labels;
+    cfg.theme.name = "Legacy Custom Theme".to_string();
+    cfg.theme.bg_primary = [1, 2, 3];
+    let mut value = serde_json::to_value(&cfg).unwrap();
+    // `ai` exactly as written by the previous release, minus `temperature` (older file).
+    value["ai"] = serde_json::json!({
+        "needle3_enabled": false,
+        "needle3_mode": "HybridEnsemble",
+        "needle3_weights_path": "models/needle3-mini-q4.onnx",
+        "needle3_confidence_threshold": 0.8,
+        "needle3_auto_conflict_check": false,
+        "large_ai_enabled": true,
+        "large_ai_provider": "LocalOllama",
+        "endpoint_url": "http://localhost:11434",
+        "api_key": "",
+        "model_name": "qwen2.5-coder:7b",
+        "require_script_review": true,
+        "block_outside_workspace": false
+    });
+    let json = serde_json::to_string_pretty(&value).unwrap();
+
+    let restored: AppConfig = serde_json::from_str(&json).expect("legacy config must load");
+    assert_eq!(restored.language, Language::English);
+    assert_eq!(restored.layout.show_button_labels, show_labels);
+    assert_eq!(restored.theme.name, "Legacy Custom Theme");
+    assert_eq!(restored.theme.bg_primary, [1, 2, 3]);
+    assert!(!restored.ai.local_ai_enabled);
+    assert!((restored.ai.local_ai_confidence_threshold - 0.8).abs() < f32::EPSILON);
+    assert!(!restored.ai.local_ai_auto_conflict_check);
+    assert_eq!(
+        restored.ai.large_ai_provider,
+        LargeAiProviderType::LocalOllama
+    );
+    assert!(!restored.ai.block_outside_workspace);
+    assert!((restored.ai.temperature - AppConfig::default().ai.temperature).abs() < f32::EPSILON);
+
+    // Saved again, only the new names remain.
+    let saved = serde_json::to_string(&restored).unwrap();
+    assert!(!saved.contains("needle3"), "{}", saved);
+    assert!(saved.contains("local_ai_enabled"));
+}
+
+#[test]
+fn test_external_ai_failure_does_not_fall_back_to_rule_template() {
+    use ai_file_manager::config::LargeAiProviderType;
+
+    let tmp = tempdir().unwrap();
+    let mut ai_cfg = AppConfig::default().ai;
+    // Nothing listens on the discard port, so the request fails fast.
+    ai_cfg.endpoint_url = "http://127.0.0.1:9".to_string();
+    for provider in [
+        LargeAiProviderType::LocalOllama,
+        LargeAiProviderType::LocalOpenAiCompatible,
+    ] {
+        ai_cfg.large_ai_provider = provider.clone();
+        let mut agent = LargeAiAgent {
+            prompt_input: "Move all PDFs into a Documents folder".to_string(),
+            ..Default::default()
+        };
+        agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], false);
+        assert!(
+            agent.pending_review.is_none(),
+            "{:?} must not produce a script on failure",
+            provider
+        );
+        let msg = agent.status_message.clone().unwrap_or_default();
+        assert!(msg.contains("failed"), "{:?}: {}", provider, msg);
+    }
+
+    // The rule template script runs only when explicitly selected, and says so.
+    ai_cfg.large_ai_provider = LargeAiProviderType::BuiltInSmartSynthesizer;
+    let mut agent = LargeAiAgent {
+        prompt_input: "Move all PDFs into a Documents folder".to_string(),
+        ..Default::default()
+    };
+    agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], true);
+    let review = agent.pending_review.expect("rule template script expected");
+    assert_eq!(review.provider_used, "Rule template script");
+    assert!(review.explanation.starts_with("[규칙 템플릿]"));
 }

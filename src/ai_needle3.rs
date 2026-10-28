@@ -1,6 +1,6 @@
 use crate::ai_runtime::{
     builtin_conflict_templates, builtin_organize_templates, builtin_rename_templates,
-    AiModelRuntimeManager,
+    AiModelRuntimeManager, BuiltInOrganizeTemplate,
 };
 use crate::config::AiConfig;
 use crate::fs_engine::{
@@ -190,7 +190,7 @@ impl Default for Needle3Engine {
 
 impl Needle3Engine {
     // ------------------------------------------------------------------------
-    // Feature 1: Auto Folder Classification (with Built-in Templates + Neural Runtime)
+    // Feature 1: Auto Folder Classification (built-in template rules + file-kind rules)
     // ------------------------------------------------------------------------
     pub fn generate_organize_plan(&mut self, dir: &Path, entries: &[FileEntry], is_ko: bool) {
         self.organize_proposals.clear();
@@ -205,45 +205,12 @@ impl Needle3Engine {
             }
             let (subfolder, confidence, reason) =
                 if self.organize_strategy == OrganizeStrategy::Needle3Semantic {
-                    let lower = entry.name.to_lowercase();
-                    let mut matched_from_tpl = None;
-                    if let Some(t) = tpl {
-                        for (folder, keywords, cat_filter) in &t.folder_rules {
-                            let kw_hit = keywords.iter().any(|k| lower.contains(k));
-                            let cat_hit = cat_filter.map(|c| c == entry.category).unwrap_or(false);
-                            if kw_hit || (cat_hit && t.id != "tpl_org_smart_standard") {
-                                matched_from_tpl = Some((
-                                    (*folder).to_string(),
-                                    0.96_f32,
-                                    format!(
-                                        "[{}] {}",
-                                        if is_ko { t.name_ko } else { t.name_en },
-                                        if is_ko {
-                                            "내장 템플릿 규칙 + 신경망 검증 일치"
-                                        } else {
-                                            "Built-in template rule + neural verification match"
-                                        }
-                                    ),
-                                ));
-                                break;
-                            }
-                        }
-                    }
-                    if let Some(res) = matched_from_tpl {
-                        // Still update runtime telemetry counter
-                        let _ = self.runtime.classify_file_with_runtime(
-                            &entry.name,
-                            entry.category,
-                            entry.size,
-                        );
-                        res
-                    } else {
-                        self.runtime.classify_file_with_runtime(
-                            &entry.name,
-                            entry.category,
-                            entry.size,
-                        )
-                    }
+                    // Template rules first; anything they do not cover falls back to the
+                    // file-kind rule. No model runs here: every reason names its rule.
+                    tpl.and_then(|t| template_rule_match(t, entry, is_ko))
+                        .unwrap_or_else(|| {
+                            classify_single_file(entry, OrganizeStrategy::ByFileCategory, is_ko)
+                        })
                 } else {
                     classify_single_file(entry, self.organize_strategy, is_ko)
                 };
@@ -760,24 +727,22 @@ impl Needle3Engine {
             .resizable(true)
             .default_size([880.0, 640.0])
             .show(ctx, |ui| {
-                // Model status header with live embedded runtime metrics
+                // Status header: classification is rule-based, no model is running.
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.colored_label(
-                            egui::Color32::from_rgb(52, 211, 153),
-                            format!(
-                                "● {} ({} params, Int8) | ⏱ {} µs | 🔢 {}",
-                                self.runtime.active_needle3_model.model_id,
-                                self.runtime.active_needle3_model.parameter_count(),
-                                self.runtime.last_latency_micros,
-                                self.runtime.total_inferences
-                            ),
+                            egui::Color32::from_rgb(250, 204, 21),
+                            if is_ko {
+                                "● 규칙 기반 분류 (설치된 모델 없음)"
+                            } else {
+                                "● Rule-based classification (no model installed)"
+                            },
                         );
                         ui.separator();
                         ui.label(format!("📂 {}", current_dir.display()));
                         ui.separator();
                         ui.checkbox(
-                            &mut ai_cfg.needle3_auto_conflict_check,
+                            &mut ai_cfg.local_ai_auto_conflict_check,
                             if is_ko {
                                 "복사/이동 충돌 시 자동 Needle3 분석"
                             } else {
@@ -859,7 +824,7 @@ impl Needle3Engine {
                         }
                     }
                     3 => {
-                        self.runtime.render_runtime_and_hub_ui(ui, ctx, ai_cfg, is_ko);
+                        self.runtime.render_runtime_and_hub_ui(ui, ctx, is_ko);
                     }
                     _ => {}
                 }
@@ -1356,6 +1321,43 @@ impl Needle3Engine {
 // NEEDLE3 INTERNAL SCORING & FEATURE FUNCTIONS
 // ============================================================================
 
+/// Applies one organize template's rules to `entry`: the first folder whose name keywords
+/// match (or, except for the standard template, whose file kind matches). The reason names
+/// the keyword or kind that matched.
+fn template_rule_match(
+    t: &BuiltInOrganizeTemplate,
+    entry: &FileEntry,
+    is_ko: bool,
+) -> Option<(String, f32, String)> {
+    let lower = entry.name.to_lowercase();
+    let tpl_name = if is_ko { t.name_ko } else { t.name_en };
+    for (folder, keywords, cat_filter) in &t.folder_rules {
+        let reason = if let Some(k) = keywords.iter().find(|k| lower.contains(*k)) {
+            if is_ko {
+                format!("[{}] 규칙: 이름에 '{}' 포함 → {}", tpl_name, k, folder)
+            } else {
+                format!("[{}] Rule: name contains '{}' → {}", tpl_name, k, folder)
+            }
+        } else if t.id != "tpl_org_smart_standard" && *cat_filter == Some(entry.category) {
+            if is_ko {
+                format!(
+                    "[{}] 규칙: 파일 종류 {:?} → {}",
+                    tpl_name, entry.category, folder
+                )
+            } else {
+                format!(
+                    "[{}] Rule: file kind {:?} → {}",
+                    tpl_name, entry.category, folder
+                )
+            }
+        } else {
+            continue;
+        };
+        return Some(((*folder).to_string(), 0.96, reason));
+    }
+    None
+}
+
 fn classify_single_file(
     entry: &FileEntry,
     strategy: OrganizeStrategy,
@@ -1375,15 +1377,13 @@ fn classify_single_file(
                 FileCategory::Executable => "Executables",
                 _ => "Misc_Files",
             };
-            (
-                folder.to_string(),
-                0.98,
-                if is_ko {
-                    format!("확장자(.{}) 및 파일 시그니처 기반 분류", entry.extension)
-                } else {
-                    format!("Classified by file extension (.{})", entry.extension)
-                },
-            )
+            let reason = match (entry.extension.is_empty(), is_ko) {
+                (false, true) => format!("규칙: 확장자 .{} → {}", entry.extension, folder),
+                (false, false) => format!("Rule: extension .{} → {}", entry.extension, folder),
+                (true, true) => format!("규칙: 확장자 없음 → {}", folder),
+                (true, false) => format!("Rule: no extension → {}", folder),
+            };
+            (folder.to_string(), 0.98, reason)
         }
         OrganizeStrategy::ByModifiedYearMonth => {
             let folder = if entry.modified_str.len() >= 7 {

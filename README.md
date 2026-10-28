@@ -26,11 +26,11 @@
 
 ### 3. 2단계 하이브리드 AI 에이전트 아키텍처
 #### Tier 1: 내장 경량 `Needle3` 뉴럴 의사결정 엔진 ([`src/ai_runtime.rs`](src/ai_runtime.rs), [`src/ai_needle3.rs`](src/ai_needle3.rs))
-외부 서버나 인터넷 연결 없이 앱 바이너리에 직접 내장된 `Int8` 양자화 다층 퍼셉트론(`Needle3QuantizedModel`, `.n3m`) 및 로컬 `.gguf` 런타임을 통해 즉각적인 파일 판단을 수행합니다.
+현재 내장 AI 모델은 없습니다. 파일 분류는 템플릿 규칙(이름 키워드·파일 종류)과 확장자 규칙으로 동작하며, 결과마다 어떤 규칙이 맞았는지 표시합니다.
 - **자동 폴더 분류 (Auto Folder Classification)**: 의미론적 분류, 용도별 분류, 촬영/수정 연-월 분류, 프로젝트 아키텍처 정리, 다운로드 폴더 클린업 등 **5종의 내장 템플릿** 제공 및 실행 취소(Undo) 지원
 - **스마트 일괄 이름 정리 (Smart Batch Rename)**: 접두어 `[카테고리]_날짜_클린이름` 태깅, `snake_case`, `kebab-case`, 날짜 접두어, 일련번호 부여 등 **6종의 내장 템플릿** 제공 및 실행 취소 지원
 - **빠른 파일 충돌 해결 (Fast Conflict Resolver)**: SHA-256 해시, 파일 크기, 수정 시각, 이미지 지각 해시(Perceptual Hash) 유사도를 분석하여 동일/유사 파일 여부를 즉시 판별하고 **4종의 충돌 해결 정책 템플릿**을 제공합니다.
-- **AI 런타임 & 모델 다운로드 허브**: 내장 모델을 `.n3m` 파일로 내보내거나 경량 모델 팩(`Needle3 Core Int8`, `Needle3 Pro Semantic`, `Qwen2.5-0.5B-Instruct GGUF`, `SmolLM2-360M-Instruct GGUF`)을 언제든 다운로드·검증·핫스왑할 수 있습니다.
+- **모델 다운로드 허브**: 커밋 고정 URL의 경량 GGUF 모델 파일(SmolLM2-135M, Qwen2.5-Coder-0.5B, Llama-3.2-1B)을 받아 크기와 SHA-256을 검증합니다. 받은 모델을 실행하는 로컬 런타임은 아직 없습니다(설치된 모델 없음 상태).
 
 #### Tier 2: 대형 AI 에이전트 & 보안 스크립트 검토 게이트 ([`src/ai_agent.rs`](src/ai_agent.rs))
 - **로컬 LLM & 클라우드 API 연동**: Ollama, LM Studio, `llama.cpp` 등 로컬 서버와 OpenAI, Anthropic Claude, Google Gemini API 및 내장 오프라인 스크립트 생성기를 선택적으로 사용할 수 있습니다.

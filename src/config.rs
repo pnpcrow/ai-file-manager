@@ -338,8 +338,8 @@ impl ToolbarActionKind {
             (Self::AiRename, false) => "Batch clean and standardize filenames using Needle3 AI",
             (Self::AiConflict, true) => "중복/충돌 파일을 분석하고 템플릿 정책으로 해결합니다",
             (Self::AiConflict, false) => "Scan and resolve duplicate or colliding files with Needle3",
-            (Self::AiModelHub, true) => "내장 AI 런타임 상태 확인 및 경량 모델(.n3m/.gguf)을 다운로드·적용합니다",
-            (Self::AiModelHub, false) => "Manage embedded AI runtime and download lightweight models",
+            (Self::AiModelHub, true) => "경량 모델(.gguf) 파일을 받아 크기·SHA-256을 검증합니다",
+            (Self::AiModelHub, false) => "Download .gguf model files and verify size and SHA-256",
             (Self::AiSidebarToggle, true) => "대형 AI 프롬프트 입력 및 보안 스크립트 검토 패널을 여닫습니다",
             (Self::AiSidebarToggle, false) => "Toggle Large AI prompt & script security review sidebar",
             (Self::OpenTerminal, true) => "현재 디렉토리 경로에서 즉시 내장 터미널(TTY)을 엽니다",
@@ -738,26 +738,17 @@ impl Default for LargeAiProviderType {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Needle3Mode {
-    EmbeddedFastModel,
-    LocalWeightsFile,
-    HybridEnsemble,
-}
-
-impl Default for Needle3Mode {
-    fn default() -> Self {
-        Self::EmbeddedFastModel
-    }
-}
-
+/// AI settings. `#[serde(default)]` keeps the rest of `config.json` loadable when fields are
+/// added or missing; removed fields (`needle3_mode`, `needle3_weights_path`) are ignored.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AiConfig {
-    pub needle3_enabled: bool,
-    pub needle3_mode: Needle3Mode,
-    pub needle3_weights_path: String,
-    pub needle3_confidence_threshold: f32,
-    pub needle3_auto_conflict_check: bool,
+    #[serde(alias = "needle3_enabled")]
+    pub local_ai_enabled: bool,
+    #[serde(alias = "needle3_confidence_threshold")]
+    pub local_ai_confidence_threshold: f32,
+    #[serde(alias = "needle3_auto_conflict_check")]
+    pub local_ai_auto_conflict_check: bool,
 
     pub large_ai_enabled: bool,
     pub large_ai_provider: LargeAiProviderType,
@@ -772,11 +763,9 @@ pub struct AiConfig {
 impl Default for AiConfig {
     fn default() -> Self {
         Self {
-            needle3_enabled: true,
-            needle3_mode: Needle3Mode::EmbeddedFastModel,
-            needle3_weights_path: "models/needle3-mini-q4.onnx".to_string(),
-            needle3_confidence_threshold: 0.65,
-            needle3_auto_conflict_check: true,
+            local_ai_enabled: true,
+            local_ai_confidence_threshold: 0.65,
+            local_ai_auto_conflict_check: true,
             large_ai_enabled: true,
             large_ai_provider: LargeAiProviderType::BuiltInSmartSynthesizer,
             endpoint_url: "http://localhost:11434".to_string(),

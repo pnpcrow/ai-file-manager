@@ -116,7 +116,9 @@ impl LargeAiAgent {
             return;
         }
 
-        let (provider_label, explanation, script_code) = match ai_cfg.large_ai_provider {
+        // External providers never fall back to the rule template script: a failure is
+        // reported as an error and nothing is queued for review.
+        let generated = match ai_cfg.large_ai_provider {
             LargeAiProviderType::BuiltInSmartSynthesizer => {
                 let (exp, code) = synthesize_local_agent_script(
                     &prompt,
@@ -126,85 +128,47 @@ impl LargeAiAgent {
                     entries,
                     is_ko,
                 );
-                ("Built-in Smart Agent Synthesizer".to_string(), exp, code)
+                let tag = if is_ko {
+                    "[규칙 템플릿]"
+                } else {
+                    "[Rule template]"
+                };
+                Ok((
+                    "Rule template script".to_string(),
+                    format!("{} {}", tag, exp),
+                    code,
+                ))
             }
             LargeAiProviderType::LocalOllama => {
-                match call_ollama_api(ai_cfg, &prompt, active_dir, target_dir, selected_paths) {
-                    Ok((exp, code)) => (format!("Ollama ({})", ai_cfg.model_name), exp, code),
-                    Err(err) => {
-                        let (exp, code) = synthesize_local_agent_script(
-                            &prompt,
-                            active_dir,
-                            target_dir,
-                            selected_paths,
-                            entries,
-                            is_ko,
-                        );
-                        (
-                            format!("Ollama Fallback ({})", err),
-                            format!("{}\n(Local synthesizer used as fallback)", exp),
-                            code,
-                        )
-                    }
-                }
+                call_ollama_api(ai_cfg, &prompt, active_dir, target_dir, selected_paths)
+                    .map(|(exp, code)| (format!("Ollama ({})", ai_cfg.model_name), exp, code))
             }
             LargeAiProviderType::LocalOpenAiCompatible | LargeAiProviderType::OpenAiApi => {
-                match call_openai_compatible_api(
-                    ai_cfg,
-                    &prompt,
-                    active_dir,
-                    target_dir,
-                    selected_paths,
-                ) {
-                    Ok((exp, code)) => (format!("OpenAI API ({})", ai_cfg.model_name), exp, code),
-                    Err(err) => {
-                        let (exp, code) = synthesize_local_agent_script(
-                            &prompt,
-                            active_dir,
-                            target_dir,
-                            selected_paths,
-                            entries,
-                            is_ko,
-                        );
-                        (
-                            format!("API Fallback ({})", err),
-                            format!("{}\n(Local synthesizer used as fallback)", exp),
-                            code,
-                        )
-                    }
-                }
+                call_openai_compatible_api(ai_cfg, &prompt, active_dir, target_dir, selected_paths)
+                    .map(|(exp, code)| (format!("OpenAI API ({})", ai_cfg.model_name), exp, code))
             }
             LargeAiProviderType::AnthropicApi => {
-                match call_anthropic_api(ai_cfg, &prompt, active_dir, target_dir, selected_paths) {
-                    Ok((exp, code)) => (format!("Anthropic ({})", ai_cfg.model_name), exp, code),
-                    Err(err) => {
-                        let (exp, code) = synthesize_local_agent_script(
-                            &prompt,
-                            active_dir,
-                            target_dir,
-                            selected_paths,
-                            entries,
-                            is_ko,
-                        );
-                        (format!("Claude Fallback ({})", err), exp, code)
-                    }
-                }
+                call_anthropic_api(ai_cfg, &prompt, active_dir, target_dir, selected_paths)
+                    .map(|(exp, code)| (format!("Anthropic ({})", ai_cfg.model_name), exp, code))
             }
             LargeAiProviderType::GeminiApi => {
-                match call_gemini_api(ai_cfg, &prompt, active_dir, target_dir, selected_paths) {
-                    Ok((exp, code)) => (format!("Gemini ({})", ai_cfg.model_name), exp, code),
-                    Err(err) => {
-                        let (exp, code) = synthesize_local_agent_script(
-                            &prompt,
-                            active_dir,
-                            target_dir,
-                            selected_paths,
-                            entries,
-                            is_ko,
-                        );
-                        (format!("Gemini Fallback ({})", err), exp, code)
-                    }
-                }
+                call_gemini_api(ai_cfg, &prompt, active_dir, target_dir, selected_paths)
+                    .map(|(exp, code)| (format!("Gemini ({})", ai_cfg.model_name), exp, code))
+            }
+        };
+        let (provider_label, explanation, script_code) = match generated {
+            Ok(v) => v,
+            Err(err) => {
+                self.pending_review = None;
+                self.status_message = Some(if is_ko {
+                    format!("❌ 스크립트 생성 실패 (외부 AI 연결): {}", err)
+                } else {
+                    format!(
+                        "❌ Script generation failed (external AI connection): {}",
+                        err
+                    )
+                });
+                return;
             }
         };
 
@@ -351,9 +315,9 @@ impl LargeAiAgent {
                             &mut ai_cfg.large_ai_provider,
                             LargeAiProviderType::BuiltInSmartSynthesizer,
                             if is_ko {
-                                "내장 스마트 스크립트 합성기 (오프라인 즉시 사용)"
+                                "규칙 템플릿 스크립트"
                             } else {
-                                "Built-in Smart Script Synthesizer (Offline)"
+                                "Rule template script"
                             },
                         );
                         ui.selectable_value(
