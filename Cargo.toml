@@ -2,6 +2,7 @@
 name = "ai-file-manager"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.88"
 description = "Dual-Pane Commander File Manager with Built-in TTY, Quick Look Preview, Image Quick Editor, rule-based file organizing, and an external AI connection with a Script Security Gate"
 authors = ["AI File Manager Team"]
 

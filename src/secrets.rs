@@ -121,9 +121,9 @@ impl egui::TextBuffer for SecretString {
         self.0 = text.to_string();
     }
 
-    fn take(&mut self) -> String {
-        std::mem::take(&mut self.0)
-    }
+    // `take` is left to the trait default (copy, then `clear`, which zeroes this
+    // buffer). The trait fixes its return type to a plain `String`, so it cannot hand
+    // out a zeroizing value; neither egui 0.29 nor this crate calls it.
 }
 
 /// Masks `key` and the usual secret forms in `text` (see
@@ -261,7 +261,7 @@ impl KeyStore for MemoryKeyStore {
 /// UI. After the first `Unavailable` result the store is not asked again this run.
 #[derive(Debug, Default)]
 pub struct OsKeyStore {
-    unavailable: Mutex<Option<String>>,
+    guard: CallGuard,
 }
 
 impl OsKeyStore {
@@ -274,26 +274,58 @@ impl OsKeyStore {
         id: &str,
         op: impl FnOnce(&keyring::Entry) -> keyring::Result<T> + Send + 'static,
     ) -> Result<T, KeyStoreError> {
+        let id = id.to_string();
+        self.guard.run(move || {
+            keyring::Entry::new(KEYRING_SERVICE, &id)
+                .and_then(|e| op(&e))
+                .map_err(classify_keyring_error)
+        })
+    }
+}
+
+/// Runs key-store calls on a helper thread with a time limit, and remembers the first
+/// `Unavailable` answer so later calls fail at once instead of waiting again.
+#[derive(Debug)]
+struct CallGuard {
+    timeout: Duration,
+    unavailable: Mutex<Option<String>>,
+}
+
+impl Default for CallGuard {
+    fn default() -> Self {
+        Self::with_timeout(OS_STORE_TIMEOUT)
+    }
+}
+
+impl CallGuard {
+    fn with_timeout(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            unavailable: Mutex::new(None),
+        }
+    }
+
+    fn run<T: Send + 'static>(
+        &self,
+        op: impl FnOnce() -> Result<T, KeyStoreError> + Send + 'static,
+    ) -> Result<T, KeyStoreError> {
         if let Some(why) = self.unavailable.lock().ok().and_then(|g| g.clone()) {
             return Err(KeyStoreError::Unavailable(why));
         }
-        let id = id.to_string();
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("keyring".into())
             .spawn(move || {
-                let result = keyring::Entry::new(KEYRING_SERVICE, &id).and_then(|e| op(&e));
-                let _ = tx.send(result);
+                let _ = tx.send(op());
             });
         if let Err(e) = spawned {
             return Err(KeyStoreError::Failed(e.to_string()));
         }
-        let result = match rx.recv_timeout(OS_STORE_TIMEOUT) {
-            Ok(Ok(v)) => Ok(v),
-            Ok(Err(e)) => Err(classify_keyring_error(e)),
+        let result = match rx.recv_timeout(self.timeout) {
+            Ok(result) => result,
             Err(_) => Err(KeyStoreError::Unavailable(format!(
-                "no answer within {} s",
-                OS_STORE_TIMEOUT.as_secs()
+                "no answer within {} ms",
+                self.timeout.as_millis()
             ))),
         };
         if let Err(KeyStoreError::Unavailable(why)) = &result {
@@ -444,6 +476,101 @@ mod tests {
             "{}",
             out
         );
+    }
+
+    /// A store that answers like a locked Secret Service: slowly, or with a given error.
+    struct FakeSlowStore {
+        guard: CallGuard,
+        delay: Duration,
+        answer: Result<(), KeyStoreError>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl FakeSlowStore {
+        fn new(delay: Duration, answer: Result<(), KeyStoreError>) -> Self {
+            Self {
+                guard: CallGuard::with_timeout(Duration::from_millis(100)),
+                delay,
+                answer,
+                calls: Arc::default(),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn answer(&self) -> Result<(), KeyStoreError> {
+            let (delay, answer, calls) = (self.delay, self.answer.clone(), self.calls.clone());
+            self.guard.run(move || {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(delay);
+                answer
+            })
+        }
+    }
+
+    impl KeyStore for FakeSlowStore {
+        fn get(&self, _: &str) -> Result<Option<SecretString>, KeyStoreError> {
+            self.answer().map(|_| None)
+        }
+        fn set(&self, _: &str, _: &SecretString) -> Result<(), KeyStoreError> {
+            self.answer()
+        }
+        fn delete(&self, _: &str) -> Result<(), KeyStoreError> {
+            self.answer()
+        }
+    }
+
+    #[test]
+    fn a_store_that_times_out_is_not_asked_again() {
+        let store = FakeSlowStore::new(Duration::from_secs(3), Ok(()));
+        let started = std::time::Instant::now();
+        assert!(matches!(store.get("a"), Err(KeyStoreError::Unavailable(_))));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "waited for the slow call"
+        );
+
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            store.set("a", &SecretString::from("k")),
+            Err(KeyStoreError::Unavailable(_))
+        ));
+        assert!(matches!(
+            store.delete("a"),
+            Err(KeyStoreError::Unavailable(_))
+        ));
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "waited again"
+        );
+        assert_eq!(store.calls(), 1, "the store was asked again");
+    }
+
+    #[test]
+    fn only_unavailable_answers_are_remembered() {
+        let unavailable = FakeSlowStore::new(
+            Duration::ZERO,
+            Err(KeyStoreError::Unavailable("locked".into())),
+        );
+        assert!(unavailable.get("a").is_err());
+        assert!(unavailable.get("a").is_err());
+        assert_eq!(unavailable.calls(), 1);
+
+        let failed = FakeSlowStore::new(Duration::ZERO, Err(KeyStoreError::Failed("x".into())));
+        assert!(failed.get("a").is_err());
+        assert!(failed.get("a").is_err());
+        assert_eq!(
+            failed.calls(),
+            2,
+            "a plain failure must not disable the store"
+        );
+
+        let fine = FakeSlowStore::new(Duration::from_millis(10), Ok(()));
+        assert_eq!(fine.get("a"), Ok(None));
+        assert_eq!(fine.get("a"), Ok(None));
+        assert_eq!(fine.calls(), 2);
     }
 
     /// Manual check from the plan: with no Secret Service the OS store must answer
