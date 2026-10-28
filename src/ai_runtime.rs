@@ -600,6 +600,7 @@ impl ModelInstallerHub {
             0.0
         };
         let mut stop = None;
+        let stopping = job.control.stop_requested();
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.strong(if is_ko {
@@ -612,7 +613,14 @@ impl ModelInstallerHub {
                     dl as f64 / 1e6,
                     total as f64 / 1e6
                 ));
-                if ui
+                if stopping {
+                    // A stalled connection is noticed only when its read times out.
+                    ui.label(if is_ko {
+                        "⏳ 멈추는 중… (연결이 멈춰 있으면 최대 15초)"
+                    } else {
+                        "⏳ Stopping… (up to 15 s if the connection is stalled)"
+                    });
+                } else if ui
                     .small_button(if is_ko {
                         "⏸ 일시 중지"
                     } else {
@@ -622,9 +630,10 @@ impl ModelInstallerHub {
                 {
                     stop = Some(fetch::PAUSE);
                 }
-                if ui
-                    .small_button(if is_ko { "✖ 취소" } else { "✖ Cancel" })
-                    .clicked()
+                if !stopping
+                    && ui
+                        .small_button(if is_ko { "✖ 취소" } else { "✖ Cancel" })
+                        .clicked()
                 {
                     stop = Some(fetch::CANCEL);
                 }

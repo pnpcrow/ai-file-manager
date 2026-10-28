@@ -24,7 +24,9 @@ use super::store::{is_sha256_hex, Layout};
 const BUF_SIZE: usize = 256 * 1024;
 const MAX_REDIRECTS: usize = 10;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-const READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Also bounds how late a pause or cancel is noticed on a stalled connection: the stop
+/// flag is checked between reads.
+const READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Shared between a download thread and the UI.
 #[derive(Debug, Default)]
