@@ -1638,6 +1638,7 @@ impl AppConfig {
 
     /// [`Self::load_from`], and whether the AI settings were migrated.
     fn read_and_migrate(path: &Path) -> (Self, bool) {
+        remove_stale_temp_files(path, STALE_TEMP_AGE);
         let data = match std::fs::read(path) {
             Ok(data) => data,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Self::default(), false),
@@ -1811,11 +1812,17 @@ impl AppConfig {
     }
 
     /// Creates a backup file that must not exist yet (`create_new`).
+    /// Backups hold the same data as config.json, so on Unix they are readable by the
+    /// owner only. On Windows they inherit the folder's ACL, like config.json itself.
     fn create_backup_file(dest: &Path) -> std::io::Result<std::fs::File> {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dest)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(dest)
     }
 
     pub fn save(&mut self) -> Result<(), String> {
@@ -1884,11 +1891,17 @@ pub fn write_file_atomically(path: &Path, data: &[u8]) -> Result<(), String> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut tmp = tempfile::Builder::new()
-        .prefix(&format!(".{}.", name))
-        .suffix(".tmp")
+    let mut tmp = match tempfile::Builder::new()
+        .prefix(&temp_prefix(&name))
+        .suffix(TEMP_SUFFIX)
         .tempfile_in(&dir)
-        .map_err(|e| e.to_string())?;
+    {
+        Ok(tmp) => tmp,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && target.is_file() => {
+            return write_in_place(&target, data);
+        }
+        Err(e) => return Err(e.to_string()),
+    };
     tmp.write_all(data)
         .and_then(|_| tmp.as_file().sync_all())
         .map_err(|e| e.to_string())?;
@@ -1903,8 +1916,7 @@ pub fn write_file_atomically(path: &Path, data: &[u8]) -> Result<(), String> {
                 return Ok(());
             }
             Err(e) => {
-                let retry =
-                    attempt < attempts && e.error.kind() == std::io::ErrorKind::PermissionDenied;
+                let retry = attempt < attempts && is_transient_rename_error(&e.error);
                 if !retry {
                     // Dropping `e.file` removes the temporary file.
                     return Err(e.error.to_string());
@@ -1915,6 +1927,105 @@ pub fn write_file_atomically(path: &Path, data: &[u8]) -> Result<(), String> {
         }
     }
     unreachable!("the last attempt always returns")
+}
+
+const TEMP_SUFFIX: &str = ".tmp";
+
+/// Temporary files older than this are left over from a crashed save.
+pub const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+fn temp_prefix(file_name: &str) -> String {
+    format!(".{}.", file_name)
+}
+
+/// On Windows a rename fails while another process (an antivirus scanner, a backup
+/// tool, the search indexer) has the target open: ERROR_ACCESS_DENIED (5),
+/// ERROR_SHARING_VIOLATION (32) or ERROR_LOCK_VIOLATION (33). Those are worth a retry.
+fn is_transient_rename_error(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied
+        || (cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33)))
+}
+
+/// Removes temporary files of `path` (`.{name}.*.tmp` in the same folder) left over
+/// from a save that crashed, once they are older than `max_age`. Other files are never
+/// touched. Best effort.
+pub fn remove_stale_temp_files(path: &Path, max_age: std::time::Duration) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return;
+    };
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let prefix = temp_prefix(&name.to_string_lossy());
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let file_name = file_name.to_string_lossy();
+        let ours = file_name.len() > prefix.len() + TEMP_SUFFIX.len()
+            && file_name.starts_with(&prefix)
+            && file_name.ends_with(TEMP_SUFFIX);
+        if !ours {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let old = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age > max_age);
+        if meta.is_file() && old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Fallback for a folder where new files cannot be created but the file itself is
+/// writable (for example a read-only config folder with a writable config.json).
+/// The old contents are first copied to a backup in the system temp folder; only
+/// after that copy succeeded is the file overwritten in place. If the write fails,
+/// the old contents are written back; if even that fails, the backup is kept.
+/// This is not atomic: a crash in the middle can leave a partial file, recoverable
+/// from the backup.
+fn write_in_place(target: &Path, data: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+
+    let old = std::fs::read(target).map_err(|e| e.to_string())?;
+    let mut backup = tempfile::Builder::new()
+        .prefix("ai-file-manager-config-")
+        .suffix(".bak")
+        .tempfile()
+        .map_err(|e| format!("cannot back up before writing in place: {e}"))?;
+    backup
+        .write_all(&old)
+        .and_then(|_| backup.as_file().sync_all())
+        .map_err(|e| format!("cannot back up before writing in place: {e}"))?;
+
+    let write = |bytes: &[u8]| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(target)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    };
+    match write(data) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if write(&old).is_err() {
+                let kept = backup.keep().map(|(_, p)| p);
+                if let Ok(p) = kept {
+                    return Err(format!("{e}; previous contents saved in {}", p.display()));
+                }
+            }
+            Err(e.to_string())
+        }
+    }
 }
 
 /// Makes a rename durable on Unix by syncing the directory entry. Best effort.
