@@ -449,10 +449,17 @@ pub fn roll_back(layout: &Layout, feature: Feature) -> Result<bool, String> {
 /// middle of an install whose files are verified but not recorded yet.
 pub fn collect_garbage(
     layout: &Layout,
-    _lock: &InstallLock,
+    lock: &InstallLock,
     state: &InstalledState,
     keep: &BTreeSet<String>,
 ) -> Result<u64, String> {
+    if !lock.guards(layout) {
+        return Err(format!(
+            "The lock held is for {}, not {}",
+            lock.root().display(),
+            layout.root.display()
+        ));
+    }
     let used = state.referenced_blobs();
     let used_rt = state.referenced_runtimes();
     let mut freed = 0;

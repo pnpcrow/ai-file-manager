@@ -667,6 +667,20 @@ fn garbage_collection_only_touches_installer_names() {
 }
 
 #[test]
+fn garbage_collection_needs_the_lock_of_its_own_folder() {
+    let w = world(6);
+    install(&w, Feature::Classify);
+    let other = tempdir().unwrap();
+    let other_layout = Layout::new(other.path().to_path_buf());
+    let wrong = InstallLock::try_acquire(&other_layout).unwrap();
+    assert_eq!(wrong.root(), other_layout.root.as_path());
+    let st = InstalledState::default();
+    let err = installer::collect_garbage(&w.layout, &wrong, &st, &Default::default());
+    assert!(err.is_err(), "{:?}", err);
+    assert_eq!(blob_count(&w.layout), 2, "nothing deleted");
+}
+
+#[test]
 fn an_update_keeps_the_previous_version_for_one_more_launch_and_can_roll_back() {
     let w1 = world(6);
     install(&w1, Feature::Classify);

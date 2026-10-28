@@ -7,6 +7,7 @@
 //! operating system drops it when the holder exits, also after a crash.
 
 use std::fs::{self, File, OpenOptions};
+use std::path::{Path, PathBuf};
 
 use super::store::Layout;
 
@@ -35,6 +36,8 @@ pub fn busy_message(is_ko: bool) -> &'static str {
 #[derive(Debug)]
 pub struct InstallLock {
     _file: File,
+    /// `Layout::root` of the folder this lock guards.
+    root: PathBuf,
 }
 
 impl InstallLock {
@@ -54,10 +57,22 @@ impl InstallLock {
             .open(&path)
             .map_err(|e| format!("Cannot open {}: {}", path.display(), e))?;
         match imp::try_lock(&file) {
-            Ok(true) => Ok(InstallLock { _file: file }),
+            Ok(true) => Ok(InstallLock {
+                _file: file,
+                root: layout.root.clone(),
+            }),
             Ok(false) => Err(BUSY.to_string()),
             Err(e) => Err(format!("Cannot lock {}: {}", path.display(), e)),
         }
+    }
+
+    /// Whether this lock guards `layout`'s folder.
+    pub fn guards(&self, layout: &Layout) -> bool {
+        self.root == layout.root
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 }
 
