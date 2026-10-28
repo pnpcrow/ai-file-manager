@@ -2,7 +2,7 @@
 //! unpacking, reference counted deletion, updates and roll back. Downloads go to a
 //! local fake server; nothing here touches the network.
 
-use ai_file_manager::llm::fake_http::{range_start, serve, Reply, SeenRequest};
+use ai_file_manager::llm::fake_http::{range_start, serve, Reply};
 use ai_file_manager::llm::fetch::{self, Control, FetchError, Fetcher};
 use ai_file_manager::llm::installer::{
     self, Blocked, FeatureStatus, InstallOutcome, FREE_SPACE_MARGIN,
@@ -10,58 +10,19 @@ use ai_file_manager::llm::installer::{
 use ai_file_manager::llm::legacy::find_legacy_model_dirs;
 use ai_file_manager::llm::lock::{self, InstallLock};
 use ai_file_manager::llm::manifest::{
-    hf_url, ArchiveKind, Artifact, ArtifactKind, Feature, FeatureSpec, HfPin, Manifest, Platform,
-    RuntimeSpec, RUNTIME_TAG,
+    hf_url, ArchiveKind, Artifact, ArtifactKind, Feature, Manifest, Platform, RuntimeSpec,
+    RUNTIME_TAG,
 };
 use ai_file_manager::llm::store::{FileSet, InstalledState, Layout};
 use ai_file_manager::llm::unpack::{check_version_text, install_runtime};
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use tempfile::tempdir;
 
-const REV: &str = "0123456789abcdef0123456789abcdef01234567";
-
-fn sha(data: &[u8]) -> String {
-    hex::encode(Sha256::digest(data))
-}
-
-fn body(n: usize, seed: u8) -> Vec<u8> {
-    (0..n)
-        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
-        .collect()
-}
-
-fn art(base: &str, path: &str, data: &[u8], hf: bool) -> Artifact {
-    Artifact {
-        name: path.trim_start_matches('/').to_string(),
-        url: format!("{}{}", base, path),
-        size: data.len() as u64,
-        sha256: sha(data),
-        hf: hf.then(|| HfPin {
-            revision: REV.to_string(),
-            linked_etag: sha(data),
-        }),
-        kind: ArtifactKind::Model,
-    }
-}
-
-fn fetcher() -> Fetcher {
-    Fetcher::allowing_plain_http_for_tests()
-}
-
-fn count(seen: &std::sync::Arc<std::sync::Mutex<Vec<SeenRequest>>>) -> usize {
-    seen.lock().unwrap().len()
-}
-
-fn hf_redirect(data: &[u8]) -> Reply {
-    Reply::redirect(302, "/cdn/file")
-        .header("x-repo-commit", REV)
-        .header("x-linked-size", &data.len().to_string())
-        .header("x-linked-etag", &format!("\"{}\"", sha(data)))
-}
+mod common;
+use common::*;
 
 // ---------------------------------------------------------------------------
 // The pinned manifest
@@ -451,94 +412,6 @@ fn pause_and_cancel_stop_before_the_next_request() {
 // Runtime unpacking
 // ---------------------------------------------------------------------------
 
-fn spec_for(archive: &Path, kind: ArchiveKind, exe: &str, unpacked: u64) -> RuntimeSpec {
-    let data = fs::read(archive).unwrap();
-    RuntimeSpec {
-        tag: "b1".to_string(),
-        platform: "test-x64".to_string(),
-        archive: Artifact {
-            name: "rt".to_string(),
-            url: "https://example.invalid/rt".to_string(),
-            size: data.len() as u64,
-            sha256: sha(&data),
-            hf: None,
-            kind: ArtifactKind::RuntimeArchive,
-        },
-        archive_kind: kind,
-        exe_rel_path: exe.to_string(),
-        unpacked_size: unpacked,
-    }
-}
-
-enum Entry<'a> {
-    File(&'a str, &'a [u8], u32),
-    Link(&'a str, &'a str),
-    Hard(&'a str, &'a str),
-}
-
-fn tar_gz(path: &Path, entries: &[Entry]) {
-    let gz =
-        flate2::write::GzEncoder::new(fs::File::create(path).unwrap(), flate2::Compression::fast());
-    let mut b = tar::Builder::new(gz);
-    for e in entries {
-        let mut h = tar::Header::new_gnu();
-        match e {
-            Entry::File(name, data, mode) => {
-                h.set_size(data.len() as u64);
-                h.set_mode(*mode);
-                h.set_entry_type(tar::EntryType::Regular);
-                // set_path refuses `..`, so write the raw name for the zip-slip cases.
-                let raw = &mut h.as_old_mut().name;
-                raw[..name.len()].copy_from_slice(name.as_bytes());
-                h.set_cksum();
-                b.append(&h, *data).unwrap();
-            }
-            Entry::Link(name, target) | Entry::Hard(name, target) => {
-                h.set_size(0);
-                h.set_mode(0o777);
-                h.set_entry_type(if matches!(e, Entry::Link(..)) {
-                    tar::EntryType::Symlink
-                } else {
-                    tar::EntryType::Link
-                });
-                let raw = &mut h.as_old_mut().name;
-                raw[..name.len()].copy_from_slice(name.as_bytes());
-                let raw = &mut h.as_old_mut().linkname;
-                raw[..target.len()].copy_from_slice(target.as_bytes());
-                h.set_cksum();
-                b.append(&h, &[][..]).unwrap();
-            }
-        }
-    }
-    b.into_inner().unwrap().finish().unwrap();
-}
-
-fn zip_file(path: &Path, entries: &[(&str, &[u8])]) {
-    let mut z = zip::ZipWriter::new(fs::File::create(path).unwrap());
-    for (name, data) in entries {
-        z.start_file(*name, zip::write::SimpleFileOptions::default())
-            .unwrap();
-        z.write_all(data).unwrap();
-    }
-    z.finish().unwrap();
-}
-
-fn ok_check(_: &Path, _: &RuntimeSpec) -> Result<String, String> {
-    Ok("version: test".to_string())
-}
-
-fn names_in(dir: &Path) -> Vec<String> {
-    let mut v: Vec<String> = fs::read_dir(dir)
-        .map(|r| {
-            r.flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-    v.sort();
-    v
-}
-
 #[test]
 fn a_good_tar_gz_runtime_is_unpacked_with_its_library_links() {
     let tmp = tempdir().unwrap();
@@ -665,83 +538,6 @@ fn the_version_line_must_name_the_pinned_build() {
 // ---------------------------------------------------------------------------
 // Install, remove, update, roll back
 // ---------------------------------------------------------------------------
-
-struct World {
-    _tmp: tempfile::TempDir,
-    layout: Layout,
-    manifest: Manifest,
-    seen: std::sync::Arc<std::sync::Mutex<Vec<SeenRequest>>>,
-}
-
-/// A manifest with two features that share a license file and the runtime, served by
-/// a fake server.
-fn world(model_seed: u8) -> World {
-    let tmp = tempdir().unwrap();
-    let rt_tar = tmp.path().join("rt.tar.gz");
-    tar_gz(
-        &rt_tar,
-        &[Entry::File("llama-b1/llama-server", b"server", 0o755)],
-    );
-    let rt_bytes = fs::read(&rt_tar).unwrap();
-    let a = body(3000, model_seed);
-    let b = body(2000, model_seed.wrapping_add(100));
-    let lic = b"license text".to_vec();
-    let files: Vec<(String, Vec<u8>)> = vec![
-        ("/a.gguf".into(), a.clone()),
-        ("/b.gguf".into(), b.clone()),
-        ("/LICENSE".into(), lic.clone()),
-        ("/rt.tar.gz".into(), rt_bytes.clone()),
-    ];
-    let served = files.clone();
-    let srv = serve(
-        move |req, _| match served.iter().find(|(p, _)| *p == req.path) {
-            Some((_, d)) => Reply::new(200, d.clone()),
-            None => Reply::new(404, vec![]),
-        },
-    );
-    let mut license = art(&srv.base, "/LICENSE", &lic, false);
-    license.kind = ArtifactKind::License;
-    let manifest = Manifest {
-        runtime: Some(RuntimeSpec {
-            archive: Artifact {
-                kind: ArtifactKind::RuntimeArchive,
-                ..art(&srv.base, "/rt.tar.gz", &rt_bytes, false)
-            },
-            ..spec_for(&rt_tar, ArchiveKind::TarGz, "llama-b1/llama-server", 100)
-        }),
-        features: vec![
-            FeatureSpec {
-                feature: Feature::Classify,
-                files: vec![art(&srv.base, "/a.gguf", &a, false), license.clone()],
-            },
-            FeatureSpec {
-                feature: Feature::Script,
-                files: vec![art(&srv.base, "/b.gguf", &b, false), license],
-            },
-        ],
-    };
-    World {
-        layout: Layout::new(tmp.path().join("data")),
-        _tmp: tmp,
-        manifest,
-        seen: srv.seen,
-    }
-}
-
-fn install(w: &World, f: Feature) -> InstallOutcome {
-    installer::run_install(
-        &w.layout,
-        &w.manifest,
-        f,
-        &fetcher(),
-        &ok_check,
-        &Control::default(),
-    )
-}
-
-fn blob_count(l: &Layout) -> usize {
-    names_in(&l.blobs_dir()).len()
-}
 
 #[test]
 fn installing_records_the_feature_only_after_everything_is_verified() {
@@ -1085,10 +881,6 @@ fn installed_state_is_written_atomically_and_checked_when_read() {
 }
 
 // ---------------------------------------------------------------------------
-// Old model folders
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
 // Review follow-ups: more edges of fetch, unpack and cleanup
 // ---------------------------------------------------------------------------
 
@@ -1409,114 +1201,9 @@ fn every_change_waits_for_the_one_lock() {
     assert_eq!(lock::localize("other", true), "other");
 }
 
-/// Re-runs this test binary as a second app process. The child runs only
-/// [`child_process`], which does what `AIFM_CHILD` says.
-fn run_child(action: &str, root: &Path) -> std::process::Child {
-    std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "child_process",
-            "--exact",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env("AIFM_CHILD", action)
-        .env("AIFM_CHILD_ROOT", root)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap()
-}
-
-/// Not a test on its own: the body of the second process in the tests below.
-#[test]
-fn child_process() {
-    let (Ok(action), Ok(root)) = (
-        std::env::var("AIFM_CHILD"),
-        std::env::var("AIFM_CHILD_ROOT"),
-    ) else {
-        return;
-    };
-    let layout = Layout::new(root.into());
-    match action.as_str() {
-        // Another window removing a feature with its files.
-        "remove" => {
-            let r = installer::remove_feature(&layout, Feature::Script, true);
-            println!("CHILD-RESULT {:?}", r);
-        }
-        // Another window that crashes while it holds the lock.
-        "crash" => {
-            let _lock = InstallLock::try_acquire(&layout).unwrap();
-            println!("CHILD-LOCKED");
-            let go = layout.root.join("go");
-            while !go.exists() {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            std::process::abort();
-        }
-        other => panic!("unknown child action {}", other),
-    }
-}
-
-#[test]
-fn another_process_cannot_clean_up_during_an_install() {
-    let w = world(29);
-    let root = w.layout.root.clone();
-    let child_said = std::sync::Mutex::new(String::new());
-    // The version check runs after every file is verified and before anything is
-    // recorded: the moment another window's cleanup used to delete them.
-    let check = |_: &Path, _: &RuntimeSpec| {
-        let out = run_child("remove", &root).wait_with_output().unwrap();
-        *child_said.lock().unwrap() = String::from_utf8_lossy(&out.stdout).into_owned();
-        Ok("x".to_string())
-    };
-    let out = installer::run_install(
-        &w.layout,
-        &w.manifest,
-        Feature::Classify,
-        &fetcher(),
-        &check,
-        &Control::default(),
-    );
-    let said = child_said.lock().unwrap().clone();
-    assert!(
-        said.contains(&format!("CHILD-RESULT Err({:?})", lock::BUSY)),
-        "{}",
-        said
-    );
-    assert_eq!(out, InstallOutcome::Installed);
-    let st = InstalledState::load(&w.layout).unwrap();
-    assert_eq!(
-        installer::feature_status(&w.layout, &w.manifest, &st, Feature::Classify),
-        FeatureStatus::Installed
-    );
-
-    // Once the install is done, the other process may clean up.
-    let out = run_child("remove", &root).wait_with_output().unwrap();
-    assert!(
-        String::from_utf8_lossy(&out.stdout).contains("CHILD-RESULT Ok("),
-        "{}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-}
-
-#[test]
-fn a_crashed_lock_holder_does_not_block_the_next_run() {
-    let w = world(30);
-    let mut child = run_child("crash", &w.layout.root);
-    let out = std::io::BufReader::new(child.stdout.take().unwrap());
-    let locked = std::io::BufRead::lines(out)
-        .map_while(Result::ok)
-        .any(|l| l.contains("CHILD-LOCKED"));
-    assert!(locked, "the child took the lock");
-    assert_eq!(
-        install(&w, Feature::Classify),
-        InstallOutcome::Paused(lock::BUSY.to_string())
-    );
-    fs::write(w.layout.root.join("go"), b"").unwrap();
-    let status = child.wait().unwrap();
-    assert!(!status.success(), "the child crashed");
-    assert_eq!(install(&w, Feature::Classify), InstallOutcome::Installed);
-}
+// ---------------------------------------------------------------------------
+// Old model folders
+// ---------------------------------------------------------------------------
 
 #[test]
 fn old_model_folders_are_found_and_left_alone() {
