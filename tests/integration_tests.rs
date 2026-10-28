@@ -1030,6 +1030,44 @@ fn test_nothing_is_sent_before_consent() {
 }
 
 #[test]
+fn test_an_address_without_a_scheme_is_reported_before_consent() {
+    use std::sync::atomic::Ordering;
+
+    let tmp = tempdir().unwrap();
+    let (base, count) = counting_server(r#"{"choices":[]}"#);
+    // Without `http://`, `127.0.0.1:<port>/v1` does not parse as a URL and
+    // `localhost:8080/v1` parses with the scheme `localhost`; to the app neither is on
+    // this computer, so consent would be asked.
+    let bare = base.trim_start_matches("http://").to_string();
+    // Consent cannot be recorded for such an address (it has no origin), so the
+    // question would come back forever.
+    for addr in [bare, "localhost:8080/v1".to_string()] {
+        let ai_cfg = script_connection_config(&addr, false);
+        for is_ko in [true, false] {
+            let mut agent = LargeAiAgent::default();
+            agent.prompt_input = "List files".to_string();
+            agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], is_ko);
+            assert!(
+                agent.pending_consent.is_none(),
+                "{} asked for consent",
+                addr
+            );
+            assert!(!agent.is_busy());
+            assert!(agent.pending_review.is_none());
+            let msg = agent.status_message.clone().unwrap_or_default();
+            let want = if is_ko {
+                "http:// 또는 https://로 시작해야"
+            } else {
+                "must start with http:// or https://"
+            };
+            assert!(msg.contains(want), "{}", msg);
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn test_a_changed_address_asks_for_consent_again() {
     use ai_file_manager::ai_connection::AiFeature;
 

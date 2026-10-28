@@ -32,6 +32,10 @@ impl AiSettingsWindow {
         let Some(target) = cfg.ai.connection_target(id) else {
             return;
         };
+        if let Some(problem) = crate::ai_connection::base_url_problem(&target.base_url, is_ko) {
+            self.notice = Some(problem);
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(test_connection(&OpenAiCompatClient::new(target), is_ko));
@@ -292,6 +296,13 @@ impl AiSettingsWindow {
                             )
                             .changed();
                         ui.end_row();
+                        if let Some(problem) =
+                            crate::ai_connection::base_url_problem(&c.base_url, is_ko)
+                        {
+                            ui.label("");
+                            ui.colored_label(egui::Color32::from_rgb(248, 113, 113), problem);
+                            ui.end_row();
+                        }
                         ui.label(if is_ko { "모델" } else { "Model" });
                         ui.horizontal(|ui| {
                             changed |= ui.text_edit_singleline(&mut c.model).changed();
@@ -367,6 +378,14 @@ impl AiSettingsWindow {
                     } else {
                         "Agreed to send:"
                     });
+                    if crate::ai_connection::base_url_problem(&c.base_url, is_ko).is_some() {
+                        ui.small(if is_ko {
+                            "주소를 고친 뒤에 묻습니다"
+                        } else {
+                            "asked after the address is fixed"
+                        });
+                        return;
+                    }
                     if !c.is_external() {
                         ui.small(if is_ko {
                             "내 PC의 서버라 묻지 않습니다"

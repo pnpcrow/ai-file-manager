@@ -664,6 +664,71 @@ fn origins_compare_scheme_host_and_effective_port() {
 }
 
 #[test]
+fn an_address_must_start_with_http_or_https() {
+    use ai_file_manager::ai_connection::base_url_problem;
+    for ok in [
+        "http://localhost:8080/v1",
+        "https://api.openai.com/v1",
+        "HTTPS://API.EXAMPLE.COM/v1",
+        "  http://127.0.0.1:1234/v1  ",
+        "http://[::1]:8080/v1",
+    ] {
+        assert_eq!(base_url_problem(ok, true), None, "{}", ok);
+    }
+    for bad in [
+        "localhost:8080/v1",
+        "127.0.0.1:8080/v1",
+        "api.openai.com/v1",
+        "ftp://example.com/v1",
+        "http:/localhost/v1",
+        "",
+    ] {
+        let ko = base_url_problem(bad, true).expect(bad);
+        assert!(
+            ko.contains("http:// 또는 https://로 시작해야"),
+            "{}: {}",
+            bad,
+            ko
+        );
+        let en = base_url_problem(bad, false).expect(bad);
+        assert!(
+            en.contains("must start with http:// or https://"),
+            "{}: {}",
+            bad,
+            en
+        );
+    }
+    // A scheme but no host.
+    let msg = base_url_problem("http://", false).expect("no host");
+    assert!(!msg.contains("must start"), "{}", msg);
+}
+
+#[test]
+fn a_connection_test_of_an_address_without_a_scheme_sends_nothing() {
+    use ai_file_manager::ai_settings::AiSettingsWindow;
+
+    let (base, seen) = fake_server(|_, _| chat_ok());
+    let mut cfg = AppConfig::default();
+    let id = cfg.ai.add_connection(ConnectionPreset::Custom);
+    let conn = cfg.ai.connection_mut(&id).unwrap();
+    conn.base_url = base.trim_start_matches("http://").to_string();
+    conn.model = "m-1".into();
+
+    let mut window = AiSettingsWindow::default();
+    window.start_test(&cfg, &id, true);
+    let notice = window.notice.take().expect("message");
+    assert!(
+        notice.contains("http:// 또는 https://로 시작해야"),
+        "{}",
+        notice
+    );
+    let health = ConnectionHealth::default();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!window.poll_tests(&mut cfg, &health), "no test ran");
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
 fn a_test_host_can_stand_in_for_an_external_server() {
     use ai_file_manager::ai_connection::treat_as_external_for_tests;
     assert!(is_loopback("http://127.0.0.1:1/v1"));
