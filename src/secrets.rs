@@ -183,11 +183,13 @@ impl NoKeyStore {
     }
 }
 
-/// An in-memory key store for tests. `fail` makes every call `Unavailable`.
+/// An in-memory key store for tests. `fail` makes every call `Unavailable`;
+/// `fail_deletes` makes only `delete` fail.
 #[derive(Debug, Default)]
 pub struct MemoryKeyStore {
     keys: Mutex<HashMap<String, String>>,
     fail: std::sync::atomic::AtomicBool,
+    fail_deletes: std::sync::atomic::AtomicBool,
 }
 
 impl MemoryKeyStore {
@@ -203,6 +205,11 @@ impl MemoryKeyStore {
 
     pub fn set_failing(&self, fail: bool) {
         self.fail.store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn set_failing_deletes(&self, fail: bool) {
+        self.fail_deletes
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The stored key, read directly (bypasses `fail`).
@@ -235,6 +242,11 @@ impl KeyStore for MemoryKeyStore {
     }
     fn delete(&self, id: &str) -> Result<(), KeyStoreError> {
         self.check()?;
+        if self.fail_deletes.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(KeyStoreError::Failed(
+                "test store set to fail deletes".into(),
+            ));
+        }
         let mut keys = self
             .keys
             .lock()

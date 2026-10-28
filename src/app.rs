@@ -2346,6 +2346,12 @@ impl AiCommanderApp {
         if !self.legacy_key_prompt_open {
             return;
         }
+        // A key typed and saved meanwhile replaces the plaintext key; then there is
+        // nothing left to ask.
+        if !self.config.ai.needs_legacy_key_decision() {
+            self.legacy_key_prompt_open = false;
+            return;
+        }
         let is_ko = self.config.language == Language::Korean;
         let mut choice = None;
         egui::Window::new(if is_ko {

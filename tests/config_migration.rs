@@ -430,3 +430,116 @@ fn legacy_local_ai_flag_decides_only_the_classify_route() {
         assert_eq!(cfg.ai.routes.effective_classify(true), classify);
     }
 }
+
+#[test]
+fn replaced_key_that_could_not_be_deleted_is_never_loaded_again() {
+    let dir = tempdir().unwrap();
+    let path = write_v0(
+        &dir,
+        "OpenAiApi",
+        "https://api.openai.com/v1",
+        "g",
+        "sk-old-K1-0123456789",
+    );
+    let store = Arc::new(MemoryKeyStore::new());
+    let mut cfg = load(&path, &store);
+    assert_eq!(
+        store.peek(LEGACY_CONNECTION_ID).as_deref(),
+        Some("sk-old-K1-0123456789")
+    );
+
+    // K2 is typed while the store is down: K2 is kept for this run, and K1 is still
+    // in the store because deleting it failed too.
+    store.set_failing(true);
+    cfg.ai.api_key = "sk-new-K2-0123456789".into();
+    cfg.save_with_key_store(&path).unwrap();
+    assert!(matches!(cfg.ai.key_status, KeyStatus::SessionOnly(_)));
+    assert!(fs::read_to_string(&path)
+        .unwrap()
+        .contains("stale_key_in_store"));
+
+    // Next run, deletes still fail: K1 is not loaded and the user is told.
+    store.set_failing(false);
+    store.set_failing_deletes(true);
+    let next = load(&path, &store);
+    assert_eq!(next.ai.api_key.expose(), "", "old key came back");
+    assert!(matches!(
+        next.ai.key_status,
+        KeyStatus::StaleKeyNotRemoved(_)
+    ));
+    assert!(next.ai.key_notice(true).is_some());
+
+    // Once deleting works, K1 is removed first and the marker leaves the file.
+    store.set_failing_deletes(false);
+    let fixed = load(&path, &store);
+    assert_eq!(fixed.ai.api_key.expose(), "");
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID), None);
+    assert!(!fs::read_to_string(&path)
+        .unwrap()
+        .contains("stale_key_in_store"));
+    assert_eq!(fixed.ai.key_status, KeyStatus::NoKey);
+
+    // Clearing a key whose delete fails is handled the same way.
+    let mut cfg = fixed;
+    cfg.ai.api_key = "sk-third-K3-0123456789".into();
+    cfg.save_with_key_store(&path).unwrap();
+    store.set_failing_deletes(true);
+    cfg.ai.api_key = "".into();
+    cfg.save_with_key_store(&path).unwrap();
+    assert!(matches!(
+        cfg.ai.key_status,
+        KeyStatus::StaleKeyNotRemoved(_)
+    ));
+    let next = load(&path, &store);
+    assert_eq!(next.ai.api_key.expose(), "", "cleared key came back");
+}
+
+#[test]
+fn leftover_key_of_a_rule_template_config_is_parked_in_the_key_store() {
+    let dir = tempdir().unwrap();
+    let path = write_v0(&dir, "BuiltInSmartSynthesizer", "", "m", KEY);
+    let store = Arc::new(MemoryKeyStore::new());
+    let mut cfg = load(&path, &store);
+    assert!(
+        !cfg.ai.needs_legacy_key_decision(),
+        "no dialog when the store works"
+    );
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID).as_deref(), Some(KEY));
+    assert!(!fs::read_to_string(&path).unwrap().contains(KEY));
+    assert!(cfg.ai.legacy_key_parked);
+
+    // Picking a provider later reuses the parked key.
+    cfg.ai.large_ai_provider = LargeAiProviderType::OpenAiApi;
+    cfg.ai.endpoint_url = "https://api.openai.com/v1".into();
+    cfg.save_with_key_store(&path).unwrap();
+    let next = load(&path, &store);
+    assert_eq!(next.ai.connections[0].id, LEGACY_CONNECTION_ID);
+    assert!(next.ai.connections[0].has_api_key);
+    assert_eq!(next.ai.api_key.expose(), KEY);
+    assert!(!next.ai.legacy_key_parked);
+
+    // Only a failing store leads to the dialog.
+    let dir = tempdir().unwrap();
+    let path = write_v0(&dir, "BuiltInSmartSynthesizer", "", "m", KEY);
+    let cfg = load(&path, &Arc::new(MemoryKeyStore::failing()));
+    assert!(cfg.ai.needs_legacy_key_decision());
+    assert!(fs::read_to_string(&path).unwrap().contains(KEY));
+}
+
+#[test]
+fn typing_a_new_key_settles_the_pending_plaintext_question() {
+    let dir = tempdir().unwrap();
+    let path = write_v0(&dir, "OpenAiApi", "https://api.openai.com/v1", "g", KEY);
+    let store = Arc::new(MemoryKeyStore::failing());
+    let mut cfg = load(&path, &store);
+    assert!(cfg.ai.needs_legacy_key_decision());
+
+    store.set_failing(false);
+    cfg.ai.api_key = "sk-replacement-0123456789".into();
+    cfg.save_with_key_store(&path).unwrap();
+    assert!(!cfg.ai.needs_legacy_key_decision(), "dialog must close");
+    assert_eq!(cfg.ai.key_status, KeyStatus::Stored);
+    assert_eq!(cfg.ai.key_notice(true), None, "no 'plaintext remains' text");
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(!text.contains(KEY) && !text.contains("sk-replacement"));
+}
