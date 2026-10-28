@@ -1055,6 +1055,54 @@ fn test_config_backups_are_capped_and_first_is_kept() {
 }
 
 #[test]
+fn test_concurrent_loads_never_delete_each_others_backup() {
+    use std::sync::{Arc, Barrier};
+
+    let broken: &[u8] = b"{ broken config shared by two app instances";
+    for round in 0..300 {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        fs::write(&path, broken).unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let barrier = Arc::clone(&barrier);
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    AppConfig::load_from(&path)
+                })
+            })
+            .collect();
+        let configs: Vec<AppConfig> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+        // Loading never touches the original.
+        assert_eq!(fs::read(&path).unwrap(), broken, "round {}", round);
+        let has_backup = || {
+            config_backups(tmp.path())
+                .iter()
+                .any(|n| fs::read(tmp.path().join(n)).unwrap() == broken)
+        };
+        for cfg in &configs {
+            if cfg.save_blocked_reason().is_none() {
+                // An instance that may save must leave a full backup behind.
+                assert!(
+                    has_backup(),
+                    "round {}: {:?}",
+                    round,
+                    config_backups(tmp.path())
+                );
+                cfg.save_to(&path).unwrap();
+                assert!(has_backup(), "round {}", round);
+            } else {
+                assert!(cfg.save_to(&path).is_err(), "round {}", round);
+            }
+        }
+    }
+}
+
+#[test]
 fn test_config_is_not_overwritten_when_backup_fails() {
     let tmp = tempdir().unwrap();
     // `config.json` is a directory: it exists but cannot be read, so it cannot be backed up.

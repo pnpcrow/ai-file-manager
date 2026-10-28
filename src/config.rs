@@ -1030,40 +1030,56 @@ impl AppConfig {
     /// backup already holds the same bytes, and keeps at most
     /// [`MAX_TIMESTAMPED_CONFIG_BACKUPS`] timestamped backups. `Err` means no backup of
     /// the current bytes exists.
+    ///
+    /// Several app instances may do this at once. A backup name another instance just
+    /// created (`AlreadyExists`) is never removed; this instance checks again and picks
+    /// the next free name. Only a file this call created and failed to fill is removed.
     fn backup_unreadable(path: &Path) -> Result<(), String> {
         use std::io::Write;
 
+        const ATTEMPTS: usize = 3;
         let data = std::fs::read(path).map_err(|e| e.to_string())?;
         let first = path.with_file_name(format!("{}.bak", Self::config_file_name(path)));
-        let mut existing = Self::timestamped_backups(path);
-        existing.push(first);
-        let already = existing
-            .iter()
-            .any(|b| std::fs::read(b).map(|d| d == data).unwrap_or(false));
-        if already {
+        let mut last_err = String::new();
+        for _ in 0..ATTEMPTS {
+            let mut existing = Self::timestamped_backups(path);
+            existing.push(first.clone());
+            let already = existing
+                .iter()
+                .any(|b| std::fs::read(b).map(|d| d == data).unwrap_or(false));
+            if already {
+                return Ok(());
+            }
+
+            let dest = Self::backup_path(path);
+            let mut f = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest)
+            {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // Another instance owns `dest`; leave it alone and try again.
+                    last_err = e.to_string();
+                    continue;
+                }
+                Err(e) => return Err(e.to_string()),
+            };
+            if let Err(e) = f.write_all(&data).and_then(|_| f.sync_all()) {
+                drop(f);
+                let _ = std::fs::remove_file(&dest);
+                return Err(e.to_string());
+            }
+            drop(f);
+
+            let stamped = Self::timestamped_backups(path);
+            let excess = stamped.len().saturating_sub(MAX_TIMESTAMPED_CONFIG_BACKUPS);
+            for old in &stamped[..excess] {
+                let _ = std::fs::remove_file(old);
+            }
             return Ok(());
         }
-
-        let dest = Self::backup_path(path);
-        let written = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&dest)
-            .and_then(|mut f| {
-                f.write_all(&data)?;
-                f.sync_all()
-            });
-        if let Err(e) = written {
-            let _ = std::fs::remove_file(&dest);
-            return Err(e.to_string());
-        }
-
-        let stamped = Self::timestamped_backups(path);
-        let excess = stamped.len().saturating_sub(MAX_TIMESTAMPED_CONFIG_BACKUPS);
-        for old in &stamped[..excess] {
-            let _ = std::fs::remove_file(old);
-        }
-        Ok(())
+        Err(last_err)
     }
 
     pub fn save(&self) -> Result<(), String> {
