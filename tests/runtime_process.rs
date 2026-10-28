@@ -257,7 +257,9 @@ fn missing_or_damaged_files_are_not_started() {
         Err(NotReady::Broken(_))
     ));
     let mut bad = state.clone();
-    bad.runtimes.get_mut(RUNTIME).unwrap().exe_rel_path = "../../../bin/sh".into();
+    // A recorded path pointing out of the runtime folder, to a file that exists.
+    let outside = w.layout.state_file();
+    bad.runtimes.get_mut(RUNTIME).unwrap().exe_rel_path = outside.to_string_lossy().into_owned();
     fs::write(w.layout.blob(&sha(b"lfm3")), b"lfm3").unwrap();
     assert!(matches!(
         plan_launch(&w.layout, &bad, Role::Script),
@@ -328,9 +330,16 @@ fn starts_on_first_use_and_answers_with_the_key() {
         .log_tail
         .iter()
         .any(|l| l.contains("server is listening"))));
-    assert!(fs::read_to_string(w.layout.runtime_log())
-        .unwrap()
-        .contains("starting the script server"));
+    let log = fs::read_to_string(w.layout.runtime_log()).unwrap();
+    assert!(log.contains("starting the script server"));
+    // Output that repeats the key is logged without it.
+    assert!(log.contains("fake llama-server: echo ["), "{log}");
+    let hex64 = |l: &str| {
+        l.split(|c: char| !c.is_ascii_hexdigit())
+            .any(|w| w.len() == 64)
+    };
+    assert!(!log.lines().any(hex64), "{log}");
+    assert!(!sup.status().log_tail.iter().any(|l| hex64(l)));
 
     sup.shutdown();
     assert!(gone(pid));
@@ -423,6 +432,30 @@ fn a_crashed_server_is_started_again() {
 }
 
 #[test]
+fn a_server_that_stops_answering_is_replaced() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["mute:300", "ok"], &seen));
+    drop(sup.endpoint(Role::Script).unwrap());
+    let first = pid_of(&sup);
+    assert!(eventually(10, || sup
+        .status()
+        .log_tail
+        .iter()
+        .any(|l| l.contains("stopped answering /health"))));
+    assert!(eventually(10, || seen.count() == 2
+        && sup.status().state == RuntimeState::Ready(Role::Script)));
+    assert!(gone(first), "the silent server is ended");
+    let ep = sup.endpoint(Role::Script).unwrap();
+    let pid = pid_of(&sup);
+    assert_ne!(pid, first);
+    assert_eq!(ask(&ep).unwrap(), format!("OK from script pid {}", pid));
+    drop(ep);
+    sup.shutdown();
+}
+
+#[test]
 fn repeated_failures_stop_until_retry() {
     let _one = serial();
     let w = world(&[Feature::Script]);
@@ -451,7 +484,13 @@ fn repeated_failures_stop_until_retry() {
         .any(|l| l.contains("failed to load model")));
     sup.retry(Role::Script);
     assert!(eventually(5, || sup.status().state == RuntimeState::Stopped));
-    assert!(sup.endpoint(Role::Script).is_err());
+    // Retry starts the count again: one more failure is not "failed" yet.
+    let got = sup.endpoint(Role::Script).err();
+    assert!(
+        matches!(got, Some(RuntimeError::Start(Role::Script, _))),
+        "{got:?}"
+    );
+    assert_eq!(sup.status().state, RuntimeState::Stopped);
     assert_eq!(seen.count(), 4);
 }
 
@@ -487,17 +526,50 @@ fn a_taken_port_is_tried_again_with_another() {
 }
 
 #[test]
+fn an_earlier_bind_error_does_not_make_a_later_failure_a_taken_port() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["bindfail", "exit"], &seen));
+    let got = sup.endpoint(Role::Script).err();
+    assert!(
+        matches!(got, Some(RuntimeError::Start(Role::Script, _))),
+        "{got:?}"
+    );
+    assert_eq!(
+        seen.count(),
+        2,
+        "the load error is not retried on a third port"
+    );
+}
+
+#[test]
 fn a_server_without_our_alias_is_not_used() {
     let _one = serial();
     let w = world(&[Feature::Script]);
     let seen = Arc::new(Launches::default());
     let sup = RuntimeSupervisor::new(config(&w.layout, &["wrongalias"], &seen));
-    assert!(matches!(
-        sup.endpoint(Role::Script),
-        Err(RuntimeError::Start(Role::Script, _))
-    ));
+    let got = sup.endpoint(Role::Script).err();
+    assert!(
+        matches!(got, Some(RuntimeError::Start(Role::Script, _))),
+        "{got:?}"
+    );
     assert_eq!(seen.count(), 3, "three ports tried");
     assert_eq!(sup.status().pid, None);
+}
+
+#[test]
+fn a_server_dying_before_the_alias_check_is_a_failed_start() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["dieonmodels"], &seen));
+    let got = sup.endpoint(Role::Script).err();
+    assert!(
+        matches!(&got, Some(RuntimeError::Start(Role::Script, why)) if why.contains("exited")),
+        "{got:?}"
+    );
+    assert_eq!(seen.count(), 1, "not retried on another port");
 }
 
 #[test]
@@ -614,6 +686,12 @@ fn a_passed_check_after_an_update_keeps_it() {
         after.record(Feature::Script).unwrap().current.blobs[0].sha256,
         sha(b"lfm3-new")
     );
+    // The check runs once per update, not on every start.
+    assert!(sup.stop_all_and_wait(Duration::from_secs(10)));
+    assert!(sup.endpoint(Role::Script).is_ok());
+    assert_eq!(seen.count(), 2);
+    let log = fs::read_to_string(w.layout.runtime_log()).unwrap();
+    assert_eq!(log.matches("works after the update").count(), 1, "{log}");
 }
 
 /// Re-runs this binary as a second app process; it does what `AIFM_HOLDER` says.

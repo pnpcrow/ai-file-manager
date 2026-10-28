@@ -8,7 +8,10 @@
 //! - `bindfail`: prints llama.cpp's bind error and exits 1.
 //! - `exit`: prints an error and exits 1.
 //! - `die:<ms>`: works, then exits that long after getting ready.
+//! - `mute:<ms>`: works, then stops answering that long after getting ready (but
+//!   keeps running).
 //! - `wrongalias`: lists another model in `/v1/models`.
+//! - `dieonmodels`: answers `/health`, then exits when asked for `/v1/models`.
 //! - `badchat`: chat requests fail with 500.
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -37,6 +40,8 @@ pub fn fake_server_main() {
         "fake llama-server: mode {} port {} alias {}",
         mode, port, alias
     );
+    // Real servers can print request headers; the key must not reach the log.
+    eprintln!("fake llama-server: echo [{}]", key);
     if mode == "exit" {
         eprintln!("error: failed to load model");
         std::process::exit(1);
@@ -72,6 +77,12 @@ pub fn fake_server_main() {
         };
         let (mode, key, alias) = (mode.clone(), key.clone(), alias.clone());
         let ready = started.elapsed() >= load;
+        if let Some(ms) = mode.strip_prefix("mute:") {
+            if started.elapsed() >= load + Duration::from_millis(ms.parse().unwrap()) {
+                drop(stream);
+                continue;
+            }
+        }
         std::thread::spawn(move || handle(stream, &mode, &key, &alias, ready));
     }
 }
@@ -110,6 +121,10 @@ fn handle(stream: TcpStream, mode: &str, key: &str, alias: &str, ready: bool) {
             401,
             r#"{"error":{"message":"Invalid API Key"}}"#.to_string(),
         ),
+        ("GET", "/v1/models") if mode == "dieonmodels" => {
+            eprintln!("fake llama-server: crashing");
+            std::process::exit(3);
+        }
         ("GET", "/v1/models") => {
             let id = if mode == "wrongalias" { "other" } else { alias };
             (

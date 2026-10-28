@@ -1033,7 +1033,7 @@ impl Worker {
         }
         if serves_alias(port, key, role.alias()) {
             Ok(())
-        } else if let Ok(Some(status)) = child.try_wait() {
+        } else if let Some(status) = exited_within(child, Duration::from_millis(200)) {
             // Ours answered /health and then died: a failed start, not a taken port.
             Err(StartFail::Other(format!(
                 "the server exited ({}) while starting",
@@ -1161,6 +1161,18 @@ fn short_agent() -> ureq::Agent {
         .timeout_connect(Duration::from_millis(500))
         .timeout(Duration::from_secs(2))
         .build()
+}
+
+/// The exit status of `child` if it ends within `wait`.
+fn exited_within(child: &mut Child, wait: Duration) -> Option<std::process::ExitStatus> {
+    let until = Instant::now() + wait;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+            _ => return None,
+        }
+    }
 }
 
 /// The status of `GET /health`; `None` without an HTTP answer.
