@@ -67,6 +67,10 @@ impl InstallLock {
     }
 
     /// Whether this lock guards `layout`'s folder.
+    ///
+    /// Compares the paths as given, without resolving links, `..` or letter case. Every
+    /// caller builds its `Layout` the same way, so the paths match; if they ever did not,
+    /// cleanup would be refused, which is the safe direction.
     pub fn guards(&self, layout: &Layout) -> bool {
         self.root == layout.root
     }
