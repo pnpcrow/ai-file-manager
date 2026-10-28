@@ -1,6 +1,5 @@
 /target
 /dist
-Cargo.lock
 *.bak
 *.tmp
 .DS_Store
