@@ -209,3 +209,77 @@ fn saving_keeps_the_config_mode_without_group_or_other_write() {
         .is_symlink());
     assert_eq!(mode(&real), 0o640);
 }
+
+#[test]
+fn a_leftover_in_place_backup_is_reported_with_the_key_notice_after_load() {
+    use ai_file_manager::config::in_place_backup_path;
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    // A version 0 file whose key cannot be moved: the key notice is shown too.
+    fs::write(
+        &path,
+        br#"{"ai": {"large_ai_provider": "OpenAiApi", "endpoint_url": "https://api.openai.com/v1", "api_key": "sk-0123456789abcdef"}}"#,
+    )
+    .unwrap();
+    let data = dir.path().join("data");
+    let recovery = data.join("recovery");
+    fs::create_dir_all(&recovery).unwrap();
+    let backup = in_place_backup_path(&path, &recovery);
+    fs::write(&backup, b"{}").unwrap();
+    let two_hours_ago = SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+    let make = |name: &str, old: bool| {
+        let p = recovery.join(name);
+        let f = fs::File::create(&p).unwrap();
+        if old {
+            f.set_modified(two_hours_ago).unwrap();
+        }
+        p
+    };
+    let stale = make(".inplace.a1B2c3.tmp", true);
+    let fresh = make(".inplace.d4E5f6.tmp", false);
+    let other = make("notes.tmp", true);
+
+    let cfg = AppConfig::load_with(
+        &path,
+        KeyStoreHandle(Arc::new(MemoryKeyStore::failing())),
+        Some(data.clone()),
+    );
+    assert_eq!(cfg.in_place_backup_left.as_deref(), Some(backup.as_path()));
+    let recovery_notice = cfg.in_place_backup_notice(false).unwrap();
+    let key_notice = cfg.ai.key_notice(false).unwrap();
+    let both = cfg.startup_notice(false).unwrap();
+    assert!(
+        both.contains(&recovery_notice) && both.contains(&key_notice),
+        "{}",
+        both
+    );
+    assert!(!stale.exists(), "an old in-place temp file stays");
+    assert!(fresh.exists() && other.exists() && backup.exists());
+
+    // Without a data folder nothing is looked up.
+    let cfg = load(&path);
+    assert_eq!(cfg.in_place_backup_left, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_backup_name_linking_to_a_foreign_file_does_not_change_that_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    fs::write(&path, b"{}").unwrap();
+    let foreign = dir.path().join("someone-elses.txt");
+    fs::write(&foreign, b"x").unwrap();
+    fs::set_permissions(&foreign, fs::Permissions::from_mode(0o644)).unwrap();
+    let link = dir.path().join("config.json.x.bak");
+    std::os::unix::fs::symlink(&foreign, &link).unwrap();
+
+    load(&path);
+    assert_eq!(mode(&foreign), 0o644);
+    assert!(fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+}

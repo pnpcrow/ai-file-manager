@@ -113,8 +113,7 @@ impl AiCommanderApp {
                 reason
             ),
             None => config
-                .in_place_backup_notice(config.language == Language::Korean)
-                .or_else(|| config.ai.key_notice(config.language == Language::Korean))
+                .startup_notice(config.language == Language::Korean)
                 .unwrap_or_else(|| "Ready — Press [Space] for Quick Look Preview, [F5] Copy, [F6] Move, [F7] Mkdir, [F8] Delete".to_string()),
         };
         let legacy_key_prompt_open = config.ai.needs_legacy_key_decision();

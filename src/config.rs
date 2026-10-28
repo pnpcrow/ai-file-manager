@@ -1396,6 +1396,11 @@ pub struct AppConfig {
     /// backup holds the contents from before it.
     #[serde(skip)]
     pub in_place_backup_left: Option<PathBuf>,
+    /// The app's data folder ([`data_dir`]) for files that live outside config.json:
+    /// in-place save backups (`recovery/`). [`Self::load`] sets the real one; other
+    /// constructors leave it empty, so tests never touch the real folder.
+    #[serde(skip)]
+    pub data_dir: Option<PathBuf>,
 }
 
 /// Timestamped backups (`config.json.<secs>.bak`) kept next to the config. The first
@@ -1428,6 +1433,7 @@ impl Default for AppConfig {
             save_blocked_for: None,
             key_store: KeyStoreHandle::default(),
             in_place_backup_left: None,
+            data_dir: None,
         }
     }
 }
@@ -1442,10 +1448,16 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
-        Self::load_with_key_store(
+        Self::load_with(
             &Self::config_file_path(),
             KeyStoreHandle::new(crate::secrets::OsKeyStore::new()),
+            data_dir(),
         )
+    }
+
+    /// [`Self::load_with`] without a data folder.
+    pub fn load_with_key_store(path: &Path, store: KeyStoreHandle) -> Self {
+        Self::load_with(path, store, None)
     }
 
     /// [`Self::load_from`], then API keys:
@@ -1457,13 +1469,20 @@ impl AppConfig {
     ///   environment variable `AIFM_API_KEY_<ID>`.
     ///
     /// A version 0 file is first copied to `config.json.v0.bak` with the key blanked.
-    pub fn load_with_key_store(path: &Path, store: KeyStoreHandle) -> Self {
+    ///
+    /// `data_dir` is the app's data folder (see [`Self::data_dir`]). Leftover temporary
+    /// files of in-place saves in its `recovery/` folder are removed here.
+    pub fn load_with(path: &Path, store: KeyStoreHandle, data_dir: Option<PathBuf>) -> Self {
         let (mut cfg, migrated) = Self::read_and_migrate(path);
         cfg.key_store = store;
+        cfg.data_dir = data_dir;
         if migrated {
             Self::backup_before_migration(path);
         }
-        cfg.in_place_backup_left = recovery_dir().and_then(|dir| in_place_backup_left(path, &dir));
+        if let Some(dir) = cfg.recovery_dir() {
+            remove_stale_temp_files_in(&dir, INPLACE_TEMP_PREFIX, STALE_TEMP_AGE);
+            cfg.in_place_backup_left = in_place_backup_left(path, &dir);
+        }
         let key_moved = cfg.attach_api_key();
         if (migrated || key_moved) && cfg.save_blocked_for.is_none() {
             let _ = cfg.save_to(path);
@@ -1721,6 +1740,19 @@ impl AppConfig {
         })
     }
 
+    /// What to tell the user at startup about settings: an in-place save backup that was
+    /// left behind and the key notices, together. `None` when there is nothing.
+    pub fn startup_notice(&self, is_ko: bool) -> Option<String> {
+        let notices: Vec<String> = [
+            self.in_place_backup_notice(is_ko),
+            self.ai.key_notice(is_ko),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!notices.is_empty()).then(|| notices.join("  ·  "))
+    }
+
     /// Why saving is blocked, if it is: the config could not be loaded and its backup
     /// failed, so writing would overwrite the only copy of the user's settings.
     pub fn save_blocked_reason(&self) -> Option<String> {
@@ -1905,7 +1937,12 @@ impl AppConfig {
         } else {
             FileMode::KeepExisting
         };
-        write_file(path, json.as_bytes(), recovery_dir().as_deref(), mode)
+        write_file(path, json.as_bytes(), self.recovery_dir().as_deref(), mode)
+    }
+
+    /// `recovery/` in [`Self::data_dir`].
+    fn recovery_dir(&self) -> Option<PathBuf> {
+        self.data_dir.as_ref().map(|d| d.join("recovery"))
     }
 }
 
@@ -2079,7 +2116,14 @@ pub fn remove_stale_temp_files(path: &Path, max_age: std::time::Duration) {
     } else {
         dir
     };
-    let prefix = temp_prefix(&name.to_string_lossy());
+    remove_stale_temp_files_in(dir, &temp_prefix(&name.to_string_lossy()), max_age);
+}
+
+/// Prefix of the temporary file an in-place save writes its backup through.
+const INPLACE_TEMP_PREFIX: &str = ".inplace.";
+
+/// Removes `{prefix}*.tmp` files in `dir` older than `max_age`. Best effort.
+fn remove_stale_temp_files_in(dir: &Path, prefix: &str, max_age: std::time::Duration) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -2087,7 +2131,7 @@ pub fn remove_stale_temp_files(path: &Path, max_age: std::time::Duration) {
         let file_name = entry.file_name();
         let file_name = file_name.to_string_lossy();
         let ours = file_name.len() > prefix.len() + TEMP_SUFFIX.len()
-            && file_name.starts_with(&prefix)
+            && file_name.starts_with(prefix)
             && file_name.ends_with(TEMP_SUFFIX);
         if !ours {
             continue;
@@ -2114,15 +2158,19 @@ fn resolve_symlink(path: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
-/// Folder for safety backups of in-place saves: `<local data dir>/ai-file-manager/recovery`
-/// (for example `~/.local/share/ai-file-manager/recovery` or
-/// `%LOCALAPPDATA%\ai-file-manager\recovery`), else `~/.ai-file-manager/recovery`. It is
-/// outside the system temp folder so the backup survives a reboot.
-pub fn recovery_dir() -> Option<PathBuf> {
+/// The app's data folder: `<local data dir>/ai-file-manager` (for example
+/// `~/.local/share/ai-file-manager` or `%LOCALAPPDATA%\ai-file-manager`), else
+/// `~/.ai-file-manager`.
+pub fn data_dir() -> Option<PathBuf> {
     dirs::data_local_dir()
         .map(|d| d.join("ai-file-manager"))
         .or_else(|| dirs::home_dir().map(|h| h.join(".ai-file-manager")))
-        .map(|d| d.join("recovery"))
+}
+
+/// Folder for safety backups of in-place saves: `recovery/` in [`data_dir`]. It is
+/// outside the system temp folder so the backup survives a reboot.
+pub fn recovery_dir() -> Option<PathBuf> {
+    data_dir().map(|d| d.join("recovery"))
 }
 
 /// Where the in-place save of `target` keeps its safety backup inside `recovery_dir`:
@@ -2223,7 +2271,7 @@ fn write_in_place(
     let backup = (|| -> std::io::Result<()> {
         std::fs::create_dir_all(recovery_dir)?;
         let mut tmp = tempfile::Builder::new()
-            .prefix(".inplace.")
+            .prefix(INPLACE_TEMP_PREFIX)
             .suffix(TEMP_SUFFIX)
             .tempfile_in(recovery_dir)?;
         tmp.write_all(&old)?;
