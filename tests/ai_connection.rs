@@ -680,6 +680,85 @@ fn a_test_host_can_stand_in_for_an_external_server() {
 }
 
 #[test]
+fn a_connection_test_sends_only_the_fixed_sample() {
+    use ai_file_manager::ai_settings::AiSettingsWindow;
+
+    let (base, seen) = fake_server(|_, path| match path {
+        "/v1/models" => ok(r#"{"data":[{"id":"m-1"}]}"#),
+        "/v1/embeddings" => ok(r#"{"data":[{"embedding":[0.5]}]}"#),
+        "/v1/systemone" => ok(r#"{"answers":{"q":true}}"#),
+        _ => chat_ok(),
+    });
+    // App state the test must not send: folders, bookmarks, data paths.
+    const PRIVATE: &str = "private-folder-7f3a";
+    let mut cfg = AppConfig {
+        bookmarks: vec![std::path::PathBuf::from(format!(
+            "/home/u/{}/a.pdf",
+            PRIVATE
+        ))],
+        data_dir: Some(std::path::PathBuf::from(format!("/home/u/{}", PRIVATE))),
+        ..AppConfig::default()
+    };
+    let id = cfg.ai.add_connection(ConnectionPreset::Custom);
+    let conn = cfg.ai.connection_mut(&id).unwrap();
+    conn.base_url = base;
+    conn.model = "m-1".into();
+    conn.name = format!("{} connection", PRIVATE);
+
+    let mut window = AiSettingsWindow::default();
+    window.start_test(&cfg, &id, false);
+    let health = ConnectionHealth::default();
+    let end = Instant::now() + Duration::from_secs(20);
+    while !window.poll_tests(&mut cfg, &health) {
+        assert!(Instant::now() < end, "test did not finish");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    fn strings(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::String(s) => out.push(s.clone()),
+            serde_json::Value::Array(a) => a.iter().for_each(|x| strings(x, out)),
+            serde_json::Value::Object(o) => o.values().for_each(|x| strings(x, out)),
+            _ => {}
+        }
+    }
+    let allowed = [
+        "m-1",
+        "system",
+        "user",
+        "text",
+        "image_url",
+        "noul",
+        "You are a connection test.",
+        "Reply with the single word OK.",
+        "What color is this image? One word.",
+        "connection test",
+        "Is this a test?",
+        ai_file_manager::ai_connection::TEST_PNG_DATA_URL,
+    ];
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 5, "models, chat, image, embeddings, systemone");
+    for s in seen.iter() {
+        assert!(!s.head.contains(PRIVATE), "{}", s.head);
+        let mut found = Vec::new();
+        strings(&s.body, &mut found);
+        for text in found {
+            assert!(
+                allowed.contains(&text.as_str()),
+                "{} sent {:?}",
+                s.path,
+                text
+            );
+        }
+    }
+    let images: Vec<_> = seen
+        .iter()
+        .filter(|s| s.body.to_string().contains("data:image"))
+        .collect();
+    assert_eq!(images.len(), 1, "one 1x1 image");
+}
+
+#[test]
 fn anthropic_gets_an_explicit_max_tokens() {
     let mut cfg = AppConfig::default();
     let anthropic = cfg.ai.add_connection(ConnectionPreset::Anthropic);
