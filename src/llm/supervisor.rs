@@ -1,0 +1,1233 @@
+//! Runs the local `llama-server` (plan, sections 3.3, 3.4 and 3.8.5).
+//!
+//! One [`RuntimeSupervisor`] per data folder and process ([`for_layout`]). At most one
+//! server runs at a time: asking for another role stops the current one (after its
+//! requests finish, at most [`SupervisorConfig::swap_wait`]) and starts the new one.
+//! Across processes `state/runtime.lock` keeps it to one: a process that cannot take
+//! the lock gets [`RuntimeError::Busy`].
+//!
+//! A single long-lived thread owns the server process: it starts it (on Linux the
+//! parent-death signal is tied to the starting thread), watches it every
+//! [`SupervisorConfig::poll`], restarts it after a crash (1, 2, 4 s; three failures in
+//! five minutes stop it as [`RuntimeState::Failed`] until "retry"), and ends it after
+//! [`SupervisorConfig::stop_idle`] without use. Request threads only wait for it.
+//!
+//! The server listens on `127.0.0.1` at a free port, with a fresh 32-byte key passed in
+//! `LLAMA_API_KEY`. Readiness is `/health`, then `/v1/models` with the key must list
+//! the role's alias, which tells our server from another program on the same port.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crate::ai_connection::{
+    AiEndpoint, AiError, Capabilities, ChatRequest, ConnectionTarget, OpenAiCompatClient,
+    ThinkingOff,
+};
+
+use crate::secrets::SecretString;
+
+use super::child::{self, PidRecord};
+use super::installer;
+use super::launch::{self, NotReady, Role, ServerLaunch};
+use super::lock::{RuntimeLock, RUNTIME_BUSY};
+use super::manifest::Feature;
+use super::store::{InstalledState, Layout};
+
+/// Builds the command for a launch, given its arguments. The default runs
+/// [`ServerLaunch::exe`]; tests run a fake server instead.
+pub type Launcher = Arc<dyn Fn(&ServerLaunch, &[String]) -> Command + Send + Sync>;
+
+/// Lines of server output kept for the UI.
+pub const LOG_TAIL_LINES: usize = 50;
+/// The log file is moved to `runtime.log.1` when a server starts and it is larger.
+const LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
+/// Tries with a new port when the first one was taken in the meantime.
+const PORT_TRIES: usize = 3;
+
+#[derive(Clone)]
+pub struct SupervisorConfig {
+    pub layout: Layout,
+    pub launcher: Launcher,
+    /// Longest wait for the model to load.
+    pub load_timeout: Duration,
+    /// `--sleep-idle-seconds`: the server drops the model from memory after this.
+    pub sleep_idle_secs: u64,
+    /// The process is ended this long after the last request.
+    pub stop_idle: Duration,
+    /// Longest wait for running requests before another role's server replaces this one.
+    pub swap_wait: Duration,
+    /// How often the process is checked.
+    pub poll: Duration,
+    /// How often `/health` is called while the server is ready.
+    pub health_every: Duration,
+    /// Waits before each restart after a crash; the last repeats.
+    pub restart_backoff: Vec<Duration>,
+    /// Failures counted within this window...
+    pub failure_window: Duration,
+    /// ...that make a role [`RuntimeState::Failed`].
+    pub max_failures: usize,
+    /// Timeout of one request to the server.
+    pub request_timeout: Duration,
+    /// Time between `SIGTERM` and `SIGKILL` on Unix.
+    pub grace: Duration,
+}
+
+impl SupervisorConfig {
+    pub fn new(layout: Layout) -> Self {
+        Self {
+            layout,
+            launcher: Arc::new(|launch, args| {
+                let mut cmd = Command::new(&launch.exe);
+                cmd.args(args);
+                cmd
+            }),
+            load_timeout: Duration::from_secs(120),
+            sleep_idle_secs: 300,
+            stop_idle: Duration::from_secs(15 * 60),
+            swap_wait: Duration::from_secs(10),
+            poll: Duration::from_millis(200),
+            health_every: Duration::from_secs(5),
+            restart_backoff: vec![
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+            ],
+            failure_window: Duration::from_secs(5 * 60),
+            max_failures: 3,
+            request_timeout: Duration::from_secs(120),
+            grace: Duration::from_secs(3),
+        }
+    }
+}
+
+/// What the UI shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuntimeState {
+    Stopped,
+    Starting(Role),
+    Ready(Role),
+    /// It crashed and is started again shortly.
+    Restarting(Role),
+    /// It failed too often; nothing is tried until "retry".
+    Failed(Role),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuntimeError {
+    /// No feature for the role is installed. No server is started.
+    NotInstalled(Role),
+    /// Installed, but a file is missing or damaged.
+    Broken(Role, String),
+    /// Another app process runs the local AI (`state/runtime.lock`).
+    Busy,
+    /// Gave up after repeated failures; "retry" clears it.
+    Failed(Role, String),
+    /// This start failed.
+    Start(Role, String),
+    /// Waited too long for the server.
+    Timeout(Role),
+    /// The app is closing.
+    ShutDown,
+}
+
+impl RuntimeError {
+    pub fn message(&self, is_ko: bool) -> String {
+        match self {
+            RuntimeError::NotInstalled(r) => {
+                if is_ko {
+                    format!(
+                        "로컬 {} 모델이 설치되어 있지 않습니다. [로컬 AI]에서 설치하세요.",
+                        r.label(true)
+                    )
+                } else {
+                    format!(
+                        "The local {} model is not installed. Install it under [Local AI].",
+                        r.label(false)
+                    )
+                }
+            }
+            RuntimeError::Broken(r, why) => {
+                if is_ko {
+                    format!(
+                        "로컬 {} 모델 파일이 손상되었습니다({}). [로컬 AI]에서 다시 설치하세요.",
+                        r.label(true),
+                        why
+                    )
+                } else {
+                    format!("The local {} model files are damaged ({}). Install it again under [Local AI].", r.label(false), why)
+                }
+            }
+            RuntimeError::Busy => super::lock::localize(RUNTIME_BUSY, is_ko),
+            RuntimeError::Failed(r, why) => {
+                if is_ko {
+                    format!("로컬 {} 서버가 계속 실패해 멈췄습니다: {}. [로컬 AI]에서 \"다시 시도\"를 누르세요.", r.label(true), why)
+                } else {
+                    format!("The local {} server kept failing and was stopped: {}. Press \"Retry\" under [Local AI].", r.label(false), why)
+                }
+            }
+            RuntimeError::Start(r, why) => {
+                if is_ko {
+                    format!("로컬 {} 서버를 시작하지 못했습니다: {}", r.label(true), why)
+                } else {
+                    format!(
+                        "Could not start the local {} server: {}",
+                        r.label(false),
+                        why
+                    )
+                }
+            }
+            RuntimeError::Timeout(r) => {
+                if is_ko {
+                    format!("로컬 {} 서버가 제때 준비되지 않았습니다.", r.label(true))
+                } else {
+                    format!(
+                        "The local {} server did not get ready in time.",
+                        r.label(false)
+                    )
+                }
+            }
+            RuntimeError::ShutDown => {
+                if is_ko {
+                    "앱을 닫는 중입니다.".to_string()
+                } else {
+                    "The app is closing.".to_string()
+                }
+            }
+        }
+    }
+}
+
+/// A one-time message about something the supervisor did on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Notice {
+    /// The check after an update failed, so the previous version is used again.
+    UpdateRolledBack(Feature),
+    /// The check after an update failed and going back failed too.
+    UpdateCheckFailed(Feature, String),
+}
+
+impl Notice {
+    pub fn message(&self, is_ko: bool) -> String {
+        match self {
+            Notice::UpdateRolledBack(f) => {
+                if is_ko {
+                    format!(
+                        "⚠ {} 업데이트 후 확인에 실패해 이전 판으로 되돌렸습니다.",
+                        f.label(true)
+                    )
+                } else {
+                    format!("⚠ {} failed its check after the update; the previous version is used again.", f.label(false))
+                }
+            }
+            Notice::UpdateCheckFailed(f, why) => {
+                if is_ko {
+                    format!(
+                        "⚠ {} 업데이트 후 확인에 실패했고 되돌리지도 못했습니다: {}",
+                        f.label(true),
+                        why
+                    )
+                } else {
+                    format!(
+                        "⚠ {} failed its check after the update and could not be rolled back: {}",
+                        f.label(false),
+                        why
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// A snapshot for the UI.
+#[derive(Debug, Clone)]
+pub struct RuntimeStatus {
+    pub state: RuntimeState,
+    /// The last thing that went wrong.
+    pub last_error: Option<RuntimeError>,
+    pub notice: Option<Notice>,
+    pub log_tail: Vec<String>,
+    /// The server's process id while one runs.
+    pub pid: Option<u32>,
+    pub port: Option<u16>,
+    pub in_flight: usize,
+}
+
+enum Cmd {
+    Ensure(Role),
+    StopAll,
+    Retry(Role),
+    Shutdown,
+}
+
+struct Ready {
+    role: Role,
+    port: u16,
+    key: SecretString,
+    caps: Capabilities,
+}
+
+struct Inner {
+    state: RuntimeState,
+    /// Set once a started server passed its checks.
+    ready: Option<Ready>,
+    /// A swap is waiting for running requests: no new ones for the current role.
+    swapping: bool,
+    in_flight: usize,
+    last_used: Instant,
+    /// Counts finished start attempts; `results` holds the failed ones.
+    attempts: u64,
+    results: VecDeque<(u64, Role, RuntimeError)>,
+    failed: BTreeMap<Role, String>,
+    last_error: Option<RuntimeError>,
+    notice: Option<Notice>,
+    /// A request could not connect: check the server now.
+    suspect: bool,
+    log_tail: VecDeque<String>,
+    /// How many lines were ever logged, to tell one start's lines from earlier ones.
+    log_seq: u64,
+    pid: Option<u32>,
+    shut_down: bool,
+}
+
+struct Shared {
+    cfg: SupervisorConfig,
+    inner: Mutex<Inner>,
+    cv: Condvar,
+    tx: Mutex<mpsc::Sender<Cmd>>,
+    /// Set by stop requests so a start in progress gives up.
+    cancel: AtomicBool,
+    log_file: Mutex<Option<File>>,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn send(&self, cmd: Cmd) {
+        let _ = self.tx.lock().unwrap_or_else(|e| e.into_inner()).send(cmd);
+    }
+
+    fn log(&self, line: &str) {
+        {
+            let mut g = self.lock();
+            if g.log_tail.len() == LOG_TAIL_LINES {
+                g.log_tail.pop_front();
+            }
+            g.log_tail.push_back(line.to_string());
+            g.log_seq += 1;
+        }
+        if let Some(f) = self
+            .log_file
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            let _ = writeln!(f, "{}", line);
+        }
+    }
+}
+
+pub struct RuntimeSupervisor {
+    shared: Arc<Shared>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl RuntimeSupervisor {
+    /// Starts the supervisor thread. No server is started until one is asked for.
+    pub fn new(cfg: SupervisorConfig) -> Arc<RuntimeSupervisor> {
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared {
+            cfg,
+            inner: Mutex::new(Inner {
+                state: RuntimeState::Stopped,
+                ready: None,
+                swapping: false,
+                in_flight: 0,
+                last_used: Instant::now(),
+                attempts: 0,
+                results: VecDeque::new(),
+                failed: BTreeMap::new(),
+                last_error: None,
+                notice: None,
+                suspect: false,
+                log_tail: VecDeque::new(),
+                log_seq: 0,
+                pid: None,
+                shut_down: false,
+            }),
+            cv: Condvar::new(),
+            tx: Mutex::new(tx),
+            cancel: AtomicBool::new(false),
+            log_file: Mutex::new(None),
+        });
+        let worker = Worker {
+            shared: shared.clone(),
+            rx,
+            running: None,
+            lock: None,
+            confirmed: BTreeSet::new(),
+            failures: HashMap::new(),
+            restart_at: None,
+        };
+        let thread = std::thread::Builder::new()
+            .name("llama-runtime".into())
+            .spawn(move || worker.run())
+            .expect("spawn the runtime thread");
+        Arc::new(RuntimeSupervisor {
+            shared,
+            thread: Mutex::new(Some(thread)),
+        })
+    }
+
+    /// The server for `role`, started (or swapped in) if needed. Blocks until it is
+    /// ready, so call it from a worker thread, never the UI thread. Not installed means
+    /// an error at once and no server.
+    pub fn endpoint(&self, role: Role) -> Result<LocalRuntimeEndpoint, RuntimeError> {
+        let sh = &self.shared;
+        let cfg = &sh.cfg;
+        let limit = cfg.swap_wait + cfg.load_timeout * PORT_TRIES as u32 + Duration::from_secs(30);
+        let deadline = Instant::now() + limit;
+        let mut g = sh.lock();
+        let mut asked: Option<u64> = None;
+        loop {
+            if g.shut_down {
+                return Err(RuntimeError::ShutDown);
+            }
+            if let Some(why) = g.failed.get(&role) {
+                return Err(RuntimeError::Failed(role, why.clone()));
+            }
+            if !g.swapping {
+                if let Some(r) = g.ready.as_ref().filter(|r| r.role == role) {
+                    let target = target(role, r.port, r.key.clone(), r.caps.clone(), cfg);
+                    g.in_flight += 1;
+                    g.last_used = Instant::now();
+                    return Ok(LocalRuntimeEndpoint {
+                        client: OpenAiCompatClient::new(target),
+                        role,
+                        shared: sh.clone(),
+                    });
+                }
+            }
+            if let Some(since) = asked {
+                if let Some((_, _, e)) = g.results.iter().find(|(n, r, _)| *n > since && *r == role)
+                {
+                    return Err(e.clone());
+                }
+            }
+            if asked.is_none_or(|since| g.attempts > since) {
+                asked = Some(g.attempts);
+                sh.send(Cmd::Ensure(role));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(RuntimeError::Timeout(role));
+            }
+            g = sh
+                .cv
+                .wait_timeout(g, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    pub fn status(&self) -> RuntimeStatus {
+        let g = self.shared.lock();
+        RuntimeStatus {
+            state: g.state.clone(),
+            last_error: g.last_error.clone(),
+            notice: g.notice.clone(),
+            log_tail: g.log_tail.iter().cloned().collect(),
+            pid: g.pid,
+            port: g.ready.as_ref().map(|r| r.port),
+            in_flight: g.in_flight,
+        }
+    }
+
+    /// Clears the one-time notice.
+    pub fn take_notice(&self) -> Option<Notice> {
+        self.shared.lock().notice.take()
+    }
+
+    /// "Unload all now": ends the server without waiting for running requests (they
+    /// fail). Returns at once.
+    pub fn stop_all(&self) {
+        self.shared.cancel.store(true, Ordering::SeqCst);
+        self.shared.send(Cmd::StopAll);
+    }
+
+    /// [`Self::stop_all`], then waits up to `timeout` for the server to be gone.
+    /// Returns whether it is.
+    pub fn stop_all_and_wait(&self, timeout: Duration) -> bool {
+        self.stop_all();
+        let deadline = Instant::now() + timeout;
+        let mut g = self.shared.lock();
+        loop {
+            if g.pid.is_none() && !matches!(g.state, RuntimeState::Starting(_)) {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            g = self
+                .shared
+                .cv
+                .wait_timeout(g, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    /// Clears [`RuntimeState::Failed`] for `role`; the next request tries again.
+    pub fn retry(&self, role: Role) {
+        self.shared.send(Cmd::Retry(role));
+    }
+
+    /// Ends the server and the supervisor thread. Later requests get
+    /// [`RuntimeError::ShutDown`].
+    pub fn shutdown(&self) {
+        self.shared.cancel.store(true, Ordering::SeqCst);
+        self.shared.send(Cmd::Shutdown);
+        let handle = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for RuntimeSupervisor {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn target(
+    role: Role,
+    port: u16,
+    key: SecretString,
+    caps: Capabilities,
+    cfg: &SupervisorConfig,
+) -> ConnectionTarget {
+    ConnectionTarget {
+        id: format!("local-{}", role.alias()),
+        name: format!("Local {}", role.alias()),
+        base_url: format!("http://127.0.0.1:{}", port),
+        model: role.alias().to_string(),
+        key,
+        timeout: cfg.request_timeout,
+        thinking_off: ThinkingOff::None,
+        temperature: None,
+        max_tokens: None,
+        caps,
+    }
+}
+
+fn caps_for(launch: &ServerLaunch) -> Capabilities {
+    Capabilities {
+        chat: true,
+        vision: launch.mmproj.is_some(),
+        embeddings: false,
+        systemone: launch.role == Role::Classify,
+        embedding_dim: None,
+        tested: true,
+    }
+}
+
+/// One role's server, handed out by [`RuntimeSupervisor::endpoint`]. While it lives
+/// the server is not swapped out or stopped for idleness.
+pub struct LocalRuntimeEndpoint {
+    client: OpenAiCompatClient,
+    role: Role,
+    shared: Arc<Shared>,
+}
+
+impl LocalRuntimeEndpoint {
+    pub fn role(&self) -> Role {
+        self.role
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.client.target().base_url
+    }
+
+    fn watch<T>(&self, r: Result<T, AiError>) -> Result<T, AiError> {
+        if matches!(r, Err(AiError::Connect(_))) {
+            self.shared.lock().suspect = true;
+        }
+        r
+    }
+}
+
+impl Drop for LocalRuntimeEndpoint {
+    fn drop(&mut self) {
+        let mut g = self.shared.lock();
+        g.in_flight = g.in_flight.saturating_sub(1);
+        g.last_used = Instant::now();
+        drop(g);
+        self.shared.cv.notify_all();
+    }
+}
+
+impl AiEndpoint for LocalRuntimeEndpoint {
+    fn chat(&self, req: &ChatRequest) -> Result<String, AiError> {
+        self.watch(self.client.chat(req))
+    }
+
+    fn embeddings(&self, input: &[String]) -> Result<Vec<Vec<f32>>, AiError> {
+        self.watch(self.client.embeddings(input))
+    }
+
+    fn decide(&self, req: &serde_json::Value) -> Result<serde_json::Value, AiError> {
+        self.watch(self.client.decide(req))
+    }
+
+    fn caps(&self) -> &Capabilities {
+        self.client.caps()
+    }
+
+    fn is_external(&self) -> bool {
+        false
+    }
+}
+
+struct Running {
+    role: Role,
+    port: u16,
+    key: SecretString,
+    caps: Capabilities,
+    child: Child,
+    last_health: Instant,
+    health_fails: u32,
+}
+
+enum StartFail {
+    /// Another program had the port, or answered on it; try a new port.
+    PortTaken(String),
+    /// A stop was asked for.
+    Cancelled,
+    Other(String),
+}
+
+/// The supervisor thread. It alone starts, watches and ends the server.
+struct Worker {
+    shared: Arc<Shared>,
+    rx: mpsc::Receiver<Cmd>,
+    running: Option<Running>,
+    lock: Option<RuntimeLock>,
+    /// Features whose update was checked this run.
+    confirmed: BTreeSet<Feature>,
+    failures: HashMap<Role, Vec<Instant>>,
+    restart_at: Option<(Role, Instant)>,
+}
+
+impl Worker {
+    fn cfg(&self) -> &SupervisorConfig {
+        &self.shared.cfg
+    }
+
+    fn layout(&self) -> &Layout {
+        &self.shared.cfg.layout
+    }
+
+    fn run(mut self) {
+        loop {
+            match self.rx.recv_timeout(self.cfg().poll) {
+                Ok(Cmd::Ensure(role)) => self.ensure(role),
+                Ok(Cmd::StopAll) => {
+                    self.shared.cancel.store(false, Ordering::SeqCst);
+                    self.restart_at = None;
+                    self.stop_running();
+                    self.release();
+                    let mut g = self.shared.lock();
+                    if !matches!(g.state, RuntimeState::Failed(_)) {
+                        g.state = RuntimeState::Stopped;
+                    }
+                    drop(g);
+                    self.shared.cv.notify_all();
+                }
+                Ok(Cmd::Retry(role)) => {
+                    self.failures.remove(&role);
+                    let mut g = self.shared.lock();
+                    g.failed.remove(&role);
+                    if g.state == RuntimeState::Failed(role) {
+                        g.state = RuntimeState::Stopped;
+                        g.last_error = None;
+                    }
+                    drop(g);
+                    self.shared.cv.notify_all();
+                }
+                Ok(Cmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.stop_running();
+                    self.release();
+                    let mut g = self.shared.lock();
+                    g.shut_down = true;
+                    g.state = RuntimeState::Stopped;
+                    drop(g);
+                    self.shared.cv.notify_all();
+                    return;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            self.tick();
+        }
+    }
+
+    fn ensure(&mut self, role: Role) {
+        if self.shared.lock().failed.contains_key(&role) {
+            self.shared.cv.notify_all();
+            return;
+        }
+        if let Some(r) = &self.running {
+            if r.role == role {
+                self.shared.cv.notify_all();
+                return;
+            }
+            self.wait_for_requests();
+            self.stop_running();
+        }
+        self.restart_at = None;
+        self.start(role, true);
+    }
+
+    /// Lets running requests finish before a swap, at most `swap_wait`.
+    fn wait_for_requests(&self) {
+        let deadline = Instant::now() + self.cfg().swap_wait;
+        let mut g = self.shared.lock();
+        g.swapping = true;
+        while g.in_flight > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            g = self
+                .shared
+                .cv
+                .wait_timeout(g, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    /// Ends the server, if one runs. The runtime lock is kept.
+    fn stop_running(&mut self) {
+        if let Some(mut r) = self.running.take() {
+            child::stop(&mut r.child, self.cfg().grace);
+            self.shared
+                .log(&format!("[app] stopped the {} server", r.role.alias()));
+        }
+        if let Some(lock) = &self.lock {
+            let _ = child::write_records(self.layout(), &[], lock);
+        }
+        let mut g = self.shared.lock();
+        g.ready = None;
+        g.pid = None;
+        g.swapping = false;
+        drop(g);
+        self.shared.cv.notify_all();
+    }
+
+    fn release(&mut self) {
+        self.lock = None;
+    }
+
+    /// Records the end of a start attempt.
+    fn finish(&mut self, role: Role, result: Result<(), RuntimeError>) {
+        let mut g = self.shared.lock();
+        g.attempts += 1;
+        match result {
+            Ok(()) => g.last_error = None,
+            Err(e) => {
+                let n = g.attempts;
+                if g.results.len() == 16 {
+                    g.results.pop_front();
+                }
+                g.results.push_back((n, role, e.clone()));
+                g.last_error = Some(e);
+                if g.state == RuntimeState::Starting(role) {
+                    g.state = RuntimeState::Stopped;
+                }
+            }
+        }
+        drop(g);
+        self.shared.cv.notify_all();
+    }
+
+    /// Counts a failure of `role`; returns whether it now counts as failed for good.
+    fn count_failure(&mut self, role: Role, why: &str) -> bool {
+        let window = self.cfg().failure_window;
+        let max = self.cfg().max_failures;
+        let list = self.failures.entry(role).or_default();
+        list.retain(|t| t.elapsed() < window);
+        list.push(Instant::now());
+        if list.len() >= max {
+            let mut g = self.shared.lock();
+            g.failed.insert(role, why.to_string());
+            g.state = RuntimeState::Failed(role);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn start(&mut self, role: Role, check_update: bool) {
+        {
+            let mut g = self.shared.lock();
+            g.state = RuntimeState::Starting(role);
+            g.ready = None;
+        }
+        self.shared.cv.notify_all();
+        if self.lock.is_none() {
+            match RuntimeLock::try_acquire(self.layout()) {
+                Ok(lock) => {
+                    let ended = child::clean_stale(self.layout(), &lock);
+                    for pid in ended {
+                        self.shared.log(&format!(
+                            "[app] ended server {} left by an earlier run",
+                            pid
+                        ));
+                    }
+                    self.lock = Some(lock);
+                }
+                Err(e) if e == RUNTIME_BUSY => return self.finish(role, Err(RuntimeError::Busy)),
+                Err(e) => return self.finish(role, Err(RuntimeError::Start(role, e))),
+            }
+        }
+        let state = match InstalledState::load(self.layout()) {
+            Ok(s) => s,
+            Err(e) => {
+                self.release();
+                return self.finish(role, Err(RuntimeError::Start(role, e)));
+            }
+        };
+        let launch = match launch::plan_launch(self.layout(), &state, role) {
+            Ok(l) => l,
+            Err(NotReady::NotInstalled) => {
+                self.release();
+                return self.finish(role, Err(RuntimeError::NotInstalled(role)));
+            }
+            Err(NotReady::Broken(why)) => {
+                self.release();
+                return self.finish(role, Err(RuntimeError::Broken(role, why)));
+            }
+        };
+        let mut last = String::new();
+        for _ in 0..PORT_TRIES {
+            match self.spawn_and_wait(&launch) {
+                Ok(r) => {
+                    self.running = Some(r);
+                    if check_update && !self.check_update(&state, &launch) {
+                        return;
+                    }
+                    self.publish();
+                    return self.finish(role, Ok(()));
+                }
+                Err(StartFail::PortTaken(why)) => last = why,
+                Err(StartFail::Cancelled) => {
+                    self.release();
+                    return self.finish(role, Err(RuntimeError::ShutDown));
+                }
+                Err(StartFail::Other(why)) => {
+                    last = why;
+                    break;
+                }
+            }
+        }
+        self.release();
+        if self.count_failure(role, &last) {
+            return self.finish(role, Err(RuntimeError::Failed(role, last)));
+        }
+        self.finish(role, Err(RuntimeError::Start(role, last)))
+    }
+
+    /// Makes the running server available to requests.
+    fn publish(&mut self) {
+        let Some(r) = &self.running else {
+            return;
+        };
+        let mut g = self.shared.lock();
+        g.ready = Some(Ready {
+            role: r.role,
+            port: r.port,
+            key: r.key.clone(),
+            caps: r.caps.clone(),
+        });
+        g.state = RuntimeState::Ready(r.role);
+        g.pid = Some(r.child.id());
+        g.last_used = Instant::now();
+        g.swapping = false;
+        drop(g);
+        self.shared.cv.notify_all();
+    }
+
+    /// After an update, the first start of the feature asks one short question. If it
+    /// fails the previous version is restored and started instead. Returns whether the
+    /// caller should go on publishing the running server.
+    fn check_update(&mut self, state: &InstalledState, launch: &ServerLaunch) -> bool {
+        let feature = launch.feature;
+        let updated = state.record(feature).is_some_and(|r| r.previous.is_some());
+        if !updated || !self.confirmed.insert(feature) {
+            return true;
+        }
+        let Some(r) = &self.running else {
+            return true;
+        };
+        let mut cfg = self.cfg().clone();
+        cfg.request_timeout = cfg.request_timeout.min(Duration::from_secs(60));
+        let client =
+            OpenAiCompatClient::new(target(r.role, r.port, r.key.clone(), r.caps.clone(), &cfg));
+        let probe = ChatRequest {
+            system: String::new(),
+            user: "Reply with OK.".into(),
+            image_data_url: None,
+            max_tokens: Some(8),
+        };
+        let why = match client.chat(&probe) {
+            Ok(_) => {
+                self.shared
+                    .log(&format!("[app] {} works after the update", feature.id()));
+                return true;
+            }
+            Err(e) => e.to_string(),
+        };
+        self.shared.log(&format!(
+            "[app] {} failed its check after the update: {}",
+            feature.id(),
+            why
+        ));
+        self.stop_running();
+        let notice = match installer::roll_back(self.layout(), feature) {
+            Ok(true) => Notice::UpdateRolledBack(feature),
+            Ok(false) => Notice::UpdateCheckFailed(feature, why),
+            Err(e) => Notice::UpdateCheckFailed(feature, e),
+        };
+        self.shared.lock().notice = Some(notice);
+        self.start(launch.role, false);
+        false
+    }
+
+    fn open_log(&self) {
+        let path = self.layout().runtime_log();
+        if let Some(dir) = path.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        if fs::metadata(&path).is_ok_and(|m| m.len() > LOG_ROTATE_BYTES) {
+            let _ = fs::rename(&path, path.with_extension("log.1"));
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .ok();
+        *self
+            .shared
+            .log_file
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = file;
+    }
+
+    fn spawn_and_wait(&mut self, launch: &ServerLaunch) -> Result<Running, StartFail> {
+        let port = free_port().map_err(|e| StartFail::Other(format!("no free port: {}", e)))?;
+        let key = SecretString::new(random_key().map_err(StartFail::Other)?);
+        let args = launch.args(port, self.cfg().sleep_idle_secs);
+        let mut cmd = (self.cfg().launcher)(launch, &args);
+        cmd.env("LLAMA_API_KEY", key.expose())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let program = PathBuf::from(cmd.get_program());
+        self.open_log();
+        self.shared.log(&format!(
+            "[app] starting the {} server on 127.0.0.1:{}",
+            launch.role.alias(),
+            port
+        ));
+        let since = self.shared.lock().log_seq;
+        let mut child = child::spawn_guarded(&mut cmd)
+            .map_err(|e| StartFail::Other(format!("cannot run {}: {}", launch.exe.display(), e)))?;
+        if let Some(lock) = &self.lock {
+            let _ =
+                child::write_records(self.layout(), &[PidRecord::new(child.id(), &program)], lock);
+        }
+        {
+            self.shared.lock().pid = Some(child.id());
+        }
+        drain(child.stdout.take(), &self.shared, &key);
+        drain(child.stderr.take(), &self.shared, &key);
+        match self.wait_ready(&mut child, launch.role, port, &key, since) {
+            Ok(()) => Ok(Running {
+                role: launch.role,
+                port,
+                key,
+                caps: caps_for(launch),
+                child,
+                last_health: Instant::now(),
+                health_fails: 0,
+            }),
+            Err(e) => {
+                child::stop(&mut child, self.cfg().grace);
+                if let Some(lock) = &self.lock {
+                    let _ = child::write_records(self.layout(), &[], lock);
+                }
+                self.shared.lock().pid = None;
+                Err(e)
+            }
+        }
+    }
+
+    fn wait_ready(
+        &self,
+        child: &mut Child,
+        role: Role,
+        port: u16,
+        key: &SecretString,
+        since: u64,
+    ) -> Result<(), StartFail> {
+        let deadline = Instant::now() + self.cfg().load_timeout;
+        let mut delay = Duration::from_millis(50);
+        loop {
+            if self.shared.cancel.load(Ordering::SeqCst) {
+                return Err(StartFail::Cancelled);
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                // Let the output threads catch up before reading the tail.
+                std::thread::sleep(Duration::from_millis(50));
+                // Only this server's lines: an earlier one may have had a bind error.
+                let tail: Vec<String> = {
+                    let g = self.shared.lock();
+                    let new = usize::try_from(g.log_seq - since).unwrap_or(usize::MAX);
+                    let skip = g.log_tail.len().saturating_sub(new);
+                    g.log_tail.iter().skip(skip).cloned().collect()
+                };
+                let bind = tail.iter().any(|l| {
+                    let l = l.to_ascii_lowercase();
+                    l.contains("bind") || l.contains("address already in use")
+                });
+                let why = format!("the server exited ({}) while starting", status);
+                return Err(if bind {
+                    StartFail::PortTaken(why)
+                } else {
+                    StartFail::Other(why)
+                });
+            }
+            if health(port) == Some(200) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(StartFail::Other(format!(
+                    "the model did not load within {} s",
+                    self.cfg().load_timeout.as_secs()
+                )));
+            }
+            std::thread::sleep(delay);
+            delay = (delay * 2).min(Duration::from_secs(1));
+        }
+        if serves_alias(port, key, role.alias()) {
+            Ok(())
+        } else if let Ok(Some(status)) = child.try_wait() {
+            // Ours answered /health and then died: a failed start, not a taken port.
+            Err(StartFail::Other(format!(
+                "the server exited ({}) while starting",
+                status
+            )))
+        } else {
+            Err(StartFail::PortTaken(format!(
+                "port {} answered without our key and alias",
+                port
+            )))
+        }
+    }
+
+    fn tick(&mut self) {
+        let Some(r) = self.running.as_mut() else {
+            if let Some((role, at)) = self.restart_at {
+                if Instant::now() >= at {
+                    self.restart_at = None;
+                    {
+                        let mut g = self.shared.lock();
+                        g.state = RuntimeState::Restarting(role);
+                    }
+                    self.start(role, true);
+                }
+            }
+            return;
+        };
+        if let Ok(Some(status)) = r.child.try_wait() {
+            let why = format!("the server exited ({})", status);
+            return self.crashed(why);
+        }
+        let (suspect, idle) = {
+            let mut g = self.shared.lock();
+            let idle = g.in_flight == 0 && g.last_used.elapsed() >= self.shared.cfg.stop_idle;
+            (std::mem::take(&mut g.suspect), idle)
+        };
+        if suspect || r.last_health.elapsed() >= self.shared.cfg.health_every {
+            r.last_health = Instant::now();
+            // Any HTTP answer counts as alive: a busy server may answer 503.
+            if health(r.port).is_some() {
+                r.health_fails = 0;
+            } else {
+                r.health_fails += 1;
+                if r.health_fails >= 3 {
+                    return self.crashed("the server stopped answering /health".into());
+                }
+            }
+        }
+        if idle {
+            let role = r.role;
+            self.shared.log(&format!(
+                "[app] unloading the {} server after idle time",
+                role.alias()
+            ));
+            self.stop_running();
+            self.release();
+            self.shared.lock().state = RuntimeState::Stopped;
+            self.shared.cv.notify_all();
+        }
+    }
+
+    fn crashed(&mut self, why: String) {
+        let Some(role) = self.running.as_ref().map(|r| r.role) else {
+            return;
+        };
+        self.shared.log(&format!("[app] {}", why));
+        self.stop_running();
+        let gave_up = self.count_failure(role, &why);
+        let mut g = self.shared.lock();
+        if gave_up {
+            g.last_error = Some(RuntimeError::Failed(role, why));
+            drop(g);
+            self.release();
+        } else {
+            let n = self.failures.get(&role).map_or(1, |l| l.len());
+            let backoff = &self.shared.cfg.restart_backoff;
+            let wait = backoff
+                .get(n - 1)
+                .or(backoff.last())
+                .copied()
+                .unwrap_or_default();
+            g.state = RuntimeState::Restarting(role);
+            g.last_error = Some(RuntimeError::Start(role, why));
+            drop(g);
+            self.restart_at = Some((role, Instant::now() + wait));
+        }
+        self.shared.cv.notify_all();
+    }
+}
+
+/// Reads `pipe` line by line into the log, without the key, until it closes.
+fn drain(pipe: Option<impl Read + Send + 'static>, shared: &Arc<Shared>, key: &SecretString) {
+    let Some(pipe) = pipe else {
+        return;
+    };
+    let shared = shared.clone();
+    let key = key.clone();
+    let _ = std::thread::Builder::new()
+        .name("llama-output".into())
+        .spawn(move || {
+            for line in BufReader::new(pipe).lines() {
+                let Ok(line) = line else {
+                    break;
+                };
+                shared.log(&crate::secrets::redact(&line, &key));
+            }
+        });
+}
+
+/// A port nobody listens on now. Another program may take it before the server does;
+/// the start then fails and is tried with a new port.
+fn free_port() -> std::io::Result<u16> {
+    Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+}
+
+/// 32 random bytes from the operating system, as hex.
+pub fn random_key() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes).map_err(|e| format!("no random numbers: {}", e))?;
+    Ok(hex::encode(bytes))
+}
+
+fn short_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_millis(500))
+        .timeout(Duration::from_secs(2))
+        .build()
+}
+
+/// The status of `GET /health`; `None` without an HTTP answer.
+fn health(port: u16) -> Option<u16> {
+    match short_agent()
+        .get(&format!("http://127.0.0.1:{}/health", port))
+        .call()
+    {
+        Ok(r) => Some(r.status()),
+        Err(ureq::Error::Status(s, _)) => Some(s),
+        Err(_) => None,
+    }
+}
+
+/// Whether `GET /v1/models` with our key lists `alias`.
+fn serves_alias(port: u16, key: &SecretString, alias: &str) -> bool {
+    let Ok(resp) = short_agent()
+        .get(&format!("http://127.0.0.1:{}/v1/models", port))
+        .set("Authorization", &format!("Bearer {}", key.expose()))
+        .call()
+    else {
+        return false;
+    };
+    let Ok(v) = resp.into_json::<serde_json::Value>() else {
+        return false;
+    };
+    v["data"]
+        .as_array()
+        .is_some_and(|d| d.iter().any(|m| m["id"].as_str() == Some(alias)))
+}
+
+static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Arc<RuntimeSupervisor>>>> = OnceLock::new();
+
+fn registry() -> MutexGuard<'static, HashMap<PathBuf, Arc<RuntimeSupervisor>>> {
+    REGISTRY
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// The process's supervisor for `layout`'s data folder, made on first use. Every
+/// window shares it.
+pub fn for_layout(layout: &Layout) -> Arc<RuntimeSupervisor> {
+    registry()
+        .entry(layout.root.clone())
+        .or_insert_with(|| RuntimeSupervisor::new(SupervisorConfig::new(layout.clone())))
+        .clone()
+}
+
+/// The process's supervisor for `cfg`'s data folder, made with `cfg` if there is none
+/// yet (tests use it to put in a fake server).
+pub fn register(cfg: SupervisorConfig) -> Arc<RuntimeSupervisor> {
+    registry()
+        .entry(cfg.layout.root.clone())
+        .or_insert_with(|| RuntimeSupervisor::new(cfg))
+        .clone()
+}
+
+/// The supervisor for `root` if one was made.
+pub fn existing(root: &Path) -> Option<Arc<RuntimeSupervisor>> {
+    registry().get(root).cloned()
+}
+
+/// Ends every server; for app exit.
+pub fn shutdown_all() {
+    let all: Vec<_> = registry().drain().map(|(_, s)| s).collect();
+    for s in all {
+        s.shutdown();
+    }
+}

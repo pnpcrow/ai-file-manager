@@ -1,0 +1,141 @@
+//! A stand-in for `llama-server` for the runtime tests. The test binary runs itself as
+//! the server (see `fake_server_main`); the launcher passes the real command line in
+//! `AIFM_FAKE_ARGS` and the behaviour in `AIFM_FAKE_MODE`:
+//!
+//! - `ok`: answers at once.
+//! - `slow:<ms>`: `/health` says 503 (loading) for that long.
+//! - `hang`: never gets ready.
+//! - `bindfail`: prints llama.cpp's bind error and exits 1.
+//! - `exit`: prints an error and exits 1.
+//! - `die:<ms>`: works, then exits that long after getting ready.
+//! - `wrongalias`: lists another model in `/v1/models`.
+//! - `badchat`: chat requests fail with 500.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::{Duration, Instant};
+
+pub const ARGS_ENV: &str = "AIFM_FAKE_ARGS";
+pub const MODE_ENV: &str = "AIFM_FAKE_MODE";
+
+fn arg(args: &[String], name: &str) -> Option<String> {
+    let i = args.iter().position(|a| a == name)?;
+    args.get(i + 1).cloned()
+}
+
+/// Runs the fake server if this process was started as one; returns otherwise.
+pub fn fake_server_main() {
+    let Ok(json) = std::env::var(ARGS_ENV) else {
+        return;
+    };
+    let args: Vec<String> = serde_json::from_str(&json).unwrap();
+    let mode = std::env::var(MODE_ENV).unwrap_or_else(|_| "ok".into());
+    let key = std::env::var("LLAMA_API_KEY").unwrap_or_default();
+    let port: u16 = arg(&args, "--port").unwrap().parse().unwrap();
+    let alias = arg(&args, "--alias").unwrap();
+    eprintln!(
+        "fake llama-server: mode {} port {} alias {}",
+        mode, port, alias
+    );
+    if mode == "exit" {
+        eprintln!("error: failed to load model");
+        std::process::exit(1);
+    }
+    let listener = match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(l) if mode != "bindfail" => l,
+        _ => {
+            eprintln!(
+                "couldn't bind HTTP server socket, hostname: 127.0.0.1, port: {}",
+                port
+            );
+            std::process::exit(1);
+        }
+    };
+    let started = Instant::now();
+    let load = match mode.strip_prefix("slow:") {
+        Some(ms) => Duration::from_millis(ms.parse().unwrap()),
+        None if mode == "hang" => Duration::from_secs(3600),
+        None => Duration::ZERO,
+    };
+    if let Some(ms) = mode.strip_prefix("die:") {
+        let ms: u64 = ms.parse().unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(load + Duration::from_millis(ms));
+            eprintln!("fake llama-server: crashing");
+            std::process::exit(3);
+        });
+    }
+    println!("main: server is listening on http://127.0.0.1:{}", port);
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else {
+            continue;
+        };
+        let (mode, key, alias) = (mode.clone(), key.clone(), alias.clone());
+        let ready = started.elapsed() >= load;
+        std::thread::spawn(move || handle(stream, &mode, &key, &alias, ready));
+    }
+}
+
+fn handle(stream: TcpStream, mode: &str, key: &str, alias: &str, ready: bool) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_err() {
+        return;
+    }
+    let mut parts = line.split_whitespace();
+    let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    let (method, path) = (method.to_string(), path.to_string());
+    let mut auth = String::new();
+    let mut len = 0usize;
+    loop {
+        let mut h = String::new();
+        if reader.read_line(&mut h).is_err() || h.trim().is_empty() {
+            break;
+        }
+        let (k, v) = h.split_once(':').unwrap_or((&h, ""));
+        match k.trim().to_ascii_lowercase().as_str() {
+            "authorization" => auth = v.trim().to_string(),
+            "content-length" => len = v.trim().parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    let mut body = vec![0u8; len];
+    let _ = reader.read_exact(&mut body);
+    let authed = auth == format!("Bearer {}", key);
+    let (status, text) = match (method.as_str(), path.as_str()) {
+        ("GET", "/health") if ready => (200, r#"{"status":"ok"}"#.to_string()),
+        ("GET", "/health") => (503, r#"{"error":{"message":"Loading model"}}"#.to_string()),
+        _ if !ready => (503, "{}".to_string()),
+        _ if !authed => (
+            401,
+            r#"{"error":{"message":"Invalid API Key"}}"#.to_string(),
+        ),
+        ("GET", "/v1/models") => {
+            let id = if mode == "wrongalias" { "other" } else { alias };
+            (
+                200,
+                format!(r#"{{"object":"list","data":[{{"id":"{}"}}]}}"#, id),
+            )
+        }
+        ("POST", "/v1/chat/completions") if mode == "badchat" => {
+            (500, r#"{"error":{"message":"broken"}}"#.to_string())
+        }
+        ("POST", "/v1/chat/completions") => (
+            200,
+            format!(
+                r#"{{"choices":[{{"message":{{"role":"assistant","content":"OK from {} pid {}"}}}}]}}"#,
+                alias,
+                std::process::id()
+            ),
+        ),
+        _ => (404, "{}".to_string()),
+    };
+    let mut out = stream;
+    let _ = write!(
+        out,
+        "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        status,
+        text.len(),
+        text
+    );
+}
