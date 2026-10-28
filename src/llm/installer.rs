@@ -9,6 +9,7 @@ use std::sync::{mpsc, Arc};
 
 use super::disk;
 use super::fetch::{self, Control, FetchError, Fetcher};
+use super::lock::InstallLock;
 use super::manifest::{Artifact, Feature, Manifest};
 use super::store::{is_runtime_dir_name, is_sha256_hex, InstalledState, Layout, RuntimeRecord};
 use super::unpack::{self, VersionCheck};
@@ -207,6 +208,9 @@ pub enum InstallOutcome {
 /// Downloads, verifies and records `feature`. The feature is written to
 /// `installed.json` only after every file is verified and the runtime is unpacked and
 /// answered `--version`; until then it is not installed. Runs on a worker thread.
+///
+/// Holds the [`InstallLock`] throughout; when another window holds it, nothing is
+/// touched and the outcome is `Paused(lock::BUSY)`.
 pub fn run_install(
     layout: &Layout,
     manifest: &Manifest,
@@ -220,6 +224,10 @@ pub fn run_install(
     };
     let Some(want) = InstalledState::wanted(manifest, feature) else {
         return InstallOutcome::Failed("No pinned runtime for this system".to_string());
+    };
+    let _lock = match InstallLock::try_acquire(layout) {
+        Ok(l) => l,
+        Err(e) => return InstallOutcome::Paused(e),
     };
     // On cancel, unfinished files this install started are deleted; one another
     // feature's paused install started is kept.
@@ -273,6 +281,7 @@ pub fn run_install(
         Ok(s) => s,
         Err(e) => return InstallOutcome::Failed(e),
     };
+    let rt_name_check = rt_name.clone();
     state.runtimes.insert(
         rt_name,
         RuntimeRecord {
@@ -282,6 +291,23 @@ pub fn run_install(
             exe_rel_path: rt.exe_rel_path.clone(),
         },
     );
+    // Last check before recording: every file must still be there.
+    for b in &want.blobs {
+        let ok = fs::symlink_metadata(layout.blob(&b.sha256))
+            .is_ok_and(|m| m.is_file() && m.len() == b.size);
+        if !ok {
+            return InstallOutcome::Failed(format!(
+                "{} disappeared before the install was recorded",
+                b.name
+            ));
+        }
+    }
+    if !runtime_present(layout, &state, &rt_name_check) {
+        return InstallOutcome::Failed(format!(
+            "{} disappeared before the install was recorded",
+            rt_name_check
+        ));
+    }
     state.set_current(feature, want);
     match state.save(layout) {
         Ok(()) => InstallOutcome::Installed,
@@ -329,10 +355,15 @@ pub fn feature_status(
 
 /// Hashes every file of `feature` in full. A file whose hash is wrong is deleted, so
 /// installing again downloads it. Returns the names of the bad files.
-pub fn reverify(layout: &Layout, state: &InstalledState, feature: Feature) -> Vec<String> {
+pub fn reverify(
+    layout: &Layout,
+    state: &InstalledState,
+    feature: Feature,
+) -> Result<Vec<String>, String> {
+    let _lock = InstallLock::try_acquire(layout)?;
     let mut bad = Vec::new();
     let Some(rec) = state.record(feature) else {
-        return bad;
+        return Ok(bad);
     };
     for b in &rec.current.blobs {
         let path = layout.blob(&b.sha256);
@@ -343,7 +374,7 @@ pub fn reverify(layout: &Layout, state: &InstalledState, feature: Feature) -> Ve
             bad.push(b.name.clone());
         }
     }
-    bad
+    Ok(bad)
 }
 
 /// Bytes that removing `feature` (and deleting its files) would free: files no other
@@ -383,12 +414,13 @@ pub fn remove_feature(
     feature: Feature,
     delete_files: bool,
 ) -> Result<u64, String> {
+    let lock = InstallLock::try_acquire(layout)?;
     let mut state = InstalledState::load(layout)?;
     if state.features.remove(feature.id()).is_some() {
         state.save(layout)?;
     }
     if delete_files {
-        collect_garbage(layout, &state, &BTreeSet::new())
+        collect_garbage(layout, &lock, &state, &BTreeSet::new())
     } else {
         Ok(0)
     }
@@ -397,12 +429,13 @@ pub fn remove_feature(
 /// Goes back to the previous version of `feature`; the files of the version rolled
 /// back from are deleted if nothing else uses them.
 pub fn roll_back(layout: &Layout, feature: Feature) -> Result<bool, String> {
+    let lock = InstallLock::try_acquire(layout)?;
     let mut state = InstalledState::load(layout)?;
     if !state.roll_back(feature) {
         return Ok(false);
     }
     state.save(layout)?;
-    collect_garbage(layout, &state, &BTreeSet::new())?;
+    collect_garbage(layout, &lock, &state, &BTreeSet::new())?;
     Ok(true)
 }
 
@@ -412,9 +445,11 @@ pub fn roll_back(layout: &Layout, feature: Feature) -> Result<bool, String> {
 /// `.staging-*` / `.old-*` folders. Returns the bytes freed.
 ///
 /// `state` must have been loaded successfully: with an unreadable record every file
-/// would look unused.
+/// would look unused. Taking the [`InstallLock`] proves no other window is in the
+/// middle of an install whose files are verified but not recorded yet.
 pub fn collect_garbage(
     layout: &Layout,
+    _lock: &InstallLock,
     state: &InstalledState,
     keep: &BTreeSet<String>,
 ) -> Result<u64, String> {
@@ -489,11 +524,16 @@ pub fn partial_downloads(layout: &Layout) -> Vec<(String, u64, String)> {
     out
 }
 
-/// Deletes every unfinished download. Call only while no install runs.
-pub fn clear_partial_downloads(layout: &Layout) -> u64 {
+/// Deletes every unfinished download. Refused with `lock::BUSY` while an install
+/// runs in any window.
+pub fn clear_partial_downloads(layout: &Layout) -> Result<u64, String> {
     let mut freed = 0;
+    if !layout.downloads_dir().exists() {
+        return Ok(0);
+    }
+    let _lock = InstallLock::try_acquire(layout)?;
     let Ok(entries) = fs::read_dir(layout.downloads_dir()) else {
-        return 0;
+        return Ok(0);
     };
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -511,16 +551,22 @@ pub fn clear_partial_downloads(layout: &Layout) -> u64 {
             }
         }
     }
-    freed
+    Ok(freed)
 }
 
 /// Called once per app start: counts the launch and drops previous versions kept
 /// long enough (their files are deleted if nothing uses them). Creates nothing when
-/// nothing is installed.
+/// nothing is installed. Skipped when another window holds the [`InstallLock`]; that
+/// window did it when it started.
 pub fn on_app_start(layout: &Layout) -> Result<(), String> {
     if !layout.state_file().exists() {
         return Ok(());
     }
+    let lock = match InstallLock::try_acquire(layout) {
+        Ok(l) => l,
+        Err(e) if e == super::lock::BUSY => return Ok(()),
+        Err(e) => return Err(e),
+    };
     let mut state = InstalledState::load(layout)?;
     let had_previous = state
         .features
@@ -535,7 +581,7 @@ pub fn on_app_start(layout: &Layout) -> Result<(), String> {
         .filter(|r| r.previous.is_some())
         .count();
     if has_previous < had_previous {
-        collect_garbage(layout, &state, &BTreeSet::new())?;
+        collect_garbage(layout, &lock, &state, &BTreeSet::new())?;
     }
     Ok(())
 }

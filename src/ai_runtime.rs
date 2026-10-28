@@ -2,6 +2,7 @@ use crate::fs_engine::FileCategory;
 use crate::llm::fetch::{self, Fetcher};
 use crate::llm::installer::{self, FeatureStatus, InstallJob, InstallOutcome, InstallPlan};
 use crate::llm::legacy::{self, LegacyModels};
+use crate::llm::lock;
 use crate::llm::manifest::{self, ArtifactKind, Feature, Manifest};
 use crate::llm::store::{InstalledState, Layout};
 use eframe::egui;
@@ -455,6 +456,7 @@ impl ModelInstallerHub {
             }
             InstallOutcome::Paused(why) => {
                 self.paused = Some(feature);
+                let why = lock::localize(&why, is_ko);
                 if is_ko {
                     format!(
                         "⏸ {} 설치 일시 중지: {} (받은 부분은 남겨 둡니다)",
@@ -573,8 +575,12 @@ impl ModelInstallerHub {
                         })
                         .clicked()
                     {
-                        installer::clear_partial_downloads(&layout);
-                        self.paused = None;
+                        match installer::clear_partial_downloads(&layout) {
+                            Ok(_) => self.paused = None,
+                            Err(e) => {
+                                self.banner = Some(format!("❌ {}", lock::localize(&e, is_ko)))
+                            }
+                        }
                         self.refresh();
                     }
                 });
@@ -816,7 +822,7 @@ impl ModelInstallerHub {
                         format!("Turned off {}. Its files are kept.", feature.label(false))
                     }
                 }
-                Err(e) => format!("❌ {}", e),
+                Err(e) => format!("❌ {}", lock::localize(&e, is_ko)),
             });
             self.refresh();
         }
@@ -894,12 +900,14 @@ impl ModelInstallerHub {
                             .clicked()
                         {
                             if let Ok(st) = state {
-                                let bad = installer::reverify(layout, st, feature);
-                                self.banner = Some(match (bad.is_empty(), is_ko) {
-                                    (true, true) => "✅ 모든 파일이 맞습니다.".to_string(),
-                                    (true, false) => "✅ Every file matches.".to_string(),
-                                    (false, true) => format!("⚠ 맞지 않아 지운 파일: {}. 다시 설치하세요.", bad.join(", ")),
-                                    (false, false) => format!("⚠ Deleted files that did not match: {}. Reinstall.", bad.join(", ")),
+                                self.banner = Some(match installer::reverify(layout, st, feature) {
+                                    Err(e) => format!("❌ {}", lock::localize(&e, is_ko)),
+                                    Ok(bad) => match (bad.is_empty(), is_ko) {
+                                        (true, true) => "✅ 모든 파일이 맞습니다.".to_string(),
+                                        (true, false) => "✅ Every file matches.".to_string(),
+                                        (false, true) => format!("⚠ 맞지 않아 지운 파일: {}. 다시 설치하세요.", bad.join(", ")),
+                                        (false, false) => format!("⚠ Deleted files that did not match: {}. Reinstall.", bad.join(", ")),
+                                    },
                                 });
                                 self.refresh();
                             }
@@ -911,7 +919,7 @@ impl ModelInstallerHub {
                         self.banner = Some(match installer::roll_back(layout, feature) {
                             Ok(_) if is_ko => "↩ 이전 버전으로 돌아갔습니다.".to_string(),
                             Ok(_) => "↩ Rolled back to the previous version.".to_string(),
-                            Err(e) => format!("❌ {}", e),
+                            Err(e) => format!("❌ {}", lock::localize(&e, is_ko)),
                         });
                         self.refresh();
                     }

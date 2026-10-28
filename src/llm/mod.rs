@@ -10,6 +10,7 @@ pub mod fake_http;
 pub mod fetch;
 pub mod installer;
 pub mod legacy;
+pub mod lock;
 pub mod manifest;
 pub mod store;
 pub mod unpack;

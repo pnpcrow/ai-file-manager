@@ -1230,6 +1230,7 @@ fn test_user_visible_ai_text_makes_no_inflated_claims() {
             texts.push(f.label(is_ko).to_string());
         }
         texts.push(license_summary(is_ko).to_string());
+        texts.push(ai_file_manager::llm::lock::busy_message(is_ko).to_string());
         for b in [
             Blocked::UnsupportedPlatform,
             Blocked::NotEnoughSpace { needed: 3, free: 2 },

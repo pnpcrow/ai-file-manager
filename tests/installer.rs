@@ -8,6 +8,7 @@ use ai_file_manager::llm::installer::{
     self, Blocked, FeatureStatus, InstallOutcome, FREE_SPACE_MARGIN,
 };
 use ai_file_manager::llm::legacy::find_legacy_model_dirs;
+use ai_file_manager::llm::lock::{self, InstallLock};
 use ai_file_manager::llm::manifest::{
     hf_url, ArchiveKind, Artifact, ArtifactKind, Feature, FeatureSpec, HfPin, Manifest, Platform,
     RuntimeSpec, RUNTIME_TAG,
@@ -861,7 +862,8 @@ fn garbage_collection_only_touches_installer_names() {
     fs::create_dir_all(&foreign_rt).unwrap();
     let st = InstalledState::default();
     let keep: std::collections::BTreeSet<String> = [sha(&body(3000, 5))].into_iter().collect();
-    installer::collect_garbage(&w.layout, &st, &keep).unwrap();
+    let lock = InstallLock::try_acquire(&w.layout).unwrap();
+    installer::collect_garbage(&w.layout, &lock, &st, &keep).unwrap();
     assert!(mine.exists());
     assert!(foreign_rt.exists());
     assert_eq!(blob_count(&w.layout), 2, "the kept file and notes.txt");
@@ -932,7 +934,7 @@ fn startup_checks_sizes_and_reverify_hashes() {
     );
     assert_eq!(
         installer::reverify(&w.layout, &st, Feature::Classify),
-        vec![model.name.clone()]
+        Ok(vec![model.name.clone()])
     );
     assert!(!w.layout.blob(&model.sha256).exists());
     assert_eq!(
@@ -1019,7 +1021,7 @@ fn clean_partial_downloads_only_removes_downloads() {
     let other = layout.downloads_dir().join("keep.txt");
     fs::write(&other, b"not ours").unwrap();
     assert_eq!(installer::partial_downloads(&layout).len(), 1);
-    assert_eq!(installer::clear_partial_downloads(&layout), 7);
+    assert_eq!(installer::clear_partial_downloads(&layout), Ok(7));
     assert!(other.exists());
     assert!(installer::partial_downloads(&layout).is_empty());
 }
@@ -1085,6 +1087,187 @@ fn installed_state_is_written_atomically_and_checked_when_read() {
 // ---------------------------------------------------------------------------
 // Old model folders
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// One lock across windows and processes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn files_that_vanish_before_recording_fail_the_install() {
+    let w = world(27);
+    let model = w.manifest.features[0].files[0].clone();
+    let layout = w.layout.clone();
+    let check = move |_: &Path, _: &RuntimeSpec| {
+        fs::remove_file(layout.blob(&model.sha256)).unwrap();
+        Ok("x".to_string())
+    };
+    let out = installer::run_install(
+        &w.layout,
+        &w.manifest,
+        Feature::Classify,
+        &fetcher(),
+        &check,
+        &Control::default(),
+    );
+    assert!(
+        matches!(&out, InstallOutcome::Failed(m) if m.contains("disappeared")),
+        "{:?}",
+        out
+    );
+    assert!(!w.layout.state_file().exists(), "nothing is recorded");
+}
+
+#[test]
+fn every_change_waits_for_the_one_lock() {
+    let w = world(28);
+    assert_eq!(install(&w, Feature::Classify), InstallOutcome::Installed);
+    let st = InstalledState::load(&w.layout).unwrap();
+    let held = InstallLock::try_acquire(&w.layout).unwrap();
+    let busy = Err(lock::BUSY.to_string());
+    assert_eq!(InstallLock::try_acquire(&w.layout).map(|_| ()), busy);
+    assert_eq!(
+        install(&w, Feature::Script),
+        InstallOutcome::Paused(lock::BUSY.to_string())
+    );
+    assert_eq!(
+        installer::remove_feature(&w.layout, Feature::Classify, true),
+        busy.clone().map(|()| 0)
+    );
+    assert_eq!(
+        installer::roll_back(&w.layout, Feature::Classify),
+        busy.clone().map(|()| false)
+    );
+    assert_eq!(
+        installer::reverify(&w.layout, &st, Feature::Classify),
+        busy.clone().map(|()| vec![])
+    );
+    fs::create_dir_all(w.layout.downloads_dir()).unwrap();
+    assert_eq!(
+        installer::clear_partial_downloads(&w.layout),
+        busy.clone().map(|()| 0)
+    );
+    let before = fs::read(w.layout.state_file()).unwrap();
+    assert_eq!(
+        installer::on_app_start(&w.layout),
+        Ok(()),
+        "skipped quietly"
+    );
+    assert_eq!(fs::read(w.layout.state_file()).unwrap(), before);
+    assert_eq!(blob_count(&w.layout), 2);
+    drop(held);
+    assert!(InstallLock::try_acquire(&w.layout).is_ok(), "free again");
+    assert_eq!(lock::localize(lock::BUSY, true), lock::busy_message(true));
+    assert_eq!(lock::localize("other", true), "other");
+}
+
+/// Re-runs this test binary as a second app process. The child runs only
+/// [`child_process`], which does what `AIFM_CHILD` says.
+fn run_child(action: &str, root: &Path) -> std::process::Child {
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "child_process",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("AIFM_CHILD", action)
+        .env("AIFM_CHILD_ROOT", root)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+/// Not a test on its own: the body of the second process in the tests below.
+#[test]
+fn child_process() {
+    let (Ok(action), Ok(root)) = (
+        std::env::var("AIFM_CHILD"),
+        std::env::var("AIFM_CHILD_ROOT"),
+    ) else {
+        return;
+    };
+    let layout = Layout::new(root.into());
+    match action.as_str() {
+        // Another window removing a feature with its files.
+        "remove" => {
+            let r = installer::remove_feature(&layout, Feature::Script, true);
+            println!("CHILD-RESULT {:?}", r);
+        }
+        // Another window that crashes while it holds the lock.
+        "crash" => {
+            let _lock = InstallLock::try_acquire(&layout).unwrap();
+            println!("CHILD-LOCKED");
+            let go = layout.root.join("go");
+            while !go.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            std::process::abort();
+        }
+        other => panic!("unknown child action {}", other),
+    }
+}
+
+#[test]
+fn another_process_cannot_clean_up_during_an_install() {
+    let w = world(29);
+    let root = w.layout.root.clone();
+    let child_said = std::sync::Mutex::new(String::new());
+    // The version check runs after every file is verified and before anything is
+    // recorded: the moment another window's cleanup used to delete them.
+    let check = |_: &Path, _: &RuntimeSpec| {
+        let out = run_child("remove", &root).wait_with_output().unwrap();
+        *child_said.lock().unwrap() = String::from_utf8_lossy(&out.stdout).into_owned();
+        Ok("x".to_string())
+    };
+    let out = installer::run_install(
+        &w.layout,
+        &w.manifest,
+        Feature::Classify,
+        &fetcher(),
+        &check,
+        &Control::default(),
+    );
+    let said = child_said.lock().unwrap().clone();
+    assert!(
+        said.contains(&format!("CHILD-RESULT Err({:?})", lock::BUSY)),
+        "{}",
+        said
+    );
+    assert_eq!(out, InstallOutcome::Installed);
+    let st = InstalledState::load(&w.layout).unwrap();
+    assert_eq!(
+        installer::feature_status(&w.layout, &w.manifest, &st, Feature::Classify),
+        FeatureStatus::Installed
+    );
+
+    // Once the install is done, the other process may clean up.
+    let out = run_child("remove", &root).wait_with_output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("CHILD-RESULT Ok("),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn a_crashed_lock_holder_does_not_block_the_next_run() {
+    let w = world(30);
+    let mut child = run_child("crash", &w.layout.root);
+    let out = std::io::BufReader::new(child.stdout.take().unwrap());
+    let locked = std::io::BufRead::lines(out)
+        .map_while(Result::ok)
+        .any(|l| l.contains("CHILD-LOCKED"));
+    assert!(locked, "the child took the lock");
+    assert_eq!(
+        install(&w, Feature::Classify),
+        InstallOutcome::Paused(lock::BUSY.to_string())
+    );
+    fs::write(w.layout.root.join("go"), b"").unwrap();
+    let status = child.wait().unwrap();
+    assert!(!status.success(), "the child crashed");
+    assert_eq!(install(&w, Feature::Classify), InstallOutcome::Installed);
+}
 
 #[test]
 fn old_model_folders_are_found_and_left_alone() {

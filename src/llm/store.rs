@@ -67,6 +67,11 @@ impl Layout {
     pub fn state_file(&self) -> PathBuf {
         self.root.join("state").join("installed.json")
     }
+
+    /// See [`super::lock::InstallLock`].
+    pub fn lock_file(&self) -> PathBuf {
+        self.root.join("state").join("install.lock")
+    }
 }
 
 /// 64 lower-case hex digits.
