@@ -820,7 +820,9 @@ pub enum FeatureRoute {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct AiRoutes {
-    pub classify: FeatureRoute,
+    /// Private so that code deciding how to classify must go through
+    /// [`Self::effective_classify`], which handles a missing local model.
+    classify: FeatureRoute,
     pub vision: FeatureRoute,
     pub script: FeatureRoute,
     pub embed: FeatureRoute,
@@ -834,6 +836,16 @@ impl AiRoutes {
             FeatureRoute::Local if !local_model_available => FeatureRoute::Off,
             other => other.clone(),
         }
+    }
+
+    /// The classify route as the user set it, for the settings UI only. To decide how to
+    /// classify, use [`Self::effective_classify`].
+    pub fn classify_setting(&self) -> &FeatureRoute {
+        &self.classify
+    }
+
+    pub fn set_classify(&mut self, route: FeatureRoute) {
+        self.classify = route;
     }
 }
 

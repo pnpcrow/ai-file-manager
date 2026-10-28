@@ -134,7 +134,7 @@ fn legacy_provider_configs_migrate_per_table() {
             ai.routes.script,
             FeatureRoute::External(LEGACY_CONNECTION_ID.into())
         );
-        assert_eq!(ai.routes.classify, FeatureRoute::Local);
+        assert_eq!(ai.routes.classify_setting(), &FeatureRoute::Local);
         assert_eq!(ai.large_ai_provider, view_provider, "{}", endpoint);
         assert_eq!(ai.endpoint_url, view_endpoint, "{}", endpoint);
         assert_eq!(ai.model_name, "m-1");
@@ -381,7 +381,7 @@ fn openai_compatible_base_url_keeps_the_request_url() {
 #[test]
 fn new_config_has_all_routes_off() {
     let all_off = AiRoutes::default();
-    assert_eq!(all_off.classify, FeatureRoute::Off);
+    assert_eq!(all_off.classify_setting(), &FeatureRoute::Off);
     assert_eq!(AppConfig::default().ai.routes, all_off);
 
     // Still off after the first save and the next load.
@@ -420,10 +420,8 @@ fn legacy_local_ai_flag_decides_only_the_classify_route() {
         fs::write(&path, json.to_string()).unwrap();
 
         let cfg = load(&path, &Arc::new(MemoryKeyStore::new()));
-        let expected = AiRoutes {
-            classify: classify.clone(),
-            ..AiRoutes::default()
-        };
+        let mut expected = AiRoutes::default();
+        expected.set_classify(classify.clone());
         assert_eq!(cfg.ai.routes, expected, "local_ai_enabled = {:?}", flag);
         // Without a usable local model, classify quietly falls back to off.
         assert_eq!(cfg.ai.routes.effective_classify(false), FeatureRoute::Off);
