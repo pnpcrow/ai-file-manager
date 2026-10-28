@@ -1,6 +1,6 @@
 use crate::ai_runtime::{
     builtin_conflict_templates, builtin_organize_templates, builtin_rename_templates,
-    AiModelRuntimeManager, BuiltInOrganizeTemplate,
+    BuiltInOrganizeTemplate, ModelInstallerHub,
 };
 use crate::config::AiConfig;
 use crate::fs_engine::{
@@ -147,7 +147,7 @@ pub struct ConflictItemAnalysis {
 pub struct Needle3Engine {
     pub open_modal: bool,
     pub active_tab: usize, // 0: Auto Organize, 1: Batch Rename, 2: Conflict Resolver, 3: Model Downloads
-    pub runtime: AiModelRuntimeManager,
+    pub runtime: ModelInstallerHub,
     // Organize state
     pub active_organize_template_idx: usize,
     pub organize_strategy: OrganizeStrategy,
@@ -172,7 +172,7 @@ impl Default for Needle3Engine {
         Self {
             open_modal: false,
             active_tab: 0,
-            runtime: AiModelRuntimeManager::default(),
+            runtime: ModelInstallerHub::default(),
             active_organize_template_idx: 0,
             organize_strategy: OrganizeStrategy::TemplateRules,
             organize_proposals: Vec::new(),
@@ -793,9 +793,9 @@ impl Needle3Engine {
                         .selectable_label(
                             self.active_tab == 3,
                             if is_ko {
-                                "⚡ AI 모델 다운로드 (실행은 예정)"
+                                "⚡ 로컬 AI 기능 설치"
                             } else {
-                                "⚡ AI Model Downloads (running planned)"
+                                "⚡ Local AI features"
                             },
                         )
                         .clicked()
@@ -827,7 +827,7 @@ impl Needle3Engine {
                         }
                     }
                     3 => {
-                        self.runtime.render_runtime_and_hub_ui(ui, ctx, is_ko);
+                        self.runtime.render(ui, ctx, is_ko);
                     }
                     _ => {}
                 }
