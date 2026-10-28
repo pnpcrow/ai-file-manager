@@ -6,7 +6,7 @@ use ai_file_manager::ai_runtime::{
     builtin_agent_prompt_templates, builtin_conflict_templates, builtin_organize_templates,
     builtin_rename_templates, AiModelRuntimeManager,
 };
-use ai_file_manager::config::{AppConfig, Language, ThemeColors};
+use ai_file_manager::config::{AiConfig, AppConfig, Language, ThemeColors};
 use ai_file_manager::fs_engine::{
     combine_file_parts, compare_directories, compare_two_files, compute_checksums,
     copy_path_recursive, create_directory, create_empty_or_text_file, delete_path,
@@ -899,4 +899,81 @@ fn test_external_ai_error_text_never_shows_api_key() {
         msg
     );
     assert!(!msg.contains(SECRET), "key leaked: {}", msg);
+}
+
+#[test]
+fn test_config_with_both_old_and_new_ai_field_names_loads() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("config.json");
+    let defaults = AppConfig::default();
+    let cfg = AppConfig {
+        language: Language::English,
+        ai: AiConfig {
+            local_ai_enabled: false,
+            local_ai_confidence_threshold: 0.9,
+            ..defaults.ai.clone()
+        },
+        ..defaults
+    };
+    let mut json: serde_json::Value = serde_json::to_value(&cfg).unwrap();
+    // A file written by a mixed/old build: old names next to the new ones.
+    let ai = json["ai"].as_object_mut().unwrap();
+    ai.insert("needle3_enabled".into(), serde_json::json!(true));
+    ai.insert(
+        "needle3_confidence_threshold".into(),
+        serde_json::json!(0.1),
+    );
+    ai.insert(
+        "needle3_auto_conflict_check".into(),
+        serde_json::json!(false),
+    );
+    ai.remove("local_ai_auto_conflict_check");
+    fs::write(&path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+
+    let loaded = AppConfig::load_from(&path);
+    assert_eq!(loaded.language, Language::English, "settings were reset");
+    assert!(!loaded.ai.local_ai_enabled, "new field must win");
+    assert_eq!(loaded.ai.local_ai_confidence_threshold, 0.9);
+    // Only the old name is present for this one, so it is used.
+    assert!(!loaded.ai.local_ai_auto_conflict_check);
+    assert!(
+        !tmp.path().join("config.json.bak").exists(),
+        "a valid file must not be backed up"
+    );
+}
+
+#[test]
+fn test_unparseable_config_is_backed_up_before_defaults() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("config.json");
+
+    // Missing file: defaults, no backup.
+    let _ = AppConfig::load_from(&path);
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+
+    // Broken file: defaults, original copied byte for byte, original left in place.
+    let broken = br#"{"language":"English","ai":{"temperature":"hot"}"#;
+    fs::write(&path, broken).unwrap();
+    let cfg = AppConfig::load_from(&path);
+    assert_eq!(cfg.language, AppConfig::default().language);
+    let bak = tmp.path().join("config.json.bak");
+    assert_eq!(fs::read(&bak).unwrap(), broken);
+    assert_eq!(fs::read(&path).unwrap(), broken);
+
+    // The next save overwrites config.json but the backup survives.
+    cfg.save_to(&path).unwrap();
+    assert_eq!(fs::read(&bak).unwrap(), broken);
+
+    // A second failure never overwrites the first backup.
+    let broken2 = b"not json at all";
+    fs::write(&path, broken2).unwrap();
+    let _ = AppConfig::load_from(&path);
+    assert_eq!(fs::read(&bak).unwrap(), broken);
+    let extra: Vec<_> = fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("config.json.") && n.ends_with(".bak") && n != "config.json.bak")
+        .collect();
+    assert_eq!(extra.len(), 1, "{:?}", extra);
+    assert_eq!(fs::read(tmp.path().join(&extra[0])).unwrap(), broken2);
 }
