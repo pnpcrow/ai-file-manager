@@ -400,7 +400,7 @@ fn test_builtin_templates_and_rule_classification() {
     assert!(builtin_conflict_templates().len() >= 4);
     assert!(builtin_agent_prompt_templates().len() >= 6);
 
-    // 4. Test Needle3 classification across all scenario conditions + built-in templates
+    // 4. Test rule classification across all scenario conditions + built-in templates
     let f_invoice = dir.join("2026_세금계산서_invoice.pdf");
     let f_screenshot = dir.join("스크린샷_2026-10-21.png");
     let f_code = dir.join("engine_runtime.rs");
@@ -996,4 +996,89 @@ fn test_unparseable_config_is_backed_up_before_defaults() {
         .collect();
     assert_eq!(extra.len(), 1, "{:?}", extra);
     assert_eq!(fs::read(tmp.path().join(&extra[0])).unwrap(), broken2);
+}
+
+#[test]
+fn test_user_visible_ai_text_makes_no_inflated_claims() {
+    use ai_file_manager::ai_runtime::catalog_lightweight_models;
+    use ai_file_manager::config::{BuiltInMenuSection, ToolbarActionKind};
+
+    let mut texts: Vec<String> = Vec::new();
+    for is_ko in [true, false] {
+        for s in [
+            OrganizeStrategy::TemplateRules,
+            OrganizeStrategy::ByFileCategory,
+            OrganizeStrategy::ByModifiedYearMonth,
+            OrganizeStrategy::ByProjectPrefix,
+        ] {
+            texts.push(s.label(is_ko).to_string());
+        }
+        for m in [
+            SmartRenameMode::AutoClean,
+            SmartRenameMode::DatePrefixedClean,
+            SmartRenameMode::SemanticTaggedClean,
+            SmartRenameMode::DateTaggedClean,
+            SmartRenameMode::SnakeCase,
+            SmartRenameMode::KebabCase,
+            SmartRenameMode::TitleCase,
+            SmartRenameMode::SequentialNumbered,
+        ] {
+            texts.push(m.label(is_ko).to_string());
+        }
+        for kind in ToolbarActionKind::all() {
+            texts.push(kind.label(is_ko).to_string());
+            texts.push(kind.description(is_ko).to_string());
+        }
+        texts.push(BuiltInMenuSection::AiAgents.label(is_ko).to_string());
+        texts.push(BuiltInMenuSection::AiAgents.description(is_ko).to_string());
+    }
+    for t in builtin_organize_templates() {
+        texts.extend([t.name_ko, t.name_en, t.desc_ko, t.desc_en].map(String::from));
+    }
+    for t in builtin_rename_templates() {
+        texts.extend([t.name_ko, t.name_en, t.desc_ko, t.desc_en, t.prefix].map(String::from));
+    }
+    for t in builtin_conflict_templates() {
+        texts.extend([t.name_ko, t.name_en, t.desc_ko, t.desc_en].map(String::from));
+    }
+    for m in catalog_lightweight_models() {
+        texts.extend([m.tier_label_ko, m.tier_label_en, m.desc_ko, m.desc_en].map(String::from));
+    }
+    for lang in Language::all() {
+        let i18n = I18n::new(*lang);
+        texts.extend(
+            [
+                i18n.needle3_title(),
+                i18n.needle3_auto_organize(),
+                i18n.needle3_smart_rename(),
+                i18n.needle3_conflict_resolver(),
+            ]
+            .map(String::from),
+        );
+    }
+
+    let banned = [
+        "Needle3",
+        "신경망",
+        "Neural",
+        "neural",
+        "Int8",
+        "앙상블",
+        "Ensemble",
+        "0ms",
+        "초고속",
+        "Ultra-fast",
+        "Embedded",
+        "내장 AI",
+        "시맨틱",
+        "Semantic",
+        "의사결정",
+        "지능형",
+        "실행할 수 있는",
+    ];
+    for text in &texts {
+        for word in banned {
+            assert!(!text.contains(word), "{:?} contains {:?}", text, word);
+        }
+    }
 }

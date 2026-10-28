@@ -61,8 +61,8 @@ pub fn builtin_organize_templates() -> Vec<BuiltInOrganizeTemplate> {
     vec![
         BuiltInOrganizeTemplate {
             id: "tpl_org_smart_standard",
-            name_ko: "🧠 표준 올인원 시맨틱 분류 (기본 내장)",
-            name_en: "🧠 Standard All-in-One Semantic Organize",
+            name_ko: "📁 표준 올인원 규칙 분류 (기본)",
+            name_en: "📁 Standard All-in-One Rule Organize",
             desc_ko: "파일 이름 키워드와 종류(이미지/문서/재무/코드/압축/설치파일) 규칙으로 하위 폴더를 정합니다.",
             desc_en: "Picks subfolders by filename keyword and file type rules.",
             folder_rules: vec![
@@ -160,10 +160,10 @@ pub fn builtin_rename_templates() -> Vec<BuiltInRenameTemplate> {
         },
         BuiltInRenameTemplate {
             id: "tpl_ren_semantic_tag",
-            name_ko: "🏷 Needle3 시맨틱 태그 부여 ([분류]_이름)",
-            name_en: "🏷 Needle3 Semantic Tag ([Tag]_name)",
-            desc_ko: "Needle3가 파일 성격을 판단해 [Invoice], [Report], [Capture], [Photo], [Code] 태그를 자동 부착합니다.",
-            desc_en: "Automatically prefixes inferred semantic tag ([Invoice], [Report], [Capture], [Code]).",
+            name_ko: "🏷 키워드 태그 부여 ([분류]_이름)",
+            name_en: "🏷 Keyword Tag ([Tag]_name)",
+            desc_ko: "파일 이름 키워드와 종류 규칙으로 [Finance], [Contract], [Report], [Screenshot], [Photo], [Code] 같은 태그를 앞에 붙입니다. (로컬 모델 d1로 태그 고르기는 예정)",
+            desc_en: "Prefixes a tag picked by filename keyword and file type rules ([Finance], [Contract], [Report], [Screenshot], [Photo], [Code]). Tagging with the local d1 model is planned.",
             prefix: "",
             strip_noise: true,
             prepend_date: false,
@@ -172,10 +172,10 @@ pub fn builtin_rename_templates() -> Vec<BuiltInRenameTemplate> {
         },
         BuiltInRenameTemplate {
             id: "tpl_ren_date_semantic",
-            name_ko: "🗂 날짜 + 시맨틱 태그 통합 (YYYY-MM-DD_[분류]_이름)",
-            name_en: "🗂 Date + Semantic Tag (YYYY-MM-DD_[Tag]_name)",
-            desc_ko: "수정일과 Needle3 시맨틱 분류 태그를 동시에 결합해 아카이빙에 최적화된 파일명을 만듭니다.",
-            desc_en: "Combines modification date and Needle3 semantic tag for archival organization.",
+            name_ko: "🗂 날짜 + 키워드 태그 (YYYY-MM-DD_[분류]_이름)",
+            name_en: "🗂 Date + Keyword Tag (YYYY-MM-DD_[Tag]_name)",
+            desc_ko: "수정일과 키워드 규칙 태그를 함께 붙여 날짜순으로 보관하기 쉬운 파일명을 만듭니다.",
+            desc_en: "Prepends the modification date and a keyword-rule tag for date-ordered archives.",
             prefix: "",
             strip_noise: true,
             prepend_date: true,
@@ -213,8 +213,8 @@ pub fn builtin_conflict_templates() -> Vec<BuiltInConflictTemplate> {
     vec![
         BuiltInConflictTemplate {
             id: "tpl_conf_smart_lossless",
-            name_ko: "🧠 Needle3 지능형 무손실 판단 (기본 추천)",
-            name_en: "🧠 Needle3 Smart Lossless Policy (Recommended)",
+            name_ko: "⚖ 해시·유사도 규칙 정책 (기본 추천)",
+            name_en: "⚖ Hash & Similarity Rule Policy (Recommended)",
             desc_ko: "SHA-256 동일 파일은 [건너뛰기], 유사도 80% 이상 최신 수정본은 [덮어쓰기], 다른 파일은 [둘 다 유지]로 자동 결정합니다.",
             desc_en: "Skips exact SHA-256 matches, overwrites if high similarity & newer, keeps both if distinct.",
             policy: "smart_lossless",
@@ -339,10 +339,10 @@ pub fn catalog_lightweight_models() -> Vec<DownloadableModelSpec> {
             download_url: "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/09816acd5d99df7be770d85ea30822623dab342c/SmolLM2-135M-Instruct-Q4_K_M.gguf",
             expected_size: 105_454_432,
             expected_sha256: "2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d",
-            tier_label_ko: "경량 LLM · 초고속 로컬 인스트럭트 모델 (HuggingFace)",
-            tier_label_en: "Lightweight LLM · Ultra-fast Local Instruct GGUF",
-            desc_ko: "HuggingFace에서 직접 다운로드하여 로컬에서 실행할 수 있는 135M 파라미터 초경량 GGUF 모델입니다.",
-            desc_en: "135M parameter ultra-lightweight GGUF model downloadable directly from HuggingFace.",
+            tier_label_ko: "소형 인스트럭트 GGUF (Hugging Face) · 다운로드·검증 전용",
+            tier_label_en: "Small instruct GGUF (Hugging Face) · download & verify only",
+            desc_ko: "135M 파라미터 GGUF 파일입니다. 지금은 받아서 크기와 SHA-256만 검증하며, 앱에서 실행하지 않습니다.",
+            desc_en: "135M-parameter GGUF file. It is only downloaded and verified; the app does not run it yet.",
         },
         DownloadableModelSpec {
             id: "qwen2.5-coder-0.5b-q4",
@@ -353,10 +353,10 @@ pub fn catalog_lightweight_models() -> Vec<DownloadableModelSpec> {
             download_url: "https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF/resolve/ebb2015119c907b064c512bf053e945850b5875f/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf",
             expected_size: 491_400_064,
             expected_sha256: "1d9614638d18024d0fbb36575a15f1302a3adf044df10345688ec4f6e1c4ff32",
-            tier_label_ko: "경량 코더 LLM · 파일 관리 스크립트 생성 특화 (HuggingFace)",
-            tier_label_en: "Lightweight Coder LLM · File Script Specialist GGUF",
-            desc_ko: "PowerShell/Bash 파일 자동화 스크립트 생성에 최적화된 0.5B 경량 코더 GGUF 모델입니다.",
-            desc_en: "0.5B lightweight coder GGUF model specialized in PowerShell/Bash script generation.",
+            tier_label_ko: "소형 코더 GGUF (Hugging Face) · 다운로드·검증 전용",
+            tier_label_en: "Small coder GGUF (Hugging Face) · download & verify only",
+            desc_ko: "0.5B 파라미터 코드 생성용 GGUF 파일입니다. 지금은 받아서 검증만 하며, 스크립트 생성에 쓰이지 않습니다.",
+            desc_en: "0.5B-parameter code GGUF file. It is only downloaded and verified; scripts do not use it yet.",
         },
         DownloadableModelSpec {
             id: "llama-3.2-1b-q4",
@@ -367,10 +367,10 @@ pub fn catalog_lightweight_models() -> Vec<DownloadableModelSpec> {
             download_url: "https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/067b946cf014b7c697f3654f621d577a3e3afd1c/Llama-3.2-1B-Instruct-Q4_K_M.gguf",
             expected_size: 807_694_464,
             expected_sha256: "6f85a640a97cf2bf5b8e764087b1e83da0fdb51d7c9fab7d0fece9385611df83",
-            tier_label_ko: "범용 경량 LLM · 로컬 에이전트 추론 모델 (HuggingFace)",
-            tier_label_en: "General Lightweight LLM · Local Agent GGUF",
-            desc_ko: "복합적인 파일 정리 요청과 스크립트 작성에 적합한 Meta Llama 3.2 1B 경량 GGUF 모델입니다.",
-            desc_en: "Meta Llama 3.2 1B lightweight GGUF model for local agent instructions.",
+            tier_label_ko: "범용 소형 GGUF (Hugging Face) · 다운로드·검증 전용",
+            tier_label_en: "General small GGUF (Hugging Face) · download & verify only",
+            desc_ko: "Meta Llama 3.2 1B GGUF 파일입니다. 지금은 받아서 검증만 하며, 앱에서 실행하지 않습니다.",
+            desc_en: "Meta Llama 3.2 1B GGUF file. It is only downloaded and verified; the app does not run it yet.",
         },
     ]
 }
@@ -708,6 +708,11 @@ impl AiModelRuntimeManager {
                 "로컬 AI 실행 런타임이 아직 없습니다. 파일 분류는 규칙(이름 키워드·파일 종류·확장자)으로 동작합니다. 아래 파일은 받아서 크기와 SHA-256만 검증합니다."
             } else {
                 "No local AI runtime yet. File classification uses rules (name keywords, file type, extension). Files below are only downloaded and checked for size and SHA-256."
+            });
+            ui.small(if is_ko {
+                "예정: 기능을 켤 때 그 기능에 필요한 LFM3 모델(분류 d1-2B, 이미지 VL-2B, 스크립트 1.7B, 임베딩은 선택)과 llama-server 런타임만 받아 실행합니다. 앱에 모델은 들어 있지 않습니다."
+            } else {
+                "Planned: when you turn on a feature, the app downloads only the LFM3 model it needs (classification d1-2B, image VL-2B, script 1.7B, optional embedding) and the llama-server runtime. No model ships with the app."
             });
         });
 

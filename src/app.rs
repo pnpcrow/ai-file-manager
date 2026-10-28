@@ -144,7 +144,7 @@ impl AiCommanderApp {
     }
 
     /// Executes Copy (F5) or Move (F6) from `win_idx`/`pane_idx` to the opposite pane,
-    /// automatically invoking Needle3 Conflict Analysis if destination files already exist!
+    /// running the rule-based conflict analysis if destination files already exist.
     pub fn perform_copy_or_move(&mut self, win_idx: usize, is_move: bool) {
         let is_ko = self.config.language == Language::Korean;
         let Some(win) = self.window_mgr.windows.get(win_idx) else {
@@ -919,9 +919,9 @@ impl AiCommanderApp {
                         ui.menu_button(sec_item.section.label(is_ko), |ui| {
                             ui.set_min_width(250.0);
                             ui.small(if is_ko {
-                                "Needle3 내장 초고속 의사결정 AI"
+                                "규칙 기반 정리 (로컬 모델 분류는 예정)"
                             } else {
-                                "Needle3 Embedded Fast Decision AI"
+                                "Rule-based tools (local model classification planned)"
                             });
                             if ui.button(i18n.needle3_auto_organize()).clicked() {
                                 pending_builtin_action = Some(ToolbarActionKind::AiOrganize);
@@ -937,9 +937,9 @@ impl AiCommanderApp {
                             }
                             if ui
                                 .button(if is_ko {
-                                    "내장 AI 런타임 & 경량 모델 허브 (Model Hub)"
+                                    "로컬 AI 모델 다운로드 (실행은 예정)"
                                 } else {
-                                    "Embedded AI Runtime & Model Hub"
+                                    "Local AI Model Downloads (running planned)"
                                 })
                                 .clicked()
                             {
@@ -2914,7 +2914,7 @@ impl eframe::App for AiCommanderApp {
             self.preview.sync_with_selection(ctx, current_sel.as_ref());
         }
 
-        // Tier 1 Local AI ("Needle3") Studio Window
+        // Local organize tools window (rule-based)
         let entries_snapshot = self.window_mgr.windows[0]
             .active_pane()
             .active_tab()

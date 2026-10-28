@@ -243,48 +243,48 @@ impl I18n {
         }
     }
 
-    // Needle3 Local AI
+    // Local organize tools (rule-based)
     pub fn needle3_title(&self) -> &'static str {
         match self.lang {
-            Language::Korean => "Needle3 로컬 의사결정 AI (초고속 내장 모델)",
-            Language::English => "Needle3 Local Decision AI (Embedded Micro-Model)",
-            Language::Japanese => "Needle3 ローカル意思決定 AI (高速内蔵モデル)",
-            Language::ChineseSimplified => "Needle3 本地决策 AI (极速内置模型)",
-            Language::Spanish => "IA de Decisión Local Needle3 (Modelo Integrado)",
-            Language::German => "Needle3 Lokale Entscheidungs-KI (Integriertes Modell)",
+            Language::Korean => "로컬 정리 도구 (규칙 기반)",
+            Language::English => "Local Organize Tools (Rule-Based)",
+            Language::Japanese => "ローカル整理ツール (ルールベース)",
+            Language::ChineseSimplified => "本地整理工具 (基于规则)",
+            Language::Spanish => "Herramientas de organización local (basadas en reglas)",
+            Language::German => "Lokale Ordnungswerkzeuge (regelbasiert)",
         }
     }
 
     pub fn needle3_auto_organize(&self) -> &'static str {
         match self.lang {
-            Language::Korean => "Needle3 자동 폴더 분류",
-            Language::English => "Needle3 Auto Folder Classify",
-            Language::Japanese => "Needle3 自動フォルダ分類",
-            Language::ChineseSimplified => "Needle3 自动文件夹分类",
-            Language::Spanish => "Clasificación Automática Needle3",
-            Language::German => "Needle3 Auto-Ordnerklassifizierung",
+            Language::Korean => "자동 폴더 분류",
+            Language::English => "Auto Folder Classify",
+            Language::Japanese => "自動フォルダ分類",
+            Language::ChineseSimplified => "自动文件夹分类",
+            Language::Spanish => "Clasificación automática de carpetas",
+            Language::German => "Automatische Ordnerklassifizierung",
         }
     }
 
     pub fn needle3_smart_rename(&self) -> &'static str {
         match self.lang {
-            Language::Korean => "Needle3 파일 이름 일괄 정리",
-            Language::English => "Needle3 Smart Batch Rename",
-            Language::Japanese => "Needle3 一括スマート名前変更",
-            Language::ChineseSimplified => "Needle3 批量智能重命名",
-            Language::Spanish => "Renombrado Masivo Inteligente Needle3",
-            Language::German => "Needle3 Intelligente Stapelumschreibung",
+            Language::Korean => "파일 이름 일괄 정리",
+            Language::English => "Batch Rename",
+            Language::Japanese => "一括名前変更",
+            Language::ChineseSimplified => "批量重命名",
+            Language::Spanish => "Renombrado por lotes",
+            Language::German => "Stapelumbenennung",
         }
     }
 
     pub fn needle3_conflict_resolver(&self) -> &'static str {
         match self.lang {
-            Language::Korean => "Needle3 파일 충돌 분석 및 해결",
-            Language::English => "Needle3 File Conflict Resolver",
-            Language::Japanese => "Needle3 ファイル競合解決",
-            Language::ChineseSimplified => "Needle3 文件冲突智能分析",
-            Language::Spanish => "Resolutor de Conflictos Needle3",
-            Language::German => "Needle3 Dateikonfliktlöser",
+            Language::Korean => "파일 충돌 분석 및 해결",
+            Language::English => "File Conflict Resolver",
+            Language::Japanese => "ファイル競合の分析と解決",
+            Language::ChineseSimplified => "文件冲突分析与解决",
+            Language::Spanish => "Resolución de conflictos de archivos",
+            Language::German => "Dateikonflikte analysieren und lösen",
         }
     }
 
