@@ -5,7 +5,7 @@ use ai_file_manager::config::{
     openai_compatible_base_url, AiRoutes, AppConfig, ConnectionPreset, FeatureRoute, KeyStatus,
     LargeAiProviderType, LegacyKeyChoice, AI_CONFIG_VERSION, LEGACY_CONNECTION_ID,
 };
-use ai_file_manager::secrets::{KeyStore, KeyStoreHandle, MemoryKeyStore};
+use ai_file_manager::secrets::{KeyStore, KeyStoreHandle, MemoryKeyStore, NoKeyStore};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -542,4 +542,59 @@ fn typing_a_new_key_settles_the_pending_plaintext_question() {
     assert_eq!(cfg.ai.key_notice(true), None, "no 'plaintext remains' text");
     let text = fs::read_to_string(&path).unwrap();
     assert!(!text.contains(KEY) && !text.contains("sk-replacement"));
+}
+
+#[test]
+fn first_key_without_any_key_store_leaves_no_stale_marker() {
+    let dir = tempdir().unwrap();
+    let path = write_v0(&dir, "OpenAiApi", "https://api.openai.com/v1", "g", "");
+    let run = || AppConfig::load_with_key_store(&path, KeyStoreHandle(Arc::new(NoKeyStore)));
+    for _ in 0..2 {
+        let mut cfg = run();
+        assert_eq!(cfg.ai.key_notice(true), None, "warning at start");
+        assert_eq!(cfg.ai.key_status, KeyStatus::NoKey);
+        cfg.ai.api_key = "sk-session-0123456789".into();
+        cfg.save_with_key_store(&path).unwrap();
+        assert!(matches!(cfg.ai.key_status, KeyStatus::SessionOnly(_)));
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("stale_key_in_store"), "{}", text);
+        assert!(!text.contains("sk-session"));
+    }
+    // Clearing a session-only key with no store is not a stale key either.
+    let mut cfg = run();
+    cfg.ai.api_key = "sk-session-0123456789".into();
+    cfg.save_with_key_store(&path).unwrap();
+    cfg.ai.api_key = "".into();
+    cfg.save_with_key_store(&path).unwrap();
+    assert_eq!(cfg.ai.key_status, KeyStatus::NoKey);
+    assert_eq!(run().ai.key_notice(false), None);
+}
+
+#[test]
+fn key_written_late_after_a_timeout_is_deleted_on_the_next_run() {
+    let dir = tempdir().unwrap();
+    let path = write_v0(&dir, "OpenAiApi", "https://api.openai.com/v1", "g", "");
+    let store = Arc::new(MemoryKeyStore::new());
+    let mut cfg = load(&path, &store);
+    let id = cfg.ai.connections[0].id.clone();
+
+    store.set_timing_out(true);
+    cfg.ai.api_key = "sk-typed-0123456789".into();
+    cfg.save_with_key_store(&path).unwrap();
+    assert!(matches!(cfg.ai.key_status, KeyStatus::SessionOnly(_)));
+    assert!(fs::read_to_string(&path)
+        .unwrap()
+        .contains("stale_key_in_store"));
+
+    // The timed-out call completes after the app gave up on it.
+    store.set_timing_out(false);
+    store.set(&id, &"sk-typed-0123456789".into()).unwrap();
+
+    let next = load(&path, &store);
+    assert_eq!(next.ai.api_key.expose(), "", "late key was loaded");
+    assert_eq!(store.peek(&id), None);
+    assert_eq!(next.ai.key_notice(true), None);
+    assert!(!fs::read_to_string(&path)
+        .unwrap()
+        .contains("stale_key_in_store"));
 }

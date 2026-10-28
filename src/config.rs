@@ -1577,17 +1577,27 @@ impl AppConfig {
         let Some(id) = self.ai.script_connection().map(|c| c.id.clone()) else {
             return;
         };
+        // The store can hold an earlier key only if one was saved before (or an earlier
+        // delete failed), or if a call timed out and may still have written.
+        let had_key = self
+            .ai
+            .script_connection()
+            .is_some_and(|c| c.has_api_key || c.stale_key_in_store);
         let key = self.ai.api_key.clone();
         let (has_key, stale, status) = if key.is_empty() {
             match self.key_store.delete(&id) {
                 Ok(()) => (false, false, KeyStatus::NoKey),
-                Err(e) => (false, true, KeyStatus::StaleKeyNotRemoved(e.to_string())),
+                Err(e) if had_key || e.may_have_written() => {
+                    (false, true, KeyStatus::StaleKeyNotRemoved(e.to_string()))
+                }
+                Err(_) => (false, false, KeyStatus::NoKey),
             }
         } else {
             match self.key_store.set(&id, &key) {
                 Ok(()) => (true, false, KeyStatus::Stored),
                 Err(e) => {
-                    let stale = self.key_store.delete(&id).is_err();
+                    let stale =
+                        (had_key || e.may_have_written()) && self.key_store.delete(&id).is_err();
                     (false, stale, KeyStatus::SessionOnly(e.to_string()))
                 }
             }

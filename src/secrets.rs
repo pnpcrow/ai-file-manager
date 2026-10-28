@@ -135,17 +135,29 @@ pub fn redact(text: &str, key: &SecretString) -> String {
 /// Why a key-store call did not work.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyStoreError {
-    /// There is no usable key store (no Secret Service, locked or denied keychain,
-    /// timeout). Keys can only be kept for this run.
+    /// There is no usable key store (no Secret Service, denied keychain). It never
+    /// took the call, so nothing was written. Keys can only be kept for this run.
     Unavailable(String),
+    /// The store did not answer in time (for example a locked keyring with an unlock
+    /// prompt open). The call may still complete later, so a write may land after the
+    /// app gave up on it.
+    TimedOut(String),
     /// The store works but this call failed.
     Failed(String),
+}
+
+impl KeyStoreError {
+    /// Whether a write may have reached the store anyway.
+    pub fn may_have_written(&self) -> bool {
+        matches!(self, Self::TimedOut(_))
+    }
 }
 
 impl fmt::Display for KeyStoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unavailable(why) => write!(f, "key store unavailable: {}", why),
+            Self::TimedOut(why) => write!(f, "key store did not answer: {}", why),
             Self::Failed(why) => write!(f, "key store error: {}", why),
         }
     }
@@ -183,13 +195,14 @@ impl NoKeyStore {
     }
 }
 
-/// An in-memory key store for tests. `fail` makes every call `Unavailable`;
-/// `fail_deletes` makes only `delete` fail.
+/// An in-memory key store for tests. `fail` makes every call `Unavailable`,
+/// `time_out` makes every call `TimedOut`, and `fail_deletes` makes only `delete` fail.
 #[derive(Debug, Default)]
 pub struct MemoryKeyStore {
     keys: Mutex<HashMap<String, String>>,
     fail: std::sync::atomic::AtomicBool,
     fail_deletes: std::sync::atomic::AtomicBool,
+    time_out: std::sync::atomic::AtomicBool,
 }
 
 impl MemoryKeyStore {
@@ -207,6 +220,11 @@ impl MemoryKeyStore {
         self.fail.store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 
+    pub fn set_timing_out(&self, time_out: bool) {
+        self.time_out
+            .store(time_out, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub fn set_failing_deletes(&self, fail: bool) {
         self.fail_deletes
             .store(fail, std::sync::atomic::Ordering::SeqCst);
@@ -220,6 +238,8 @@ impl MemoryKeyStore {
     fn check(&self) -> Result<(), KeyStoreError> {
         if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
             Err(KeyStoreError::Unavailable("test store set to fail".into()))
+        } else if self.time_out.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(KeyStoreError::TimedOut("test store set to time out".into()))
         } else {
             Ok(())
         }
@@ -284,11 +304,12 @@ impl OsKeyStore {
 }
 
 /// Runs key-store calls on a helper thread with a time limit, and remembers the first
-/// `Unavailable` answer so later calls fail at once instead of waiting again.
+/// `Unavailable` or `TimedOut` answer so later calls fail at once, with the same kind,
+/// instead of waiting again.
 #[derive(Debug)]
 struct CallGuard {
     timeout: Duration,
-    unavailable: Mutex<Option<String>>,
+    unavailable: Mutex<Option<KeyStoreError>>,
 }
 
 impl Default for CallGuard {
@@ -309,8 +330,8 @@ impl CallGuard {
         &self,
         op: impl FnOnce() -> Result<T, KeyStoreError> + Send + 'static,
     ) -> Result<T, KeyStoreError> {
-        if let Some(why) = self.unavailable.lock().ok().and_then(|g| g.clone()) {
-            return Err(KeyStoreError::Unavailable(why));
+        if let Some(err) = self.unavailable.lock().ok().and_then(|g| g.clone()) {
+            return Err(err);
         }
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
@@ -323,14 +344,14 @@ impl CallGuard {
         }
         let result = match rx.recv_timeout(self.timeout) {
             Ok(result) => result,
-            Err(_) => Err(KeyStoreError::Unavailable(format!(
+            Err(_) => Err(KeyStoreError::TimedOut(format!(
                 "no answer within {} ms",
                 self.timeout.as_millis()
             ))),
         };
-        if let Err(KeyStoreError::Unavailable(why)) = &result {
+        if let Err(err @ (KeyStoreError::Unavailable(_) | KeyStoreError::TimedOut(_))) = &result {
             if let Ok(mut g) = self.unavailable.lock() {
-                *g = Some(why.clone());
+                *g = Some(err.clone());
             }
         }
         result
@@ -526,7 +547,7 @@ mod tests {
     fn a_store_that_times_out_is_not_asked_again() {
         let store = FakeSlowStore::new(Duration::from_secs(3), Ok(()));
         let started = std::time::Instant::now();
-        assert!(matches!(store.get("a"), Err(KeyStoreError::Unavailable(_))));
+        assert!(matches!(store.get("a"), Err(KeyStoreError::TimedOut(_))));
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "waited for the slow call"
@@ -535,12 +556,9 @@ mod tests {
         let started = std::time::Instant::now();
         assert!(matches!(
             store.set("a", &SecretString::from("k")),
-            Err(KeyStoreError::Unavailable(_))
+            Err(KeyStoreError::TimedOut(_))
         ));
-        assert!(matches!(
-            store.delete("a"),
-            Err(KeyStoreError::Unavailable(_))
-        ));
+        assert!(matches!(store.delete("a"), Err(KeyStoreError::TimedOut(_))));
         assert!(
             started.elapsed() < Duration::from_millis(50),
             "waited again"
@@ -554,8 +572,14 @@ mod tests {
             Duration::ZERO,
             Err(KeyStoreError::Unavailable("locked".into())),
         );
-        assert!(unavailable.get("a").is_err());
-        assert!(unavailable.get("a").is_err());
+        assert!(matches!(
+            unavailable.get("a"),
+            Err(KeyStoreError::Unavailable(_))
+        ));
+        assert!(matches!(
+            unavailable.get("a"),
+            Err(KeyStoreError::Unavailable(_))
+        ));
         assert_eq!(unavailable.calls(), 1);
 
         let failed = FakeSlowStore::new(Duration::ZERO, Err(KeyStoreError::Failed("x".into())));
