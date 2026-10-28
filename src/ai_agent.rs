@@ -160,7 +160,7 @@ impl LargeAiAgent {
             Ok(v) => v,
             Err(err) => {
                 // Transport errors can echo the request URL; never show a key.
-                let err = redact_secrets(&err, &ai_cfg.api_key);
+                let err = redact_secrets(&err, ai_cfg.api_key.expose());
                 self.pending_review = None;
                 self.status_message = Some(if is_ko {
                     format!("❌ 스크립트 생성 실패 (외부 AI 연결): {}", err)
@@ -364,6 +364,9 @@ impl LargeAiAgent {
                             egui::TextEdit::singleline(&mut ai_cfg.api_key).password(true),
                         );
                     });
+                    if let Some(notice) = ai_cfg.key_notice(is_ko) {
+                        ui.small(notice);
+                    }
                 }
 
                 ui.checkbox(
@@ -1053,8 +1056,11 @@ fn call_openai_compatible_api(
         ]
     });
     let mut req = ureq::post(&url).timeout(std::time::Duration::from_secs(20));
-    if !cfg.api_key.trim().is_empty() {
-        req = req.set("Authorization", &format!("Bearer {}", cfg.api_key.trim()));
+    if !cfg.api_key.expose().trim().is_empty() {
+        req = req.set(
+            "Authorization",
+            &format!("Bearer {}", cfg.api_key.expose().trim()),
+        );
     }
     let resp: serde_json::Value = req
         .send_json(payload)
@@ -1088,7 +1094,7 @@ fn call_anthropic_api(
     });
     let resp: serde_json::Value = ureq::post("https://api.anthropic.com/v1/messages")
         .timeout(std::time::Duration::from_secs(20))
-        .set("x-api-key", cfg.api_key.trim())
+        .set("x-api-key", cfg.api_key.expose().trim())
         .set("anthropic-version", "2023-06-01")
         .send_json(payload)
         .map_err(|e| e.to_string())?
@@ -1145,7 +1151,7 @@ fn call_gemini_api_at(
     });
     let resp: serde_json::Value = ureq::post(&url)
         .timeout(std::time::Duration::from_secs(20))
-        .set("x-goog-api-key", cfg.api_key.trim())
+        .set("x-goog-api-key", cfg.api_key.expose().trim())
         .send_json(payload)
         .map_err(|e| e.to_string())?
         .into_json()
@@ -1169,7 +1175,7 @@ const EXACT_SECRET_NAMES: &[&str] = &["key"];
 /// Names whose value is masked when they are the whole name or its last part after
 /// `_`, `-` or `.`: `x-api-key`, `x-goog-api-key`, `my_token`, `db.password`. Matching is
 /// case-insensitive and on the percent-decoded name, so `access%5Ftoken` counts.
-/// `tokens`, `passwords` or `primary_key` do not match.
+/// `tokens`, `mytoken`, `passwords` or `primary_key` do not match.
 const SECRET_NAME_SUFFIXES: &[&str] = &[
     "api_key",
     "apikey",
@@ -1179,20 +1185,57 @@ const SECRET_NAME_SUFFIXES: &[&str] = &[
     "id_token",
     "password",
     "passwd",
+    "pwd",
     "secret",
     "client_secret",
+    "secret_key",
+    "private_key",
+    "secret_access_key",
 ];
 
 const REDACTED: &str = "[REDACTED]";
 
+/// Header names that carry a key wherever they appear, even mid-line with a short value.
+const SECRET_HEADER_NAMES: &[&str] = &[
+    "x_api_key",
+    "api_key",
+    "apikey",
+    "x_goog_api_key",
+    "x_auth_token",
+    "x_access_token",
+];
+
+/// A bare `name: value` that is neither at the start of a line nor a known header name
+/// is masked only when the value is at least this long, so prose such as
+/// `unexpected token: '}'` stays readable. Password-like names are exempt (see
+/// [`is_password_name`]).
+const MIN_PROSE_SECRET_LEN: usize = 8;
+
+/// Last name parts whose values are masked at any length: a password can be short, and
+/// these words rarely precede ordinary text after a colon.
+const PASSWORD_NAME_SUFFIXES: &[&str] = &["password", "passwd", "pwd", "secret"];
+
+/// Whether `name` is password-like: `password`, `db_password`, `client_secret`, ...
+fn is_password_name(raw: &str) -> bool {
+    let name = percent_decode(raw)
+        .to_ascii_lowercase()
+        .replace(['-', '.'], "_");
+    PASSWORD_NAME_SUFFIXES.iter().any(|s| {
+        name == *s
+            || name
+                .strip_suffix(*s)
+                .is_some_and(|head| head.ends_with('_'))
+    })
+}
+
 /// Removes secrets from text that may be shown to the user:
 /// - every occurrence of `api_key` when it is at least [`MIN_REDACT_KEY_LEN`] chars,
 /// - URL userinfo: `scheme://user:pass@host` becomes `scheme://[REDACTED]@host`,
-/// - JSON string values of secret names: `"api_key": "…"`, also inside escaped JSON,
 /// - `Authorization: <scheme> <credential>` and `Bearer <token>` (8+ chars),
-/// - `name=value` values of secret names (see [`SECRET_NAME_SUFFIXES`]). A value runs
-///   to the next `&`, `#`, whitespace or quote, so `;`, `,` or `)` inside it are masked
-///   too: a little trailing punctuation may be hidden rather than any secret shown.
+/// - values of secret names (see [`SECRET_NAME_SUFFIXES`]) in `name=value`,
+///   `name: value` (headers such as `x-api-key: …`), `name='value'`, `"name": "value"`,
+///   `'name': 'value'` and escaped JSON `\"name\":\"value\"`. See
+///   [`secret_value_span`] for where a value ends.
 pub fn redact_secrets(text: &str, api_key: &str) -> String {
     let key = api_key.trim();
     let text = if key.chars().count() >= MIN_REDACT_KEY_LEN {
@@ -1201,7 +1244,6 @@ pub fn redact_secrets(text: &str, api_key: &str) -> String {
         text.to_string()
     };
     let text = redact_url_userinfo(&text);
-    let text = redact_json_secret_values(&text);
     let text = redact_auth_credentials(&text);
     redact_secret_params(&text)
 }
@@ -1267,28 +1309,6 @@ fn redact_url_userinfo(text: &str) -> String {
     out
 }
 
-/// `"name": "value"` and the escaped form `\"name\":\"value\"` (JSON inside a string).
-fn redact_json_secret_values(text: &str) -> String {
-    let patterns = [
-        r#""([A-Za-z0-9_.%-]+)"(\s*:\s*)"((?:[^"\\]|\\.)*)""#,
-        r#"\\"([A-Za-z0-9_.%-]+)\\"(\s*:\s*)\\"([^"\\]*)\\""#,
-    ];
-    let mut text = text.to_string();
-    for (idx, pattern) in patterns.iter().enumerate() {
-        let re = regex::Regex::new(pattern).expect("valid pattern");
-        let quote = if idx == 0 { "\"" } else { "\\\"" };
-        text = re
-            .replace_all(&text, |c: &regex::Captures| {
-                if c[3].is_empty() || !is_secret_name(&c[1]) {
-                    return c[0].to_string();
-                }
-                format!("{q}{}{q}{}{q}{REDACTED}{q}", &c[1], &c[2], q = quote)
-            })
-            .into_owned();
-    }
-    text
-}
-
 /// `Authorization: Bearer x`, `authorization=Basic x`, `Authorization: x`, and a bare
 /// `Bearer <token>` of 8+ token characters (so "the bearer of" stays).
 fn redact_auth_credentials(text: &str) -> String {
@@ -1310,37 +1330,164 @@ fn redact_auth_credentials(text: &str) -> String {
 }
 
 fn redact_secret_params(text: &str) -> String {
-    let is_name_char =
-        |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.' || b == b'%';
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut pos = 0;
-    let mut search = 0;
-    while let Some(found) = text[search..].find('=') {
-        let eq = search + found;
-        let mut name_start = eq;
-        while name_start > 0 && is_name_char(bytes[name_start - 1]) {
-            name_start -= 1;
-        }
-        let name = &text[name_start..eq];
-        let value_start = eq + 1;
-        search = value_start;
-        if !is_secret_name(name) {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'=' && bytes[i] != b':' {
+            i += 1;
             continue;
         }
-        let value_len = text[value_start..]
-            .find(|c: char| c.is_whitespace() || "&#\"'".contains(c))
-            .unwrap_or(text.len() - value_start);
-        if value_len == 0 {
-            continue;
+        match secret_value_span(text, i) {
+            Some((start, end)) if start >= pos => {
+                out.push_str(&text[pos..start]);
+                out.push_str(REDACTED);
+                pos = end;
+                i = end;
+            }
+            _ => i += 1,
         }
-        out.push_str(&text[pos..value_start]);
-        out.push_str(REDACTED);
-        pos = value_start + value_len;
-        search = pos;
     }
     out.push_str(&text[pos..]);
     out
+}
+
+/// For the `=` or `:` at `sep`, the byte range of the value to mask, if the name before
+/// it is a secret name.
+///
+/// - The name may be bare (`token=`, `x-api-key:`), quoted (`"token":`, `'token':`) or
+///   quoted inside escaped JSON (`\"token\":`). Spaces around `sep` are allowed.
+/// - A quoted value (`'…'`, `"…"`, `\"…\"`) is masked up to its closing quote; backslash
+///   escapes are followed, so an escaped quote inside does not end it. A value never
+///   continues past the end of its line: without a closing quote on the same line the
+///   rest of the line is masked.
+/// - A bare value ends only at `&`, `#`, whitespace or a quote, so `;`, `,` or `)` in a
+///   secret are masked too. Trailing punctuation may be masked with it; that is
+///   preferred over showing part of a secret.
+/// - A quoted name only masks a quoted value: JSON numbers and booleans are not secrets.
+/// - `key:` with a bare name is skipped ("Press key: Enter"); `key=` and `"key":` count.
+/// - Any other bare `name: value` is masked when it looks like a header: the name starts
+///   its line, or is a known header name ([`SECRET_HEADER_NAMES`]). Elsewhere the value
+///   must be at least [`MIN_PROSE_SECRET_LEN`] bytes, so `unexpected token: '}'` stays.
+///   Password-like names ([`is_password_name`]) are masked at any length.
+fn secret_value_span(text: &str, sep: usize) -> Option<(usize, usize)> {
+    let b = text.as_bytes();
+    let is_name_char = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'%');
+    let colon = b[sep] == b':';
+    if colon && text[sep + 1..].starts_with("//") {
+        return None;
+    }
+
+    let mut end = sep;
+    while end > 0 && matches!(b[end - 1], b' ' | b'\t') {
+        end -= 1;
+    }
+    let quote = (end > 0 && matches!(b[end - 1], b'"' | b'\'')).then(|| b[end - 1]);
+    let escaped = quote.is_some() && end > 1 && b[end - 2] == b'\\';
+    let name_end = match (quote, escaped) {
+        (None, _) => end,
+        (Some(_), false) => end - 1,
+        (Some(_), true) => end - 2,
+    };
+    let mut name_start = name_end;
+    while name_start > 0 && is_name_char(b[name_start - 1]) {
+        name_start -= 1;
+    }
+    if name_start == name_end {
+        return None;
+    }
+    if let Some(q) = quote {
+        // The opening quote must match: `"name"`, `'name'` or `\"name\"`.
+        let open = name_start.checked_sub(1)?;
+        if b[open] != q || (escaped && (open == 0 || b[open - 1] != b'\\')) {
+            return None;
+        }
+    }
+    let name = &text[name_start..name_end];
+    if !is_secret_name(name) {
+        return None;
+    }
+    if colon && quote.is_none() && percent_decode(name).eq_ignore_ascii_case("key") {
+        return None;
+    }
+
+    let mut v = sep + 1;
+    while v < b.len() && matches!(b[v], b' ' | b'\t') {
+        v += 1;
+    }
+    let line_end = |from: usize| text[from..].find('\n').map_or(text.len(), |n| from + n);
+    let (start, stop) = if text[v..].starts_with("\\\"") {
+        let start = v + 2;
+        let eol = line_end(start);
+        let stop = escaped_json_string_end(&b[..eol], start).unwrap_or(eol);
+        (start, stop)
+    } else if v < b.len() && matches!(b[v], b'"' | b'\'') {
+        let start = v + 1;
+        let eol = line_end(start);
+        let stop = quoted_string_end(&b[..eol], start, b[v]).unwrap_or(eol);
+        (start, stop)
+    } else if quote.is_some() {
+        return None;
+    } else {
+        let len = text[v..]
+            .find(|c: char| c.is_whitespace() || "&#\"'".contains(c))
+            .unwrap_or(text.len() - v);
+        (v, v + len)
+    };
+    if colon && quote.is_none() && stop - start < MIN_PROSE_SECRET_LEN && !is_password_name(name) {
+        let line_start = text[..name_start].rfind('\n').map_or(0, |n| n + 1);
+        let starts_line = text[line_start..name_start]
+            .bytes()
+            .all(|c| matches!(c, b' ' | b'\t'));
+        let header_name = percent_decode(name)
+            .to_ascii_lowercase()
+            .replace(['-', '.'], "_");
+        if !starts_line && !SECRET_HEADER_NAMES.contains(&header_name.as_str()) {
+            return None;
+        }
+    }
+    (stop > start).then_some((start, stop))
+}
+
+/// Index of the quote `q` that closes a string starting at `start`, skipping `\x` escapes.
+fn quoted_string_end(b: &[u8], start: usize, q: u8) -> Option<usize> {
+    let mut k = start;
+    while k < b.len() {
+        match b[k] {
+            b'\\' => k += 2,
+            c if c == q => return Some(k),
+            _ => k += 1,
+        }
+    }
+    None
+}
+
+/// Index of the `\"` that closes a JSON string written inside another JSON string
+/// (`\"a\\\"b\"` holds `a"b`). Each outer `\x` stands for one inner character; an inner
+/// quote ends the value unless an inner backslash escapes it.
+fn escaped_json_string_end(b: &[u8], start: usize) -> Option<usize> {
+    let mut k = start;
+    let mut inner_escape = false;
+    while k < b.len() {
+        match b[k] {
+            b'\\' => {
+                let inner = *b.get(k + 1)?;
+                if inner == b'"' && !inner_escape {
+                    return Some(k);
+                }
+                inner_escape = inner == b'\\' && !inner_escape;
+                k += 2;
+            }
+            // A bare quote ends the outer string, so the inner one is unterminated.
+            b'"' => return None,
+            _ => {
+                inner_escape = false;
+                k += 1;
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1389,7 +1536,7 @@ mod tests {
     fn gemini_key_goes_in_header_and_never_in_error_text() {
         let (base, server) = one_shot_server("HTTP/1.1 403 Forbidden");
         let cfg = AiConfig {
-            api_key: SECRET.to_string(),
+            api_key: SECRET.into(),
             model_name: "gemini-test".to_string(),
             ..AiConfig::default()
         };
@@ -1529,9 +1676,56 @@ mod tests {
     }
 
     #[test]
+    fn redact_secrets_masks_header_and_quoted_forms() {
+        let headers = "x-api-key: H-1\nX-Goog-Api-Key: H-2\napi-key:H-3\n\
+                       aws_secret_access_key=H-4 secret_key=H-5 private_key=H-6";
+        let out = redact_secrets(headers, "");
+        for n in 1..=6 {
+            let leaked = format!("H-{}", n);
+            assert!(!out.contains(&leaked), "{} leaked: {}", leaked, out);
+        }
+        assert!(out.contains("x-api-key: [REDACTED]\n"), "{}", out);
+
+        assert_eq!(
+            redact_secrets("api_key='PY2' password=\"a b;c\" x=1", ""),
+            "api_key='[REDACTED]' password=\"[REDACTED]\" x=1"
+        );
+        assert_eq!(
+            redact_secrets("{'api_key': 'PY1', 'n': 2}", ""),
+            "{'api_key': '[REDACTED]', 'n': 2}"
+        );
+        assert_eq!(
+            redact_secrets("api_key = 'it\\'s secret'", ""),
+            "api_key = '[REDACTED]'"
+        );
+        // An unterminated quoted value is masked to the end of the line.
+        assert_eq!(
+            redact_secrets("token=\"abc def\nnext", ""),
+            "token=\"[REDACTED]\nnext"
+        );
+        // A quote on a later line does not pull that line into the value.
+        assert_eq!(
+            redact_secrets("token='abc\nkeep this' visible", ""),
+            "token='[REDACTED]\nkeep this' visible"
+        );
+        assert_eq!(
+            redact_secrets("body: {\\\"token\\\":\\\"abc\nkeep\\\"}", ""),
+            "body: {\\\"token\\\":\\\"[REDACTED]\nkeep\\\"}"
+        );
+
+        // Escaped JSON whose value holds an escaped quote: the whole value is masked.
+        let nested = r#"body: "{\"token\":\"J-5\\\"tail\",\"n\":1}""#;
+        assert_eq!(
+            redact_secrets(nested, ""),
+            r#"body: "{\"token\":\"[REDACTED]\",\"n\":1}""#
+        );
+    }
+
+    #[test]
     fn redact_secrets_leaves_unrelated_text_and_short_keys_alone() {
         let plain = "monkey=banana tokens=5 keyboard=us passwords=2 x=1 a==b \
-                     primary_key=7 my_tokens=3 tokenizer=bpe the bearer of bad news \
+                     primary_key=7 my_tokens=3 mytoken=x tokenizer=bpe the bearer of bad news \
+                     Press key: Enter. time 12:30 ratio a:b primary_key: 5 \
                      {\"tokens\":\"abc\",\"keyboard\":\"us\",\"token\":5,\"key\":\"\"} \
                      mailto:me@example.com http://example.com/@user user@host:22 한국어=값";
         assert_eq!(redact_secrets(plain, ""), plain);
@@ -1546,6 +1740,51 @@ mod tests {
             redact_secrets("got abcd1234 ok", "abcd1234"),
             "got [REDACTED] ok"
         );
+        // Prose with `name: value`: kept unless it looks like a header or the value is
+        // long enough to be a key.
+        for prose in [
+            "unexpected token: '}'",
+            "parse error: unexpected token: ; at 3:14",
+            "expected token: \"EOF\" got ']'",
+            "missing token: x",
+        ] {
+            assert_eq!(redact_secrets(prose, ""), prose);
+        }
+        // Password-like names are masked at any length, quoted or not, mid-line too.
+        for (raw, masked) in [
+            (
+                "login failed, password: hunter2",
+                "login failed, password: [REDACTED]",
+            ),
+            ("db password: 'x'", "db password: '[REDACTED]'"),
+            (
+                "got client_secret: \"ab\" back",
+                "got client_secret: \"[REDACTED]\" back",
+            ),
+            ("user pwd: 1", "user pwd: [REDACTED]"),
+            ("smtp passwd: p", "smtp passwd: [REDACTED]"),
+            ("secret: s", "secret: [REDACTED]"),
+        ] {
+            assert_eq!(redact_secrets(raw, ""), masked, "{}", raw);
+        }
+        assert_eq!(
+            redact_secrets("error: token: sk-proj-abcdefgh", ""),
+            "error: token: [REDACTED]"
+        );
+        assert_eq!(
+            redact_secrets("headers sent x-api-key: k1 ok", ""),
+            "headers sent x-api-key: [REDACTED] ok"
+        );
+        assert_eq!(
+            redact_secrets("400\n  token: abc\n", ""),
+            "400\n  token: [REDACTED]\n"
+        );
+        // A URL after the separator is not a value (`token://` is a scheme).
+        assert_eq!(
+            redact_secrets("open token://host/path and password://x", ""),
+            "open token://host/path and password://x"
+        );
+
         // Korean text around a masked value stays intact.
         assert_eq!(
             redact_secrets("오류: token=비밀값 다시 시도", ""),

@@ -1,6 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+use crate::secrets::{
+    env_key, env_var_name, KeyStore, KeyStoreError, KeyStoreHandle, SecretString,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Language {
     Korean,
@@ -738,6 +742,226 @@ impl Default for LargeAiProviderType {
     }
 }
 
+/// Current [`AiConfig::config_version`]. Version 0 (or no version) is the format with a
+/// single `large_ai_provider`, `endpoint_url`, `model_name` and plaintext `api_key`.
+pub const AI_CONFIG_VERSION: u32 = 1;
+
+/// Id of the connection made from version 0 settings. It is fixed so that a migration
+/// that is interrupted and run again reuses the same key-store entry.
+pub const LEGACY_CONNECTION_ID: &str = "legacy";
+
+/// Default `endpoint_url` of version 0 (the local Ollama port).
+pub const OLD_DEFAULT_ENDPOINT: &str = "http://localhost:11434";
+
+/// OpenAI-compatible base URL of the Anthropic preset.
+pub const ANTHROPIC_OPENAI_BASE_URL: &str = "https://api.anthropic.com/v1/";
+
+/// OpenAI-compatible base URL of the Gemini preset.
+pub const GEMINI_OPENAI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai/";
+
+/// What kind of server a connection talks to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ConnectionPreset {
+    Ollama,
+    LmStudio,
+    LlamaServer,
+    OpenAi,
+    Gemini,
+    Anthropic,
+    #[default]
+    Custom,
+}
+
+impl ConnectionPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ollama => "Ollama",
+            Self::LmStudio => "LM Studio",
+            Self::LlamaServer => "llama-server",
+            Self::OpenAi => "OpenAI",
+            Self::Gemini => "Gemini",
+            Self::Anthropic => "Anthropic",
+            Self::Custom => "OpenAI-compatible",
+        }
+    }
+}
+
+/// One AI server. Its API key is not stored here, only whether the key store has one
+/// (service [`crate::secrets::KEYRING_SERVICE`], account = `id`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ConnectionProfile {
+    pub id: String,
+    pub name: String,
+    pub preset: ConnectionPreset,
+    /// OpenAI-compatible base URL (usually ending in `/v1`).
+    pub base_url: String,
+    pub model: String,
+    pub has_api_key: bool,
+    /// The key store may still hold a key the user replaced or cleared, because deleting
+    /// it failed. The next load deletes it first and never reads it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stale_key_in_store: bool,
+}
+
+/// Where one AI feature runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum FeatureRoute {
+    #[default]
+    Off,
+    /// The built-in local model.
+    Local,
+    /// The connection with this id.
+    External(String),
+}
+
+/// Which connection each AI feature uses. Everything is off by default; only a migrated
+/// version 0 config with `local_ai_enabled` gets `classify: Local`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AiRoutes {
+    /// Private so that code deciding how to classify must go through
+    /// [`Self::effective_classify`], which handles a missing local model.
+    classify: FeatureRoute,
+    pub vision: FeatureRoute,
+    pub script: FeatureRoute,
+    pub embed: FeatureRoute,
+}
+
+impl AiRoutes {
+    /// The classify route to use now: `Local` without a usable local model falls back to
+    /// `Off` (rule-based sorting) instead of failing.
+    pub fn effective_classify(&self, local_model_available: bool) -> FeatureRoute {
+        match &self.classify {
+            FeatureRoute::Local if !local_model_available => FeatureRoute::Off,
+            other => other.clone(),
+        }
+    }
+
+    /// The classify route as the user set it, for the settings UI only. To decide how to
+    /// classify, use [`Self::effective_classify`].
+    pub fn classify_setting(&self) -> &FeatureRoute {
+        &self.classify
+    }
+
+    pub fn set_classify(&mut self, route: FeatureRoute) {
+        self.classify = route;
+    }
+}
+
+/// Where the API key of the script connection came from, for the notices in the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum KeyStatus {
+    #[default]
+    NoKey,
+    /// In the OS key store.
+    Stored,
+    /// Read from this environment variable.
+    FromEnv(String),
+    /// Typed this run, but the key store failed, so it is kept for this run only.
+    SessionOnly(String),
+    /// `has_api_key` is set but neither the key store nor the environment has the key.
+    Missing(String),
+    /// A plaintext key from config.json could not be moved to the key store; the user
+    /// has not chosen yet what to do (see [`LegacyKeyChoice`]).
+    LegacyPending(String),
+    /// The user chose to leave the plaintext key in config.json for now.
+    LegacyInFile,
+    /// A replaced or cleared key could not be deleted from the key store. It is not
+    /// used; the next run tries to delete it again.
+    StaleKeyNotRemoved(String),
+}
+
+/// The two answers to "the plaintext key could not be moved to the key store".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyKeyChoice {
+    /// Use the key this run and remove it from config.json (recommended).
+    ThisRunOnly,
+    /// Leave it in config.json and keep warning.
+    Later,
+}
+
+/// The URL the existing OpenAI-compatible call sends to for `base` (same rule as
+/// `call_openai_compatible_api`).
+pub fn chat_completions_url(base: &str) -> String {
+    let base = base.trim().trim_end_matches('/');
+    if base.ends_with("/chat/completions") {
+        base.to_string()
+    } else if base.ends_with("/v1") {
+        format!("{}/chat/completions", base)
+    } else {
+        format!("{}/v1/chat/completions", base)
+    }
+}
+
+/// Base URL for an OpenAI-compatible endpoint: `/chat/completions` is cut off and the
+/// result ends in `/v1`, unless that would change the URL requests go to; then the
+/// endpoint is kept as it is.
+pub fn openai_compatible_base_url(endpoint: &str) -> String {
+    let endpoint = endpoint.trim().trim_end_matches('/');
+    let stripped = endpoint
+        .strip_suffix("/chat/completions")
+        .unwrap_or(endpoint)
+        .trim_end_matches('/');
+    let candidate = if stripped.ends_with("/v1") {
+        stripped.to_string()
+    } else {
+        format!("{}/v1", stripped)
+    };
+    if chat_completions_url(&candidate) == chat_completions_url(endpoint) {
+        candidate
+    } else {
+        endpoint.to_string()
+    }
+}
+
+/// The connection preset and base URL for a version 0 provider and endpoint, or `None`
+/// for the built-in rule template, which needs no connection.
+pub fn legacy_connection_target(
+    provider: &LargeAiProviderType,
+    endpoint: &str,
+) -> Option<(ConnectionPreset, String)> {
+    let endpoint = endpoint.trim().trim_end_matches('/');
+    match provider {
+        LargeAiProviderType::BuiltInSmartSynthesizer => None,
+        LargeAiProviderType::LocalOllama => {
+            let base = if endpoint.ends_with("/v1") {
+                endpoint.to_string()
+            } else {
+                format!("{}/v1", endpoint)
+            };
+            Some((ConnectionPreset::Ollama, base))
+        }
+        LargeAiProviderType::LocalOpenAiCompatible => Some((
+            ConnectionPreset::Custom,
+            openai_compatible_base_url(endpoint),
+        )),
+        // The old default endpoint is kept: requests went there before, and switching
+        // it to api.openai.com would send prompts to a cloud server unasked.
+        LargeAiProviderType::OpenAiApi => Some((
+            ConnectionPreset::OpenAi,
+            openai_compatible_base_url(endpoint),
+        )),
+        LargeAiProviderType::AnthropicApi => Some((
+            ConnectionPreset::Anthropic,
+            ANTHROPIC_OPENAI_BASE_URL.to_string(),
+        )),
+        LargeAiProviderType::GeminiApi => {
+            Some((ConnectionPreset::Gemini, GEMINI_OPENAI_BASE_URL.to_string()))
+        }
+    }
+}
+
+fn serialize_exposed<S: serde::Serializer>(
+    key: &Option<SecretString>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    match key {
+        Some(k) => s.serialize_str(k.expose()),
+        None => s.serialize_none(),
+    }
+}
+
 /// AI settings. Missing fields take their defaults, so the rest of `config.json` stays
 /// loadable when fields are added; removed fields (`needle3_mode`, `needle3_weights_path`)
 /// are ignored. Deserialized through [`AiConfigWire`] so the old `needle3_*` names and the
@@ -750,13 +974,44 @@ pub struct AiConfig {
     pub local_ai_auto_conflict_check: bool,
 
     pub large_ai_enabled: bool,
+    /// The script connection (`routes.script`) seen as the old single-provider fields, so
+    /// the existing call code and settings UI work unchanged. Read from version 0 files;
+    /// in later files they are ignored on load (the connections are the source) but
+    /// still written for one version, so going back to the previous release keeps the
+    /// provider settings. [`Self::sync_connections_from_legacy`] copies edits back.
+    /// TODO(next release): stop writing them.
     pub large_ai_provider: LargeAiProviderType,
     pub endpoint_url: String,
-    pub api_key: String,
+    /// API key of the script connection, from the key store or the environment. Never
+    /// written to config.json.
+    #[serde(skip_serializing)]
+    pub api_key: SecretString,
     pub model_name: String,
     pub require_script_review: bool,
     pub block_outside_workspace: bool,
     pub temperature: f32,
+
+    pub config_version: u32,
+    pub connections: Vec<ConnectionProfile>,
+    pub routes: AiRoutes,
+    /// A plaintext key still in config.json. It is written back until it is moved to the
+    /// key store or the user picks [`LegacyKeyChoice::ThisRunOnly`], so it is never lost
+    /// without the user's say.
+    #[serde(
+        rename = "api_key",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_exposed"
+    )]
+    pub legacy_key_in_file: Option<SecretString>,
+    /// A leftover key of a rule-template config was moved to the key store under
+    /// [`LEGACY_CONNECTION_ID`]; the first connection created later takes it over.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub legacy_key_parked: bool,
+    #[serde(skip)]
+    pub key_status: KeyStatus,
+    /// The key as last stored (or loaded), to tell whether the UI changed it.
+    #[serde(skip)]
+    pub key_snapshot: SecretString,
 }
 
 /// On-disk shape of [`AiConfig`]. A serde `alias` would reject a file that has both the
@@ -780,6 +1035,12 @@ struct AiConfigWire {
     require_script_review: bool,
     block_outside_workspace: bool,
     temperature: f32,
+
+    /// Missing in version 0 files, so it defaults to 0 there.
+    config_version: u32,
+    connections: Vec<ConnectionProfile>,
+    routes: AiRoutes,
+    legacy_key_parked: bool,
 }
 
 impl Default for AiConfigWire {
@@ -795,11 +1056,15 @@ impl Default for AiConfigWire {
             large_ai_enabled: d.large_ai_enabled,
             large_ai_provider: d.large_ai_provider,
             endpoint_url: d.endpoint_url,
-            api_key: d.api_key,
-            model_name: d.model_name,
+            api_key: String::new(),
+            model_name: d.model_name.clone(),
             require_script_review: d.require_script_review,
             block_outside_workspace: d.block_outside_workspace,
             temperature: d.temperature,
+            config_version: 0,
+            connections: Vec::new(),
+            routes: AiRoutes::default(),
+            legacy_key_parked: false,
         }
     }
 }
@@ -823,11 +1088,19 @@ impl From<AiConfigWire> for AiConfig {
             large_ai_enabled: w.large_ai_enabled,
             large_ai_provider: w.large_ai_provider,
             endpoint_url: w.endpoint_url,
-            api_key: w.api_key,
+            legacy_key_in_file: (!w.api_key.trim().is_empty())
+                .then(|| SecretString::from(w.api_key.clone())),
+            api_key: SecretString::from(w.api_key),
             model_name: w.model_name,
             require_script_review: w.require_script_review,
             block_outside_workspace: w.block_outside_workspace,
             temperature: w.temperature,
+            config_version: w.config_version,
+            connections: w.connections,
+            routes: w.routes,
+            legacy_key_parked: w.legacy_key_parked,
+            key_status: KeyStatus::NoKey,
+            key_snapshot: SecretString::default(),
         }
     }
 }
@@ -840,14 +1113,263 @@ impl Default for AiConfig {
             local_ai_auto_conflict_check: true,
             large_ai_enabled: true,
             large_ai_provider: LargeAiProviderType::BuiltInSmartSynthesizer,
-            endpoint_url: "http://localhost:11434".to_string(),
-            api_key: String::new(),
+            endpoint_url: OLD_DEFAULT_ENDPOINT.to_string(),
+            api_key: SecretString::default(),
             model_name: "qwen2.5-coder:7b".to_string(),
             require_script_review: true,
             block_outside_workspace: true,
             temperature: 0.2,
+            config_version: AI_CONFIG_VERSION,
+            connections: Vec::new(),
+            // New users start with every AI feature off (plan 3.7.4).
+            routes: AiRoutes::default(),
+            legacy_key_in_file: None,
+            legacy_key_parked: false,
+            key_status: KeyStatus::NoKey,
+            key_snapshot: SecretString::default(),
         }
     }
+}
+
+impl AiConfig {
+    /// The connection `routes.script` points at.
+    pub fn script_connection(&self) -> Option<&ConnectionProfile> {
+        match &self.routes.script {
+            FeatureRoute::External(id) => self.connections.iter().find(|c| &c.id == id),
+            _ => None,
+        }
+    }
+
+    fn script_connection_mut(&mut self) -> Option<&mut ConnectionProfile> {
+        match &self.routes.script {
+            FeatureRoute::External(id) => {
+                let id = id.clone();
+                self.connections.iter_mut().find(|c| c.id == id)
+            }
+            _ => None,
+        }
+    }
+
+    /// Moves version 0 settings into `connections` and `routes` (once; returns whether
+    /// anything changed). Running it again, or on a config that already has
+    /// connections, adds nothing. The key itself is handled by
+    /// [`AppConfig::load_with_key_store`].
+    pub fn migrate_legacy(&mut self) -> bool {
+        if self.config_version >= AI_CONFIG_VERSION {
+            return false;
+        }
+        if self.connections.is_empty() {
+            let target = legacy_connection_target(&self.large_ai_provider, &self.endpoint_url);
+            self.routes.script = match target {
+                Some((preset, base_url)) => {
+                    self.connections.push(ConnectionProfile {
+                        id: LEGACY_CONNECTION_ID.to_string(),
+                        name: preset.label().to_string(),
+                        preset,
+                        base_url,
+                        model: self.model_name.clone(),
+                        ..ConnectionProfile::default()
+                    });
+                    FeatureRoute::External(LEGACY_CONNECTION_ID.to_string())
+                }
+                None => FeatureRoute::Off,
+            };
+            self.routes.classify = if self.local_ai_enabled {
+                FeatureRoute::Local
+            } else {
+                FeatureRoute::Off
+            };
+        }
+        self.config_version = AI_CONFIG_VERSION;
+        true
+    }
+
+    /// Fills the old single-provider fields from the script connection.
+    pub fn sync_legacy_view(&mut self) {
+        let Some(c) = self.script_connection().cloned() else {
+            self.large_ai_provider = LargeAiProviderType::BuiltInSmartSynthesizer;
+            return;
+        };
+        self.large_ai_provider = match c.preset {
+            ConnectionPreset::Ollama => LargeAiProviderType::LocalOllama,
+            ConnectionPreset::OpenAi => LargeAiProviderType::OpenAiApi,
+            ConnectionPreset::Gemini => LargeAiProviderType::GeminiApi,
+            ConnectionPreset::Anthropic => LargeAiProviderType::AnthropicApi,
+            ConnectionPreset::LmStudio
+            | ConnectionPreset::LlamaServer
+            | ConnectionPreset::Custom => LargeAiProviderType::LocalOpenAiCompatible,
+        };
+        self.endpoint_url = match c.preset {
+            // The Ollama call goes to `<endpoint>/api/generate`, without `/v1`.
+            ConnectionPreset::Ollama => {
+                let base = c.base_url.trim_end_matches('/');
+                base.strip_suffix("/v1").unwrap_or(base).to_string()
+            }
+            _ => c.base_url.clone(),
+        };
+        self.model_name = c.model.clone();
+    }
+
+    /// Copies edits of the old single-provider fields (the settings UI) back into the
+    /// script connection, creating one if needed.
+    pub fn sync_connections_from_legacy(&mut self) {
+        self.config_version = self.config_version.max(AI_CONFIG_VERSION);
+        let Some((preset, base_url)) =
+            legacy_connection_target(&self.large_ai_provider, &self.endpoint_url)
+        else {
+            self.routes.script = FeatureRoute::Off;
+            return;
+        };
+        let id = match self.script_connection() {
+            Some(c) => c.id.clone(),
+            None => match self.connections.first() {
+                Some(c) => c.id.clone(),
+                None if self.legacy_key_parked => {
+                    // Takes over the key parked under the legacy id.
+                    self.legacy_key_parked = false;
+                    self.connections.push(ConnectionProfile {
+                        id: LEGACY_CONNECTION_ID.to_string(),
+                        has_api_key: true,
+                        ..ConnectionProfile::default()
+                    });
+                    LEGACY_CONNECTION_ID.to_string()
+                }
+                None => {
+                    let id = new_connection_id();
+                    self.connections.push(ConnectionProfile {
+                        id: id.clone(),
+                        ..ConnectionProfile::default()
+                    });
+                    id
+                }
+            },
+        };
+        self.routes.script = FeatureRoute::External(id);
+        let model = self.model_name.clone();
+        if let Some(c) = self.script_connection_mut() {
+            if c.preset != preset || c.name.is_empty() {
+                c.name = preset.label().to_string();
+            }
+            c.preset = preset;
+            c.base_url = base_url;
+            c.model = model;
+        }
+    }
+
+    /// Whether the "plaintext key could not be moved" choice is waiting for the user.
+    pub fn needs_legacy_key_decision(&self) -> bool {
+        matches!(self.key_status, KeyStatus::LegacyPending(_))
+    }
+
+    /// Applies the user's answer to the "plaintext key could not be moved" question. Save
+    /// afterwards to update config.json.
+    pub fn resolve_legacy_key(&mut self, choice: LegacyKeyChoice) {
+        match choice {
+            LegacyKeyChoice::ThisRunOnly => {
+                self.legacy_key_in_file = None;
+                self.key_status = KeyStatus::SessionOnly(
+                    "the key store was unavailable when the key was moved".to_string(),
+                );
+            }
+            LegacyKeyChoice::Later => self.key_status = KeyStatus::LegacyInFile,
+        }
+    }
+
+    /// Removes a connection and its key-store entry. Features routed to it are turned
+    /// off. The connection is removed even if the key store fails; the error is
+    /// returned so the caller can tell the user.
+    pub fn remove_connection(
+        &mut self,
+        id: &str,
+        store: &dyn KeyStore,
+    ) -> Result<(), KeyStoreError> {
+        let result = store.delete(id);
+        self.connections.retain(|c| c.id != id);
+        let off = FeatureRoute::External(id.to_string());
+        for route in [
+            &mut self.routes.classify,
+            &mut self.routes.vision,
+            &mut self.routes.script,
+            &mut self.routes.embed,
+        ] {
+            if *route == off {
+                *route = FeatureRoute::Off;
+            }
+        }
+        result
+    }
+
+    /// A warning about the API key for the settings panel and status bar, if any.
+    pub fn key_notice(&self, is_ko: bool) -> Option<String> {
+        let env = self
+            .script_connection()
+            .map(|c| env_var_name(&c.id))
+            .unwrap_or_else(|| env_var_name(LEGACY_CONNECTION_ID));
+        Some(match (&self.key_status, is_ko) {
+            (KeyStatus::NoKey | KeyStatus::Stored, _) => return None,
+            (KeyStatus::FromEnv(var), true) => format!("API 키를 환경 변수 {}에서 읽었습니다.", var),
+            (KeyStatus::FromEnv(var), false) => {
+                format!("The API key was read from the environment variable {}.", var)
+            }
+            (KeyStatus::SessionOnly(why), true) => format!(
+                "⚠ 키 저장소를 쓸 수 없어 키를 저장하지 않았습니다. 이번 실행에서만 씁니다. ({})",
+                why
+            ),
+            (KeyStatus::SessionOnly(why), false) => format!(
+                "⚠ The key store is unavailable, so the key was not saved. It is used for this run only. ({})",
+                why
+            ),
+            (KeyStatus::Missing(why), true) => format!(
+                "⚠ 저장된 API 키를 찾지 못했습니다. 키를 다시 입력하거나 환경 변수 {}를 설정하세요. ({})",
+                env, why
+            ),
+            (KeyStatus::Missing(why), false) => format!(
+                "⚠ The saved API key was not found. Enter it again or set the environment variable {}. ({})",
+                env, why
+            ),
+            (KeyStatus::LegacyPending(why), true) => format!(
+                "⚠ config.json에 평문 API 키가 남아 있습니다. 키 저장소로 옮기지 못했습니다. ({})",
+                why
+            ),
+            (KeyStatus::LegacyPending(why), false) => format!(
+                "⚠ config.json still holds a plaintext API key; it could not be moved to the key store. ({})",
+                why
+            ),
+            (KeyStatus::StaleKeyNotRemoved(why), true) => format!(
+                "⚠ 바꾸거나 지운 이전 API 키를 키 저장소에서 지우지 못했습니다. 그 키는 쓰지 않고 다음 실행 때 다시 지웁니다. ({})",
+                why
+            ),
+            (KeyStatus::StaleKeyNotRemoved(why), false) => format!(
+                "⚠ The previous API key could not be deleted from the key store. It is not used, and the next run deletes it again. ({})",
+                why
+            ),
+            (KeyStatus::LegacyInFile, true) => {
+                "⚠ config.json에 평문 API 키가 남아 있습니다. 다음 실행 때 키 저장소로 다시 옮겨 봅니다.".to_string()
+            }
+            (KeyStatus::LegacyInFile, false) => {
+                "⚠ config.json still holds a plaintext API key. The next run tries to move it to the key store again.".to_string()
+            }
+        })
+    }
+}
+
+/// A new connection id: `conn-` and 12 hex digits.
+fn new_connection_id() -> String {
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let seed = format!(
+        "{}-{}-{}",
+        nanos,
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let digest = Sha256::digest(seed.as_bytes());
+    format!("conn-{}", &hex::encode(digest)[..12])
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -865,6 +1387,15 @@ pub struct AppConfig {
     /// path, so the user's only copy of their settings is never replaced by defaults.
     #[serde(skip)]
     pub save_blocked_for: Option<PathBuf>,
+    /// Where API keys are kept. [`Self::load`] uses the OS key store; every other
+    /// constructor uses no store, so tests never touch the real one.
+    #[serde(skip)]
+    pub key_store: KeyStoreHandle,
+    /// Set on load when an in-place save (see [`write_file_atomically`]) left its safety
+    /// backup behind: that save was interrupted or could not be rolled back, and the
+    /// backup holds the contents from before it.
+    #[serde(skip)]
+    pub in_place_backup_left: Option<PathBuf>,
 }
 
 /// Timestamped backups (`config.json.<secs>.bak`) kept next to the config. The first
@@ -895,6 +1426,8 @@ impl Default for AppConfig {
             ai: AiConfig::default(),
             bookmarks,
             save_blocked_for: None,
+            key_store: KeyStoreHandle::default(),
+            in_place_backup_left: None,
         }
     }
 }
@@ -909,7 +1442,215 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
-        Self::load_from(&Self::config_file_path())
+        Self::load_with_key_store(
+            &Self::config_file_path(),
+            KeyStoreHandle::new(crate::secrets::OsKeyStore::new()),
+        )
+    }
+
+    /// [`Self::load_from`], then API keys:
+    ///
+    /// - A plaintext key from config.json goes into `store`. If that works the file is
+    ///   saved again without it; if not, the key is kept in the file and the user is
+    ///   asked (see [`AiConfig::needs_legacy_key_decision`]).
+    /// - Otherwise the script connection's key is read from `store`, then from the
+    ///   environment variable `AIFM_API_KEY_<ID>`.
+    ///
+    /// A version 0 file is first copied to `config.json.v0.bak` with the key blanked.
+    pub fn load_with_key_store(path: &Path, store: KeyStoreHandle) -> Self {
+        let (mut cfg, migrated) = Self::read_and_migrate(path);
+        cfg.key_store = store;
+        if migrated {
+            Self::backup_before_migration(path);
+        }
+        cfg.in_place_backup_left = recovery_dir().and_then(|dir| in_place_backup_left(path, &dir));
+        let key_moved = cfg.attach_api_key();
+        if (migrated || key_moved) && cfg.save_blocked_for.is_none() {
+            let _ = cfg.save_to(path);
+        }
+        cfg
+    }
+
+    /// Fills `ai.api_key` from the key store or the environment. Returns whether
+    /// config.json should be rewritten (a plaintext key was moved, or a stale-key marker
+    /// was cleared).
+    fn attach_api_key(&mut self) -> bool {
+        if let Some(key) = self.ai.legacy_key_in_file.clone() {
+            return self.move_legacy_key(key);
+        }
+        self.ai.api_key = SecretString::default();
+        self.ai.key_snapshot = SecretString::default();
+        self.ai.key_status = KeyStatus::NoKey;
+        let conn = self
+            .ai
+            .script_connection()
+            .map(|c| (c.id.clone(), c.has_api_key, c.stale_key_in_store));
+        let Some((id, has_key, stale)) = conn else {
+            // A rule-template config whose leftover key was parked under the legacy id.
+            if self.ai.legacy_key_parked {
+                if let Ok(Some(key)) = self.key_store.get(LEGACY_CONNECTION_ID) {
+                    self.ai.api_key = key.clone();
+                    self.ai.key_snapshot = key;
+                    self.ai.key_status = KeyStatus::Stored;
+                }
+            }
+            return false;
+        };
+        let mut rewrite = false;
+        let mut missing = "not in the key store".to_string();
+        if stale {
+            // The entry holds a key the user replaced or cleared. Remove it before
+            // anything is read, and never load it.
+            match self.key_store.delete(&id) {
+                Ok(()) => {
+                    if let Some(c) = self.ai.script_connection_mut() {
+                        c.stale_key_in_store = false;
+                    }
+                    rewrite = true;
+                }
+                Err(e) => {
+                    if let Some((var, key)) = env_key(&id) {
+                        self.ai.api_key = key.clone();
+                        self.ai.key_snapshot = key;
+                        self.ai.key_status = KeyStatus::FromEnv(var);
+                    } else {
+                        self.ai.key_status = KeyStatus::StaleKeyNotRemoved(e.to_string());
+                    }
+                    return false;
+                }
+            }
+        } else {
+            // Asked even when `has_api_key` is false: a store call that timed out in an
+            // earlier run (for example while an unlock prompt was open) may still have
+            // stored the key.
+            match self.key_store.get(&id) {
+                Ok(Some(key)) => {
+                    if let Some(c) = self.ai.script_connection_mut() {
+                        c.has_api_key = true;
+                    }
+                    self.ai.api_key = key.clone();
+                    self.ai.key_snapshot = key;
+                    self.ai.key_status = KeyStatus::Stored;
+                    return false;
+                }
+                Ok(None) => {}
+                Err(e) => missing = e.to_string(),
+            }
+        }
+        if let Some((var, key)) = env_key(&id) {
+            self.ai.api_key = key.clone();
+            self.ai.key_snapshot = key;
+            self.ai.key_status = KeyStatus::FromEnv(var);
+        } else if has_key && !stale {
+            self.ai.key_status = KeyStatus::Missing(missing);
+        }
+        rewrite
+    }
+
+    /// Moves a plaintext key from config.json to the key store: under the script
+    /// connection's id, or under [`LEGACY_CONNECTION_ID`] when no connection uses it (a
+    /// rule-template config with a leftover key). Only if the store fails is the user
+    /// asked what to do.
+    fn move_legacy_key(&mut self, key: SecretString) -> bool {
+        self.ai.api_key = key.clone();
+        self.ai.key_snapshot = key.clone();
+        let id = self.ai.script_connection().map(|c| c.id.clone());
+        let parked = id.is_none();
+        let id = id.unwrap_or_else(|| LEGACY_CONNECTION_ID.to_string());
+        match self.key_store.set(&id, &key) {
+            Ok(()) => {
+                if let Some(c) = self.ai.script_connection_mut() {
+                    c.has_api_key = true;
+                    c.stale_key_in_store = false;
+                }
+                self.ai.legacy_key_parked |= parked;
+                self.ai.legacy_key_in_file = None;
+                self.ai.key_status = KeyStatus::Stored;
+                true
+            }
+            Err(e) => {
+                self.ai.key_status = KeyStatus::LegacyPending(e.to_string());
+                false
+            }
+        }
+    }
+
+    /// Writes a changed API key of the script connection to the key store (or deletes
+    /// it when cleared). When the store fails the key stays in memory for this run, and
+    /// if the store may still hold the previous key, the connection is marked so the
+    /// next run deletes that key instead of loading it.
+    fn store_api_key(&mut self) {
+        let changed = self.ai.api_key != self.ai.key_snapshot;
+        if !changed {
+            return;
+        }
+        if let Some(legacy) = &self.ai.legacy_key_in_file {
+            // The plaintext key itself is moved only by `attach_api_key`, or dropped by
+            // the user's choice. A different key typed meanwhile replaces it.
+            if *legacy == self.ai.api_key {
+                return;
+            }
+            self.ai.legacy_key_in_file = None;
+            self.ai.key_status = KeyStatus::NoKey;
+        }
+        let Some(id) = self.ai.script_connection().map(|c| c.id.clone()) else {
+            return;
+        };
+        // The store can hold an earlier key only if one was saved before (or an earlier
+        // delete failed), or if a call timed out and may still have written.
+        let had_key = self
+            .ai
+            .script_connection()
+            .is_some_and(|c| c.has_api_key || c.stale_key_in_store);
+        let key = self.ai.api_key.clone();
+        let (has_key, stale, status) = if key.is_empty() {
+            match self.key_store.delete(&id) {
+                Ok(()) => (false, false, KeyStatus::NoKey),
+                Err(e) if had_key || e.may_have_written() => {
+                    (false, true, KeyStatus::StaleKeyNotRemoved(e.to_string()))
+                }
+                Err(_) => (false, false, KeyStatus::NoKey),
+            }
+        } else {
+            match self.key_store.set(&id, &key) {
+                Ok(()) => (true, false, KeyStatus::Stored),
+                Err(e) => {
+                    let stale =
+                        (had_key || e.may_have_written()) && self.key_store.delete(&id).is_err();
+                    (false, stale, KeyStatus::SessionOnly(e.to_string()))
+                }
+            }
+        };
+        if let Some(c) = self.ai.script_connection_mut() {
+            c.has_api_key = has_key;
+            c.stale_key_in_store = stale;
+        }
+        self.ai.key_status = status;
+        self.ai.key_snapshot = key;
+    }
+
+    /// Best-effort copy of a version 0 config as `config.json.v0.bak`, with `api_key`
+    /// blanked so no new plaintext copy of the key is made. An existing copy is kept.
+    fn backup_before_migration(path: &Path) {
+        use std::io::Write;
+        let Ok(data) = std::fs::read(path) else {
+            return;
+        };
+        let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&data) else {
+            return;
+        };
+        if let Some(ai) = value.get_mut("ai").and_then(|a| a.as_object_mut()) {
+            if ai.contains_key("api_key") {
+                ai.insert("api_key".into(), serde_json::Value::String(String::new()));
+            }
+        }
+        let Ok(json) = serde_json::to_string_pretty(&value) else {
+            return;
+        };
+        let dest = path.with_file_name(format!("{}.v0.bak", Self::config_file_name(path)));
+        if let Ok(mut f) = Self::create_backup_file(&dest) {
+            let _ = f.write_all(json.as_bytes()).and_then(|_| f.sync_all());
+        }
     }
 
     /// Loads the config at `path`. A missing file gives the defaults. A file that exists
@@ -917,26 +1658,51 @@ impl AppConfig {
     /// so the next save, which writes the defaults, does not destroy the user's settings.
     /// If that backup cannot be made, saving to `path` is blocked for this session
     /// (see [`Self::save_blocked_reason`]).
+    ///
+    /// Version 0 AI settings are migrated in memory (see [`AiConfig::migrate_legacy`]).
+    /// No key store is used, and a plaintext key in the file is kept in it on save.
     pub fn load_from(path: &Path) -> Self {
+        Self::read_and_migrate(path).0
+    }
+
+    /// [`Self::load_from`], and whether the AI settings were migrated.
+    fn read_and_migrate(path: &Path) -> (Self, bool) {
+        remove_stale_temp_files(path, STALE_TEMP_AGE);
+        // A symlinked config is saved through temp files next to its target.
+        if let Ok(real) = std::fs::canonicalize(path) {
+            if real != path {
+                remove_stale_temp_files(&real, STALE_TEMP_AGE);
+            }
+        }
+        restrict_backup_permissions(path);
         let data = match std::fs::read(path) {
             Ok(data) => data,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
-            Err(_) => return Self::defaults_after_failed_load(path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Self::default(), false),
+            Err(_) => return (Self::defaults_after_failed_load(path), false),
         };
         match serde_json::from_slice::<Self>(&data) {
             Ok(mut cfg) => {
                 if cfg.menubar.sections.is_empty() || cfg.menubar.toolbar_items.is_empty() {
                     cfg.menubar = MenuBarConfig::default();
                 }
-                cfg
+                let migrated = cfg.ai.migrate_legacy();
+                cfg.ai.sync_legacy_view();
+                (cfg, migrated)
             }
-            Err(_) => Self::defaults_after_failed_load(path),
+            Err(_) => (Self::defaults_after_failed_load(path), false),
         }
     }
 
     fn defaults_after_failed_load(path: &Path) -> Self {
+        Self::defaults_after_failed_load_with(path, Self::create_backup_file)
+    }
+
+    fn defaults_after_failed_load_with(
+        path: &Path,
+        create: impl FnMut(&Path) -> std::io::Result<std::fs::File>,
+    ) -> Self {
         let mut cfg = Self::default();
-        if Self::backup_unreadable(path).is_err() {
+        if Self::backup_unreadable(path, create).is_err() {
             cfg.save_blocked_for = Some(path.to_path_buf());
         }
         cfg
@@ -944,6 +1710,19 @@ impl AppConfig {
 
     /// Why saving is blocked, if it is: the config could not be loaded and its backup
     /// failed, so writing would overwrite the only copy of the user's settings.
+    /// A warning about a safety backup left by an interrupted in-place save, if any.
+    pub fn in_place_backup_notice(&self, is_ko: bool) -> Option<String> {
+        let p = self.in_place_backup_left.as_ref()?.display();
+        Some(if is_ko {
+            format!(
+                "⚠ 이전 설정 저장이 끝나지 않았을 수 있습니다. 저장 전 내용이 {}에 있습니다.",
+                p
+            )
+        } else {
+            format!("⚠ An earlier settings save may not have finished. The contents from before it are in {}.", p)
+        })
+    }
+
     pub fn save_blocked_reason(&self) -> Option<String> {
         self.save_blocked_for.as_ref().map(|p| {
             format!(
@@ -1034,7 +1813,10 @@ impl AppConfig {
     /// Several app instances may do this at once. A backup name another instance just
     /// created (`AlreadyExists`) is never removed; this instance checks again and picks
     /// the next free name. Only a file this call created and failed to fill is removed.
-    fn backup_unreadable(path: &Path) -> Result<(), String> {
+    fn backup_unreadable(
+        path: &Path,
+        mut create: impl FnMut(&Path) -> std::io::Result<std::fs::File>,
+    ) -> Result<(), String> {
         use std::io::Write;
 
         const ATTEMPTS: usize = 3;
@@ -1052,11 +1834,7 @@ impl AppConfig {
             }
 
             let dest = Self::backup_path(path);
-            let mut f = match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&dest)
-            {
+            let mut f = match create(&dest) {
                 Ok(f) => f,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     // Another instance owns `dest`; leave it alone and try again.
@@ -1082,10 +1860,35 @@ impl AppConfig {
         Err(last_err)
     }
 
-    pub fn save(&self) -> Result<(), String> {
-        self.save_to(&Self::config_file_path())
+    /// Creates a backup file that must not exist yet (`create_new`).
+    /// Backups hold the same data as config.json, so on Unix they are readable by the
+    /// owner only. On Windows they inherit the folder's ACL, like config.json itself.
+    fn create_backup_file(dest: &Path) -> std::io::Result<std::fs::File> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(dest)
     }
 
+    pub fn save(&mut self) -> Result<(), String> {
+        self.save_with_key_store(&Self::config_file_path())
+    }
+
+    /// Stores a changed API key in the key store, then writes the config (without the
+    /// key) to `path`.
+    pub fn save_with_key_store(&mut self, path: &Path) -> Result<(), String> {
+        self.ai.sync_connections_from_legacy();
+        self.store_api_key();
+        self.save_to(path)
+    }
+
+    /// Writes the config to `path`. API keys are not written (except a plaintext key
+    /// that is still waiting for the user's decision, see
+    /// [`AiConfig::legacy_key_in_file`]), and the key store is not touched.
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
         if self.save_blocked_for.as_deref() == Some(path) {
             return Err(self.save_blocked_reason().unwrap_or_default());
@@ -1093,7 +1896,392 @@ impl AppConfig {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(path, json).map_err(|e| e.to_string())
+        let mut out = self.clone();
+        out.ai.sync_connections_from_legacy();
+        let json = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+        write_file_atomically(path, json.as_bytes())
+    }
+}
+
+/// Replaces `path` with `data` without ever leaving a partly written file there.
+///
+/// The bytes go to a temporary file in the same directory, which is flushed to disk and
+/// then renamed over `path`. If anything fails (for example a full disk), the temporary
+/// file is removed and `path` keeps its old content.
+///
+/// - A symlinked `path` is resolved first, so the link stays and its target is replaced.
+/// - A read-only `path` is not replaced (a plain write would have failed too).
+/// - On Windows `rename` replaces an existing file (`MoveFileExW` with
+///   `MOVEFILE_REPLACE_EXISTING`). It fails while another process holds the file open
+///   without delete sharing (an editor or a virus scanner), so that case is retried a
+///   few times before giving up.
+pub fn write_file_atomically(path: &Path, data: &[u8]) -> Result<(), String> {
+    write_file_atomically_with_recovery_dir(path, data, recovery_dir().as_deref())
+}
+
+/// [`write_file_atomically`] with the folder for the in-place fallback's safety backup
+/// (normally [`recovery_dir`]). Without one, the fallback is not used.
+pub fn write_file_atomically_with_recovery_dir(
+    path: &Path,
+    data: &[u8],
+    recovery_dir: Option<&Path>,
+) -> Result<(), String> {
+    use std::io::Write;
+
+    let target = resolve_symlink(path).map_err(|e| e.to_string())?;
+    if let Ok(m) = std::fs::metadata(&target) {
+        if m.is_file() && m.permissions().readonly() {
+            return Err(format!(
+                "{} is read-only; not replacing it",
+                target.display()
+            ));
+        }
+    }
+    let dir = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut tmp = match tempfile::Builder::new()
+        .prefix(&temp_prefix(&name))
+        .suffix(TEMP_SUFFIX)
+        .tempfile_in(&dir)
+    {
+        Ok(tmp) => tmp,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && target.is_file() => {
+            let Some(recovery_dir) = recovery_dir else {
+                return Err(e.to_string());
+            };
+            return write_in_place(&target, data, recovery_dir, &overwrite_file);
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    tmp.write_all(data)
+        .and_then(|_| tmp.as_file().sync_all())
+        .map_err(|e| e.to_string())?;
+
+    let attempts = if cfg!(windows) { 5 } else { 1 };
+    let mut tmp = Some(tmp);
+    for attempt in 1..=attempts {
+        let file = tmp.take().expect("temp file is kept until it is persisted");
+        match file.persist(&target) {
+            Ok(_) => {
+                sync_dir(&dir);
+                return Ok(());
+            }
+            Err(e) => {
+                let retry = attempt < attempts && is_transient_rename_error(&e.error);
+                if !retry {
+                    // Dropping `e.file` removes the temporary file.
+                    return Err(e.error.to_string());
+                }
+                tmp = Some(e.file);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
+    unreachable!("the last attempt always returns")
+}
+
+const TEMP_SUFFIX: &str = ".tmp";
+
+/// Temporary files older than this are left over from a crashed save.
+pub const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+fn temp_prefix(file_name: &str) -> String {
+    format!(".{}.", file_name)
+}
+
+/// On Windows a rename fails while another process (an antivirus scanner, a backup
+/// tool, the search indexer) has the target open: ERROR_ACCESS_DENIED (5),
+/// ERROR_SHARING_VIOLATION (32) or ERROR_LOCK_VIOLATION (33). Those are worth a retry.
+fn is_transient_rename_error(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied
+        || (cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33)))
+}
+
+/// Removes temporary files of `path` (`.{name}.*.tmp` in the same folder) left over
+/// from a save that crashed, once they are older than `max_age`. Other files are never
+/// touched. Best effort.
+pub fn remove_stale_temp_files(path: &Path, max_age: std::time::Duration) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return;
+    };
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let prefix = temp_prefix(&name.to_string_lossy());
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let file_name = file_name.to_string_lossy();
+        let ours = file_name.len() > prefix.len() + TEMP_SUFFIX.len()
+            && file_name.starts_with(&prefix)
+            && file_name.ends_with(TEMP_SUFFIX);
+        if !ours {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let old = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age > max_age);
+        if meta.is_file() && old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// `path`, or the file it links to.
+fn resolve_symlink(path: &Path) -> std::io::Result<PathBuf> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(path),
+        _ => Ok(path.to_path_buf()),
+    }
+}
+
+/// Folder for safety backups of in-place saves: `<local data dir>/ai-file-manager/recovery`
+/// (for example `~/.local/share/ai-file-manager/recovery` or
+/// `%LOCALAPPDATA%\ai-file-manager\recovery`), else `~/.ai-file-manager/recovery`. It is
+/// outside the system temp folder so the backup survives a reboot.
+pub fn recovery_dir() -> Option<PathBuf> {
+    dirs::data_local_dir()
+        .map(|d| d.join("ai-file-manager"))
+        .or_else(|| dirs::home_dir().map(|h| h.join(".ai-file-manager")))
+        .map(|d| d.join("recovery"))
+}
+
+/// Where the in-place save of `target` keeps its safety backup inside `recovery_dir`:
+/// the file name plus a hash of the full path, so two configs never share one.
+pub fn in_place_backup_path(target: &Path, recovery_dir: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(target.to_string_lossy().as_bytes());
+    let short: String = hash[..8].iter().map(|b| format!("{:02x}", b)).collect();
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    recovery_dir.join(format!("{}-{}.inplace.bak", name, short))
+}
+
+/// The safety backup an interrupted in-place save of `path` left in `recovery_dir`.
+pub fn in_place_backup_left(path: &Path, recovery_dir: &Path) -> Option<PathBuf> {
+    let target = resolve_symlink(path).ok()?;
+    let backup = in_place_backup_path(&target, recovery_dir);
+    backup.is_file().then_some(backup)
+}
+
+/// On Unix, makes existing backups next to `path` (`config.json.bak`,
+/// `config.json.<n>.bak`, `config.json.v0.bak`) readable by the owner only. Older
+/// versions created them with the umask. Best effort.
+fn restrict_backup_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            return;
+        };
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        let prefix = format!("{}.", name.to_string_lossy());
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let file_name = file_name.to_string_lossy();
+            if !(file_name.starts_with(&prefix) && file_name.ends_with(".bak")) {
+                continue;
+            }
+            // `symlink_metadata`: never follow a link and change some other file.
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if meta.is_file() && meta.permissions().mode() & 0o077 != 0 {
+                let _ = std::fs::set_permissions(
+                    entry.path(),
+                    std::fs::Permissions::from_mode(meta.permissions().mode() & 0o700),
+                );
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Truncates `target` and writes `bytes` into it, then syncs it.
+fn overwrite_file(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(target)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Fallback for a folder where new files cannot be created but the file itself is
+/// writable (for example a read-only config folder with a writable config.json).
+///
+/// 1. The old contents are saved to [`in_place_backup_path`] in `recovery_dir` (owner
+///    only on Unix), replacing an older backup of the same file.
+/// 2. Only after that succeeded is the file overwritten with `write`.
+/// 3. On success the backup is removed and, on Unix, the file is made owner-only.
+///    If the write fails the old contents are written back and the backup removed;
+///    if even that fails the backup is kept and the error names it.
+///
+/// This is not atomic: a crash between 2 and 3 can leave a partial file. The backup then
+/// stays, and the next load reports it ([`AppConfig::in_place_backup_notice`]).
+fn write_in_place(
+    target: &Path,
+    data: &[u8],
+    recovery_dir: &Path,
+    write: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>,
+) -> Result<(), String> {
+    use std::io::Write;
+
+    let old = std::fs::read(target).map_err(|e| e.to_string())?;
+    let backup_path = in_place_backup_path(target, recovery_dir);
+    let backup = (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(recovery_dir)?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".inplace.")
+            .suffix(TEMP_SUFFIX)
+            .tempfile_in(recovery_dir)?;
+        tmp.write_all(&old)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&backup_path).map_err(|e| e.error)?;
+        sync_dir(recovery_dir);
+        Ok(())
+    })();
+    backup.map_err(|e| format!("cannot back up before writing in place: {e}"))?;
+
+    match write(target, data) {
+        Ok(()) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o600));
+            }
+            let _ = std::fs::remove_file(&backup_path);
+            Ok(())
+        }
+        Err(e) => {
+            if write(target, &old).is_ok() {
+                let _ = std::fs::remove_file(&backup_path);
+                return Err(e.to_string());
+            }
+            Err(format!(
+                "{e}; the previous contents are in {}",
+                backup_path.display()
+            ))
+        }
+    }
+}
+
+/// Makes a rename durable on Unix by syncing the directory entry. Best effort.
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_place_write_rolls_back_a_failed_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("config.json");
+        let recovery = tmp.path().join("recovery");
+        std::fs::write(&target, b"old contents").unwrap();
+
+        // The first write leaves a partial file and fails; the rollback works.
+        let calls = std::cell::Cell::new(0);
+        let failing_once = |p: &Path, bytes: &[u8]| -> std::io::Result<()> {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                std::fs::write(p, &bytes[..3])?;
+                return Err(std::io::Error::other("disk full"));
+            }
+            overwrite_file(p, bytes)
+        };
+        let err = write_in_place(&target, b"new contents", &recovery, &failing_once).unwrap_err();
+        assert!(err.contains("disk full"), "{}", err);
+        assert_eq!(std::fs::read(&target).unwrap(), b"old contents");
+        assert!(!in_place_backup_path(&target, &recovery).exists());
+
+        // Write and rollback both fail: the backup stays and is reported on load.
+        let always_failing = |p: &Path, _: &[u8]| -> std::io::Result<()> {
+            std::fs::write(p, b"par")?;
+            Err(std::io::Error::other("disk full"))
+        };
+        let err = write_in_place(&target, b"new contents", &recovery, &always_failing).unwrap_err();
+        let backup = in_place_backup_path(&target, &recovery);
+        assert!(err.contains(&backup.display().to_string()), "{}", err);
+        assert_eq!(std::fs::read(&backup).unwrap(), b"old contents");
+        assert_eq!(
+            in_place_backup_left(&target, &recovery),
+            Some(backup.clone())
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&backup).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // A successful write removes the backup and makes the file owner-only.
+        std::fs::write(&target, b"old contents").unwrap();
+        write_in_place(&target, b"new contents", &recovery, &overwrite_file).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new contents");
+        assert_eq!(in_place_backup_left(&target, &recovery), None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn exhausted_backup_retries_block_saving() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        std::fs::write(&path, b"{ broken").unwrap();
+
+        // Every backup name is taken by "another instance" at the moment it is created.
+        let mut calls = 0;
+        let taken = |_: &Path| -> std::io::Result<std::fs::File> {
+            calls += 1;
+            Err(std::io::ErrorKind::AlreadyExists.into())
+        };
+        assert!(AppConfig::backup_unreadable(&path, taken).is_err());
+        assert_eq!(calls, 3);
+
+        let taken = |_: &Path| -> std::io::Result<std::fs::File> {
+            Err(std::io::ErrorKind::AlreadyExists.into())
+        };
+        let cfg = AppConfig::defaults_after_failed_load_with(&path, taken);
+        assert_eq!(cfg.save_blocked_for.as_deref(), Some(path.as_path()));
+        assert!(cfg.save_to(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{ broken");
     }
 }

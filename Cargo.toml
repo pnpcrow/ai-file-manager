@@ -2,6 +2,9 @@
 name = "ai-file-manager"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.88"
+# Pick dependency versions that still build with rust-version (needs Cargo 1.84+).
+resolver = "3"
 description = "Dual-Pane Commander File Manager with Built-in TTY, Quick Look Preview, Image Quick Editor, rule-based file organizing, and an external AI connection with a Script Security Gate"
 authors = ["AI File Manager Team"]
 
@@ -27,6 +30,8 @@ tempfile = "3.13"
 dunce = "1.0"
 unicode-normalization = "0.1"
 unicode-general-category = "1.0"
+keyring = "4.2"
+zeroize = "1"
 
 
 [build-dependencies]

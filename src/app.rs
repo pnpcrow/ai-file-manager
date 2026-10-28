@@ -1,8 +1,8 @@
 use crate::ai_agent::LargeAiAgent;
 use crate::ai_needle3::Needle3Engine;
 use crate::config::{
-    AppConfig, BuiltInMenuSection, CustomMenuCommandType, DockPosition, Language, PaneOrientation,
-    ToolbarActionKind,
+    AppConfig, BuiltInMenuSection, CustomMenuCommandType, DockPosition, Language, LegacyKeyChoice,
+    PaneOrientation, ToolbarActionKind,
 };
 use crate::fs_engine::{
     combine_file_parts, compare_directories, compare_two_files, compute_checksums,
@@ -95,6 +95,9 @@ pub struct AiCommanderApp {
     pub available_drives: Vec<PathBuf>,
     pub status_text: String,
     pub fonts_initialized: bool,
+    /// The plaintext API key from config.json could not be moved to the key store and
+    /// the user has not chosen what to do with it yet.
+    pub legacy_key_prompt_open: bool,
 }
 
 impl AiCommanderApp {
@@ -109,8 +112,12 @@ impl AiCommanderApp {
                 "⚠ Settings could not be loaded or backed up, so they will not be saved this session to protect the original. ({})",
                 reason
             ),
-            None => "Ready — Press [Space] for Quick Look Preview, [F5] Copy, [F6] Move, [F7] Mkdir, [F8] Delete".to_string(),
+            None => config
+                .in_place_backup_notice(config.language == Language::Korean)
+                .or_else(|| config.ai.key_notice(config.language == Language::Korean))
+                .unwrap_or_else(|| "Ready — Press [Space] for Quick Look Preview, [F5] Copy, [F6] Move, [F7] Mkdir, [F8] Delete".to_string()),
         };
+        let legacy_key_prompt_open = config.ai.needs_legacy_key_decision();
         let show_hidden = config.layout.show_hidden_files;
         let window_mgr = WindowManager::new(initial_dir.clone(), show_hidden);
         let tty_mgr = TtyManager::new(initial_dir);
@@ -128,6 +135,7 @@ impl AiCommanderApp {
             available_drives,
             status_text,
             fonts_initialized: false,
+            legacy_key_prompt_open,
         }
     }
 
@@ -2333,6 +2341,57 @@ impl AiCommanderApp {
         }
     }
 
+    /// Asks what to do with a plaintext API key that could not be moved to the key store.
+    fn render_legacy_key_prompt(&mut self, ctx: &egui::Context) {
+        self.legacy_key_prompt_open =
+            legacy_key_prompt_stays_open(self.legacy_key_prompt_open, &self.config.ai);
+        if !self.legacy_key_prompt_open {
+            return;
+        }
+        let is_ko = self.config.language == Language::Korean;
+        let mut choice = None;
+        egui::Window::new(if is_ko {
+            "🔑 API 키 저장"
+        } else {
+            "🔑 API key storage"
+        })
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            if let Some(notice) = self.config.ai.key_notice(is_ko) {
+                ui.label(notice);
+            }
+            ui.horizontal(|ui| {
+                let this_run = if is_ko {
+                    "이번 실행만 쓰고 파일에서 지우기(권장)"
+                } else {
+                    "Use it this run only and remove it from the file (recommended)"
+                };
+                if ui.button(this_run).clicked() {
+                    choice = Some(LegacyKeyChoice::ThisRunOnly);
+                }
+                let later = if is_ko {
+                    "나중에(파일에 그대로 두고 경고 계속 표시)"
+                } else {
+                    "Later (keep it in the file and keep warning)"
+                };
+                if ui.button(later).clicked() {
+                    choice = Some(LegacyKeyChoice::Later);
+                }
+            });
+        });
+        if let Some(choice) = choice {
+            self.config.ai.resolve_legacy_key(choice);
+            self.legacy_key_prompt_open = false;
+            if let Err(e) = self.config.save() {
+                self.status_text = format!("⚠ {}", e);
+            } else if let Some(notice) = self.config.ai.key_notice(is_ko) {
+                self.status_text = notice;
+            }
+        }
+    }
+
     fn render_modals(&mut self, ctx: &egui::Context) {
         let is_ko = self.config.language == Language::Korean;
         let show_hidden = self.config.layout.show_hidden_files;
@@ -2953,6 +3012,7 @@ impl eframe::App for AiCommanderApp {
 
         // Commander Modal Dialogs
         self.render_modals(ctx);
+        self.render_legacy_key_prompt(ctx);
 
         // Secondary Multi-Window Viewports
         self.render_secondary_windows(ctx);
@@ -2962,5 +3022,42 @@ impl eframe::App for AiCommanderApp {
             ctx,
             ThemeEngine::to_color32(self.config.theme.border),
         );
+    }
+}
+
+/// Whether the plaintext-key dialog stays open this frame. It closes once nothing is left
+/// to decide, for example after a different key was typed and saved.
+fn legacy_key_prompt_stays_open(open: bool, ai: &crate::config::AiConfig) -> bool {
+    open && ai.needs_legacy_key_decision()
+}
+
+#[cfg(test)]
+mod legacy_key_prompt_tests {
+    use super::legacy_key_prompt_stays_open;
+    use crate::config::AppConfig;
+    use crate::secrets::{KeyStoreHandle, MemoryKeyStore};
+    use std::sync::Arc;
+
+    #[test]
+    fn dialog_closes_once_a_new_key_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let json = serde_json::json!({ "ai": {
+            "large_ai_provider": "OpenAiApi",
+            "endpoint_url": "https://api.openai.com/v1",
+            "api_key": "sk-legacy-0123456789",
+            "model_name": "g"
+        }});
+        std::fs::write(&path, json.to_string()).unwrap();
+        let store = Arc::new(MemoryKeyStore::failing());
+        let mut cfg = AppConfig::load_with_key_store(&path, KeyStoreHandle(store.clone()));
+
+        assert!(legacy_key_prompt_stays_open(true, &cfg.ai));
+        assert!(!legacy_key_prompt_stays_open(false, &cfg.ai), "reopened");
+
+        store.set_failing(false);
+        cfg.ai.api_key = "sk-replacement-0123456789".into();
+        cfg.save_with_key_store(&path).unwrap();
+        assert!(!legacy_key_prompt_stays_open(true, &cfg.ai));
     }
 }
