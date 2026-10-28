@@ -130,6 +130,13 @@ fn legacy_provider_configs_migrate_per_table() {
         );
         assert_eq!(c.model, "m-1");
         assert!(!c.has_api_key);
+        // Scripts already went there, so that is not asked again; nothing else is.
+        assert_eq!(
+            c.consent,
+            vec![ai_file_manager::ai_connection::AiFeature::Script]
+        );
+        assert_eq!(c.caps, preset.default_caps(), "{}", provider);
+        assert_eq!(c.thinking_off, preset.default_thinking_off());
         assert_eq!(
             ai.routes.script,
             FeatureRoute::External(LEGACY_CONNECTION_ID.into())
@@ -338,8 +345,8 @@ fn environment_variable_is_read_but_never_written() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("config.json");
     let mut cfg = AppConfig::default();
-    cfg.ai.large_ai_provider = LargeAiProviderType::OpenAiApi;
-    cfg.ai.endpoint_url = "https://api.openai.com/v1".into();
+    let id = cfg.ai.add_connection(ConnectionPreset::OpenAi);
+    cfg.ai.routes.script = FeatureRoute::External(id);
     cfg.save_to(&path).unwrap();
     let id = AppConfig::load_from(&path).ai.connections[0].id.clone();
     let var = ai_file_manager::secrets::env_var_name(&id);
@@ -526,8 +533,12 @@ fn leftover_key_of_a_rule_template_config_is_parked_in_the_key_store() {
     assert!(cfg.ai.legacy_key_parked);
 
     // Picking a provider later reuses the parked key.
-    cfg.ai.large_ai_provider = LargeAiProviderType::OpenAiApi;
-    cfg.ai.endpoint_url = "https://api.openai.com/v1".into();
+    let id = cfg.ai.add_connection(ConnectionPreset::OpenAi);
+    assert_eq!(
+        id, LEGACY_CONNECTION_ID,
+        "the first connection takes the parked key"
+    );
+    cfg.ai.routes.script = FeatureRoute::External(id);
     cfg.save_with_key_store(&path).unwrap();
     let next = load(&path, &store);
     assert_eq!(next.ai.connections[0].id, LEGACY_CONNECTION_ID);

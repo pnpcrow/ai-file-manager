@@ -1,0 +1,814 @@
+//! AI connections: every AI server is reached the same way, as an OpenAI-compatible
+//! HTTP API (Ollama, LM Studio, llama-server, OpenAI, Gemini, Anthropic or any other).
+//!
+//! - [`OpenAiCompatClient`] sends chat, embedding and `/systemone` requests.
+//! - [`AiError`] sorts failures; its text never holds the API key (bodies are redacted
+//!   when the error is made).
+//! - [`ConnectionHealth`] retries a 429 once and marks a connection disconnected after
+//!   repeated failures.
+//! - [`test_connection`] finds out what a server can do.
+
+use crate::secrets::SecretString;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// What a connection can do. Filled by [`test_connection`]; the user can change it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Capabilities {
+    pub chat: bool,
+    pub vision: bool,
+    pub embeddings: bool,
+    /// `POST /systemone` (llama-server decision models).
+    pub systemone: bool,
+    /// Length of the vectors the embedding endpoint returned in the last test.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedding_dim: Option<u32>,
+    /// Whether a connection test has filled these in.
+    pub tested: bool,
+}
+
+impl Default for Capabilities {
+    fn default() -> Self {
+        Self {
+            chat: true,
+            vision: false,
+            embeddings: false,
+            systemone: false,
+            embedding_dim: None,
+            tested: false,
+        }
+    }
+}
+
+/// How to ask a model not to "think" before it answers (it is slower and the answer
+/// is a script or a label).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ThinkingOff {
+    /// Send nothing.
+    #[default]
+    None,
+    /// `"reasoning_effort": "none"` (Ollama, llama-server).
+    ReasoningEffortNone,
+    /// `"chat_template_kwargs": {"enable_thinking": false}` (llama-server).
+    ChatTemplateKwargs,
+}
+
+/// The AI features a route and a consent are given for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AiFeature {
+    Classify,
+    Vision,
+    Script,
+    Embed,
+}
+
+impl AiFeature {
+    pub const ALL: [AiFeature; 4] = [Self::Classify, Self::Vision, Self::Script, Self::Embed];
+
+    pub fn label(self, is_ko: bool) -> &'static str {
+        match (self, is_ko) {
+            (Self::Classify, true) => "파일 분류",
+            (Self::Classify, false) => "File classification",
+            (Self::Vision, true) => "이미지 설명",
+            (Self::Vision, false) => "Image description",
+            (Self::Script, true) => "스크립트 생성",
+            (Self::Script, false) => "Script generation",
+            (Self::Embed, true) => "의미 검색(임베딩)",
+            (Self::Embed, false) => "Semantic search (embeddings)",
+        }
+    }
+
+    /// Whether a connection with `caps` can serve this feature, and if not, why.
+    pub fn supported_by(self, caps: &Capabilities, is_ko: bool) -> Result<(), &'static str> {
+        let ok = match self {
+            Self::Classify => caps.chat || caps.systemone,
+            Self::Vision => caps.vision,
+            Self::Script => caps.chat,
+            Self::Embed => caps.embeddings,
+        };
+        if ok {
+            return Ok(());
+        }
+        Err(match (self, is_ko) {
+            (Self::Classify | Self::Script, true) => "채팅을 지원하지 않음",
+            (Self::Classify | Self::Script, false) => "no chat support",
+            (Self::Vision, true) => "이미지 입력을 지원하지 않음",
+            (Self::Vision, false) => "no image input",
+            (Self::Embed, true) => "임베딩을 지원하지 않음",
+            (Self::Embed, false) => "no embeddings",
+        })
+    }
+
+    /// The default time limit of one request for this feature.
+    pub fn default_timeout(self) -> Duration {
+        Duration::from_secs(match self {
+            Self::Script | Self::Vision => 60,
+            Self::Classify | Self::Embed => 30,
+        })
+    }
+}
+
+/// The URL of `path` (`chat/completions`, `models`, `embeddings`, `systemone`) for a
+/// base URL.
+///
+/// The base is used as the API root: a trailing `/` and a pasted `/chat/completions`
+/// are cut off. A bare host (`http://localhost:11434`) gets `/v1`. Other paths are kept
+/// as they are, so `…/v1beta/openai/` (Gemini) and `…/api` (a proxy) work.
+pub fn endpoint_url(base: &str, path: &str) -> String {
+    let base = base.trim().trim_end_matches('/');
+    let base = base
+        .strip_suffix("/chat/completions")
+        .unwrap_or(base)
+        .trim_end_matches('/');
+    let after_scheme = base.split_once("://").map_or(base, |(_, rest)| rest);
+    if after_scheme.contains('/') {
+        format!("{}/{}", base, path)
+    } else {
+        format!("{}/v1/{}", base, path)
+    }
+}
+
+/// The host of a base URL, without port, brackets or user info.
+pub fn url_host(base: &str) -> String {
+    let rest = base
+        .trim()
+        .split_once("://")
+        .map_or(base.trim(), |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host.to_ascii_lowercase()
+}
+
+/// Whether the server is on this computer (`localhost`, `127.x.x.x`, `::1`). Any other
+/// address, a LAN one such as `192.168.x.x` included, counts as external.
+pub fn is_loopback(base: &str) -> bool {
+    let host = url_host(base);
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+/// Why an AI request failed. Every text in it has been redacted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AiError {
+    /// 401 or 403: the key is wrong or missing. Not retried.
+    Auth {
+        status: u16,
+        body: String,
+    },
+    /// 429. `retry_after` from the `Retry-After` header.
+    RateLimited {
+        retry_after: Option<Duration>,
+        body: String,
+    },
+    /// 404, 405 or 501: the server does not have this endpoint.
+    Unsupported {
+        status: u16,
+        body: String,
+    },
+    /// 400 or another 4xx: the server refused the request.
+    Rejected {
+        status: u16,
+        body: String,
+    },
+    /// 5xx.
+    Server {
+        status: u16,
+        body: String,
+    },
+    Timeout(String),
+    Connect(String),
+    /// The answer could not be read.
+    BadResponse(String),
+    /// Marked disconnected after repeated failures, until "reconnect" or this long.
+    Disconnected {
+        remaining: Duration,
+    },
+}
+
+impl AiError {
+    /// Failures that say the server is unreachable or overloaded; repeated ones mark the
+    /// connection disconnected.
+    pub fn counts_toward_disconnect(&self) -> bool {
+        matches!(
+            self,
+            Self::RateLimited { .. } | Self::Server { .. } | Self::Timeout(_) | Self::Connect(_)
+        )
+    }
+
+    pub fn message(&self, is_ko: bool) -> String {
+        let with_body = |head: String, body: &str| {
+            if body.is_empty() {
+                head
+            } else {
+                format!("{} — {}", head, body)
+            }
+        };
+        match (self, is_ko) {
+            (Self::Auth { status, body }, true) => with_body(
+                format!("키 확인: 서버가 API 키를 거부했습니다 (HTTP {})", status),
+                body,
+            ),
+            (Self::Auth { status, body }, false) => with_body(
+                format!("Check the API key: the server refused it (HTTP {})", status),
+                body,
+            ),
+            (Self::RateLimited { retry_after, body }, true) => with_body(
+                match retry_after {
+                    Some(d) => format!("요청이 너무 많습니다. {}초 뒤에 다시 시도하세요", d.as_secs()),
+                    None => "요청이 너무 많습니다 (HTTP 429)".to_string(),
+                },
+                body,
+            ),
+            (Self::RateLimited { retry_after, body }, false) => with_body(
+                match retry_after {
+                    Some(d) => format!("Too many requests. Try again in {} s", d.as_secs()),
+                    None => "Too many requests (HTTP 429)".to_string(),
+                },
+                body,
+            ),
+            (Self::Unsupported { status, body }, true) => with_body(
+                format!("이 서버는 이 기능을 지원하지 않습니다 (HTTP {})", status),
+                body,
+            ),
+            (Self::Unsupported { status, body }, false) => with_body(
+                format!("The server does not support this (HTTP {})", status),
+                body,
+            ),
+            (Self::Rejected { status, body }, true) => {
+                with_body(format!("서버가 요청을 거부했습니다 (HTTP {})", status), body)
+            }
+            (Self::Rejected { status, body }, false) => {
+                with_body(format!("The server refused the request (HTTP {})", status), body)
+            }
+            (Self::Server { status, body }, true) => {
+                with_body(format!("서버 오류 (HTTP {})", status), body)
+            }
+            (Self::Server { status, body }, false) => {
+                with_body(format!("Server error (HTTP {})", status), body)
+            }
+            (Self::Timeout(why), true) => format!("응답 시간 초과: {}", why),
+            (Self::Timeout(why), false) => format!("Timed out: {}", why),
+            (Self::Connect(why), true) => format!("연결 실패: {}", why),
+            (Self::Connect(why), false) => format!("Could not connect: {}", why),
+            (Self::BadResponse(why), true) => format!("응답을 읽지 못했습니다: {}", why),
+            (Self::BadResponse(why), false) => format!("Unreadable answer: {}", why),
+            (Self::Disconnected { remaining }, true) => format!(
+                "연결 끊김: 연속으로 실패해 {}초 동안 쉬는 중입니다. 설정에서 [다시 연결]을 누르면 바로 다시 시도합니다",
+                remaining.as_secs()
+            ),
+            (Self::Disconnected { remaining }, false) => format!(
+                "Disconnected after repeated failures, pausing for {} s. Press [Reconnect] in the settings to try now",
+                remaining.as_secs()
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for AiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message(false))
+    }
+}
+
+/// At most this much of an error body is kept (after redaction).
+const MAX_ERROR_BODY_CHARS: usize = 300;
+
+/// Redacts `text`, then shortens it. Redaction runs first so a cut never leaves part
+/// of a secret behind.
+fn clean_error_text(text: &str, key: &SecretString) -> String {
+    let redacted = crate::secrets::redact(text, key);
+    let flat = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > MAX_ERROR_BODY_CHARS {
+        let cut: String = flat.chars().take(MAX_ERROR_BODY_CHARS).collect();
+        format!("{}…", cut)
+    } else {
+        flat
+    }
+}
+
+/// Everything a request to one connection needs, copied out of the config so it can be
+/// used on a worker thread.
+#[derive(Debug, Clone)]
+pub struct ConnectionTarget {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+    pub key: SecretString,
+    pub timeout: Duration,
+    pub thinking_off: ThinkingOff,
+    /// `None`: the field is left out (Anthropic rejects most values).
+    pub temperature: Option<f32>,
+    pub caps: Capabilities,
+}
+
+impl ConnectionTarget {
+    pub fn is_external(&self) -> bool {
+        !is_loopback(&self.base_url)
+    }
+}
+
+/// A chat request: one system and one user message, optionally with a PNG image.
+#[derive(Debug, Clone, Default)]
+pub struct ChatRequest {
+    pub system: String,
+    pub user: String,
+    /// A `data:image/png;base64,…` URL.
+    pub image_data_url: Option<String>,
+    pub max_tokens: Option<u32>,
+}
+
+/// One AI server.
+pub trait AiEndpoint {
+    /// The assistant's text answer.
+    fn chat(&self, req: &ChatRequest) -> Result<String, AiError>;
+    /// One vector per input.
+    fn embeddings(&self, input: &[String]) -> Result<Vec<Vec<f32>>, AiError>;
+    /// `POST /systemone` with a TypeSafe request; the answer as JSON.
+    fn decide(&self, req: &serde_json::Value) -> Result<serde_json::Value, AiError>;
+    fn caps(&self) -> &Capabilities;
+    /// Whether requests leave this computer.
+    fn is_external(&self) -> bool;
+}
+
+/// [`AiEndpoint`] over HTTP with `ureq`.
+pub struct OpenAiCompatClient {
+    target: ConnectionTarget,
+    agent: ureq::Agent,
+}
+
+impl OpenAiCompatClient {
+    pub fn new(target: ConnectionTarget) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(10).min(target.timeout))
+            .timeout(target.timeout)
+            .build();
+        Self { target, agent }
+    }
+
+    pub fn target(&self) -> &ConnectionTarget {
+        &self.target
+    }
+
+    fn request(&self, method: &str, path: &str) -> ureq::Request {
+        let url = endpoint_url(&self.target.base_url, path);
+        let req = self.agent.request(method, &url);
+        let key = self.target.key.expose().trim();
+        if key.is_empty() {
+            req
+        } else {
+            req.set("Authorization", &format!("Bearer {}", key))
+        }
+    }
+
+    fn send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, AiError> {
+        let req = self.request(method, path);
+        let result = match body {
+            Some(body) => req.send_json(body),
+            None => req.call(),
+        };
+        let key = &self.target.key;
+        match result {
+            Ok(resp) => resp
+                .into_json::<serde_json::Value>()
+                .map_err(|e| AiError::BadResponse(clean_error_text(&e.to_string(), key))),
+            Err(ureq::Error::Status(status, resp)) => {
+                let retry_after = resp
+                    .header("retry-after")
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .map(Duration::from_secs);
+                let body = clean_error_text(&resp.into_string().unwrap_or_default(), key);
+                Err(match status {
+                    401 | 403 => AiError::Auth { status, body },
+                    429 => AiError::RateLimited { retry_after, body },
+                    404 | 405 | 501 => AiError::Unsupported { status, body },
+                    500..=599 => AiError::Server { status, body },
+                    _ => AiError::Rejected { status, body },
+                })
+            }
+            Err(ureq::Error::Transport(t)) => {
+                let text = clean_error_text(&t.to_string(), key);
+                let timed_out = std::error::Error::source(&t)
+                    .and_then(|s| s.downcast_ref::<std::io::Error>())
+                    .is_some_and(|e| {
+                        matches!(
+                            e.kind(),
+                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                        )
+                    })
+                    || text.contains("timed out");
+                Err(if timed_out {
+                    AiError::Timeout(text)
+                } else {
+                    AiError::Connect(text)
+                })
+            }
+        }
+    }
+
+    fn chat_body(&self, req: &ChatRequest) -> serde_json::Value {
+        let user = match &req.image_data_url {
+            Some(url) => serde_json::json!([
+                { "type": "text", "text": req.user },
+                { "type": "image_url", "image_url": { "url": url } }
+            ]),
+            None => serde_json::Value::String(req.user.clone()),
+        };
+        let mut body = serde_json::json!({
+            "model": self.target.model,
+            "messages": [
+                { "role": "system", "content": req.system },
+                { "role": "user", "content": user }
+            ]
+        });
+        if let Some(t) = self.target.temperature {
+            body["temperature"] = serde_json::json!(t);
+        }
+        if let Some(n) = req.max_tokens {
+            body["max_tokens"] = serde_json::json!(n);
+        }
+        match self.target.thinking_off {
+            ThinkingOff::None => {}
+            ThinkingOff::ReasoningEffortNone => body["reasoning_effort"] = "none".into(),
+            ThinkingOff::ChatTemplateKwargs => {
+                body["chat_template_kwargs"] = serde_json::json!({ "enable_thinking": false })
+            }
+        }
+        body
+    }
+
+    /// `GET /models`: the model ids, and per id what `architecture` says it reads
+    /// (`input_modalities`) and writes (`output_modalities`), when the server tells.
+    pub fn models(&self) -> Result<Vec<ModelInfo>, AiError> {
+        let v = self.send("GET", "models", None)?;
+        let data = v["data"]
+            .as_array()
+            .or_else(|| v["models"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        let strings = |v: &serde_json::Value| -> Option<Vec<String>> {
+            v.as_array().map(|a| {
+                a.iter()
+                    .filter_map(|s| s.as_str().map(str::to_string))
+                    .collect()
+            })
+        };
+        Ok(data
+            .iter()
+            .filter_map(|m| {
+                let id = m["id"].as_str().or_else(|| m["name"].as_str())?;
+                Some(ModelInfo {
+                    id: id.to_string(),
+                    input_modalities: strings(&m["architecture"]["input_modalities"]),
+                    output_modalities: strings(&m["architecture"]["output_modalities"]),
+                })
+            })
+            .collect())
+    }
+}
+
+/// One entry of `GET /models`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelInfo {
+    pub id: String,
+    pub input_modalities: Option<Vec<String>>,
+    pub output_modalities: Option<Vec<String>>,
+}
+
+impl AiEndpoint for OpenAiCompatClient {
+    fn chat(&self, req: &ChatRequest) -> Result<String, AiError> {
+        let v = self.send("POST", "chat/completions", Some(self.chat_body(req)))?;
+        let content = &v["choices"][0]["message"]["content"];
+        if let Some(text) = content.as_str() {
+            return Ok(text.to_string());
+        }
+        // Some servers answer with content parts.
+        if let Some(parts) = content.as_array() {
+            let text: String = parts
+                .iter()
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("");
+            return Ok(text);
+        }
+        Err(AiError::BadResponse(
+            "no choices[0].message.content in the answer".to_string(),
+        ))
+    }
+
+    fn embeddings(&self, input: &[String]) -> Result<Vec<Vec<f32>>, AiError> {
+        let body = serde_json::json!({ "model": self.target.model, "input": input });
+        let v = self.send("POST", "embeddings", Some(body))?;
+        let data = v["data"]
+            .as_array()
+            .ok_or_else(|| AiError::BadResponse("no data[] in the answer".to_string()))?;
+        data.iter()
+            .map(|d| {
+                d["embedding"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_f64())
+                            .map(|x| x as f32)
+                            .collect()
+                    })
+                    .ok_or_else(|| AiError::BadResponse("no embedding in data[]".to_string()))
+            })
+            .collect()
+    }
+
+    fn decide(&self, req: &serde_json::Value) -> Result<serde_json::Value, AiError> {
+        self.send("POST", "systemone", Some(req.clone()))
+    }
+
+    fn caps(&self) -> &Capabilities {
+        &self.target.caps
+    }
+
+    fn is_external(&self) -> bool {
+        self.target.is_external()
+    }
+}
+
+/// Failures in a row that mark a connection disconnected.
+pub const FAILURES_TO_DISCONNECT: u32 = 3;
+/// How long a disconnected connection is left alone.
+pub const DISCONNECT_FOR: Duration = Duration::from_secs(5 * 60);
+/// The longest `Retry-After` the app waits for before retrying once.
+pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Default, Clone)]
+struct HealthState {
+    failures: u32,
+    disconnected_until: Option<Instant>,
+}
+
+/// Failure counts per connection id, shared by the UI and worker threads.
+#[derive(Debug, Clone, Default)]
+pub struct ConnectionHealth(Arc<Mutex<HashMap<String, HealthState>>>);
+
+impl ConnectionHealth {
+    /// How long `id` stays disconnected, or `None` when it is usable.
+    pub fn disconnected_for(&self, id: &str, now: Instant) -> Option<Duration> {
+        let map = self.0.lock().ok()?;
+        let until = map.get(id)?.disconnected_until?;
+        (until > now).then(|| until - now)
+    }
+
+    /// "Reconnect": forgets the failures of `id`.
+    pub fn reconnect(&self, id: &str) {
+        if let Ok(mut map) = self.0.lock() {
+            map.remove(id);
+        }
+    }
+
+    fn record(&self, id: &str, result: Result<(), &AiError>, now: Instant) {
+        let Ok(mut map) = self.0.lock() else {
+            return;
+        };
+        let state = map.entry(id.to_string()).or_default();
+        match result {
+            Err(e) if e.counts_toward_disconnect() => {
+                state.failures += 1;
+                if state.failures >= FAILURES_TO_DISCONNECT {
+                    state.disconnected_until = Some(now + DISCONNECT_FOR);
+                }
+            }
+            // Any answer from the server (even "wrong key") shows it is reachable.
+            _ => *state = HealthState::default(),
+        }
+    }
+
+    /// Runs `call` for connection `id`:
+    /// - a disconnected connection fails at once with [`AiError::Disconnected`],
+    /// - a 429 with `Retry-After` (up to [`MAX_RETRY_AFTER`]) is retried once after
+    ///   `sleep`ing that long; nothing else is retried,
+    /// - [`FAILURES_TO_DISCONNECT`] failures in a row (connect, timeout, 429, 5xx)
+    ///   disconnect it for [`DISCONNECT_FOR`].
+    pub fn run<T>(
+        &self,
+        id: &str,
+        mut call: impl FnMut() -> Result<T, AiError>,
+        sleep: impl Fn(Duration),
+    ) -> Result<T, AiError> {
+        if let Some(remaining) = self.disconnected_for(id, Instant::now()) {
+            return Err(AiError::Disconnected { remaining });
+        }
+        let mut result = call();
+        if let Err(AiError::RateLimited {
+            retry_after: Some(wait),
+            ..
+        }) = &result
+        {
+            if *wait <= MAX_RETRY_AFTER {
+                sleep(*wait);
+                result = call();
+            }
+        }
+        self.record(id, result.as_ref().map(|_| ()), Instant::now());
+        result
+    }
+}
+
+/// How one step of [`test_connection`] went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepOutcome {
+    Ok(String),
+    Unsupported(String),
+    Failed(String),
+    Skipped,
+}
+
+/// The steps of a connection test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestStep {
+    Models,
+    Chat,
+    Vision,
+    Embeddings,
+    SystemOne,
+}
+
+impl TestStep {
+    pub fn label(self, is_ko: bool) -> &'static str {
+        match (self, is_ko) {
+            (Self::Models, true) => "모델 목록",
+            (Self::Models, false) => "Model list",
+            (Self::Chat, true) => "짧은 대화",
+            (Self::Chat, false) => "Short chat",
+            (Self::Vision, true) => "이미지 입력",
+            (Self::Vision, false) => "Image input",
+            (Self::Embeddings, true) => "임베딩",
+            (Self::Embeddings, false) => "Embeddings",
+            (Self::SystemOne, true) => "결정 API (/systemone)",
+            (Self::SystemOne, false) => "Decision API (/systemone)",
+        }
+    }
+}
+
+/// What [`test_connection`] found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TestReport {
+    pub steps: Vec<(TestStep, StepOutcome)>,
+    pub caps: Capabilities,
+    pub models: Vec<String>,
+    /// The key was refused: fix it before anything else.
+    pub auth_failed: bool,
+}
+
+/// A 1×1 PNG for the image step.
+pub const TEST_PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+fn outcome<T>(r: &Result<T, AiError>, ok: impl FnOnce(&T) -> String) -> StepOutcome {
+    match r {
+        Ok(v) => StepOutcome::Ok(ok(v)),
+        Err(e @ (AiError::Unsupported { .. } | AiError::Rejected { .. })) => {
+            StepOutcome::Unsupported(e.to_string())
+        }
+        Err(e) => StepOutcome::Failed(e.to_string()),
+    }
+}
+
+/// Tests a connection: `GET /models`, a short chat, a 1×1 image, an embedding and a
+/// `/systemone` call. Each answer sets one flag in the returned capabilities, so the
+/// user does not have to know what the server supports. A refused key (401/403) or an
+/// unreachable server stops the test after the first step.
+pub fn test_connection(client: &OpenAiCompatClient) -> TestReport {
+    let mut steps = Vec::new();
+    let mut caps = Capabilities {
+        embedding_dim: None,
+        tested: true,
+        ..client.target.caps.clone()
+    };
+    let models = client.models();
+    let stop = matches!(
+        models,
+        Err(AiError::Auth { .. } | AiError::Connect(_) | AiError::Timeout(_))
+    );
+    let mut auth_failed = matches!(models, Err(AiError::Auth { .. }));
+    steps.push((
+        TestStep::Models,
+        match &models {
+            Err(AiError::Unsupported { .. }) => {
+                StepOutcome::Unsupported("no model list; the other steps still run".to_string())
+            }
+            r => outcome(r, |m| format!("{} model(s)", m.len())),
+        },
+    ));
+    let models = models.unwrap_or_default();
+    if stop {
+        for step in [
+            TestStep::Chat,
+            TestStep::Vision,
+            TestStep::Embeddings,
+            TestStep::SystemOne,
+        ] {
+            steps.push((step, StepOutcome::Skipped));
+        }
+        return TestReport {
+            steps,
+            caps: client.target.caps.clone(),
+            models: Vec::new(),
+            auth_failed,
+        };
+    }
+
+    let chat = client.chat(&ChatRequest {
+        system: "You are a connection test.".to_string(),
+        user: "Reply with the single word OK.".to_string(),
+        image_data_url: None,
+        max_tokens: Some(16),
+    });
+    caps.chat = chat.is_ok();
+    // Servers without a model list may refuse the key only here.
+    auth_failed |= matches!(chat, Err(AiError::Auth { .. }));
+    steps.push((TestStep::Chat, outcome(&chat, |_| "OK".to_string())));
+
+    let vision = client.chat(&ChatRequest {
+        system: "You are a connection test.".to_string(),
+        user: "What color is this image? One word.".to_string(),
+        image_data_url: Some(TEST_PNG_DATA_URL.to_string()),
+        max_tokens: Some(16),
+    });
+    caps.vision = vision.is_ok();
+    steps.push((TestStep::Vision, outcome(&vision, |_| "OK".to_string())));
+
+    let embed = client.embeddings(&["connection test".to_string()]);
+    let dim = embed
+        .as_ref()
+        .ok()
+        .and_then(|v| v.first())
+        .map(|v| v.len() as u32)
+        .filter(|n| *n > 0);
+    caps.embeddings = dim.is_some();
+    caps.embedding_dim = dim;
+    steps.push((
+        TestStep::Embeddings,
+        match (&embed, dim) {
+            (Ok(_), None) => StepOutcome::Unsupported("empty vector".to_string()),
+            _ => outcome(&embed, |_| format!("{} dimensions", dim.unwrap_or(0))),
+        },
+    ));
+
+    let decide = client.decide(&serde_json::json!({
+        "state": "connection test",
+        "questions": { "q": { "type": "noul", "instructions": "Is this a test?" } }
+    }));
+    caps.systemone = decide.as_ref().is_ok_and(|v| v.get("answers").is_some());
+    steps.push((
+        TestStep::SystemOne,
+        match &decide {
+            Ok(v) if v.get("answers").is_none() => {
+                StepOutcome::Unsupported("no answers in the reply".to_string())
+            }
+            r => outcome(r, |_| "OK".to_string()),
+        },
+    ));
+
+    TestReport {
+        steps,
+        caps,
+        models: models.into_iter().map(|m| m.id).collect(),
+        auth_failed,
+    }
+}
+
+/// Turns off the flag a real call just showed to be unsupported (404/405/501, or a
+/// refused image). Returns whether something changed, so the caller can tell the user
+/// and save.
+pub fn turn_off_unsupported(caps: &mut Capabilities, feature: AiFeature, err: &AiError) -> bool {
+    let unsupported = matches!(
+        (feature, err),
+        (_, AiError::Unsupported { .. })
+            | (AiFeature::Vision, AiError::Rejected { status: 400, .. })
+    );
+    if !unsupported {
+        return false;
+    }
+    let flag = match feature {
+        AiFeature::Vision => &mut caps.vision,
+        AiFeature::Embed => &mut caps.embeddings,
+        // Chat failing with 404 usually means a wrong URL or model, not a server
+        // without chat; the error is shown instead.
+        AiFeature::Script | AiFeature::Classify => return false,
+    };
+    std::mem::replace(flag, false)
+}

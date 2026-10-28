@@ -1,0 +1,527 @@
+//! The OpenAI-compatible client against a fake HTTP server.
+
+use ai_file_manager::ai_connection::{
+    endpoint_url, is_loopback, test_connection, turn_off_unsupported, AiEndpoint, AiError,
+    AiFeature, Capabilities, ChatRequest, ConnectionHealth, ConnectionTarget, OpenAiCompatClient,
+    StepOutcome, TestStep, ThinkingOff, DISCONNECT_FOR, FAILURES_TO_DISCONNECT,
+};
+use ai_file_manager::config::{AppConfig, ConnectionPreset};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const KEY: &str = "sk-TESTKEY-0123456789abcdef";
+
+/// One request the fake server saw.
+#[derive(Debug, Clone)]
+struct Seen {
+    method: String,
+    path: String,
+    head: String,
+    body: serde_json::Value,
+}
+
+/// An answer: status line, extra headers, body.
+type Reply = (&'static str, Vec<(&'static str, String)>, String);
+
+/// A server that answers each request with `route(method, path)`; `None` never answers.
+fn fake_server(
+    route: impl Fn(&str, &str) -> Option<Reply> + Send + 'static,
+) -> (String, Arc<Mutex<Vec<Seen>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { break };
+            let mut reader = BufReader::new(stream);
+            let mut head = String::new();
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+                head.push_str(&line);
+            }
+            let mut buf = vec![0u8; len];
+            let _ = reader.read_exact(&mut buf);
+            let first = head.lines().next().unwrap_or("").to_string();
+            let mut parts = first.split(' ');
+            let method = parts.next().unwrap_or("").to_string();
+            let path = parts.next().unwrap_or("").to_string();
+            log.lock().unwrap().push(Seen {
+                method: method.clone(),
+                path: path.clone(),
+                head: head.clone(),
+                body: serde_json::from_slice(&buf).unwrap_or(serde_json::Value::Null),
+            });
+            let mut stream = reader.into_inner();
+            match route(&method, &path) {
+                Some((status, headers, body)) => {
+                    let mut out = format!(
+                        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        status,
+                        body.len()
+                    );
+                    for (k, v) in headers {
+                        out.push_str(&format!("{}: {}\r\n", k, v));
+                    }
+                    out.push_str("\r\n");
+                    out.push_str(&body);
+                    let _ = stream.write_all(out.as_bytes());
+                }
+                // Hold the connection open without answering.
+                None => {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(10));
+                        drop(stream);
+                    });
+                }
+            }
+        }
+    });
+    (base, seen)
+}
+
+fn ok(body: &str) -> Option<Reply> {
+    Some(("200 OK", Vec::new(), body.to_string()))
+}
+
+fn chat_ok() -> Option<Reply> {
+    ok(r#"{"choices":[{"message":{"role":"assistant","content":"OK"}}]}"#)
+}
+
+fn target(base: &str, key: &str) -> ConnectionTarget {
+    ConnectionTarget {
+        id: "c1".to_string(),
+        name: "test".to_string(),
+        base_url: base.to_string(),
+        model: "m-1".to_string(),
+        key: key.into(),
+        timeout: Duration::from_secs(5),
+        thinking_off: ThinkingOff::None,
+        temperature: Some(0.2),
+        caps: Capabilities::default(),
+    }
+}
+
+fn hello() -> ChatRequest {
+    ChatRequest {
+        system: "sys".to_string(),
+        user: "hi".to_string(),
+        image_data_url: None,
+        max_tokens: None,
+    }
+}
+
+#[test]
+fn endpoint_urls_follow_the_base_url() {
+    let cases = [
+        (
+            "http://localhost:11434/v1",
+            "http://localhost:11434/v1/chat/completions",
+        ),
+        (
+            "http://localhost:11434/v1/",
+            "http://localhost:11434/v1/chat/completions",
+        ),
+        (
+            "http://localhost:1234",
+            "http://localhost:1234/v1/chat/completions",
+        ),
+        (
+            "https://api.example.com/v1/chat/completions",
+            "https://api.example.com/v1/chat/completions",
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        ),
+    ];
+    for (base, want) in cases {
+        assert_eq!(endpoint_url(base, "chat/completions"), want, "{}", base);
+    }
+    assert_eq!(
+        endpoint_url("https://api.example.com/v1/chat/completions", "models"),
+        "https://api.example.com/v1/models"
+    );
+}
+
+#[test]
+fn loopback_servers_are_not_external() {
+    for base in [
+        "http://localhost:11434/v1",
+        "http://127.0.0.1:9931/v1",
+        "http://[::1]:8080/v1",
+        "http://llm.localhost/v1",
+    ] {
+        assert!(is_loopback(base), "{}", base);
+    }
+    for base in [
+        "http://192.168.0.10:11434/v1",
+        "https://api.openai.com/v1",
+        "http://localhost.example.com/v1",
+        "",
+    ] {
+        assert!(!is_loopback(base), "{}", base);
+    }
+}
+
+#[test]
+fn the_key_goes_in_a_bearer_header_only_when_set() {
+    let (base, seen) = fake_server(|_, _| chat_ok());
+    let client = OpenAiCompatClient::new(target(&base, KEY));
+    assert_eq!(client.chat(&hello()).unwrap(), "OK");
+    let client = OpenAiCompatClient::new(target(&base, ""));
+    assert_eq!(client.chat(&hello()).unwrap(), "OK");
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0].method, "POST");
+    assert_eq!(seen[0].path, "/v1/chat/completions");
+    assert!(
+        seen[0]
+            .head
+            .contains(&format!("Authorization: Bearer {}", KEY)),
+        "{}",
+        seen[0].head
+    );
+    assert!(!seen[0].path.contains(KEY));
+    assert!(
+        !seen[1].head.to_ascii_lowercase().contains("authorization"),
+        "{}",
+        seen[1].head
+    );
+    assert_eq!(seen[0].body["model"], "m-1");
+    assert_eq!(seen[0].body["messages"][0]["content"], "sys");
+    assert_eq!(seen[0].body["messages"][1]["content"], "hi");
+}
+
+#[test]
+fn thinking_off_and_temperature_fields_follow_the_connection() {
+    let (base, seen) = fake_server(|_, _| chat_ok());
+    let mut t = target(&base, "");
+    t.thinking_off = ThinkingOff::ReasoningEffortNone;
+    OpenAiCompatClient::new(t.clone()).chat(&hello()).unwrap();
+    t.thinking_off = ThinkingOff::ChatTemplateKwargs;
+    t.temperature = None;
+    OpenAiCompatClient::new(t.clone()).chat(&hello()).unwrap();
+    t.thinking_off = ThinkingOff::None;
+    OpenAiCompatClient::new(t).chat(&hello()).unwrap();
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0].body["reasoning_effort"], "none");
+    assert!(seen[0].body.get("chat_template_kwargs").is_none());
+    assert!((seen[0].body["temperature"].as_f64().unwrap() - 0.2).abs() < 1e-6);
+    assert_eq!(
+        seen[1].body["chat_template_kwargs"]["enable_thinking"],
+        false
+    );
+    assert!(seen[1].body.get("reasoning_effort").is_none());
+    assert!(seen[1].body.get("temperature").is_none());
+    assert!(seen[2].body.get("reasoning_effort").is_none());
+    assert!(seen[2].body.get("chat_template_kwargs").is_none());
+}
+
+#[test]
+fn presets_fill_their_defaults_and_anthropic_sends_no_temperature() {
+    let mut cfg = AppConfig::default();
+    let anthropic = cfg.ai.add_connection(ConnectionPreset::Anthropic);
+    let llama = cfg.ai.add_connection(ConnectionPreset::LlamaServer);
+    let ollama = cfg.ai.add_connection(ConnectionPreset::Ollama);
+    let second = cfg.ai.add_connection(ConnectionPreset::Ollama);
+
+    let t = cfg.ai.connection_target(&anthropic).unwrap();
+    assert_eq!(t.temperature, None);
+    assert!(t.caps.vision && !t.caps.embeddings);
+    assert!(cfg.ai.connection(&anthropic).unwrap().is_external());
+
+    let t = cfg.ai.connection_target(&llama).unwrap();
+    assert_eq!(t.base_url, "http://127.0.0.1:9931/v1");
+    assert_eq!(t.thinking_off, ThinkingOff::ChatTemplateKwargs);
+    assert_eq!(t.temperature, Some(cfg.ai.temperature));
+    assert_eq!(t.timeout, Duration::from_secs(60));
+
+    let o = cfg.ai.connection(&ollama).unwrap();
+    assert_eq!(o.base_url, "http://localhost:11434/v1");
+    assert!(o.caps.embeddings && !o.is_external());
+    assert!(o.consent.is_empty(), "a new connection has no consent");
+    assert_ne!(ollama, second);
+    assert_ne!(
+        cfg.ai.connection(&second).unwrap().name,
+        cfg.ai.connection(&ollama).unwrap().name
+    );
+}
+
+#[test]
+fn http_errors_map_to_kinds_and_the_key_is_redacted_from_bodies() {
+    let (base, _) = fake_server(|_, path| {
+        let echo = format!(r#"{{"error":"bad key {} for {}"}}"#, KEY, path);
+        let status = match path {
+            "/a/v1/chat/completions" => "401 Unauthorized",
+            "/b/v1/chat/completions" => "404 Not Found",
+            "/c/v1/chat/completions" => "400 Bad Request",
+            "/d/v1/chat/completions" => "503 Service Unavailable",
+            _ => "403 Forbidden",
+        };
+        Some((status, Vec::new(), echo))
+    });
+    let host = base.trim_end_matches("/v1");
+    let call = |prefix: &str| {
+        OpenAiCompatClient::new(target(&format!("{}/{}/v1", host, prefix), KEY))
+            .chat(&hello())
+            .unwrap_err()
+    };
+    let errs = [call("a"), call("b"), call("c"), call("d"), call("e")];
+    assert!(matches!(errs[0], AiError::Auth { status: 401, .. }));
+    assert!(matches!(errs[1], AiError::Unsupported { status: 404, .. }));
+    assert!(matches!(errs[2], AiError::Rejected { status: 400, .. }));
+    assert!(matches!(errs[3], AiError::Server { status: 503, .. }));
+    assert!(matches!(errs[4], AiError::Auth { status: 403, .. }));
+    for e in &errs {
+        for text in [e.message(true), e.message(false), format!("{:?}", e)] {
+            assert!(!text.contains(KEY), "key leaked: {}", text);
+            assert!(text.contains("bad key"), "body kept: {}", text);
+        }
+    }
+    assert!(errs[0].message(true).contains("키 확인"));
+}
+
+#[test]
+fn a_long_error_body_is_redacted_before_it_is_cut() {
+    // The key straddles the cut, so cutting first would leave part of it.
+    let (base, _) = fake_server(|_, _| {
+        let body = format!("{}{}{}", "x".repeat(290), KEY, "y".repeat(50));
+        Some(("500 Internal Server Error", Vec::new(), body))
+    });
+    let err = OpenAiCompatClient::new(target(&base, KEY))
+        .chat(&hello())
+        .unwrap_err();
+    let text = err.message(false);
+    assert!(!text.contains(&KEY[..7]), "part of the key left: {}", text);
+    assert!(text.chars().count() < 400, "{}", text);
+}
+
+#[test]
+fn a_server_that_never_answers_times_out() {
+    let (base, _) = fake_server(|_, _| None);
+    let mut t = target(&base, "");
+    t.timeout = Duration::from_millis(300);
+    let started = Instant::now();
+    let err = OpenAiCompatClient::new(t).chat(&hello()).unwrap_err();
+    assert!(matches!(err, AiError::Timeout(_)), "{:?}", err);
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn a_429_waits_for_retry_after_once() {
+    let calls = Arc::new(Mutex::new(0));
+    let n = calls.clone();
+    let (base, _) = fake_server(move |_, _| {
+        let mut n = n.lock().unwrap();
+        *n += 1;
+        if *n == 1 {
+            Some((
+                "429 Too Many Requests",
+                vec![("Retry-After", "2".to_string())],
+                String::new(),
+            ))
+        } else {
+            chat_ok()
+        }
+    });
+    let client = OpenAiCompatClient::new(target(&base, ""));
+    let health = ConnectionHealth::default();
+    let slept = Mutex::new(Vec::new());
+    let out = health.run(
+        "c1",
+        || client.chat(&hello()),
+        |d| slept.lock().unwrap().push(d),
+    );
+    assert_eq!(out.unwrap(), "OK");
+    assert_eq!(*slept.lock().unwrap(), vec![Duration::from_secs(2)]);
+    assert_eq!(*calls.lock().unwrap(), 2);
+
+    // A second 429 is not retried again; a 401 is never retried.
+    let health = ConnectionHealth::default();
+    let mut tries = 0;
+    let out: Result<(), _> = health.run(
+        "c1",
+        || {
+            tries += 1;
+            Err(AiError::RateLimited {
+                retry_after: Some(Duration::from_secs(1)),
+                body: String::new(),
+            })
+        },
+        |_| {},
+    );
+    assert!(matches!(out, Err(AiError::RateLimited { .. })));
+    assert_eq!(tries, 2);
+    let mut tries = 0;
+    let _: Result<(), _> = health.run(
+        "c1",
+        || {
+            tries += 1;
+            Err(AiError::Auth {
+                status: 401,
+                body: String::new(),
+            })
+        },
+        |_| panic!("no wait for a 401"),
+    );
+    assert_eq!(tries, 1);
+}
+
+#[test]
+fn repeated_failures_disconnect_until_reconnect() {
+    let health = ConnectionHealth::default();
+    let fail = || -> Result<(), AiError> { Err(AiError::Connect("refused".to_string())) };
+    for _ in 0..FAILURES_TO_DISCONNECT - 1 {
+        let _ = health.run("c1", fail, |_| {});
+    }
+    assert!(health.disconnected_for("c1", Instant::now()).is_none());
+    let _ = health.run("c1", fail, |_| {});
+    let left = health.disconnected_for("c1", Instant::now()).unwrap();
+    assert!(left <= DISCONNECT_FOR && left > DISCONNECT_FOR - Duration::from_secs(5));
+
+    // While disconnected nothing is sent.
+    let mut called = false;
+    let out = health.run(
+        "c1",
+        || {
+            called = true;
+            Ok(())
+        },
+        |_| {},
+    );
+    assert!(matches!(out, Err(AiError::Disconnected { .. })));
+    assert!(!called);
+    assert!(health.disconnected_for("other", Instant::now()).is_none());
+    assert!(health
+        .disconnected_for("c1", Instant::now() + DISCONNECT_FOR)
+        .is_none());
+
+    health.reconnect("c1");
+    assert!(health.run("c1", || Ok(()), |_| {}).is_ok());
+
+    // A success in between starts the count again.
+    for _ in 0..FAILURES_TO_DISCONNECT - 1 {
+        let _ = health.run("c1", fail, |_| {});
+    }
+    let _ = health.run("c1", || Ok(()), |_| {});
+    let _ = health.run("c1", fail, |_| {});
+    assert!(health.disconnected_for("c1", Instant::now()).is_none());
+}
+
+#[test]
+fn a_connection_test_sets_the_flags_the_server_supports() {
+    let (base, seen) = fake_server(|_, path| match path {
+        "/v1/models" => ok(
+            r#"{"data":[{"id":"m-1","architecture":{"input_modalities":["text","image"]}},{"id":"m-2"}]}"#,
+        ),
+        "/v1/chat/completions" => chat_ok(),
+        "/v1/embeddings" => ok(r#"{"data":[{"embedding":[0.1,0.2,0.3]}]}"#),
+        _ => Some(("501 Not Implemented", Vec::new(), String::new())),
+    });
+    let report = test_connection(&OpenAiCompatClient::new(target(&base, "")));
+    assert!(report.caps.tested);
+    assert!(report.caps.chat && report.caps.vision && report.caps.embeddings);
+    assert!(!report.caps.systemone);
+    assert_eq!(report.caps.embedding_dim, Some(3));
+    assert_eq!(report.models, vec!["m-1", "m-2"]);
+    assert!(!report.auth_failed);
+    assert!(matches!(
+        report.steps.last(),
+        Some((TestStep::SystemOne, StepOutcome::Unsupported(_)))
+    ));
+    let seen = seen.lock().unwrap();
+    let image = seen
+        .iter()
+        .find(|s| s.body["messages"][1]["content"].is_array())
+        .expect("image step sent");
+    assert_eq!(image.body["messages"][1]["content"][1]["type"], "image_url");
+}
+
+#[test]
+fn a_connection_test_turns_off_what_fails_and_stops_on_a_bad_key() {
+    let (base, _) = fake_server(|_, path| match path {
+        "/v1/models" => Some(("404 Not Found", Vec::new(), String::new())),
+        "/v1/chat/completions" => chat_ok(),
+        "/v1/systemone" => ok(r#"{"answers":{"q":true}}"#),
+        _ => Some(("404 Not Found", Vec::new(), String::new())),
+    });
+    let mut t = target(&base, "");
+    t.caps.vision = true;
+    t.caps.embeddings = true;
+    let report = test_connection(&OpenAiCompatClient::new(t));
+    // The chat step answers for the image too here (a server ignoring images).
+    assert!(report.caps.chat && report.caps.systemone);
+    assert!(!report.caps.embeddings, "404 turns embeddings off");
+    assert_eq!(report.caps.embedding_dim, None);
+    assert!(report.models.is_empty());
+
+    let (base, seen) = fake_server(|_, _| Some(("401 Unauthorized", Vec::new(), String::new())));
+    let report = test_connection(&OpenAiCompatClient::new(target(&base, KEY)));
+    assert!(report.auth_failed);
+    assert_eq!(seen.lock().unwrap().len(), 1, "stops after the first step");
+    assert!(report.steps[1..]
+        .iter()
+        .all(|(_, o)| *o == StepOutcome::Skipped));
+    assert!(!report.caps.tested, "caps unchanged");
+}
+
+#[test]
+fn real_calls_turn_off_unsupported_features_only() {
+    let mut caps = Capabilities {
+        vision: true,
+        embeddings: true,
+        ..Capabilities::default()
+    };
+    let not_found = AiError::Unsupported {
+        status: 404,
+        body: String::new(),
+    };
+    let bad = AiError::Rejected {
+        status: 400,
+        body: String::new(),
+    };
+    let down = AiError::Server {
+        status: 503,
+        body: String::new(),
+    };
+    assert!(!turn_off_unsupported(&mut caps, AiFeature::Embed, &down));
+    assert!(caps.embeddings);
+    assert!(turn_off_unsupported(
+        &mut caps,
+        AiFeature::Embed,
+        &not_found
+    ));
+    assert!(!caps.embeddings);
+    assert!(turn_off_unsupported(&mut caps, AiFeature::Vision, &bad));
+    assert!(!caps.vision);
+    assert!(!turn_off_unsupported(
+        &mut caps,
+        AiFeature::Script,
+        &not_found
+    ));
+    assert!(caps.chat);
+}
+
+#[test]
+fn features_need_the_matching_capability() {
+    let mut caps = Capabilities::default();
+    assert!(AiFeature::Script.supported_by(&caps, true).is_ok());
+    assert!(AiFeature::Vision.supported_by(&caps, true).is_err());
+    assert!(AiFeature::Embed.supported_by(&caps, false).is_err());
+    caps.chat = false;
+    assert!(AiFeature::Classify.supported_by(&caps, true).is_err());
+    caps.systemone = true;
+    assert!(AiFeature::Classify.supported_by(&caps, true).is_ok());
+    assert!(AiFeature::Script.supported_by(&caps, true).is_err());
+}

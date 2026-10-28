@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::ai_connection::{AiFeature, Capabilities, ConnectionTarget, ThinkingOff};
 use crate::secrets::{
     env_key, env_var_name, KeyStore, KeyStoreError, KeyStoreHandle, SecretString,
 };
@@ -785,11 +786,81 @@ impl ConnectionPreset {
             Self::Custom => "OpenAI-compatible",
         }
     }
+
+    pub const ALL: [ConnectionPreset; 7] = [
+        Self::Ollama,
+        Self::LmStudio,
+        Self::LlamaServer,
+        Self::OpenAi,
+        Self::Gemini,
+        Self::Anthropic,
+        Self::Custom,
+    ];
+
+    /// The usual base URL. Local servers use their default port.
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            Self::Ollama => "http://localhost:11434/v1",
+            Self::LmStudio => "http://localhost:1234/v1",
+            Self::LlamaServer => "http://127.0.0.1:9931/v1",
+            Self::OpenAi => "https://api.openai.com/v1",
+            Self::Gemini => GEMINI_OPENAI_BASE_URL,
+            Self::Anthropic => ANTHROPIC_OPENAI_BASE_URL,
+            Self::Custom => "",
+        }
+    }
+
+    /// What the server can usually do, until a connection test says otherwise.
+    pub fn default_caps(self) -> Capabilities {
+        let (vision, embeddings) = match self {
+            Self::Ollama => (false, true),
+            Self::OpenAi | Self::Gemini => (true, true),
+            Self::Anthropic => (true, false),
+            Self::LmStudio | Self::LlamaServer | Self::Custom => (false, false),
+        };
+        Capabilities {
+            vision,
+            embeddings,
+            ..Capabilities::default()
+        }
+    }
+
+    pub fn default_thinking_off(self) -> ThinkingOff {
+        match self {
+            Self::Ollama => ThinkingOff::ReasoningEffortNone,
+            Self::LlamaServer => ThinkingOff::ChatTemplateKwargs,
+            _ => ThinkingOff::None,
+        }
+    }
+
+    /// Whether `temperature` is sent. Anthropic's OpenAI-compatible API answers 400 to
+    /// most values on newer models, so it is left out there.
+    pub fn sends_temperature(self) -> bool {
+        self != Self::Anthropic
+    }
+
+    /// Whether the server needs an API key.
+    pub fn needs_key(self) -> bool {
+        matches!(self, Self::OpenAi | Self::Gemini | Self::Anthropic)
+    }
+
+    /// A short note shown under the preset in the settings.
+    pub fn note(self, is_ko: bool) -> Option<&'static str> {
+        match (self, is_ko) {
+            (Self::Anthropic, true) => Some("Anthropic의 OpenAI 호환 API는 시험·비교용이라고 안내됩니다. JSON 형식 지정과 reasoning_effort는 무시되고 임베딩은 없습니다."),
+            (Self::Anthropic, false) => Some("Anthropic describes its OpenAI-compatible API as meant for testing and comparison. response_format and reasoning_effort are ignored, and there are no embeddings."),
+            (Self::Ollama, true) => Some("Ollama의 OpenAI 호환 API로는 문맥 길이를 바꿀 수 없습니다(Modelfile의 num_ctx). 파일 목록이 길면 잘릴 수 있습니다."),
+            (Self::Ollama, false) => Some("Ollama's OpenAI-compatible API cannot change the context length (num_ctx in the Modelfile). Long file lists may be cut."),
+            (Self::LlamaServer, true) => Some("기본 포트는 9931입니다(예전 판은 8080)."),
+            (Self::LlamaServer, false) => Some("The default port is 9931 (8080 in older builds)."),
+            _ => None,
+        }
+    }
 }
 
 /// One AI server. Its API key is not stored here, only whether the key store has one
 /// (service [`crate::secrets::KEYRING_SERVICE`], account = `id`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConnectionProfile {
     pub id: String,
@@ -803,6 +874,58 @@ pub struct ConnectionProfile {
     /// it failed. The next load deletes it first and never reads it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub stale_key_in_store: bool,
+    pub caps: Capabilities,
+    /// Time limit of one request.
+    pub timeout_secs: u32,
+    pub thinking_off: ThinkingOff,
+    /// Features the user agreed to send to this server (asked before the first request,
+    /// can be taken back in the settings).
+    pub consent: Vec<AiFeature>,
+}
+
+/// Default [`ConnectionProfile::timeout_secs`].
+pub const DEFAULT_TIMEOUT_SECS: u32 = 60;
+
+impl Default for ConnectionProfile {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            preset: ConnectionPreset::Custom,
+            base_url: String::new(),
+            model: String::new(),
+            has_api_key: false,
+            stale_key_in_store: false,
+            caps: Capabilities::default(),
+            timeout_secs: DEFAULT_TIMEOUT_SECS,
+            thinking_off: ThinkingOff::None,
+            consent: Vec::new(),
+        }
+    }
+}
+
+impl ConnectionProfile {
+    /// A connection with the preset's defaults.
+    pub fn from_preset(id: String, preset: ConnectionPreset) -> Self {
+        Self {
+            id,
+            name: preset.label().to_string(),
+            preset,
+            base_url: preset.default_base_url().to_string(),
+            caps: preset.default_caps(),
+            thinking_off: preset.default_thinking_off(),
+            ..Self::default()
+        }
+    }
+
+    pub fn has_consent(&self, feature: AiFeature) -> bool {
+        self.consent.contains(&feature)
+    }
+
+    /// Whether requests leave this computer (see [`crate::ai_connection::is_loopback`]).
+    pub fn is_external(&self) -> bool {
+        !crate::ai_connection::is_loopback(&self.base_url)
+    }
 }
 
 /// Where one AI feature runs.
@@ -882,8 +1005,8 @@ pub enum LegacyKeyChoice {
     Later,
 }
 
-/// The URL the existing OpenAI-compatible call sends to for `base` (same rule as
-/// `call_openai_compatible_api`).
+/// The URL the previous release's OpenAI-compatible call sent to for `base`. Migration
+/// picks base URLs for which [`crate::ai_connection::endpoint_url`] gives the same URL.
 pub fn chat_completions_url(base: &str) -> String {
     let base = base.trim().trim_end_matches('/');
     if base.ends_with("/chat/completions") {
@@ -979,8 +1102,8 @@ pub struct AiConfig {
     /// the existing call code and settings UI work unchanged. Read from version 0 files;
     /// in later files they are ignored on load (the connections are the source) but
     /// still written for one version, so going back to the previous release keeps the
-    /// provider settings. [`Self::sync_connections_from_legacy`] copies edits back.
-    /// TODO(next release): stop writing them.
+    /// provider settings. They are filled from the script connection when saving
+    /// ([`Self::sync_legacy_view`]). TODO(next release): stop writing them.
     pub large_ai_provider: LargeAiProviderType,
     pub endpoint_url: String,
     pub model_name: String,
@@ -1151,16 +1274,6 @@ impl AiConfig {
         }
     }
 
-    fn script_connection_mut(&mut self) -> Option<&mut ConnectionProfile> {
-        match &self.routes.script {
-            FeatureRoute::External(id) => {
-                let id = id.clone();
-                self.connections.iter_mut().find(|c| c.id == id)
-            }
-            _ => None,
-        }
-    }
-
     /// Where the script connection's key is kept: its id, or [`LEGACY_CONNECTION_ID`] for
     /// a key parked there while no connection uses it.
     pub fn script_key_id(&self) -> String {
@@ -1217,13 +1330,12 @@ impl AiConfig {
             let target = legacy_connection_target(&self.large_ai_provider, &self.endpoint_url);
             self.routes.script = match target {
                 Some((preset, base_url)) => {
+                    // Scripts already went to this server, so that is not asked again.
                     self.connections.push(ConnectionProfile {
-                        id: LEGACY_CONNECTION_ID.to_string(),
-                        name: preset.label().to_string(),
-                        preset,
                         base_url,
                         model: self.model_name.clone(),
-                        ..ConnectionProfile::default()
+                        consent: vec![AiFeature::Script],
+                        ..ConnectionProfile::from_preset(LEGACY_CONNECTION_ID.to_string(), preset)
                     });
                     FeatureRoute::External(LEGACY_CONNECTION_ID.to_string())
                 }
@@ -1265,62 +1377,92 @@ impl AiConfig {
         self.model_name = c.model.clone();
     }
 
-    /// Copies edits of the old single-provider fields (the settings UI) back into the
-    /// script connection, creating one if needed.
-    pub fn sync_connections_from_legacy(&mut self) {
+    /// Adds a connection with the preset's defaults and returns its id. The first
+    /// connection takes over a key parked under [`LEGACY_CONNECTION_ID`].
+    pub fn add_connection(&mut self, preset: ConnectionPreset) -> String {
         self.config_version = self.config_version.max(AI_CONFIG_VERSION);
-        let Some((preset, base_url)) =
-            legacy_connection_target(&self.large_ai_provider, &self.endpoint_url)
-        else {
-            self.routes.script = FeatureRoute::Off;
-            return;
-        };
-        let id = match self.script_connection() {
-            Some(c) => c.id.clone(),
-            None => match self.connections.first() {
-                Some(c) => c.id.clone(),
-                None if self.legacy_key_parked => {
-                    // Takes over the key parked under the legacy id.
-                    self.legacy_key_parked = false;
-                    self.connections.push(ConnectionProfile {
-                        id: LEGACY_CONNECTION_ID.to_string(),
-                        has_api_key: true,
-                        ..ConnectionProfile::default()
-                    });
-                    LEGACY_CONNECTION_ID.to_string()
-                }
-                None => {
-                    let id = new_connection_id();
-                    self.connections.push(ConnectionProfile {
-                        id: id.clone(),
-                        ..ConnectionProfile::default()
-                    });
-                    id
-                }
-            },
-        };
-        // A key typed before the connection existed was kept under the legacy id.
-        if id != LEGACY_CONNECTION_ID
+        let takes_parked_key = self.legacy_key_parked
             && !self
                 .connections
                 .iter()
-                .any(|c| c.id == LEGACY_CONNECTION_ID)
-            && !self.keys.contains_key(&id)
-        {
-            if let Some(slot) = self.keys.remove(LEGACY_CONNECTION_ID) {
-                self.keys.insert(id.clone(), slot);
+                .any(|c| c.id == LEGACY_CONNECTION_ID);
+        let id = if takes_parked_key {
+            self.legacy_key_parked = false;
+            LEGACY_CONNECTION_ID.to_string()
+        } else {
+            new_connection_id()
+        };
+        let mut c = ConnectionProfile::from_preset(id.clone(), preset);
+        c.has_api_key = takes_parked_key;
+        // Same name twice: number it.
+        let same = self
+            .connections
+            .iter()
+            .filter(|o| o.preset == preset)
+            .count();
+        if same > 0 {
+            c.name = format!("{} {}", c.name, same + 1);
+        }
+        self.connections.push(c);
+        id
+    }
+
+    pub fn connection(&self, id: &str) -> Option<&ConnectionProfile> {
+        self.connections.iter().find(|c| c.id == id)
+    }
+
+    pub fn connection_mut(&mut self, id: &str) -> Option<&mut ConnectionProfile> {
+        self.connections.iter_mut().find(|c| c.id == id)
+    }
+
+    /// The route of `feature`, as set.
+    pub fn route(&self, feature: AiFeature) -> &FeatureRoute {
+        match feature {
+            AiFeature::Classify => self.routes.classify_setting(),
+            AiFeature::Vision => &self.routes.vision,
+            AiFeature::Script => &self.routes.script,
+            AiFeature::Embed => &self.routes.embed,
+        }
+    }
+
+    pub fn set_route(&mut self, feature: AiFeature, route: FeatureRoute) {
+        match feature {
+            AiFeature::Classify => self.routes.set_classify(route),
+            AiFeature::Vision => self.routes.vision = route,
+            AiFeature::Script => self.routes.script = route,
+            AiFeature::Embed => self.routes.embed = route,
+        }
+    }
+
+    /// Records that the user agreed to send `feature` data to connection `id`.
+    pub fn grant_consent(&mut self, id: &str, feature: AiFeature) {
+        if let Some(c) = self.connection_mut(id) {
+            if !c.consent.contains(&feature) {
+                c.consent.push(feature);
             }
         }
-        self.routes.script = FeatureRoute::External(id);
-        let model = self.model_name.clone();
-        if let Some(c) = self.script_connection_mut() {
-            if c.preset != preset || c.name.is_empty() {
-                c.name = preset.label().to_string();
-            }
-            c.preset = preset;
-            c.base_url = base_url;
-            c.model = model;
+    }
+
+    pub fn revoke_consent(&mut self, id: &str, feature: AiFeature) {
+        if let Some(c) = self.connection_mut(id) {
+            c.consent.retain(|f| *f != feature);
         }
+    }
+
+    /// What a worker thread needs to call connection `id`.
+    pub fn connection_target(&self, id: &str) -> Option<ConnectionTarget> {
+        let c = self.connection(id)?;
+        Some(ConnectionTarget {
+            id: c.id.clone(),
+            name: c.name.clone(),
+            base_url: c.base_url.clone(),
+            model: c.model.clone(),
+            key: self.key(id),
+            timeout: std::time::Duration::from_secs(u64::from(c.timeout_secs.max(1))),
+            thinking_off: c.thinking_off,
+            temperature: c.preset.sends_temperature().then_some(self.temperature),
+            caps: c.caps.clone(),
+        })
     }
 
     /// Whether the "plaintext key could not be moved" choice is waiting for the user.
@@ -2119,7 +2261,6 @@ impl AppConfig {
     /// Stores a changed API key in the key store, then writes the config (without the
     /// key) to `path`.
     pub fn save_with_key_store(&mut self, path: &Path) -> Result<(), String> {
-        self.ai.sync_connections_from_legacy();
         self.store_api_keys();
         self.save_to(path)
     }
@@ -2135,7 +2276,8 @@ impl AppConfig {
             let _ = std::fs::create_dir_all(parent);
         }
         let mut out = self.clone();
-        out.ai.sync_connections_from_legacy();
+        out.ai.config_version = out.ai.config_version.max(AI_CONFIG_VERSION);
+        out.ai.sync_legacy_view();
         let json = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
         // A plaintext key still waiting for the user's decision keeps the file owner-only.
         let mode = if out.ai.legacy_key_in_file.is_some() {
