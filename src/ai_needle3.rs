@@ -61,6 +61,7 @@ pub enum SmartRenameMode {
     AutoClean,
     DatePrefixedClean,
     SemanticTaggedClean,
+    DateTaggedClean,
     SnakeCase,
     KebabCase,
     TitleCase,
@@ -76,6 +77,8 @@ impl SmartRenameMode {
             (Self::DatePrefixedClean, false) => "📅 Date-Prefixed Clean (YYYY-MM-DD_name)",
             (Self::SemanticTaggedClean, true) => "🏷 시맨틱 태그 부여 ([분류]_파일명)",
             (Self::SemanticTaggedClean, false) => "🏷 Semantic Tag ([Tag]_name)",
+            (Self::DateTaggedClean, true) => "🗂 날짜 + 키워드 태그 (YYYY-MM-DD_[분류]_파일명)",
+            (Self::DateTaggedClean, false) => "🗂 Date + Keyword Tag (YYYY-MM-DD_[Tag]_name)",
             (Self::SnakeCase, true) => "🐍 스네이크 케이스 (snake_case)",
             (Self::SnakeCase, false) => "🐍 snake_case",
             (Self::KebabCase, true) => "🍢 케밥 케이스 (kebab-case)",
@@ -997,8 +1000,7 @@ impl Needle3Engine {
                         self.active_rename_template_idx = idx;
                         self.rename_custom_prefix = tpl.prefix.to_string();
                         self.rename_mode = if tpl.semantic_tag && tpl.prepend_date {
-                            self.rename_custom_prefix = "[Needle3]_".to_string();
-                            SmartRenameMode::DatePrefixedClean
+                            SmartRenameMode::DateTaggedClean
                         } else if tpl.semantic_tag {
                             SmartRenameMode::SemanticTaggedClean
                         } else if tpl.prepend_date {
@@ -1029,6 +1031,7 @@ impl Needle3Engine {
                 SmartRenameMode::AutoClean,
                 SmartRenameMode::DatePrefixedClean,
                 SmartRenameMode::SemanticTaggedClean,
+                SmartRenameMode::DateTaggedClean,
                 SmartRenameMode::SnakeCase,
                 SmartRenameMode::KebabCase,
                 SmartRenameMode::TitleCase,
@@ -1501,6 +1504,19 @@ pub fn compute_needle3_smart_name(
                 joined
             } else {
                 format!("{}_{}", tag, joined)
+            }
+        }
+        SmartRenameMode::DateTaggedClean => {
+            let tag = infer_semantic_tag(entry);
+            let joined = base_words.join("_");
+            let rest = joined
+                .strip_prefix(date_prefix.as_str())
+                .map(|r| r.trim_start_matches('_'))
+                .unwrap_or(&joined);
+            if rest.starts_with('[') {
+                format!("{}_{}", date_prefix, rest)
+            } else {
+                format!("{}_{}_{}", date_prefix, tag, rest)
             }
         }
         SmartRenameMode::SnakeCase => base_words

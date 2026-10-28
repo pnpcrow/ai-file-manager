@@ -455,6 +455,26 @@ fn test_builtin_templates_and_rule_classification() {
         .iter()
         .any(|p| p.proposed_name.starts_with("[Finance]_") || p.proposed_name.starts_with("[Screenshot]_")));
 
+    // The date + tag template adds a real keyword tag after the date, not a fixed marker.
+    needle3.rename_mode = SmartRenameMode::DateTaggedClean;
+    needle3.rename_custom_prefix.clear();
+    needle3.generate_rename_plan(&entries, true);
+    assert!(!needle3.rename_proposals.is_empty());
+    for p in &needle3.rename_proposals {
+        let name = &p.proposed_name;
+        let date_ok = name.len() > 12
+            && name.as_bytes()[4] == b'-'
+            && name.as_bytes()[7] == b'-'
+            && &name[10..12] == "_[";
+        assert!(date_ok, "{}", name);
+        assert!(!name.contains("Needle3"), "{}", name);
+    }
+    assert!(needle3
+        .rename_proposals
+        .iter()
+        .any(|p| p.proposed_name.contains("_[Finance]_")
+            || p.proposed_name.contains("_[Screenshot]_")));
+
     // Test folder conflict scanner and built-in conflict templates
     needle3.scan_folder_for_conflicts(&entries, true);
     assert!(!needle3.pending_conflicts.is_empty());
