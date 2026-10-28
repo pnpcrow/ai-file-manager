@@ -1,5 +1,6 @@
-//! The install lock across processes: a second app process and one that crashes
-//! while holding the lock.
+//! Tests that start child processes: the install lock across processes (a second app
+//! process, and one that crashes while holding the lock) and the real-archive check,
+//! which runs `llama-server --version`.
 //!
 //! These tests start child processes, so they live in their own test binary and run
 //! one at a time: a child forked by a test running in parallel briefly holds copies of
@@ -9,8 +10,9 @@
 use ai_file_manager::llm::fetch::Control;
 use ai_file_manager::llm::installer::{self, FeatureStatus, InstallOutcome};
 use ai_file_manager::llm::lock::{self, InstallLock};
-use ai_file_manager::llm::manifest::{Feature, RuntimeSpec};
+use ai_file_manager::llm::manifest::{Feature, Manifest, Platform, RuntimeSpec};
 use ai_file_manager::llm::store::{InstalledState, Layout};
+use ai_file_manager::llm::unpack::install_runtime;
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
@@ -134,4 +136,43 @@ fn a_crashed_lock_holder_does_not_block_the_next_run() {
     let status = child.wait().unwrap();
     assert!(!status.success(), "the child crashed");
     assert_eq!(install(&w, Feature::Classify), InstallOutcome::Installed);
+}
+
+/// Unpacks the real pinned llama.cpp archives (downloaded beforehand into the folder
+/// named by `AIFM_RUNTIME_ARCHIVES`) with the production rules, and on Linux runs the
+/// real `--version` check. Here because the check starts a child: `cargo test --test installer_process -- --ignored`.
+#[test]
+#[ignore]
+fn the_real_pinned_runtime_archives_unpack() {
+    let _one = serial();
+    let Ok(dir) = std::env::var("AIFM_RUNTIME_ARCHIVES") else {
+        panic!("set AIFM_RUNTIME_ARCHIVES");
+    };
+    for platform in Platform::ALL {
+        let m = Manifest::pinned_for(Some(platform));
+        let rt = m.runtime.unwrap();
+        let archive = Path::new(&dir).join(&rt.archive.name);
+        let data = fs::read(&archive).unwrap();
+        assert_eq!(data.len() as u64, rt.archive.size, "{}", rt.archive.name);
+        assert_eq!(sha(&data), rt.archive.sha256, "{}", rt.archive.name);
+        let tmp = tempfile::tempdir().unwrap();
+        let run_real = cfg!(target_os = "linux") && platform == Platform::LinuxX64;
+        let out = if run_real {
+            install_runtime(
+                &archive,
+                &rt,
+                tmp.path(),
+                &ai_file_manager::llm::unpack::run_version_check,
+            )
+        } else {
+            install_runtime(&archive, &rt, tmp.path(), &ok_check)
+        };
+        let dir = out.unwrap_or_else(|e| panic!("{}: {}", rt.archive.name, e));
+        assert!(dir.join(&rt.exe_rel_path).is_file());
+        eprintln!(
+            "{}: ok{}",
+            rt.archive.name,
+            if run_real { " (ran --version)" } else { "" }
+        );
+    }
 }

@@ -1279,44 +1279,6 @@ fn old_model_folders_are_found_and_left_alone() {
     assert!(find_legacy_model_dirs(None, None, Some(&tmp.path().join("missing"))).is_empty());
 }
 
-/// Unpacks the real pinned llama.cpp archives (downloaded beforehand into the folder
-/// named by `AIFM_RUNTIME_ARCHIVES`) with the production rules, and on Linux runs the
-/// real `--version` check. `cargo test --test installer -- --ignored`.
-#[test]
-#[ignore]
-fn the_real_pinned_runtime_archives_unpack() {
-    let Ok(dir) = std::env::var("AIFM_RUNTIME_ARCHIVES") else {
-        panic!("set AIFM_RUNTIME_ARCHIVES");
-    };
-    for platform in Platform::ALL {
-        let m = Manifest::pinned_for(Some(platform));
-        let rt = m.runtime.unwrap();
-        let archive = Path::new(&dir).join(&rt.archive.name);
-        let data = fs::read(&archive).unwrap();
-        assert_eq!(data.len() as u64, rt.archive.size, "{}", rt.archive.name);
-        assert_eq!(sha(&data), rt.archive.sha256, "{}", rt.archive.name);
-        let tmp = tempdir().unwrap();
-        let run_real = cfg!(target_os = "linux") && platform == Platform::LinuxX64;
-        let out = if run_real {
-            install_runtime(
-                &archive,
-                &rt,
-                tmp.path(),
-                &ai_file_manager::llm::unpack::run_version_check,
-            )
-        } else {
-            install_runtime(&archive, &rt, tmp.path(), &ok_check)
-        };
-        let dir = out.unwrap_or_else(|e| panic!("{}: {}", rt.archive.name, e));
-        assert!(dir.join(&rt.exe_rel_path).is_file());
-        eprintln!(
-            "{}: ok{}",
-            rt.archive.name,
-            if run_real { " (ran --version)" } else { "" }
-        );
-    }
-}
-
 /// Downloads the pinned 10 KB LICENSE files from Hugging Face with the production
 /// fetcher (https only, header checks on every redirect). Needs the network:
 /// `cargo test --test installer -- --ignored`.
