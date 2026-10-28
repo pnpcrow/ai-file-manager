@@ -159,6 +159,8 @@ impl LargeAiAgent {
         let (provider_label, explanation, script_code) = match generated {
             Ok(v) => v,
             Err(err) => {
+                // Transport errors can echo the request URL; never show a key.
+                let err = redact_secrets(&err, &ai_cfg.api_key);
                 self.pending_review = None;
                 self.status_message = Some(if is_ko {
                     format!("❌ 스크립트 생성 실패 (외부 AI 연결): {}", err)
@@ -1101,7 +1103,29 @@ fn call_anthropic_api(
     ))
 }
 
+const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com";
+
 fn call_gemini_api(
+    cfg: &AiConfig,
+    prompt: &str,
+    active_dir: &Path,
+    target_dir: &Path,
+    selected_paths: &[PathBuf],
+) -> Result<(String, String), String> {
+    call_gemini_api_at(
+        GEMINI_API_BASE,
+        cfg,
+        prompt,
+        active_dir,
+        target_dir,
+        selected_paths,
+    )
+}
+
+/// The API key goes in the `x-goog-api-key` header, never in the URL: ureq error strings
+/// contain the URL and are shown in the UI.
+fn call_gemini_api_at(
+    base: &str,
     cfg: &AiConfig,
     prompt: &str,
     active_dir: &Path,
@@ -1110,9 +1134,9 @@ fn call_gemini_api(
 ) -> Result<(String, String), String> {
     let sys = build_system_instruction(active_dir, target_dir, selected_paths);
     let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-        cfg.model_name,
-        cfg.api_key.trim()
+        "{}/v1beta/models/{}:generateContent",
+        base.trim_end_matches('/'),
+        cfg.model_name
     );
     let payload = serde_json::json!({
         "contents": [{
@@ -1121,6 +1145,7 @@ fn call_gemini_api(
     });
     let resp: serde_json::Value = ureq::post(&url)
         .timeout(std::time::Duration::from_secs(20))
+        .set("x-goog-api-key", cfg.api_key.trim())
         .send_json(payload)
         .map_err(|e| e.to_string())?
         .into_json()
@@ -1132,4 +1157,129 @@ fn call_gemini_api(
         "Generated via Google Gemini API".to_string(),
         strip_code_fences(text),
     ))
+}
+
+/// Removes secrets from text that may be shown to the user: every occurrence of `api_key`
+/// and the value of any `key=` query parameter (case-insensitive, so `api_key=`, `Key=`).
+pub fn redact_secrets(text: &str, api_key: &str) -> String {
+    const MASK: &str = "[REDACTED]";
+    let key = api_key.trim();
+    let text = if key.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(key, MASK)
+    };
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    while let Some(found) = lower[pos..].find("key=") {
+        let value_start = pos + found + "key=".len();
+        out.push_str(&text[pos..value_start]);
+        let value_len = text[value_start..]
+            .find(|c: char| c.is_whitespace() || "&#/\"'()<>,;".contains(c))
+            .unwrap_or(text.len() - value_start);
+        if value_len > 0 {
+            out.push_str(MASK);
+        }
+        pos = value_start + value_len;
+    }
+    out.push_str(&text[pos..]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    const SECRET: &str = "AIzaTESTSECRET0123456789";
+
+    /// Serves one request with `status_line` and returns the request head (line + headers).
+    fn one_shot_server(status_line: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut head = String::new();
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_length = v.trim().parse().unwrap();
+                }
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                head.push_str(&line);
+            }
+            let mut body = vec![0u8; content_length];
+            reader.read_exact(&mut body).unwrap();
+            let mut stream = reader.into_inner();
+            write!(
+                stream,
+                "{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                status_line
+            )
+            .unwrap();
+            head
+        });
+        (base, handle)
+    }
+
+    #[test]
+    fn gemini_key_goes_in_header_and_never_in_error_text() {
+        let (base, server) = one_shot_server("HTTP/1.1 403 Forbidden");
+        let cfg = AiConfig {
+            api_key: SECRET.to_string(),
+            model_name: "gemini-test".to_string(),
+            ..AiConfig::default()
+        };
+        let dir = Path::new(".");
+        let err = call_gemini_api_at(&base, &cfg, "list files", dir, dir, &[]).unwrap_err();
+        let head = server.join().unwrap();
+
+        let request_line = head.lines().next().unwrap();
+        assert!(
+            !request_line.contains(SECRET),
+            "key in URL: {}",
+            request_line
+        );
+        assert!(
+            !request_line.contains("key="),
+            "key in URL: {}",
+            request_line
+        );
+        assert!(
+            head.to_ascii_lowercase()
+                .contains(&format!("x-goog-api-key: {}", SECRET.to_ascii_lowercase())),
+            "key header missing: {}",
+            head
+        );
+        assert!(err.contains("403"), "unexpected error: {}", err);
+        assert!(!err.contains(SECRET), "key leaked into error: {}", err);
+    }
+
+    #[test]
+    fn redact_secrets_masks_key_and_key_query_values() {
+        let raw = format!(
+            "https://h/v1/m:gen?key={0}&alt=json: status 400; api_key={0} Key=other-token",
+            SECRET
+        );
+        let out = redact_secrets(&raw, SECRET);
+        assert!(!out.contains(SECRET), "{}", out);
+        assert!(!out.contains("other-token"), "{}", out);
+        assert!(out.contains("key=[REDACTED]&alt=json"), "{}", out);
+        assert!(out.contains("status 400"), "{}", out);
+
+        // Bare key anywhere, and an empty key changes nothing else.
+        assert_eq!(
+            redact_secrets("got sk-abc123 back", "sk-abc123"),
+            "got [REDACTED] back"
+        );
+        assert_eq!(redact_secrets("no secrets here", ""), "no secrets here");
+        assert_eq!(redact_secrets("trailing key=", ""), "trailing key=");
+    }
 }

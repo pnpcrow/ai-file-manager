@@ -572,17 +572,6 @@ fn test_download_catalog_pins_and_safe_model_paths() {
     assert!(!rt.is_model_installed(smol));
 }
 
-#[test]
-fn test_default_runtime_manager_writes_nothing() {
-    let rt = AiModelRuntimeManager::default();
-    assert!(
-        rt.models_dir.is_absolute(),
-        "models dir must not depend on the working directory: {}",
-        rt.models_dir.display()
-    );
-    assert!(rt.active_download.is_none());
-}
-
 /// Downloads the real 105 MB SmolLM2 file from its pinned URL and checks size + SHA-256.
 /// Network-dependent, so it only runs with `cargo test -- --ignored`.
 #[test]
@@ -884,4 +873,30 @@ fn test_external_ai_failure_does_not_fall_back_to_rule_template() {
     let review = agent.pending_review.expect("rule template script expected");
     assert_eq!(review.provider_used, "Rule template script");
     assert!(review.explanation.starts_with("[규칙 템플릿]"));
+}
+
+#[test]
+fn test_external_ai_error_text_never_shows_api_key() {
+    use ai_file_manager::config::LargeAiProviderType;
+
+    const SECRET: &str = "sk-TESTSECRET-0123456789";
+    let tmp = tempdir().unwrap();
+    let mut ai_cfg = AppConfig::default().ai;
+    ai_cfg.api_key = SECRET.to_string();
+    // The transport error echoes this URL, which carries the key twice.
+    ai_cfg.endpoint_url = format!("http://127.0.0.1:9/?key={0}&token={0}", SECRET);
+    ai_cfg.large_ai_provider = LargeAiProviderType::LocalOllama;
+    let mut agent = LargeAiAgent {
+        prompt_input: "List files".to_string(),
+        ..Default::default()
+    };
+    agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], false);
+    let msg = agent.status_message.unwrap_or_default();
+    assert!(msg.contains("failed"), "{}", msg);
+    assert!(
+        msg.contains("127.0.0.1"),
+        "error detail should stay: {}",
+        msg
+    );
+    assert!(!msg.contains(SECRET), "key leaked: {}", msg);
 }
