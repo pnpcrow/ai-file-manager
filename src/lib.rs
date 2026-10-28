@@ -2,6 +2,7 @@ pub mod ai_agent;
 pub mod ai_connection;
 pub mod ai_needle3;
 pub mod ai_runtime;
+pub mod ai_settings;
 pub mod app;
 pub mod config;
 pub mod fs_engine;
