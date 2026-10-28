@@ -1708,8 +1708,6 @@ impl AppConfig {
         cfg
     }
 
-    /// Why saving is blocked, if it is: the config could not be loaded and its backup
-    /// failed, so writing would overwrite the only copy of the user's settings.
     /// A warning about a safety backup left by an interrupted in-place save, if any.
     pub fn in_place_backup_notice(&self, is_ko: bool) -> Option<String> {
         let p = self.in_place_backup_left.as_ref()?.display();
@@ -1723,6 +1721,8 @@ impl AppConfig {
         })
     }
 
+    /// Why saving is blocked, if it is: the config could not be loaded and its backup
+    /// failed, so writing would overwrite the only copy of the user's settings.
     pub fn save_blocked_reason(&self) -> Option<String> {
         self.save_blocked_for.as_ref().map(|p| {
             format!(
