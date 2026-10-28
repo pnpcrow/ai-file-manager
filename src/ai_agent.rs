@@ -1185,6 +1185,7 @@ const SECRET_NAME_SUFFIXES: &[&str] = &[
     "id_token",
     "password",
     "passwd",
+    "pwd",
     "secret",
     "client_secret",
     "secret_key",
@@ -1206,8 +1207,26 @@ const SECRET_HEADER_NAMES: &[&str] = &[
 
 /// A bare `name: value` that is neither at the start of a line nor a known header name
 /// is masked only when the value is at least this long, so prose such as
-/// `unexpected token: '}'` stays readable.
+/// `unexpected token: '}'` stays readable. Password-like names are exempt (see
+/// [`is_password_name`]).
 const MIN_PROSE_SECRET_LEN: usize = 8;
+
+/// Last name parts whose values are masked at any length: a password can be short, and
+/// these words rarely precede ordinary text after a colon.
+const PASSWORD_NAME_SUFFIXES: &[&str] = &["password", "passwd", "pwd", "secret"];
+
+/// Whether `name` is password-like: `password`, `db_password`, `client_secret`, ...
+fn is_password_name(raw: &str) -> bool {
+    let name = percent_decode(raw)
+        .to_ascii_lowercase()
+        .replace(['-', '.'], "_");
+    PASSWORD_NAME_SUFFIXES.iter().any(|s| {
+        name == *s
+            || name
+                .strip_suffix(*s)
+                .is_some_and(|head| head.ends_with('_'))
+    })
+}
 
 /// Removes secrets from text that may be shown to the user:
 /// - every occurrence of `api_key` when it is at least [`MIN_REDACT_KEY_LEN`] chars,
@@ -1351,6 +1370,7 @@ fn redact_secret_params(text: &str) -> String {
 /// - Any other bare `name: value` is masked when it looks like a header: the name starts
 ///   its line, or is a known header name ([`SECRET_HEADER_NAMES`]). Elsewhere the value
 ///   must be at least [`MIN_PROSE_SECRET_LEN`] bytes, so `unexpected token: '}'` stays.
+///   Password-like names ([`is_password_name`]) are masked at any length.
 fn secret_value_span(text: &str, sep: usize) -> Option<(usize, usize)> {
     let b = text.as_bytes();
     let is_name_char = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'%');
@@ -1415,7 +1435,7 @@ fn secret_value_span(text: &str, sep: usize) -> Option<(usize, usize)> {
             .unwrap_or(text.len() - v);
         (v, v + len)
     };
-    if colon && quote.is_none() && stop - start < MIN_PROSE_SECRET_LEN {
+    if colon && quote.is_none() && stop - start < MIN_PROSE_SECRET_LEN && !is_password_name(name) {
         let line_start = text[..name_start].rfind('\n').map_or(0, |n| n + 1);
         let starts_line = text[line_start..name_start]
             .bytes()
@@ -1726,10 +1746,26 @@ mod tests {
             "unexpected token: '}'",
             "parse error: unexpected token: ; at 3:14",
             "expected token: \"EOF\" got ']'",
-            "wrong password: 3 tries left",
-            "invalid secret: abc",
+            "missing token: x",
         ] {
             assert_eq!(redact_secrets(prose, ""), prose);
+        }
+        // Password-like names are masked at any length, quoted or not, mid-line too.
+        for (raw, masked) in [
+            (
+                "login failed, password: hunter2",
+                "login failed, password: [REDACTED]",
+            ),
+            ("db password: 'x'", "db password: '[REDACTED]'"),
+            (
+                "got client_secret: \"ab\" back",
+                "got client_secret: \"[REDACTED]\" back",
+            ),
+            ("user pwd: 1", "user pwd: [REDACTED]"),
+            ("smtp passwd: p", "smtp passwd: [REDACTED]"),
+            ("secret: s", "secret: [REDACTED]"),
+        ] {
+            assert_eq!(redact_secrets(raw, ""), masked, "{}", raw);
         }
         assert_eq!(
             redact_secrets("error: token: sk-proj-abcdefgh", ""),
