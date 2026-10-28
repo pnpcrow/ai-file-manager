@@ -869,7 +869,8 @@ fn script_connection_config(base: &str, consent: bool) -> AiConfig {
     conn.timeout_secs = 5;
     ai.set_route(AiFeature::Script, FeatureRoute::External(id.clone()));
     if consent {
-        ai.grant_consent(&id, AiFeature::Script);
+        let host = ai.connection(&id).unwrap().host();
+        assert!(ai.grant_consent(&id, AiFeature::Script, &host));
     }
     ai
 }
@@ -987,17 +988,22 @@ fn test_nothing_is_sent_before_consent() {
     let (base, count) = counting_server(
         r#"{"choices":[{"message":{"role":"assistant","content":"```powershell\n# list\nGet-ChildItem\n```"}}]}"#,
     );
+    // A server on this computer is never asked about, so the test server is reached
+    // through 0.0.0.0: not a loopback address, so it counts as external, but Linux
+    // and macOS connect it to this computer.
+    let base = base.replace("127.0.0.1", "0.0.0.0");
     let mut ai_cfg = script_connection_config(&base, false);
     let mut agent = LargeAiAgent::default();
     agent.prompt_input = "List files".to_string();
     agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], true);
     let ask = agent.pending_consent.clone().expect("consent asked first");
+    assert_eq!(ask.host, "0.0.0.0");
     assert!(!agent.is_busy());
     std::thread::sleep(std::time::Duration::from_millis(200));
     assert_eq!(count.load(Ordering::SeqCst), 0, "sent before consent");
 
     // After agreeing, the script comes from the server and goes to review.
-    ai_cfg.grant_consent(&ask.connection_id, ask.feature);
+    assert!(ai_cfg.grant_consent(&ask.connection_id, ask.feature, &ask.host));
     agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], true);
     agent.wait(&ai_cfg, true, std::time::Duration::from_secs(20));
     assert_eq!(count.load(Ordering::SeqCst), 1);
@@ -1014,6 +1020,95 @@ fn test_nothing_is_sent_before_consent() {
     agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], true);
     assert!(agent.pending_consent.is_some());
     assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn test_a_changed_address_asks_for_consent_again() {
+    use ai_file_manager::ai_connection::AiFeature;
+
+    let tmp = tempdir().unwrap();
+    // Nothing is sent in this test: every request stops at the consent question.
+    let mut ai_cfg = script_connection_config("https://llm.example.invalid/v1", false);
+    let mut agent = LargeAiAgent::default();
+    agent.prompt_input = "List files".to_string();
+    agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], false);
+    let ask = agent.pending_consent.clone().expect("external: asked");
+    assert_eq!(ask.host, "llm.example.invalid");
+
+    // The address changes while the question is open: agreeing to it records nothing.
+    let id = ask.connection_id.clone();
+    ai_cfg.connection_mut(&id).unwrap().base_url = "https://other.example.invalid/v1".into();
+    assert!(!ai_cfg.grant_consent(&id, AiFeature::Script, &ask.host));
+    agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], false);
+    let ask = agent
+        .pending_consent
+        .clone()
+        .expect("asked for the new host");
+    assert_eq!(ask.host, "other.example.invalid");
+    assert!(!agent.is_busy());
+
+    // Agreed for the new host, then moved again: asked again.
+    assert!(ai_cfg.grant_consent(&id, AiFeature::Script, &ask.host));
+    ai_cfg.connection_mut(&id).unwrap().base_url = "https://third.example.invalid/v1".into();
+    agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], false);
+    assert_eq!(
+        agent.pending_consent.as_ref().map(|a| a.host.as_str()),
+        Some("third.example.invalid")
+    );
+    assert!(!agent.is_busy());
+}
+
+#[test]
+fn test_a_server_on_this_computer_is_used_without_a_consent_question() {
+    use std::sync::atomic::Ordering;
+
+    let tmp = tempdir().unwrap();
+    let (base, count) = counting_server(
+        r#"{"choices":[{"message":{"role":"assistant","content":"Get-ChildItem"}}]}"#,
+    );
+    let ai_cfg = script_connection_config(&base, false);
+    let mut agent = LargeAiAgent::default();
+    agent.prompt_input = "List files".to_string();
+    agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], false);
+    assert!(agent.pending_consent.is_none());
+    agent.wait(&ai_cfg, false, std::time::Duration::from_secs(20));
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert!(agent.pending_review.is_some());
+}
+
+#[test]
+fn test_only_the_first_connection_takes_over_scripts() {
+    use ai_file_manager::ai_connection::AiFeature;
+    use ai_file_manager::ai_settings::add_connection;
+    use ai_file_manager::config::{ConnectionPreset, FeatureRoute};
+
+    let mut app = AppConfig::default();
+    assert_eq!(app.ai.routes.script, FeatureRoute::Off);
+    let notice = add_connection(&mut app, ConnectionPreset::Ollama, false).expect("notice");
+    let cfg = &app.ai;
+    let first = cfg.connections[0].id.clone();
+    assert_eq!(cfg.routes.script, FeatureRoute::External(first.clone()));
+    assert!(notice.contains(&cfg.connections[0].name), "{}", notice);
+    let ko = {
+        let mut c = AppConfig::default();
+        add_connection(&mut c, ConnectionPreset::Ollama, true).unwrap()
+    };
+    assert!(ko.contains("스크립트"), "{}", ko);
+
+    // A second connection changes nothing and says nothing.
+    assert_eq!(
+        add_connection(&mut app, ConnectionPreset::OpenAi, false),
+        None
+    );
+    assert_eq!(app.ai.routes.script, FeatureRoute::External(first));
+
+    // Scripts were turned off on purpose while a connection exists: left off.
+    app.ai.set_route(AiFeature::Script, FeatureRoute::Off);
+    assert_eq!(
+        add_connection(&mut app, ConnectionPreset::LmStudio, false),
+        None
+    );
+    assert_eq!(app.ai.routes.script, FeatureRoute::Off);
 }
 
 #[test]

@@ -84,6 +84,9 @@ pub struct AgentExecutionRecord {
 pub struct ConsentRequest {
     pub connection_id: String,
     pub feature: AiFeature,
+    /// The host the user is asked about. If the address changes before they answer,
+    /// the answer is not recorded and they are asked again.
+    pub host: String,
 }
 
 /// What a script request sends, shown before the user agrees.
@@ -276,13 +279,14 @@ impl LargeAiAgent {
             );
             return;
         };
-        let consented = ai_cfg
-            .connection(&id)
-            .is_some_and(|c| c.has_consent(AiFeature::Script));
-        if !consented {
+        // A server on this computer needs no consent; an external one needs it for its
+        // current host.
+        let conn = ai_cfg.connection(&id);
+        if !conn.is_some_and(|c| c.has_consent(AiFeature::Script)) {
             self.pending_consent = Some(ConsentRequest {
                 connection_id: id,
                 feature: AiFeature::Script,
+                host: conn.map(|c| c.host()).unwrap_or_default(),
             });
             self.status_message = Some(if is_ko {
                 "보내기 전에 아래 내용을 확인하고 동의해 주세요.".to_string()
@@ -708,8 +712,11 @@ impl LargeAiAgent {
             }
             match answer {
                 Some(true) => {
-                    ai_cfg.grant_consent(&req.connection_id, req.feature);
-                    self.save_requested = true;
+                    // Recorded only for the host that was shown; if the address changed
+                    // meanwhile, the request below asks again.
+                    if ai_cfg.grant_consent(&req.connection_id, req.feature, &req.host) {
+                        self.save_requested = true;
+                    }
                     self.pending_consent = None;
                     generate = true;
                 }

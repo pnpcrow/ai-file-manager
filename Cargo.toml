@@ -23,6 +23,8 @@ zip = { version = "2.2", default-features = false, features = ["deflate"] }
 walkdir = "2.5"
 regex = "1.11"
 ureq = { version = "2.10", features = ["json"] }
+# The URL parser ureq uses, so the host the app checks is the host ureq connects to.
+url = "2.5"
 dirs = "5.0"
 lopdf = "0.34"
 encoding_rs = "0.8"

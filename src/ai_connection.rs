@@ -116,47 +116,54 @@ impl AiFeature {
 ///
 /// The base is used as the API root: a trailing `/` and a pasted `/chat/completions`
 /// are cut off. A bare host (`http://localhost:11434`) gets `/v1`. Other paths are kept
-/// as they are, so `…/v1beta/openai/` (Gemini) and `…/api` (a proxy) work.
+/// as they are, so `…/v1beta/openai/` (Gemini) and `…/api` (a proxy) work. Whether the
+/// base has a path is decided by [`url::Url`], the parser `ureq` uses.
 pub fn endpoint_url(base: &str, path: &str) -> String {
     let base = base.trim().trim_end_matches('/');
     let base = base
         .strip_suffix("/chat/completions")
         .unwrap_or(base)
         .trim_end_matches('/');
-    let after_scheme = base.split_once("://").map_or(base, |(_, rest)| rest);
-    if after_scheme.contains('/') {
-        format!("{}/{}", base, path)
-    } else {
+    let bare_host =
+        url::Url::parse(base).is_ok_and(|u| matches!(u.path(), "" | "/") && u.query().is_none());
+    if bare_host {
         format!("{}/v1/{}", base, path)
-    }
-}
-
-/// The host of a base URL, without port, brackets or user info.
-pub fn url_host(base: &str) -> String {
-    let rest = base
-        .trim()
-        .split_once("://")
-        .map_or(base.trim(), |(_, r)| r);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = if let Some(v6) = authority.strip_prefix('[') {
-        v6.split(']').next().unwrap_or("")
     } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    host.to_ascii_lowercase()
+        format!("{}/{}", base, path)
+    }
 }
 
-/// Whether the server is on this computer (`localhost`, `127.x.x.x`, `::1`). Any other
-/// address, a LAN one such as `192.168.x.x` included, counts as external.
-pub fn is_loopback(base: &str) -> bool {
-    let host = url_host(base);
-    if host == "localhost" || host.ends_with(".localhost") {
-        return true;
+/// The host a base URL connects to, as [`url::Url`] (the parser `ureq` uses) reads it:
+/// lower case, without port, brackets or user info. Empty when the URL does not parse
+/// or has no host, so tricks such as `http://evil.com\@localhost/` give the host the
+/// request really goes to (`evil.com`).
+pub fn url_host(base: &str) -> String {
+    match url::Url::parse(base.trim())
+        .ok()
+        .and_then(|u| u.host().map(|h| h.to_owned()))
+    {
+        Some(url::Host::Domain(d)) => d.to_ascii_lowercase(),
+        Some(url::Host::Ipv4(ip)) => ip.to_string(),
+        Some(url::Host::Ipv6(ip)) => ip.to_string(),
+        None => String::new(),
     }
-    match host.parse::<std::net::IpAddr>() {
-        Ok(ip) => ip.is_loopback(),
-        Err(_) => false,
+}
+
+/// Whether the server is on this computer: exactly `localhost`, or a loopback address
+/// (`127.x.x.x`, `::1`). Anything else counts as external: a LAN address such as
+/// `192.168.x.x`, a `*.localhost` name (the system resolver may send it elsewhere) and
+/// a URL that does not parse.
+pub fn is_loopback(base: &str) -> bool {
+    let Some(host) = url::Url::parse(base.trim())
+        .ok()
+        .and_then(|u| u.host().map(|h| h.to_owned()))
+    else {
+        return false;
+    };
+    match host {
+        url::Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
     }
 }
 
@@ -312,6 +319,8 @@ pub struct ConnectionTarget {
     pub thinking_off: ThinkingOff,
     /// `None`: the field is left out (Anthropic rejects most values).
     pub temperature: Option<f32>,
+    /// `max_tokens` sent when the request does not set one (Anthropic needs it).
+    pub max_tokens: Option<u32>,
     pub caps: Capabilities,
 }
 
@@ -442,7 +451,7 @@ impl OpenAiCompatClient {
         if let Some(t) = self.target.temperature {
             body["temperature"] = serde_json::json!(t);
         }
-        if let Some(n) = req.max_tokens {
+        if let Some(n) = req.max_tokens.or(self.target.max_tokens) {
             body["max_tokens"] = serde_json::json!(n);
         }
         match self.target.thinking_off {
@@ -633,6 +642,9 @@ impl ConnectionHealth {
 pub enum StepOutcome {
     Ok(String),
     Unsupported(String),
+    /// The server answered 400 or another 4xx: the request was refused, which does not
+    /// show the feature is missing (a wrong model name gives the same answer).
+    Rejected(String),
     Failed(String),
     Skipped,
 }
@@ -670,6 +682,9 @@ pub struct TestReport {
     pub steps: Vec<(TestStep, StepOutcome)>,
     pub caps: Capabilities,
     pub models: Vec<String>,
+    /// The model the steps used: the connection's, or the first listed one when the
+    /// connection has none.
+    pub model_used: String,
     /// The key was refused: fix it before anything else.
     pub auth_failed: bool,
 }
@@ -677,13 +692,12 @@ pub struct TestReport {
 /// A 1×1 PNG for the image step.
 pub const TEST_PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
-fn outcome<T>(r: &Result<T, AiError>, ok: impl FnOnce(&T) -> String) -> StepOutcome {
+fn outcome<T>(r: &Result<T, AiError>, is_ko: bool, ok: impl FnOnce(&T) -> String) -> StepOutcome {
     match r {
         Ok(v) => StepOutcome::Ok(ok(v)),
-        Err(e @ (AiError::Unsupported { .. } | AiError::Rejected { .. })) => {
-            StepOutcome::Unsupported(e.to_string())
-        }
-        Err(e) => StepOutcome::Failed(e.to_string()),
+        Err(e @ AiError::Unsupported { .. }) => StepOutcome::Unsupported(e.message(is_ko)),
+        Err(e @ AiError::Rejected { .. }) => StepOutcome::Rejected(e.message(is_ko)),
+        Err(e) => StepOutcome::Failed(e.message(is_ko)),
     }
 }
 
@@ -691,7 +705,14 @@ fn outcome<T>(r: &Result<T, AiError>, ok: impl FnOnce(&T) -> String) -> StepOutc
 /// `/systemone` call. Each answer sets one flag in the returned capabilities, so the
 /// user does not have to know what the server supports. A refused key (401/403) or an
 /// unreachable server stops the test after the first step.
-pub fn test_connection(client: &OpenAiCompatClient) -> TestReport {
+///
+/// Only a fixed sample (a test sentence and a 1×1 image) is sent, never user data, and
+/// only when the user presses the test button; it is not recorded as consent.
+///
+/// A connection without a model uses the first model of the list for every step. A
+/// refused chat (400) leaves the chat flag as it was: it more often means a wrong model
+/// or parameter than a server without chat.
+pub fn test_connection(client: &OpenAiCompatClient, is_ko: bool) -> TestReport {
     let mut steps = Vec::new();
     let mut caps = Capabilities {
         embedding_dim: None,
@@ -707,13 +728,32 @@ pub fn test_connection(client: &OpenAiCompatClient) -> TestReport {
     steps.push((
         TestStep::Models,
         match &models {
-            Err(AiError::Unsupported { .. }) => {
-                StepOutcome::Unsupported("no model list; the other steps still run".to_string())
-            }
-            r => outcome(r, |m| format!("{} model(s)", m.len())),
+            Err(AiError::Unsupported { .. }) => StepOutcome::Unsupported(
+                if is_ko {
+                    "모델 목록 없음. 나머지 단계는 계속합니다"
+                } else {
+                    "no model list; the other steps still run"
+                }
+                .to_string(),
+            ),
+            r => outcome(r, is_ko, |m| {
+                if is_ko {
+                    format!("모델 {}개", m.len())
+                } else {
+                    format!("{} model(s)", m.len())
+                }
+            }),
         },
     ));
-    let models = models.unwrap_or_default();
+    let models: Vec<String> = models
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    let mut model_used = client.target.model.trim().to_string();
+    if model_used.is_empty() {
+        model_used = models.first().cloned().unwrap_or_default();
+    }
     if stop {
         for step in [
             TestStep::Chat,
@@ -727,9 +767,21 @@ pub fn test_connection(client: &OpenAiCompatClient) -> TestReport {
             steps,
             caps: client.target.caps.clone(),
             models: Vec::new(),
+            model_used,
             auth_failed,
         };
     }
+    let picked;
+    let client = if model_used != client.target.model {
+        picked = OpenAiCompatClient::new(ConnectionTarget {
+            model: model_used.clone(),
+            ..client.target.clone()
+        });
+        &picked
+    } else {
+        client
+    };
+    let ok_text = || "OK".to_string();
 
     let chat = client.chat(&ChatRequest {
         system: "You are a connection test.".to_string(),
@@ -737,10 +789,14 @@ pub fn test_connection(client: &OpenAiCompatClient) -> TestReport {
         image_data_url: None,
         max_tokens: Some(16),
     });
-    caps.chat = chat.is_ok();
+    match &chat {
+        Ok(_) => caps.chat = true,
+        Err(AiError::Rejected { .. }) => {}
+        Err(_) => caps.chat = false,
+    }
     // Servers without a model list may refuse the key only here.
     auth_failed |= matches!(chat, Err(AiError::Auth { .. }));
-    steps.push((TestStep::Chat, outcome(&chat, |_| "OK".to_string())));
+    steps.push((TestStep::Chat, outcome(&chat, is_ko, |_| ok_text())));
 
     let vision = client.chat(&ChatRequest {
         system: "You are a connection test.".to_string(),
@@ -749,7 +805,7 @@ pub fn test_connection(client: &OpenAiCompatClient) -> TestReport {
         max_tokens: Some(16),
     });
     caps.vision = vision.is_ok();
-    steps.push((TestStep::Vision, outcome(&vision, |_| "OK".to_string())));
+    steps.push((TestStep::Vision, outcome(&vision, is_ko, |_| ok_text())));
 
     let embed = client.embeddings(&["connection test".to_string()]);
     let dim = embed
@@ -763,8 +819,16 @@ pub fn test_connection(client: &OpenAiCompatClient) -> TestReport {
     steps.push((
         TestStep::Embeddings,
         match (&embed, dim) {
-            (Ok(_), None) => StepOutcome::Unsupported("empty vector".to_string()),
-            _ => outcome(&embed, |_| format!("{} dimensions", dim.unwrap_or(0))),
+            (Ok(_), None) => {
+                StepOutcome::Unsupported(if is_ko { "빈 벡터" } else { "empty vector" }.to_string())
+            }
+            _ => outcome(&embed, is_ko, |_| {
+                if is_ko {
+                    format!("{}차원", dim.unwrap_or(0))
+                } else {
+                    format!("{} dimensions", dim.unwrap_or(0))
+                }
+            }),
         },
     ));
 
@@ -776,17 +840,23 @@ pub fn test_connection(client: &OpenAiCompatClient) -> TestReport {
     steps.push((
         TestStep::SystemOne,
         match &decide {
-            Ok(v) if v.get("answers").is_none() => {
-                StepOutcome::Unsupported("no answers in the reply".to_string())
-            }
-            r => outcome(r, |_| "OK".to_string()),
+            Ok(v) if v.get("answers").is_none() => StepOutcome::Unsupported(
+                if is_ko {
+                    "응답에 answers가 없음"
+                } else {
+                    "no answers in the reply"
+                }
+                .to_string(),
+            ),
+            r => outcome(r, is_ko, |_| ok_text()),
         },
     ));
 
     TestReport {
         steps,
         caps,
-        models: models.into_iter().map(|m| m.id).collect(),
+        models,
+        model_used,
         auth_failed,
     }
 }
@@ -794,6 +864,10 @@ pub fn test_connection(client: &OpenAiCompatClient) -> TestReport {
 /// Turns off the flag a real call just showed to be unsupported (404/405/501, or a
 /// refused image). Returns whether something changed, so the caller can tell the user
 /// and save.
+///
+/// No callers yet: only script generation goes through connections in this release,
+/// and a failed chat is shown, not turned off. It is wired in by the classify and
+/// image PRs (plan 3.7.3).
 pub fn turn_off_unsupported(caps: &mut Capabilities, feature: AiFeature, err: &AiError) -> bool {
     let unsupported = matches!(
         (feature, err),

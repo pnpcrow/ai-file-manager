@@ -2972,6 +2972,9 @@ impl eframe::App for AiCommanderApp {
         }
         self.ai_settings
             .render(ctx, &mut self.config, &self.large_ai.health, is_ko);
+        if let Some(notice) = self.ai_settings.notice.take() {
+            self.status_text = notice;
+        }
 
         // Central Commander Panes
         egui::CentralPanel::default().show(ctx, |ui| {

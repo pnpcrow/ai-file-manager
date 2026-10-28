@@ -130,10 +130,15 @@ fn legacy_provider_configs_migrate_per_table() {
         );
         assert_eq!(c.model, "m-1");
         assert!(!c.has_api_key);
-        // Scripts already went there, so that is not asked again; nothing else is.
+        // No consent is carried over: an external server is asked on the first
+        // request, a server on this computer is never asked.
+        assert!(c.consent.is_empty(), "{}", provider);
         assert_eq!(
-            c.consent,
-            vec![ai_file_manager::ai_connection::AiFeature::Script]
+            c.has_consent(ai_file_manager::ai_connection::AiFeature::Script),
+            !c.is_external(),
+            "{} {}",
+            provider,
+            endpoint
         );
         assert_eq!(c.caps, preset.default_caps(), "{}", provider);
         assert_eq!(c.thinking_off, preset.default_thinking_off());
@@ -532,16 +537,22 @@ fn leftover_key_of_a_rule_template_config_is_parked_in_the_key_store() {
     assert!(!fs::read_to_string(&path).unwrap().contains(KEY));
     assert!(cfg.ai.legacy_key_parked);
 
-    // Picking a provider later reuses the parked key.
-    let id = cfg.ai.add_connection(ConnectionPreset::OpenAi);
-    assert_eq!(
-        id, LEGACY_CONNECTION_ID,
-        "the first connection takes the parked key"
-    );
-    cfg.ai.routes.script = FeatureRoute::External(id);
+    // Its provider is unknown, so a new connection never takes it silently: the user
+    // is asked, and only a yes moves it.
+    let id = cfg.ai.add_connection(ConnectionPreset::Custom);
+    assert_ne!(id, LEGACY_CONNECTION_ID);
+    assert_eq!(cfg.ai.parked_key_offer.as_deref(), Some(id.as_str()));
+    assert_eq!(cfg.ai.key(&id).expose(), "", "attached without asking");
+    cfg.ai.routes.script = FeatureRoute::External(id.clone());
+    assert!(cfg.adopt_parked_key(&id));
     cfg.save_with_key_store(&path).unwrap();
+    assert_eq!(
+        store.peek(LEGACY_CONNECTION_ID),
+        None,
+        "parked entry deleted"
+    );
     let next = load(&path, &store);
-    assert_eq!(next.ai.connections[0].id, LEGACY_CONNECTION_ID);
+    assert_eq!(next.ai.connections[0].id, id);
     assert!(next.ai.connections[0].has_api_key);
     assert_eq!(next.ai.script_key().expose(), KEY);
     assert!(!next.ai.legacy_key_parked);
@@ -741,4 +752,218 @@ fn a_removed_connection_whose_key_could_not_be_deleted_is_cleaned_up_later() {
     load_in(&path, &store, &data);
     assert_eq!(store.peek(LEGACY_CONNECTION_ID), None);
     assert!(!cfg.pending_deletes_path().unwrap().exists());
+}
+
+#[test]
+fn consent_is_bound_to_the_host_and_asked_again_when_it_changes() {
+    use ai_file_manager::ai_connection::AiFeature;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let store = Arc::new(MemoryKeyStore::new());
+    let mut cfg = AppConfig::default();
+    let id = cfg.ai.add_connection(ConnectionPreset::Custom);
+    cfg.ai.connection_mut(&id).unwrap().base_url = "https://llm.example.com/v1".into();
+    assert!(!cfg
+        .ai
+        .connection(&id)
+        .unwrap()
+        .has_consent(AiFeature::Script));
+    assert!(
+        !cfg.ai
+            .grant_consent(&id, AiFeature::Script, "other.example.com"),
+        "an answer for another host is not recorded"
+    );
+    assert!(cfg
+        .ai
+        .grant_consent(&id, AiFeature::Script, "llm.example.com"));
+    let c = cfg.ai.connection(&id).unwrap();
+    assert!(c.has_consent(AiFeature::Script));
+    assert!(!c.has_consent(AiFeature::Vision), "per feature");
+
+    // Saved and loaded with its host.
+    cfg.save_to(&path).unwrap();
+    let mut cfg = load(&path, &store);
+    assert!(cfg
+        .ai
+        .connection(&id)
+        .unwrap()
+        .has_consent(AiFeature::Script));
+
+    // Another host: asked again. The same host on another port or path keeps it.
+    let c = cfg.ai.connection_mut(&id).unwrap();
+    c.base_url = "https://evil.example.net/v1".into();
+    assert!(!c.has_consent(AiFeature::Script));
+    c.base_url = "http://localhost:8080/v1".into();
+    assert!(c.has_consent(AiFeature::Script), "this PC needs none");
+    c.base_url = "http://evil.com\\@localhost:8080/v1".into();
+    assert!(!c.has_consent(AiFeature::Script), "parsed as ureq does");
+    c.base_url = "https://LLM.example.com:8443/api".into();
+    assert!(c.has_consent(AiFeature::Script));
+}
+
+#[test]
+fn a_migrated_connection_asks_once_when_it_is_or_becomes_external() {
+    use ai_file_manager::ai_connection::AiFeature;
+    let dir = tempdir().unwrap();
+    let path = write_v0(&dir, "LocalOllama", "http://localhost:11434", "m", "");
+    let mut cfg = load(&path, &Arc::new(MemoryKeyStore::new()));
+    let c = cfg.ai.connection_mut(LEGACY_CONNECTION_ID).unwrap();
+    assert!(c.has_consent(AiFeature::Script), "local: not asked");
+    c.base_url = "https://ollama.example.com/v1".into();
+    assert!(!c.has_consent(AiFeature::Script), "now external: asked");
+
+    let dir = tempdir().unwrap();
+    let path = write_v0(&dir, "OpenAiApi", "https://api.openai.com/v1", "g", "");
+    let cfg = load(&path, &Arc::new(MemoryKeyStore::new()));
+    assert!(!cfg
+        .ai
+        .connection(LEGACY_CONNECTION_ID)
+        .unwrap()
+        .has_consent(AiFeature::Script));
+}
+
+#[test]
+fn consent_entries_this_version_cannot_read_are_dropped_not_fatal() {
+    use ai_file_manager::ai_connection::AiFeature;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let mut cfg = AppConfig::default();
+    let id = cfg.ai.add_connection(ConnectionPreset::OpenAi);
+    cfg.language = ai_file_manager::config::Language::English;
+    let mut json = serde_json::to_value(&cfg).unwrap();
+    let conn = json["ai"]["connections"][0].as_object_mut().unwrap();
+    conn.insert("consent".into(), serde_json::json!(["Script", {"x": 1}]));
+    fs::write(&path, json.to_string()).unwrap();
+    let cfg = load(&path, &Arc::new(MemoryKeyStore::new()));
+    assert_eq!(cfg.language, ai_file_manager::config::Language::English);
+    let c = cfg.ai.connection(&id).unwrap();
+    assert!(c.consent.is_empty());
+    assert!(!c.has_consent(AiFeature::Script));
+}
+
+/// A version 1 config whose migrated connection points at `base`, with the old
+/// plaintext key still in the file (the store failed when it was first moved).
+fn write_v1_with_key_in_file(dir: &TempDir, base: &str) -> PathBuf {
+    let path = dir.path().join("config.json");
+    let mut cfg = AppConfig::default();
+    cfg.ai
+        .connections
+        .push(ai_file_manager::config::ConnectionProfile {
+            base_url: base.to_string(),
+            ..ai_file_manager::config::ConnectionProfile::from_preset(
+                LEGACY_CONNECTION_ID.to_string(),
+                ConnectionPreset::OpenAi,
+            )
+        });
+    cfg.ai.routes.script = FeatureRoute::External(LEGACY_CONNECTION_ID.into());
+    cfg.ai.legacy_key_host = Some("api.openai.com".into());
+    cfg.ai.legacy_key_in_file = Some(KEY.into());
+    fs::write(&path, serde_json::to_string(&cfg).unwrap()).unwrap();
+    path
+}
+
+#[test]
+fn the_old_key_goes_only_to_the_migrated_connection_of_the_same_provider() {
+    // Same host as the old provider: moved to the key store for it.
+    let dir = tempdir().unwrap();
+    let path = write_v1_with_key_in_file(&dir, "https://api.openai.com/v1");
+    let store = Arc::new(MemoryKeyStore::new());
+    let cfg = load(&path, &store);
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID).as_deref(), Some(KEY));
+    assert_eq!(cfg.ai.key(LEGACY_CONNECTION_ID).expose(), KEY);
+    assert!(!fs::read_to_string(&path).unwrap().contains(KEY));
+
+    // The connection now points elsewhere: the key is given to nothing and stays in
+    // the file, with a notice.
+    let dir = tempdir().unwrap();
+    let path = write_v1_with_key_in_file(&dir, "https://proxy.example.com/v1");
+    let store = Arc::new(MemoryKeyStore::new());
+    let cfg = load(&path, &store);
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID), None);
+    assert_eq!(cfg.ai.key(LEGACY_CONNECTION_ID).expose(), "");
+    assert!(cfg.ai.legacy_key_in_file.is_some());
+    assert!(cfg.ai.key_notice(false).unwrap().contains("old settings"));
+}
+
+#[test]
+fn a_declined_parked_key_is_not_attached() {
+    let dir = tempdir().unwrap();
+    let path = write_v0(&dir, "BuiltInSmartSynthesizer", "", "m", KEY);
+    let store = Arc::new(MemoryKeyStore::new());
+    let mut cfg = load(&path, &store);
+    let id = cfg.ai.add_connection(ConnectionPreset::Custom);
+    assert!(cfg.ai.parked_key_offer.is_some());
+    cfg.ai.decline_parked_key();
+    let second = cfg.ai.add_connection(ConnectionPreset::Custom);
+    assert!(
+        cfg.ai.parked_key_offer.is_none(),
+        "not asked again this run"
+    );
+    cfg.save_with_key_store(&path).unwrap();
+    let next = load(&path, &store);
+    assert_eq!(next.ai.key(&id).expose(), "");
+    assert_eq!(next.ai.key(&second).expose(), "");
+    assert!(next.ai.legacy_key_parked, "still parked");
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID).as_deref(), Some(KEY));
+}
+
+#[test]
+fn a_damaged_pending_delete_list_is_set_aside_with_a_notice() {
+    let dir = tempdir().unwrap();
+    let data = dir.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let path = write_v0(&dir, "OpenAiApi", "https://api.openai.com/v1", "gpt-x", "");
+    fs::write(data.join("pending-key-deletes.json"), b"{not json").unwrap();
+    let store = Arc::new(MemoryKeyStore::new());
+    let cfg = load_in(&path, &store, &data);
+    let aside = data.join("pending-key-deletes.json.corrupt");
+    assert_eq!(fs::read(&aside).unwrap(), b"{not json");
+    assert!(!data.join("pending-key-deletes.json").exists());
+    assert!(cfg.startup_notice(false).unwrap().contains("set aside"));
+    assert!(cfg.startup_notice(true).unwrap().contains("손상"));
+
+    // A second damaged file does not overwrite the first one set aside.
+    fs::write(data.join("pending-key-deletes.json"), b"[1,2").unwrap();
+    load_in(&path, &store, &data);
+    assert_eq!(fs::read(&aside).unwrap(), b"{not json");
+    let kept = fs::read_dir(&data)
+        .unwrap()
+        .filter(|e| {
+            let name = e.as_ref().unwrap().file_name();
+            name.to_string_lossy().ends_with(".corrupt")
+        })
+        .count();
+    assert_eq!(kept, 2);
+}
+
+#[test]
+fn two_running_copies_keep_each_others_pending_deletes() {
+    let dir = tempdir().unwrap();
+    let data = dir.path().join("data");
+    let path = dir.path().join("config.json");
+    let store = Arc::new(MemoryKeyStore::new());
+    let mut cfg = AppConfig::default();
+    let a = cfg.ai.add_connection(ConnectionPreset::OpenAi);
+    let b = cfg.ai.add_connection(ConnectionPreset::Anthropic);
+    cfg.save_to(&path).unwrap();
+    store.set(&a, &"sk-a-0123456789".into()).unwrap();
+    store.set(&b, &"sk-b-0123456789".into()).unwrap();
+
+    // Both copies loaded the same settings; each removes a different connection
+    // while deletes fail.
+    let mut first = load_in(&path, &store, &data);
+    let mut second = load_in(&path, &store, &data);
+    store.set_failing_deletes(true);
+    assert!(first.remove_connection(&a).is_err());
+    assert!(second.remove_connection(&b).is_err());
+    let list = fs::read_to_string(first.pending_deletes_path().unwrap()).unwrap();
+    let ids: Vec<String> = serde_json::from_str(&list).unwrap();
+    assert!(ids.contains(&a) && ids.contains(&b), "{:?}", ids);
+
+    // Once deletes work, both keys go.
+    store.set_failing_deletes(false);
+    load_in(&path, &store, &data);
+    assert_eq!(store.peek(&a), None);
+    assert_eq!(store.peek(&b), None);
+    assert!(!first.pending_deletes_path().unwrap().exists());
 }

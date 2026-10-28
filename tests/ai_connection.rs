@@ -107,6 +107,7 @@ fn target(base: &str, key: &str) -> ConnectionTarget {
         timeout: Duration::from_secs(5),
         thinking_off: ThinkingOff::None,
         temperature: Some(0.2),
+        max_tokens: None,
         caps: Capabilities::default(),
     }
 }
@@ -159,7 +160,8 @@ fn loopback_servers_are_not_external() {
         "http://localhost:11434/v1",
         "http://127.0.0.1:9931/v1",
         "http://[::1]:8080/v1",
-        "http://llm.localhost/v1",
+        "http://127.1:8080/v1",
+        "HTTP://LocalHost:11434/v1",
     ] {
         assert!(is_loopback(base), "{}", base);
     }
@@ -167,6 +169,12 @@ fn loopback_servers_are_not_external() {
         "http://192.168.0.10:11434/v1",
         "https://api.openai.com/v1",
         "http://localhost.example.com/v1",
+        // The system resolver may send these anywhere.
+        "http://llm.localhost/v1",
+        "http://localhost.localhost/v1",
+        // ureq connects to evil.com here (`\` ends the authority), not localhost.
+        "http://evil.com\\@localhost:11434/v1",
+        "localhost:11434/v1",
         "",
     ] {
         assert!(!is_loopback(base), "{}", base);
@@ -251,6 +259,12 @@ fn presets_fill_their_defaults_and_anthropic_sends_no_temperature() {
     assert_eq!(o.base_url, "http://localhost:11434/v1");
     assert!(o.caps.embeddings && !o.is_external());
     assert!(o.consent.is_empty(), "a new connection has no consent");
+    assert!(o.has_consent(AiFeature::Script), "none needed on this PC");
+    assert!(!cfg
+        .ai
+        .connection(&anthropic)
+        .unwrap()
+        .has_consent(AiFeature::Script));
     assert_ne!(ollama, second);
     assert_ne!(
         cfg.ai.connection(&second).unwrap().name,
@@ -429,7 +443,7 @@ fn a_connection_test_sets_the_flags_the_server_supports() {
         "/v1/embeddings" => ok(r#"{"data":[{"embedding":[0.1,0.2,0.3]}]}"#),
         _ => Some(("501 Not Implemented", Vec::new(), String::new())),
     });
-    let report = test_connection(&OpenAiCompatClient::new(target(&base, "")));
+    let report = test_connection(&OpenAiCompatClient::new(target(&base, "")), false);
     assert!(report.caps.tested);
     assert!(report.caps.chat && report.caps.vision && report.caps.embeddings);
     assert!(!report.caps.systemone);
@@ -459,7 +473,7 @@ fn a_connection_test_turns_off_what_fails_and_stops_on_a_bad_key() {
     let mut t = target(&base, "");
     t.caps.vision = true;
     t.caps.embeddings = true;
-    let report = test_connection(&OpenAiCompatClient::new(t));
+    let report = test_connection(&OpenAiCompatClient::new(t), false);
     // The chat step answers for the image too here (a server ignoring images).
     assert!(report.caps.chat && report.caps.systemone);
     assert!(!report.caps.embeddings, "404 turns embeddings off");
@@ -467,7 +481,7 @@ fn a_connection_test_turns_off_what_fails_and_stops_on_a_bad_key() {
     assert!(report.models.is_empty());
 
     let (base, seen) = fake_server(|_, _| Some(("401 Unauthorized", Vec::new(), String::new())));
-    let report = test_connection(&OpenAiCompatClient::new(target(&base, KEY)));
+    let report = test_connection(&OpenAiCompatClient::new(target(&base, KEY)), false);
     assert!(report.auth_failed);
     assert_eq!(seen.lock().unwrap().len(), 1, "stops after the first step");
     assert!(report.steps[1..]
@@ -524,4 +538,114 @@ fn features_need_the_matching_capability() {
     caps.systemone = true;
     assert!(AiFeature::Classify.supported_by(&caps, true).is_ok());
     assert!(AiFeature::Script.supported_by(&caps, true).is_err());
+}
+
+#[test]
+fn the_host_checked_is_the_host_ureq_connects_to() {
+    use ai_file_manager::ai_connection::url_host;
+    assert_eq!(url_host("http://evil.com\\@localhost:11434/v1"), "evil.com");
+    assert_eq!(url_host("http://user:pw@LOCALHOST:1/v1"), "localhost");
+    assert_eq!(url_host("http://[::1]:8080/v1"), "::1");
+    assert_eq!(url_host("not a url"), "");
+
+    // The request really goes to the host before the `\`: a fake server there gets it.
+    let (base, seen) = fake_server(|_, _| chat_ok());
+    let authority = base
+        .trim_start_matches("http://")
+        .trim_end_matches("/v1")
+        .to_string();
+    let tricky = format!("http://{}\\@localhost:9/v1", authority);
+    assert_eq!(url_host(&tricky), "127.0.0.1");
+    assert!(OpenAiCompatClient::new(target(&tricky, ""))
+        .chat(&hello())
+        .is_ok());
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_connection_test_without_a_model_uses_the_first_listed_one() {
+    let (base, seen) = fake_server(|_, path| match path {
+        "/v1/models" => ok(r#"{"data":[{"id":"first-model"},{"id":"second"}]}"#),
+        "/v1/chat/completions" => chat_ok(),
+        "/v1/embeddings" => ok(r#"{"data":[{"embedding":[0.5]}]}"#),
+        _ => Some(("404 Not Found", Vec::new(), String::new())),
+    });
+    let mut t = target(&base, "");
+    t.model = String::new();
+    let report = test_connection(&OpenAiCompatClient::new(t), true);
+    assert_eq!(report.model_used, "first-model");
+    assert!(report.caps.chat && report.caps.embeddings);
+    let seen = seen.lock().unwrap();
+    let posts: Vec<_> = seen.iter().filter(|s| s.method == "POST").collect();
+    assert!(posts.len() >= 3);
+    for s in posts.iter().filter(|s| !s.path.ends_with("systemone")) {
+        assert_eq!(s.body["model"], "first-model", "{}", s.path);
+    }
+    // Step texts follow the language.
+    assert_eq!(report.steps[0].1, StepOutcome::Ok("모델 2개".to_string()));
+
+    // The settings copy the model into a connection that has none, never consent.
+    let mut conn = ai_file_manager::config::ConnectionProfile::from_preset(
+        "c1".to_string(),
+        ConnectionPreset::OpenAi,
+    );
+    ai_file_manager::ai_settings::apply_report(&mut conn, &report);
+    assert_eq!(conn.model, "first-model");
+    assert!(conn.consent.is_empty(), "a test is not consent");
+    assert!(!conn.has_consent(AiFeature::Script));
+}
+
+#[test]
+fn a_refused_chat_in_the_test_is_shown_as_refused_and_keeps_the_chat_flag() {
+    let (base, _) = fake_server(|_, path| match path {
+        "/v1/models" => ok(r#"{"data":[]}"#),
+        "/v1/chat/completions" => Some((
+            "400 Bad Request",
+            Vec::new(),
+            r#"{"error":"model is required"}"#.to_string(),
+        )),
+        _ => Some(("404 Not Found", Vec::new(), String::new())),
+    });
+    let mut t = target(&base, "");
+    t.model = String::new();
+    let report = test_connection(&OpenAiCompatClient::new(t), false);
+    let chat = &report.steps[1];
+    assert_eq!(chat.0, TestStep::Chat);
+    match &chat.1 {
+        StepOutcome::Rejected(text) => {
+            assert!(text.contains("refused the request"), "{}", text);
+            assert!(!text.contains("does not support"), "{}", text);
+        }
+        other => panic!("{:?}", other),
+    }
+    assert!(report.caps.chat, "a 400 does not turn chat off");
+    assert!(!report.caps.vision, "the image step proved nothing");
+}
+
+#[test]
+fn anthropic_gets_an_explicit_max_tokens() {
+    let mut cfg = AppConfig::default();
+    let anthropic = cfg.ai.add_connection(ConnectionPreset::Anthropic);
+    let openai = cfg.ai.add_connection(ConnectionPreset::OpenAi);
+    let (base, seen) = fake_server(|_, _| chat_ok());
+    let mut t = cfg.ai.connection_target(&anthropic).unwrap();
+    assert_eq!(
+        t.max_tokens,
+        Some(ai_file_manager::config::ANTHROPIC_DEFAULT_MAX_TOKENS)
+    );
+    t.base_url = base.clone();
+    OpenAiCompatClient::new(t.clone()).chat(&hello()).unwrap();
+    // A request's own limit wins.
+    let mut short = hello();
+    short.max_tokens = Some(16);
+    OpenAiCompatClient::new(t).chat(&short).unwrap();
+    let mut t = cfg.ai.connection_target(&openai).unwrap();
+    assert_eq!(t.max_tokens, None);
+    t.base_url = base;
+    OpenAiCompatClient::new(t).chat(&hello()).unwrap();
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0].body["max_tokens"], 4096);
+    assert_eq!(seen[1].body["max_tokens"], 16);
+    assert!(seen[2].body.get("max_tokens").is_none());
 }

@@ -19,17 +19,22 @@ pub struct AiSettingsWindow {
     reports: HashMap<String, TestReport>,
     status: Option<String>,
     unsaved: bool,
+    /// A message for the app's status bar; the app takes it.
+    pub notice: Option<String>,
 }
 
 impl AiSettingsWindow {
     /// Starts a connection test of `id` on a worker thread.
-    pub fn start_test(&mut self, cfg: &AppConfig, id: &str) {
+    /// Only called when the user presses the test button: nothing tests a connection
+    /// on its own, and a test sends only a fixed sample (never user data) and is never
+    /// recorded as consent.
+    pub fn start_test(&mut self, cfg: &AppConfig, id: &str, is_ko: bool) {
         let Some(target) = cfg.ai.connection_target(id) else {
             return;
         };
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(test_connection(&OpenAiCompatClient::new(target)));
+            let _ = tx.send(test_connection(&OpenAiCompatClient::new(target), is_ko));
         });
         self.running.insert(id.to_string(), rx);
     }
@@ -362,13 +367,22 @@ impl AiSettingsWindow {
                     } else {
                         "Agreed to send:"
                     });
+                    if !c.is_external() {
+                        ui.small(if is_ko {
+                            "내 PC의 서버라 묻지 않습니다"
+                        } else {
+                            "not asked for a server on this PC"
+                        });
+                        return;
+                    }
+                    ui.small(format!("({})", c.host()));
                     for f in AiFeature::ALL {
-                        let mut on = c.has_consent(f);
+                        let mut on = c.consent_given(f);
                         if ui.checkbox(&mut on, f.label(is_ko)).changed() {
                             if on {
-                                c.consent.push(f);
+                                c.grant(f);
                             } else {
-                                c.consent.retain(|x| *x != f);
+                                c.revoke(f);
                             }
                             changed = true;
                         }
@@ -436,6 +450,11 @@ impl AiSettingsWindow {
                         remove = Some(id.clone());
                     }
                 });
+                ui.small(if is_ko {
+                    "연결 시험은 정해진 시험 문장과 1×1 이미지만 보냅니다(파일 정보는 보내지 않음)."
+                } else {
+                    "The test sends only a fixed test sentence and a 1×1 image (no file data)."
+                });
                 if let Some(report) = self.reports.get(id) {
                     report_ui(ui, report, is_ko);
                 }
@@ -443,7 +462,7 @@ impl AiSettingsWindow {
         }
 
         if let Some(id) = test {
-            self.start_test(cfg, &id);
+            self.start_test(cfg, &id, is_ko);
         }
         if let Some(id) = remove {
             self.reports.remove(&id);
@@ -458,6 +477,8 @@ impl AiSettingsWindow {
             }
             changed = true;
         }
+
+        changed |= parked_key_offer_ui(ui, cfg, is_ko);
 
         ui.horizontal(|ui| {
             let preset = self.add_preset.get_or_insert(ConnectionPreset::Ollama);
@@ -477,10 +498,8 @@ impl AiSettingsWindow {
                 .clicked()
             {
                 let preset = *preset;
-                let id = cfg.ai.add_connection(preset);
-                // Convenience: the first connection writes the scripts.
-                if cfg.ai.routes.script == FeatureRoute::Off {
-                    cfg.ai.routes.script = FeatureRoute::External(id);
+                if let Some(notice) = add_connection(cfg, preset, is_ko) {
+                    self.notice = Some(notice);
                 }
                 changed = true;
             }
@@ -489,13 +508,82 @@ impl AiSettingsWindow {
     }
 }
 
-/// Copies what a connection test found into the connection.
+/// Asks whether a key from the old settings, whose provider is not known, should be
+/// used for the connection just added. It is never attached without a yes.
+fn parked_key_offer_ui(ui: &mut egui::Ui, cfg: &mut AppConfig, is_ko: bool) -> bool {
+    let Some(id) = cfg.ai.parked_key_offer.clone() else {
+        return false;
+    };
+    let Some(conn) = cfg.ai.connection(&id).cloned() else {
+        cfg.ai.parked_key_offer = None;
+        return false;
+    };
+    let mut changed = false;
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.label(if is_ko {
+            format!(
+                "이전 설정에 저장해 둔 API 키가 있습니다. 어느 서비스의 키인지 알 수 없습니다. 새 연결 '{}' ({})에 쓸까요?",
+                conn.name,
+                conn.host()
+            )
+        } else {
+            format!(
+                "There is an API key saved from the old settings, for an unknown service. Use it for the new connection '{}' ({})?",
+                conn.name,
+                conn.host()
+            )
+        });
+        ui.horizontal(|ui| {
+            if ui
+                .button(if is_ko { "이 연결에 쓰기" } else { "Use it here" })
+                .clicked()
+            {
+                changed = cfg.adopt_parked_key(&id);
+            }
+            if ui
+                .button(if is_ko { "쓰지 않기" } else { "Don't use it" })
+                .clicked()
+            {
+                cfg.ai.decline_parked_key();
+            }
+        });
+    });
+    changed
+}
+
+/// Adds a connection. Only the very first connection (none before) is set to write
+/// the scripts, and only if scripts were off; the returned notice says so, for the
+/// status bar.
+pub fn add_connection(
+    cfg: &mut AppConfig,
+    preset: ConnectionPreset,
+    is_ko: bool,
+) -> Option<String> {
+    let first = cfg.ai.connections.is_empty();
+    let id = cfg.ai.add_connection(preset);
+    if !(first && cfg.ai.routes.script == FeatureRoute::Off) {
+        return None;
+    }
+    let name = cfg
+        .ai
+        .connection(&id)
+        .map(|c| c.name.clone())
+        .unwrap_or_default();
+    cfg.ai.routes.script = FeatureRoute::External(id);
+    Some(if is_ko {
+        format!("첫 AI 연결 '{}'을(를) 스크립트 생성에 쓰도록 정했습니다. [AI 연결 설정]에서 바꿀 수 있습니다.", name)
+    } else {
+        format!("The first AI connection '{}' now writes the scripts. Change it in [AI Connection Settings].", name)
+    })
+}
+
+/// Copies what a connection test found into the connection: the capabilities, and the
+/// model the test used when the connection had none. Consent is never changed: a
+/// successful test is not an agreement to send data.
 pub fn apply_report(conn: &mut crate::config::ConnectionProfile, report: &TestReport) {
     conn.caps = report.caps.clone();
-    if conn.model.trim().is_empty() {
-        if let Some(first) = report.models.first() {
-            conn.model = first.clone();
-        }
+    if conn.model.trim().is_empty() && !report.model_used.is_empty() {
+        conn.model = report.model_used.clone();
     }
 }
 
@@ -523,6 +611,7 @@ fn report_ui(ui: &mut egui::Ui, report: &TestReport, is_ko: bool) {
         let (mark, text) = match outcome {
             StepOutcome::Ok(t) => ("✅", t.as_str()),
             StepOutcome::Unsupported(t) => ("➖", t.as_str()),
+            StepOutcome::Rejected(t) => ("⚠", t.as_str()),
             StepOutcome::Failed(t) => ("❌", t.as_str()),
             StepOutcome::Skipped => ("⏭", ""),
         };
