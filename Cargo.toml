@@ -34,6 +34,17 @@ unicode-normalization = "0.1"
 unicode-general-category = "1.0"
 keyring = "4.2"
 zeroize = "1"
+# Runtime archives for macOS and Linux are .tar.gz.
+tar = { version = "0.4", default-features = false }
+flate2 = "1"
+
+[target.'cfg(unix)'.dependencies]
+# statvfs for free disk space.
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# GetDiskFreeSpaceExW for free disk space.
+windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem"] }
 
 
 [build-dependencies]
