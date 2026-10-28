@@ -475,7 +475,7 @@ fn test_embedded_needle3_runtime_and_model_packs() {
         .unwrap();
     let ctx = egui::Context::default();
     let mut ai_cfg = AppConfig::default().ai;
-    rt.start_model_download(pro_pack.id, pro_pack.file_name, pro_pack.download_url, &ctx);
+    rt.start_model_download(pro_pack, &ctx);
     for _ in 0..50 {
         rt.poll_download(&mut ai_cfg, true);
         if rt.active_download.is_none() {
@@ -545,3 +545,86 @@ fn test_explorer_ui_and_menubar_customization() {
 
 
 
+
+#[test]
+fn test_download_catalog_pins_and_safe_model_paths() {
+    use ai_file_manager::ai_runtime::catalog_lightweight_models;
+    use ai_file_manager::model_download::{require_https, validate_file_name};
+
+    for spec in catalog_lightweight_models() {
+        validate_file_name(spec.file_name).unwrap();
+        if spec.is_remote() {
+            require_https(spec.download_url).unwrap();
+            assert!(
+                !spec.download_url.contains("/resolve/main/"),
+                "{} must be pinned to a commit",
+                spec.id
+            );
+            assert!(spec.download_url.ends_with(spec.file_name));
+            assert!(spec.expected_size > 0, "{} has no pinned size", spec.id);
+            assert_eq!(spec.expected_sha256.len(), 64, "{}", spec.id);
+            assert!(spec
+                .expected_sha256
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        } else {
+            assert!(spec.expected_file().is_none());
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    let mut rt = AiModelRuntimeManager {
+        models_dir: tmp.path().join("models"),
+        ..Default::default()
+    };
+    assert!(rt.model_file_path("../escape.gguf").is_err());
+    assert!(rt.model_file_path("..\\escape.gguf").is_err());
+    assert!(rt.model_file_path("C:\\escape.gguf").is_err());
+    assert!(rt.model_file_path("CON.gguf").is_err());
+    let ok = rt.model_file_path("model.gguf").unwrap();
+    assert!(ok.starts_with(rt.models_dir.canonicalize().unwrap()));
+
+    // A remote file with the wrong size is not reported as installed, and activation
+    // re-verifies the pinned SHA-256 instead of trusting the file.
+    let catalog = catalog_lightweight_models();
+    let smol = catalog.iter().find(|m| m.id == "smollm2-135m-q4").unwrap();
+    let path = rt.model_file_path(smol.file_name).unwrap();
+    fs::write(&path, b"GGUF not the real model").unwrap();
+    assert!(!rt.is_model_installed(smol));
+    let mut ai_cfg = AppConfig::default().ai;
+    let err = rt
+        .activate_catalog_model(smol, &mut ai_cfg, false)
+        .unwrap_err();
+    assert!(err.contains("Size mismatch"), "{}", err);
+    assert!(rt.active_gguf_path.is_none());
+}
+
+/// Downloads the real 105 MB SmolLM2 file from its pinned URL and checks size + SHA-256.
+/// Network-dependent, so it only runs with `cargo test -- --ignored`.
+#[test]
+#[ignore]
+fn test_real_pinned_download_smollm2() {
+    use ai_file_manager::ai_runtime::catalog_lightweight_models;
+    use ai_file_manager::model_download::{download_verified, DownloadProgress};
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    let catalog = catalog_lightweight_models();
+    let spec = catalog.iter().find(|m| m.id == "smollm2-135m-q4").unwrap();
+    let tmp = tempdir().unwrap();
+    let target = tmp.path().join(spec.file_name);
+    let (done, total, cancel) = (AtomicU64::new(0), AtomicU64::new(0), AtomicBool::new(false));
+    let noop = || {};
+    let path = download_verified(
+        spec.download_url,
+        &target,
+        spec.expected_file().unwrap(),
+        &DownloadProgress {
+            downloaded_bytes: &done,
+            total_bytes: &total,
+            cancel_flag: &cancel,
+            on_chunk: &noop,
+        },
+    )
+    .unwrap();
+    assert_eq!(fs::metadata(path).unwrap().len(), spec.expected_size);
+}
