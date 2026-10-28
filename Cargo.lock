@@ -81,6 +81,7 @@ dependencies = [
  "unicode-general-category",
  "unicode-normalization",
  "ureq",
+ "url",
  "walkdir",
  "winresource",
  "zeroize",

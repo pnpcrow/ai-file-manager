@@ -856,39 +856,100 @@ fn test_legacy_config_with_needle3_fields_loads_and_keeps_settings() {
     assert!(saved.contains("local_ai_enabled"));
 }
 
+/// An AI config whose scripts go to an OpenAI-compatible server at `base`.
+fn script_connection_config(base: &str, consent: bool) -> AiConfig {
+    use ai_file_manager::ai_connection::AiFeature;
+    use ai_file_manager::config::{ConnectionPreset, FeatureRoute};
+
+    let mut ai = AppConfig::default().ai;
+    let id = ai.add_connection(ConnectionPreset::Custom);
+    let conn = ai.connection_mut(&id).unwrap();
+    conn.base_url = base.to_string();
+    conn.model = "m-1".to_string();
+    conn.timeout_secs = 5;
+    ai.set_route(AiFeature::Script, FeatureRoute::External(id.clone()));
+    if consent {
+        let origin = ai.connection(&id).unwrap().origin();
+        assert!(ai.grant_consent(&id, AiFeature::Script, &origin));
+    }
+    ai
+}
+
+/// A server that answers every request with `body` (status 200) and counts them.
+fn counting_server(body: &'static str) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let count = std::sync::Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { break };
+            seen.fetch_add(1, Ordering::SeqCst);
+            let mut reader = BufReader::new(stream);
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut buf = vec![0u8; len];
+            let _ = reader.read_exact(&mut buf);
+            let mut stream = reader.into_inner();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+        }
+    });
+    (base, count)
+}
+
 #[test]
 fn test_external_ai_failure_does_not_fall_back_to_rule_template() {
-    use ai_file_manager::config::LargeAiProviderType;
-
     let tmp = tempdir().unwrap();
-    let mut ai_cfg = AppConfig::default().ai;
     // Nothing listens on the discard port, so the request fails fast.
-    ai_cfg.endpoint_url = "http://127.0.0.1:9".to_string();
-    for provider in [
-        LargeAiProviderType::LocalOllama,
-        LargeAiProviderType::LocalOpenAiCompatible,
-    ] {
-        ai_cfg.large_ai_provider = provider.clone();
-        let mut agent = LargeAiAgent {
-            prompt_input: "Move all PDFs into a Documents folder".to_string(),
-            ..Default::default()
-        };
-        agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], false);
-        assert!(
-            agent.pending_review.is_none(),
-            "{:?} must not produce a script on failure",
-            provider
-        );
-        let msg = agent.status_message.clone().unwrap_or_default();
-        assert!(msg.contains("failed"), "{:?}: {}", provider, msg);
-    }
+    let ai_cfg = script_connection_config("http://127.0.0.1:9/v1", true);
+    let mut agent = LargeAiAgent::default();
+    agent.prompt_input = "Move all PDFs into a Documents folder".to_string();
+    agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], false);
+    assert!(agent.is_busy(), "the request runs in the background");
+    agent.wait(&ai_cfg, false, std::time::Duration::from_secs(20));
+    assert!(
+        agent.pending_review.is_none(),
+        "must not produce a script on failure"
+    );
+    let msg = agent.status_message.clone().unwrap_or_default();
+    assert!(msg.contains("failed"), "{}", msg);
+    assert!(agent.can_retry, "a failure offers 'try again'");
+
+    // There is no built-in script model: Local is an error, not the rule template.
+    let mut ai_cfg = AppConfig::default().ai;
+    ai_cfg.set_route(
+        ai_file_manager::ai_connection::AiFeature::Script,
+        ai_file_manager::config::FeatureRoute::Local,
+    );
+    let mut agent = LargeAiAgent::default();
+    agent.prompt_input = "Move all PDFs into a Documents folder".to_string();
+    agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], false);
+    assert!(agent.pending_review.is_none());
+    assert!(agent.can_retry);
 
     // The rule template script runs only when explicitly selected, and says so.
-    ai_cfg.large_ai_provider = LargeAiProviderType::BuiltInSmartSynthesizer;
-    let mut agent = LargeAiAgent {
-        prompt_input: "Move all PDFs into a Documents folder".to_string(),
-        ..Default::default()
-    };
+    let ai_cfg = AppConfig::default().ai;
+    let mut agent = LargeAiAgent::default();
+    agent.prompt_input = "Move all PDFs into a Documents folder".to_string();
     agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], true);
     let review = agent.pending_review.expect("rule template script expected");
     assert_eq!(review.provider_used, "Rule template script");
@@ -897,20 +958,18 @@ fn test_external_ai_failure_does_not_fall_back_to_rule_template() {
 
 #[test]
 fn test_external_ai_error_text_never_shows_api_key() {
-    use ai_file_manager::config::LargeAiProviderType;
-
     const SECRET: &str = "sk-TESTSECRET-0123456789";
     let tmp = tempdir().unwrap();
-    let mut ai_cfg = AppConfig::default().ai;
-    ai_cfg.api_key = SECRET.into();
     // The transport error echoes this URL, which carries the key twice.
-    ai_cfg.endpoint_url = format!("http://127.0.0.1:9/?key={0}&token={0}", SECRET);
-    ai_cfg.large_ai_provider = LargeAiProviderType::LocalOllama;
-    let mut agent = LargeAiAgent {
-        prompt_input: "List files".to_string(),
-        ..Default::default()
-    };
+    let mut ai_cfg = script_connection_config(
+        &format!("http://127.0.0.1:9/v1?key={0}&token={0}", SECRET),
+        true,
+    );
+    *ai_cfg.script_key_mut() = SECRET.into();
+    let mut agent = LargeAiAgent::default();
+    agent.prompt_input = "List files".to_string();
     agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], false);
+    agent.wait(&ai_cfg, false, std::time::Duration::from_secs(20));
     let msg = agent.status_message.unwrap_or_default();
     assert!(msg.contains("failed"), "{}", msg);
     assert!(
@@ -919,6 +978,159 @@ fn test_external_ai_error_text_never_shows_api_key() {
         msg
     );
     assert!(!msg.contains(SECRET), "key leaked: {}", msg);
+}
+
+#[test]
+fn test_nothing_is_sent_before_consent() {
+    use std::sync::atomic::Ordering;
+
+    let tmp = tempdir().unwrap();
+    let (base, count) = counting_server(
+        r#"{"choices":[{"message":{"role":"assistant","content":"```powershell\n# list\nGet-ChildItem\n```"}}]}"#,
+    );
+    // A server on this computer is never asked about; the test server stands in for an
+    // external one.
+    let _external = ai_file_manager::ai_connection::treat_as_external_for_tests("127.0.0.1");
+    let mut ai_cfg = script_connection_config(&base, false);
+    let mut agent = LargeAiAgent::default();
+    agent.prompt_input = "List files".to_string();
+    agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], true);
+    let ask = agent.pending_consent.clone().expect("consent asked first");
+    assert_eq!(ask.origin, base.trim_end_matches("/v1"));
+    assert!(!agent.is_busy());
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(count.load(Ordering::SeqCst), 0, "sent before consent");
+
+    // Declining sends nothing.
+    assert!(!agent.answer_consent(&mut ai_cfg, false, true));
+    assert!(agent.pending_consent.is_none());
+    agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], true);
+    assert!(agent.pending_consent.is_some());
+    assert_eq!(count.load(Ordering::SeqCst), 0, "sent after a no");
+
+    // After agreeing, the script comes from the server and goes to review.
+    assert!(agent.answer_consent(&mut ai_cfg, true, true));
+    assert!(agent.save_requested);
+    agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], true);
+    agent.wait(&ai_cfg, true, std::time::Duration::from_secs(20));
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    let review = agent.pending_review.take().expect("script for review");
+    assert_eq!(review.script_code, "# list\nGet-ChildItem");
+    assert!(
+        review.provider_used.contains("m-1"),
+        "{}",
+        review.provider_used
+    );
+
+    // Taking consent back stops sending again.
+    ai_cfg.revoke_consent(&ask.connection_id, ask.feature);
+    agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], true);
+    assert!(agent.pending_consent.is_some());
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn test_a_changed_address_asks_for_consent_again() {
+    use ai_file_manager::ai_connection::AiFeature;
+
+    let tmp = tempdir().unwrap();
+    // Nothing is sent in this test: every request stops at the consent question.
+    let mut ai_cfg = script_connection_config("https://llm.example.invalid/v1", false);
+    let mut agent = LargeAiAgent::default();
+    agent.prompt_input = "List files".to_string();
+    let ask_again = |agent: &mut LargeAiAgent, ai_cfg: &AiConfig| {
+        agent.request_script_generation(ai_cfg, tmp.path(), tmp.path(), &[], &[], false);
+        assert!(!agent.is_busy());
+        agent.pending_consent.clone().expect("asked")
+    };
+    let ask = ask_again(&mut agent, &ai_cfg);
+    assert_eq!(ask.origin, "https://llm.example.invalid:443");
+    let id = ask.connection_id.clone();
+
+    // The address moves while the question is open (same host, http instead of
+    // https); the user agrees in the panel: nothing is recorded, they are asked again.
+    for moved in [
+        "http://llm.example.invalid/v1",
+        "http://llm.example.invalid:8080/v1",
+        "https://other.example.invalid/v1",
+    ] {
+        ai_cfg.connection_mut(&id).unwrap().base_url = moved.to_string();
+        agent.save_requested = false;
+        assert!(agent.answer_consent(&mut ai_cfg, true, false), "sent again");
+        assert!(!agent.save_requested, "{}", moved);
+        assert!(
+            ai_cfg.connection(&id).unwrap().consent.is_empty(),
+            "{}",
+            moved
+        );
+        let ask = ask_again(&mut agent, &ai_cfg);
+        assert_eq!(ask.origin, ai_cfg.connection(&id).unwrap().origin());
+    }
+
+    // Agreed for the current address, then the port changes: asked again. Another
+    // path on the same origin keeps the consent.
+    assert!(agent.answer_consent(&mut ai_cfg, true, false));
+    assert!(agent.save_requested);
+    let conn = ai_cfg.connection_mut(&id).unwrap();
+    assert!(conn.has_consent(AiFeature::Script));
+    conn.base_url = "https://other.example.invalid:443/api/v1".into();
+    assert!(conn.has_consent(AiFeature::Script), "same origin");
+    conn.base_url = "https://other.example.invalid:8443/v1".into();
+    let ask = ask_again(&mut agent, &ai_cfg);
+    assert_eq!(ask.origin, "https://other.example.invalid:8443");
+}
+
+#[test]
+fn test_a_server_on_this_computer_is_used_without_a_consent_question() {
+    use std::sync::atomic::Ordering;
+
+    let tmp = tempdir().unwrap();
+    let (base, count) = counting_server(
+        r#"{"choices":[{"message":{"role":"assistant","content":"Get-ChildItem"}}]}"#,
+    );
+    let ai_cfg = script_connection_config(&base, false);
+    let mut agent = LargeAiAgent::default();
+    agent.prompt_input = "List files".to_string();
+    agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], false);
+    assert!(agent.pending_consent.is_none());
+    agent.wait(&ai_cfg, false, std::time::Duration::from_secs(20));
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert!(agent.pending_review.is_some());
+}
+
+#[test]
+fn test_only_the_first_connection_takes_over_scripts() {
+    use ai_file_manager::ai_connection::AiFeature;
+    use ai_file_manager::ai_settings::add_connection;
+    use ai_file_manager::config::{ConnectionPreset, FeatureRoute};
+
+    let mut app = AppConfig::default();
+    assert_eq!(app.ai.routes.script, FeatureRoute::Off);
+    let notice = add_connection(&mut app, ConnectionPreset::Ollama, false).expect("notice");
+    let cfg = &app.ai;
+    let first = cfg.connections[0].id.clone();
+    assert_eq!(cfg.routes.script, FeatureRoute::External(first.clone()));
+    assert!(notice.contains(&cfg.connections[0].name), "{}", notice);
+    let ko = {
+        let mut c = AppConfig::default();
+        add_connection(&mut c, ConnectionPreset::Ollama, true).unwrap()
+    };
+    assert!(ko.contains("스크립트"), "{}", ko);
+
+    // A second connection changes nothing and says nothing.
+    assert_eq!(
+        add_connection(&mut app, ConnectionPreset::OpenAi, false),
+        None
+    );
+    assert_eq!(app.ai.routes.script, FeatureRoute::External(first));
+
+    // Scripts were turned off on purpose while a connection exists: left off.
+    app.ai.set_route(AiFeature::Script, FeatureRoute::Off);
+    assert_eq!(
+        add_connection(&mut app, ConnectionPreset::LmStudio, false),
+        None
+    );
+    assert_eq!(app.ai.routes.script, FeatureRoute::Off);
 }
 
 #[test]

@@ -33,7 +33,10 @@
 - **모델 다운로드 (시험용)**: 커밋 고정 URL의 GGUF 파일(SmolLM2-135M, Qwen2.5-Coder-0.5B, Llama-3.2-1B)을 받아 크기와 SHA-256을 검증합니다. 받은 모델을 실행하는 로컬 런타임은 아직 없습니다(설치된 모델 없음 상태). 이 목록은 아래 LFM3 모델로 바뀔 예정입니다.
 
 #### 외부 AI 연결 & 보안 스크립트 검토 게이트 ([`src/ai_agent.rs`](src/ai_agent.rs))
-- **AI 연결**: 기본값은 모델 없이 동작하는 규칙 템플릿 스크립트 생성기입니다. 현재는 Ollama, OpenAI 호환 로컬 서버(LM Studio, `llama.cpp` 서버 등), OpenAI, Anthropic Claude, Google Gemini API를 선택할 수 있습니다.
+- **AI 연결** ([`src/ai_connection.rs`](src/ai_connection.rs), 메뉴 `AI 연결 설정...`): 기본값은 모델 없이 동작하는 규칙 템플릿 스크립트 생성기입니다. 외부 AI는 OpenAI 호환 연결 하나로 씁니다. OpenAI 호환 서버라면 어디든(예: Ollama, LM Studio, llama-server, OpenAI, Gemini, Anthropic) 연결할 수 있고, 프리셋은 주소와 기본값만 채웁니다.
+  - **연결 시험**: 모델 목록, 짧은 대화, 이미지, 임베딩, `/systemone`을 차례로 시험해 서버가 지원하는 기능을 자동으로 표시합니다. 지원하지 않는 기능은 기능별 연결 선택에서 이유와 함께 흐리게 보입니다.
+  - **보내기 전 동의**: 연결과 기능마다 처음 보내기 전에 무엇을 보내는지 보여 주고 동의를 받습니다(`보낼 내용 미리보기`). 동의는 설정에서 거둘 수 있습니다. 내 PC의 서버(localhost)와 외부 전송은 따로 표시합니다.
+  - **실패 처리**: 키 오류(401/403)는 다시 시도하지 않고 `키 확인`을 안내합니다. 429는 `Retry-After`만큼 한 번 기다려 다시 보내고, 연속 3번 실패하면 5분 동안 `끊김`으로 두며 `다시 연결`로 바로 풀 수 있습니다. 실패해도 규칙 템플릿으로 몰래 바꾸지 않습니다.
 - **보안 스크립트 검토 게이트 (Security Script Review Gate)**: AI가 제안한 작업은 즉시 실행되지 않고 먼저 스크립트로 생성됩니다. 정적 보안 분석기가 위험도(`LowSafe`, `MediumCaution`, `HighWarning`, `CriticalDanger`)와 워크스페이스 외부 경로 접근 여부를 검사하며, 사용자가 스크립트를 직접 검토·수정한 뒤 승인해야만 실행됩니다.
 
 #### 예정 (아직 구현되지 않음)
@@ -44,7 +47,6 @@
   - 스크립트 생성: `LFM3-1.7B` (Q4_0, 약 1.05GB)
   - 임베딩(선택): `LFM2.5-Embedding-350M` (Q8_0, 약 379MB)
 - **llama-server 런타임**: llama.cpp `llama-server`를 필요할 때 받아 자식 프로세스로 실행합니다.
-- **AI 연결 단일화**: 외부 연결을 OpenAI 호환 연결 하나로 합칩니다. OpenAI 호환 서버라면 어디든(예: Ollama, LM Studio, llama.cpp 서버, OpenAI) 쓸 수 있고, Anthropic·Gemini 전용 호출은 이 연결로 대체됩니다.
 - 결과 화면에 누가 판단했는지(규칙 / d1 / LFM3) 표시합니다.
 
 ### 4. macOS Finder 스타일 빠른 미리보기 (`Space`) & 이미지 간편 편집기

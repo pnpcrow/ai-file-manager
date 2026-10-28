@@ -90,6 +90,7 @@ pub struct AiCommanderApp {
     pub tty_mgr: TtyManager,
     pub needle3: Needle3Engine,
     pub large_ai: LargeAiAgent,
+    pub ai_settings: crate::ai_settings::AiSettingsWindow,
     pub theme_editor: ThemeLayoutEditorState,
     pub modal: ModalDialog,
     pub available_drives: Vec<PathBuf>,
@@ -113,8 +114,7 @@ impl AiCommanderApp {
                 reason
             ),
             None => config
-                .in_place_backup_notice(config.language == Language::Korean)
-                .or_else(|| config.ai.key_notice(config.language == Language::Korean))
+                .startup_notice(config.language == Language::Korean)
                 .unwrap_or_else(|| "Ready — Press [Space] for Quick Look Preview, [F5] Copy, [F6] Move, [F7] Mkdir, [F8] Delete".to_string()),
         };
         let legacy_key_prompt_open = config.ai.needs_legacy_key_decision();
@@ -130,6 +130,7 @@ impl AiCommanderApp {
             tty_mgr,
             needle3: Needle3Engine::default(),
             large_ai: LargeAiAgent::default(),
+            ai_settings: Default::default(),
             theme_editor: ThemeLayoutEditorState::default(),
             modal: ModalDialog::None,
             available_drives,
@@ -984,16 +985,13 @@ impl AiCommanderApp {
                             }
                             if ui
                                 .button(if is_ko {
-                                    "로컬 LLM (Ollama) / 클라우드 API 설정..."
+                                    "AI 연결 설정..."
                                 } else {
-                                    "Configure Local LLM & Cloud AI API..."
+                                    "AI Connection Settings..."
                                 })
                                 .clicked()
                             {
-                                if self.config.layout.ai_sidebar_position == DockPosition::Hidden {
-                                    self.config.layout.ai_sidebar_position = DockPosition::Right;
-                                }
-                                self.large_ai.show_settings_panel = true;
+                                self.ai_settings.open = true;
                                 ui.close_menu();
                             }
                         });
@@ -2963,6 +2961,19 @@ impl eframe::App for AiCommanderApp {
             if ai_executed {
                 self.window_mgr.refresh_all_windows(show_hidden);
             }
+            if std::mem::take(&mut self.large_ai.show_settings_panel) {
+                self.ai_settings.open = true;
+            }
+            if std::mem::take(&mut self.large_ai.save_requested) {
+                if let Err(e) = self.config.save() {
+                    self.status_text = e;
+                }
+            }
+        }
+        self.ai_settings
+            .render(ctx, &mut self.config, &self.large_ai.health, is_ko);
+        if let Some(notice) = self.ai_settings.notice.take() {
+            self.status_text = notice;
         }
 
         // Central Commander Panes
@@ -3056,7 +3067,7 @@ mod legacy_key_prompt_tests {
         assert!(!legacy_key_prompt_stays_open(false, &cfg.ai), "reopened");
 
         store.set_failing(false);
-        cfg.ai.api_key = "sk-replacement-0123456789".into();
+        *cfg.ai.script_key_mut() = "sk-replacement-0123456789".into();
         cfg.save_with_key_store(&path).unwrap();
         assert!(!legacy_key_prompt_stays_open(true, &cfg.ai));
     }

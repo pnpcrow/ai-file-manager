@@ -130,6 +130,18 @@ fn legacy_provider_configs_migrate_per_table() {
         );
         assert_eq!(c.model, "m-1");
         assert!(!c.has_api_key);
+        // No consent is carried over: an external server is asked on the first
+        // request, a server on this computer is never asked.
+        assert!(c.consent.is_empty(), "{}", provider);
+        assert_eq!(
+            c.has_consent(ai_file_manager::ai_connection::AiFeature::Script),
+            !c.is_external(),
+            "{} {}",
+            provider,
+            endpoint
+        );
+        assert_eq!(c.caps, preset.default_caps(), "{}", provider);
+        assert_eq!(c.thinking_off, preset.default_thinking_off());
         assert_eq!(
             ai.routes.script,
             FeatureRoute::External(LEGACY_CONNECTION_ID.into())
@@ -201,7 +213,7 @@ fn migration_is_idempotent() {
         after_first,
         "second run rewrote the file"
     );
-    assert_eq!(second.ai.api_key.expose(), KEY);
+    assert_eq!(second.ai.script_key().expose(), KEY);
 
     let mut ai = second.ai.clone();
     assert!(
@@ -226,8 +238,12 @@ fn legacy_key_moves_to_the_key_store_and_leaves_the_file() {
     let cfg = load(&path, &store);
 
     assert_eq!(store.peek(LEGACY_CONNECTION_ID).as_deref(), Some(KEY));
-    assert_eq!(cfg.ai.key_status, KeyStatus::Stored);
-    assert_eq!(cfg.ai.api_key.expose(), KEY, "the call code reads the key");
+    assert_eq!(*cfg.ai.script_key_status(), KeyStatus::Stored);
+    assert_eq!(
+        cfg.ai.script_key().expose(),
+        KEY,
+        "the call code reads the key"
+    );
     assert!(cfg.ai.connections[0].has_api_key);
     assert!(!cfg.ai.needs_legacy_key_decision());
     let text = fs::read_to_string(&path).unwrap();
@@ -241,7 +257,7 @@ fn legacy_key_moves_to_the_key_store_and_leaves_the_file() {
 
     // Next run: the key comes from the store; Debug output never shows it.
     let again = load(&path, &store);
-    assert_eq!(again.ai.api_key.expose(), KEY);
+    assert_eq!(again.ai.script_key().expose(), KEY);
     assert!(!format!("{:?}", again).contains(KEY));
 }
 
@@ -256,10 +272,10 @@ fn failing_key_store_asks_and_honours_both_choices() {
         assert!(
             cfg.ai.needs_legacy_key_decision(),
             "{:?}",
-            cfg.ai.key_status
+            cfg.ai.script_key_status()
         );
         assert!(cfg.ai.key_notice(false).is_some());
-        assert_eq!(cfg.ai.api_key.expose(), KEY, "usable while undecided");
+        assert_eq!(cfg.ai.script_key().expose(), KEY, "usable while undecided");
         assert!(
             fs::read_to_string(&path).unwrap().contains(KEY),
             "the key must not be lost before the user decides"
@@ -274,17 +290,20 @@ fn failing_key_store_asks_and_honours_both_choices() {
         match choice {
             LegacyKeyChoice::ThisRunOnly => {
                 assert!(!text.contains(KEY), "{}", text);
-                assert!(matches!(cfg.ai.key_status, KeyStatus::SessionOnly(_)));
-                assert_eq!(cfg.ai.api_key.expose(), KEY, "still used this run");
+                assert!(matches!(
+                    cfg.ai.script_key_status(),
+                    KeyStatus::SessionOnly(_)
+                ));
+                assert_eq!(cfg.ai.script_key().expose(), KEY, "still used this run");
             }
             LegacyKeyChoice::Later => {
                 assert!(text.contains(KEY));
-                assert_eq!(cfg.ai.key_status, KeyStatus::LegacyInFile);
+                assert_eq!(*cfg.ai.script_key_status(), KeyStatus::LegacyInFile);
                 assert!(cfg.ai.key_notice(true).is_some());
                 // Once the key store works, the next run moves the key.
                 store.set_failing(false);
                 let next = load(&path, &store);
-                assert_eq!(next.ai.key_status, KeyStatus::Stored);
+                assert_eq!(*next.ai.script_key_status(), KeyStatus::Stored);
                 assert!(!fs::read_to_string(&path).unwrap().contains(KEY));
             }
         }
@@ -298,7 +317,7 @@ fn typed_keys_go_to_the_key_store_never_to_the_file() {
     let store = Arc::new(MemoryKeyStore::new());
     let mut cfg = load(&path, &store);
 
-    cfg.ai.api_key = "sk-typed-0123456789".into();
+    *cfg.ai.script_key_mut() = "sk-typed-0123456789".into();
     cfg.save_with_key_store(&path).unwrap();
     assert_eq!(
         store.peek(LEGACY_CONNECTION_ID).as_deref(),
@@ -309,15 +328,18 @@ fn typed_keys_go_to_the_key_store_never_to_the_file() {
 
     // Store down: the key is kept for this run only and still not written.
     store.set_failing(true);
-    cfg.ai.api_key = "sk-second-0123456789".into();
+    *cfg.ai.script_key_mut() = "sk-second-0123456789".into();
     cfg.save_with_key_store(&path).unwrap();
-    assert!(matches!(cfg.ai.key_status, KeyStatus::SessionOnly(_)));
+    assert!(matches!(
+        cfg.ai.script_key_status(),
+        KeyStatus::SessionOnly(_)
+    ));
     assert!(!fs::read_to_string(&path).unwrap().contains("sk-second"));
     assert!(!cfg.ai.connections[0].has_api_key);
 
     // Clearing the key deletes the entry.
     store.set_failing(false);
-    cfg.ai.api_key = "".into();
+    *cfg.ai.script_key_mut() = "".into();
     cfg.save_with_key_store(&path).unwrap();
     assert_eq!(store.peek(LEGACY_CONNECTION_ID), None);
     assert!(!cfg.ai.connections[0].has_api_key);
@@ -328,8 +350,8 @@ fn environment_variable_is_read_but_never_written() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("config.json");
     let mut cfg = AppConfig::default();
-    cfg.ai.large_ai_provider = LargeAiProviderType::OpenAiApi;
-    cfg.ai.endpoint_url = "https://api.openai.com/v1".into();
+    let id = cfg.ai.add_connection(ConnectionPreset::OpenAi);
+    cfg.ai.routes.script = FeatureRoute::External(id);
     cfg.save_to(&path).unwrap();
     let id = AppConfig::load_from(&path).ai.connections[0].id.clone();
     let var = ai_file_manager::secrets::env_var_name(&id);
@@ -337,8 +359,8 @@ fn environment_variable_is_read_but_never_written() {
 
     let store = Arc::new(MemoryKeyStore::new());
     let mut cfg = load(&path, &store);
-    assert_eq!(cfg.ai.key_status, KeyStatus::FromEnv(var.clone()));
-    assert_eq!(cfg.ai.api_key.expose(), "sk-from-env-0123456789");
+    assert_eq!(*cfg.ai.script_key_status(), KeyStatus::FromEnv(var.clone()));
+    assert_eq!(cfg.ai.script_key().expose(), "sk-from-env-0123456789");
     cfg.save_with_key_store(&path).unwrap();
     assert_eq!(store.peek(&id), None, "env key copied into the key store");
     assert!(!fs::read_to_string(&path).unwrap().contains("sk-from-env"));
@@ -348,7 +370,7 @@ fn environment_variable_is_read_but_never_written() {
     store.set(&id, &"sk-stored-0123456789".into()).unwrap();
     std::env::set_var(&var, "sk-from-env-0123456789");
     let cfg = load(&path, &store);
-    assert_eq!(cfg.ai.api_key.expose(), "sk-stored-0123456789");
+    assert_eq!(cfg.ai.script_key().expose(), "sk-stored-0123456789");
     std::env::remove_var(&var);
 }
 
@@ -455,9 +477,12 @@ fn replaced_key_that_could_not_be_deleted_is_never_loaded_again() {
     // K2 is typed while the store is down: K2 is kept for this run, and K1 is still
     // in the store because deleting it failed too.
     store.set_failing(true);
-    cfg.ai.api_key = "sk-new-K2-0123456789".into();
+    *cfg.ai.script_key_mut() = "sk-new-K2-0123456789".into();
     cfg.save_with_key_store(&path).unwrap();
-    assert!(matches!(cfg.ai.key_status, KeyStatus::SessionOnly(_)));
+    assert!(matches!(
+        cfg.ai.script_key_status(),
+        KeyStatus::SessionOnly(_)
+    ));
     assert!(fs::read_to_string(&path)
         .unwrap()
         .contains("stale_key_in_store"));
@@ -466,9 +491,9 @@ fn replaced_key_that_could_not_be_deleted_is_never_loaded_again() {
     store.set_failing(false);
     store.set_failing_deletes(true);
     let next = load(&path, &store);
-    assert_eq!(next.ai.api_key.expose(), "", "old key came back");
+    assert_eq!(next.ai.script_key().expose(), "", "old key came back");
     assert!(matches!(
-        next.ai.key_status,
+        next.ai.script_key_status(),
         KeyStatus::StaleKeyNotRemoved(_)
     ));
     assert!(next.ai.key_notice(true).is_some());
@@ -476,26 +501,26 @@ fn replaced_key_that_could_not_be_deleted_is_never_loaded_again() {
     // Once deleting works, K1 is removed first and the marker leaves the file.
     store.set_failing_deletes(false);
     let fixed = load(&path, &store);
-    assert_eq!(fixed.ai.api_key.expose(), "");
+    assert_eq!(fixed.ai.script_key().expose(), "");
     assert_eq!(store.peek(LEGACY_CONNECTION_ID), None);
     assert!(!fs::read_to_string(&path)
         .unwrap()
         .contains("stale_key_in_store"));
-    assert_eq!(fixed.ai.key_status, KeyStatus::NoKey);
+    assert_eq!(*fixed.ai.script_key_status(), KeyStatus::NoKey);
 
     // Clearing a key whose delete fails is handled the same way.
     let mut cfg = fixed;
-    cfg.ai.api_key = "sk-third-K3-0123456789".into();
+    *cfg.ai.script_key_mut() = "sk-third-K3-0123456789".into();
     cfg.save_with_key_store(&path).unwrap();
     store.set_failing_deletes(true);
-    cfg.ai.api_key = "".into();
+    *cfg.ai.script_key_mut() = "".into();
     cfg.save_with_key_store(&path).unwrap();
     assert!(matches!(
-        cfg.ai.key_status,
+        cfg.ai.script_key_status(),
         KeyStatus::StaleKeyNotRemoved(_)
     ));
     let next = load(&path, &store);
-    assert_eq!(next.ai.api_key.expose(), "", "cleared key came back");
+    assert_eq!(next.ai.script_key().expose(), "", "cleared key came back");
 }
 
 #[test]
@@ -512,14 +537,24 @@ fn leftover_key_of_a_rule_template_config_is_parked_in_the_key_store() {
     assert!(!fs::read_to_string(&path).unwrap().contains(KEY));
     assert!(cfg.ai.legacy_key_parked);
 
-    // Picking a provider later reuses the parked key.
-    cfg.ai.large_ai_provider = LargeAiProviderType::OpenAiApi;
-    cfg.ai.endpoint_url = "https://api.openai.com/v1".into();
+    // Its provider is unknown, so a new connection never takes it silently: the user
+    // is asked, and only a yes moves it.
+    let id = cfg.ai.add_connection(ConnectionPreset::Custom);
+    assert_ne!(id, LEGACY_CONNECTION_ID);
+    assert_eq!(cfg.ai.parked_key_offer.as_deref(), Some(id.as_str()));
+    assert_eq!(cfg.ai.key(&id).expose(), "", "attached without asking");
+    cfg.ai.routes.script = FeatureRoute::External(id.clone());
+    assert!(cfg.adopt_parked_key(&id));
     cfg.save_with_key_store(&path).unwrap();
+    assert_eq!(
+        store.peek(LEGACY_CONNECTION_ID),
+        None,
+        "parked entry deleted"
+    );
     let next = load(&path, &store);
-    assert_eq!(next.ai.connections[0].id, LEGACY_CONNECTION_ID);
+    assert_eq!(next.ai.connections[0].id, id);
     assert!(next.ai.connections[0].has_api_key);
-    assert_eq!(next.ai.api_key.expose(), KEY);
+    assert_eq!(next.ai.script_key().expose(), KEY);
     assert!(!next.ai.legacy_key_parked);
 
     // Only a failing store leads to the dialog.
@@ -539,10 +574,10 @@ fn typing_a_new_key_settles_the_pending_plaintext_question() {
     assert!(cfg.ai.needs_legacy_key_decision());
 
     store.set_failing(false);
-    cfg.ai.api_key = "sk-replacement-0123456789".into();
+    *cfg.ai.script_key_mut() = "sk-replacement-0123456789".into();
     cfg.save_with_key_store(&path).unwrap();
     assert!(!cfg.ai.needs_legacy_key_decision(), "dialog must close");
-    assert_eq!(cfg.ai.key_status, KeyStatus::Stored);
+    assert_eq!(*cfg.ai.script_key_status(), KeyStatus::Stored);
     assert_eq!(cfg.ai.key_notice(true), None, "no 'plaintext remains' text");
     let text = fs::read_to_string(&path).unwrap();
     assert!(!text.contains(KEY) && !text.contains("sk-replacement"));
@@ -556,21 +591,24 @@ fn first_key_without_any_key_store_leaves_no_stale_marker() {
     for _ in 0..2 {
         let mut cfg = run();
         assert_eq!(cfg.ai.key_notice(true), None, "warning at start");
-        assert_eq!(cfg.ai.key_status, KeyStatus::NoKey);
-        cfg.ai.api_key = "sk-session-0123456789".into();
+        assert_eq!(*cfg.ai.script_key_status(), KeyStatus::NoKey);
+        *cfg.ai.script_key_mut() = "sk-session-0123456789".into();
         cfg.save_with_key_store(&path).unwrap();
-        assert!(matches!(cfg.ai.key_status, KeyStatus::SessionOnly(_)));
+        assert!(matches!(
+            cfg.ai.script_key_status(),
+            KeyStatus::SessionOnly(_)
+        ));
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains("stale_key_in_store"), "{}", text);
         assert!(!text.contains("sk-session"));
     }
     // Clearing a session-only key with no store is not a stale key either.
     let mut cfg = run();
-    cfg.ai.api_key = "sk-session-0123456789".into();
+    *cfg.ai.script_key_mut() = "sk-session-0123456789".into();
     cfg.save_with_key_store(&path).unwrap();
-    cfg.ai.api_key = "".into();
+    *cfg.ai.script_key_mut() = "".into();
     cfg.save_with_key_store(&path).unwrap();
-    assert_eq!(cfg.ai.key_status, KeyStatus::NoKey);
+    assert_eq!(*cfg.ai.script_key_status(), KeyStatus::NoKey);
     assert_eq!(run().ai.key_notice(false), None);
 }
 
@@ -583,9 +621,12 @@ fn key_written_late_after_a_timeout_is_deleted_on_the_next_run() {
     let id = cfg.ai.connections[0].id.clone();
 
     store.set_timing_out(true);
-    cfg.ai.api_key = "sk-typed-0123456789".into();
+    *cfg.ai.script_key_mut() = "sk-typed-0123456789".into();
     cfg.save_with_key_store(&path).unwrap();
-    assert!(matches!(cfg.ai.key_status, KeyStatus::SessionOnly(_)));
+    assert!(matches!(
+        cfg.ai.script_key_status(),
+        KeyStatus::SessionOnly(_)
+    ));
     assert!(fs::read_to_string(&path)
         .unwrap()
         .contains("stale_key_in_store"));
@@ -595,7 +636,7 @@ fn key_written_late_after_a_timeout_is_deleted_on_the_next_run() {
     store.set(&id, &"sk-typed-0123456789".into()).unwrap();
 
     let next = load(&path, &store);
-    assert_eq!(next.ai.api_key.expose(), "", "late key was loaded");
+    assert_eq!(next.ai.script_key().expose(), "", "late key was loaded");
     assert_eq!(store.peek(&id), None);
     assert_eq!(next.ai.key_notice(true), None);
     assert!(!fs::read_to_string(&path)
@@ -657,4 +698,335 @@ fn previous_release_still_finds_its_provider_settings() {
         assert_eq!(again.ai.connections, cfg.ai.connections);
         assert_eq!(again.ai.routes, cfg.ai.routes);
     }
+}
+
+fn load_in(path: &Path, store: &Arc<MemoryKeyStore>, data: &Path) -> AppConfig {
+    AppConfig::load_with(
+        path,
+        KeyStoreHandle(store.clone()),
+        Some(data.to_path_buf()),
+    )
+}
+
+#[test]
+fn a_replaced_key_stays_gone_after_an_older_version_rewrites_the_config() {
+    let dir = tempdir().unwrap();
+    let data = dir.path().join("data");
+    let path = write_v0(&dir, "OpenAiApi", "https://api.openai.com/v1", "gpt-x", KEY);
+    let store = Arc::new(MemoryKeyStore::new());
+    let mut cfg = load_in(&path, &store, &data);
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID).as_deref(), Some(KEY));
+
+    // K2 replaces K1 while the store is down: K1 cannot be deleted.
+    store.set_failing(true);
+    *cfg.ai.script_key_mut() = "sk-new-K2-0123456789".into();
+    cfg.save_with_key_store(&path).unwrap();
+    let pending = cfg.pending_deletes_path().unwrap();
+    assert!(fs::read_to_string(&pending)
+        .unwrap()
+        .contains(LEGACY_CONNECTION_ID));
+
+    // The previous release saves: no version, no connections, no stale marker.
+    write_v0(&dir, "OpenAiApi", "https://api.openai.com/v1", "gpt-x", "");
+    store.set_failing(false);
+    let next = load_in(&path, &store, &data);
+    assert_eq!(next.ai.script_key().expose(), "", "K1 came back");
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID), None, "K1 still stored");
+    assert!(!pending.exists(), "list kept after the delete worked");
+}
+
+#[test]
+fn a_removed_connection_whose_key_could_not_be_deleted_is_cleaned_up_later() {
+    let dir = tempdir().unwrap();
+    let data = dir.path().join("data");
+    let path = write_v0(&dir, "OpenAiApi", "https://api.openai.com/v1", "gpt-x", KEY);
+    let store = Arc::new(MemoryKeyStore::new());
+    let mut cfg = load_in(&path, &store, &data);
+
+    store.set_failing_deletes(true);
+    assert!(cfg.remove_connection(LEGACY_CONNECTION_ID).is_err());
+    cfg.save_with_key_store(&path).unwrap();
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID).as_deref(), Some(KEY));
+
+    store.set_failing_deletes(false);
+    load_in(&path, &store, &data);
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID), None);
+    assert!(!cfg.pending_deletes_path().unwrap().exists());
+}
+
+#[test]
+fn consent_is_bound_to_scheme_host_and_port_and_asked_again_when_they_change() {
+    use ai_file_manager::ai_connection::AiFeature;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let store = Arc::new(MemoryKeyStore::new());
+    let mut cfg = AppConfig::default();
+    let id = cfg.ai.add_connection(ConnectionPreset::Custom);
+    cfg.ai.connection_mut(&id).unwrap().base_url = "https://llm.example.com/v1".into();
+    assert!(!cfg
+        .ai
+        .connection(&id)
+        .unwrap()
+        .has_consent(AiFeature::Script));
+    assert!(
+        !cfg.ai
+            .grant_consent(&id, AiFeature::Script, "https://other.example.com:443"),
+        "an answer for another address is not recorded"
+    );
+    assert!(cfg
+        .ai
+        .grant_consent(&id, AiFeature::Script, "https://llm.example.com:443"));
+    let c = cfg.ai.connection(&id).unwrap();
+    assert!(c.has_consent(AiFeature::Script));
+    assert!(!c.has_consent(AiFeature::Vision), "per feature");
+
+    // Saved and loaded with its origin.
+    cfg.save_to(&path).unwrap();
+    let mut cfg = load(&path, &store);
+    assert!(cfg
+        .ai
+        .connection(&id)
+        .unwrap()
+        .has_consent(AiFeature::Script));
+
+    // Another scheme, host or port: asked again. Another path, the default port
+    // written out or another case keeps it.
+    let c = cfg.ai.connection_mut(&id).unwrap();
+    for other in [
+        "http://llm.example.com/v1",
+        "https://llm.example.com:8443/v1",
+        "https://llm.example.org/v1",
+    ] {
+        c.base_url = other.into();
+        assert!(!c.has_consent(AiFeature::Script), "{}", other);
+    }
+    for same in [
+        "https://LLM.example.com:443/api",
+        "https://llm.example.com",
+        "https://user@llm.example.com/v1/",
+    ] {
+        c.base_url = same.into();
+        assert!(c.has_consent(AiFeature::Script), "{}", same);
+    }
+    c.base_url = "https://evil.example.net/v1".into();
+    assert!(!c.has_consent(AiFeature::Script));
+    c.base_url = "http://localhost:8080/v1".into();
+    assert!(c.has_consent(AiFeature::Script), "this PC needs none");
+    c.base_url = "http://evil.com\\@localhost:8080/v1".into();
+    assert!(!c.has_consent(AiFeature::Script), "parsed as ureq does");
+}
+
+#[test]
+fn a_migrated_connection_asks_once_when_it_is_or_becomes_external() {
+    use ai_file_manager::ai_connection::AiFeature;
+    let dir = tempdir().unwrap();
+    let path = write_v0(&dir, "LocalOllama", "http://localhost:11434", "m", "");
+    let mut cfg = load(&path, &Arc::new(MemoryKeyStore::new()));
+    let c = cfg.ai.connection_mut(LEGACY_CONNECTION_ID).unwrap();
+    assert!(c.has_consent(AiFeature::Script), "local: not asked");
+    c.base_url = "https://ollama.example.com/v1".into();
+    assert!(!c.has_consent(AiFeature::Script), "now external: asked");
+
+    let dir = tempdir().unwrap();
+    let path = write_v0(&dir, "OpenAiApi", "https://api.openai.com/v1", "g", "");
+    let cfg = load(&path, &Arc::new(MemoryKeyStore::new()));
+    assert!(!cfg
+        .ai
+        .connection(LEGACY_CONNECTION_ID)
+        .unwrap()
+        .has_consent(AiFeature::Script));
+}
+
+#[test]
+fn consent_entries_this_version_cannot_read_are_dropped_not_fatal() {
+    use ai_file_manager::ai_connection::AiFeature;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let mut cfg = AppConfig::default();
+    let id = cfg.ai.add_connection(ConnectionPreset::OpenAi);
+    cfg.language = ai_file_manager::config::Language::English;
+    let mut json = serde_json::to_value(&cfg).unwrap();
+    let conn = json["ai"]["connections"][0].as_object_mut().unwrap();
+    conn.insert("consent".into(), serde_json::json!(["Script", {"x": 1}]));
+    fs::write(&path, json.to_string()).unwrap();
+    let cfg = load(&path, &Arc::new(MemoryKeyStore::new()));
+    assert_eq!(cfg.language, ai_file_manager::config::Language::English);
+    let c = cfg.ai.connection(&id).unwrap();
+    assert!(c.consent.is_empty());
+    assert!(!c.has_consent(AiFeature::Script));
+}
+
+/// A version 1 config whose migrated connection points at `base`, with the old
+/// plaintext key still in the file (the store failed when it was first moved). The
+/// key's origin is recorded, or with `None` only the old provider fields say it.
+fn write_v1_with_key_in_file(dir: &TempDir, base: &str, origin: Option<&str>) -> PathBuf {
+    let path = dir.path().join("config.json");
+    let mut cfg = AppConfig::default();
+    cfg.ai
+        .connections
+        .push(ai_file_manager::config::ConnectionProfile {
+            base_url: base.to_string(),
+            ..ai_file_manager::config::ConnectionProfile::from_preset(
+                LEGACY_CONNECTION_ID.to_string(),
+                ConnectionPreset::OpenAi,
+            )
+        });
+    cfg.ai.routes.script = FeatureRoute::External(LEGACY_CONNECTION_ID.into());
+    cfg.ai.legacy_key_origin = origin.map(str::to_string);
+    cfg.ai.large_ai_provider = LargeAiProviderType::OpenAiApi;
+    cfg.ai.endpoint_url = "https://api.openai.com/v1".into();
+    cfg.ai.legacy_key_in_file = Some(KEY.into());
+    fs::write(&path, serde_json::to_string(&cfg).unwrap()).unwrap();
+    path
+}
+
+#[test]
+fn the_old_key_goes_only_to_the_migrated_connection_of_the_same_provider() {
+    const ORIGIN: Option<&str> = Some("https://api.openai.com:443");
+    // Same scheme, host and port as the old provider: moved to the key store for it.
+    for (base, origin) in [
+        ("https://api.openai.com/v1", ORIGIN),
+        ("https://API.openai.com:443/v1/", ORIGIN),
+    ] {
+        let dir = tempdir().unwrap();
+        let path = write_v1_with_key_in_file(&dir, base, origin);
+        let store = Arc::new(MemoryKeyStore::new());
+        let cfg = load(&path, &store);
+        assert_eq!(
+            store.peek(LEGACY_CONNECTION_ID).as_deref(),
+            Some(KEY),
+            "{}",
+            base
+        );
+        assert_eq!(cfg.ai.key(LEGACY_CONNECTION_ID).expose(), KEY);
+        assert!(!fs::read_to_string(&path).unwrap().contains(KEY));
+    }
+
+    // The connection now points elsewhere (another host, plain http, another port),
+    // or the key's origin was never recorded: the key is given to nothing and stays in
+    // the file, with a notice.
+    for (base, origin) in [
+        ("https://api.openai.com/v1", None),
+        ("https://proxy.example.com/v1", ORIGIN),
+        ("http://api.openai.com/v1", ORIGIN),
+        ("https://api.openai.com:8443/v1", ORIGIN),
+        ("http://api.openai.com/v1", None),
+        ("https://api.openai.com:8443/v1", None),
+    ] {
+        let dir = tempdir().unwrap();
+        let path = write_v1_with_key_in_file(&dir, base, origin);
+        let store = Arc::new(MemoryKeyStore::new());
+        let cfg = load(&path, &store);
+        assert_eq!(
+            store.peek(LEGACY_CONNECTION_ID),
+            None,
+            "{} {:?}",
+            base,
+            origin
+        );
+        assert_eq!(cfg.ai.key(LEGACY_CONNECTION_ID).expose(), "");
+        assert!(cfg.ai.legacy_key_in_file.is_some());
+        assert!(cfg.ai.key_notice(false).unwrap().contains("old settings"));
+    }
+}
+
+#[test]
+fn migration_records_the_origin_of_the_old_key() {
+    let dir = tempdir().unwrap();
+    let path = write_v0(&dir, "OpenAiApi", "https://api.openai.com/v1", "g", "");
+    let cfg = load(&path, &Arc::new(MemoryKeyStore::new()));
+    assert_eq!(
+        cfg.ai.legacy_key_origin.as_deref(),
+        Some("https://api.openai.com:443")
+    );
+    let dir = tempdir().unwrap();
+    let path = write_v0(&dir, "LocalOllama", "http://localhost:11434", "g", "");
+    let cfg = load(&path, &Arc::new(MemoryKeyStore::new()));
+    assert_eq!(
+        cfg.ai.legacy_key_origin.as_deref(),
+        Some("http://localhost:11434")
+    );
+}
+
+#[test]
+fn a_declined_parked_key_is_not_attached() {
+    let dir = tempdir().unwrap();
+    let path = write_v0(&dir, "BuiltInSmartSynthesizer", "", "m", KEY);
+    let store = Arc::new(MemoryKeyStore::new());
+    let mut cfg = load(&path, &store);
+    let id = cfg.ai.add_connection(ConnectionPreset::Custom);
+    assert!(cfg.ai.parked_key_offer.is_some());
+    cfg.ai.decline_parked_key();
+    let second = cfg.ai.add_connection(ConnectionPreset::Custom);
+    assert!(
+        cfg.ai.parked_key_offer.is_none(),
+        "not asked again this run"
+    );
+    cfg.save_with_key_store(&path).unwrap();
+    let next = load(&path, &store);
+    assert_eq!(next.ai.key(&id).expose(), "");
+    assert_eq!(next.ai.key(&second).expose(), "");
+    assert!(next.ai.legacy_key_parked, "still parked");
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID).as_deref(), Some(KEY));
+}
+
+#[test]
+fn a_damaged_pending_delete_list_is_set_aside_with_a_notice() {
+    let dir = tempdir().unwrap();
+    let data = dir.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let path = write_v0(&dir, "OpenAiApi", "https://api.openai.com/v1", "gpt-x", "");
+    fs::write(data.join("pending-key-deletes.json"), b"{not json").unwrap();
+    let store = Arc::new(MemoryKeyStore::new());
+    let cfg = load_in(&path, &store, &data);
+    let aside = data.join("pending-key-deletes.json.corrupt");
+    assert_eq!(fs::read(&aside).unwrap(), b"{not json");
+    assert!(!data.join("pending-key-deletes.json").exists());
+    assert!(cfg.startup_notice(false).unwrap().contains("set aside"));
+    assert!(cfg.startup_notice(true).unwrap().contains("손상"));
+
+    // A second damaged file does not overwrite the first one set aside.
+    fs::write(data.join("pending-key-deletes.json"), b"[1,2").unwrap();
+    load_in(&path, &store, &data);
+    assert_eq!(fs::read(&aside).unwrap(), b"{not json");
+    let kept = fs::read_dir(&data)
+        .unwrap()
+        .filter(|e| {
+            let name = e.as_ref().unwrap().file_name();
+            name.to_string_lossy().ends_with(".corrupt")
+        })
+        .count();
+    assert_eq!(kept, 2);
+}
+
+#[test]
+fn two_running_copies_keep_each_others_pending_deletes() {
+    let dir = tempdir().unwrap();
+    let data = dir.path().join("data");
+    let path = dir.path().join("config.json");
+    let store = Arc::new(MemoryKeyStore::new());
+    let mut cfg = AppConfig::default();
+    let a = cfg.ai.add_connection(ConnectionPreset::OpenAi);
+    let b = cfg.ai.add_connection(ConnectionPreset::Anthropic);
+    cfg.save_to(&path).unwrap();
+    store.set(&a, &"sk-a-0123456789".into()).unwrap();
+    store.set(&b, &"sk-b-0123456789".into()).unwrap();
+
+    // Both copies loaded the same settings; each removes a different connection
+    // while deletes fail.
+    let mut first = load_in(&path, &store, &data);
+    let mut second = load_in(&path, &store, &data);
+    store.set_failing_deletes(true);
+    assert!(first.remove_connection(&a).is_err());
+    assert!(second.remove_connection(&b).is_err());
+    let list = fs::read_to_string(first.pending_deletes_path().unwrap()).unwrap();
+    let ids: Vec<String> = serde_json::from_str(&list).unwrap();
+    assert!(ids.contains(&a) && ids.contains(&b), "{:?}", ids);
+
+    // Once deletes work, both keys go.
+    store.set_failing_deletes(false);
+    load_in(&path, &store, &data);
+    assert_eq!(store.peek(&a), None);
+    assert_eq!(store.peek(&b), None);
+    assert!(!first.pending_deletes_path().unwrap().exists());
 }

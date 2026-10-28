@@ -1,9 +1,14 @@
-use crate::config::{AiConfig, LargeAiProviderType};
+use crate::ai_connection::{
+    AiEndpoint, AiError, AiFeature, ChatRequest, ConnectionHealth, OpenAiCompatClient,
+};
+use crate::config::{AiConfig, ConnectionProfile, FeatureRoute};
 use crate::fs_engine::FileEntry;
 use crate::i18n::I18n;
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SecurityRiskLevel {
@@ -74,12 +79,105 @@ pub struct AgentExecutionRecord {
     pub stderr: String,
 }
 
+/// A request held back until the user agrees to send data to a connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsentRequest {
+    pub connection_id: String,
+    pub feature: AiFeature,
+    /// Where the data would go when the user was asked
+    /// ([`crate::config::ConnectionProfile::origin`]). If the scheme, host or port
+    /// changes before they answer, the answer is not recorded and they are asked again.
+    pub origin: String,
+}
+
+/// What a script request sends, shown before the user agrees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptPayload {
+    pub system: String,
+    pub user: String,
+}
+
+impl ScriptPayload {
+    pub fn new(
+        prompt: &str,
+        active_dir: &Path,
+        target_dir: &Path,
+        selected_paths: &[PathBuf],
+    ) -> Self {
+        Self {
+            system: build_system_instruction(active_dir, target_dir, selected_paths),
+            user: prompt.to_string(),
+        }
+    }
+
+    /// The text of "preview what will be sent".
+    pub fn preview(&self) -> String {
+        format!("[system]\n{}\n\n[user]\n{}", self.system, self.user)
+    }
+}
+
+/// A script request running on a worker thread.
+struct ScriptJob {
+    rx: mpsc::Receiver<Result<String, AiError>>,
+    prompt: String,
+    working_dir: PathBuf,
+    label: String,
+}
+
+/// What the consent prompt says about sending `feature` to `conn`.
+pub fn consent_text(conn: &ConnectionProfile, feature: AiFeature, is_ko: bool) -> String {
+    let host = crate::ai_connection::url_host(&conn.base_url);
+    let what = match (feature, is_ko) {
+        (AiFeature::Script, true) => "입력한 요청 문장, 현재 폴더와 대상 폴더의 전체 경로, 선택한 파일 이름(최대 30개)",
+        (AiFeature::Script, false) => "your request, the full paths of the current and target folders, and the names of up to 30 selected files",
+        (AiFeature::Classify, true) => "파일 이름, 경로, 크기, 수정 날짜",
+        (AiFeature::Classify, false) => "file names, paths, sizes and modification dates",
+        (AiFeature::Vision, true) => "이미지 파일의 축소본",
+        (AiFeature::Vision, false) => "reduced copies of image files",
+        (AiFeature::Embed, true) => "파일 이름과 문서 내용 일부",
+        (AiFeature::Embed, false) => "file names and parts of document text",
+    };
+    if conn.is_external() {
+        if is_ko {
+            format!(
+                "🌐 외부 전송: '{}' ({}) 서버로 {} 기능의 데이터를 보냅니다.\n보내는 내용: {}.\n이 서버의 운영자는 보낸 내용을 보관하거나 학습에 쓸 수 있습니다.",
+                conn.name, host, feature.label(true), what
+            )
+        } else {
+            format!(
+                "🌐 External: data for {} is sent to '{}' ({}).\nWhat is sent: {}.\nThe operator of this server may keep it or train on it.",
+                feature.label(false), conn.name, host, what
+            )
+        }
+    } else if is_ko {
+        format!(
+            "🖥 내 PC의 서버: '{}' ({})로 {}을(를) 보냅니다. 이 서버가 설정에 따라 다른 곳으로 다시 보낼 수도 있습니다.",
+            conn.name, host, what
+        )
+    } else {
+        format!(
+            "🖥 Server on this PC: {} goes to '{}' ({}). That server may forward it elsewhere, depending on its setup.",
+            what, conn.name, host
+        )
+    }
+}
+
 pub struct LargeAiAgent {
     pub prompt_input: String,
+    /// Set by the panel's settings button; the app opens the settings window.
     pub show_settings_panel: bool,
     pub pending_review: Option<PendingScriptReview>,
     pub execution_history: Vec<AgentExecutionRecord>,
     pub status_message: Option<String>,
+    /// Failure counts per connection, shared with the settings window.
+    pub health: ConnectionHealth,
+    pub pending_consent: Option<ConsentRequest>,
+    /// The config changed (consent given) and should be saved.
+    pub save_requested: bool,
+    /// The last request failed; offer "try again".
+    pub can_retry: bool,
+    show_preview: bool,
+    job: Option<ScriptJob>,
 }
 
 impl Default for LargeAiAgent {
@@ -90,6 +188,12 @@ impl Default for LargeAiAgent {
             pending_review: None,
             execution_history: Vec::new(),
             status_message: None,
+            health: ConnectionHealth::default(),
+            pending_consent: None,
+            save_requested: false,
+            can_retry: false,
+            show_preview: false,
+            job: None,
         }
     }
 }
@@ -116,10 +220,31 @@ impl LargeAiAgent {
             return;
         }
 
-        // External providers never fall back to the rule template script: a failure is
+        if self.job.is_some() {
+            self.status_message = Some(if is_ko {
+                "⏳ 이전 요청을 처리하는 중입니다.".to_string()
+            } else {
+                "⏳ The previous request is still running.".to_string()
+            });
+            return;
+        }
+        self.can_retry = false;
+        self.pending_consent = None;
+
+        // An AI connection never falls back to the rule template script: a failure is
         // reported as an error and nothing is queued for review.
-        let generated = match ai_cfg.large_ai_provider {
-            LargeAiProviderType::BuiltInSmartSynthesizer => {
+        let id = match &ai_cfg.routes.script {
+            FeatureRoute::External(id) => id.clone(),
+            // No built-in script model yet; never substitute the rule template.
+            FeatureRoute::Local => {
+                self.fail(if is_ko {
+                    "❌ 내장 로컬 스크립트 모델은 아직 없습니다. [AI 연결 설정]에서 연결이나 규칙 템플릿을 고르세요.".to_string()
+                } else {
+                    "❌ There is no built-in script model yet. Pick a connection or the rule template in [AI Connection Settings].".to_string()
+                });
+                return;
+            }
+            FeatureRoute::Off => {
                 let (exp, code) = synthesize_local_agent_script(
                     &prompt,
                     active_dir,
@@ -133,60 +258,188 @@ impl LargeAiAgent {
                 } else {
                     "[Rule template]"
                 };
-                Ok((
+                self.queue_review(
+                    ai_cfg,
+                    prompt,
+                    active_dir.to_path_buf(),
                     "Rule template script".to_string(),
                     format!("{} {}", tag, exp),
                     code,
-                ))
-            }
-            LargeAiProviderType::LocalOllama => {
-                call_ollama_api(ai_cfg, &prompt, active_dir, target_dir, selected_paths)
-                    .map(|(exp, code)| (format!("Ollama ({})", ai_cfg.model_name), exp, code))
-            }
-            LargeAiProviderType::LocalOpenAiCompatible | LargeAiProviderType::OpenAiApi => {
-                call_openai_compatible_api(ai_cfg, &prompt, active_dir, target_dir, selected_paths)
-                    .map(|(exp, code)| (format!("OpenAI API ({})", ai_cfg.model_name), exp, code))
-            }
-            LargeAiProviderType::AnthropicApi => {
-                call_anthropic_api(ai_cfg, &prompt, active_dir, target_dir, selected_paths)
-                    .map(|(exp, code)| (format!("Anthropic ({})", ai_cfg.model_name), exp, code))
-            }
-            LargeAiProviderType::GeminiApi => {
-                call_gemini_api(ai_cfg, &prompt, active_dir, target_dir, selected_paths)
-                    .map(|(exp, code)| (format!("Gemini ({})", ai_cfg.model_name), exp, code))
-            }
-        };
-        let (provider_label, explanation, script_code) = match generated {
-            Ok(v) => v,
-            Err(err) => {
-                // Transport errors can echo the request URL; never show a key.
-                let err = redact_secrets(&err, ai_cfg.api_key.expose());
-                self.pending_review = None;
-                self.status_message = Some(if is_ko {
-                    format!("❌ 스크립트 생성 실패 (외부 AI 연결): {}", err)
-                } else {
-                    format!(
-                        "❌ Script generation failed (external AI connection): {}",
-                        err
-                    )
-                });
+                    is_ko,
+                );
                 return;
             }
         };
+        let Some(target) = ai_cfg.connection_target(&id) else {
+            self.fail(
+                if is_ko {
+                    "❌ 스크립트 생성 실패: 설정한 AI 연결이 없습니다. [AI 연결 설정]에서 다시 고르세요.".to_string()
+                } else {
+                    "❌ Script generation failed: the chosen AI connection no longer exists. Pick one in [AI Connection Settings].".to_string()
+                },
+            );
+            return;
+        };
+        // A server on this computer needs no consent; an external one needs it for its
+        // current origin.
+        let conn = ai_cfg.connection(&id);
+        if !conn.is_some_and(|c| c.has_consent(AiFeature::Script)) {
+            self.pending_consent = Some(ConsentRequest {
+                connection_id: id,
+                feature: AiFeature::Script,
+                origin: conn.map(|c| c.origin()).unwrap_or_default(),
+            });
+            self.status_message = Some(if is_ko {
+                "보내기 전에 아래 내용을 확인하고 동의해 주세요.".to_string()
+            } else {
+                "Please review and agree below before anything is sent.".to_string()
+            });
+            return;
+        }
 
+        let payload = ScriptPayload::new(&prompt, active_dir, target_dir, selected_paths);
+        let label = format!("{} ({})", target.name, target.model);
+        let health = self.health.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let client = OpenAiCompatClient::new(target);
+            let req = ChatRequest {
+                system: payload.system,
+                user: payload.user,
+                image_data_url: None,
+                max_tokens: None,
+            };
+            let id = client.target().id.clone();
+            let result = health.run(&id, || client.chat(&req), std::thread::sleep);
+            let _ = tx.send(result);
+        });
+        self.job = Some(ScriptJob {
+            rx,
+            prompt,
+            working_dir: active_dir.to_path_buf(),
+            label,
+        });
+        self.pending_review = None;
+        self.status_message = Some(if is_ko {
+            "⏳ AI가 스크립트를 만드는 중입니다…".to_string()
+        } else {
+            "⏳ The AI is writing the script…".to_string()
+        });
+    }
+
+    /// Takes the user's answer to [`Self::pending_consent`]. A yes is recorded only for
+    /// the origin that was shown: if the address moved meanwhile, nothing is recorded
+    /// and the request, sent again, asks again. Returns whether to send the request
+    /// again.
+    pub fn answer_consent(&mut self, ai_cfg: &mut AiConfig, agree: bool, is_ko: bool) -> bool {
+        let Some(req) = self.pending_consent.take() else {
+            return false;
+        };
+        if !agree {
+            self.status_message = Some(if is_ko {
+                "보내지 않았습니다.".to_string()
+            } else {
+                "Nothing was sent.".to_string()
+            });
+            return false;
+        }
+        if ai_cfg.grant_consent(&req.connection_id, req.feature, &req.origin) {
+            self.save_requested = true;
+        }
+        true
+    }
+
+    /// Whether a script request is running.
+    pub fn is_busy(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// Takes the answer of a running request, if it has arrived.
+    pub fn poll(&mut self, ai_cfg: &AiConfig, is_ko: bool) {
+        let Some(job) = &self.job else {
+            return;
+        };
+        let result = match job.rx.try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(AiError::BadResponse("worker stopped".to_string()))
+            }
+        };
+        let job = self.job.take().expect("checked above");
+        match result {
+            Ok(text) => {
+                let code = strip_code_fences(&text);
+                let explanation = if is_ko {
+                    format!("{}이(가) 만든 스크립트입니다.", job.label)
+                } else {
+                    format!("Generated by {}.", job.label)
+                };
+                self.queue_review(
+                    ai_cfg,
+                    job.prompt,
+                    job.working_dir,
+                    job.label,
+                    explanation,
+                    code,
+                    is_ko,
+                );
+            }
+            Err(err) => {
+                // `AiError` texts are already redacted.
+                self.fail(if is_ko {
+                    format!(
+                        "❌ 스크립트 생성 실패 (외부 AI 연결): {}",
+                        err.message(true)
+                    )
+                } else {
+                    format!(
+                        "❌ Script generation failed (external AI connection): {}",
+                        err.message(false)
+                    )
+                });
+            }
+        }
+    }
+
+    /// Waits up to `limit` for a running request (tests and scripts without a UI).
+    pub fn wait(&mut self, ai_cfg: &AiConfig, is_ko: bool, limit: Duration) {
+        let end = std::time::Instant::now() + limit;
+        while self.job.is_some() && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+            self.poll(ai_cfg, is_ko);
+        }
+    }
+
+    fn fail(&mut self, message: String) {
+        self.pending_review = None;
+        self.can_retry = true;
+        self.status_message = Some(message);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn queue_review(
+        &mut self,
+        ai_cfg: &AiConfig,
+        prompt: String,
+        working_dir: PathBuf,
+        provider_used: String,
+        explanation: String,
+        script_code: String,
+        is_ko: bool,
+    ) {
         let audit = audit_script_security(
             &script_code,
-            active_dir,
+            &working_dir,
             ai_cfg.block_outside_workspace,
             is_ko,
         );
-
         self.pending_review = Some(PendingScriptReview {
             prompt,
-            provider_used: provider_label,
+            provider_used,
             explanation,
             script_code,
-            working_dir: active_dir.to_path_buf(),
+            working_dir,
             audit,
             user_confirmed_high_risk: false,
         });
@@ -287,97 +540,73 @@ impl LargeAiAgent {
         is_ko: bool,
     ) -> bool {
         let mut executed = false;
+        self.poll(ai_cfg, is_ko);
+        if self.is_busy() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
 
         ui.horizontal_wrapped(|ui| {
             ui.strong(format!("🤖 {}", i18n.large_ai_panel_title()));
             if ui
                 .small_button(if is_ko {
-                    "⚙ 모델/API 설정"
+                    "⚙ AI 연결 설정"
                 } else {
-                    "⚙ Model/API Config"
+                    "⚙ AI Connections"
                 })
                 .clicked()
             {
-                self.show_settings_panel = !self.show_settings_panel;
+                self.show_settings_panel = true;
             }
         });
 
-        // Provider & Security Settings Collapsible Box
-        if self.show_settings_panel {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.strong(if is_ko {
-                    "대형 AI 모델 제공자 및 API 설정"
+        // Where scripts go.
+        let script_conn = match &ai_cfg.routes.script {
+            FeatureRoute::External(id) => ai_cfg.connection(id),
+            _ => None,
+        };
+        match script_conn {
+            Some(c) => {
+                let badge = if c.is_external() {
+                    if is_ko {
+                        "🌐 외부 전송"
+                    } else {
+                        "🌐 External"
+                    }
+                } else if is_ko {
+                    "🖥 내 PC의 서버"
                 } else {
-                    "Large AI Provider & API Configuration"
-                });
-                egui::ComboBox::from_id_salt("large_ai_provider_combo")
-                    .selected_text(format!("{:?}", ai_cfg.large_ai_provider))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut ai_cfg.large_ai_provider,
-                            LargeAiProviderType::BuiltInSmartSynthesizer,
+                    "🖥 Server on this PC"
+                };
+                ui.small(format!("{}: {} ({})", badge, c.name, c.model));
+                if let Some(left) = self
+                    .health
+                    .disconnected_for(&c.id, std::time::Instant::now())
+                {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(248, 113, 113),
                             if is_ko {
-                                "규칙 템플릿 스크립트"
+                                format!("끊김 ({}초 뒤 다시 시도)", left.as_secs())
                             } else {
-                                "Rule template script"
+                                format!("Disconnected (retrying in {} s)", left.as_secs())
                             },
                         );
-                        ui.selectable_value(
-                            &mut ai_cfg.large_ai_provider,
-                            LargeAiProviderType::LocalOllama,
-                            "Local LLM — Ollama (http://localhost:11434)",
-                        );
-                        ui.selectable_value(
-                            &mut ai_cfg.large_ai_provider,
-                            LargeAiProviderType::LocalOpenAiCompatible,
-                            "Local LLM — LM Studio / llama.cpp (OpenAI Compatible)",
-                        );
-                        ui.selectable_value(
-                            &mut ai_cfg.large_ai_provider,
-                            LargeAiProviderType::OpenAiApi,
-                            "Cloud API — OpenAI (GPT-4o / o3)",
-                        );
-                        ui.selectable_value(
-                            &mut ai_cfg.large_ai_provider,
-                            LargeAiProviderType::AnthropicApi,
-                            "Cloud API — Anthropic Claude",
-                        );
-                        ui.selectable_value(
-                            &mut ai_cfg.large_ai_provider,
-                            LargeAiProviderType::GeminiApi,
-                            "Cloud API — Google Gemini",
-                        );
+                        if ui
+                            .small_button(if is_ko { "다시 연결" } else { "Reconnect" })
+                            .clicked()
+                        {
+                            self.health.reconnect(&c.id);
+                        }
                     });
-
-                if ai_cfg.large_ai_provider != LargeAiProviderType::BuiltInSmartSynthesizer {
-                    ui.horizontal(|ui| {
-                        ui.label("Endpoint:");
-                        ui.text_edit_singleline(&mut ai_cfg.endpoint_url);
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Model:");
-                        ui.text_edit_singleline(&mut ai_cfg.model_name);
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("API Key:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut ai_cfg.api_key).password(true),
-                        );
-                    });
-                    if let Some(notice) = ai_cfg.key_notice(is_ko) {
-                        ui.small(notice);
-                    }
                 }
-
-                ui.checkbox(
-                    &mut ai_cfg.block_outside_workspace,
-                    if is_ko {
-                        "🛡 현재 작업 폴더 외부 경로 접근 차단 정책"
-                    } else {
-                        "🛡 Block paths outside active directory"
-                    },
-                );
-            });
+            }
+            None => {
+                ui.small(if is_ko {
+                    "AI 연결 없음: 규칙 템플릿 스크립트를 만듭니다."
+                } else {
+                    "No AI connection: rule template scripts."
+                });
+            }
         }
 
         // Workspace Context Badge
@@ -406,14 +635,110 @@ impl LargeAiAgent {
                 .hint_text(i18n.ai_prompt_placeholder()),
         );
 
-        if ui
-            .button(
+        let mut generate = false;
+        ui.horizontal_wrapped(|ui| {
+            let button = egui::Button::new(
                 egui::RichText::new(format!("🚀 {}", i18n.ai_generate_script_btn()))
                     .strong()
                     .color(egui::Color32::from_rgb(56, 189, 248)),
+            );
+            if ui.add_enabled(!self.is_busy(), button).clicked() {
+                generate = true;
+            }
+            if self.is_busy() {
+                ui.spinner();
+            }
+            if script_conn.is_some() {
+                ui.toggle_value(
+                    &mut self.show_preview,
+                    if is_ko {
+                        "보낼 내용 미리보기"
+                    } else {
+                        "Preview what is sent"
+                    },
+                );
+            }
+        });
+        if self.show_preview && script_conn.is_some() {
+            let preview = ScriptPayload::new(
+                self.prompt_input.trim(),
+                active_dir,
+                target_dir,
+                selected_paths,
             )
-            .clicked()
+            .preview();
+            egui::ScrollArea::vertical()
+                .id_salt("ai_send_preview")
+                .max_height(160.0)
+                .show(ui, |ui| {
+                    ui.monospace(preview);
+                });
+        }
+
+        if let Some(msg) = &self.status_message {
+            ui.small(msg);
+        }
+        if self.can_retry
+            && !self.is_busy()
+            && ui
+                .small_button(if is_ko { "다시 시도" } else { "Try again" })
+                .clicked()
         {
+            generate = true;
+        }
+
+        if let Some(req) = self.pending_consent.clone() {
+            let mut answer = None;
+            if let Some(conn) = ai_cfg.connection(&req.connection_id) {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.label(consent_text(conn, req.feature, is_ko));
+                    egui::CollapsingHeader::new(if is_ko {
+                        "보낼 내용 미리보기"
+                    } else {
+                        "Preview what is sent"
+                    })
+                    .id_salt("ai_consent_preview")
+                    .show(ui, |ui| {
+                        ui.monospace(
+                            ScriptPayload::new(
+                                self.prompt_input.trim(),
+                                active_dir,
+                                target_dir,
+                                selected_paths,
+                            )
+                            .preview(),
+                        );
+                    });
+                    ui.small(if is_ko {
+                        "동의는 [AI 연결 설정]에서 언제든 거둘 수 있습니다."
+                    } else {
+                        "You can take this back any time in [AI Connection Settings]."
+                    });
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(if is_ko {
+                                "동의하고 보내기"
+                            } else {
+                                "Agree and send"
+                            })
+                            .clicked()
+                        {
+                            answer = Some(true);
+                        }
+                        if ui.button(if is_ko { "취소" } else { "Cancel" }).clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                });
+            } else {
+                answer = Some(false);
+            }
+            if let Some(agree) = answer {
+                generate = self.answer_consent(ai_cfg, agree, is_ko);
+            }
+        }
+
+        if generate {
             self.request_script_generation(
                 ai_cfg,
                 active_dir,
@@ -422,10 +747,6 @@ impl LargeAiAgent {
                 entries,
                 is_ko,
             );
-        }
-
-        if let Some(msg) = &self.status_message {
-            ui.small(msg);
         }
 
         ui.separator();
@@ -1001,170 +1322,6 @@ fn strip_code_fences(raw: &str) -> String {
     trimmed.to_string()
 }
 
-fn call_ollama_api(
-    cfg: &AiConfig,
-    prompt: &str,
-    active_dir: &Path,
-    target_dir: &Path,
-    selected_paths: &[PathBuf],
-) -> Result<(String, String), String> {
-    let url = format!("{}/api/generate", cfg.endpoint_url.trim_end_matches('/'));
-    let sys = build_system_instruction(active_dir, target_dir, selected_paths);
-    let payload = serde_json::json!({
-        "model": cfg.model_name,
-        "system": sys,
-        "prompt": prompt,
-        "stream": false
-    });
-    let resp: serde_json::Value = ureq::post(&url)
-        .timeout(std::time::Duration::from_secs(15))
-        .send_json(payload)
-        .map_err(|e| e.to_string())?
-        .into_json()
-        .map_err(|e| e.to_string())?;
-    let text = resp["response"]
-        .as_str()
-        .ok_or_else(|| "Missing 'response' field from Ollama".to_string())?;
-    Ok((
-        "Generated via Local Ollama LLM".to_string(),
-        strip_code_fences(text),
-    ))
-}
-
-fn call_openai_compatible_api(
-    cfg: &AiConfig,
-    prompt: &str,
-    active_dir: &Path,
-    target_dir: &Path,
-    selected_paths: &[PathBuf],
-) -> Result<(String, String), String> {
-    let base = cfg.endpoint_url.trim_end_matches('/');
-    let url = if base.ends_with("/chat/completions") {
-        base.to_string()
-    } else if base.ends_with("/v1") {
-        format!("{}/chat/completions", base)
-    } else {
-        format!("{}/v1/chat/completions", base)
-    };
-    let sys = build_system_instruction(active_dir, target_dir, selected_paths);
-    let payload = serde_json::json!({
-        "model": cfg.model_name,
-        "temperature": cfg.temperature,
-        "messages": [
-            { "role": "system", "content": sys },
-            { "role": "user", "content": prompt }
-        ]
-    });
-    let mut req = ureq::post(&url).timeout(std::time::Duration::from_secs(20));
-    if !cfg.api_key.expose().trim().is_empty() {
-        req = req.set(
-            "Authorization",
-            &format!("Bearer {}", cfg.api_key.expose().trim()),
-        );
-    }
-    let resp: serde_json::Value = req
-        .send_json(payload)
-        .map_err(|e| e.to_string())?
-        .into_json()
-        .map_err(|e| e.to_string())?;
-    let text = resp["choices"][0]["message"]["content"]
-        .as_str()
-        .ok_or_else(|| "Invalid OpenAI response format".to_string())?;
-    Ok((
-        "Generated via OpenAI-Compatible LLM".to_string(),
-        strip_code_fences(text),
-    ))
-}
-
-fn call_anthropic_api(
-    cfg: &AiConfig,
-    prompt: &str,
-    active_dir: &Path,
-    target_dir: &Path,
-    selected_paths: &[PathBuf],
-) -> Result<(String, String), String> {
-    let sys = build_system_instruction(active_dir, target_dir, selected_paths);
-    let payload = serde_json::json!({
-        "model": cfg.model_name,
-        "max_tokens": 1024,
-        "system": sys,
-        "messages": [
-            { "role": "user", "content": prompt }
-        ]
-    });
-    let resp: serde_json::Value = ureq::post("https://api.anthropic.com/v1/messages")
-        .timeout(std::time::Duration::from_secs(20))
-        .set("x-api-key", cfg.api_key.expose().trim())
-        .set("anthropic-version", "2023-06-01")
-        .send_json(payload)
-        .map_err(|e| e.to_string())?
-        .into_json()
-        .map_err(|e| e.to_string())?;
-    let text = resp["content"][0]["text"]
-        .as_str()
-        .ok_or_else(|| "Invalid Anthropic response".to_string())?;
-    Ok((
-        "Generated via Anthropic Claude API".to_string(),
-        strip_code_fences(text),
-    ))
-}
-
-const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com";
-
-fn call_gemini_api(
-    cfg: &AiConfig,
-    prompt: &str,
-    active_dir: &Path,
-    target_dir: &Path,
-    selected_paths: &[PathBuf],
-) -> Result<(String, String), String> {
-    call_gemini_api_at(
-        GEMINI_API_BASE,
-        cfg,
-        prompt,
-        active_dir,
-        target_dir,
-        selected_paths,
-    )
-}
-
-/// The API key goes in the `x-goog-api-key` header, never in the URL: ureq error strings
-/// contain the URL and are shown in the UI.
-fn call_gemini_api_at(
-    base: &str,
-    cfg: &AiConfig,
-    prompt: &str,
-    active_dir: &Path,
-    target_dir: &Path,
-    selected_paths: &[PathBuf],
-) -> Result<(String, String), String> {
-    let sys = build_system_instruction(active_dir, target_dir, selected_paths);
-    let url = format!(
-        "{}/v1beta/models/{}:generateContent",
-        base.trim_end_matches('/'),
-        cfg.model_name
-    );
-    let payload = serde_json::json!({
-        "contents": [{
-            "parts": [{ "text": format!("{}\n\nUser Request: {}", sys, prompt) }]
-        }]
-    });
-    let resp: serde_json::Value = ureq::post(&url)
-        .timeout(std::time::Duration::from_secs(20))
-        .set("x-goog-api-key", cfg.api_key.expose().trim())
-        .send_json(payload)
-        .map_err(|e| e.to_string())?
-        .into_json()
-        .map_err(|e| e.to_string())?;
-    let text = resp["candidates"][0]["content"]["parts"][0]["text"]
-        .as_str()
-        .ok_or_else(|| "Invalid Gemini response".to_string())?;
-    Ok((
-        "Generated via Google Gemini API".to_string(),
-        strip_code_fences(text),
-    ))
-}
-
 /// Keys shorter than this are not replaced as bare text: a short value such as `abc`
 /// would also hit unrelated words. They are still masked as parameter values.
 pub const MIN_REDACT_KEY_LEN: usize = 8;
@@ -1493,77 +1650,59 @@ fn escaped_json_string_end(b: &[u8], start: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpListener;
 
-    const SECRET: &str = "AIzaTESTSECRET0123456789";
-
-    /// Serves one request with `status_line` and returns the request head (line + headers).
-    fn one_shot_server(status_line: &'static str) -> (String, std::thread::JoinHandle<String>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let handle = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream);
-            let mut head = String::new();
-            let mut content_length = 0usize;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    content_length = v.trim().parse().unwrap();
-                }
-                if line == "\r\n" || line.is_empty() {
-                    break;
-                }
-                head.push_str(&line);
-            }
-            let mut body = vec![0u8; content_length];
-            reader.read_exact(&mut body).unwrap();
-            let mut stream = reader.into_inner();
-            write!(
-                stream,
-                "{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                status_line
-            )
-            .unwrap();
-            head
-        });
-        (base, handle)
+    #[test]
+    fn a_worker_that_stops_without_answering_is_reported_as_a_failure() {
+        for is_ko in [false, true] {
+            let (tx, rx) = mpsc::channel::<Result<String, AiError>>();
+            drop(tx);
+            let mut agent = LargeAiAgent {
+                job: Some(ScriptJob {
+                    rx,
+                    prompt: "p".to_string(),
+                    working_dir: PathBuf::from("."),
+                    label: "conn (m)".to_string(),
+                }),
+                ..LargeAiAgent::default()
+            };
+            agent.poll(&AiConfig::default(), is_ko);
+            assert!(!agent.is_busy());
+            assert!(agent.pending_review.is_none());
+            assert!(agent.can_retry);
+            let msg = agent.status_message.clone().unwrap_or_default();
+            assert!(msg.contains("worker stopped"), "{}", msg);
+            assert!(
+                msg.contains(if is_ko {
+                    "스크립트 생성 실패"
+                } else {
+                    "failed"
+                }),
+                "{}",
+                msg
+            );
+        }
     }
 
     #[test]
-    fn gemini_key_goes_in_header_and_never_in_error_text() {
-        let (base, server) = one_shot_server("HTTP/1.1 403 Forbidden");
-        let cfg = AiConfig {
-            api_key: SECRET.into(),
-            model_name: "gemini-test".to_string(),
-            ..AiConfig::default()
-        };
-        let dir = Path::new(".");
-        let err = call_gemini_api_at(&base, &cfg, "list files", dir, dir, &[]).unwrap_err();
-        let head = server.join().unwrap();
-
-        let request_line = head.lines().next().unwrap();
-        assert!(
-            !request_line.contains(SECRET),
-            "key in URL: {}",
-            request_line
-        );
-        assert!(
-            !request_line.contains("key="),
-            "key in URL: {}",
-            request_line
-        );
-        assert!(
-            head.to_ascii_lowercase()
-                .contains(&format!("x-goog-api-key: {}", SECRET.to_ascii_lowercase())),
-            "key header missing: {}",
-            head
-        );
-        assert!(err.contains("403"), "unexpected error: {}", err);
-        assert!(!err.contains(SECRET), "key leaked into error: {}", err);
+    fn the_rule_template_script_is_labelled_in_the_users_language() {
+        let dir = std::env::temp_dir();
+        for (is_ko, tag) in [(true, "[규칙 템플릿] "), (false, "[Rule template] ")] {
+            let mut agent = LargeAiAgent {
+                prompt_input: "Move all PDFs into a Documents folder".to_string(),
+                ..LargeAiAgent::default()
+            };
+            agent.request_script_generation(&AiConfig::default(), &dir, &dir, &[], &[], is_ko);
+            let review = agent.pending_review.expect("rule template script");
+            assert!(
+                review.explanation.starts_with(tag),
+                "{}",
+                review.explanation
+            );
+            assert_eq!(review.provider_used, "Rule template script");
+        }
     }
+
+    const SECRET: &str = "AIzaTESTSECRET0123456789";
 
     #[test]
     fn redact_secrets_masks_key_and_key_query_values() {
