@@ -1194,6 +1194,21 @@ const SECRET_NAME_SUFFIXES: &[&str] = &[
 
 const REDACTED: &str = "[REDACTED]";
 
+/// Header names that carry a key wherever they appear, even mid-line with a short value.
+const SECRET_HEADER_NAMES: &[&str] = &[
+    "x_api_key",
+    "api_key",
+    "apikey",
+    "x_goog_api_key",
+    "x_auth_token",
+    "x_access_token",
+];
+
+/// A bare `name: value` that is neither at the start of a line nor a known header name
+/// is masked only when the value is at least this long, so prose such as
+/// `unexpected token: '}'` stays readable.
+const MIN_PROSE_SECRET_LEN: usize = 8;
+
 /// Removes secrets from text that may be shown to the user:
 /// - every occurrence of `api_key` when it is at least [`MIN_REDACT_KEY_LEN`] chars,
 /// - URL userinfo: `scheme://user:pass@host` becomes `scheme://[REDACTED]@host`,
@@ -1325,13 +1340,17 @@ fn redact_secret_params(text: &str) -> String {
 /// - The name may be bare (`token=`, `x-api-key:`), quoted (`"token":`, `'token':`) or
 ///   quoted inside escaped JSON (`\"token\":`). Spaces around `sep` are allowed.
 /// - A quoted value (`'…'`, `"…"`, `\"…\"`) is masked up to its closing quote; backslash
-///   escapes are followed, so an escaped quote inside does not end it. Without a closing
-///   quote the rest of the line is masked.
+///   escapes are followed, so an escaped quote inside does not end it. A value never
+///   continues past the end of its line: without a closing quote on the same line the
+///   rest of the line is masked.
 /// - A bare value ends only at `&`, `#`, whitespace or a quote, so `;`, `,` or `)` in a
 ///   secret are masked too. Trailing punctuation may be masked with it; that is
 ///   preferred over showing part of a secret.
 /// - A quoted name only masks a quoted value: JSON numbers and booleans are not secrets.
 /// - `key:` with a bare name is skipped ("Press key: Enter"); `key=` and `"key":` count.
+/// - Any other bare `name: value` is masked when it looks like a header: the name starts
+///   its line, or is a known header name ([`SECRET_HEADER_NAMES`]). Elsewhere the value
+///   must be at least [`MIN_PROSE_SECRET_LEN`] bytes, so `unexpected token: '}'` stays.
 fn secret_value_span(text: &str, sep: usize) -> Option<(usize, usize)> {
     let b = text.as_bytes();
     let is_name_char = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'%');
@@ -1380,11 +1399,13 @@ fn secret_value_span(text: &str, sep: usize) -> Option<(usize, usize)> {
     let line_end = |from: usize| text[from..].find('\n').map_or(text.len(), |n| from + n);
     let (start, stop) = if text[v..].starts_with("\\\"") {
         let start = v + 2;
-        let stop = escaped_json_string_end(b, start).unwrap_or_else(|| line_end(start));
+        let eol = line_end(start);
+        let stop = escaped_json_string_end(&b[..eol], start).unwrap_or(eol);
         (start, stop)
     } else if v < b.len() && matches!(b[v], b'"' | b'\'') {
         let start = v + 1;
-        let stop = quoted_string_end(b, start, b[v]).unwrap_or_else(|| line_end(start));
+        let eol = line_end(start);
+        let stop = quoted_string_end(&b[..eol], start, b[v]).unwrap_or(eol);
         (start, stop)
     } else if quote.is_some() {
         return None;
@@ -1394,6 +1415,18 @@ fn secret_value_span(text: &str, sep: usize) -> Option<(usize, usize)> {
             .unwrap_or(text.len() - v);
         (v, v + len)
     };
+    if colon && quote.is_none() && stop - start < MIN_PROSE_SECRET_LEN {
+        let line_start = text[..name_start].rfind('\n').map_or(0, |n| n + 1);
+        let starts_line = text[line_start..name_start]
+            .bytes()
+            .all(|c| matches!(c, b' ' | b'\t'));
+        let header_name = percent_decode(name)
+            .to_ascii_lowercase()
+            .replace(['-', '.'], "_");
+        if !starts_line && !SECRET_HEADER_NAMES.contains(&header_name.as_str()) {
+            return None;
+        }
+    }
     (stop > start).then_some((start, stop))
 }
 
@@ -1650,6 +1683,15 @@ mod tests {
             redact_secrets("token=\"abc def\nnext", ""),
             "token=\"[REDACTED]\nnext"
         );
+        // A quote on a later line does not pull that line into the value.
+        assert_eq!(
+            redact_secrets("token='abc\nkeep this' visible", ""),
+            "token='[REDACTED]\nkeep this' visible"
+        );
+        assert_eq!(
+            redact_secrets("body: {\\\"token\\\":\\\"abc\nkeep\\\"}", ""),
+            "body: {\\\"token\\\":\\\"[REDACTED]\nkeep\\\"}"
+        );
 
         // Escaped JSON whose value holds an escaped quote: the whole value is masked.
         let nested = r#"body: "{\"token\":\"J-5\\\"tail\",\"n\":1}""#;
@@ -1678,6 +1720,35 @@ mod tests {
             redact_secrets("got abcd1234 ok", "abcd1234"),
             "got [REDACTED] ok"
         );
+        // Prose with `name: value`: kept unless it looks like a header or the value is
+        // long enough to be a key.
+        for prose in [
+            "unexpected token: '}'",
+            "parse error: unexpected token: ; at 3:14",
+            "expected token: \"EOF\" got ']'",
+            "wrong password: 3 tries left",
+            "invalid secret: abc",
+        ] {
+            assert_eq!(redact_secrets(prose, ""), prose);
+        }
+        assert_eq!(
+            redact_secrets("error: token: sk-proj-abcdefgh", ""),
+            "error: token: [REDACTED]"
+        );
+        assert_eq!(
+            redact_secrets("headers sent x-api-key: k1 ok", ""),
+            "headers sent x-api-key: [REDACTED] ok"
+        );
+        assert_eq!(
+            redact_secrets("400\n  token: abc\n", ""),
+            "400\n  token: [REDACTED]\n"
+        );
+        // A URL after the separator is not a value (`token://` is a scheme).
+        assert_eq!(
+            redact_secrets("open token://host/path and password://x", ""),
+            "open token://host/path and password://x"
+        );
+
         // Korean text around a masked value stays intact.
         assert_eq!(
             redact_secrets("오류: token=비밀값 다시 시도", ""),
