@@ -507,13 +507,19 @@ fn open_part(path: &Path, start: u64, hasher: &mut Sha256) -> io::Result<File> {
     }
     let mut opts = OpenOptions::new();
     opts.read(true).write(true);
+    // Open a link itself rather than what it points to; checked below.
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let mut file = opts.open(path)?;
-    if link_count(&file)? != 1 {
+    if !is_plain_single_link(&file)? {
         return Err(not_plain());
     }
     let mut buf = vec![0u8; BUF_SIZE];
@@ -538,22 +544,25 @@ fn open_part(path: &Path, start: u64, hasher: &mut Sha256) -> io::Result<File> {
 
 fn is_single_link(path: &Path) -> bool {
     File::open(path)
-        .and_then(|f| link_count(&f))
-        .is_ok_and(|n| n == 1)
+        .and_then(|f| is_plain_single_link(&f))
+        .unwrap_or(false)
 }
 
+/// Whether the open `file` is a plain file (not a link, folder or reparse point) with
+/// no other name: writing to it changes nothing else.
 #[cfg(unix)]
-fn link_count(file: &File) -> io::Result<u64> {
+fn is_plain_single_link(file: &File) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
-    #[allow(clippy::unnecessary_cast)]
-    Ok(file.metadata()?.nlink() as u64)
+    let meta = file.metadata()?;
+    Ok(meta.is_file() && meta.nlink() == 1)
 }
 
 #[cfg(windows)]
-fn link_count(file: &File) -> io::Result<u64> {
+fn is_plain_single_link(file: &File) -> io::Result<bool> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT,
     };
     // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is valid plain data.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
@@ -562,12 +571,13 @@ fn link_count(file: &File) -> io::Result<u64> {
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(u64::from(info.nNumberOfLinks))
+    let odd = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
+    Ok(info.dwFileAttributes & odd == 0 && info.nNumberOfLinks == 1)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn link_count(_file: &File) -> io::Result<u64> {
-    Ok(1)
+fn is_plain_single_link(file: &File) -> io::Result<bool> {
+    Ok(file.metadata()?.is_file())
 }
 
 fn io_failure(art: &Artifact, e: io::Error) -> Attempt {
@@ -642,5 +652,77 @@ mod tests {
         );
         let other = io_failure(&art, io::Error::from(io::ErrorKind::PermissionDenied));
         assert!(matches!(other, Attempt::Fatal(FetchError::Failed(_))));
+    }
+
+    fn read(path: &Path) -> Vec<u8> {
+        fs::read(path).unwrap()
+    }
+
+    #[test]
+    fn resuming_hashes_the_kept_bytes_and_continues_after_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("a.part");
+        fs::write(&part, b"0123456789").unwrap();
+        let mut hasher = Sha256::new();
+        let mut file = open_part(&part, 6, &mut hasher).unwrap();
+        assert_eq!(hasher.finalize(), Sha256::digest(b"012345"));
+        file.write_all(b"ab").unwrap();
+        drop(file);
+        assert_eq!(read(&part), b"012345ab");
+
+        let err = open_part(&part, 100, &mut Sha256::new()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn starting_over_makes_a_new_empty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("a.part");
+        let mut file = open_part(&part, 0, &mut Sha256::new()).unwrap();
+        file.write_all(b"new").unwrap();
+        drop(file);
+        assert_eq!(read(&part), b"new");
+        let file = open_part(&part, 0, &mut Sha256::new()).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 0);
+    }
+
+    /// A `.part` that is a link to another file, by symbolic link or by a second
+    /// name: starting over replaces the link, resuming refuses, and the other file is
+    /// never written.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_partial_file_is_replaced_or_refused_never_written_through() {
+        for symbolic in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let other = dir.path().join("other.txt");
+            let part = dir.path().join("a.part");
+            let link = || {
+                let _ = fs::remove_file(&part);
+                if symbolic {
+                    std::os::unix::fs::symlink(&other, &part).unwrap();
+                } else {
+                    fs::hard_link(&other, &part).unwrap();
+                }
+            };
+            fs::write(&other, b"keep me").unwrap();
+
+            link();
+            let err = open_part(&part, 3, &mut Sha256::new()).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{symbolic}: {err}");
+            assert_eq!(read(&other), b"keep me");
+
+            let mut file = open_part(&part, 0, &mut Sha256::new()).unwrap();
+            file.write_all(b"download").unwrap();
+            drop(file);
+            assert_eq!(read(&other), b"keep me", "symbolic: {symbolic}");
+            assert_eq!(read(&part), b"download");
+            assert!(fs::symlink_metadata(&part).unwrap().is_file());
+            assert!(is_single_link(&part));
+
+            if !symbolic {
+                link();
+                assert!(!is_single_link(&part), "a second name is seen");
+            }
+        }
     }
 }
