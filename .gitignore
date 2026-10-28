@@ -6,3 +6,4 @@ Cargo.lock
 .DS_Store
 thumbs.db
 .ai_fm_config.json
+/models/

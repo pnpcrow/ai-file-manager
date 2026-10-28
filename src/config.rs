@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Language {
@@ -338,8 +338,8 @@ impl ToolbarActionKind {
             (Self::AiRename, false) => "Batch clean and standardize filenames using Needle3 AI",
             (Self::AiConflict, true) => "중복/충돌 파일을 분석하고 템플릿 정책으로 해결합니다",
             (Self::AiConflict, false) => "Scan and resolve duplicate or colliding files with Needle3",
-            (Self::AiModelHub, true) => "내장 AI 런타임 상태 확인 및 경량 모델(.n3m/.gguf)을 다운로드·적용합니다",
-            (Self::AiModelHub, false) => "Manage embedded AI runtime and download lightweight models",
+            (Self::AiModelHub, true) => "경량 모델(.gguf) 파일을 받아 크기·SHA-256을 검증합니다",
+            (Self::AiModelHub, false) => "Download .gguf model files and verify size and SHA-256",
             (Self::AiSidebarToggle, true) => "대형 AI 프롬프트 입력 및 보안 스크립트 검토 패널을 여닫습니다",
             (Self::AiSidebarToggle, false) => "Toggle Large AI prompt & script security review sidebar",
             (Self::OpenTerminal, true) => "현재 디렉토리 경로에서 즉시 내장 터미널(TTY)을 엽니다",
@@ -738,26 +738,16 @@ impl Default for LargeAiProviderType {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Needle3Mode {
-    EmbeddedFastModel,
-    LocalWeightsFile,
-    HybridEnsemble,
-}
-
-impl Default for Needle3Mode {
-    fn default() -> Self {
-        Self::EmbeddedFastModel
-    }
-}
-
+/// AI settings. Missing fields take their defaults, so the rest of `config.json` stays
+/// loadable when fields are added; removed fields (`needle3_mode`, `needle3_weights_path`)
+/// are ignored. Deserialized through [`AiConfigWire`] so the old `needle3_*` names and the
+/// new `local_ai_*` names can both be present (the new name wins).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "AiConfigWire")]
 pub struct AiConfig {
-    pub needle3_enabled: bool,
-    pub needle3_mode: Needle3Mode,
-    pub needle3_weights_path: String,
-    pub needle3_confidence_threshold: f32,
-    pub needle3_auto_conflict_check: bool,
+    pub local_ai_enabled: bool,
+    pub local_ai_confidence_threshold: f32,
+    pub local_ai_auto_conflict_check: bool,
 
     pub large_ai_enabled: bool,
     pub large_ai_provider: LargeAiProviderType,
@@ -769,14 +759,85 @@ pub struct AiConfig {
     pub temperature: f32,
 }
 
+/// On-disk shape of [`AiConfig`]. A serde `alias` would reject a file that has both the
+/// old and the new name ("duplicate field"), which made `AppConfig::load` fall back to
+/// defaults; separate optional fields accept both.
+#[derive(Deserialize)]
+#[serde(default)]
+struct AiConfigWire {
+    local_ai_enabled: Option<bool>,
+    needle3_enabled: Option<bool>,
+    local_ai_confidence_threshold: Option<f32>,
+    needle3_confidence_threshold: Option<f32>,
+    local_ai_auto_conflict_check: Option<bool>,
+    needle3_auto_conflict_check: Option<bool>,
+
+    large_ai_enabled: bool,
+    large_ai_provider: LargeAiProviderType,
+    endpoint_url: String,
+    api_key: String,
+    model_name: String,
+    require_script_review: bool,
+    block_outside_workspace: bool,
+    temperature: f32,
+}
+
+impl Default for AiConfigWire {
+    fn default() -> Self {
+        let d = AiConfig::default();
+        Self {
+            local_ai_enabled: None,
+            needle3_enabled: None,
+            local_ai_confidence_threshold: None,
+            needle3_confidence_threshold: None,
+            local_ai_auto_conflict_check: None,
+            needle3_auto_conflict_check: None,
+            large_ai_enabled: d.large_ai_enabled,
+            large_ai_provider: d.large_ai_provider,
+            endpoint_url: d.endpoint_url,
+            api_key: d.api_key,
+            model_name: d.model_name,
+            require_script_review: d.require_script_review,
+            block_outside_workspace: d.block_outside_workspace,
+            temperature: d.temperature,
+        }
+    }
+}
+
+impl From<AiConfigWire> for AiConfig {
+    fn from(w: AiConfigWire) -> Self {
+        let d = AiConfig::default();
+        Self {
+            local_ai_enabled: w
+                .local_ai_enabled
+                .or(w.needle3_enabled)
+                .unwrap_or(d.local_ai_enabled),
+            local_ai_confidence_threshold: w
+                .local_ai_confidence_threshold
+                .or(w.needle3_confidence_threshold)
+                .unwrap_or(d.local_ai_confidence_threshold),
+            local_ai_auto_conflict_check: w
+                .local_ai_auto_conflict_check
+                .or(w.needle3_auto_conflict_check)
+                .unwrap_or(d.local_ai_auto_conflict_check),
+            large_ai_enabled: w.large_ai_enabled,
+            large_ai_provider: w.large_ai_provider,
+            endpoint_url: w.endpoint_url,
+            api_key: w.api_key,
+            model_name: w.model_name,
+            require_script_review: w.require_script_review,
+            block_outside_workspace: w.block_outside_workspace,
+            temperature: w.temperature,
+        }
+    }
+}
+
 impl Default for AiConfig {
     fn default() -> Self {
         Self {
-            needle3_enabled: true,
-            needle3_mode: Needle3Mode::EmbeddedFastModel,
-            needle3_weights_path: "models/needle3-mini-q4.onnx".to_string(),
-            needle3_confidence_threshold: 0.65,
-            needle3_auto_conflict_check: true,
+            local_ai_enabled: true,
+            local_ai_confidence_threshold: 0.65,
+            local_ai_auto_conflict_check: true,
             large_ai_enabled: true,
             large_ai_provider: LargeAiProviderType::BuiltInSmartSynthesizer,
             endpoint_url: "http://localhost:11434".to_string(),
@@ -838,24 +899,66 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
-        let path = Self::config_file_path();
-        if let Ok(data) = std::fs::read_to_string(&path) {
-            if let Ok(mut cfg) = serde_json::from_str::<Self>(&data) {
+        Self::load_from(&Self::config_file_path())
+    }
+
+    /// Loads the config at `path`. A missing file gives the defaults. A file that exists
+    /// but cannot be read or parsed is first copied to a backup (see [`Self::backup_path`])
+    /// so the next save, which writes the defaults, does not destroy the user's settings.
+    pub fn load_from(path: &Path) -> Self {
+        let data = match std::fs::read(path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(_) => {
+                Self::backup_unreadable(path);
+                return Self::default();
+            }
+        };
+        match serde_json::from_slice::<Self>(&data) {
+            Ok(mut cfg) => {
                 if cfg.menubar.sections.is_empty() || cfg.menubar.toolbar_items.is_empty() {
                     cfg.menubar = MenuBarConfig::default();
                 }
-                return cfg;
+                cfg
+            }
+            Err(_) => {
+                Self::backup_unreadable(path);
+                Self::default()
             }
         }
-        Self::default()
+    }
+
+    /// `config.json.bak` next to `path`; if that already exists (an earlier failure),
+    /// `config.json.<unix-seconds>.bak` so an older backup is never overwritten.
+    pub fn backup_path(path: &Path) -> PathBuf {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "config.json".to_string());
+        let first = path.with_file_name(format!("{}.bak", name));
+        if !first.exists() {
+            return first;
+        }
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        path.with_file_name(format!("{}.{}.bak", name, secs))
+    }
+
+    fn backup_unreadable(path: &Path) {
+        let _ = std::fs::copy(path, Self::backup_path(path));
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let path = Self::config_file_path();
+        self.save_to(&Self::config_file_path())
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&path, json).map_err(|e| e.to_string())
+        std::fs::write(path, json).map_err(|e| e.to_string())
     }
 }

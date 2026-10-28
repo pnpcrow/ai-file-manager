@@ -167,7 +167,7 @@ impl AiCommanderApp {
             if src == dst {
                 continue;
             }
-            if dst.exists() && self.config.ai.needle3_auto_conflict_check {
+            if dst.exists() && self.config.ai.local_ai_auto_conflict_check {
                 conflicts.push(Needle3Engine::analyze_conflict(&src, &dst, is_move, is_ko));
             } else {
                 let res = if is_move {
