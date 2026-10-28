@@ -149,6 +149,34 @@ pub fn url_host(base: &str) -> String {
     }
 }
 
+/// Why `base` cannot be used as a server address, or `None` when it can. It must start
+/// with `http://` or `https://` and name a host. Checked before consent is asked and
+/// before a connection test, so a typo such as `localhost:8080/v1` (which a URL parser
+/// reads as the scheme `localhost`) gets a clear message instead of a consent question.
+pub fn base_url_problem(base: &str, is_ko: bool) -> Option<String> {
+    let base = base.trim();
+    let has_scheme = ["http://", "https://"].iter().any(|s| {
+        base.get(..s.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(s))
+    });
+    if !has_scheme {
+        return Some(if is_ko {
+            "❌ 주소는 http:// 또는 https://로 시작해야 합니다 (예: http://localhost:8080/v1)."
+                .to_string()
+        } else {
+            "❌ The address must start with http:// or https:// (for example http://localhost:8080/v1).".to_string()
+        });
+    }
+    if url_origin(base).is_empty() {
+        return Some(if is_ko {
+            "❌ 주소를 읽을 수 없습니다. 서버 이름이나 IP를 확인하세요.".to_string()
+        } else {
+            "❌ The address cannot be read. Check the server name or IP.".to_string()
+        });
+    }
+    None
+}
+
 /// Where requests to a base URL go, as one comparable string: scheme, host (as
 /// [`url_host`]) and effective port (the scheme's default when none is written), e.g.
 /// `https://api.openai.com:443`. Consent and the old key are bound to it, so moving
@@ -169,6 +197,7 @@ pub fn url_origin(base: &str) -> String {
     format!("{}://{}:{}", u.scheme(), host, port)
 }
 
+#[cfg(feature = "test-support")]
 thread_local! {
     static EXTERNAL_FOR_TESTS: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -176,7 +205,8 @@ thread_local! {
 
 /// While the returned guard lives, [`is_loopback`] treats `host` as external on the
 /// calling thread. Only for tests: it lets a test server on this computer stand in
-/// for an external one on every OS.
+/// for an external one on every OS. Built only with the `test-support` feature.
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub fn treat_as_external_for_tests(host: &str) -> ExternalForTests {
     let host = host.to_ascii_lowercase();
@@ -185,9 +215,11 @@ pub fn treat_as_external_for_tests(host: &str) -> ExternalForTests {
 }
 
 /// See [`treat_as_external_for_tests`].
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub struct ExternalForTests(String);
 
+#[cfg(feature = "test-support")]
 impl Drop for ExternalForTests {
     fn drop(&mut self) {
         EXTERNAL_FOR_TESTS.with(|h| {
@@ -210,6 +242,7 @@ pub fn is_loopback(base: &str) -> bool {
     else {
         return false;
     };
+    #[cfg(feature = "test-support")]
     if EXTERNAL_FOR_TESTS.with(|h| h.borrow().contains(&url_host(base))) {
         return false;
     }

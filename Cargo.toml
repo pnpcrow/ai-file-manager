@@ -34,8 +34,27 @@ unicode-normalization = "0.1"
 unicode-general-category = "1.0"
 keyring = "4.2"
 zeroize = "1"
+# Runtime archives for macOS and Linux are .tar.gz.
+tar = { version = "0.4", default-features = false }
+flate2 = "1"
+
+[target.'cfg(unix)'.dependencies]
+# statvfs for free disk space.
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# GetDiskFreeSpaceExW for free disk space.
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
 
 
 [build-dependencies]
 winresource = "0.1"
 
+
+[features]
+# Test-only hooks (for example `ai_connection::treat_as_external_for_tests`). Release
+# builds leave it off; the self dev-dependency below turns it on for `cargo test`.
+test-support = []
+
+[dev-dependencies]
+ai-file-manager = { path = ".", features = ["test-support"] }

@@ -1,13 +1,12 @@
 use crate::fs_engine::FileCategory;
-use crate::model_download::{self, DownloadProgress, ExpectedFile};
+use crate::llm::fetch::{self, Fetcher};
+use crate::llm::installer::{self, FeatureStatus, InstallJob, InstallOutcome, InstallPlan};
+use crate::llm::legacy::{self, LegacyModels};
+use crate::llm::lock;
+use crate::llm::manifest::{self, ArtifactKind, Feature, Manifest};
+use crate::llm::store::{InstalledState, Layout};
 use eframe::egui;
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 // ============================================================================
@@ -294,527 +293,664 @@ pub fn builtin_agent_prompt_templates() -> Vec<BuiltInAgentPromptTemplate> {
 }
 
 // ============================================================================
-// 2. LOCAL MODEL HUB: VERIFIED DOWNLOADS (NO INFERENCE RUNTIME YET)
+// 2. LOCAL AI FEATURES: ON-DEMAND INSTALLER (NO SERVER STARTED YET)
 // ============================================================================
 
-/// A downloadable model file pinned by URL (commit-pinned `resolve/<sha>/`), size and
-/// SHA-256. Files are only downloaded and verified here; no runtime executes them yet.
-#[derive(Debug, Clone)]
-pub struct DownloadableModelSpec {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub format: &'static str,
-    pub file_name: &'static str,
-    pub size_label: &'static str,
-    /// `https://` URL pinned to a commit (`resolve/<sha>/`).
-    pub download_url: &'static str,
-    /// Exact byte size of the downloaded file.
-    pub expected_size: u64,
-    /// Hex SHA-256 of the downloaded file.
-    pub expected_sha256: &'static str,
-    pub tier_label_ko: &'static str,
-    pub tier_label_en: &'static str,
-    pub desc_ko: &'static str,
-    pub desc_en: &'static str,
+/// How often the hub re-reads `installed.json` and file sizes while it is shown.
+const STATUS_TTL: Duration = Duration::from_secs(2);
+
+/// What the user is being asked right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HubDialog {
+    /// The consent screen for an install or update.
+    Consent(Box<InstallPlan>),
+    /// "Remove <feature>?" with the bytes deleting its files would free.
+    Remove { feature: Feature, freed: u64 },
 }
 
-impl DownloadableModelSpec {
-    /// Pinned size and digest.
-    pub fn expected_file(&self) -> ExpectedFile<'static> {
-        ExpectedFile {
-            size: self.expected_size,
-            sha256_hex: self.expected_sha256,
-        }
-    }
+/// The local AI tab: one card per feature, installed on demand. Nothing is downloaded
+/// until the user agrees on the consent screen, and no model is run yet.
+pub struct ModelInstallerHub {
+    /// `None` when no per-user data folder is known: installing is then disabled.
+    pub layout: Option<Layout>,
+    pub manifest: Manifest,
+    pub job: Option<InstallJob>,
+    pub dialog: Option<HubDialog>,
+    pub banner: Option<String>,
+    /// A paused install, resumed only when the user clicks.
+    pub paused: Option<Feature>,
+    /// Leftover model folders of earlier versions; looked up on first draw.
+    pub legacy: Option<Vec<LegacyModels>>,
+    state: Option<(Instant, Result<InstalledState, String>)>,
+    started: bool,
+    /// When the launch was last tried to be counted while another window held the
+    /// install lock.
+    start_tried: Option<Instant>,
 }
 
-pub fn catalog_lightweight_models() -> Vec<DownloadableModelSpec> {
-    vec![
-        DownloadableModelSpec {
-            id: "smollm2-135m-q4",
-            name: "SmolLM2-135M-Instruct (GGUF Q4_K_M)",
-            format: "GGUF",
-            file_name: "SmolLM2-135M-Instruct-Q4_K_M.gguf",
-            size_label: "105 MB",
-            download_url: "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/09816acd5d99df7be770d85ea30822623dab342c/SmolLM2-135M-Instruct-Q4_K_M.gguf",
-            expected_size: 105_454_432,
-            expected_sha256: "2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d",
-            tier_label_ko: "소형 인스트럭트 GGUF (Hugging Face) · 다운로드·검증 전용",
-            tier_label_en: "Small instruct GGUF (Hugging Face) · download & verify only",
-            desc_ko: "135M 파라미터 GGUF 파일입니다. 지금은 받아서 크기와 SHA-256만 검증하며, 앱에서 실행하지 않습니다.",
-            desc_en: "135M-parameter GGUF file. It is only downloaded and verified; the app does not run it yet.",
-        },
-        DownloadableModelSpec {
-            id: "qwen2.5-coder-0.5b-q4",
-            name: "Qwen2.5-Coder-0.5B-Instruct (GGUF Q4_K_M)",
-            format: "GGUF",
-            file_name: "qwen2.5-coder-0.5b-instruct-q4_k_m.gguf",
-            size_label: "491 MB",
-            download_url: "https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF/resolve/ebb2015119c907b064c512bf053e945850b5875f/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf",
-            expected_size: 491_400_064,
-            expected_sha256: "1d9614638d18024d0fbb36575a15f1302a3adf044df10345688ec4f6e1c4ff32",
-            tier_label_ko: "소형 코더 GGUF (Hugging Face) · 다운로드·검증 전용",
-            tier_label_en: "Small coder GGUF (Hugging Face) · download & verify only",
-            desc_ko: "0.5B 파라미터 코드 생성용 GGUF 파일입니다. 지금은 받아서 검증만 하며, 스크립트 생성에 쓰이지 않습니다.",
-            desc_en: "0.5B-parameter code GGUF file. It is only downloaded and verified; scripts do not use it yet.",
-        },
-        DownloadableModelSpec {
-            id: "llama-3.2-1b-q4",
-            name: "Llama-3.2-1B-Instruct (GGUF Q4_K_M)",
-            format: "GGUF",
-            file_name: "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
-            size_label: "808 MB",
-            download_url: "https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/067b946cf014b7c697f3654f621d577a3e3afd1c/Llama-3.2-1B-Instruct-Q4_K_M.gguf",
-            expected_size: 807_694_464,
-            expected_sha256: "6f85a640a97cf2bf5b8e764087b1e83da0fdb51d7c9fab7d0fece9385611df83",
-            tier_label_ko: "범용 소형 GGUF (Hugging Face) · 다운로드·검증 전용",
-            tier_label_en: "General small GGUF (Hugging Face) · download & verify only",
-            desc_ko: "Meta Llama 3.2 1B GGUF 파일입니다. 지금은 받아서 검증만 하며, 앱에서 실행하지 않습니다.",
-            desc_en: "Meta Llama 3.2 1B GGUF file. It is only downloaded and verified; the app does not run it yet.",
-        },
-    ]
-}
-
-pub struct DownloadTaskState {
-    pub model_id: String,
-    pub file_name: String,
-    pub downloaded_bytes: Arc<AtomicU64>,
-    pub total_bytes: Arc<AtomicU64>,
-    pub cancel_flag: Arc<AtomicBool>,
-    pub finished: Arc<AtomicBool>,
-    pub result_msg: Arc<Mutex<Option<Result<PathBuf, String>>>>,
-}
-
-/// Owned by the download thread. Dropping it (normal return *or* panic unwind) always marks
-/// the task finished, so the UI never waits forever; if no result was stored, it records an
-/// error. The temporary download file is removed by `tempfile` during the same unwind.
-pub struct DownloadFinishGuard {
-    pub finished: Arc<AtomicBool>,
-    pub result_msg: Arc<Mutex<Option<Result<PathBuf, String>>>>,
-    pub on_finish: Option<egui::Context>,
-}
-
-impl DownloadFinishGuard {
-    /// Stores the thread's result; the guard still has to be dropped to publish it.
-    pub fn set_result(&self, res: Result<PathBuf, String>) {
-        let mut slot = self.result_msg.lock().unwrap_or_else(|e| e.into_inner());
-        *slot = Some(res);
-    }
-}
-
-impl Drop for DownloadFinishGuard {
-    fn drop(&mut self) {
-        {
-            let mut slot = self.result_msg.lock().unwrap_or_else(|e| e.into_inner());
-            if slot.is_none() {
-                *slot = Some(Err(if thread::panicking() {
-                    "Download thread crashed".to_string()
-                } else {
-                    "Download thread ended without a result".to_string()
-                }));
-            }
-        }
-        self.finished.store(true, Ordering::Release);
-        if let Some(ctx) = &self.on_finish {
-            ctx.request_repaint();
-        }
-    }
-}
-
-/// Everything the download thread needs; built by [`AiModelRuntimeManager::begin_download`].
-pub struct DownloadJob {
-    pub url: String,
-    pub target: PathBuf,
-    pub expected: ExpectedFile<'static>,
-    pub downloaded_bytes: Arc<AtomicU64>,
-    pub total_bytes: Arc<AtomicU64>,
-    pub cancel_flag: Arc<AtomicBool>,
-    pub finished: Arc<AtomicBool>,
-    pub result_msg: Arc<Mutex<Option<Result<PathBuf, String>>>>,
-    pub repaint: Option<egui::Context>,
-}
-
-/// The body of the download thread. The [`DownloadFinishGuard`] is created before anything
-/// else runs, so even a panic inside `fetch` marks the task finished with an error.
-/// Production passes [`model_download::download_verified`]; tests inject other functions.
-pub fn run_download_job<F>(job: DownloadJob, fetch: F)
-where
-    F: FnOnce(&str, &Path, ExpectedFile<'static>, &DownloadProgress<'_>) -> Result<PathBuf, String>,
-{
-    let DownloadJob {
-        url,
-        target,
-        expected,
-        downloaded_bytes,
-        total_bytes,
-        cancel_flag,
-        finished,
-        result_msg,
-        repaint,
-    } = job;
-    // Declared first so it is dropped last, even if anything below panics.
-    let guard = DownloadFinishGuard {
-        finished,
-        result_msg,
-        on_finish: repaint.clone(),
-    };
-    let on_chunk = || {
-        if let Some(ctx) = &repaint {
-            ctx.request_repaint();
-        }
-    };
-    let progress = DownloadProgress {
-        downloaded_bytes: &downloaded_bytes,
-        total_bytes: &total_bytes,
-        cancel_flag: &cancel_flag,
-        on_chunk: &on_chunk,
-    };
-    let res = fetch(&url, &target, expected, &progress);
-    guard.set_result(res);
-}
-
-/// How long `is_model_installed` answers from cache before touching the disk again.
-const INSTALL_CHECK_TTL: Duration = Duration::from_secs(2);
-
-/// Per-user model directory: `<local data dir>/ai-file-manager/models` (for example
-/// `%LOCALAPPDATA%\ai-file-manager\models` on Windows). Falls back to
-/// `<home>/.ai-file-manager/models`, and only then to a relative `models` directory.
-pub fn default_models_dir() -> PathBuf {
-    if let Some(dir) = dirs::data_local_dir() {
-        return dir.join("ai-file-manager").join("models");
-    }
-    if let Some(home) = dirs::home_dir() {
-        return home.join(".ai-file-manager").join("models");
-    }
-    PathBuf::from("models")
-}
-
-/// Download hub state. No model is executed: classification is rule-based until a local
-/// inference runtime lands, so this only downloads and verifies pinned files.
-pub struct AiModelRuntimeManager {
-    pub models_dir: PathBuf,
-    pub active_download: Option<DownloadTaskState>,
-    pub status_banner: Option<String>,
-    /// `is_model_installed` results per catalog id, so the UI does not stat files every frame.
-    pub installed_cache: RefCell<HashMap<String, (Instant, bool)>>,
-    /// Whether leftover temp files were already cleaned up once in this process.
-    startup_cleanup_done: bool,
-}
-
-impl Default for AiModelRuntimeManager {
-    /// Uses [`default_models_dir`]. Creates no directories and writes no files.
+impl Default for ModelInstallerHub {
+    /// Uses the per-user data folder. Creates no folders and writes no files.
     fn default() -> Self {
-        Self::new(default_models_dir())
+        Self::new(installer::default_layout())
     }
 }
 
-impl AiModelRuntimeManager {
-    /// A hub that keeps model files in `models_dir`. Creates no directories.
-    pub fn new(models_dir: PathBuf) -> Self {
+impl ModelInstallerHub {
+    /// A hub keeping its files under `layout`. Creates nothing.
+    pub fn new(layout: Option<Layout>) -> Self {
         Self {
-            models_dir,
-            active_download: None,
-            status_banner: None,
-            installed_cache: RefCell::new(HashMap::new()),
-            startup_cleanup_done: false,
+            layout,
+            manifest: Manifest::pinned(),
+            job: None,
+            dialog: None,
+            banner: None,
+            paused: None,
+            legacy: None,
+            state: None,
+            started: false,
+            start_tried: None,
         }
     }
 
-    /// Path of a catalog file inside `models_dir`; rejects names that would escape it.
-    ///
-    /// Creates `models_dir` and canonicalizes it, so call it for actions (download), not
-    /// every frame; the UI uses [`Self::is_model_installed`].
-    pub fn model_file_path(&self, file_name: &str) -> Result<PathBuf, String> {
-        fs::create_dir_all(&self.models_dir)
-            .map_err(|e| format!("Cannot create {}: {}", self.models_dir.display(), e))?;
-        model_download::safe_child_path(&self.models_dir, file_name)
-    }
-
-    /// Cheap, cached check used by the UI every frame. It does not create directories or
-    /// canonicalize; it only `lstat`s `models_dir/<name>` at most every
-    /// [`INSTALL_CHECK_TTL`]. A file counts as downloaded when it is a regular file with
-    /// exactly the pinned size; its SHA-256 was checked while it was downloaded.
-    pub fn is_model_installed(&self, spec: &DownloadableModelSpec) -> bool {
-        if let Some((at, installed)) = self.installed_cache.borrow().get(spec.id) {
-            if at.elapsed() < INSTALL_CHECK_TTL {
-                return *installed;
-            }
+    /// The install record, re-read at most every [`STATUS_TTL`]. A missing file reads
+    /// as empty; an unreadable one as `Err` (and then nothing is changed or deleted).
+    pub fn state(&mut self) -> Result<InstalledState, String> {
+        let fresh = self
+            .state
+            .as_ref()
+            .is_some_and(|(at, _)| at.elapsed() < STATUS_TTL);
+        if !fresh {
+            let loaded = match &self.layout {
+                Some(l) => InstalledState::load(l),
+                None => Ok(InstalledState::default()),
+            };
+            self.state = Some((Instant::now(), loaded));
         }
-        let installed = self.check_installed_on_disk(spec);
-        self.installed_cache
-            .borrow_mut()
-            .insert(spec.id.to_string(), (Instant::now(), installed));
-        installed
+        self.state
+            .as_ref()
+            .map(|(_, s)| s.clone())
+            .expect("just set")
     }
 
-    fn check_installed_on_disk(&self, spec: &DownloadableModelSpec) -> bool {
-        let Ok(name) = model_download::normalize_file_name(spec.file_name) else {
+    fn refresh(&mut self) {
+        self.state = None;
+    }
+
+    /// Once per app run: counts the launch (drops old previous versions). Writes only
+    /// when something is installed. While another window holds the install lock the
+    /// launch is counted later, tried again every [`STATUS_TTL`]; returns whether it is
+    /// still waiting.
+    fn start_once(&mut self) -> bool {
+        if self.legacy.is_none() {
+            let root = self.layout.as_ref().map(|l| l.root.clone());
+            self.legacy = Some(legacy::find_for_this_run(root.as_deref()));
+        }
+        if self.started {
             return false;
-        };
-        let Ok(meta) = fs::symlink_metadata(self.models_dir.join(name)) else {
-            return false;
-        };
-        meta.file_type().is_file() && meta.len() == spec.expected_size
-    }
-
-    /// Forgets cached `is_model_installed` results (after a download, ...).
-    pub fn invalidate_install_cache(&self) {
-        self.installed_cache.borrow_mut().clear();
-    }
-
-    /// Deletes leftover `.aifm-dl-*.part` files (from a crash or power loss) in
-    /// `models_dir`. Does nothing while this process has a download running.
-    /// Returns the number of files deleted.
-    pub fn cleanup_stale_downloads(&mut self) -> usize {
-        if self.active_download.is_some() {
-            return 0;
         }
-        self.startup_cleanup_done = true;
-        model_download::cleanup_stale_temp_files(&self.models_dir, model_download::STALE_TEMP_AGE)
-            .unwrap_or(0)
-    }
-
-    /// Starts downloading a catalog model on a background thread.
-    ///
-    /// The file is only accepted if its size and SHA-256 match the pinned values.
-    pub fn start_model_download(&mut self, spec: &DownloadableModelSpec, ctx: &egui::Context) {
-        if self.active_download.is_some() {
-            return;
+        if self.start_tried.is_some_and(|at| at.elapsed() < STATUS_TTL) {
+            return true;
         }
-        self.cleanup_stale_downloads();
-        let target = match self.model_file_path(spec.file_name) {
-            Ok(p) => p,
-            Err(err) => {
-                self.status_banner = Some(format!("❌ {}", err));
-                return;
-            }
-        };
-        let job = self.begin_download(spec, target, Some(ctx.clone()));
-        thread::spawn(move || run_download_job(job, model_download::download_verified));
-    }
-
-    /// Registers a new download task and returns the job for its thread.
-    pub fn begin_download(
-        &mut self,
-        spec: &DownloadableModelSpec,
-        target: PathBuf,
-        repaint: Option<egui::Context>,
-    ) -> DownloadJob {
-        let downloaded_bytes = Arc::new(AtomicU64::new(0));
-        let total_bytes = Arc::new(AtomicU64::new(0));
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let finished = Arc::new(AtomicBool::new(false));
-        let result_msg = Arc::new(Mutex::new(None));
-
-        self.active_download = Some(DownloadTaskState {
-            model_id: spec.id.to_string(),
-            file_name: spec.file_name.to_string(),
-            downloaded_bytes: Arc::clone(&downloaded_bytes),
-            total_bytes: Arc::clone(&total_bytes),
-            cancel_flag: Arc::clone(&cancel_flag),
-            finished: Arc::clone(&finished),
-            result_msg: Arc::clone(&result_msg),
-        });
-        self.invalidate_install_cache();
-
-        DownloadJob {
-            url: spec.download_url.to_string(),
-            target,
-            expected: spec.expected_file(),
-            downloaded_bytes,
-            total_bytes,
-            cancel_flag,
-            finished,
-            result_msg,
-            repaint,
-        }
-    }
-
-    /// Collects a finished download. A verified file is only reported; nothing is loaded
-    /// or activated, because no local inference runtime exists yet.
-    pub fn poll_download(&mut self, is_ko: bool) {
-        let mut completed: Option<Result<PathBuf, String>> = None;
-        if let Some(task) = &self.active_download {
-            if task.finished.load(Ordering::Acquire) {
-                let mut slot = task.result_msg.lock().unwrap_or_else(|e| e.into_inner());
-                completed =
-                    Some(slot.take().unwrap_or_else(|| {
-                        Err("Download thread ended without a result".to_string())
-                    }));
-            }
-        }
-        let Some(res) = completed else {
-            return;
-        };
-        self.active_download = None;
-        self.invalidate_install_cache();
-        self.status_banner = Some(match res {
-            Ok(path) => {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let gguf = model_download::read_magic(&path)
-                    .map(|m| &m == model_download::GGUF_MAGIC)
-                    .unwrap_or(false);
-                match (is_ko, gguf) {
-                    (true, true) => {
-                        format!("✅ 검증 완료: {} (크기·SHA-256 일치, GGUF 형식)", name)
-                    }
-                    (true, false) => {
-                        format!("⚠ 검증 완료: {} (크기·SHA-256 일치, GGUF 형식 아님)", name)
-                    }
-                    (false, true) => {
-                        format!("✅ Verified: {} (size and SHA-256 match, GGUF)", name)
-                    }
-                    (false, false) => {
-                        format!("⚠ Verified: {} (size and SHA-256 match, not GGUF)", name)
-                    }
+        if let Some(layout) = &self.layout {
+            match installer::on_app_start(layout) {
+                Err(e) if e == lock::BUSY => {
+                    self.start_tried = Some(Instant::now());
+                    return true;
                 }
+                Err(e) => self.banner = Some(format!("❌ {}", e)),
+                Ok(()) => {}
             }
-            Err(err) => {
+        }
+        self.started = true;
+        self.refresh();
+        false
+    }
+
+    /// Opens the consent screen for `feature`. Reads sizes and free space only.
+    pub fn ask_install(&mut self, feature: Feature) {
+        let Some(layout) = self.layout.clone() else {
+            return;
+        };
+        let state = self.state();
+        let plan = installer::plan_install(
+            &layout,
+            &self.manifest,
+            state.as_ref().map_err(String::as_str),
+            feature,
+        );
+        self.dialog = Some(HubDialog::Consent(Box::new(plan)));
+    }
+
+    /// Starts the install the user agreed to. Refuses a blocked plan.
+    pub fn start_install(&mut self, feature: Feature, ctx: &egui::Context) {
+        if self.job.is_some() {
+            return;
+        }
+        let Some(layout) = self.layout.clone() else {
+            return;
+        };
+        let ctx = ctx.clone();
+        self.job = Some(installer::spawn_install(
+            layout,
+            self.manifest.clone(),
+            feature,
+            Fetcher::new(),
+            Box::new(move || ctx.request_repaint()),
+        ));
+        self.paused = None;
+        self.dialog = None;
+        self.banner = None;
+    }
+
+    /// Collects a finished install.
+    pub fn poll_job(&mut self, is_ko: bool) {
+        let Some(job) = &self.job else {
+            return;
+        };
+        let outcome = match job.done.try_recv() {
+            Ok(o) => o,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                InstallOutcome::Failed("The install thread ended without a result".to_string())
+            }
+        };
+        let feature = job.feature;
+        self.job = None;
+        self.refresh();
+        let label = feature.label(is_ko);
+        self.banner = Some(match outcome {
+            InstallOutcome::Installed => {
                 if is_ko {
-                    format!("❌ 모델 다운로드 실패 또는 취소됨: {}", err)
+                    format!("✅ {} 설치 완료 (모든 파일의 크기·SHA-256 확인)", label)
                 } else {
-                    format!("❌ Model download failed or cancelled: {}", err)
+                    format!(
+                        "✅ {} installed (size and SHA-256 of every file checked)",
+                        label
+                    )
+                }
+            }
+            InstallOutcome::Paused(why) => {
+                self.paused = Some(feature);
+                let why = lock::localize(&why, is_ko);
+                if is_ko {
+                    format!(
+                        "⏸ {} 설치 일시 중지: {} (받은 부분은 남겨 둡니다)",
+                        label, why
+                    )
+                } else {
+                    format!(
+                        "⏸ {} install paused: {} (what was downloaded is kept)",
+                        label, why
+                    )
+                }
+            }
+            InstallOutcome::Cancelled => {
+                if is_ko {
+                    format!("✖ {} 설치를 취소했습니다.", label)
+                } else {
+                    format!("✖ {} install cancelled.", label)
+                }
+            }
+            InstallOutcome::Failed(why) => {
+                if is_ko {
+                    format!("❌ {} 설치 실패: {}", label, why)
+                } else {
+                    format!("❌ {} install failed: {}", label, why)
                 }
             }
         });
     }
 
-    /// Renders the model hub: no-model status, download progress and the pinned catalog.
-    pub fn render_runtime_and_hub_ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &egui::Context,
-        is_ko: bool,
-    ) {
-        if !self.startup_cleanup_done && self.active_download.is_none() {
-            self.cleanup_stale_downloads();
+    /// Renders the tab.
+    pub fn render(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, is_ko: bool) {
+        if self.start_once() {
+            ctx.request_repaint_after(STATUS_TTL);
         }
-        self.poll_download(is_ko);
+        self.poll_job(is_ko);
 
-        // 1. Status: no model runs; classification uses rules.
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.colored_label(
-                egui::Color32::from_rgb(250, 204, 21),
-                if is_ko {
-                    "● 설치된 모델 없음"
-                } else {
-                    "● No model installed"
-                },
-            );
             ui.small(if is_ko {
-                "로컬 AI 실행 런타임이 아직 없습니다. 파일 분류는 규칙(이름 키워드·파일 종류·확장자)으로 동작합니다. 아래 파일은 받아서 크기와 SHA-256만 검증합니다."
+                "기능을 켤 때 그 기능에 필요한 파일(llama.cpp 서버와 LFM 모델)만 받습니다. 받기 전에 크기와 라이선스를 보여 주고 동의를 묻습니다. 이번 버전은 설치만 하며, 모델 실행은 다음 버전에서 연결됩니다. 지금 파일 분류는 규칙으로 동작합니다."
             } else {
-                "No local AI runtime yet. File classification uses rules (name keywords, file type, extension). Files below are only downloaded and checked for size and SHA-256."
-            });
-            ui.small(if is_ko {
-                "예정: 기능을 켤 때 그 기능에 필요한 LFM3 모델(분류 d1-2B, 이미지 VL-2B, 스크립트 1.7B, 임베딩은 선택)과 llama-server 런타임만 받아 실행합니다. 앱에 모델은 들어 있지 않습니다."
-            } else {
-                "Planned: when you turn on a feature, the app downloads only the LFM3 model it needs (classification d1-2B, image VL-2B, script 1.7B, optional embedding) and the llama-server runtime. No model ships with the app."
+                "Each feature downloads only the files it needs (the llama.cpp server and an LFM model), after showing sizes and the license and asking you. This version only installs them; running the models comes in the next version. File classification uses rules for now."
             });
         });
 
-        if let Some(banner) = &self.status_banner {
-            ui.add_space(4.0);
+        if let Some(found) = &self.legacy {
+            if let Some(text) = legacy::notice(found, is_ko) {
+                ui.colored_label(egui::Color32::from_rgb(250, 204, 21), text);
+            }
+        }
+        if let Some(banner) = &self.banner {
             ui.colored_label(egui::Color32::from_rgb(56, 189, 248), banner);
         }
+        let Some(layout) = self.layout.clone() else {
+            ui.colored_label(
+                egui::Color32::from_rgb(248, 113, 113),
+                if is_ko {
+                    "사용자 데이터 폴더를 찾을 수 없어 설치할 수 없습니다."
+                } else {
+                    "No per-user data folder was found, so nothing can be installed."
+                },
+            );
+            return;
+        };
+        let state = self.state();
+        if let Err(e) = &state {
+            ui.colored_label(
+                egui::Color32::from_rgb(248, 113, 113),
+                format!("❌ {}", installer::Blocked::StateUnreadable.message(is_ko)),
+            );
+            ui.small(e);
+        }
 
-        // 2. Active download progress
-        let mut cancel_clicked = false;
-        if let Some(task) = &self.active_download {
-            let dl = task.downloaded_bytes.load(Ordering::Relaxed);
-            let tot = task.total_bytes.load(Ordering::Relaxed);
-            let frac = if tot > 0 {
-                (dl as f32 / tot as f32).clamp(0.0, 1.0)
-            } else {
-                0.5
-            };
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.strong(format!("⬇ Downloading {} ...", task.file_name));
-                    ui.label(format!(
-                        "{:.2} MB / {:.2} MB",
-                        dl as f64 / (1024.0 * 1024.0),
-                        tot as f64 / (1024.0 * 1024.0)
-                    ));
-                    if ui
-                        .small_button(if is_ko { "✖ 취소" } else { "✖ Cancel" })
-                        .clicked()
-                    {
-                        cancel_clicked = true;
-                    }
-                });
-                ui.add(egui::ProgressBar::new(frac).show_percentage().animate(true));
+        self.render_job(ui, ctx, is_ko);
+
+        if let Some(dialog) = self.dialog.clone() {
+            egui::Frame::group(ui.style()).show(ui, |ui| match dialog {
+                HubDialog::Consent(plan) => self.render_consent(ui, ctx, &plan, is_ko),
+                HubDialog::Remove { feature, freed } => {
+                    self.render_remove(ui, &layout, feature, freed, is_ko)
+                }
             });
-            ctx.request_repaint_after(std::time::Duration::from_millis(80));
-        }
-        if cancel_clicked {
-            if let Some(task) = &self.active_download {
-                task.cancel_flag.store(true, Ordering::Relaxed);
-            }
+            ui.add_space(4.0);
         }
 
-        ui.add_space(6.0);
-        ui.strong(if is_ko {
-            "📦 다운로드 가능한 모델 파일 (고정 URL·크기·SHA-256 검증)"
-        } else {
-            "📦 Downloadable model files (pinned URL, size and SHA-256)"
-        });
-        ui.separator();
-
-        // 3. Catalog cards
-        let is_busy = self.active_download.is_some();
         egui::ScrollArea::vertical()
-            .max_height(310.0)
+            .max_height(320.0)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for spec in catalog_lightweight_models() {
-                    let installed = self.is_model_installed(&spec);
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.strong(spec.name);
-                            ui.small(format!("[{} · {}]", spec.format, spec.size_label));
-                            ui.colored_label(
-                                egui::Color32::from_rgb(168, 199, 250),
-                                if is_ko {
-                                    spec.tier_label_ko
-                                } else {
-                                    spec.tier_label_en
-                                },
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.add_enabled_ui(!is_busy, |ui| {
-                                        let label = match (installed, is_ko) {
-                                            (true, true) => "🔄 다시 받기",
-                                            (true, false) => "🔄 Redownload",
-                                            (false, true) => "⬇ 다운로드",
-                                            (false, false) => "⬇ Download",
-                                        };
-                                        if ui.button(label).clicked() {
-                                            self.start_model_download(&spec, ctx);
-                                        }
-                                    });
-                                    if installed {
-                                        ui.colored_label(
-                                            egui::Color32::from_rgb(52, 211, 153),
-                                            if is_ko {
-                                                "✔ 받음 (실행 런타임 없음)"
-                                            } else {
-                                                "✔ Downloaded (no runtime)"
-                                            },
-                                        );
-                                    }
-                                },
-                            );
-                        });
-                        ui.small(if is_ko { spec.desc_ko } else { spec.desc_en });
-                    });
+                for feature in Feature::ALL {
+                    self.render_card(ui, ctx, &layout, &state, feature, is_ko);
                     ui.add_space(3.0);
                 }
             });
+
+        if self.job.is_none() {
+            let partial = installer::partial_downloads(&layout);
+            if !partial.is_empty() {
+                let bytes: u64 = partial.iter().map(|(_, b, _)| b).sum();
+                ui.horizontal_wrapped(|ui| {
+                    ui.small(if is_ko {
+                        format!(
+                            "받다 만 파일 {}개 ({})",
+                            partial.len(),
+                            installer::gb(bytes)
+                        )
+                    } else {
+                        format!(
+                            "{} unfinished downloads ({})",
+                            partial.len(),
+                            installer::gb(bytes)
+                        )
+                    });
+                    if ui
+                        .small_button(if is_ko {
+                            "🧹 받다 만 파일 정리"
+                        } else {
+                            "🧹 Clean unfinished downloads"
+                        })
+                        .clicked()
+                    {
+                        match installer::clear_partial_downloads(&layout) {
+                            Ok(_) => self.paused = None,
+                            Err(e) => {
+                                self.banner = Some(format!("❌ {}", lock::localize(&e, is_ko)))
+                            }
+                        }
+                        self.refresh();
+                    }
+                });
+            }
+        }
+    }
+
+    fn render_job(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, is_ko: bool) {
+        let Some(job) = &self.job else {
+            return;
+        };
+        let dl = job.control.downloaded.load(Ordering::Relaxed);
+        let total = job.control.total.load(Ordering::Relaxed);
+        let frac = if total > 0 {
+            (dl as f32 / total as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mut stop = None;
+        let stopping = job.control.stop_requested();
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong(if is_ko {
+                    format!("⬇ {} 설치 중", job.feature.label(true))
+                } else {
+                    format!("⬇ Installing {}", job.feature.label(false))
+                });
+                ui.label(format!(
+                    "{:.1} MB / {:.1} MB",
+                    dl as f64 / 1e6,
+                    total as f64 / 1e6
+                ));
+                if stopping {
+                    // A stalled connection is noticed only when its read times out.
+                    ui.label(if is_ko {
+                        "⏳ 멈추는 중… (연결이 멈춰 있으면 최대 15초)"
+                    } else {
+                        "⏳ Stopping… (up to 15 s if the connection is stalled)"
+                    });
+                } else if ui
+                    .small_button(if is_ko {
+                        "⏸ 일시 중지"
+                    } else {
+                        "⏸ Pause"
+                    })
+                    .clicked()
+                {
+                    stop = Some(fetch::PAUSE);
+                }
+                if !stopping
+                    && ui
+                        .small_button(if is_ko { "✖ 취소" } else { "✖ Cancel" })
+                        .clicked()
+                {
+                    stop = Some(fetch::CANCEL);
+                }
+            });
+            ui.add(egui::ProgressBar::new(frac).show_percentage());
+        });
+        if let Some(code) = stop {
+            job.control.stop.store(code, Ordering::Relaxed);
+        }
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+
+    fn render_consent(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        plan: &InstallPlan,
+        is_ko: bool,
+    ) {
+        let label = plan.feature.label(is_ko);
+        ui.strong(match (plan.is_update, is_ko) {
+            (true, true) => format!("{} 업데이트: 아래 파일을 받습니다", label),
+            (true, false) => format!("Update {}: these files will be downloaded", label),
+            (false, true) => format!("{} 설치: 아래 파일을 받습니다", label),
+            (false, false) => format!("Install {}: these files will be downloaded", label),
+        });
+        for f in plan.files.iter().chain(plan.runtime.as_ref()) {
+            let note = if f.present {
+                if is_ko {
+                    " (이미 있음)"
+                } else {
+                    " (already here)"
+                }
+                .to_string()
+            } else if f.partial > 0 {
+                if is_ko {
+                    format!(" ({} 받아 둠)", installer::gb(f.partial))
+                } else {
+                    format!(" ({} already downloaded)", installer::gb(f.partial))
+                }
+            } else {
+                String::new()
+            };
+            ui.small(format!(
+                "• {} — {}{}",
+                f.artifact.name,
+                installer::gb(f.artifact.size),
+                note
+            ));
+        }
+        let free = plan
+            .free_bytes
+            .map(installer::gb)
+            .unwrap_or_else(|| if is_ko { "알 수 없음" } else { "unknown" }.to_string());
+        ui.label(if is_ko {
+            format!(
+                "받을 양 {} · 설치 후 디스크 사용 {} (런타임 압축 해제 {} 포함) · 남은 공간 {}",
+                installer::gb(plan.download_bytes),
+                installer::gb(plan.disk_bytes),
+                installer::gb(plan.runtime_unpacked),
+                free
+            )
+        } else {
+            format!(
+                "Download {} · disk use after install {} (including {} for the unpacked runtime) · free space {}",
+                installer::gb(plan.download_bytes),
+                installer::gb(plan.disk_bytes),
+                installer::gb(plan.runtime_unpacked),
+                free
+            )
+        });
+        ui.small(manifest::license_summary(is_ko));
+        if let Some(license) = self
+            .manifest
+            .feature(plan.feature)
+            .and_then(|f| f.files.iter().find(|a| a.kind == ArtifactKind::License))
+        {
+            ui.hyperlink_to(
+                if is_ko {
+                    "라이선스 전문 보기"
+                } else {
+                    "Read the full license"
+                },
+                &license.url,
+            );
+        }
+        if let Some(b) = plan.blocked {
+            ui.colored_label(egui::Color32::from_rgb(248, 113, 113), b.message(is_ko));
+        }
+        ui.horizontal(|ui| {
+            let can = plan.blocked.is_none() && self.job.is_none();
+            if ui
+                .add_enabled(
+                    can,
+                    egui::Button::new(if is_ko {
+                        "동의하고 받기"
+                    } else {
+                        "Agree and download"
+                    }),
+                )
+                .clicked()
+            {
+                self.start_install(plan.feature, ctx);
+            }
+            if ui.button(if is_ko { "닫기" } else { "Close" }).clicked() {
+                self.dialog = None;
+            }
+        });
+    }
+
+    fn render_remove(
+        &mut self,
+        ui: &mut egui::Ui,
+        layout: &Layout,
+        feature: Feature,
+        freed: u64,
+        is_ko: bool,
+    ) {
+        ui.strong(if is_ko {
+            format!(
+                "{}을(를) 끕니다. 모델 파일도 지울까요? ({})",
+                feature.label(true),
+                installer::gb(freed)
+            )
+        } else {
+            format!(
+                "Turn off {}. Delete its model files too? ({})",
+                feature.label(false),
+                installer::gb(freed)
+            )
+        });
+        ui.small(if is_ko {
+            "다른 기능이 쓰는 파일과 런타임은 남겨 둡니다."
+        } else {
+            "Files and the runtime that another feature uses are kept."
+        });
+        let mut choice = None;
+        ui.horizontal(|ui| {
+            let idle = self.job.is_none();
+            if ui
+                .add_enabled(
+                    idle,
+                    egui::Button::new(if is_ko {
+                        "끄고 파일도 지우기"
+                    } else {
+                        "Turn off and delete files"
+                    }),
+                )
+                .clicked()
+            {
+                choice = Some(true);
+            }
+            if ui
+                .add_enabled(
+                    idle,
+                    egui::Button::new(if is_ko {
+                        "끄기만 하기"
+                    } else {
+                        "Only turn off"
+                    }),
+                )
+                .clicked()
+            {
+                choice = Some(false);
+            }
+            if ui.button(if is_ko { "닫기" } else { "Close" }).clicked() {
+                self.dialog = None;
+            }
+        });
+        if let Some(delete) = choice {
+            self.dialog = None;
+            self.banner = Some(match installer::remove_feature(layout, feature, delete) {
+                Ok(bytes) if delete => {
+                    if is_ko {
+                        format!(
+                            "🗑 {}을(를) 껐고 {}를 지웠습니다.",
+                            feature.label(true),
+                            installer::gb(bytes)
+                        )
+                    } else {
+                        format!(
+                            "🗑 Turned off {} and deleted {}.",
+                            feature.label(false),
+                            installer::gb(bytes)
+                        )
+                    }
+                }
+                Ok(_) => {
+                    if is_ko {
+                        format!(
+                            "{}을(를) 껐습니다. 파일은 남겨 두었습니다.",
+                            feature.label(true)
+                        )
+                    } else {
+                        format!("Turned off {}. Its files are kept.", feature.label(false))
+                    }
+                }
+                Err(e) => format!("❌ {}", lock::localize(&e, is_ko)),
+            });
+            self.refresh();
+        }
+    }
+
+    fn render_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        layout: &Layout,
+        state: &Result<InstalledState, String>,
+        feature: Feature,
+        is_ko: bool,
+    ) {
+        let status = match state {
+            Ok(st) => installer::feature_status(layout, &self.manifest, st, feature),
+            Err(_) => FeatureStatus::NotInstalled,
+        };
+        let has_previous = state
+            .as_ref()
+            .ok()
+            .and_then(|s| s.record(feature))
+            .is_some_and(|r| r.previous.is_some());
+        let idle = self.job.is_none() && state.is_ok();
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(feature.label(is_ko));
+                let (color, text) = match (&status, is_ko) {
+                    (FeatureStatus::NotInstalled, true) => (egui::Color32::GRAY, "설치 안 됨".to_string()),
+                    (FeatureStatus::NotInstalled, false) => (egui::Color32::GRAY, "Not installed".to_string()),
+                    (FeatureStatus::Installed, true) => (egui::Color32::from_rgb(52, 211, 153), "✔ 설치됨".to_string()),
+                    (FeatureStatus::Installed, false) => (egui::Color32::from_rgb(52, 211, 153), "✔ Installed".to_string()),
+                    (FeatureStatus::UpdateAvailable, true) => (egui::Color32::from_rgb(250, 204, 21), "업데이트 있음".to_string()),
+                    (FeatureStatus::UpdateAvailable, false) => (egui::Color32::from_rgb(250, 204, 21), "Update available".to_string()),
+                    (FeatureStatus::Damaged(f), true) => (egui::Color32::from_rgb(248, 113, 113), format!("⚠ 손상됨: {}", f)),
+                    (FeatureStatus::Damaged(f), false) => (egui::Color32::from_rgb(248, 113, 113), format!("⚠ Damaged: {}", f)),
+                };
+                ui.colored_label(color, text);
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(idle, |ui| {
+                    if self.paused == Some(feature)
+                        && ui.button(if is_ko { "▶ 이어 받기" } else { "▶ Resume" }).clicked()
+                    {
+                        self.start_install(feature, ctx);
+                    }
+                    let install_label = match (&status, is_ko) {
+                        (FeatureStatus::NotInstalled, true) => Some("⬇ 설치…"),
+                        (FeatureStatus::NotInstalled, false) => Some("⬇ Install…"),
+                        (FeatureStatus::UpdateAvailable, true) => Some("⬆ 업데이트…"),
+                        (FeatureStatus::UpdateAvailable, false) => Some("⬆ Update…"),
+                        (FeatureStatus::Damaged(_), true) => Some("⬇ 다시 설치…"),
+                        (FeatureStatus::Damaged(_), false) => Some("⬇ Reinstall…"),
+                        (FeatureStatus::Installed, _) => None,
+                    };
+                    if let Some(l) = install_label {
+                        if ui.button(l).clicked() {
+                            self.ask_install(feature);
+                        }
+                    }
+                    if status != FeatureStatus::NotInstalled {
+                        if ui.button(if is_ko { "🗑 제거…" } else { "🗑 Remove…" }).clicked() {
+                            if let Ok(st) = state {
+                                let freed = installer::bytes_freed_by_removing(layout, &self.manifest, st, feature);
+                                self.dialog = Some(HubDialog::Remove { feature, freed });
+                            }
+                        }
+                        if ui
+                            .button(if is_ko { "🔍 다시 검증" } else { "🔍 Verify again" })
+                            .on_hover_text(if is_ko {
+                                "모든 파일의 SHA-256을 다시 계산합니다. 큰 파일은 시간이 걸립니다. 맞지 않는 파일은 지웁니다."
+                            } else {
+                                "Recomputes the SHA-256 of every file. Large files take a while. Files that do not match are deleted."
+                            })
+                            .clicked()
+                        {
+                            if let Ok(st) = state {
+                                self.banner = Some(match installer::reverify(layout, st, feature) {
+                                    Err(e) => format!("❌ {}", lock::localize(&e, is_ko)),
+                                    Ok(bad) => match (bad.is_empty(), is_ko) {
+                                        (true, true) => "✅ 모든 파일이 맞습니다.".to_string(),
+                                        (true, false) => "✅ Every file matches.".to_string(),
+                                        (false, true) => format!("⚠ 맞지 않아 지운 파일: {}. 다시 설치하세요.", bad.join(", ")),
+                                        (false, false) => format!("⚠ Deleted files that did not match: {}. Reinstall.", bad.join(", ")),
+                                    },
+                                });
+                                self.refresh();
+                            }
+                        }
+                    }
+                    if has_previous
+                        && ui.button(if is_ko { "↩ 이전 버전으로" } else { "↩ Roll back" }).clicked()
+                    {
+                        self.banner = Some(match installer::roll_back(layout, feature) {
+                            Ok(_) if is_ko => "↩ 이전 버전으로 돌아갔습니다.".to_string(),
+                            Ok(_) => "↩ Rolled back to the previous version.".to_string(),
+                            Err(e) => format!("❌ {}", lock::localize(&e, is_ko)),
+                        });
+                        self.refresh();
+                    }
+                });
+            });
+        });
     }
 }

@@ -280,6 +280,12 @@ impl LargeAiAgent {
             );
             return;
         };
+        // A bad address is reported before consent is asked: there is nothing to agree
+        // to sending to.
+        if let Some(problem) = crate::ai_connection::base_url_problem(&target.base_url, is_ko) {
+            self.fail(problem);
+            return;
+        }
         // A server on this computer needs no consent; an external one needs it for its
         // current origin.
         let conn = ai_cfg.connection(&id);

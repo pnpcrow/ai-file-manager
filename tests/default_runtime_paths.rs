@@ -1,7 +1,8 @@
 //! Runs in its own test binary because it changes the process working directory and
 //! environment, which would race with the tests in `integration_tests.rs`.
 
-use ai_file_manager::ai_runtime::{catalog_lightweight_models, AiModelRuntimeManager};
+use ai_file_manager::ai_runtime::{HubDialog, ModelInstallerHub};
+use ai_file_manager::llm::manifest::Feature;
 use eframe::egui;
 use std::fs;
 use std::path::Path;
@@ -17,7 +18,7 @@ fn entries(dir: &Path) -> Vec<String> {
 }
 
 #[test]
-fn test_default_runtime_manager_writes_nothing() {
+fn test_default_installer_hub_writes_nothing() {
     let cwd = tempdir().unwrap();
     let data_home = tempdir().unwrap();
     let home = tempdir().unwrap();
@@ -25,40 +26,46 @@ fn test_default_runtime_manager_writes_nothing() {
     // `dirs` reads these on Linux; on other systems only the cwd part is isolated.
     std::env::set_var("XDG_DATA_HOME", data_home.path());
     std::env::set_var("HOME", home.path());
+    // A model folder left by an earlier version.
+    fs::create_dir(cwd.path().join("models")).unwrap();
+    fs::write(cwd.path().join("models").join("old.gguf"), b"GGUF old").unwrap();
 
-    let mut rt = AiModelRuntimeManager::default();
-    let models_dir_existed = rt.models_dir.exists();
-    assert!(
-        rt.models_dir.is_absolute(),
-        "models dir must not depend on the working directory: {}",
-        rt.models_dir.display()
-    );
+    let mut hub = ModelInstallerHub::default();
+    let root = hub.layout.as_ref().unwrap().root.clone();
+    assert!(root.is_absolute(), "{}", root.display());
     #[cfg(target_os = "linux")]
-    assert!(
-        rt.models_dir.starts_with(data_home.path()),
-        "{}",
-        rt.models_dir.display()
-    );
+    assert!(root.starts_with(data_home.path()), "{}", root.display());
 
-    // Everything the app does without a click: status checks, startup cleanup, and
-    // drawing the hub tab (which runs the cleanup once and polls the download).
-    for spec in catalog_lightweight_models() {
-        assert!(!rt.is_model_installed(&spec));
-    }
-    assert_eq!(rt.cleanup_stale_downloads(), 0);
+    // Everything the app does without a click on "Agree": drawing the tab in both
+    // languages and opening the consent screen of every feature.
     let ctx = egui::Context::default();
-    for _ in 0..2 {
+    let draw = |hub: &mut ModelInstallerHub| {
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                rt.render_runtime_and_hub_ui(ui, ctx, true);
-                rt.render_runtime_and_hub_ui(ui, ctx, false);
+                hub.render(ui, ctx, true);
+                hub.render(ui, ctx, false);
             });
         });
+    };
+    draw(&mut hub);
+    for f in Feature::ALL {
+        hub.ask_install(f);
+        let Some(HubDialog::Consent(plan)) = &hub.dialog else {
+            panic!("no consent screen for {:?}", f);
+        };
+        assert!(plan.download_bytes > 0);
+        draw(&mut hub);
     }
-    assert!(rt.active_download.is_none());
+    assert!(hub.job.is_none());
 
-    assert_eq!(entries(cwd.path()), Vec::<String>::new(), "wrote into cwd");
-    assert_eq!(rt.models_dir.exists(), models_dir_existed);
+    // The old folder is reported, not touched.
+    let legacy = hub.legacy.clone().unwrap();
+    assert_eq!(legacy.len(), 1, "{:?}", legacy);
+    assert_eq!(legacy[0].files, 1);
+    assert_eq!(entries(&cwd.path().join("models")), vec!["old.gguf"]);
+
+    assert_eq!(entries(cwd.path()), vec!["models"], "wrote into cwd");
+    assert!(!root.exists());
     #[cfg(target_os = "linux")]
     {
         assert_eq!(entries(data_home.path()), Vec::<String>::new());
