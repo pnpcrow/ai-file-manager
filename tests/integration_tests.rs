@@ -998,6 +998,94 @@ fn test_unparseable_config_is_backed_up_before_defaults() {
     assert_eq!(fs::read(tmp.path().join(&extra[0])).unwrap(), broken2);
 }
 
+fn config_backups(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("config.json.") && n.ends_with(".bak"))
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn test_same_broken_config_is_backed_up_only_once() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("config.json");
+    let broken = b"{ broken";
+    fs::write(&path, broken).unwrap();
+    for _ in 0..5 {
+        let cfg = AppConfig::load_from(&path);
+        assert!(cfg.save_blocked_reason().is_none());
+    }
+    let expected = vec!["config.json.bak".to_string()];
+    assert_eq!(config_backups(tmp.path()), expected);
+    let bak = fs::read(tmp.path().join("config.json.bak")).unwrap();
+    assert_eq!(bak, broken);
+}
+
+#[test]
+fn test_config_backups_are_capped_and_first_is_kept() {
+    use ai_file_manager::config::MAX_TIMESTAMPED_CONFIG_BACKUPS;
+
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("config.json");
+    let total = MAX_TIMESTAMPED_CONFIG_BACKUPS + 4;
+    for i in 0..total {
+        fs::write(&path, format!("broken #{}", i)).unwrap();
+        let _ = AppConfig::load_from(&path);
+    }
+    let backups = config_backups(tmp.path());
+    let kept = MAX_TIMESTAMPED_CONFIG_BACKUPS + 1;
+    assert_eq!(backups.len(), kept, "{:?}", backups);
+    // The first backup is never pruned.
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("config.json.bak")).unwrap(),
+        "broken #0"
+    );
+    // The newest broken file is among the kept backups; the oldest stamped ones are gone.
+    let contents: Vec<String> = backups
+        .iter()
+        .map(|n| fs::read_to_string(tmp.path().join(n)).unwrap())
+        .collect();
+    let newest = format!("broken #{}", total - 1);
+    assert!(contents.contains(&newest), "{:?}", contents);
+    let pruned = "broken #1".to_string();
+    assert!(!contents.contains(&pruned), "{:?}", contents);
+}
+
+#[test]
+fn test_config_is_not_overwritten_when_backup_fails() {
+    let tmp = tempdir().unwrap();
+    // `config.json` is a directory: it exists but cannot be read, so it cannot be backed up.
+    let path = tmp.path().join("config.json");
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("keep.txt"), b"user data").unwrap();
+
+    let cfg = AppConfig::load_from(&path);
+    assert!(cfg.save_blocked_reason().is_some());
+    assert!(cfg.save_to(&path).is_err());
+    assert!(path.is_dir());
+    assert_eq!(fs::read(path.join("keep.txt")).unwrap(), b"user data");
+    assert!(config_backups(tmp.path()).is_empty());
+
+    // Saving somewhere else is still allowed.
+    let other = tmp.path().join("other.json");
+    cfg.save_to(&other).unwrap();
+    assert!(other.is_file());
+
+    // The guard itself: a blocked path keeps its bytes even when it is a writable file.
+    let file = tmp.path().join("settings.json");
+    fs::write(&file, b"{ user's broken but only copy").unwrap();
+    let blocked = AppConfig {
+        save_blocked_for: Some(file.clone()),
+        ..AppConfig::default()
+    };
+    let err = blocked.save_to(&file).unwrap_err();
+    assert!(err.contains("not overwriting"), "{}", err);
+    assert_eq!(fs::read(&file).unwrap(), b"{ user's broken but only copy");
+}
+
 #[test]
 fn test_user_visible_ai_text_makes_no_inflated_claims() {
     use ai_file_manager::ai_runtime::catalog_lightweight_models;

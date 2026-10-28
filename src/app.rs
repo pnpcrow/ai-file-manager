@@ -100,6 +100,17 @@ pub struct AiCommanderApp {
 impl AiCommanderApp {
     pub fn new(initial_dir: PathBuf) -> Self {
         let config = AppConfig::load();
+        let status_text = match config.save_blocked_reason() {
+            Some(reason) if config.language == Language::Korean => format!(
+                "⚠ 설정 파일을 읽지 못했고 백업도 만들지 못해, 원본을 지키려고 이번 실행에서는 설정을 저장하지 않습니다. ({})",
+                reason
+            ),
+            Some(reason) => format!(
+                "⚠ Settings could not be loaded or backed up, so they will not be saved this session to protect the original. ({})",
+                reason
+            ),
+            None => "Ready — Press [Space] for Quick Look Preview, [F5] Copy, [F6] Move, [F7] Mkdir, [F8] Delete".to_string(),
+        };
         let show_hidden = config.layout.show_hidden_files;
         let window_mgr = WindowManager::new(initial_dir.clone(), show_hidden);
         let tty_mgr = TtyManager::new(initial_dir);
@@ -115,7 +126,7 @@ impl AiCommanderApp {
             theme_editor: ThemeLayoutEditorState::default(),
             modal: ModalDialog::None,
             available_drives,
-            status_text: "Ready — Press [Space] for Quick Look Preview, [F5] Copy, [F6] Move, [F7] Mkdir, [F8] Delete".to_string(),
+            status_text,
             fonts_initialized: false,
         }
     }

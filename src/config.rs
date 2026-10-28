@@ -860,7 +860,16 @@ pub struct AppConfig {
     pub menubar: MenuBarConfig,
     pub ai: AiConfig,
     pub bookmarks: Vec<PathBuf>,
+    /// Set by [`Self::load_from`] when the file at this path could not be read or parsed
+    /// and could not be backed up either. [`Self::save_to`] then refuses to write that
+    /// path, so the user's only copy of their settings is never replaced by defaults.
+    #[serde(skip)]
+    pub save_blocked_for: Option<PathBuf>,
 }
+
+/// Timestamped backups (`config.json.<secs>.bak`) kept next to the config. The first
+/// backup, `config.json.bak`, is always kept, so at most this many plus one exist.
+pub const MAX_TIMESTAMPED_CONFIG_BACKUPS: usize = 4;
 
 impl Default for AppConfig {
     fn default() -> Self {
@@ -885,6 +894,7 @@ impl Default for AppConfig {
             menubar: MenuBarConfig::default(),
             ai: AiConfig::default(),
             bookmarks,
+            save_blocked_for: None,
         }
     }
 }
@@ -905,14 +915,13 @@ impl AppConfig {
     /// Loads the config at `path`. A missing file gives the defaults. A file that exists
     /// but cannot be read or parsed is first copied to a backup (see [`Self::backup_path`])
     /// so the next save, which writes the defaults, does not destroy the user's settings.
+    /// If that backup cannot be made, saving to `path` is blocked for this session
+    /// (see [`Self::save_blocked_reason`]).
     pub fn load_from(path: &Path) -> Self {
         let data = match std::fs::read(path) {
             Ok(data) => data,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
-            Err(_) => {
-                Self::backup_unreadable(path);
-                return Self::default();
-            }
+            Err(_) => return Self::defaults_after_failed_load(path),
         };
         match serde_json::from_slice::<Self>(&data) {
             Ok(mut cfg) => {
@@ -921,20 +930,35 @@ impl AppConfig {
                 }
                 cfg
             }
-            Err(_) => {
-                Self::backup_unreadable(path);
-                Self::default()
-            }
+            Err(_) => Self::defaults_after_failed_load(path),
         }
     }
 
+    fn defaults_after_failed_load(path: &Path) -> Self {
+        let mut cfg = Self::default();
+        if Self::backup_unreadable(path).is_err() {
+            cfg.save_blocked_for = Some(path.to_path_buf());
+        }
+        cfg
+    }
+
+    /// Why saving is blocked, if it is: the config could not be loaded and its backup
+    /// failed, so writing would overwrite the only copy of the user's settings.
+    pub fn save_blocked_reason(&self) -> Option<String> {
+        self.save_blocked_for.as_ref().map(|p| {
+            format!(
+                "config {} could not be read and could not be backed up; not overwriting it",
+                p.display()
+            )
+        })
+    }
+
     /// `config.json.bak` next to `path`; if that already exists (an earlier failure),
-    /// `config.json.<unix-seconds>.bak` so an older backup is never overwritten.
+    /// `config.json.<unix-seconds>.bak`, or `config.json.<secs>-<n>.bak` so that a new
+    /// backup always sorts after the existing ones and an older backup is never
+    /// overwritten.
     pub fn backup_path(path: &Path) -> PathBuf {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "config.json".to_string());
+        let name = Self::config_file_name(path);
         let first = path.with_file_name(format!("{}.bak", name));
         if !first.exists() {
             return first;
@@ -943,11 +967,103 @@ impl AppConfig {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        path.with_file_name(format!("{}.{}.bak", name, secs))
+        let (secs, mut n) = match Self::stamped_backups(path).last() {
+            Some(&((last_secs, last_n), _)) if last_secs >= secs => (last_secs, last_n + 1),
+            _ => (secs, 0),
+        };
+        loop {
+            let file = if n == 0 {
+                format!("{}.{}.bak", name, secs)
+            } else {
+                format!("{}.{}-{}.bak", name, secs, n)
+            };
+            let candidate = path.with_file_name(file);
+            if !candidate.exists() {
+                return candidate;
+            }
+            n += 1;
+        }
     }
 
-    fn backup_unreadable(path: &Path) {
-        let _ = std::fs::copy(path, Self::backup_path(path));
+    fn config_file_name(path: &Path) -> String {
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "config.json".to_string())
+    }
+
+    /// Timestamped backups of `path`, oldest first. `config.json.bak` is not included.
+    fn timestamped_backups(path: &Path) -> Vec<PathBuf> {
+        Self::stamped_backups(path)
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect()
+    }
+
+    /// Timestamped backups with their `(secs, n)` stamp, oldest first.
+    fn stamped_backups(path: &Path) -> Vec<((u64, u32), PathBuf)> {
+        let name = Self::config_file_name(path);
+        let prefix = format!("{}.", name);
+        let dir = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut found: Vec<((u64, u32), PathBuf)> = read
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let file = e.file_name().to_string_lossy().into_owned();
+                let stamp = file.strip_prefix(&prefix)?.strip_suffix(".bak")?;
+                let (secs, n) = match stamp.split_once('-') {
+                    Some((secs, n)) => (secs.parse().ok()?, n.parse().ok()?),
+                    None => (stamp.parse().ok()?, 0),
+                };
+                Some(((secs, n), e.path()))
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// Copies the unreadable config to a new backup. Skips the copy when an existing
+    /// backup already holds the same bytes, and keeps at most
+    /// [`MAX_TIMESTAMPED_CONFIG_BACKUPS`] timestamped backups. `Err` means no backup of
+    /// the current bytes exists.
+    fn backup_unreadable(path: &Path) -> Result<(), String> {
+        use std::io::Write;
+
+        let data = std::fs::read(path).map_err(|e| e.to_string())?;
+        let first = path.with_file_name(format!("{}.bak", Self::config_file_name(path)));
+        let mut existing = Self::timestamped_backups(path);
+        existing.push(first);
+        let already = existing
+            .iter()
+            .any(|b| std::fs::read(b).map(|d| d == data).unwrap_or(false));
+        if already {
+            return Ok(());
+        }
+
+        let dest = Self::backup_path(path);
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+            .and_then(|mut f| {
+                f.write_all(&data)?;
+                f.sync_all()
+            });
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&dest);
+            return Err(e.to_string());
+        }
+
+        let stamped = Self::timestamped_backups(path);
+        let excess = stamped.len().saturating_sub(MAX_TIMESTAMPED_CONFIG_BACKUPS);
+        for old in &stamped[..excess] {
+            let _ = std::fs::remove_file(old);
+        }
+        Ok(())
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -955,6 +1071,9 @@ impl AppConfig {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        if self.save_blocked_for.as_deref() == Some(path) {
+            return Err(self.save_blocked_reason().unwrap_or_default());
+        }
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
