@@ -26,6 +26,9 @@ fn test_default_installer_hub_writes_nothing() {
     // `dirs` reads these on Linux; on other systems only the cwd part is isolated.
     std::env::set_var("XDG_DATA_HOME", data_home.path());
     std::env::set_var("HOME", home.path());
+    // A model folder left by an earlier version.
+    fs::create_dir(cwd.path().join("models")).unwrap();
+    fs::write(cwd.path().join("models").join("old.gguf"), b"GGUF old").unwrap();
 
     let mut hub = ModelInstallerHub::default();
     let root = hub.layout.as_ref().unwrap().root.clone();
@@ -55,7 +58,13 @@ fn test_default_installer_hub_writes_nothing() {
     }
     assert!(hub.job.is_none());
 
-    assert_eq!(entries(cwd.path()), Vec::<String>::new(), "wrote into cwd");
+    // The old folder is reported, not touched.
+    let legacy = hub.legacy.clone().unwrap();
+    assert_eq!(legacy.len(), 1, "{:?}", legacy);
+    assert_eq!(legacy[0].files, 1);
+    assert_eq!(entries(&cwd.path().join("models")), vec!["old.gguf"]);
+
+    assert_eq!(entries(cwd.path()), vec!["models"], "wrote into cwd");
     assert!(!root.exists());
     #[cfg(target_os = "linux")]
     {

@@ -1,6 +1,7 @@
 use crate::fs_engine::FileCategory;
 use crate::llm::fetch::{self, Fetcher};
 use crate::llm::installer::{self, FeatureStatus, InstallJob, InstallOutcome, InstallPlan};
+use crate::llm::legacy::{self, LegacyModels};
 use crate::llm::manifest::{self, ArtifactKind, Feature, Manifest};
 use crate::llm::store::{InstalledState, Layout};
 use eframe::egui;
@@ -317,6 +318,8 @@ pub struct ModelInstallerHub {
     pub banner: Option<String>,
     /// A paused install, resumed only when the user clicks.
     pub paused: Option<Feature>,
+    /// Leftover model folders of earlier versions; looked up on first draw.
+    pub legacy: Option<Vec<LegacyModels>>,
     state: Option<(Instant, Result<InstalledState, String>)>,
     started: bool,
 }
@@ -338,6 +341,7 @@ impl ModelInstallerHub {
             dialog: None,
             banner: None,
             paused: None,
+            legacy: None,
             state: None,
             started: false,
         }
@@ -378,6 +382,10 @@ impl ModelInstallerHub {
             if let Err(e) = installer::on_app_start(layout) {
                 self.banner = Some(format!("❌ {}", e));
             }
+        }
+        if self.legacy.is_none() {
+            let root = self.layout.as_ref().map(|l| l.root.clone());
+            self.legacy = Some(legacy::find_for_this_run(root.as_deref()));
         }
         self.refresh();
     }
@@ -489,6 +497,11 @@ impl ModelInstallerHub {
             });
         });
 
+        if let Some(found) = &self.legacy {
+            if let Some(text) = legacy::notice(found, is_ko) {
+                ui.colored_label(egui::Color32::from_rgb(250, 204, 21), text);
+            }
+        }
         if let Some(banner) = &self.banner {
             ui.colored_label(egui::Color32::from_rgb(56, 189, 248), banner);
         }

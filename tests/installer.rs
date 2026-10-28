@@ -7,6 +7,7 @@ use ai_file_manager::llm::fetch::{self, Control, FetchError, Fetcher};
 use ai_file_manager::llm::installer::{
     self, Blocked, FeatureStatus, InstallOutcome, FREE_SPACE_MARGIN,
 };
+use ai_file_manager::llm::legacy::find_legacy_model_dirs;
 use ai_file_manager::llm::manifest::{
     hf_url, ArchiveKind, Artifact, ArtifactKind, Feature, FeatureSpec, HfPin, Manifest, Platform,
     RuntimeSpec, RUNTIME_TAG,
@@ -1079,6 +1080,37 @@ fn installed_state_is_written_atomically_and_checked_when_read() {
         fs::write(layout.state_file(), bad).unwrap();
         assert!(InstalledState::load(&layout).is_err(), "{}", bad);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Old model folders
+// ---------------------------------------------------------------------------
+
+#[test]
+fn old_model_folders_are_found_and_left_alone() {
+    let tmp = tempdir().unwrap();
+    let cwd = tmp.path().join("cwd");
+    let exe = tmp.path().join("exe");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(cwd.join("models")).unwrap();
+    fs::create_dir_all(exe.join("models")).unwrap();
+    fs::create_dir_all(data.join("models")).unwrap();
+    fs::write(cwd.join("models/old.gguf"), b"12345").unwrap();
+    fs::write(cwd.join("models/x.N3M"), b"1").unwrap();
+    fs::write(exe.join("models/readme.txt"), b"not a model").unwrap();
+    fs::write(data.join("models/.aifm-dl-1.part"), b"12").unwrap();
+
+    let found = find_legacy_model_dirs(Some(&cwd), Some(&exe), Some(&data));
+    assert_eq!(found.len(), 2, "{:?}", found);
+    assert_eq!((found[0].files, found[0].bytes), (2, 6));
+    assert_eq!((found[1].files, found[1].bytes), (1, 2));
+    // The same folder reached twice is listed once.
+    assert_eq!(
+        find_legacy_model_dirs(Some(&cwd), Some(&cwd), None).len(),
+        1
+    );
+    assert!(cwd.join("models/old.gguf").exists());
+    assert!(find_legacy_model_dirs(None, None, Some(&tmp.path().join("missing"))).is_empty());
 }
 
 /// Unpacks the real pinned llama.cpp archives (downloaded beforehand into the folder

@@ -1184,6 +1184,7 @@ fn test_config_is_not_overwritten_when_backup_fails() {
 fn test_user_visible_ai_text_makes_no_inflated_claims() {
     use ai_file_manager::config::{BuiltInMenuSection, ToolbarActionKind};
     use ai_file_manager::llm::installer::Blocked;
+    use ai_file_manager::llm::legacy::{notice, LegacyModels};
     use ai_file_manager::llm::manifest::{license_summary, Feature};
 
     let mut texts: Vec<String> = Vec::new();
@@ -1236,6 +1237,12 @@ fn test_user_visible_ai_text_makes_no_inflated_claims() {
         ] {
             texts.push(b.message(is_ko));
         }
+        let found = [LegacyModels {
+            dir: "models".into(),
+            files: 1,
+            bytes: 1,
+        }];
+        texts.push(notice(&found, is_ko).unwrap());
     }
     for lang in Language::all() {
         let i18n = I18n::new(*lang);
