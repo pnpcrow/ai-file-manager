@@ -201,7 +201,7 @@ fn migration_is_idempotent() {
         after_first,
         "second run rewrote the file"
     );
-    assert_eq!(second.ai.api_key.expose(), KEY);
+    assert_eq!(second.ai.script_key().expose(), KEY);
 
     let mut ai = second.ai.clone();
     assert!(
@@ -226,8 +226,12 @@ fn legacy_key_moves_to_the_key_store_and_leaves_the_file() {
     let cfg = load(&path, &store);
 
     assert_eq!(store.peek(LEGACY_CONNECTION_ID).as_deref(), Some(KEY));
-    assert_eq!(cfg.ai.key_status, KeyStatus::Stored);
-    assert_eq!(cfg.ai.api_key.expose(), KEY, "the call code reads the key");
+    assert_eq!(*cfg.ai.script_key_status(), KeyStatus::Stored);
+    assert_eq!(
+        cfg.ai.script_key().expose(),
+        KEY,
+        "the call code reads the key"
+    );
     assert!(cfg.ai.connections[0].has_api_key);
     assert!(!cfg.ai.needs_legacy_key_decision());
     let text = fs::read_to_string(&path).unwrap();
@@ -241,7 +245,7 @@ fn legacy_key_moves_to_the_key_store_and_leaves_the_file() {
 
     // Next run: the key comes from the store; Debug output never shows it.
     let again = load(&path, &store);
-    assert_eq!(again.ai.api_key.expose(), KEY);
+    assert_eq!(again.ai.script_key().expose(), KEY);
     assert!(!format!("{:?}", again).contains(KEY));
 }
 
@@ -256,10 +260,10 @@ fn failing_key_store_asks_and_honours_both_choices() {
         assert!(
             cfg.ai.needs_legacy_key_decision(),
             "{:?}",
-            cfg.ai.key_status
+            cfg.ai.script_key_status()
         );
         assert!(cfg.ai.key_notice(false).is_some());
-        assert_eq!(cfg.ai.api_key.expose(), KEY, "usable while undecided");
+        assert_eq!(cfg.ai.script_key().expose(), KEY, "usable while undecided");
         assert!(
             fs::read_to_string(&path).unwrap().contains(KEY),
             "the key must not be lost before the user decides"
@@ -274,17 +278,20 @@ fn failing_key_store_asks_and_honours_both_choices() {
         match choice {
             LegacyKeyChoice::ThisRunOnly => {
                 assert!(!text.contains(KEY), "{}", text);
-                assert!(matches!(cfg.ai.key_status, KeyStatus::SessionOnly(_)));
-                assert_eq!(cfg.ai.api_key.expose(), KEY, "still used this run");
+                assert!(matches!(
+                    cfg.ai.script_key_status(),
+                    KeyStatus::SessionOnly(_)
+                ));
+                assert_eq!(cfg.ai.script_key().expose(), KEY, "still used this run");
             }
             LegacyKeyChoice::Later => {
                 assert!(text.contains(KEY));
-                assert_eq!(cfg.ai.key_status, KeyStatus::LegacyInFile);
+                assert_eq!(*cfg.ai.script_key_status(), KeyStatus::LegacyInFile);
                 assert!(cfg.ai.key_notice(true).is_some());
                 // Once the key store works, the next run moves the key.
                 store.set_failing(false);
                 let next = load(&path, &store);
-                assert_eq!(next.ai.key_status, KeyStatus::Stored);
+                assert_eq!(*next.ai.script_key_status(), KeyStatus::Stored);
                 assert!(!fs::read_to_string(&path).unwrap().contains(KEY));
             }
         }
@@ -298,7 +305,7 @@ fn typed_keys_go_to_the_key_store_never_to_the_file() {
     let store = Arc::new(MemoryKeyStore::new());
     let mut cfg = load(&path, &store);
 
-    cfg.ai.api_key = "sk-typed-0123456789".into();
+    *cfg.ai.script_key_mut() = "sk-typed-0123456789".into();
     cfg.save_with_key_store(&path).unwrap();
     assert_eq!(
         store.peek(LEGACY_CONNECTION_ID).as_deref(),
@@ -309,15 +316,18 @@ fn typed_keys_go_to_the_key_store_never_to_the_file() {
 
     // Store down: the key is kept for this run only and still not written.
     store.set_failing(true);
-    cfg.ai.api_key = "sk-second-0123456789".into();
+    *cfg.ai.script_key_mut() = "sk-second-0123456789".into();
     cfg.save_with_key_store(&path).unwrap();
-    assert!(matches!(cfg.ai.key_status, KeyStatus::SessionOnly(_)));
+    assert!(matches!(
+        cfg.ai.script_key_status(),
+        KeyStatus::SessionOnly(_)
+    ));
     assert!(!fs::read_to_string(&path).unwrap().contains("sk-second"));
     assert!(!cfg.ai.connections[0].has_api_key);
 
     // Clearing the key deletes the entry.
     store.set_failing(false);
-    cfg.ai.api_key = "".into();
+    *cfg.ai.script_key_mut() = "".into();
     cfg.save_with_key_store(&path).unwrap();
     assert_eq!(store.peek(LEGACY_CONNECTION_ID), None);
     assert!(!cfg.ai.connections[0].has_api_key);
@@ -337,8 +347,8 @@ fn environment_variable_is_read_but_never_written() {
 
     let store = Arc::new(MemoryKeyStore::new());
     let mut cfg = load(&path, &store);
-    assert_eq!(cfg.ai.key_status, KeyStatus::FromEnv(var.clone()));
-    assert_eq!(cfg.ai.api_key.expose(), "sk-from-env-0123456789");
+    assert_eq!(*cfg.ai.script_key_status(), KeyStatus::FromEnv(var.clone()));
+    assert_eq!(cfg.ai.script_key().expose(), "sk-from-env-0123456789");
     cfg.save_with_key_store(&path).unwrap();
     assert_eq!(store.peek(&id), None, "env key copied into the key store");
     assert!(!fs::read_to_string(&path).unwrap().contains("sk-from-env"));
@@ -348,7 +358,7 @@ fn environment_variable_is_read_but_never_written() {
     store.set(&id, &"sk-stored-0123456789".into()).unwrap();
     std::env::set_var(&var, "sk-from-env-0123456789");
     let cfg = load(&path, &store);
-    assert_eq!(cfg.ai.api_key.expose(), "sk-stored-0123456789");
+    assert_eq!(cfg.ai.script_key().expose(), "sk-stored-0123456789");
     std::env::remove_var(&var);
 }
 
@@ -455,9 +465,12 @@ fn replaced_key_that_could_not_be_deleted_is_never_loaded_again() {
     // K2 is typed while the store is down: K2 is kept for this run, and K1 is still
     // in the store because deleting it failed too.
     store.set_failing(true);
-    cfg.ai.api_key = "sk-new-K2-0123456789".into();
+    *cfg.ai.script_key_mut() = "sk-new-K2-0123456789".into();
     cfg.save_with_key_store(&path).unwrap();
-    assert!(matches!(cfg.ai.key_status, KeyStatus::SessionOnly(_)));
+    assert!(matches!(
+        cfg.ai.script_key_status(),
+        KeyStatus::SessionOnly(_)
+    ));
     assert!(fs::read_to_string(&path)
         .unwrap()
         .contains("stale_key_in_store"));
@@ -466,9 +479,9 @@ fn replaced_key_that_could_not_be_deleted_is_never_loaded_again() {
     store.set_failing(false);
     store.set_failing_deletes(true);
     let next = load(&path, &store);
-    assert_eq!(next.ai.api_key.expose(), "", "old key came back");
+    assert_eq!(next.ai.script_key().expose(), "", "old key came back");
     assert!(matches!(
-        next.ai.key_status,
+        next.ai.script_key_status(),
         KeyStatus::StaleKeyNotRemoved(_)
     ));
     assert!(next.ai.key_notice(true).is_some());
@@ -476,26 +489,26 @@ fn replaced_key_that_could_not_be_deleted_is_never_loaded_again() {
     // Once deleting works, K1 is removed first and the marker leaves the file.
     store.set_failing_deletes(false);
     let fixed = load(&path, &store);
-    assert_eq!(fixed.ai.api_key.expose(), "");
+    assert_eq!(fixed.ai.script_key().expose(), "");
     assert_eq!(store.peek(LEGACY_CONNECTION_ID), None);
     assert!(!fs::read_to_string(&path)
         .unwrap()
         .contains("stale_key_in_store"));
-    assert_eq!(fixed.ai.key_status, KeyStatus::NoKey);
+    assert_eq!(*fixed.ai.script_key_status(), KeyStatus::NoKey);
 
     // Clearing a key whose delete fails is handled the same way.
     let mut cfg = fixed;
-    cfg.ai.api_key = "sk-third-K3-0123456789".into();
+    *cfg.ai.script_key_mut() = "sk-third-K3-0123456789".into();
     cfg.save_with_key_store(&path).unwrap();
     store.set_failing_deletes(true);
-    cfg.ai.api_key = "".into();
+    *cfg.ai.script_key_mut() = "".into();
     cfg.save_with_key_store(&path).unwrap();
     assert!(matches!(
-        cfg.ai.key_status,
+        cfg.ai.script_key_status(),
         KeyStatus::StaleKeyNotRemoved(_)
     ));
     let next = load(&path, &store);
-    assert_eq!(next.ai.api_key.expose(), "", "cleared key came back");
+    assert_eq!(next.ai.script_key().expose(), "", "cleared key came back");
 }
 
 #[test]
@@ -519,7 +532,7 @@ fn leftover_key_of_a_rule_template_config_is_parked_in_the_key_store() {
     let next = load(&path, &store);
     assert_eq!(next.ai.connections[0].id, LEGACY_CONNECTION_ID);
     assert!(next.ai.connections[0].has_api_key);
-    assert_eq!(next.ai.api_key.expose(), KEY);
+    assert_eq!(next.ai.script_key().expose(), KEY);
     assert!(!next.ai.legacy_key_parked);
 
     // Only a failing store leads to the dialog.
@@ -539,10 +552,10 @@ fn typing_a_new_key_settles_the_pending_plaintext_question() {
     assert!(cfg.ai.needs_legacy_key_decision());
 
     store.set_failing(false);
-    cfg.ai.api_key = "sk-replacement-0123456789".into();
+    *cfg.ai.script_key_mut() = "sk-replacement-0123456789".into();
     cfg.save_with_key_store(&path).unwrap();
     assert!(!cfg.ai.needs_legacy_key_decision(), "dialog must close");
-    assert_eq!(cfg.ai.key_status, KeyStatus::Stored);
+    assert_eq!(*cfg.ai.script_key_status(), KeyStatus::Stored);
     assert_eq!(cfg.ai.key_notice(true), None, "no 'plaintext remains' text");
     let text = fs::read_to_string(&path).unwrap();
     assert!(!text.contains(KEY) && !text.contains("sk-replacement"));
@@ -556,21 +569,24 @@ fn first_key_without_any_key_store_leaves_no_stale_marker() {
     for _ in 0..2 {
         let mut cfg = run();
         assert_eq!(cfg.ai.key_notice(true), None, "warning at start");
-        assert_eq!(cfg.ai.key_status, KeyStatus::NoKey);
-        cfg.ai.api_key = "sk-session-0123456789".into();
+        assert_eq!(*cfg.ai.script_key_status(), KeyStatus::NoKey);
+        *cfg.ai.script_key_mut() = "sk-session-0123456789".into();
         cfg.save_with_key_store(&path).unwrap();
-        assert!(matches!(cfg.ai.key_status, KeyStatus::SessionOnly(_)));
+        assert!(matches!(
+            cfg.ai.script_key_status(),
+            KeyStatus::SessionOnly(_)
+        ));
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains("stale_key_in_store"), "{}", text);
         assert!(!text.contains("sk-session"));
     }
     // Clearing a session-only key with no store is not a stale key either.
     let mut cfg = run();
-    cfg.ai.api_key = "sk-session-0123456789".into();
+    *cfg.ai.script_key_mut() = "sk-session-0123456789".into();
     cfg.save_with_key_store(&path).unwrap();
-    cfg.ai.api_key = "".into();
+    *cfg.ai.script_key_mut() = "".into();
     cfg.save_with_key_store(&path).unwrap();
-    assert_eq!(cfg.ai.key_status, KeyStatus::NoKey);
+    assert_eq!(*cfg.ai.script_key_status(), KeyStatus::NoKey);
     assert_eq!(run().ai.key_notice(false), None);
 }
 
@@ -583,9 +599,12 @@ fn key_written_late_after_a_timeout_is_deleted_on_the_next_run() {
     let id = cfg.ai.connections[0].id.clone();
 
     store.set_timing_out(true);
-    cfg.ai.api_key = "sk-typed-0123456789".into();
+    *cfg.ai.script_key_mut() = "sk-typed-0123456789".into();
     cfg.save_with_key_store(&path).unwrap();
-    assert!(matches!(cfg.ai.key_status, KeyStatus::SessionOnly(_)));
+    assert!(matches!(
+        cfg.ai.script_key_status(),
+        KeyStatus::SessionOnly(_)
+    ));
     assert!(fs::read_to_string(&path)
         .unwrap()
         .contains("stale_key_in_store"));
@@ -595,7 +614,7 @@ fn key_written_late_after_a_timeout_is_deleted_on_the_next_run() {
     store.set(&id, &"sk-typed-0123456789".into()).unwrap();
 
     let next = load(&path, &store);
-    assert_eq!(next.ai.api_key.expose(), "", "late key was loaded");
+    assert_eq!(next.ai.script_key().expose(), "", "late key was loaded");
     assert_eq!(store.peek(&id), None);
     assert_eq!(next.ai.key_notice(true), None);
     assert!(!fs::read_to_string(&path)
@@ -657,4 +676,58 @@ fn previous_release_still_finds_its_provider_settings() {
         assert_eq!(again.ai.connections, cfg.ai.connections);
         assert_eq!(again.ai.routes, cfg.ai.routes);
     }
+}
+
+fn load_in(path: &Path, store: &Arc<MemoryKeyStore>, data: &Path) -> AppConfig {
+    AppConfig::load_with(
+        path,
+        KeyStoreHandle(store.clone()),
+        Some(data.to_path_buf()),
+    )
+}
+
+#[test]
+fn a_replaced_key_stays_gone_after_an_older_version_rewrites_the_config() {
+    let dir = tempdir().unwrap();
+    let data = dir.path().join("data");
+    let path = write_v0(&dir, "OpenAiApi", "https://api.openai.com/v1", "gpt-x", KEY);
+    let store = Arc::new(MemoryKeyStore::new());
+    let mut cfg = load_in(&path, &store, &data);
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID).as_deref(), Some(KEY));
+
+    // K2 replaces K1 while the store is down: K1 cannot be deleted.
+    store.set_failing(true);
+    *cfg.ai.script_key_mut() = "sk-new-K2-0123456789".into();
+    cfg.save_with_key_store(&path).unwrap();
+    let pending = cfg.pending_deletes_path().unwrap();
+    assert!(fs::read_to_string(&pending)
+        .unwrap()
+        .contains(LEGACY_CONNECTION_ID));
+
+    // The previous release saves: no version, no connections, no stale marker.
+    write_v0(&dir, "OpenAiApi", "https://api.openai.com/v1", "gpt-x", "");
+    store.set_failing(false);
+    let next = load_in(&path, &store, &data);
+    assert_eq!(next.ai.script_key().expose(), "", "K1 came back");
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID), None, "K1 still stored");
+    assert!(!pending.exists(), "list kept after the delete worked");
+}
+
+#[test]
+fn a_removed_connection_whose_key_could_not_be_deleted_is_cleaned_up_later() {
+    let dir = tempdir().unwrap();
+    let data = dir.path().join("data");
+    let path = write_v0(&dir, "OpenAiApi", "https://api.openai.com/v1", "gpt-x", KEY);
+    let store = Arc::new(MemoryKeyStore::new());
+    let mut cfg = load_in(&path, &store, &data);
+
+    store.set_failing_deletes(true);
+    assert!(cfg.remove_connection(LEGACY_CONNECTION_ID).is_err());
+    cfg.save_with_key_store(&path).unwrap();
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID).as_deref(), Some(KEY));
+
+    store.set_failing_deletes(false);
+    load_in(&path, &store, &data);
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID), None);
+    assert!(!cfg.pending_deletes_path().unwrap().exists());
 }

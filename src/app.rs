@@ -3055,7 +3055,7 @@ mod legacy_key_prompt_tests {
         assert!(!legacy_key_prompt_stays_open(false, &cfg.ai), "reopened");
 
         store.set_failing(false);
-        cfg.ai.api_key = "sk-replacement-0123456789".into();
+        *cfg.ai.script_key_mut() = "sk-replacement-0123456789".into();
         cfg.save_with_key_store(&path).unwrap();
         assert!(!legacy_key_prompt_stays_open(true, &cfg.ai));
     }
