@@ -29,6 +29,15 @@ const MAX_FILE_NAME_BYTES: usize = 255;
 pub const TEMP_PREFIX: &str = ".aifm-dl-";
 pub const TEMP_SUFFIX: &str = ".part";
 
+/// Production downloads refuse every plain-http hop, including redirect targets. This is
+/// not a parameter: only `#[cfg(test)]` code can build an agent without it, and the test
+/// `download_agent_refuses_plain_http` fails if this is ever flipped.
+const DOWNLOAD_HTTPS_ONLY: bool = true;
+/// Temporary download files older than this are treated as leftovers of a crash.
+pub const STALE_TEMP_AGE: Duration = Duration::from_secs(10 * 60);
+/// First four bytes of every GGUF file.
+pub const GGUF_MAGIC: &[u8; 4] = b"GGUF";
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Applies to each read, not to the whole transfer, so slow links can finish large files.
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
@@ -68,13 +77,25 @@ fn is_reserved_port_name(stem_upper: &str) -> bool {
     )
 }
 
-/// True for an 8.3 short-name alias such as `PROGRA~1` or `MODEL~12.GGU`, which Windows
-/// may resolve to a different, existing long name.
+/// True for a real 8.3 short-name alias such as `PROGRA~1` or `MODEL~12.GGU`, which
+/// Windows may resolve to a different, existing long name: a stem of at most 8 characters
+/// that ends in `~` plus digits (with at least one character before the `~`), and at most
+/// one dot followed by an extension of at most 3 characters. Long names that merely contain
+/// `~digits`, such as `report~2024.pdf` or `v1~2.gguf`, are not aliases.
 fn looks_like_short_name(name: &str) -> bool {
-    let chars: Vec<char> = name.chars().collect();
-    chars
-        .windows(2)
-        .any(|w| w[0] == '~' && w[1].is_ascii_digit())
+    let (stem, ext) = match name.split_once('.') {
+        Some((stem, ext)) => (stem, ext),
+        None => (name, ""),
+    };
+    if ext.contains('.') || stem.chars().count() > 8 || ext.chars().count() > 3 {
+        return false;
+    }
+    match stem.rsplit_once('~') {
+        Some((head, digits)) => {
+            !head.is_empty() && !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+        }
+        None => false,
+    }
 }
 
 /// Returns the NFC form of `name` if it is a single plain file name that is safe on
@@ -252,6 +273,60 @@ pub fn write_bytes_via_temp(target: &Path, bytes: &[u8]) -> Result<PathBuf, Stri
     })
 }
 
+/// Reads only the first four bytes of a file (its format magic).
+pub fn read_magic(path: &Path) -> Result<[u8; 4], String> {
+    let mut magic = [0u8; 4];
+    File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .map_err(|e| format!("Cannot read {}: {}", path.display(), e))?;
+    Ok(magic)
+}
+
+/// True if `name` is one of our temporary download files (`.aifm-dl-*.part`).
+pub fn is_temp_file_name(name: &str) -> bool {
+    name.starts_with(TEMP_PREFIX) && name.ends_with(TEMP_SUFFIX)
+}
+
+/// Deletes temporary download files left in `dir` by a crash or power loss.
+///
+/// Call it only while no download into `dir` is running in this process. Only regular
+/// files (checked with `lstat`, so symlinks are never followed or removed) whose names
+/// match [`is_temp_file_name`] and that were last modified at least `min_age` ago are
+/// deleted; the age check keeps a download running in another app instance alive, since
+/// an active download writes at least once per read timeout. A missing `dir` is not an
+/// error. Returns the number of files deleted.
+pub fn cleanup_stale_temp_files(dir: &Path, min_age: Duration) -> io::Result<usize> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_str().map(is_temp_file_name).unwrap_or(false) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let old_enough = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .map(|age| age >= min_age)
+            .unwrap_or(false);
+        if old_enough && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 /// Downloads `url` to `target`, accepting it only if its size and SHA-256 match `expected`.
 ///
 /// Redirects to non-https URLs are refused. On any failure (HTTP error, wrong
@@ -264,28 +339,38 @@ pub fn download_verified(
     progress: &DownloadProgress<'_>,
 ) -> Result<PathBuf, String> {
     require_https(url)?;
-    fetch_verified(url, target, expected, progress, true)
+    fetch_verified(&download_agent(), url, target, expected, progress)
 }
 
-/// [`download_verified`] with the https requirement as a parameter, so tests can use a
-/// local plain-HTTP server.
+fn agent_builder() -> ureq::AgentBuilder {
+    ureq::AgentBuilder::new()
+        .timeout_connect(CONNECT_TIMEOUT)
+        .timeout_read(READ_TIMEOUT)
+}
+
+/// The only agent production code downloads with.
+fn download_agent() -> ureq::Agent {
+    agent_builder().https_only(DOWNLOAD_HTTPS_ONLY).build()
+}
+
+/// Same settings without https enforcement, so tests can use a local plain-HTTP server.
+#[cfg(test)]
+fn plain_http_test_agent() -> ureq::Agent {
+    agent_builder().https_only(false).build()
+}
+
 fn fetch_verified(
+    agent: &ureq::Agent,
     url: &str,
     target: &Path,
     expected: ExpectedFile<'_>,
     progress: &DownloadProgress<'_>,
-    https_only: bool,
 ) -> Result<PathBuf, String> {
     if expected.sha256_hex.len() != 64
         || !expected.sha256_hex.chars().all(|c| c.is_ascii_hexdigit())
     {
         return Err("Expected SHA-256 is not a 64-character hex digest".to_string());
     }
-    let agent = ureq::AgentBuilder::new()
-        .https_only(https_only)
-        .timeout_connect(CONNECT_TIMEOUT)
-        .timeout_read(READ_TIMEOUT)
-        .build();
     let resp = agent
         .get(url)
         .call()
@@ -449,7 +534,7 @@ mod tests {
         for name in [
             "model.gguf",
             "SmolLM2-135M-Instruct-Q4_K_M.gguf",
-            "needle3-pro-v3.5.n3m",
+            "model-pack-v3.5.bin",
             "한국어 모델.gguf",
             "CONSOLE.txt",
             "a..b",
@@ -682,6 +767,7 @@ mod tests {
         let url = serve_once(body, content_length);
         let c = Counters::new();
         let res = fetch_verified(
+            &plain_http_test_agent(),
             &url,
             &target,
             ExpectedFile {
@@ -689,7 +775,6 @@ mod tests {
                 sha256_hex: sha,
             },
             &progress(&c),
-            false,
         );
         (tmp, target, res)
     }
@@ -716,6 +801,7 @@ mod tests {
         let url = serve_once(body.clone(), Some(body.len()));
         let c = Counters::new();
         let err = fetch_verified(
+            &plain_http_test_agent(),
             &url,
             &target,
             ExpectedFile {
@@ -723,7 +809,6 @@ mod tests {
                 sha256_hex: &sha,
             },
             &progress(&c),
-            false,
         )
         .unwrap_err();
         assert!(err.contains("server reports 200 bytes"), "{}", err);
@@ -763,6 +848,7 @@ mod tests {
         let url = serve_once(body.clone(), Some(body.len()));
         let c = Counters::new();
         let res = fetch_verified(
+            &plain_http_test_agent(),
             &url,
             &target,
             ExpectedFile {
@@ -770,7 +856,6 @@ mod tests {
                 sha256_hex: &wrong,
             },
             &progress(&c),
-            false,
         );
         assert!(res.unwrap_err().contains("SHA-256 mismatch"));
         assert_eq!(fs::read(&target).unwrap(), b"previous good file");
@@ -843,6 +928,7 @@ mod tests {
         let url = serve_once(body.clone(), Some(body.len()));
         let c = Counters::new();
         fetch_verified(
+            &plain_http_test_agent(),
             &url,
             &target,
             ExpectedFile {
@@ -850,7 +936,6 @@ mod tests {
                 sha256_hex: &sha,
             },
             &progress(&c),
-            false,
         )
         .unwrap();
         assert_eq!(c.downloaded.load(Ordering::Relaxed), 300_000);
@@ -922,14 +1007,32 @@ mod tests {
 
     #[test]
     fn rejects_8_3_short_name_aliases() {
-        for name in ["PROGRA~1", "MODEL~12.GGU", "smollm~1.gguf", "a.b~3"] {
+        for name in [
+            "PROGRA~1",
+            "MODEL~12.GGU",
+            "progra~1.exe",
+            "A~1",
+            "AB~1.TXT",
+            "SMOLLM~1.GGU",
+            "abcdef~9.g",
+        ] {
             assert!(
                 validate_file_name(name).is_err(),
                 "{} should be rejected",
                 name
             );
         }
-        for name in ["model~x.gguf", "~model.gguf", "model~.gguf"] {
+        for name in [
+            "report~2024.pdf",
+            "v1~2.gguf",
+            "smollm~1.gguf",
+            "longname~12.txt",
+            "a.b~3",
+            "AB~1.TXT.bak",
+            "model~x.gguf",
+            "~1.txt",
+            "model~.gguf",
+        ] {
             assert!(
                 validate_file_name(name).is_ok(),
                 "{} should be accepted",
@@ -941,15 +1044,17 @@ mod tests {
     // ---- https-only agent ----------------------------------------------------------------
 
     #[test]
-    fn https_only_agent_refuses_plain_http() {
-        // The production agent is built with https_only(true); ureq applies it to every
+    fn download_agent_refuses_plain_http() {
+        // The production agent is built with DOWNLOAD_HTTPS_ONLY; ureq applies it to every
         // hop, including redirect targets. A plain-http URL must be refused before any
-        // connection is made, so no server is needed here.
+        // connection is made, so no server is needed here. Flipping the constant to false
+        // makes this test fail.
         let tmp = tempfile::tempdir().unwrap();
         let target = tmp.path().join("model.gguf");
         let c = Counters::new();
         let sha = digest(b"x");
         let err = fetch_verified(
+            &download_agent(),
             "http://127.0.0.1:9/model.gguf",
             &target,
             ExpectedFile {
@@ -957,7 +1062,6 @@ mod tests {
                 sha256_hex: &sha,
             },
             &progress(&c),
-            true,
         )
         .unwrap_err();
         assert!(err.to_lowercase().contains("https"), "{}", err);
@@ -988,8 +1092,8 @@ mod tests {
     }
 
     #[test]
-    fn redirects_are_followed_by_the_download_agent() {
-        // Sanity check that the redirect path is exercised by the same agent settings.
+    fn redirects_are_followed() {
+        // Redirects are followed (the production agent applies https_only to each hop).
         let body = b"redirected payload".to_vec();
         let sha = digest(&body);
         let final_url = serve_once(body.clone(), Some(body.len()));
@@ -998,6 +1102,7 @@ mod tests {
         let target = tmp.path().join("model.gguf");
         let c = Counters::new();
         fetch_verified(
+            &plain_http_test_agent(),
             &first,
             &target,
             ExpectedFile {
@@ -1005,7 +1110,6 @@ mod tests {
                 sha256_hex: &sha,
             },
             &progress(&c),
-            false,
         )
         .unwrap();
         assert_eq!(fs::read(&target).unwrap(), body);
@@ -1024,6 +1128,7 @@ mod tests {
         let url = serve_once(body.to_vec(), Some(body.len()));
         let c = Counters::new();
         fetch_verified(
+            &plain_http_test_agent(),
             &url,
             &target,
             ExpectedFile {
@@ -1031,7 +1136,6 @@ mod tests {
                 sha256_hex: sha,
             },
             &progress(&c),
-            false,
         )
     }
 
@@ -1103,16 +1207,16 @@ mod tests {
         std::os::unix::fs::symlink(&victim, base.path().join("model.gguf")).unwrap();
         // Also a dangling link: following it would create a file outside the base.
         let dangling = outside.path().join("created-outside.txt");
-        std::os::unix::fs::symlink(&dangling, base.path().join("pack.n3m")).unwrap();
+        std::os::unix::fs::symlink(&dangling, base.path().join("pack.bin")).unwrap();
 
         let (body, sha) = good_body();
         let target = download_into(base.path(), &body, &sha).unwrap();
         assert_eq!(fs::read(&victim).unwrap(), b"do not touch");
         assert_regular_single_link(&target, &body);
 
-        let pack = write_bytes_via_temp(&base.path().join("pack.n3m"), b"N3M1 pack").unwrap();
+        let pack = write_bytes_via_temp(&base.path().join("pack.bin"), b"generated pack").unwrap();
         assert!(!dangling.exists());
-        assert_regular_single_link(&pack, b"N3M1 pack");
+        assert_regular_single_link(&pack, b"generated pack");
         assert_no_temp_files(base.path());
     }
 
@@ -1123,14 +1227,14 @@ mod tests {
         let victim = base.path().join("victim.txt");
         fs::write(&victim, b"do not touch").unwrap();
         fs::hard_link(&victim, base.path().join("model.gguf")).unwrap();
-        fs::hard_link(&victim, base.path().join("pack.n3m")).unwrap();
+        fs::hard_link(&victim, base.path().join("pack.bin")).unwrap();
 
         let (body, sha) = good_body();
         let target = download_into(base.path(), &body, &sha).unwrap();
-        let pack = write_bytes_via_temp(&base.path().join("pack.n3m"), b"N3M1 pack").unwrap();
+        let pack = write_bytes_via_temp(&base.path().join("pack.bin"), b"generated pack").unwrap();
         assert_eq!(fs::read(&victim).unwrap(), b"do not touch");
         assert_regular_single_link(&target, &body);
-        assert_regular_single_link(&pack, b"N3M1 pack");
+        assert_regular_single_link(&pack, b"generated pack");
     }
 
     #[test]
@@ -1181,5 +1285,90 @@ mod tests {
         assert!(res.is_err());
         assert!(!target.exists());
         assert_no_temp_files(base.path());
+    }
+
+    // ---- stale temp cleanup ---------------------------------------------------------------
+
+    fn age(path: &Path, secs: u64) {
+        let when = std::time::SystemTime::now() - Duration::from_secs(secs);
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+    }
+
+    #[test]
+    fn cleanup_removes_only_old_regular_temp_files() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path();
+        let stale = dir.join(format!("{}abc123{}", TEMP_PREFIX, TEMP_SUFFIX));
+        let fresh = dir.join(format!("{}def456{}", TEMP_PREFIX, TEMP_SUFFIX));
+        let model = dir.join("model.gguf");
+        let legacy_part = dir.join("model.gguf.part");
+        let other = dir.join(format!("{}notes.txt", TEMP_PREFIX));
+        for p in [&stale, &fresh, &model, &legacy_part, &other] {
+            fs::write(p, b"x").unwrap();
+        }
+        for p in [&stale, &model, &legacy_part, &other] {
+            age(p, 3600);
+        }
+        let sub = dir.join(format!("{}dir{}", TEMP_PREFIX, TEMP_SUFFIX));
+        fs::create_dir(&sub).unwrap();
+
+        assert_eq!(cleanup_stale_temp_files(dir, STALE_TEMP_AGE).unwrap(), 1);
+        assert!(!stale.exists());
+        assert!(
+            fresh.exists(),
+            "a recent temp file may belong to a running download"
+        );
+        assert!(model.exists() && legacy_part.exists() && other.exists());
+        assert!(sub.is_dir());
+        // Zero age removes the fresh one too (used when nothing can be running).
+        assert_eq!(cleanup_stale_temp_files(dir, Duration::ZERO).unwrap(), 1);
+        assert!(!fresh.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_never_follows_or_removes_symlinks() {
+        let base = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside
+            .path()
+            .join(format!("{}victim{}", TEMP_PREFIX, TEMP_SUFFIX));
+        fs::write(&victim, b"keep").unwrap();
+        age(&victim, 3600);
+        let link = base
+            .path()
+            .join(format!("{}link{}", TEMP_PREFIX, TEMP_SUFFIX));
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        assert_eq!(
+            cleanup_stale_temp_files(base.path(), Duration::ZERO).unwrap(),
+            0
+        );
+        assert!(fs::symlink_metadata(&link).is_ok());
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn cleanup_of_missing_dir_is_a_no_op() {
+        let base = tempfile::tempdir().unwrap();
+        assert_eq!(
+            cleanup_stale_temp_files(&base.path().join("missing"), Duration::ZERO).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn read_magic_reads_four_bytes_only() {
+        let base = tempfile::tempdir().unwrap();
+        let p = base.path().join("m.gguf");
+        fs::write(&p, b"GGUF\x03\x00\x00\x00rest").unwrap();
+        assert_eq!(&read_magic(&p).unwrap(), GGUF_MAGIC);
+        fs::write(&p, b"GG").unwrap();
+        assert!(read_magic(&p).is_err());
     }
 }
