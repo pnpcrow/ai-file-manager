@@ -1,14 +1,17 @@
 use crate::config::{AiConfig, LargeAiProviderType, Needle3Mode};
 use crate::fs_engine::FileCategory;
+use crate::model_download::{self, DownloadProgress, ExpectedFile};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 // ============================================================================
 // 1. EMBEDDED QUANTIZED NEEDLE3 NEURAL RUNTIME & TENSOR FORMAT (.n3m / .gguf)
@@ -493,6 +496,29 @@ fn softmax(logits: &[f32], temperature: f32) -> Vec<f32> {
     exps.into_iter().map(|e| e / sum).collect()
 }
 
+/// Largest `.n3m` file read into memory. Real packs are well under 1 MiB.
+const MAX_N3M_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Reads a small `.n3m` weights file, refusing anything larger than [`MAX_N3M_FILE_BYTES`].
+fn read_small_model_file(path: &Path, size: u64) -> Result<Vec<u8>, String> {
+    if size > MAX_N3M_FILE_BYTES {
+        return Err(format!(
+            "N3M file is larger than {} bytes; refusing to load it into memory",
+            MAX_N3M_FILE_BYTES
+        ));
+    }
+    fs::read(path).map_err(|e| e.to_string())
+}
+
+/// Reads only the first four bytes of a file (its format magic).
+fn read_magic(path: &Path) -> Result<[u8; 4], String> {
+    let mut magic = [0u8; 4];
+    File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .map_err(|e| format!("Cannot read {}: {}", path.display(), e))?;
+    Ok(magic)
+}
+
 /// Inspects a `.gguf` or `.n3m` model file on disk and extracts its binary header metadata.
 pub fn inspect_model_file(path: &Path) -> Result<ModelInspectionInfo, String> {
     let meta = fs::metadata(path).map_err(|e| format!("Cannot stat {}: {}", path.display(), e))?;
@@ -505,7 +531,7 @@ pub fn inspect_model_file(path: &Path) -> Result<ModelInspectionInfo, String> {
     }
 
     if &head[0..4] == N3M_MAGIC {
-        let all_bytes = fs::read(path).map_err(|e| e.to_string())?;
+        let all_bytes = read_small_model_file(path, file_size_bytes)?;
         let model = Needle3QuantizedModel::from_n3m_bytes(&all_bytes)?;
         return Ok(ModelInspectionInfo {
             format: "N3M (Needle3 Quantized Int8)".to_string(),
@@ -842,12 +868,36 @@ pub struct DownloadableModelSpec {
     pub format: &'static str, // "Embedded-N3M", "N3M", "GGUF"
     pub file_name: &'static str,
     pub size_label: &'static str,
+    /// `https://` URL pinned to a commit (`resolve/<sha>/`), or `builtin…://` for generated packs.
     pub download_url: &'static str,
+    /// Exact byte size of the downloaded file (0 for built-in packs that are generated locally).
+    pub expected_size: u64,
+    /// Hex SHA-256 of the downloaded file (empty for built-in packs that are generated locally).
+    pub expected_sha256: &'static str,
     pub tier_label_ko: &'static str,
     pub tier_label_en: &'static str,
     pub desc_ko: &'static str,
     pub desc_en: &'static str,
     pub is_builtin_embedded: bool,
+}
+
+impl DownloadableModelSpec {
+    /// True for entries fetched over the network (as opposed to packs generated in-process).
+    pub fn is_remote(&self) -> bool {
+        !self.download_url.starts_with("builtin")
+    }
+
+    /// Pinned size and digest for remote entries.
+    pub fn expected_file(&self) -> Option<ExpectedFile<'static>> {
+        if self.is_remote() {
+            Some(ExpectedFile {
+                size: self.expected_size,
+                sha256_hex: self.expected_sha256,
+            })
+        } else {
+            None
+        }
+    }
 }
 
 pub fn catalog_lightweight_models() -> Vec<DownloadableModelSpec> {
@@ -859,6 +909,8 @@ pub fn catalog_lightweight_models() -> Vec<DownloadableModelSpec> {
             file_name: "needle3-core-int8-v3.2.n3m",
             size_label: "128 KB (내장됨)",
             download_url: "builtin://needle3-core-int8-v3.2",
+            expected_size: 0,
+            expected_sha256: "",
             tier_label_ko: "Tier 1 · 기본 내장 신경망 (오프라인 0ms 즉시 작동)",
             tier_label_en: "Tier 1 · Built-in Embedded Neural Model (0ms Offline)",
             desc_ko: "실행 파일 내부에 직접 컴파일된 초경량 Int8 양자화 모델입니다. 별도 다운로드 없이 즉시 작동합니다.",
@@ -872,6 +924,8 @@ pub fn catalog_lightweight_models() -> Vec<DownloadableModelSpec> {
             file_name: "needle3-pro-v3.5.n3m",
             size_label: "512 KB",
             download_url: "builtin-pack://needle3-pro-v3.5",
+            expected_size: 0,
+            expected_sha256: "",
             tier_label_ko: "Tier 1+ · 고정밀 시맨틱 분류 & 이름 정리 가중치 팩",
             tier_label_en: "Tier 1+ · Enhanced Semantic Organize & Rename Pack",
             desc_ko: "확장된 다국어 어휘 사전을 포함한 Needle3 Pro 양자화 가중치 파일(.n3m)을 다운로드하여 런타임에 즉시 적용합니다.",
@@ -885,6 +939,8 @@ pub fn catalog_lightweight_models() -> Vec<DownloadableModelSpec> {
             file_name: "needle3-kr-office-v3.5.n3m",
             size_label: "384 KB",
             download_url: "builtin-pack://needle3-kr-office-v3.5",
+            expected_size: 0,
+            expected_sha256: "",
             tier_label_ko: "Tier 1+ · 한국어 업무/재무/개발 문서 특화 모델 팩",
             tier_label_en: "Tier 1+ · Korean Business & Dev Specialized Model Pack",
             desc_ko: "기안서·품의서·세금계산서·정산서·시안 등 한국어 실무 파일명 분류 및 태그 추론에 특화된 경량 모델입니다.",
@@ -897,7 +953,9 @@ pub fn catalog_lightweight_models() -> Vec<DownloadableModelSpec> {
             format: "GGUF",
             file_name: "SmolLM2-135M-Instruct-Q4_K_M.gguf",
             size_label: "105 MB",
-            download_url: "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf",
+            download_url: "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/09816acd5d99df7be770d85ea30822623dab342c/SmolLM2-135M-Instruct-Q4_K_M.gguf",
+            expected_size: 105_454_432,
+            expected_sha256: "2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d",
             tier_label_ko: "경량 LLM · 초고속 로컬 인스트럭트 모델 (HuggingFace)",
             tier_label_en: "Lightweight LLM · Ultra-fast Local Instruct GGUF",
             desc_ko: "HuggingFace에서 직접 다운로드하여 로컬에서 실행할 수 있는 135M 파라미터 초경량 GGUF 모델입니다.",
@@ -909,8 +967,10 @@ pub fn catalog_lightweight_models() -> Vec<DownloadableModelSpec> {
             name: "Qwen2.5-Coder-0.5B-Instruct (GGUF Q4_K_M)",
             format: "GGUF",
             file_name: "qwen2.5-coder-0.5b-instruct-q4_k_m.gguf",
-            size_label: "398 MB",
-            download_url: "https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF/resolve/main/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf",
+            size_label: "491 MB",
+            download_url: "https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF/resolve/ebb2015119c907b064c512bf053e945850b5875f/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf",
+            expected_size: 491_400_064,
+            expected_sha256: "1d9614638d18024d0fbb36575a15f1302a3adf044df10345688ec4f6e1c4ff32",
             tier_label_ko: "경량 코더 LLM · 파일 관리 스크립트 생성 특화 (HuggingFace)",
             tier_label_en: "Lightweight Coder LLM · File Script Specialist GGUF",
             desc_ko: "PowerShell/Bash 파일 자동화 스크립트 생성에 최적화된 0.5B 경량 코더 GGUF 모델입니다.",
@@ -923,7 +983,9 @@ pub fn catalog_lightweight_models() -> Vec<DownloadableModelSpec> {
             format: "GGUF",
             file_name: "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
             size_label: "808 MB",
-            download_url: "https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+            download_url: "https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/067b946cf014b7c697f3654f621d577a3e3afd1c/Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+            expected_size: 807_694_464,
+            expected_sha256: "6f85a640a97cf2bf5b8e764087b1e83da0fdb51d7c9fab7d0fece9385611df83",
             tier_label_ko: "범용 경량 LLM · 로컬 에이전트 추론 모델 (HuggingFace)",
             tier_label_en: "General Lightweight LLM · Local Agent GGUF",
             desc_ko: "복합적인 파일 정리 요청과 스크립트 작성에 적합한 Meta Llama 3.2 1B 경량 GGUF 모델입니다.",
@@ -943,6 +1005,45 @@ pub struct DownloadTaskState {
     pub result_msg: Arc<Mutex<Option<Result<PathBuf, String>>>>,
 }
 
+/// Owned by the download thread. Dropping it (normal return *or* panic unwind) always marks
+/// the task finished, so the UI never waits forever; if no result was stored, it records an
+/// error. The temporary download file is removed by `tempfile` during the same unwind.
+pub struct DownloadFinishGuard {
+    pub finished: Arc<AtomicBool>,
+    pub result_msg: Arc<Mutex<Option<Result<PathBuf, String>>>>,
+    pub on_finish: Option<egui::Context>,
+}
+
+impl DownloadFinishGuard {
+    /// Stores the thread's result; the guard still has to be dropped to publish it.
+    pub fn set_result(&self, res: Result<PathBuf, String>) {
+        let mut slot = self.result_msg.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(res);
+    }
+}
+
+impl Drop for DownloadFinishGuard {
+    fn drop(&mut self) {
+        {
+            let mut slot = self.result_msg.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(Err(if thread::panicking() {
+                    "Download thread crashed".to_string()
+                } else {
+                    "Download thread ended without a result".to_string()
+                }));
+            }
+        }
+        self.finished.store(true, Ordering::Release);
+        if let Some(ctx) = &self.on_finish {
+            ctx.request_repaint();
+        }
+    }
+}
+
+/// How long `is_model_installed` answers from cache before touching the disk again.
+const INSTALL_CHECK_TTL: Duration = Duration::from_secs(2);
+
 pub struct AiModelRuntimeManager {
     pub models_dir: PathBuf,
     pub active_backend: RuntimeBackendKind,
@@ -952,10 +1053,9 @@ pub struct AiModelRuntimeManager {
     pub total_inferences: u64,
     pub last_latency_micros: u64,
     pub active_download: Option<DownloadTaskState>,
-    pub custom_download_url: String,
-    pub custom_download_filename: String,
-    pub custom_local_path_input: String,
     pub status_banner: Option<String>,
+    /// `is_model_installed` results per catalog id, so the UI does not stat files every frame.
+    pub installed_cache: RefCell<HashMap<String, (Instant, bool)>>,
 }
 
 impl Default for AiModelRuntimeManager {
@@ -967,8 +1067,13 @@ impl Default for AiModelRuntimeManager {
         // Also persist the embedded core model to `models/needle3-core-int8-v3.2.n3m` so users can inspect it
         if let Ok(bytes) = embedded.to_n3m_bytes() {
             let core_path = models_dir.join("needle3-core-int8-v3.2.n3m");
-            if !core_path.exists() {
-                let _ = fs::write(&core_path, bytes);
+            // Never write through a planted symlink/hard link: only create the file when no
+            // regular file is there, and do it via a fresh temp file + rename.
+            let is_regular = fs::symlink_metadata(&core_path)
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false);
+            if !is_regular {
+                let _ = model_download::write_bytes_via_temp(&core_path, &bytes);
             }
         }
 
@@ -981,25 +1086,86 @@ impl Default for AiModelRuntimeManager {
             total_inferences: 0,
             last_latency_micros: 18,
             active_download: None,
-            custom_download_url: String::new(),
-            custom_download_filename: "custom-model.gguf".to_string(),
-            custom_local_path_input: String::new(),
             status_banner: None,
+            installed_cache: RefCell::new(HashMap::new()),
         }
     }
 }
 
 impl AiModelRuntimeManager {
-    pub fn model_file_path(&self, file_name: &str) -> PathBuf {
-        self.models_dir.join(file_name)
+    /// Path of a catalog file inside `models_dir`; rejects names that would escape it.
+    ///
+    /// Creates `models_dir` and canonicalizes it, so call it for actions (download,
+    /// activate), not every frame; the UI uses [`Self::is_model_installed`].
+    pub fn model_file_path(&self, file_name: &str) -> Result<PathBuf, String> {
+        fs::create_dir_all(&self.models_dir)
+            .map_err(|e| format!("Cannot create {}: {}", self.models_dir.display(), e))?;
+        model_download::safe_child_path(&self.models_dir, file_name)
     }
 
+    /// Cheap, cached check used by the UI every frame. It does not create directories or
+    /// canonicalize; it only `lstat`s `models_dir/<name>` at most every
+    /// [`INSTALL_CHECK_TTL`]. Remote files must be regular files with exactly the pinned
+    /// size; the SHA-256 is checked again (streamed) before a file is activated.
     pub fn is_model_installed(&self, spec: &DownloadableModelSpec) -> bool {
         if spec.is_builtin_embedded {
             return true;
         }
-        let p = self.model_file_path(spec.file_name);
-        p.exists() && fs::metadata(&p).map(|m| m.len() > 64).unwrap_or(false)
+        if let Some((at, installed)) = self.installed_cache.borrow().get(spec.id) {
+            if at.elapsed() < INSTALL_CHECK_TTL {
+                return *installed;
+            }
+        }
+        let installed = self.check_installed_on_disk(spec);
+        self.installed_cache
+            .borrow_mut()
+            .insert(spec.id.to_string(), (Instant::now(), installed));
+        installed
+    }
+
+    fn check_installed_on_disk(&self, spec: &DownloadableModelSpec) -> bool {
+        let Ok(name) = model_download::normalize_file_name(spec.file_name) else {
+            return false;
+        };
+        let Ok(meta) = fs::symlink_metadata(self.models_dir.join(name)) else {
+            return false;
+        };
+        if !meta.file_type().is_file() {
+            return false;
+        }
+        match spec.expected_file() {
+            Some(expected) => meta.len() == expected.size,
+            None => meta.len() > 64,
+        }
+    }
+
+    /// Forgets cached `is_model_installed` results (after a download, activation, ...).
+    pub fn invalidate_install_cache(&self) {
+        self.installed_cache.borrow_mut().clear();
+    }
+
+    /// Activates an installed catalog entry after re-checking its pinned size and SHA-256.
+    pub fn activate_catalog_model(
+        &mut self,
+        spec: &DownloadableModelSpec,
+        ai_cfg: &mut AiConfig,
+        is_ko: bool,
+    ) -> Result<String, String> {
+        self.invalidate_install_cache();
+        let result = self.model_file_path(spec.file_name).and_then(|path| {
+            if let Some(expected) = spec.expected_file() {
+                model_download::verify_file(&path, expected)?;
+            }
+            self.activate_model_file(&path, ai_cfg, is_ko)
+        });
+        if let Err(err) = &result {
+            self.status_banner = Some(if is_ko {
+                format!("❌ 모델 검증 실패: {}", err)
+            } else {
+                format!("❌ Model verification failed: {}", err)
+            });
+        }
+        result
     }
 
     /// Runs folder classification through the currently active Needle3 runtime model and updates telemetry.
@@ -1046,9 +1212,10 @@ impl AiModelRuntimeManager {
         is_ko: bool,
     ) -> Result<String, String> {
         let info = inspect_model_file(path)?;
-        let bytes = fs::read(path).map_err(|e| e.to_string())?;
+        let magic = read_magic(path)?;
 
-        if bytes.starts_with(N3M_MAGIC) {
+        if &magic == N3M_MAGIC {
+            let bytes = read_small_model_file(path, info.file_size_bytes)?;
             let model = Needle3QuantizedModel::from_n3m_bytes(&bytes)?;
             let id = model.model_id.clone();
             self.active_needle3_model = model;
@@ -1065,7 +1232,7 @@ impl AiModelRuntimeManager {
             return Ok(msg);
         }
 
-        if bytes.starts_with(GGUF_MAGIC) {
+        if &magic == GGUF_MAGIC {
             self.active_gguf_info = Some(info.clone());
             self.active_gguf_path = Some(path.to_path_buf());
             self.active_backend = RuntimeBackendKind::HybridEnsemble;
@@ -1102,16 +1269,20 @@ impl AiModelRuntimeManager {
         });
     }
 
-    /// Starts downloading or installing a model from the catalog (or a custom URL) on a background thread.
-    pub fn start_model_download(
-        &mut self,
-        model_id: &str,
-        file_name: &str,
-        url: &str,
-        ctx: &egui::Context,
-    ) {
-        let _ = fs::create_dir_all(&self.models_dir);
-        let target_path = self.models_dir.join(file_name);
+    /// Starts downloading or installing a catalog model on a background thread.
+    ///
+    /// Remote files are only accepted if their size and SHA-256 match the pinned values.
+    pub fn start_model_download(&mut self, spec: &DownloadableModelSpec, ctx: &egui::Context) {
+        let model_id = spec.id;
+        let file_name = spec.file_name;
+        let target_path = match self.model_file_path(file_name) {
+            Ok(p) => p,
+            Err(err) => {
+                self.status_banner = Some(format!("❌ {}", err));
+                return;
+            }
+        };
+        let expected = spec.expected_file();
 
         let downloaded_bytes = Arc::new(AtomicU64::new(0));
         let total_bytes = Arc::new(AtomicU64::new(0));
@@ -1129,12 +1300,32 @@ impl AiModelRuntimeManager {
             result_msg: Arc::clone(&result_msg),
         });
 
-        let url_owned = url.to_string();
+        let url_owned = spec.download_url.to_string();
         let model_id_owned = model_id.to_string();
         let egui_ctx = ctx.clone();
+        self.invalidate_install_cache();
 
         thread::spawn(move || {
-            let res = if url_owned.starts_with("builtin") {
+            // Declared first so it is dropped last, even if anything below panics.
+            let guard = DownloadFinishGuard {
+                finished,
+                result_msg,
+                on_finish: Some(egui_ctx.clone()),
+            };
+            let res = if let Some(expected) = expected {
+                let repaint = || egui_ctx.request_repaint();
+                model_download::download_verified(
+                    &url_owned,
+                    &target_path,
+                    expected,
+                    &DownloadProgress {
+                        downloaded_bytes: &downloaded_bytes,
+                        total_bytes: &total_bytes,
+                        cancel_flag: &cancel_flag,
+                        on_chunk: &repaint,
+                    },
+                )
+            } else {
                 let model = match model_id_owned.as_str() {
                     "needle3-pro-v3.5" => Needle3QuantizedModel::pro_file_agent_v3_5(),
                     "needle3-kr-office-v3.5" => Needle3QuantizedModel::kr_office_dev_pack_v3_5(),
@@ -1145,45 +1336,36 @@ impl AiModelRuntimeManager {
                         let len = bytes.len() as u64;
                         total_bytes.store(len, Ordering::Relaxed);
                         downloaded_bytes.store(len, Ordering::Relaxed);
-                        fs::write(&target_path, &bytes)
-                            .map(|_| target_path)
-                            .map_err(|e| e.to_string())
+                        model_download::write_bytes_via_temp(&target_path, &bytes)
                     }
                     Err(e) => Err(e),
                 }
-            } else {
-                download_file_streaming(
-                    &url_owned,
-                    &target_path,
-                    &downloaded_bytes,
-                    &total_bytes,
-                    &cancel_flag,
-                    &egui_ctx,
-                )
             };
 
-            if let Ok(mut guard) = result_msg.lock() {
-                *guard = Some(res);
-            }
-            finished.store(true, Ordering::Relaxed);
-            egui_ctx.request_repaint();
+            guard.set_result(res);
         });
     }
 
     pub fn poll_download(&mut self, ai_cfg: &mut AiConfig, is_ko: bool) {
         let mut completed_path: Option<Result<PathBuf, String>> = None;
         if let Some(task) = &self.active_download {
-            if task.finished.load(Ordering::Relaxed) {
-                if let Ok(mut guard) = task.result_msg.lock() {
-                    completed_path = guard.take();
-                }
+            if task.finished.load(Ordering::Acquire) {
+                let mut slot = task.result_msg.lock().unwrap_or_else(|e| e.into_inner());
+                completed_path =
+                    Some(slot.take().unwrap_or_else(|| {
+                        Err("Download thread ended without a result".to_string())
+                    }));
             }
         }
         if let Some(res) = completed_path {
             self.active_download = None;
+            self.invalidate_install_cache();
             match res {
                 Ok(path) => {
-                    let _ = self.activate_model_file(&path, ai_cfg, is_ko);
+                    // The download was already size- and SHA-256-verified while streaming.
+                    if let Err(err) = self.activate_model_file(&path, ai_cfg, is_ko) {
+                        self.status_banner = Some(format!("❌ {}", err));
+                    }
                 }
                 Err(err) => {
                     self.status_banner = Some(if is_ko {
@@ -1351,7 +1533,6 @@ impl AiModelRuntimeManager {
                                             self.activate_embedded_core(ai_cfg, is_ko);
                                         }
                                     } else if installed {
-                                        let p = self.model_file_path(spec.file_name);
                                         if ui
                                             .button(
                                                 egui::RichText::new(if is_ko {
@@ -1363,7 +1544,8 @@ impl AiModelRuntimeManager {
                                             )
                                             .clicked()
                                         {
-                                            let _ = self.activate_model_file(&p, ai_cfg, is_ko);
+                                            let _ =
+                                                self.activate_catalog_model(&spec, ai_cfg, is_ko);
                                         }
                                         if ui
                                             .small_button(if is_ko {
@@ -1374,12 +1556,7 @@ impl AiModelRuntimeManager {
                                             .clicked()
                                             && !is_busy
                                         {
-                                            self.start_model_download(
-                                                spec.id,
-                                                spec.file_name,
-                                                spec.download_url,
-                                                ctx,
-                                            );
+                                            self.start_model_download(&spec, ctx);
                                         }
                                     } else {
                                         ui.add_enabled_ui(!is_busy, |ui| {
@@ -1395,12 +1572,7 @@ impl AiModelRuntimeManager {
                                                 )
                                                 .clicked()
                                             {
-                                                self.start_model_download(
-                                                    spec.id,
-                                                    spec.file_name,
-                                                    spec.download_url,
-                                                    ctx,
-                                                );
+                                                self.start_model_download(&spec, ctx);
                                             }
                                         });
                                     }
@@ -1412,107 +1584,5 @@ impl AiModelRuntimeManager {
                     ui.add_space(3.0);
                 }
             });
-
-        ui.separator();
-        // 4. Custom Model URL Download & Local File Mount
-        ui.horizontal_wrapped(|ui| {
-            ui.label(if is_ko {
-                "🌐 사용자 지정 모델 URL 다운로드:"
-            } else {
-                "🌐 Custom Model URL:"
-            });
-            ui.add(
-                egui::TextEdit::singleline(&mut self.custom_download_url)
-                    .desired_width(240.0)
-                    .hint_text("https://huggingface.co/.../model.gguf"),
-            );
-            ui.add(
-                egui::TextEdit::singleline(&mut self.custom_download_filename)
-                    .desired_width(130.0)
-                    .hint_text("model.gguf"),
-            );
-            if ui
-                .button(if is_ko { "⬇ URL 다운로드" } else { "⬇ Download URL" })
-                .clicked()
-                && !self.custom_download_url.trim().is_empty()
-                && !is_busy
-            {
-                let url = self.custom_download_url.trim().to_string();
-                let fname = self.custom_download_filename.trim().to_string();
-                self.start_model_download("custom-downloaded-model", &fname, &url, ctx);
-            }
-        });
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label(if is_ko {
-                "📂 로컬 모델 파일(.n3m / .gguf) 경로 직접 적용:"
-            } else {
-                "📂 Load Local Model (.n3m / .gguf):"
-            });
-            ui.add(
-                egui::TextEdit::singleline(&mut self.custom_local_path_input)
-                    .desired_width(280.0)
-                    .hint_text("models/needle3-pro-v3.5.n3m"),
-            );
-            if ui
-                .button(if is_ko {
-                    "⚡ 로컬 파일 마운트"
-                } else {
-                    "⚡ Mount File"
-                })
-                .clicked()
-            {
-                let p = PathBuf::from(self.custom_local_path_input.trim());
-                if let Err(e) = self.activate_model_file(&p, ai_cfg, is_ko) {
-                    self.status_banner = Some(format!("❌ {}", e));
-                }
-            }
-        });
     }
-}
-
-fn download_file_streaming(
-    url: &str,
-    target_path: &Path,
-    downloaded_bytes: &Arc<AtomicU64>,
-    total_bytes: &Arc<AtomicU64>,
-    cancel_flag: &Arc<AtomicBool>,
-    ctx: &egui::Context,
-) -> Result<PathBuf, String> {
-    let part_path = target_path.with_extension("part");
-    let resp = ureq::get(url)
-        .timeout(std::time::Duration::from_secs(600))
-        .call()
-        .map_err(|e| format!("HTTP error: {}", e))?;
-
-    if let Some(len_str) = resp.header("Content-Length") {
-        if let Ok(tot) = len_str.parse::<u64>() {
-            total_bytes.store(tot, Ordering::Relaxed);
-        }
-    }
-
-    let mut reader = resp.into_reader();
-    let mut out_file = File::create(&part_path).map_err(|e| e.to_string())?;
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut acc = 0u64;
-
-    loop {
-        if cancel_flag.load(Ordering::Relaxed) {
-            let _ = fs::remove_file(&part_path);
-            return Err("Cancelled by user".to_string());
-        }
-        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        out_file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-        acc += n as u64;
-        downloaded_bytes.store(acc, Ordering::Relaxed);
-        ctx.request_repaint();
-    }
-    out_file.flush().map_err(|e| e.to_string())?;
-    drop(out_file);
-
-    fs::rename(&part_path, target_path).map_err(|e| e.to_string())?;
-    Ok(target_path.to_path_buf())
 }
