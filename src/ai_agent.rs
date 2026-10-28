@@ -84,9 +84,10 @@ pub struct AgentExecutionRecord {
 pub struct ConsentRequest {
     pub connection_id: String,
     pub feature: AiFeature,
-    /// The host the user is asked about. If the address changes before they answer,
-    /// the answer is not recorded and they are asked again.
-    pub host: String,
+    /// Where the data would go when the user was asked
+    /// ([`crate::config::ConnectionProfile::origin`]). If the scheme, host or port
+    /// changes before they answer, the answer is not recorded and they are asked again.
+    pub origin: String,
 }
 
 /// What a script request sends, shown before the user agrees.
@@ -280,13 +281,13 @@ impl LargeAiAgent {
             return;
         };
         // A server on this computer needs no consent; an external one needs it for its
-        // current host.
+        // current origin.
         let conn = ai_cfg.connection(&id);
         if !conn.is_some_and(|c| c.has_consent(AiFeature::Script)) {
             self.pending_consent = Some(ConsentRequest {
                 connection_id: id,
                 feature: AiFeature::Script,
-                host: conn.map(|c| c.host()).unwrap_or_default(),
+                origin: conn.map(|c| c.origin()).unwrap_or_default(),
             });
             self.status_message = Some(if is_ko {
                 "보내기 전에 아래 내용을 확인하고 동의해 주세요.".to_string()
@@ -324,6 +325,28 @@ impl LargeAiAgent {
         } else {
             "⏳ The AI is writing the script…".to_string()
         });
+    }
+
+    /// Takes the user's answer to [`Self::pending_consent`]. A yes is recorded only for
+    /// the origin that was shown: if the address moved meanwhile, nothing is recorded
+    /// and the request, sent again, asks again. Returns whether to send the request
+    /// again.
+    pub fn answer_consent(&mut self, ai_cfg: &mut AiConfig, agree: bool, is_ko: bool) -> bool {
+        let Some(req) = self.pending_consent.take() else {
+            return false;
+        };
+        if !agree {
+            self.status_message = Some(if is_ko {
+                "보내지 않았습니다.".to_string()
+            } else {
+                "Nothing was sent.".to_string()
+            });
+            return false;
+        }
+        if ai_cfg.grant_consent(&req.connection_id, req.feature, &req.origin) {
+            self.save_requested = true;
+        }
+        true
     }
 
     /// Whether a script request is running.
@@ -710,25 +733,8 @@ impl LargeAiAgent {
             } else {
                 answer = Some(false);
             }
-            match answer {
-                Some(true) => {
-                    // Recorded only for the host that was shown; if the address changed
-                    // meanwhile, the request below asks again.
-                    if ai_cfg.grant_consent(&req.connection_id, req.feature, &req.host) {
-                        self.save_requested = true;
-                    }
-                    self.pending_consent = None;
-                    generate = true;
-                }
-                Some(false) => {
-                    self.pending_consent = None;
-                    self.status_message = Some(if is_ko {
-                        "보내지 않았습니다.".to_string()
-                    } else {
-                        "Nothing was sent.".to_string()
-                    });
-                }
-                None => {}
+            if let Some(agree) = answer {
+                generate = self.answer_consent(ai_cfg, agree, is_ko);
             }
         }
 

@@ -375,7 +375,7 @@ impl AiSettingsWindow {
                         });
                         return;
                     }
-                    ui.small(format!("({})", c.host()));
+                    ui.small(format!("({})", c.origin()));
                     for f in AiFeature::ALL {
                         let mut on = c.consent_given(f);
                         if ui.checkbox(&mut on, f.label(is_ko)).changed() {

@@ -888,22 +888,22 @@ pub struct ConnectionProfile {
     /// Time limit of one request.
     pub timeout_secs: u32,
     pub thinking_off: ThinkingOff,
-    /// Features the user agreed to send to this server, each bound to the host it was
-    /// given for (asked before the first request to an external server, can be taken
+    /// Features the user agreed to send to this server, each bound to the origin
+    /// (scheme, host, port) it was given for (asked before the first request to an external server, can be taken
     /// back in the settings). Entries this version cannot read are dropped, which only
     /// means asking again.
     #[serde(deserialize_with = "deserialize_consent")]
     pub consent: Vec<ConsentGrant>,
 }
 
-/// "Yes, send data of `feature` to `host`." It holds only while the connection still
-/// points at that host: changing the address to another host asks again.
+/// "Yes, send data of `feature` to `origin`." It holds only while the connection still
+/// points there: another scheme, host or port asks again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsentGrant {
     pub feature: AiFeature,
-    /// [`crate::ai_connection::url_host`] of the base URL when the user agreed.
-    pub host: String,
-    /// Whether that host was external then. Consent is only asked for (and only
+    /// [`crate::ai_connection::url_origin`] of the base URL when the user agreed.
+    pub origin: String,
+    /// Whether that origin was external then. Consent is only asked for (and only
     /// counts for) external hosts.
     pub external: bool,
 }
@@ -958,28 +958,33 @@ impl ConnectionProfile {
         crate::ai_connection::url_host(&self.base_url)
     }
 
+    /// Scheme, host and port requests go to now ([`crate::ai_connection::url_origin`]).
+    pub fn origin(&self) -> String {
+        crate::ai_connection::url_origin(&self.base_url)
+    }
+
     /// Whether data of `feature` may be sent now: always to a server on this computer,
-    /// to an external one only with consent given for its current host.
+    /// to an external one only with consent given for its current origin.
     pub fn has_consent(&self, feature: AiFeature) -> bool {
         !self.is_external() || self.consent_given(feature)
     }
 
-    /// Whether the user agreed to send `feature` data to the current (external) host.
+    /// Whether the user agreed to send `feature` data to the current (external) origin.
     pub fn consent_given(&self, feature: AiFeature) -> bool {
-        let host = self.host();
-        !host.is_empty()
+        let origin = self.origin();
+        !origin.is_empty()
             && self
                 .consent
                 .iter()
-                .any(|g| g.feature == feature && g.external && g.host == host)
+                .any(|g| g.feature == feature && g.external && g.origin == origin)
     }
 
-    /// Records consent for `feature` and the current host (replacing an older one).
+    /// Records consent for `feature` and the current origin (replacing an older one).
     pub fn grant(&mut self, feature: AiFeature) {
         self.revoke(feature);
         self.consent.push(ConsentGrant {
             feature,
-            host: self.host(),
+            origin: self.origin(),
             external: self.is_external(),
         });
     }
@@ -1193,11 +1198,12 @@ pub struct AiConfig {
     /// [`LEGACY_CONNECTION_ID`]; the first connection created later takes it over.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub legacy_key_parked: bool,
-    /// The host of the provider the version 0 key was for (set by the migration). A
+    /// The origin (scheme, host, port) of the provider the version 0 key was for (set
+    /// by the migration). A
     /// plaintext key is moved only to the migrated connection while it still points
     /// there ([`Self::legacy_key_owner`]).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub legacy_key_host: Option<String>,
+    pub legacy_key_origin: Option<String>,
     /// API keys by connection id, from the key store or the environment. Never written
     /// to config.json. A key parked under [`LEGACY_CONNECTION_ID`] may have no connection.
     #[serde(skip)]
@@ -1256,7 +1262,7 @@ struct AiConfigWire {
     connections: Vec<ConnectionProfile>,
     routes: AiRoutes,
     legacy_key_parked: bool,
-    legacy_key_host: Option<String>,
+    legacy_key_origin: Option<String>,
 }
 
 impl Default for AiConfigWire {
@@ -1281,7 +1287,7 @@ impl Default for AiConfigWire {
             connections: Vec::new(),
             routes: AiRoutes::default(),
             legacy_key_parked: false,
-            legacy_key_host: None,
+            legacy_key_origin: None,
         }
     }
 }
@@ -1315,7 +1321,7 @@ impl From<AiConfigWire> for AiConfig {
             connections: w.connections,
             routes: w.routes,
             legacy_key_parked: w.legacy_key_parked,
-            legacy_key_host: w.legacy_key_host,
+            legacy_key_origin: w.legacy_key_origin,
             keys: BTreeMap::new(),
             parked_key_offer: None,
             parked_key_declined: false,
@@ -1342,7 +1348,7 @@ impl Default for AiConfig {
             routes: AiRoutes::default(),
             legacy_key_in_file: None,
             legacy_key_parked: false,
-            legacy_key_host: None,
+            legacy_key_origin: None,
             keys: BTreeMap::new(),
             parked_key_offer: None,
             parked_key_declined: false,
@@ -1415,7 +1421,7 @@ impl AiConfig {
             let target = legacy_connection_target(&self.large_ai_provider, &self.endpoint_url);
             self.routes.script = match target {
                 Some((preset, base_url)) => {
-                    self.legacy_key_host = Some(crate::ai_connection::url_host(&base_url));
+                    self.legacy_key_origin = Some(crate::ai_connection::url_origin(&base_url));
                     // No consent is carried over: an external server is asked once, on
                     // the first request (a server on this computer needs none).
                     self.connections.push(ConnectionProfile {
@@ -1515,11 +1521,12 @@ impl AiConfig {
     }
 
     /// Records that the user agreed to send `feature` data to connection `id` at
-    /// `host`, the host shown when they were asked. If the address changed to another
-    /// host since, nothing is recorded and `false` is returned (ask again).
-    pub fn grant_consent(&mut self, id: &str, feature: AiFeature, host: &str) -> bool {
+    /// `origin`, the origin shown when they were asked. If the address moved to another
+    /// scheme, host or port since, nothing is recorded and `false` is returned (ask
+    /// again).
+    pub fn grant_consent(&mut self, id: &str, feature: AiFeature, origin: &str) -> bool {
         match self.connection_mut(id) {
-            Some(c) if c.host() == host && !host.is_empty() => {
+            Some(c) if c.origin() == origin && !origin.is_empty() => {
                 c.grant(feature);
                 true
             }
@@ -1534,19 +1541,15 @@ impl AiConfig {
     }
 
     /// The connection a plaintext key from the old settings belongs to: the migrated
-    /// connection, and only while it still points at the provider the key was for
-    /// (same host, or for files without [`Self::legacy_key_host`], the same preset and
-    /// host as the old provider fields). Never another connection.
+    /// connection, and only while it still points at the provider the key was for (same
+    /// scheme, host and port as [`Self::legacy_key_origin`]). Never another connection.
+    /// Without a recorded origin (a development build's file) the provider is unknown,
+    /// so no connection gets it: the old provider fields cannot tell, because they are
+    /// rewritten from the script connection ([`Self::sync_legacy_view`]).
     pub fn legacy_key_owner(&self) -> Option<&ConnectionProfile> {
         let c = self.connection(LEGACY_CONNECTION_ID)?;
-        let same = match &self.legacy_key_host {
-            Some(host) => !host.is_empty() && c.host() == *host,
-            None => legacy_connection_target(&self.large_ai_provider, &self.endpoint_url)
-                .is_some_and(|(preset, base)| {
-                    preset == c.preset && crate::ai_connection::url_host(&base) == c.host()
-                }),
-        };
-        same.then_some(c)
+        let origin = self.legacy_key_origin.as_deref()?;
+        (!origin.is_empty() && c.origin() == origin).then_some(c)
     }
 
     /// Whether a key from the old settings is parked under [`LEGACY_CONNECTION_ID`]

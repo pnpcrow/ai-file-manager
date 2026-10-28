@@ -149,6 +149,56 @@ pub fn url_host(base: &str) -> String {
     }
 }
 
+/// Where requests to a base URL go, as one comparable string: scheme, host (as
+/// [`url_host`]) and effective port (the scheme's default when none is written), e.g.
+/// `https://api.openai.com:443`. Consent and the old key are bound to it, so moving
+/// to another scheme, host or port asks again. Empty when the URL does not parse or
+/// has no host or port.
+pub fn url_origin(base: &str) -> String {
+    let Ok(u) = url::Url::parse(base.trim()) else {
+        return String::new();
+    };
+    let (Some(host), Some(port)) = (u.host(), u.port_or_known_default()) else {
+        return String::new();
+    };
+    let host = match host {
+        url::Host::Domain(d) => d.to_ascii_lowercase(),
+        url::Host::Ipv4(ip) => ip.to_string(),
+        url::Host::Ipv6(ip) => format!("[{}]", ip),
+    };
+    format!("{}://{}:{}", u.scheme(), host, port)
+}
+
+thread_local! {
+    static EXTERNAL_FOR_TESTS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// While the returned guard lives, [`is_loopback`] treats `host` as external on the
+/// calling thread. Only for tests: it lets a test server on this computer stand in
+/// for an external one on every OS.
+#[doc(hidden)]
+pub fn treat_as_external_for_tests(host: &str) -> ExternalForTests {
+    let host = host.to_ascii_lowercase();
+    EXTERNAL_FOR_TESTS.with(|h| h.borrow_mut().push(host.clone()));
+    ExternalForTests(host)
+}
+
+/// See [`treat_as_external_for_tests`].
+#[doc(hidden)]
+pub struct ExternalForTests(String);
+
+impl Drop for ExternalForTests {
+    fn drop(&mut self) {
+        EXTERNAL_FOR_TESTS.with(|h| {
+            let mut hosts = h.borrow_mut();
+            if let Some(i) = hosts.iter().position(|x| *x == self.0) {
+                hosts.remove(i);
+            }
+        });
+    }
+}
+
 /// Whether the server is on this computer: exactly `localhost`, or a loopback address
 /// (`127.x.x.x`, `::1`). Anything else counts as external: a LAN address such as
 /// `192.168.x.x`, a `*.localhost` name (the system resolver may send it elsewhere) and
@@ -160,6 +210,9 @@ pub fn is_loopback(base: &str) -> bool {
     else {
         return false;
     };
+    if EXTERNAL_FOR_TESTS.with(|h| h.borrow().contains(&url_host(base))) {
+        return false;
+    }
     match host {
         url::Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
         url::Host::Ipv4(ip) => ip.is_loopback(),

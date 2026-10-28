@@ -755,7 +755,7 @@ fn a_removed_connection_whose_key_could_not_be_deleted_is_cleaned_up_later() {
 }
 
 #[test]
-fn consent_is_bound_to_the_host_and_asked_again_when_it_changes() {
+fn consent_is_bound_to_scheme_host_and_port_and_asked_again_when_they_change() {
     use ai_file_manager::ai_connection::AiFeature;
     let dir = tempdir().unwrap();
     let path = dir.path().join("config.json");
@@ -770,17 +770,17 @@ fn consent_is_bound_to_the_host_and_asked_again_when_it_changes() {
         .has_consent(AiFeature::Script));
     assert!(
         !cfg.ai
-            .grant_consent(&id, AiFeature::Script, "other.example.com"),
-        "an answer for another host is not recorded"
+            .grant_consent(&id, AiFeature::Script, "https://other.example.com:443"),
+        "an answer for another address is not recorded"
     );
     assert!(cfg
         .ai
-        .grant_consent(&id, AiFeature::Script, "llm.example.com"));
+        .grant_consent(&id, AiFeature::Script, "https://llm.example.com:443"));
     let c = cfg.ai.connection(&id).unwrap();
     assert!(c.has_consent(AiFeature::Script));
     assert!(!c.has_consent(AiFeature::Vision), "per feature");
 
-    // Saved and loaded with its host.
+    // Saved and loaded with its origin.
     cfg.save_to(&path).unwrap();
     let mut cfg = load(&path, &store);
     assert!(cfg
@@ -789,16 +789,31 @@ fn consent_is_bound_to_the_host_and_asked_again_when_it_changes() {
         .unwrap()
         .has_consent(AiFeature::Script));
 
-    // Another host: asked again. The same host on another port or path keeps it.
+    // Another scheme, host or port: asked again. Another path, the default port
+    // written out or another case keeps it.
     let c = cfg.ai.connection_mut(&id).unwrap();
+    for other in [
+        "http://llm.example.com/v1",
+        "https://llm.example.com:8443/v1",
+        "https://llm.example.org/v1",
+    ] {
+        c.base_url = other.into();
+        assert!(!c.has_consent(AiFeature::Script), "{}", other);
+    }
+    for same in [
+        "https://LLM.example.com:443/api",
+        "https://llm.example.com",
+        "https://user@llm.example.com/v1/",
+    ] {
+        c.base_url = same.into();
+        assert!(c.has_consent(AiFeature::Script), "{}", same);
+    }
     c.base_url = "https://evil.example.net/v1".into();
     assert!(!c.has_consent(AiFeature::Script));
     c.base_url = "http://localhost:8080/v1".into();
     assert!(c.has_consent(AiFeature::Script), "this PC needs none");
     c.base_url = "http://evil.com\\@localhost:8080/v1".into();
     assert!(!c.has_consent(AiFeature::Script), "parsed as ureq does");
-    c.base_url = "https://LLM.example.com:8443/api".into();
-    assert!(c.has_consent(AiFeature::Script));
 }
 
 #[test]
@@ -842,8 +857,9 @@ fn consent_entries_this_version_cannot_read_are_dropped_not_fatal() {
 }
 
 /// A version 1 config whose migrated connection points at `base`, with the old
-/// plaintext key still in the file (the store failed when it was first moved).
-fn write_v1_with_key_in_file(dir: &TempDir, base: &str) -> PathBuf {
+/// plaintext key still in the file (the store failed when it was first moved). The
+/// key's origin is recorded, or with `None` only the old provider fields say it.
+fn write_v1_with_key_in_file(dir: &TempDir, base: &str, origin: Option<&str>) -> PathBuf {
     let path = dir.path().join("config.json");
     let mut cfg = AppConfig::default();
     cfg.ai
@@ -856,7 +872,9 @@ fn write_v1_with_key_in_file(dir: &TempDir, base: &str) -> PathBuf {
             )
         });
     cfg.ai.routes.script = FeatureRoute::External(LEGACY_CONNECTION_ID.into());
-    cfg.ai.legacy_key_host = Some("api.openai.com".into());
+    cfg.ai.legacy_key_origin = origin.map(str::to_string);
+    cfg.ai.large_ai_provider = LargeAiProviderType::OpenAiApi;
+    cfg.ai.endpoint_url = "https://api.openai.com/v1".into();
     cfg.ai.legacy_key_in_file = Some(KEY.into());
     fs::write(&path, serde_json::to_string(&cfg).unwrap()).unwrap();
     path
@@ -864,25 +882,70 @@ fn write_v1_with_key_in_file(dir: &TempDir, base: &str) -> PathBuf {
 
 #[test]
 fn the_old_key_goes_only_to_the_migrated_connection_of_the_same_provider() {
-    // Same host as the old provider: moved to the key store for it.
-    let dir = tempdir().unwrap();
-    let path = write_v1_with_key_in_file(&dir, "https://api.openai.com/v1");
-    let store = Arc::new(MemoryKeyStore::new());
-    let cfg = load(&path, &store);
-    assert_eq!(store.peek(LEGACY_CONNECTION_ID).as_deref(), Some(KEY));
-    assert_eq!(cfg.ai.key(LEGACY_CONNECTION_ID).expose(), KEY);
-    assert!(!fs::read_to_string(&path).unwrap().contains(KEY));
+    const ORIGIN: Option<&str> = Some("https://api.openai.com:443");
+    // Same scheme, host and port as the old provider: moved to the key store for it.
+    for (base, origin) in [
+        ("https://api.openai.com/v1", ORIGIN),
+        ("https://API.openai.com:443/v1/", ORIGIN),
+    ] {
+        let dir = tempdir().unwrap();
+        let path = write_v1_with_key_in_file(&dir, base, origin);
+        let store = Arc::new(MemoryKeyStore::new());
+        let cfg = load(&path, &store);
+        assert_eq!(
+            store.peek(LEGACY_CONNECTION_ID).as_deref(),
+            Some(KEY),
+            "{}",
+            base
+        );
+        assert_eq!(cfg.ai.key(LEGACY_CONNECTION_ID).expose(), KEY);
+        assert!(!fs::read_to_string(&path).unwrap().contains(KEY));
+    }
 
-    // The connection now points elsewhere: the key is given to nothing and stays in
+    // The connection now points elsewhere (another host, plain http, another port),
+    // or the key's origin was never recorded: the key is given to nothing and stays in
     // the file, with a notice.
+    for (base, origin) in [
+        ("https://api.openai.com/v1", None),
+        ("https://proxy.example.com/v1", ORIGIN),
+        ("http://api.openai.com/v1", ORIGIN),
+        ("https://api.openai.com:8443/v1", ORIGIN),
+        ("http://api.openai.com/v1", None),
+        ("https://api.openai.com:8443/v1", None),
+    ] {
+        let dir = tempdir().unwrap();
+        let path = write_v1_with_key_in_file(&dir, base, origin);
+        let store = Arc::new(MemoryKeyStore::new());
+        let cfg = load(&path, &store);
+        assert_eq!(
+            store.peek(LEGACY_CONNECTION_ID),
+            None,
+            "{} {:?}",
+            base,
+            origin
+        );
+        assert_eq!(cfg.ai.key(LEGACY_CONNECTION_ID).expose(), "");
+        assert!(cfg.ai.legacy_key_in_file.is_some());
+        assert!(cfg.ai.key_notice(false).unwrap().contains("old settings"));
+    }
+}
+
+#[test]
+fn migration_records_the_origin_of_the_old_key() {
     let dir = tempdir().unwrap();
-    let path = write_v1_with_key_in_file(&dir, "https://proxy.example.com/v1");
-    let store = Arc::new(MemoryKeyStore::new());
-    let cfg = load(&path, &store);
-    assert_eq!(store.peek(LEGACY_CONNECTION_ID), None);
-    assert_eq!(cfg.ai.key(LEGACY_CONNECTION_ID).expose(), "");
-    assert!(cfg.ai.legacy_key_in_file.is_some());
-    assert!(cfg.ai.key_notice(false).unwrap().contains("old settings"));
+    let path = write_v0(&dir, "OpenAiApi", "https://api.openai.com/v1", "g", "");
+    let cfg = load(&path, &Arc::new(MemoryKeyStore::new()));
+    assert_eq!(
+        cfg.ai.legacy_key_origin.as_deref(),
+        Some("https://api.openai.com:443")
+    );
+    let dir = tempdir().unwrap();
+    let path = write_v0(&dir, "LocalOllama", "http://localhost:11434", "g", "");
+    let cfg = load(&path, &Arc::new(MemoryKeyStore::new()));
+    assert_eq!(
+        cfg.ai.legacy_key_origin.as_deref(),
+        Some("http://localhost:11434")
+    );
 }
 
 #[test]

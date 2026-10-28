@@ -581,8 +581,10 @@ fn a_connection_test_without_a_model_uses_the_first_listed_one() {
     for s in posts.iter().filter(|s| !s.path.ends_with("systemone")) {
         assert_eq!(s.body["model"], "first-model", "{}", s.path);
     }
-    // Step texts follow the language.
+    // Step texts follow the language, after the chat step too.
     assert_eq!(report.steps[0].1, StepOutcome::Ok("모델 2개".to_string()));
+    assert_eq!(report.steps[3].0, TestStep::Embeddings);
+    assert_eq!(report.steps[3].1, StepOutcome::Ok("1차원".to_string()));
 
     // The settings copy the model into a connection that has none, never consent.
     let mut conn = ai_file_manager::config::ConnectionProfile::from_preset(
@@ -620,6 +622,61 @@ fn a_refused_chat_in_the_test_is_shown_as_refused_and_keeps_the_chat_flag() {
     }
     assert!(report.caps.chat, "a 400 does not turn chat off");
     assert!(!report.caps.vision, "the image step proved nothing");
+
+    // In Korean, for the chat step and the steps after it.
+    let mut t = target(&base, "");
+    t.model = String::new();
+    let report = test_connection(&OpenAiCompatClient::new(t), true);
+    for (step, want) in [
+        (1, "서버가 요청을 거부했습니다 (HTTP 400)"),
+        (2, "서버가 요청을 거부했습니다 (HTTP 400)"),
+    ] {
+        match &report.steps[step].1 {
+            StepOutcome::Rejected(text) => assert!(text.contains(want), "{}", text),
+            other => panic!("{:?}", other),
+        }
+    }
+    match &report.steps[3].1 {
+        StepOutcome::Unsupported(text) => assert!(!text.is_ascii(), "{}", text),
+        other => panic!("{:?}", other),
+    }
+}
+
+#[test]
+fn origins_compare_scheme_host_and_effective_port() {
+    use ai_file_manager::ai_connection::url_origin;
+    for (url, want) in [
+        ("https://api.openai.com/v1", "https://api.openai.com:443"),
+        (
+            "HTTPS://API.OpenAI.com:443/x?y",
+            "https://api.openai.com:443",
+        ),
+        ("http://api.openai.com/v1", "http://api.openai.com:80"),
+        ("http://localhost:11434", "http://localhost:11434"),
+        ("http://[::1]:8080/v1", "http://[::1]:8080"),
+        ("http://u:p@127.1:9/v1", "http://127.0.0.1:9"),
+        ("http://evil.com\\@localhost:11434/v1", "http://evil.com:80"),
+        ("not a url", ""),
+        ("", ""),
+    ] {
+        assert_eq!(url_origin(url), want, "{}", url);
+    }
+}
+
+#[test]
+fn a_test_host_can_stand_in_for_an_external_server() {
+    use ai_file_manager::ai_connection::treat_as_external_for_tests;
+    assert!(is_loopback("http://127.0.0.1:1/v1"));
+    {
+        let _g = treat_as_external_for_tests("127.0.0.1");
+        assert!(!is_loopback("http://127.0.0.1:1/v1"));
+        assert!(is_loopback("http://localhost:1/v1"), "only that host");
+        // Only on this thread.
+        std::thread::spawn(|| assert!(is_loopback("http://127.0.0.1:1/v1")))
+            .join()
+            .unwrap();
+    }
+    assert!(is_loopback("http://127.0.0.1:1/v1"), "back after the guard");
 }
 
 #[test]

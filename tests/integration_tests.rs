@@ -869,8 +869,8 @@ fn script_connection_config(base: &str, consent: bool) -> AiConfig {
     conn.timeout_secs = 5;
     ai.set_route(AiFeature::Script, FeatureRoute::External(id.clone()));
     if consent {
-        let host = ai.connection(&id).unwrap().host();
-        assert!(ai.grant_consent(&id, AiFeature::Script, &host));
+        let origin = ai.connection(&id).unwrap().origin();
+        assert!(ai.grant_consent(&id, AiFeature::Script, &origin));
     }
     ai
 }
@@ -988,22 +988,29 @@ fn test_nothing_is_sent_before_consent() {
     let (base, count) = counting_server(
         r#"{"choices":[{"message":{"role":"assistant","content":"```powershell\n# list\nGet-ChildItem\n```"}}]}"#,
     );
-    // A server on this computer is never asked about, so the test server is reached
-    // through 0.0.0.0: not a loopback address, so it counts as external, but Linux
-    // and macOS connect it to this computer.
-    let base = base.replace("127.0.0.1", "0.0.0.0");
+    // A server on this computer is never asked about; the test server stands in for an
+    // external one.
+    let _external = ai_file_manager::ai_connection::treat_as_external_for_tests("127.0.0.1");
     let mut ai_cfg = script_connection_config(&base, false);
     let mut agent = LargeAiAgent::default();
     agent.prompt_input = "List files".to_string();
     agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], true);
     let ask = agent.pending_consent.clone().expect("consent asked first");
-    assert_eq!(ask.host, "0.0.0.0");
+    assert_eq!(ask.origin, base.trim_end_matches("/v1"));
     assert!(!agent.is_busy());
     std::thread::sleep(std::time::Duration::from_millis(200));
     assert_eq!(count.load(Ordering::SeqCst), 0, "sent before consent");
 
+    // Declining sends nothing.
+    assert!(!agent.answer_consent(&mut ai_cfg, false, true));
+    assert!(agent.pending_consent.is_none());
+    agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], true);
+    assert!(agent.pending_consent.is_some());
+    assert_eq!(count.load(Ordering::SeqCst), 0, "sent after a no");
+
     // After agreeing, the script comes from the server and goes to review.
-    assert!(ai_cfg.grant_consent(&ask.connection_id, ask.feature, &ask.host));
+    assert!(agent.answer_consent(&mut ai_cfg, true, true));
+    assert!(agent.save_requested);
     agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], true);
     agent.wait(&ai_cfg, true, std::time::Duration::from_secs(20));
     assert_eq!(count.load(Ordering::SeqCst), 1);
@@ -1031,31 +1038,46 @@ fn test_a_changed_address_asks_for_consent_again() {
     let mut ai_cfg = script_connection_config("https://llm.example.invalid/v1", false);
     let mut agent = LargeAiAgent::default();
     agent.prompt_input = "List files".to_string();
-    agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], false);
-    let ask = agent.pending_consent.clone().expect("external: asked");
-    assert_eq!(ask.host, "llm.example.invalid");
-
-    // The address changes while the question is open: agreeing to it records nothing.
+    let ask_again = |agent: &mut LargeAiAgent, ai_cfg: &AiConfig| {
+        agent.request_script_generation(ai_cfg, tmp.path(), tmp.path(), &[], &[], false);
+        assert!(!agent.is_busy());
+        agent.pending_consent.clone().expect("asked")
+    };
+    let ask = ask_again(&mut agent, &ai_cfg);
+    assert_eq!(ask.origin, "https://llm.example.invalid:443");
     let id = ask.connection_id.clone();
-    ai_cfg.connection_mut(&id).unwrap().base_url = "https://other.example.invalid/v1".into();
-    assert!(!ai_cfg.grant_consent(&id, AiFeature::Script, &ask.host));
-    agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], false);
-    let ask = agent
-        .pending_consent
-        .clone()
-        .expect("asked for the new host");
-    assert_eq!(ask.host, "other.example.invalid");
-    assert!(!agent.is_busy());
 
-    // Agreed for the new host, then moved again: asked again.
-    assert!(ai_cfg.grant_consent(&id, AiFeature::Script, &ask.host));
-    ai_cfg.connection_mut(&id).unwrap().base_url = "https://third.example.invalid/v1".into();
-    agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], false);
-    assert_eq!(
-        agent.pending_consent.as_ref().map(|a| a.host.as_str()),
-        Some("third.example.invalid")
-    );
-    assert!(!agent.is_busy());
+    // The address moves while the question is open (same host, http instead of
+    // https); the user agrees in the panel: nothing is recorded, they are asked again.
+    for moved in [
+        "http://llm.example.invalid/v1",
+        "http://llm.example.invalid:8080/v1",
+        "https://other.example.invalid/v1",
+    ] {
+        ai_cfg.connection_mut(&id).unwrap().base_url = moved.to_string();
+        agent.save_requested = false;
+        assert!(agent.answer_consent(&mut ai_cfg, true, false), "sent again");
+        assert!(!agent.save_requested, "{}", moved);
+        assert!(
+            ai_cfg.connection(&id).unwrap().consent.is_empty(),
+            "{}",
+            moved
+        );
+        let ask = ask_again(&mut agent, &ai_cfg);
+        assert_eq!(ask.origin, ai_cfg.connection(&id).unwrap().origin());
+    }
+
+    // Agreed for the current address, then the port changes: asked again. Another
+    // path on the same origin keeps the consent.
+    assert!(agent.answer_consent(&mut ai_cfg, true, false));
+    assert!(agent.save_requested);
+    let conn = ai_cfg.connection_mut(&id).unwrap();
+    assert!(conn.has_consent(AiFeature::Script));
+    conn.base_url = "https://other.example.invalid:443/api/v1".into();
+    assert!(conn.has_consent(AiFeature::Script), "same origin");
+    conn.base_url = "https://other.example.invalid:8443/v1".into();
+    let ask = ask_again(&mut agent, &ai_cfg);
+    assert_eq!(ask.origin, "https://other.example.invalid:8443");
 }
 
 #[test]
