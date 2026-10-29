@@ -1021,9 +1021,9 @@ impl Worker {
 
     /// Records the end of a start attempt given up for a stop, without an error: the
     /// requests waiting for it ask again, after the stop (or hear that the app closed).
+    /// The stop, next in the queue, wakes them when done.
     fn finish_cancelled(&mut self) {
         self.shared.lock().attempts += 1;
-        self.shared.cv.notify_all();
     }
 
     /// Records the end of a start attempt.
