@@ -1915,3 +1915,45 @@ fn closing_during_a_start_tells_the_request() {
     assert!(gone(pid));
     assert_eq!(seen.count(), 1);
 }
+
+/// A check still preparing when its time is up is ended, so it does not hold the
+/// server's one slot: the user's request is answered at once, not after the check.
+#[test]
+fn a_check_still_preparing_frees_the_slot() {
+    let _one = serial();
+    let w = updated_world();
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["oneslot:30000"], &seen);
+    cfg.check_timeout = Duration::from_millis(1000);
+    cfg.first_check_limit = Duration::from_millis(1500);
+    let sup = RuntimeSupervisor::new(cfg);
+    let ep = sup.endpoint(Role::Script).unwrap();
+    assert_eq!(
+        sup.take_notice(),
+        Some(Notice::UpdateStillPreparing(Feature::Script))
+    );
+    let t = Instant::now();
+    let answer = ask(&ep).unwrap();
+    assert!(answer.starts_with("OK from script"), "{answer}");
+    assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+    drop(ep);
+    sup.shutdown();
+}
+
+/// The check's request reads the server's answer: a working answer passes, an error
+/// fails the check (and the update is rolled back).
+#[test]
+fn a_check_answered_with_an_error_fails() {
+    let _one = serial();
+    let w = updated_world();
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["badchat", "ok"], &seen));
+    let _ = sup.endpoint(Role::Script);
+    assert_eq!(
+        sup.take_notice(),
+        Some(Notice::UpdateRolledBack(Feature::Script))
+    );
+    let log = fs::read_to_string(w.layout.runtime_log()).unwrap();
+    assert!(log.contains("HTTP 500"), "{log}");
+    sup.shutdown();
+}

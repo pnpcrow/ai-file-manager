@@ -817,6 +817,94 @@ fn check_request_timeout(cfg: &SupervisorConfig) -> Duration {
     cfg.first_check_limit.saturating_mul(4)
 }
 
+/// The check's request, which the supervisor thread can end: llama-server then drops
+/// the task, so its one slot (`--parallel 1`) is free for the user's requests.
+#[derive(Default)]
+struct CheckConn(Mutex<(bool, Option<std::net::TcpStream>)>);
+
+impl CheckConn {
+    /// Keeps a handle on `conn` to end it later; `false` if already ended.
+    fn keep(&self, conn: &std::net::TcpStream) -> bool {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0 {
+            return false;
+        }
+        g.1 = conn.try_clone().ok();
+        true
+    }
+
+    fn end(&self) {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.0 = true;
+        if let Some(c) = g.1.take() {
+            let _ = c.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+/// Sends the check's chat request to the server on `port` and reads the answer.
+fn check_request(
+    port: u16,
+    key: &str,
+    model: &str,
+    timeout: Duration,
+    conn: &CheckConn,
+) -> CheckAnswer {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = match std::net::TcpStream::connect_timeout(&addr, timeout) {
+        Ok(s) => s,
+        Err(e) => return CheckAnswer::Failed(format!("cannot connect: {}", e)),
+    };
+    if !conn.keep(&stream) {
+        return CheckAnswer::Failed("ended".into());
+    }
+    let body = serde_json::json!({
+        "model": model,
+        "messages": [
+            { "role": "system", "content": "" },
+            { "role": "user", "content": "Reply with OK." }
+        ],
+        "max_tokens": 8
+    })
+    .to_string();
+    let request = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        port,
+        key,
+        body.len(),
+        body
+    );
+    let _ = stream.set_write_timeout(Some(timeout));
+    let _ = stream.set_read_timeout(Some(timeout));
+    let mut reply = Vec::new();
+    let sent = stream
+        .write_all(request.as_bytes())
+        .and_then(|()| stream.read_to_end(&mut reply));
+    match sent {
+        Ok(_) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) =>
+        {
+            return CheckAnswer::TimedOut(format!("no answer within {:?}", timeout));
+        }
+        Err(e) => return CheckAnswer::Failed(e.to_string()),
+    }
+    let reply = String::from_utf8_lossy(&reply);
+    let (head, text) = reply.split_once("\r\n\r\n").unwrap_or((&reply, ""));
+    let status = head.split_whitespace().nth(1).unwrap_or("");
+    let answered = serde_json::from_str::<serde_json::Value>(text)
+        .is_ok_and(|v| v["choices"][0]["message"].is_object());
+    if status == "200" && answered {
+        CheckAnswer::Answered
+    } else {
+        let text: String = text.chars().take(200).collect();
+        CheckAnswer::Failed(format!("HTTP {}: {}", status, text.replace(key, "***")))
+    }
+}
+
 /// Judges an answer to the check. `working`: the server showed a sign of work within
 /// `check_timeout`. A client timeout while it works means it is slow, not broken.
 fn judge_answer(answer: CheckAnswer, working: bool) -> Result<(), CheckFail> {
@@ -1181,26 +1269,20 @@ impl Worker {
         self.shared
             .log(&format!("[app] checking {} after the update", feature.id()));
         let port = r.port;
-        let mut cfg = self.cfg().clone();
-        cfg.request_timeout = check_request_timeout(&cfg);
-        let client =
-            OpenAiCompatClient::new(target(r.role, r.port, r.key.clone(), r.caps.clone(), &cfg));
-        let probe = ChatRequest {
-            system: String::new(),
-            user: "Reply with OK.".into(),
-            image_data_url: None,
-            max_tokens: Some(8),
-        };
+        let key = r.key.expose().to_string();
+        let model = r.role.alias().to_string();
+        let timeout = check_request_timeout(self.cfg());
         // On its own thread, so closing the app or "unload now" does not wait for it.
+        let conn = Arc::new(CheckConn::default());
         let (tx, rx) = mpsc::channel();
+        let c = conn.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(match client.chat(&probe) {
-                Ok(_) => CheckAnswer::Answered,
-                Err(AiError::Timeout(why)) => CheckAnswer::TimedOut(why),
-                Err(e) => CheckAnswer::Failed(e.to_string()),
-            });
+            let _ = tx.send(check_request(port, &key, &model, timeout, &c));
         });
         let answer = self.wait_for_check(&rx, port);
+        // Not answered (still preparing, cancelled, or failed): end the request, so it
+        // does not hold the server's one slot.
+        conn.end();
         let why = match answer {
             None => {
                 self.shared.log(&format!(
@@ -1280,9 +1362,6 @@ impl Worker {
             }
             match rx.recv_timeout(self.cfg().poll) {
                 Ok(answer) => {
-                    if self.shared.lock().log_seq != log_seen {
-                        last_sign = Instant::now();
-                    }
                     let working = last_sign.elapsed() < self.cfg().check_timeout;
                     return Some(judge_answer(answer, working));
                 }
