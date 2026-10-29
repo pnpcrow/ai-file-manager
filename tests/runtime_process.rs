@@ -1811,6 +1811,96 @@ fn a_change_is_refused_when_the_stop_is_not_confirmed_in_time() {
     supervisor::shutdown_all();
 }
 
+/// A config whose first server start is held (before the server is spawned) until
+/// the returned flag is set.
+fn held_at_start(cfg: &mut SupervisorConfig) -> Arc<AtomicBool> {
+    let (held, release) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let r = release.clone();
+    cfg.test_hook = Some(Arc::new(move |at| {
+        if at == Hook::Start && !held.swap(true, Ordering::SeqCst) {
+            let until = Instant::now() + Duration::from_secs(20);
+            while !r.load(Ordering::SeqCst) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }));
+    release
+}
+
+/// A change refused before the supervisor got to it does not end the start that kept
+/// it busy: its stop was withdrawn, and the request is served by that start.
+#[test]
+fn a_withdrawn_change_does_not_give_up_the_start_after_it() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["ok", "ok"], &seen);
+    let release = held_at_start(&mut cfg);
+    let sup = Arc::new(RuntimeSupervisor::new(cfg));
+    let s = sup.clone();
+    let asker = std::thread::spawn(move || s.endpoint(Role::Script).map(|ep| ask(&ep)));
+    assert!(eventually(5, || sup.status().state
+        == RuntimeState::Starting(Role::Script)));
+    assert!(sup.pause(Duration::from_millis(300)).is_err(), "refused");
+    release.store(true, Ordering::SeqCst);
+    let answer = asker.join().unwrap().expect("served").unwrap();
+    assert!(answer.starts_with("OK from script"), "{answer}");
+    assert_eq!(seen.count(), 1, "the start was not given up");
+    sup.shutdown();
+}
+
+/// "Unload now" just before the app closes, during a start: the waiting request
+/// hears that the app closed, not that the model was unloaded.
+#[test]
+fn unloading_then_closing_during_a_start_tells_the_request_of_the_close() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["ok"], &seen);
+    let release = held_at_start(&mut cfg);
+    let sup = Arc::new(RuntimeSupervisor::new(cfg));
+    let s = sup.clone();
+    let asker = std::thread::spawn(move || s.endpoint(Role::Script).map(|_| ()));
+    assert!(eventually(5, || sup.status().state
+        == RuntimeState::Starting(Role::Script)));
+    sup.stop_all();
+    let s = sup.clone();
+    let closer = std::thread::spawn(move || s.shutdown());
+    // `shutdown` marks the close at once, then waits for the supervisor thread.
+    std::thread::sleep(Duration::from_millis(200));
+    release.store(true, Ordering::SeqCst);
+    assert_eq!(asker.join().unwrap(), Err(RuntimeError::ShutDown));
+    closer.join().unwrap();
+}
+
+/// A change refused while a request runs lets new requests in at once, without
+/// waiting for the running one to end.
+#[test]
+fn a_change_refused_for_a_running_request_lets_new_requests_in_at_once() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = Arc::new(RuntimeSupervisor::new(config(
+        &w.layout,
+        &["slowchat:3000"],
+        &seen,
+    )));
+    let ep = sup.endpoint(Role::Script).unwrap();
+    let asker = std::thread::spawn(move || ask(&ep));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(sup.pause(Duration::from_millis(300)).is_err(), "refused");
+    let t = Instant::now();
+    let next = sup.endpoint(Role::Script).unwrap();
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    drop(next);
+    assert!(asker.join().unwrap().unwrap().starts_with("OK from script"));
+    assert_eq!(seen.count(), 1);
+    sup.shutdown();
+}
+
 /// A change gives up a start that is under way, so a model that loads for long (or
 /// never) does not hold it up; the request waiting for that start hears what the change
 /// left (here: nothing installed).
