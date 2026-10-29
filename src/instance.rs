@@ -782,12 +782,98 @@ mod imp {
         (rc == 0).then_some(uid)
     }
 
+    /// Connects without waiting past `until`. A plain connect waits as long as the
+    /// other side's queue of connections is full, which a stuck or hostile process can
+    /// keep it.
+    pub fn connect_within(path: &str, until: Instant) -> std::io::Result<UnixStream> {
+        use std::io::{Error, ErrorKind};
+        use std::os::unix::io::FromRawFd;
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        let bytes = path.as_bytes();
+        if bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        for (d, s) in addr.sun_path.iter_mut().zip(bytes) {
+            *d = *s as libc::c_char;
+        }
+        let len = std::mem::size_of::<libc::sa_family_t>() + bytes.len() + 1;
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        {
+            addr.sun_len = len as u8;
+        }
+        // SAFETY: plain calls on a descriptor this function owns; `addr` outlives them.
+        unsafe {
+            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+            if fd < 0 {
+                return Err(Error::last_os_error());
+            }
+            let sock = UnixStream::from_raw_fd(fd);
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0
+                || flags < 0
+                || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0
+            {
+                return Err(Error::last_os_error());
+            }
+            let addr_ptr = &addr as *const libc::sockaddr_un as *const libc::sockaddr;
+            loop {
+                if libc::connect(fd, addr_ptr, len as libc::socklen_t) == 0 {
+                    break;
+                }
+                let err = Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    // Linux: the queue is full; try again until the time is up.
+                    Some(libc::EAGAIN) => {
+                        let left = until.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            return Err(ErrorKind::TimedOut.into());
+                        }
+                        std::thread::sleep(left.min(Duration::from_millis(10)));
+                    }
+                    // Elsewhere: wait for the connect to finish, then ask how it went.
+                    Some(libc::EINPROGRESS) => {
+                        let mut pfd = libc::pollfd {
+                            fd,
+                            events: libc::POLLOUT,
+                            revents: 0,
+                        };
+                        let left = until.saturating_duration_since(Instant::now());
+                        let ms = left.as_millis().min(i32::MAX as u128) as libc::c_int;
+                        match libc::poll(&mut pfd, 1, ms) {
+                            0 => return Err(ErrorKind::TimedOut.into()),
+                            n if n < 0 => return Err(Error::last_os_error()),
+                            _ => {}
+                        }
+                        let (mut e, mut l) = (0 as libc::c_int, 4 as libc::socklen_t);
+                        let rc = libc::getsockopt(
+                            fd,
+                            libc::SOL_SOCKET,
+                            libc::SO_ERROR,
+                            &mut e as *mut libc::c_int as *mut libc::c_void,
+                            &mut l,
+                        );
+                        if rc < 0 {
+                            return Err(Error::last_os_error());
+                        }
+                        if e != 0 {
+                            return Err(Error::from_raw_os_error(e));
+                        }
+                        break;
+                    }
+                    _ => return Err(err),
+                }
+            }
+            sock.set_nonblocking(false)?;
+            Ok(sock)
+        }
+    }
+
     pub fn exchange(info: &InstanceInfo, line: &str, limit: Duration) -> std::io::Result<String> {
-        let conn = UnixStream::connect(&info.endpoint)?;
-        let mut conn = Timed {
-            conn: &conn,
-            until: Instant::now() + limit,
-        };
+        let until = Instant::now() + limit;
+        let conn = connect_within(&info.endpoint, until)?;
+        let mut conn = Timed { conn: &conn, until };
         conn.write_all(line.as_bytes())?;
         match read_line(&mut conn)? {
             Some(reply) => Ok(String::from_utf8_lossy(&reply).into_owned()),
@@ -795,8 +881,11 @@ mod imp {
         }
     }
 
+    /// How long one wake of the channel thread may try to connect.
+    const WAKE_LIMIT: Duration = Duration::from_millis(50);
+
     pub fn wake(endpoint: &str) {
-        let _ = UnixStream::connect(endpoint);
+        let _ = connect_within(endpoint, Instant::now() + WAKE_LIMIT);
     }
 
     pub fn remove(endpoint: &str) {
@@ -1648,5 +1737,110 @@ mod tests {
         assert!(p.channel_error.as_deref().unwrap().contains("not a socket"));
         assert_eq!(std::fs::read(&sock).unwrap(), b"not a socket");
         std::fs::remove_file(&sock).unwrap();
+    }
+
+    /// A listener whose queue of connections is full and that never takes one.
+    #[cfg(unix)]
+    fn full_listener(dir: &Path) -> (std::os::unix::net::UnixListener, String) {
+        use std::os::unix::io::AsRawFd;
+        let path = dir.join("full.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        // SAFETY: the descriptor is open; this only shortens its queue.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let path = path.to_string_lossy().into_owned();
+        let mut queued = Vec::new();
+        loop {
+            match imp::connect_within(&path, Instant::now() + Duration::from_millis(200)) {
+                Ok(c) => queued.push(c),
+                Err(e) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
+                    break;
+                }
+            }
+            assert!(queued.len() < 64, "the queue never filled");
+        }
+        std::mem::forget(queued);
+        (listener, path)
+    }
+
+    /// Runs `f` on its own thread and gives its result, or `None` if it takes longer
+    /// than `limit` (the thread is then left behind).
+    #[cfg(unix)]
+    fn within<T: Send + 'static>(
+        limit: Duration,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<(T, Duration)> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let t = Instant::now();
+            let _ = tx.send((f(), t.elapsed()));
+        });
+        rx.recv_timeout(limit).ok()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_full_connection_queue_does_not_hold_up_a_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_listener, path) = full_listener(tmp.path());
+        let info = InstanceInfo {
+            v: 1,
+            pid: 1,
+            started: 0,
+            exe: String::new(),
+            token: String::new(),
+            endpoint: path,
+            privilege: String::new(),
+        };
+        let (res, took) = within(Duration::from_secs(10), move || {
+            imp::exchange(&info, "{}\n", Duration::from_millis(300)).map_err(|e| e.kind())
+        })
+        .expect("the request waited for the full queue");
+        assert_eq!(res, Err(std::io::ErrorKind::TimedOut));
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_full_connection_queue_does_not_hold_up_a_wake() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_listener, path) = full_listener(tmp.path());
+        let ((), took) = within(Duration::from_secs(10), move || imp::wake(&path))
+            .expect("the wake waited for the full queue");
+        assert!(took < Duration::from_secs(1), "{took:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bounded_connect_reaches_a_listener_and_reports_a_missing_one() {
+        use std::io::{BufRead, Write};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ok.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(&conn).read_line(&mut line).unwrap();
+            (&conn).write_all(line.to_uppercase().as_bytes()).unwrap();
+        });
+        let path = path.to_string_lossy().into_owned();
+        let info = InstanceInfo {
+            v: 1,
+            pid: 1,
+            started: 0,
+            exe: String::new(),
+            token: String::new(),
+            endpoint: path.clone(),
+            privilege: String::new(),
+        };
+        let reply = imp::exchange(&info, "hello\n", Duration::from_secs(5)).unwrap();
+        assert_eq!(reply.trim_end(), "HELLO");
+        server.join().unwrap();
+        let gone = tmp.path().join("none.sock").to_string_lossy().into_owned();
+        let err = imp::connect_within(&gone, Instant::now() + Duration::from_secs(1)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        let long = "x".repeat(4096);
+        let err = imp::connect_within(&long, Instant::now() + Duration::from_secs(1)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }
