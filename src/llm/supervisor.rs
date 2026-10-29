@@ -776,10 +776,37 @@ struct Running {
     health_fails: u32,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum CheckFail {
     /// No answer yet, but the server is working.
     StillPreparing,
     Failed(String),
+}
+
+/// What the request of the check after an update came back with.
+#[derive(Debug)]
+enum CheckAnswer {
+    Answered,
+    /// The HTTP client gave up waiting.
+    TimedOut(String),
+    Failed(String),
+}
+
+/// How long the request of the check after an update may take: clearly longer than
+/// `first_check_limit`, so the check's own clock (signs of work, then "still
+/// preparing") decides, not the HTTP client giving up first.
+fn check_request_timeout(cfg: &SupervisorConfig) -> Duration {
+    cfg.first_check_limit.saturating_mul(4)
+}
+
+/// Judges an answer to the check. `working`: the server showed a sign of work within
+/// `check_timeout`. A client timeout while it works means it is slow, not broken.
+fn judge_answer(answer: CheckAnswer, working: bool) -> Result<(), CheckFail> {
+    match answer {
+        CheckAnswer::Answered => Ok(()),
+        CheckAnswer::TimedOut(_) if working => Err(CheckFail::StillPreparing),
+        CheckAnswer::TimedOut(why) | CheckAnswer::Failed(why) => Err(CheckFail::Failed(why)),
+    }
 }
 
 enum StartFail {
@@ -1122,7 +1149,7 @@ impl Worker {
             .log(&format!("[app] checking {} after the update", feature.id()));
         let port = r.port;
         let mut cfg = self.cfg().clone();
-        cfg.request_timeout = cfg.first_check_limit;
+        cfg.request_timeout = check_request_timeout(&cfg);
         let client =
             OpenAiCompatClient::new(target(r.role, r.port, r.key.clone(), r.caps.clone(), &cfg));
         let probe = ChatRequest {
@@ -1134,7 +1161,11 @@ impl Worker {
         // On its own thread, so closing the app or "unload now" does not wait for it.
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(client.chat(&probe).map_err(|e| e.to_string()));
+            let _ = tx.send(match client.chat(&probe) {
+                Ok(_) => CheckAnswer::Answered,
+                Err(AiError::Timeout(why)) => CheckAnswer::TimedOut(why),
+                Err(e) => CheckAnswer::Failed(e.to_string()),
+            });
         });
         let answer = self.wait_for_check(&rx, port);
         let why = match answer {
@@ -1201,7 +1232,7 @@ impl Worker {
     /// `first_check_limit` it is "still preparing". `None` when cancelled.
     fn wait_for_check(
         &mut self,
-        rx: &mpsc::Receiver<Result<String, String>>,
+        rx: &mpsc::Receiver<CheckAnswer>,
         port: u16,
     ) -> Option<Result<(), CheckFail>> {
         let started = Instant::now();
@@ -1215,8 +1246,13 @@ impl Worker {
                 return None;
             }
             match rx.recv_timeout(self.cfg().poll) {
-                Ok(Ok(_)) => return Some(Ok(())),
-                Ok(Err(why)) => return Some(Err(CheckFail::Failed(why))),
+                Ok(answer) => {
+                    if self.shared.lock().log_seq != log_seen {
+                        last_sign = Instant::now();
+                    }
+                    let working = last_sign.elapsed() < self.cfg().check_timeout;
+                    return Some(judge_answer(answer, working));
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Some(Err(CheckFail::Failed(
@@ -1649,6 +1685,27 @@ pub fn shutdown_all() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_check_request_outlasts_the_first_check_limit() {
+        let cfg = SupervisorConfig::new(crate::llm::store::Layout::new("/x".into()));
+        assert!(check_request_timeout(&cfg) >= cfg.first_check_limit * 4);
+    }
+
+    #[test]
+    fn a_check_timing_out_while_the_server_works_is_still_preparing() {
+        let late = || CheckAnswer::TimedOut("timed out reading response".into());
+        assert_eq!(judge_answer(late(), true), Err(CheckFail::StillPreparing));
+        assert_eq!(
+            judge_answer(late(), false),
+            Err(CheckFail::Failed("timed out reading response".into()))
+        );
+        assert_eq!(
+            judge_answer(CheckAnswer::Failed("500".into()), true),
+            Err(CheckFail::Failed("500".into()))
+        );
+        assert_eq!(judge_answer(CheckAnswer::Answered, false), Ok(()));
+    }
+
     use super::*;
     use crate::llm::store::BlobRef;
 
