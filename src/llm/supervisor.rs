@@ -79,6 +79,10 @@ pub struct SupervisorConfig {
     pub request_timeout: Duration,
     /// Time between `SIGTERM` and `SIGKILL` on Unix.
     pub grace: Duration,
+    /// Called on the supervisor thread after an idle stop was decided, before the server
+    /// is ended. Only tests set it, to hold that moment open.
+    #[doc(hidden)]
+    pub idle_stop_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl SupervisorConfig {
@@ -105,6 +109,7 @@ impl SupervisorConfig {
             max_failures: 3,
             request_timeout: Duration::from_secs(120),
             grace: Duration::from_secs(3),
+            idle_stop_hook: None,
         }
     }
 }
@@ -1068,9 +1073,15 @@ impl Worker {
         let (suspect, idle) = {
             let mut g = self.shared.lock();
             let idle = g.in_flight == 0 && g.last_used.elapsed() >= self.shared.cfg.stop_idle;
+            if idle {
+                // Decided under the same lock that hands out endpoints: from here on no
+                // request gets this server, so none can be cut off by the stop below.
+                g.ready = None;
+                g.swapping = true;
+            }
             (std::mem::take(&mut g.suspect), idle)
         };
-        if suspect || r.last_health.elapsed() >= self.shared.cfg.health_every {
+        if !idle && (suspect || r.last_health.elapsed() >= self.shared.cfg.health_every) {
             r.last_health = Instant::now();
             // Any HTTP answer counts as alive: a busy server may answer 503.
             if health(r.port).is_some() {
@@ -1084,6 +1095,9 @@ impl Worker {
         }
         if idle {
             let role = r.role;
+            if let Some(hook) = &self.shared.cfg.idle_stop_hook {
+                hook();
+            }
             self.shared.log(&format!(
                 "[app] unloading the {} server after idle time",
                 role.alias()

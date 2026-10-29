@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -611,6 +611,36 @@ fn an_idle_server_is_ended_and_the_lock_given_back() {
     RuntimeLock::try_acquire(&w.layout).unwrap();
     // The next request starts it again.
     assert!(sup.endpoint(Role::Script).is_ok());
+    assert_eq!(seen.count(), 2);
+}
+
+/// A request that comes after an idle stop was decided, but before the server is ended,
+/// waits for a new server instead of getting the one about to go.
+#[test]
+fn a_request_during_an_idle_stop_gets_a_working_server() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let decided = Arc::new(AtomicBool::new(false));
+    let mut cfg = config(&w.layout, &["ok"], &seen);
+    cfg.stop_idle = Duration::from_millis(300);
+    let d = decided.clone();
+    cfg.idle_stop_hook = Some(Arc::new(move || {
+        if !d.swap(true, Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }));
+    let sup = RuntimeSupervisor::new(cfg);
+    drop(sup.endpoint(Role::Script).unwrap());
+    let first = pid_of(&sup);
+    assert!(eventually(10, || decided.load(Ordering::SeqCst)));
+    let ep = sup.endpoint(Role::Script).unwrap();
+    // Past the stop of the first server.
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(gone(first));
+    let pid = pid_of(&sup);
+    assert_ne!(pid, first);
+    assert_eq!(ask(&ep).unwrap(), format!("OK from script pid {}", pid));
     assert_eq!(seen.count(), 2);
 }
 
