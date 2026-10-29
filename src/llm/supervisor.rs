@@ -897,10 +897,20 @@ enum CheckAnswer {
 
 /// The check's request, which the supervisor thread can end: llama-server then drops
 /// the task, so its one slot (`--parallel 1`) is free for the user's requests.
+/// It also records when the request was sent, so only signs of work after that count.
 #[derive(Default)]
-struct CheckConn(Mutex<(bool, Option<std::net::TcpStream>)>);
+struct CheckConn(Mutex<(bool, Option<std::net::TcpStream>, Option<Instant>)>);
 
 impl CheckConn {
+    fn mark_sent(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).2 = Some(Instant::now());
+    }
+
+    /// When the whole request was written to the server.
+    fn sent_at(&self) -> Option<Instant> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).2
+    }
+
     /// Keeps a handle on `conn` to end it later; `false` if already ended.
     fn keep(&self, conn: &std::net::TcpStream) -> bool {
         let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -957,6 +967,7 @@ fn check_request(
     let mut reply = Vec::new();
     let sent = stream
         .write_all(request.as_bytes())
+        .map(|()| conn.mark_sent())
         .and_then(|()| stream.read_to_end(&mut reply));
     match sent {
         Ok(_) => {}
@@ -1413,7 +1424,7 @@ impl Worker {
         std::thread::spawn(move || {
             let _ = tx.send(check_request(port, &key, &model, timeout, &c));
         });
-        let answer = self.wait_for_check(&rx, port);
+        let answer = self.wait_for_check(&rx, port, &conn);
         // Not answered (still preparing, cancelled, or failed): end the request, so it
         // does not hold the server's one slot.
         conn.end();
@@ -1477,14 +1488,17 @@ impl Worker {
 
     /// Waits for the answer to the check after an update; its request gives up after
     /// `check_timeout`. With no answer by then the server is "still preparing" if it
-    /// showed signs of work in that time (it answered `/health`, or wrote output), else
-    /// stuck. `None` when cancelled.
+    /// showed signs of work in the last half of that time (it answered a `/health` asked
+    /// after the request was sent, or wrote output after it), else stuck. A server that
+    /// froze on the request may still have answered just before or around it, so those
+    /// answers do not count. `None` when cancelled.
     fn wait_for_check(
         &mut self,
         rx: &mpsc::Receiver<CheckAnswer>,
         port: u16,
+        conn: &CheckConn,
     ) -> Option<Result<(), CheckFail>> {
-        let mut last_sign = Instant::now();
+        let mut last_sign: Option<Instant> = None;
         let mut log_seen = self.shared.lock().log_seq;
         let mut asked_health = Instant::now();
         // A health request runs on its own thread, so a stuck server cannot hold this up.
@@ -1495,7 +1509,10 @@ impl Worker {
             }
             match rx.recv_timeout(self.cfg().poll) {
                 Ok(answer) => {
-                    let working = last_sign.elapsed() < self.cfg().check_timeout;
+                    // Recent signs only: a server that froze on the request may still
+                    // have answered `/health` around the time it got it.
+                    let recent = self.cfg().check_timeout / 2;
+                    let working = last_sign.is_some_and(|t| t.elapsed() < recent);
                     return Some(judge_answer(answer, working));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -1505,15 +1522,20 @@ impl Worker {
                     )))
                 }
             }
+            let sent = conn.sent_at();
             let seq = self.shared.lock().log_seq;
             if seq != log_seen {
                 log_seen = seq;
-                last_sign = Instant::now();
+                if sent.is_some() {
+                    last_sign = Some(Instant::now());
+                }
             }
             if let Some(h) = &health_answer {
                 match h.try_recv() {
                     Ok(true) => {
-                        last_sign = Instant::now();
+                        if sent.is_some_and(|at| asked_health >= at) {
+                            last_sign = Some(Instant::now());
+                        }
                         health_answer = None;
                     }
                     Ok(false) | Err(mpsc::TryRecvError::Disconnected) => health_answer = None,
