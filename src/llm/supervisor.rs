@@ -898,7 +898,7 @@ fn check_request(
 /// What the server's HTTP reply to the check says: answered only with status 200 and
 /// a chat message.
 fn reply_to_check(reply: &str, key: &str) -> CheckAnswer {
-    let (head, text) = reply.split_once("\r\n\r\n").unwrap_or((&reply, ""));
+    let (head, text) = reply.split_once("\r\n\r\n").unwrap_or((reply, ""));
     let status = head.split_whitespace().nth(1).unwrap_or("");
     let answered = serde_json::from_str::<serde_json::Value>(text)
         .is_ok_and(|v| v["choices"][0]["message"].is_object());
