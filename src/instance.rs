@@ -420,13 +420,8 @@ impl Drop for Primary {
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
+    // tempfile creates its files 0600 on Unix.
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tmp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|e| e.error)?;
@@ -466,7 +461,7 @@ mod imp {
 
     /// A folder only this user can use: created 0700 when missing; refused when it is
     /// a link or someone else's, and made 0700 when looser.
-    fn private_dir(dir: &Path) -> Result<(), String> {
+    pub(super) fn private_dir(dir: &Path) -> Result<(), String> {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
         let meta = std::fs::symlink_metadata(dir)
@@ -1073,6 +1068,43 @@ mod tests {
                 args: vec![]
             })
         );
+    }
+
+    #[test]
+    fn a_main_process_rewriting_its_file_is_waited_for() {
+        // Layout `b` is locked by "someone" whose instance.json first carries a stale
+        // token, then the right one: the launch keeps trying instead of giving up.
+        let (_ta, a) = layout();
+        let (_tb, b) = layout();
+        let p = primary(&a);
+        let _held = lock_only(&b).unwrap().unwrap();
+        let mut stale = info(&a);
+        stale.token = "stale".into();
+        std::fs::write(b.instance_info_file(), serde_json::to_vec(&stale).unwrap()).unwrap();
+        let (from, to) = (a.instance_info_file(), b.instance_info_file());
+        let fix = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            std::fs::copy(from, to).unwrap();
+        });
+        assert!(matches!(start(Some(&b), &open(abs())), Start::Forwarded));
+        assert_eq!(p.recv_timeout(Duration::from_secs(2)), Some(open(abs())));
+        fix.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_loose_socket_folder_is_made_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("run");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        imp::private_dir(&dir).unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(imp::private_dir(&link).is_err(), "a link is refused");
     }
 
     #[cfg(unix)]
