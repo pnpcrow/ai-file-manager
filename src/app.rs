@@ -112,7 +112,11 @@ pub struct AiCommanderApp {
 
 impl AiCommanderApp {
     pub fn new(initial_dir: PathBuf) -> Self {
-        let config = AppConfig::load();
+        Self::with_config(initial_dir, AppConfig::load())
+    }
+
+    /// The app on `config` (tests pass one that was not read from the user's files).
+    pub fn with_config(initial_dir: PathBuf, config: AppConfig) -> Self {
         let status_text = match config.save_blocked_reason() {
             Some(reason) if config.language == Language::Korean => format!(
                 "⚠ 설정 파일을 읽지 못했고 백업도 만들지 못해, 원본을 지키려고 이번 실행에서는 설정을 저장하지 않습니다. ({})",
@@ -678,7 +682,12 @@ impl AiCommanderApp {
         }
     }
 
-    fn render_top_menu_and_toolbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, win_idx: usize) {
+    fn render_top_menu_and_toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        win_idx: usize,
+    ) {
         let i18n = I18n::new(self.config.language);
         let is_ko = self.config.language == Language::Korean;
         let show_hidden = self.config.layout.show_hidden_files;
@@ -2813,19 +2822,7 @@ impl AiCommanderApp {
     /// running; closing the last window ends the app.
     fn close_root(&mut self, ctx: &egui::Context) {
         use crate::tabs_windows::Closed;
-        let others = self.window_mgr.windows.iter().skip(1).any(|w| w.open);
-        if !others {
-            // The last window: from here other launches are told the app is closing
-            // (they wait and then start on their own). Windows asked for just before
-            // still open, and the closing window hands over to them.
-            if let Some(p) = &self.instance {
-                let left = p.begin_closing();
-                if !left.is_empty() {
-                    p.cancel_closing();
-                    self.open_asked(left);
-                }
-            }
-        }
+        self.before_closing_root();
         if let Closed::RootHandedOver { new_root } = self.window_mgr.close_window(0) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             let (outer, inner) = ctx.input_for(Self::secondary_viewport(new_root), |i| {
@@ -2841,6 +2838,41 @@ impl AiCommanderApp {
                 self.window_mgr.windows[0].title.clone(),
             ));
             self.last_active = 0;
+        }
+    }
+
+    /// Before the main window closes: when it is the last one, from here other launches
+    /// are told the app is closing (they wait and then start on their own). Windows
+    /// asked for just before still open, and the closing window hands over to them.
+    fn before_closing_root(&mut self) {
+        let others = self.window_mgr.windows.iter().skip(1).any(|w| w.open);
+        if others {
+            return;
+        }
+        if let Some(p) = &self.instance {
+            let left = p.begin_closing();
+            if !left.is_empty() {
+                p.cancel_closing();
+                self.open_asked(left);
+            }
+        }
+    }
+
+    /// The app ends: other launches are told so, `end_ai` ends the local AI server,
+    /// then the single-instance lock is given back. Windows asked for just before the
+    /// end (accepted, so their launches already exited) go to `relaunch`, which starts
+    /// the app again for them once the lock is free.
+    fn finish_exit(&mut self, end_ai: impl FnOnce(), mut relaunch: impl FnMut(Option<PathBuf>)) {
+        let left = match &self.instance {
+            Some(p) => p.begin_closing(),
+            None => Vec::new(),
+        };
+        end_ai();
+        drop(self.instance.take());
+        for cmd in left {
+            if let crate::instance::Command::OpenWindow { dir, .. } = cmd {
+                relaunch(dir);
+            }
         }
     }
 
@@ -2907,11 +2939,7 @@ impl eframe::App for AiCommanderApp {
     /// Other launches meanwhile hear "closing" and wait for the lock, which is given
     /// back only after the server ended.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Some(p) = &self.instance {
-            p.begin_closing();
-        }
-        crate::llm::supervisor::shutdown_all();
-        drop(self.instance.take());
+        self.finish_exit(crate::llm::supervisor::shutdown_all, relaunch_for);
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -3166,6 +3194,121 @@ impl eframe::App for AiCommanderApp {
 /// to decide, for example after a different key was typed and saved.
 fn legacy_key_prompt_stays_open(open: bool, ai: &crate::config::AiConfig) -> bool {
     open && ai.needs_legacy_key_decision()
+}
+
+/// Starts the app again to open a window on `dir` that was asked for while this one
+/// was ending. The new process becomes the main one, or hands the window to whichever
+/// launch did.
+fn relaunch_for(dir: Option<PathBuf>) {
+    let started = std::env::current_exe().and_then(|exe| {
+        let mut cmd = std::process::Command::new(exe);
+        if let Some(d) = dir {
+            cmd.arg(d);
+        }
+        cmd.spawn()
+    });
+    if let Err(e) = started {
+        eprintln!(
+            "Cannot start the app again for a window asked for at the end: {}",
+            e
+        );
+    }
+}
+
+#[cfg(test)]
+mod instance_tests {
+    use super::AiCommanderApp;
+    use crate::config::AppConfig;
+    use crate::instance::{self, Command, Start};
+    use crate::llm::store::Layout;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    /// The app with the single-instance lock of a fresh data folder, and a request
+    /// for a window on `asked` that the channel accepted but the app did not take yet.
+    fn app_with_a_request(asked: &std::path::Path) -> (tempfile::TempDir, Layout, AiCommanderApp) {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = Layout::new(tmp.path().join("data"));
+        let Start::Primary(p) = instance::start(Some(&layout), &Command::Ping) else {
+            panic!("not the main process");
+        };
+        let app = AiCommanderApp::with_config(tmp.path().to_path_buf(), AppConfig::default())
+            .with_instance(Some(p), None);
+        let cmd = Command::OpenWindow {
+            dir: Some(asked.to_path_buf()),
+            args: vec![],
+        };
+        assert!(matches!(
+            instance::start(Some(&layout), &cmd),
+            Start::Forwarded
+        ));
+        (tmp, layout, app)
+    }
+
+    fn shown(app: &AiCommanderApp) -> Vec<PathBuf> {
+        (0..app.window_mgr.windows.len())
+            .filter(|&i| app.window_mgr.windows[i].open)
+            .map(|i| app.active_dir(i))
+            .collect()
+    }
+
+    /// Closing the last window while a launch's window waits to be opened opens it,
+    /// and the app keeps running and taking requests.
+    #[test]
+    fn closing_the_last_window_opens_one_asked_for_just_before() {
+        let asked = tempfile::tempdir().unwrap();
+        let (_tmp, layout, mut app) = app_with_a_request(asked.path());
+        assert_eq!(shown(&app).len(), 1);
+        app.before_closing_root();
+        assert_eq!(shown(&app).len(), 2);
+        assert_eq!(shown(&app)[1], asked.path());
+        // Not closing after all: a later launch is taken at once.
+        let t = Instant::now();
+        let cmd = Command::OpenWindow {
+            dir: None,
+            args: vec![],
+        };
+        assert!(matches!(
+            instance::start(Some(&layout), &cmd),
+            Start::Forwarded
+        ));
+        assert!(t.elapsed() < Duration::from_secs(3));
+    }
+
+    /// While other windows stay open, closing the main one is not the app's end.
+    #[test]
+    fn closing_the_main_window_with_others_open_takes_nothing() {
+        let asked = tempfile::tempdir().unwrap();
+        let (_tmp, _layout, mut app) = app_with_a_request(asked.path());
+        app.open_window(0, None);
+        app.before_closing_root();
+        assert_eq!(shown(&app).len(), 2, "the request waits for the next frame");
+        app.poll_instance();
+        assert_eq!(shown(&app).len(), 3);
+    }
+
+    /// A window asked for while the app ends is not lost: once the AI server ended
+    /// and the lock is free, the app is started again for it.
+    #[test]
+    fn a_window_asked_for_at_the_end_starts_the_app_again() {
+        let asked = tempfile::tempdir().unwrap();
+        let (_tmp, layout, mut app) = app_with_a_request(asked.path());
+        let mut ended_ai = false;
+        let mut relaunched = Vec::new();
+        app.finish_exit(
+            || ended_ai = true,
+            |dir| {
+                assert!(
+                    instance::lock_only(&layout).unwrap().is_some(),
+                    "the lock is given back first"
+                );
+                relaunched.push(dir);
+            },
+        );
+        assert!(ended_ai);
+        assert!(app.instance.is_none());
+        assert_eq!(relaunched, vec![Some(asked.path().to_path_buf())]);
+    }
 }
 
 #[cfg(test)]
