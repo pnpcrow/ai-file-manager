@@ -3299,7 +3299,7 @@ mod instance_tests {
             || ended_ai = true,
             |dir| {
                 assert!(
-                    instance::lock_only(&layout).unwrap().is_some(),
+                    instance::lock_given_back(&layout),
                     "the lock is given back first"
                 );
                 relaunched.push(dir);

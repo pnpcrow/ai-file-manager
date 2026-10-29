@@ -237,6 +237,22 @@ fn start_within(
     }
 }
 
+/// For tests: whether the lock can be taken within a few seconds. Another test's child
+/// process can hold a copy of a lock for a moment, between its fork and its exec.
+#[cfg(test)]
+pub(crate) fn lock_given_back(layout: &Layout) -> bool {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        if lock_only(layout).unwrap().is_some() {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Takes only the instance lock (tests use it to play a main process that never
 /// answers).
 #[doc(hidden)]
@@ -1538,18 +1554,24 @@ mod tests {
         let p = primary(&layout);
         p.begin_closing();
         let t = Instant::now();
+        // The first answer must come within `wait`: leave room for a busy machine.
         let r = start_within(
             Some(&layout),
             &open(abs()),
-            Duration::from_millis(100),
-            Duration::from_millis(600),
+            Duration::from_millis(1500),
+            Duration::from_millis(2000),
         );
         assert!(
             matches!(r, Start::Refused(Refusal::StillClosing { pid: Some(pid) }) if pid == std::process::id()),
-            "not reported"
+            "not reported: {}",
+            match &r {
+                Start::Refused(why) => format!("{why:?}"),
+                Start::Unlocked(why) => why.clone(),
+                _ => "taken".into(),
+            }
         );
         assert!(
-            t.elapsed() >= Duration::from_millis(600),
+            t.elapsed() >= Duration::from_millis(2000),
             "{:?}",
             t.elapsed()
         );
@@ -1613,7 +1635,7 @@ mod tests {
         };
         assert!(lock_only(&layout).unwrap().is_none(), "the lock is held");
         drop(primary);
-        assert!(lock_only(&layout).unwrap().is_some());
+        assert!(lock_given_back(&layout));
     }
 
     /// A lock file this user cannot open at all says nobody holds it, so the app starts
