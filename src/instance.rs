@@ -31,7 +31,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::llm::lock::try_lock_path;
+use crate::llm::lock::{try_lock_path, try_lock_path_or_denied};
 use crate::llm::store::Layout;
 
 /// The protocol version spoken here.
@@ -210,8 +210,11 @@ fn start_within(
     let mut closing_since: Option<Instant> = None;
     let mut pid = None;
     loop {
-        match try_lock_path(&layout.instance_lock_file()) {
-            Err(e) => return Start::Unlocked(e),
+        match try_lock_path_or_denied(&layout.instance_lock_file()) {
+            // Left by a run with other rights, which may still be running: starting
+            // without the lock could make a second main process.
+            Err(e) if e.denied => return Start::Refused(Refusal::OtherPrivileges),
+            Err(e) => return Start::Unlocked(e.text),
             Ok(Some(lock)) => return Start::Primary(Primary::open(layout, lock)),
             Ok(None) => {}
         }
@@ -1589,6 +1592,51 @@ mod tests {
             start(Some(&layout), &open(abs())),
             Start::Refused(Refusal::OtherPrivileges)
         ));
+    }
+
+    /// A lock file this user may not open was left by a run with other rights (root,
+    /// or another user sharing the folder): that is said, instead of starting without
+    /// the lock.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_file_that_cannot_be_opened_is_another_users() {
+        use std::os::unix::fs::PermissionsExt;
+        if imp::euid() == 0 {
+            return; // root opens it anyway
+        }
+        let (_tmp, layout) = layout();
+        let f = layout.instance_lock_file();
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, b"").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let t = Instant::now();
+        assert!(matches!(
+            start(Some(&layout), &open(abs())),
+            Start::Refused(Refusal::OtherPrivileges)
+        ));
+        assert!(t.elapsed() < Duration::from_secs(1));
+    }
+
+    /// A lock file that cannot be made at all is not someone else's: the app starts
+    /// without the lock (emergency mode).
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_file_that_cannot_be_made_starts_without_the_lock() {
+        use std::os::unix::fs::PermissionsExt;
+        if imp::euid() == 0 {
+            return;
+        }
+        let (_tmp, layout) = layout();
+        let f = layout.instance_lock_file();
+        let dir = f.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let started = start(Some(&layout), &open(abs()));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        match started {
+            Start::Unlocked(why) => assert!(why.contains("Cannot open"), "{why}"),
+            _ => panic!("expected to start without the lock"),
+        }
     }
 
     #[cfg(unix)]

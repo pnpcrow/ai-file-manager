@@ -235,8 +235,27 @@ fn lock_file(path: &Path, busy: &str) -> Result<File, String> {
 /// close-on-exec (Unix) and not inheritable (Windows), so child processes never hold
 /// the lock.
 pub(crate) fn try_lock_path(path: &Path) -> Result<Option<File>, String> {
+    try_lock_path_or_denied(path).map_err(|e| e.text)
+}
+
+/// Why [`try_lock_path_or_denied`] could not lock.
+#[derive(Debug)]
+pub(crate) struct LockFailed {
+    pub text: String,
+    /// The file is there but this process may not open it: it belongs to another user
+    /// or was made with other rights (an elevated run on Windows).
+    pub denied: bool,
+}
+
+/// [`try_lock_path`], telling apart a lock file this process is not allowed to open.
+pub(crate) fn try_lock_path_or_denied(path: &Path) -> Result<Option<File>, LockFailed> {
+    let other = |text: String| LockFailed {
+        text,
+        denied: false,
+    };
     if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
+        fs::create_dir_all(dir)
+            .map_err(|e| other(format!("Cannot create {}: {}", dir.display(), e)))?;
     }
     let file = OpenOptions::new()
         .read(true)
@@ -244,11 +263,15 @@ pub(crate) fn try_lock_path(path: &Path) -> Result<Option<File>, String> {
         .create(true)
         .truncate(false)
         .open(path)
-        .map_err(|e| format!("Cannot open {}: {}", path.display(), e))?;
+        .map_err(|e| LockFailed {
+            text: format!("Cannot open {}: {}", path.display(), e),
+            denied: e.kind() == std::io::ErrorKind::PermissionDenied
+                && fs::symlink_metadata(path).is_ok(),
+        })?;
     match imp::try_lock(&file) {
         Ok(true) => Ok(Some(file)),
         Ok(false) => Ok(None),
-        Err(e) => Err(format!("Cannot lock {}: {}", path.display(), e)),
+        Err(e) => Err(other(format!("Cannot lock {}: {}", path.display(), e))),
     }
 }
 
