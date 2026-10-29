@@ -3,7 +3,7 @@
 //! `AIFM_FAKE_ARGS` and the behaviour in `AIFM_FAKE_MODE`:
 //!
 //! - `ok`: answers at once.
-//! - `slow:<ms>`: `/health` says 503 (loading) for that long.
+//! - `slow:<ms>`: every request gets b11945's 503 "Loading model" for that long.
 //! - `hang`: never gets ready.
 //! - `taken`: prints llama.cpp's bind error and exits 1. (The mode is echoed in the
 //!   output, so its name must not contain "bind".)
@@ -41,6 +41,11 @@ fn hold(stream: TcpStream) {
         std::thread::sleep(Duration::from_secs(3600));
     });
 }
+
+/// What llama-server b11945 answers (status 503) to every request while the model
+/// loads, `/health` included (measured on Linux x64, Oct 2026).
+pub const LOADING_BODY: &str =
+    r#"{"error":{"message":"Loading model","type":"unavailable_error","code":503}}"#;
 
 pub const ARGS_ENV: &str = "AIFM_FAKE_ARGS";
 pub const MODE_ENV: &str = "AIFM_FAKE_MODE";
@@ -168,8 +173,8 @@ fn handle(stream: TcpStream, mode: &str, key: &str, alias: &str, ready: bool) {
     }
     let (status, text) = match (method.as_str(), path.as_str()) {
         ("GET", "/health") if ready => (200, r#"{"status":"ok"}"#.to_string()),
-        ("GET", "/health") => (503, r#"{"error":{"message":"Loading model"}}"#.to_string()),
-        _ if !ready => (503, "{}".to_string()),
+        // llama-server b11945 answers every request like this while the model loads.
+        _ if !ready => (503, LOADING_BODY.to_string()),
         _ if !authed => (
             401,
             r#"{"error":{"message":"Invalid API Key"}}"#.to_string(),

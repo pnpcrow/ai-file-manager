@@ -2159,3 +2159,125 @@ fn a_check_answered_with_an_error_fails() {
     assert!(log.contains("HTTP 500"), "{log}");
     sup.shutdown();
 }
+
+/// One answer seen while a server loads: the path, the HTTP status and the body.
+type Answer = (&'static str, u16, String);
+
+fn get(port: u16, path: &'static str, key: &str) -> Option<Answer> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(2))
+        .build();
+    let url = format!("http://127.0.0.1:{}{}", port, path);
+    let reply = match agent
+        .get(&url)
+        .set("Authorization", &format!("Bearer {}", key))
+        .call()
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(_, r)) => r,
+        Err(_) => return None,
+    };
+    let status = reply.status();
+    Some((path, status, reply.into_string().unwrap_or_default()))
+}
+
+/// Polls `/health` and `/v1/models` on `port` until `/health` says 200 (or `limit`
+/// passes) and returns the different answers in the order first seen.
+fn loading_answers(port: u16, key: &str, limit: Duration) -> Vec<Answer> {
+    let until = Instant::now() + limit;
+    let mut seen: Vec<Answer> = Vec::new();
+    while Instant::now() < until {
+        let answers = [get(port, "/health", key), get(port, "/v1/models", key)];
+        let mut ready = false;
+        for a in answers.into_iter().flatten() {
+            ready |= a.0 == "/health" && a.1 == 200;
+            if !seen.contains(&a) {
+                seen.push(a);
+            }
+        }
+        if ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    seen
+}
+
+/// What llama-server b11945 does while it loads the model, which the readiness wait
+/// relies on: `/health` (no slot, no key) and `/v1/models` both say 503 "Loading
+/// model", and then `/health` says 200 `{"status":"ok"}`.
+fn assert_loads_like_b11945(seen: &[Answer]) {
+    let loading = |path| (path, 503, fake::LOADING_BODY.to_string());
+    let ok = ("/health", 200, r#"{"status":"ok"}"#.to_string());
+    let at = |a: &Answer| seen.iter().position(|s| s == a);
+    let ready = at(&ok).unwrap_or_else(|| panic!("never ready: {:?}", seen));
+    for path in ["/health", "/v1/models"] {
+        let i = at(&loading(path)).unwrap_or_else(|| panic!("{} not 503: {:?}", path, seen));
+        assert!(i < ready, "{:?}", seen);
+    }
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// The fake server loads the way the pinned llama-server does (see the test below,
+/// run by hand against the real one).
+#[test]
+fn the_fake_server_loads_like_b11945() {
+    let port = free_port();
+    let args = [
+        "--port".to_string(),
+        port.to_string(),
+        "--alias".into(),
+        "x".into(),
+    ];
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["fake_server", "--exact", "--nocapture", "--test-threads=1"])
+        .env(fake::ARGS_ENV, serde_json::to_string(&args).unwrap())
+        .env(fake::MODE_ENV, "slow:1000")
+        .env("LLAMA_API_KEY", "k")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let seen = loading_answers(port, "k", Duration::from_secs(20));
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_loads_like_b11945(&seen);
+}
+
+/// Pins the real llama-server b11945 to that behaviour. Not run by default: it needs
+/// the server and a model, `AIFM_REAL_LLAMA_SERVER=<path to llama-server>` and
+/// `AIFM_REAL_LLAMA_MODEL=<path to a .gguf>`, then
+/// `cargo test --test runtime_process -- --ignored real_llama_server`.
+#[test]
+#[ignore = "needs a real llama-server and model"]
+fn the_real_llama_server_loads_like_b11945() {
+    let exe = PathBuf::from(std::env::var("AIFM_REAL_LLAMA_SERVER").unwrap());
+    let model = std::env::var("AIFM_REAL_LLAMA_MODEL").unwrap();
+    let port = free_port();
+    let mut child = Command::new(&exe)
+        .args([
+            "-m",
+            &model,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+        ])
+        .env("LLAMA_API_KEY", "k")
+        .env("LD_LIBRARY_PATH", exe.parent().unwrap())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let seen = loading_answers(port, "k", Duration::from_secs(300));
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_loads_like_b11945(&seen);
+}
