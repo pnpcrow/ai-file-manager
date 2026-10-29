@@ -1465,15 +1465,15 @@ impl Worker {
         false
     }
 
-    /// Waits at most `check_timeout` for the answer to the check after an update. With no
-    /// answer by then the server is "still preparing" if it showed signs of work in that
-    /// time (it answered `/health`, or wrote output), else stuck. `None` when cancelled.
+    /// Waits for the answer to the check after an update; its request gives up after
+    /// `check_timeout`. With no answer by then the server is "still preparing" if it
+    /// showed signs of work in that time (it answered `/health`, or wrote output), else
+    /// stuck. `None` when cancelled.
     fn wait_for_check(
         &mut self,
         rx: &mpsc::Receiver<CheckAnswer>,
         port: u16,
     ) -> Option<Result<(), CheckFail>> {
-        let started = Instant::now();
         let mut last_sign = Instant::now();
         let mut log_seen = self.shared.lock().log_seq;
         let mut asked_health = Instant::now();
@@ -1517,16 +1517,6 @@ impl Worker {
                     let _ = tx.send(health(port).is_some());
                 });
                 health_answer = Some(h);
-            }
-            if started.elapsed() >= self.cfg().check_timeout {
-                let working = last_sign.elapsed() < self.cfg().check_timeout;
-                return Some(judge_answer(
-                    CheckAnswer::TimedOut(format!(
-                        "no answer within {} s",
-                        self.cfg().check_timeout.as_secs_f32()
-                    )),
-                    working,
-                ));
             }
         }
     }
