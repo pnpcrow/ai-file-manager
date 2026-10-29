@@ -17,6 +17,9 @@
 //! - `dieonmodels`: answers `/health`, then exits when asked for `/v1/models`.
 //! - `badchat`: chat requests fail with 500.
 //! - `slowchat:<ms>`: chat requests answer after that long.
+//!
+//! With `AIFM_FAKE_HEALTH_LOG` set, every `/health` request appends a line to that
+//! file before it is answered.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -24,6 +27,7 @@ use std::time::{Duration, Instant};
 
 pub const ARGS_ENV: &str = "AIFM_FAKE_ARGS";
 pub const MODE_ENV: &str = "AIFM_FAKE_MODE";
+pub const HEALTH_LOG_ENV: &str = "AIFM_FAKE_HEALTH_LOG";
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     let i = args.iter().position(|a| a == name)?;
@@ -131,6 +135,16 @@ fn handle(stream: TcpStream, mode: &str, key: &str, alias: &str, ready: bool) {
     let mut body = vec![0u8; len];
     let _ = reader.read_exact(&mut body);
     let authed = auth == format!("Bearer {}", key);
+    if path == "/health" {
+        if let Ok(log) = std::env::var(HEALTH_LOG_ENV) {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+                .unwrap();
+            f.write_all(b"health\n").unwrap();
+        }
+    }
     let (status, text) = match (method.as_str(), path.as_str()) {
         ("GET", "/health") if ready => (200, r#"{"status":"ok"}"#.to_string()),
         ("GET", "/health") => (503, r#"{"error":{"message":"Loading model"}}"#.to_string()),

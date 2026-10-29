@@ -686,6 +686,45 @@ fn an_idle_server_is_ended_and_the_lock_given_back() {
     assert_eq!(seen.count(), 2);
 }
 
+/// The tick that ends an idle server does not ask it for `/health` first: a failed
+/// answer would count as a crash and restart a server nobody uses.
+#[test]
+fn an_idle_stop_does_not_check_health_first() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["ok"], &seen);
+    let log = w.layout.root.join("health.log");
+    let inner = cfg.launcher.clone();
+    let l = log.clone();
+    cfg.launcher = Arc::new(move |launch, args| {
+        let mut cmd = inner(launch, args);
+        cmd.env(fake::HEALTH_LOG_ENV, &l);
+        cmd
+    });
+    cfg.health_every = Duration::ZERO;
+    cfg.stop_idle = Duration::from_millis(300);
+    let count = {
+        let l = log.clone();
+        move || fs::read_to_string(&l).map_or(0, |t| t.lines().count())
+    };
+    let at_tick = Arc::new(AtomicUsize::new(0));
+    let checked_on_stop = Arc::new(AtomicBool::new(false));
+    let (t, c) = (at_tick.clone(), checked_on_stop.clone());
+    let n = count.clone();
+    cfg.test_hook = Some(Arc::new(move |at| match at {
+        Hook::Tick => t.store(n(), Ordering::SeqCst),
+        Hook::IdleStop => c.store(n() != t.load(Ordering::SeqCst), Ordering::SeqCst),
+        _ => {}
+    }));
+    let sup = RuntimeSupervisor::new(cfg);
+    drop(sup.endpoint(Role::Script).unwrap());
+    assert!(eventually(5, || sup.status().state == RuntimeState::Stopped));
+    assert!(count() > 0, "health was checked before it was idle");
+    assert!(!checked_on_stop.load(Ordering::SeqCst));
+    assert_eq!(seen.count(), 1);
+}
+
 /// A server that misses one or two health checks is kept; only three in a row replace it.
 #[test]
 fn a_short_health_gap_is_not_a_crash() {
@@ -998,6 +1037,12 @@ fn a_failed_check_that_cannot_roll_back_leaves_the_role_failed() {
         Some(Notice::UpdateCheckFailed(Feature::Script, _))
     ));
     std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(seen.count(), 1);
+    // Asking again does not start the failed version either.
+    assert!(matches!(
+        sup.endpoint(Role::Script),
+        Err(RuntimeError::Failed(Role::Script, _))
+    ));
     assert_eq!(seen.count(), 1);
     assert_eq!(sup.status().pid, None);
     assert_eq!(current_sha(&w.layout), sha(b"lfm3-new"));

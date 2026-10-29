@@ -1338,10 +1338,11 @@ impl Worker {
                 // Decided under the same lock that hands out endpoints: from here on no
                 // request gets this server, so none can be cut off by the stop below.
                 g.ready = None;
-                g.swapping = true;
             }
             (std::mem::take(&mut g.suspect), idle)
         };
+        // Not when it is about to be ended anyway: a failed check would count a crash and
+        // restart a server nobody uses.
         if !idle && (suspect || r.last_health.elapsed() >= self.shared.cfg.health_every) {
             r.last_health = Instant::now();
             // Any HTTP answer counts as alive: a busy server may answer 503.
@@ -1551,5 +1552,32 @@ pub fn shutdown_all() {
     let all: Vec<_> = registry().drain().map(|(_, s)| s).collect();
     for s in all {
         s.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::store::BlobRef;
+
+    fn blob(sha: &str) -> BlobRef {
+        BlobRef {
+            sha256: sha.into(),
+            size: 1,
+            name: format!("{}.gguf", sha),
+        }
+    }
+
+    #[test]
+    fn a_fingerprint_covers_the_runtime_and_the_files_in_any_order() {
+        let set = |runtime: &str, shas: &[&str]| FileSet {
+            blobs: shas.iter().map(|s| blob(s)).collect(),
+            runtime: Some(runtime.into()),
+        };
+        let base = fingerprint(&set("llama-b1", &["a", "b"]));
+        assert_eq!(base, fingerprint(&set("llama-b1", &["b", "a"])));
+        // A new runtime with the same model files is checked again.
+        assert_ne!(base, fingerprint(&set("llama-b2", &["a", "b"])));
+        assert_ne!(base, fingerprint(&set("llama-b1", &["a", "c"])));
     }
 }
