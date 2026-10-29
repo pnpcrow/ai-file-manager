@@ -40,7 +40,13 @@ pub const PROTOCOL: u32 = 1;
 pub const MAX_LINE: usize = 64 * 1024;
 /// How long a second launch keeps trying to reach the main process.
 pub const FORWARD_WAIT: Duration = Duration::from_secs(3);
+/// How long a second launch waits for a main process that answered "closing" to end
+/// and give the lock back; then this launch becomes the main process.
+pub const CLOSING_WAIT: Duration = Duration::from_secs(10);
 const RETRY_EVERY: Duration = Duration::from_millis(100);
+/// How long the main process gives one connection for its request and the answer
+/// (in all; a client cannot stretch it by sending a byte at a time).
+const ANSWER_LIMIT: Duration = Duration::from_secs(2);
 
 /// What a launch asks the main process for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +75,9 @@ pub struct InstanceInfo {
     pub token: String,
     /// The socket path or pipe name.
     pub endpoint: String,
+    /// See [`privilege`]. Empty in files from before it was written.
+    #[serde(default)]
+    pub privilege: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +112,8 @@ pub const BAD_TOKEN: &str = "wrong token";
 pub const BAD_VERSION: &str = "other protocol version";
 pub const TOO_LONG: &str = "request too long";
 pub const NOT_ABSOLUTE: &str = "the folder must be an absolute path";
+/// The main process is ending: try again, then become the main process.
+pub const CLOSING: &str = "busy, closing";
 
 /// The result of [`start`].
 pub enum Start {
@@ -125,6 +136,11 @@ pub enum Refusal {
     OtherVersion { theirs: u32 },
     /// It answered with an error.
     Rejected(String),
+    /// It runs with other rights (elevated or not on Windows, another user on Unix):
+    /// its channel cannot be reached, and a second main process must not start.
+    OtherPrivileges,
+    /// It said it is closing but did not end within [`CLOSING_WAIT`].
+    StillClosing { pid: Option<u32> },
 }
 
 impl Refusal {
@@ -152,19 +168,46 @@ impl Refusal {
             (Refusal::Rejected(why), false) => {
                 format!("The app that is already running refused the request: {}", why)
             }
+            (Refusal::OtherPrivileges, true) => {
+                "이미 실행 중인 앱이 다른 권한(관리자/일반 또는 다른 사용자)으로 실행 중입니다. 그 앱을 쓰거나, 닫은 뒤 다시 실행하세요."
+                    .to_string()
+            }
+            (Refusal::OtherPrivileges, false) => {
+                "The app that is already running has different privileges (administrator or not, or another user). Use that app, or close it and start again."
+                    .to_string()
+            }
+            (Refusal::StillClosing { pid }, true) => format!(
+                "이미 실행 중인 앱이 종료 중인데 끝나지 않습니다{}. 잠시 뒤 다시 실행하세요.",
+                pid.map(|p| format!("(pid {})", p)).unwrap_or_default()
+            ),
+            (Refusal::StillClosing { pid }, false) => format!(
+                "The app that is already running is closing but has not finished{}. Try again in a moment.",
+                pid.map(|p| format!(" (pid {})", p)).unwrap_or_default()
+            ),
         }
     }
 }
 
 /// Decides at start-up whether this process is the main one. If another process holds
 /// the lock, sends it `cmd`, trying again every 100 ms for up to [`FORWARD_WAIT`] (it
-/// may just be starting, or just ending: then this process becomes the main one).
+/// may just be starting). A main process that answers "closing" is waited for up to
+/// [`CLOSING_WAIT`]: once it gives the lock back, this process becomes the main one.
 /// Call it first thing in `main`, before anything writes files.
 pub fn start(layout: Option<&Layout>, cmd: &Command) -> Start {
+    start_within(layout, cmd, FORWARD_WAIT, CLOSING_WAIT)
+}
+
+fn start_within(
+    layout: Option<&Layout>,
+    cmd: &Command,
+    wait: Duration,
+    closing_wait: Duration,
+) -> Start {
     let Some(layout) = layout else {
         return Start::Unlocked("no per-user data folder was found".into());
     };
-    let deadline = Instant::now() + FORWARD_WAIT;
+    let mut deadline = Instant::now() + wait;
+    let mut closing_since: Option<Instant> = None;
     let mut pid = None;
     loop {
         match try_lock_path(&layout.instance_lock_file()) {
@@ -176,9 +219,17 @@ pub fn start(layout: Option<&Layout>, cmd: &Command) -> Start {
             Ok(()) => return Start::Forwarded,
             Err(Attempt::Final(r)) => return Start::Refused(r),
             Err(Attempt::Again(p)) => pid = p.or(pid),
+            Err(Attempt::Closing(p)) => {
+                pid = p.or(pid);
+                let since = *closing_since.get_or_insert_with(Instant::now);
+                deadline = deadline.max(since + closing_wait);
+            }
         }
         if Instant::now() >= deadline {
-            return Start::Refused(Refusal::NotAnswering { pid });
+            return Start::Refused(match closing_since {
+                Some(_) => Refusal::StillClosing { pid },
+                None => Refusal::NotAnswering { pid },
+            });
         }
         std::thread::sleep(RETRY_EVERY);
     }
@@ -195,17 +246,30 @@ enum Attempt {
     /// Not reached this time (the main process may be starting); the pid it wrote, if
     /// read.
     Again(Option<u32>),
+    /// It is closing; the pid it wrote.
+    Closing(Option<u32>),
     Final(Refusal),
 }
 
 fn forward_once(layout: &Layout, cmd: &Command, deadline: Instant) -> Result<(), Attempt> {
-    let text =
-        std::fs::read_to_string(layout.instance_info_file()).map_err(|_| Attempt::Again(None))?;
+    let text = std::fs::read_to_string(layout.instance_info_file()).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            // Written by a main process of another user, or elevated.
+            Attempt::Final(Refusal::OtherPrivileges)
+        } else {
+            Attempt::Again(None)
+        }
+    })?;
     let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| Attempt::Again(None))?;
     let theirs = value.get("v").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
     let pid = value.get("pid").and_then(|v| v.as_u64()).map(|p| p as u32);
     if theirs != PROTOCOL {
         return Err(Attempt::Final(Refusal::OtherVersion { theirs }));
+    }
+    if let Some(p) = value.get("privilege").and_then(|v| v.as_str()) {
+        if p != privilege() {
+            return Err(Attempt::Final(Refusal::OtherPrivileges));
+        }
     }
     let info: InstanceInfo = serde_json::from_value(value).map_err(|_| Attempt::Again(pid))?;
     let line = request_line(&info.token, cmd);
@@ -225,6 +289,8 @@ fn forward_once(layout: &Layout, cmd: &Command, deadline: Instant) -> Result<(),
         Ok(())
     } else if reply.v != PROTOCOL {
         Err(Attempt::Final(Refusal::OtherVersion { theirs: reply.v }))
+    } else if reply.error.as_deref() == Some(CLOSING) {
+        Err(Attempt::Closing(pid))
     } else if reply.error.as_deref() == Some(BAD_TOKEN) {
         // instance.json was being replaced by a new main process.
         Err(Attempt::Again(pid))
@@ -256,7 +322,11 @@ pub fn parse_request(line: &[u8], token: &str) -> Result<Command, Reply> {
     if v.get("v").and_then(|v| v.as_u64()) != Some(PROTOCOL as u64) {
         return Err(Reply::error(BAD_VERSION));
     }
-    if v.get("token").and_then(|t| t.as_str()) != Some(token) {
+    if !v
+        .get("token")
+        .and_then(|t| t.as_str())
+        .is_some_and(|t| same_token(t, token))
+    {
         return Err(Reply::error(BAD_TOKEN));
     }
     let cmd: Command =
@@ -267,6 +337,19 @@ pub fn parse_request(line: &[u8], token: &str) -> Result<Command, Reply> {
         }
     }
     Ok(cmd)
+}
+
+/// Compares tokens in a time that does not depend on where they differ.
+fn same_token(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+/// Who runs this process, as far as reaching its channel goes: the user id on Unix,
+/// whether it runs elevated on Windows (a normal process cannot open the pipe of an
+/// elevated one, and the other way round must not start a second main process).
+pub fn privilege() -> String {
+    imp::privilege()
 }
 
 /// Reads one line of at most [`MAX_LINE`] bytes; `None` when longer or cut off.
@@ -288,6 +371,12 @@ struct Serve {
     token: String,
     tx: mpsc::Sender<Command>,
     waker: Waker,
+    /// Set while the app ends: requests are answered [`CLOSING`], not queued. Queuing
+    /// happens under this lock, so after [`Primary::begin_closing`] none is accepted.
+    closing: Arc<Mutex<bool>>,
+    /// The user id a connection must come from (Unix); `None`: this process's.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    peer_uid: Option<u32>,
 }
 
 impl Serve {
@@ -296,13 +385,31 @@ impl Serve {
         let reply = match read_line(&mut conn) {
             Ok(Some(line)) => match parse_request(&line, &self.token) {
                 Ok(cmd) => {
-                    if !matches!(cmd, Command::Ping) {
-                        let _ = self.tx.send(cmd);
-                        if let Some(wake) = &*self.waker.lock().unwrap_or_else(|e| e.into_inner()) {
-                            wake();
+                    let queued = {
+                        let closing = self.closing.lock().unwrap_or_else(|e| e.into_inner());
+                        if *closing {
+                            None
+                        } else {
+                            let ping = matches!(cmd, Command::Ping);
+                            if !ping {
+                                let _ = self.tx.send(cmd);
+                            }
+                            Some(!ping)
+                        }
+                    };
+                    match queued {
+                        None => Reply::error(CLOSING),
+                        Some(woke) => {
+                            if woke {
+                                if let Some(wake) =
+                                    &*self.waker.lock().unwrap_or_else(|e| e.into_inner())
+                                {
+                                    wake();
+                                }
+                            }
+                            Reply::ok()
                         }
                     }
-                    Reply::ok()
                 }
                 Err(r) => r,
             },
@@ -327,24 +434,38 @@ pub struct Primary {
     endpoint: Option<String>,
     rx: mpsc::Receiver<Command>,
     waker: Waker,
+    closing: Arc<Mutex<bool>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    /// Whether this process wrote `instance.json` (and so removes it).
+    wrote_info: bool,
 }
 
 impl Primary {
     fn open(layout: &Layout, lock: File) -> Primary {
+        Self::open_with(layout, lock, None)
+    }
+
+    fn open_with(layout: &Layout, lock: File, peer_uid: Option<u32>) -> Primary {
         let (tx, rx) = mpsc::channel();
         let waker: Waker = Arc::default();
+        let closing: Arc<Mutex<bool>> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
+        let info_file = layout.instance_info_file();
+        // The lock holder's: a crashed main process's file must not point launches at
+        // its pid while this one has no channel.
+        let _ = std::fs::remove_file(&info_file);
         let mut p = Primary {
             _lock: lock,
-            info_file: layout.instance_info_file(),
+            info_file,
             channel_error: None,
             endpoint: None,
             rx,
             waker: waker.clone(),
+            closing: closing.clone(),
             stop: stop.clone(),
             thread: None,
+            wrote_info: false,
         };
         let token = match random_hex(32) {
             Ok(t) => t,
@@ -357,6 +478,8 @@ impl Primary {
             token: token.clone(),
             tx,
             waker,
+            closing,
+            peer_uid,
         };
         let opened = imp::listen(layout, &token, serve, stop).and_then(|(endpoint, thread)| {
             p.endpoint = Some(endpoint.clone());
@@ -373,9 +496,12 @@ impl Primary {
                     .unwrap_or_default(),
                 token,
                 endpoint,
+                privilege: privilege(),
             };
             write_private(&p.info_file, &serde_json::to_vec(&info).unwrap_or_default())
-                .map_err(|e| format!("Cannot write {}: {}", p.info_file.display(), e))
+                .map_err(|e| format!("Cannot write {}: {}", p.info_file.display(), e))?;
+            p.wrote_info = true;
+            Ok(())
         });
         if let Err(e) = opened {
             p.channel_error = Some(e);
@@ -398,18 +524,51 @@ impl Primary {
     pub fn set_waker(&self, wake: impl Fn() + Send + 'static) {
         *self.waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(wake));
     }
+
+    /// The app is ending: from now on launches are answered [`CLOSING`] (they wait,
+    /// then become the main process once this one gives the lock back). Returns the
+    /// requests accepted before and not yet taken, so none is lost.
+    pub fn begin_closing(&self) -> Vec<Command> {
+        let mut closing = self.closing.lock().unwrap_or_else(|e| e.into_inner());
+        *closing = true;
+        let mut left = Vec::new();
+        while let Ok(cmd) = self.rx.try_recv() {
+            left.push(cmd);
+        }
+        left
+    }
+
+    /// The app goes on after all (it had requests left to open).
+    pub fn cancel_closing(&self) {
+        *self.closing.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    }
 }
 
 impl Drop for Primary {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(endpoint) = &self.endpoint {
-            imp::wake(endpoint);
-        }
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            // The channel thread looks at `stop` only between connections: connect until
+            // it has seen it (one wake could come before it waits again). Bounded, so a
+            // stuck thread cannot hold up the app's end.
+            let until = Instant::now() + ANSWER_LIMIT;
+            loop {
+                if let Some(endpoint) = &self.endpoint {
+                    imp::wake(endpoint);
+                }
+                if t.is_finished() {
+                    let _ = t.join();
+                    break;
+                }
+                if Instant::now() >= until {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
-        let _ = std::fs::remove_file(&self.info_file);
+        if self.wrote_info {
+            let _ = std::fs::remove_file(&self.info_file);
+        }
         if let Some(endpoint) = &self.endpoint {
             imp::remove(endpoint);
         }
@@ -447,14 +606,48 @@ mod imp {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
 
-    /// How long the main process waits for a connection's request. (Windows pipes
-    /// have no read timeout: there a silent client holds only its own thread.)
-    const READ_LIMIT: Duration = Duration::from_secs(2);
+    /// A connection with one time limit for everything read and written on it.
+    pub(super) struct Timed<'a> {
+        pub conn: &'a UnixStream,
+        pub until: Instant,
+    }
+
+    impl Timed<'_> {
+        fn left(&self) -> std::io::Result<Duration> {
+            let left = self.until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            Ok(left)
+        }
+    }
+
+    impl Read for Timed<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.conn.set_read_timeout(Some(self.left()?))?;
+            (&mut &*self.conn).read(buf)
+        }
+    }
+
+    impl Write for Timed<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.conn.set_write_timeout(Some(self.left()?))?;
+            (&mut &*self.conn).write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    pub fn privilege() -> String {
+        format!("uid {}", euid())
+    }
 
     /// Longest socket path used (`sun_path` is 104 bytes on macOS, 108 on Linux).
     const MAX_SOCKET_PATH: usize = 100;
 
-    fn euid() -> u32 {
+    pub(super) fn euid() -> u32 {
         // SAFETY: geteuid has no preconditions.
         unsafe { libc::geteuid() }
     }
@@ -477,19 +670,26 @@ mod imp {
     }
 
     /// Where the socket goes: `$XDG_RUNTIME_DIR/ai-file-manager/` (Linux), else
-    /// `state/instance.sock`, else a private folder in the temp dir when that path is
-    /// too long for a socket.
+    /// `state/ipc/instance.sock`, else a private folder in the temp dir when that path
+    /// is too long for a socket. Only these own folders are made private, never the
+    /// data folder's `state`.
     pub fn socket_path(layout: &Layout) -> Result<PathBuf, String> {
+        let run = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty());
+        socket_path_in(
+            layout,
+            run.filter(|_| cfg!(target_os = "linux")).map(PathBuf::from),
+        )
+    }
+
+    pub(super) fn socket_path_in(layout: &Layout, run: Option<PathBuf>) -> Result<PathBuf, String> {
         let name = format!("instance-{}.sock", folder_tag(layout));
         let mut tried = Vec::new();
-        if cfg!(target_os = "linux") {
-            if let Some(run) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-                let dir = PathBuf::from(run).join("ai-file-manager");
-                tried.push((dir.join(&name), dir));
-            }
+        if let Some(run) = run {
+            let dir = run.join("ai-file-manager");
+            tried.push((dir.join(&name), dir));
         }
-        let state = layout.root.join("state");
-        tried.push((state.join("instance.sock"), state));
+        let ipc = layout.root.join("state").join("ipc");
+        tried.push((ipc.join("instance.sock"), ipc));
         let tmp = std::env::temp_dir().join(format!("ai-file-manager-{}", euid()));
         tried.push((tmp.join(&name), tmp));
         let mut last = String::from("no socket path");
@@ -533,14 +733,15 @@ mod imp {
                         break;
                     }
                     let Ok(conn) = conn else { continue };
-                    if peer_uid(&conn) != Some(euid()) {
+                    if peer_uid(&conn) != Some(serve.peer_uid.unwrap_or_else(euid)) {
                         continue;
                     }
                     let serve = serve.clone();
                     std::thread::spawn(move || {
-                        let _ = conn.set_read_timeout(Some(READ_LIMIT));
-                        let _ = conn.set_write_timeout(Some(READ_LIMIT));
-                        serve.answer(conn);
+                        serve.answer(Timed {
+                            conn: &conn,
+                            until: Instant::now() + ANSWER_LIMIT,
+                        });
                     });
                 }
             })
@@ -576,10 +777,11 @@ mod imp {
     }
 
     pub fn exchange(info: &InstanceInfo, line: &str, limit: Duration) -> std::io::Result<String> {
-        let mut conn = UnixStream::connect(&info.endpoint)?;
-        let limit = limit.max(Duration::from_millis(1));
-        conn.set_read_timeout(Some(limit))?;
-        conn.set_write_timeout(Some(limit))?;
+        let conn = UnixStream::connect(&info.endpoint)?;
+        let mut conn = Timed {
+            conn: &conn,
+            until: Instant::now() + limit,
+        };
         conn.write_all(line.as_bytes())?;
         match read_line(&mut conn)? {
             Some(reply) => Ok(String::from_utf8_lossy(&reply).into_owned()),
@@ -608,8 +810,8 @@ mod imp {
         SDDL_REVISION_1,
     };
     use windows_sys::Win32::Security::{
-        GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-        TOKEN_USER,
+        GetTokenInformation, TokenElevation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+        TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
@@ -619,10 +821,38 @@ mod imp {
         PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::IO::CancelSynchronousIo;
     use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn privilege() -> String {
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: valid out-pointer; the pseudo handle needs no closing.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return String::new();
+        }
+        let mut e = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut len = 0u32;
+        // SAFETY: `e` is a TOKEN_ELEVATION of the given size.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevation,
+                (&mut e as *mut TOKEN_ELEVATION).cast(),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut len,
+            )
+        };
+        // SAFETY: `token` was opened above.
+        unsafe { CloseHandle(token) };
+        match (ok != 0, e.TokenIsElevated != 0) {
+            (false, _) => String::new(),
+            (true, true) => "elevated".into(),
+            (true, false) => "standard".into(),
+        }
     }
 
     /// The current user's SID as text ("S-1-5-21-…").
@@ -739,15 +969,16 @@ mod imp {
 
     pub fn listen(
         layout: &Layout,
-        token: &str,
+        _token: &str,
         serve: Serve,
         stop: Arc<AtomicBool>,
     ) -> Result<(String, JoinHandle<()>), String> {
-        // A new name each run: nobody can take it in advance.
+        // A new name each run: nobody can take it in advance. Its own random part, so
+        // the name gives away nothing of the token.
         let endpoint = format!(
             r"\\.\pipe\ai-file-manager-{}-{}",
             folder_tag(layout),
-            &token[..16]
+            random_hex(8)?
         );
         let name = wide(&endpoint);
         let sd = OnlyMe::new()?;
@@ -781,8 +1012,21 @@ mod imp {
                     break;
                 }
                 let serve = serve.clone();
-                // A client that never writes holds only its own thread.
-                std::thread::spawn(move || serve.answer(conn));
+                let answering = std::thread::spawn(move || serve.answer(conn));
+                // Pipes have no read timeout: a client that never writes is cut off
+                // after ANSWER_LIMIT by cancelling the answering thread's read.
+                std::thread::spawn(move || {
+                    let until = Instant::now() + ANSWER_LIMIT;
+                    while !answering.is_finished() && Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    while !answering.is_finished() {
+                        // SAFETY: the handle of a thread that has not been joined.
+                        unsafe { CancelSynchronousIo(answering.as_raw_handle() as _) };
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    let _ = answering.join();
+                });
             })
             .map_err(|e| format!("Cannot start the channel thread: {}", e))?;
         Ok((endpoint, thread))
@@ -837,6 +1081,10 @@ mod imp {
 
     pub fn exchange(_: &InstanceInfo, _: &str, _: Duration) -> std::io::Result<String> {
         Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    pub fn privilege() -> String {
+        String::new()
     }
 
     pub fn wake(_: &str) {}
@@ -1117,10 +1365,258 @@ mod tests {
         assert_eq!(mode(&layout.instance_info_file()), 0o600);
         let sock = PathBuf::from(info(&layout).endpoint);
         assert_eq!(mode(&sock), 0o600);
-        let dir = sock.parent().unwrap();
-        if dir != layout.root.join("state") {
-            assert_eq!(mode(dir), 0o700);
+        assert_eq!(mode(sock.parent().unwrap()), 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_sockets_own_folder_is_made_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, layout) = layout();
+        let state = layout.root.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sock = imp::socket_path_in(&layout, None).unwrap();
+        assert_eq!(sock, state.join("ipc").join("instance.sock"));
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&state), 0o755, "the data folder's state is left alone");
+        assert_eq!(mode(&state.join("ipc")), 0o700);
+    }
+
+    #[test]
+    fn tokens_are_compared_whole() {
+        assert!(same_token("abcd", "abcd"));
+        assert!(!same_token("abcd", "abce"));
+        assert!(!same_token("abcd", "xbcd"));
+        assert!(!same_token("abcd", "abc"));
+        assert!(!same_token("", "a"));
+        assert!(same_token("", ""));
+    }
+
+    #[test]
+    fn a_closing_main_process_hands_back_what_it_took_and_refuses_the_rest() {
+        let (_tmp, layout) = layout();
+        let p = primary(&layout);
+        let send = || forward_once(&layout, &open(abs()), Instant::now() + FORWARD_WAIT);
+        assert!(send().is_ok());
+        assert_eq!(p.begin_closing(), vec![open(abs())]);
+        assert!(matches!(send(), Err(Attempt::Closing(Some(pid))) if pid == std::process::id()));
+        assert_eq!(p.recv_timeout(Duration::from_millis(200)), None);
+        p.cancel_closing();
+        assert!(send().is_ok());
+        assert_eq!(p.recv_timeout(Duration::from_secs(2)), Some(open(abs())));
+    }
+
+    #[test]
+    fn a_launch_waits_for_a_closing_main_process_and_takes_over_after_it() {
+        let (_tmp, layout) = layout();
+        let p = primary(&layout);
+        p.begin_closing();
+        let (ended_tx, ended_rx) = mpsc::channel();
+        // The old process ends later than the usual wait for an answer.
+        let end = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            drop(p);
+            ended_tx.send(Instant::now()).unwrap();
+        });
+        let r = start_within(
+            Some(&layout),
+            &open(abs()),
+            Duration::from_millis(200),
+            Duration::from_secs(20),
+        );
+        let became = Instant::now();
+        end.join().unwrap();
+        let Start::Primary(p) = r else {
+            panic!("not the main process")
+        };
+        assert_eq!(p.channel_error, None);
+        assert!(ended_rx.recv().unwrap() <= became);
+        assert_eq!(info(&layout).pid, std::process::id());
+    }
+
+    #[test]
+    fn a_main_process_closing_too_long_is_reported() {
+        let (_tmp, layout) = layout();
+        let p = primary(&layout);
+        p.begin_closing();
+        let t = Instant::now();
+        let r = start_within(
+            Some(&layout),
+            &open(abs()),
+            Duration::from_millis(100),
+            Duration::from_millis(600),
+        );
+        assert!(
+            matches!(r, Start::Refused(Refusal::StillClosing { pid: Some(pid) }) if pid == std::process::id()),
+            "not reported"
+        );
+        assert!(
+            t.elapsed() >= Duration::from_millis(600),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(p.recv_timeout(Duration::from_millis(100)), None);
+    }
+
+    #[test]
+    fn a_main_process_with_other_privileges_is_refused_at_once() {
+        let (_ta, a) = layout();
+        let (_tb, b) = layout();
+        let p = primary(&a);
+        let _held = lock_only(&b).unwrap().unwrap();
+        let mut other = info(&a);
+        assert_eq!(other.privilege, privilege());
+        other.privilege = "elevated-or-another-user".into();
+        std::fs::write(b.instance_info_file(), serde_json::to_vec(&other).unwrap()).unwrap();
+        let t = Instant::now();
+        assert!(matches!(
+            start(Some(&b), &open(abs())),
+            Start::Refused(Refusal::OtherPrivileges)
+        ));
+        assert!(t.elapsed() < Duration::from_secs(1));
+        assert_eq!(p.recv_timeout(Duration::from_millis(200)), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_instance_file_is_another_users() {
+        use std::os::unix::fs::PermissionsExt;
+        if imp::euid() == 0 {
+            return; // root reads it anyway
         }
+        let (_tmp, layout) = layout();
+        let _held = lock_only(&layout).unwrap().unwrap();
+        let f = layout.instance_info_file();
+        std::fs::write(&f, b"{}").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(matches!(
+            start(Some(&layout), &open(abs())),
+            Start::Refused(Refusal::OtherPrivileges)
+        ));
+    }
+
+    #[cfg(unix)]
+    fn fake_main(layout: &Layout, reply: &'static str) -> std::thread::JoinHandle<Vec<u8>> {
+        let sock = layout.root.join("fake.sock");
+        std::fs::create_dir_all(&layout.root).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let info = InstanceInfo {
+            v: PROTOCOL,
+            pid: std::process::id(),
+            started: 0,
+            exe: String::new(),
+            token: "t".into(),
+            endpoint: sock.to_string_lossy().into_owned(),
+            privilege: privilege(),
+        };
+        std::fs::write(
+            layout.instance_info_file(),
+            serde_json::to_vec(&info).unwrap(),
+        )
+        .unwrap();
+        std::thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            let line = read_line(&mut c).unwrap().unwrap();
+            c.write_all(reply.as_bytes()).unwrap();
+            line
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reply_in_another_version_is_reported() {
+        let (_tmp, layout) = layout();
+        let _held = lock_only(&layout).unwrap().unwrap();
+        let fake = fake_main(&layout, "{\"ok\":false,\"error\":\"x\",\"v\":2}\n");
+        let t = Instant::now();
+        assert!(matches!(
+            start(Some(&layout), &open(abs())),
+            Start::Refused(Refusal::OtherVersion { theirs: 2 })
+        ));
+        assert!(t.elapsed() < Duration::from_secs(1));
+        let asked: serde_json::Value = serde_json::from_slice(&fake.join().unwrap()).unwrap();
+        assert_eq!(asked["token"], "t");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_instance_file_goes_when_the_channel_cannot_open() {
+        let (_tmp, layout) = layout();
+        let sock = imp::socket_path(&layout).unwrap();
+        std::fs::write(&sock, b"not a socket").unwrap();
+        let f = layout.instance_info_file();
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, br#"{"v":1,"pid":4242}"#).unwrap();
+        let p = match start(Some(&layout), &Command::Ping) {
+            Start::Primary(p) => p,
+            _ => panic!("not the main process"),
+        };
+        assert!(p.channel_error.is_some());
+        assert!(
+            !layout.instance_info_file().exists(),
+            "no file points at another pid"
+        );
+        // Nor does dropping touch a file it did not write.
+        std::fs::write(layout.instance_info_file(), b"theirs").unwrap();
+        drop(p);
+        assert_eq!(
+            std::fs::read(layout.instance_info_file()).unwrap(),
+            b"theirs"
+        );
+        std::fs::remove_file(&sock).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_connection_from_another_user_is_dropped_unanswered() {
+        let (_tmp, layout) = layout();
+        let lock = lock_only(&layout).unwrap().unwrap();
+        let p = Primary::open_with(&layout, lock, Some(imp::euid() + 1));
+        assert_eq!(p.channel_error, None);
+        let i = info(&layout);
+        let mut c = std::os::unix::net::UnixStream::connect(&i.endpoint).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let good = format!(
+            "{{\"v\":1,\"token\":\"{}\",\"cmd\":\"open_window\"}}\n",
+            i.token
+        );
+        let _ = c.write_all(good.as_bytes());
+        assert!(matches!(read_line(&mut c), Ok(None) | Err(_)), "answered");
+        assert_eq!(p.recv_timeout(Duration::from_millis(300)), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_client_sending_a_byte_at_a_time_is_cut_off_in_time() {
+        let (_tmp, layout) = layout();
+        let p = primary(&layout);
+        let i = info(&layout);
+        let c = std::os::unix::net::UnixStream::connect(&i.endpoint).unwrap();
+        let t = Instant::now();
+        let mut w = c.try_clone().unwrap();
+        let dribble = std::thread::spawn(move || {
+            for _ in 0..40 {
+                if w.write_all(b" ").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        });
+        let mut r = c;
+        r.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut buf = Vec::new();
+        let _ = r.read_to_end(&mut buf);
+        let took = t.elapsed();
+        assert!(took >= ANSWER_LIMIT, "{:?}", took);
+        assert!(
+            took < ANSWER_LIMIT + Duration::from_millis(1500),
+            "{:?}",
+            took
+        );
+        let _ = r.shutdown(std::net::Shutdown::Both);
+        dribble.join().unwrap();
+        assert_eq!(p.recv_timeout(Duration::from_millis(100)), None);
     }
 
     #[cfg(unix)]

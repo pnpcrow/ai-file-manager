@@ -57,6 +57,15 @@ fn role() {
                 println!("CHILD {}", child.id());
                 std::process::abort();
             }
+            if role == "close" {
+                // An app ending slowly (its AI server stopping) until `go` appears.
+                assert!(p.begin_closing().is_empty());
+                println!("CLOSING");
+                while !layout.root.join("go").exists() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                return;
+            }
             let expect: usize = std::env::var(EXPECT)
                 .ok()
                 .and_then(|n| n.parse().ok())
@@ -273,6 +282,27 @@ fn a_main_process_that_does_not_answer_is_reported_and_not_replaced() {
     assert!(!has(&lines, "PRIMARY"));
     assert!(t.elapsed() < Duration::from_secs(6), "{:?}", t.elapsed());
     std::fs::write(w.layout.root.join("go"), b"").unwrap();
+}
+
+#[test]
+fn a_launch_during_the_end_of_the_app_waits_and_becomes_the_main_process() {
+    let _one = serial();
+    let w = world();
+    let mut a = Launch::new(&w, "close", None, 0);
+    assert!(a.line("CLOSING", Duration::from_secs(10)).is_some());
+    let mut b = Launch::new(&w, "main", Some(&dir("photos")), 0);
+    // Past the usual wait for an answer, it still waits: it neither gives up nor
+    // starts a second main process.
+    std::thread::sleep(instance::FORWARD_WAIT + Duration::from_millis(500));
+    assert!(a.child.try_wait().unwrap().is_none());
+    assert!(b.child.try_wait().unwrap().is_none());
+    assert_eq!(b.line("PRIMARY", Duration::ZERO), None);
+    std::fs::write(w.layout.root.join("go"), b"").unwrap();
+    let (lines, status) = b.finish(Duration::from_secs(20));
+    assert!(status.success());
+    assert!(has(&lines, "PRIMARY"), "{:?}", lines);
+    let (_, status) = a.finish(Duration::from_secs(10));
+    assert!(status.success());
 }
 
 #[cfg(unix)]

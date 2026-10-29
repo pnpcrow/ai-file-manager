@@ -187,6 +187,10 @@ impl AiCommanderApp {
                 asked.push(cmd);
             }
         }
+        self.open_asked(asked);
+    }
+
+    fn open_asked(&mut self, asked: Vec<crate::instance::Command>) {
         for cmd in asked {
             if let crate::instance::Command::OpenWindow { dir, .. } = cmd {
                 let from = self.last_active.min(self.window_mgr.windows.len() - 1);
@@ -2809,6 +2813,19 @@ impl AiCommanderApp {
     /// running; closing the last window ends the app.
     fn close_root(&mut self, ctx: &egui::Context) {
         use crate::tabs_windows::Closed;
+        let others = self.window_mgr.windows.iter().skip(1).any(|w| w.open);
+        if !others {
+            // The last window: from here other launches are told the app is closing
+            // (they wait and then start on their own). Windows asked for just before
+            // still open, and the closing window hands over to them.
+            if let Some(p) = &self.instance {
+                let left = p.begin_closing();
+                if !left.is_empty() {
+                    p.cancel_closing();
+                    self.open_asked(left);
+                }
+            }
+        }
         if let Closed::RootHandedOver { new_root } = self.window_mgr.close_window(0) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             let (outer, inner) = ctx.input_for(Self::secondary_viewport(new_root), |i| {
@@ -2887,8 +2904,14 @@ impl AiCommanderApp {
 
 impl eframe::App for AiCommanderApp {
     /// Ends the local AI server so none is left running after the app closes.
+    /// Other launches meanwhile hear "closing" and wait for the lock, which is given
+    /// back only after the server ended.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(p) = &self.instance {
+            p.begin_closing();
+        }
         crate::llm::supervisor::shutdown_all();
+        drop(self.instance.take());
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
