@@ -17,6 +17,9 @@
 //! - `dieonmodels`: answers `/health`, then exits when asked for `/v1/models`.
 //! - `badchat`: chat requests fail with 500.
 //! - `slowchat:<ms>`: chat requests answer after that long.
+//! - `oneslot:<ms>`: like llama-server with `--parallel 1`: chat requests are answered
+//!   one at a time, and the first takes that long, unless its client goes away (the
+//!   task is then dropped and the slot freed).
 //! - `freeze`: works until the first chat request; from then on nothing is answered,
 //!   not even `/health` (connections are held open), and nothing is printed.
 //!
@@ -29,6 +32,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 static FROZEN: AtomicBool = AtomicBool::new(false);
+static SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SLOW_ONE_SEEN: AtomicBool = AtomicBool::new(false);
 
 fn hold(stream: TcpStream) {
     std::thread::spawn(move || {
@@ -184,6 +189,37 @@ fn handle(stream: TcpStream, mode: &str, key: &str, alias: &str, ready: bool) {
             FROZEN.store(true, Ordering::SeqCst);
             std::thread::sleep(Duration::from_secs(3600));
             return;
+        }
+        ("POST", "/v1/chat/completions") if mode.starts_with("oneslot:") => {
+            let _slot = SLOT.lock().unwrap_or_else(|e| e.into_inner());
+            if !SLOW_ONE_SEEN.swap(true, Ordering::SeqCst) {
+                let ms: u64 = mode["oneslot:".len()..].parse().unwrap();
+                let until = Instant::now() + Duration::from_millis(ms);
+                let mut probe = stream.try_clone().unwrap();
+                probe
+                    .set_read_timeout(Some(Duration::from_millis(20)))
+                    .unwrap();
+                while Instant::now() < until {
+                    match probe.read(&mut [0u8; 1]) {
+                        Ok(0) => return, // the client went away
+                        Ok(_) => {}
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) => {}
+                        Err(_) => return,
+                    }
+                }
+            }
+            (
+                200,
+                format!(
+                    r#"{{"choices":[{{"message":{{"role":"assistant","content":"OK from {} pid {}"}}}}]}}"#,
+                    alias,
+                    std::process::id()
+                ),
+            )
         }
         ("POST", "/v1/chat/completions") if mode == "badchat" => {
             (500, r#"{"error":{"message":"broken"}}"#.to_string())

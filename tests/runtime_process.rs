@@ -1128,8 +1128,9 @@ fn a_slow_first_answer_after_an_update_is_still_preparing() {
     );
 }
 
-/// Closing the app during the check does not wait for the check to end, and an
-/// unfinished check is not recorded as passed.
+/// "Unload all now" during the check does not wait for the check to end, the request
+/// waiting for it ends as unloaded, closing then is quick, and an unfinished check is
+/// not recorded as passed.
 #[test]
 fn closing_during_a_check_does_not_wait_for_it() {
     let _one = serial();
@@ -1149,8 +1150,15 @@ fn closing_during_a_check_does_not_wait_for_it() {
     let t = Instant::now();
     assert!(sup.stop_all_and_wait(Duration::from_secs(4)));
     assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
-    assert_eq!(asker.join().unwrap(), Err(RuntimeError::ShutDown));
     assert!(gone(pid));
+    // The user unloaded: the request is not told the app closed.
+    assert_eq!(
+        asker.join().unwrap(),
+        Err(RuntimeError::Unloaded(Role::Script))
+    );
+    let t = Instant::now();
+    sup.shutdown();
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
     assert!(!w.layout.update_checks_file().exists());
     assert_eq!(current_sha(&w.layout), sha(b"lfm3-new"));
 }
@@ -1249,8 +1257,19 @@ fn block_pidfd_open() {
         jf,
         k,
     };
+    // AUDIT_ARCH_X86_64. Syscall numbers mean something else for other ABIs (x32 or
+    // i386 calls from this process), so those are let through unchanged.
+    const ARCH_X86_64: u32 = 0xc000_003e;
     let filter = [
-        // The syscall number is the first field of seccomp_data.
+        // seccomp_data.arch, then the syscall number (the first field).
+        op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 4, 0, 0),
+        op(
+            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+            ARCH_X86_64,
+            1,
+            0,
+        ),
+        op(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW, 0, 0),
         op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
         op(
             libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
@@ -1642,8 +1661,8 @@ fn a_change_during_a_restart_of_our_own_server_goes_ahead() {
 }
 
 /// A change waits for the supervisor thread to confirm the stop, also when a start was
-/// asked for just before and has not begun yet: that server is started and ended
-/// before the change, never during it.
+/// asked for just before and has not begun yet: that start gives up before the change,
+/// and no server runs during it.
 #[test]
 fn a_change_waits_for_a_start_asked_for_before_it() {
     let _one = serial();
@@ -1665,7 +1684,7 @@ fn a_change_waits_for_a_start_asked_for_before_it() {
         delete: false,
     };
     assert!(change_files(&w.layout, &change).is_ok());
-    assert_eq!(seen.count(), 1, "started and ended before the change");
+    assert_eq!(seen.count(), 1, "given up before the change");
     assert!(child::read_records(&w.layout).is_empty());
     assert_eq!(sup.status().pid, None);
     let _ = asker.join().unwrap();
@@ -1769,12 +1788,14 @@ fn a_change_is_refused_when_the_stop_is_not_confirmed_in_time() {
         feature: Feature::Script,
         delete: true,
     };
+    let refused =
+        change_files_within(&w.layout, &change, Duration::from_millis(300)).expect_err("refused");
     assert_eq!(
-        change_files_within(&w.layout, &change, Duration::from_millis(300)),
-        Err(lock::RUNTIME_NOT_STOPPED.to_string())
+        refused,
+        lock::runtime_not_stopped(Duration::from_millis(300), 0)
     );
     assert!(held.load(Ordering::SeqCst), "the stop was not handled yet");
-    assert!(lock::localize(lock::RUNTIME_NOT_STOPPED, true).contains("멈추지 않아"));
+    assert!(lock::localize(&refused, true).contains("멈추지 않아"));
     let state = InstalledState::load(&w.layout).unwrap();
     assert!(state.record(Feature::Script).is_some());
     assert!(w.layout.blob(&sha(b"lfm3")).exists());
@@ -1788,4 +1809,357 @@ fn a_change_is_refused_when_the_stop_is_not_confirmed_in_time() {
     assert_eq!(seen.count(), 1, "not ended and started again");
     drop(ep);
     supervisor::shutdown_all();
+}
+
+/// A config whose first server start is held (before the server is spawned) until
+/// the returned flag is set.
+fn held_at_start(cfg: &mut SupervisorConfig) -> Arc<AtomicBool> {
+    let (held, release) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let r = release.clone();
+    cfg.test_hook = Some(Arc::new(move |at| {
+        if at == Hook::Start && !held.swap(true, Ordering::SeqCst) {
+            let until = Instant::now() + Duration::from_secs(20);
+            while !r.load(Ordering::SeqCst) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }));
+    release
+}
+
+/// A change refused before the supervisor got to it does not end the start that kept
+/// it busy: its stop was withdrawn, and the request is served by that start.
+#[test]
+fn a_withdrawn_change_does_not_give_up_the_start_after_it() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["ok", "ok"], &seen);
+    let release = held_at_start(&mut cfg);
+    let sup = Arc::new(RuntimeSupervisor::new(cfg));
+    let s = sup.clone();
+    let asker = std::thread::spawn(move || s.endpoint(Role::Script).map(|ep| ask(&ep)));
+    assert!(eventually(5, || sup.status().state
+        == RuntimeState::Starting(Role::Script)));
+    assert!(sup.pause(Duration::from_millis(300)).is_err(), "refused");
+    release.store(true, Ordering::SeqCst);
+    let answer = asker.join().unwrap().expect("served").unwrap();
+    assert!(answer.starts_with("OK from script"), "{answer}");
+    assert_eq!(seen.count(), 1, "the start was not given up");
+    sup.shutdown();
+}
+
+/// "Unload now" just before the app closes, during a start: the waiting request
+/// hears that the app closed, not that the model was unloaded.
+#[test]
+fn unloading_then_closing_during_a_start_tells_the_request_of_the_close() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["ok"], &seen);
+    // The supervisor thread is held at the start, and then for a second at the stop
+    // after it (or until the request has its answer), so an answer from the given-up
+    // start reaches the request before the close does.
+    let (release, answered) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (r, a) = (release.clone(), answered.clone());
+    cfg.test_hook = Some(Arc::new(move |at| {
+        let (flag, wait) = match at {
+            Hook::Start => (&r, Duration::from_secs(20)),
+            Hook::StopAll => (&a, Duration::from_secs(1)),
+            _ => return,
+        };
+        let until = Instant::now() + wait;
+        while !flag.load(Ordering::SeqCst) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }));
+    let sup = Arc::new(RuntimeSupervisor::new(cfg));
+    let s = sup.clone();
+    let asker = std::thread::spawn(move || s.endpoint(Role::Script).map(|_| ()));
+    assert!(eventually(5, || sup.status().state
+        == RuntimeState::Starting(Role::Script)));
+    sup.stop_all();
+    let s = sup.clone();
+    let closer = std::thread::spawn(move || s.shutdown());
+    // `shutdown` marks the close at once, then waits for the supervisor thread.
+    std::thread::sleep(Duration::from_millis(200));
+    release.store(true, Ordering::SeqCst);
+    let answer = asker.join().unwrap();
+    answered.store(true, Ordering::SeqCst);
+    assert_eq!(answer, Err(RuntimeError::ShutDown));
+    closer.join().unwrap();
+}
+
+/// A change refused while a request runs lets new requests in at once, without
+/// waiting for the running one to end.
+#[test]
+fn a_change_refused_for_a_running_request_lets_new_requests_in_at_once() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = Arc::new(RuntimeSupervisor::new(config(
+        &w.layout,
+        &["slowchat:3000"],
+        &seen,
+    )));
+    let ep = sup.endpoint(Role::Script).unwrap();
+    let asker = std::thread::spawn(move || ask(&ep));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(sup.pause(Duration::from_millis(300)).is_err(), "refused");
+    let t = Instant::now();
+    let next = sup.endpoint(Role::Script).unwrap();
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    drop(next);
+    assert!(asker.join().unwrap().unwrap().starts_with("OK from script"));
+    assert_eq!(seen.count(), 1);
+    sup.shutdown();
+}
+
+/// A change gives up a start that is under way, so a model that loads for long (or
+/// never) does not hold it up; the request waiting for that start hears what the change
+/// left (here: nothing installed).
+#[test]
+fn a_change_gives_up_a_start_under_way() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = supervisor::register(config(&w.layout, &["hang"], &seen));
+    let s = sup.clone();
+    let asker = std::thread::spawn(move || s.endpoint(Role::Script).map(|_| ()));
+    assert!(eventually(5, || sup.status().pid.is_some()));
+    let pid = pid_of(&sup);
+    let change = FileChange::Remove {
+        feature: Feature::Script,
+        delete: true,
+    };
+    let t = Instant::now();
+    assert!(change_files(&w.layout, &change).is_ok());
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    assert!(gone(pid));
+    assert_eq!(
+        asker.join().unwrap(),
+        Err(RuntimeError::NotInstalled(Role::Script))
+    );
+    assert_eq!(seen.count(), 1);
+    supervisor::shutdown_all();
+}
+
+/// A request waiting for a start a pause gave up waits for the pause, then gets a
+/// server started after it.
+#[test]
+fn a_request_waiting_for_a_start_given_up_for_a_pause_is_served_after_it() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = Arc::new(RuntimeSupervisor::new(config(
+        &w.layout,
+        &["hang", "ok"],
+        &seen,
+    )));
+    let s = sup.clone();
+    let asker = std::thread::spawn(move || s.endpoint(Role::Script).map(|ep| ask(&ep)));
+    assert!(eventually(5, || sup.status().pid.is_some()));
+    let first = pid_of(&sup);
+    let pause = sup
+        .pause(Duration::from_secs(5))
+        .expect("the start gave up");
+    assert!(gone(first));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!asker.is_finished(), "waits for the pause");
+    assert_eq!(seen.count(), 1, "nothing starts while paused");
+    drop(pause);
+    let answer = asker.join().unwrap().expect("served").unwrap();
+    assert!(answer.starts_with("OK from script"), "{answer}");
+    assert_eq!(seen.count(), 2);
+    sup.shutdown();
+}
+
+/// A change lets a request that is running finish before it ends the server: the
+/// request is answered, not cut off.
+#[test]
+fn a_change_lets_a_running_request_finish() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = Arc::new(RuntimeSupervisor::new(config(
+        &w.layout,
+        &["slowchat:1500"],
+        &seen,
+    )));
+    let ep = sup.endpoint(Role::Script).unwrap();
+    let pid = pid_of(&sup);
+    let asker = std::thread::spawn(move || ask(&ep));
+    std::thread::sleep(Duration::from_millis(200));
+    let t = Instant::now();
+    let pause = sup.pause(Duration::from_secs(5)).expect("stopped after it");
+    assert!(
+        t.elapsed() > Duration::from_millis(800),
+        "{:?}",
+        t.elapsed()
+    );
+    let answer = asker.join().unwrap().expect("answered, not cut off");
+    assert_eq!(answer, format!("OK from script pid {}", pid));
+    assert!(gone(pid));
+    drop(pause);
+    sup.shutdown();
+}
+
+/// A change that gives up waiting for a running request says so, and the server the
+/// request uses keeps running.
+#[test]
+fn a_change_refused_for_a_running_request_leaves_the_server() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = Arc::new(RuntimeSupervisor::new(config(
+        &w.layout,
+        &["slowchat:1500"],
+        &seen,
+    )));
+    let ep = sup.endpoint(Role::Script).unwrap();
+    let pid = pid_of(&sup);
+    let asker = std::thread::spawn(move || ask(&ep));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        sup.pause(Duration::from_millis(300)).err(),
+        Some(lock::runtime_not_stopped(Duration::from_millis(300), 1))
+    );
+    assert_eq!(
+        asker.join().unwrap().unwrap(),
+        format!("OK from script pid {}", pid)
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!gone(pid));
+    let ep = sup.endpoint(Role::Script).unwrap();
+    assert_eq!(ask(&ep).unwrap(), format!("OK from script pid {}", pid));
+    assert_eq!(seen.count(), 1);
+    drop(ep);
+    sup.shutdown();
+}
+
+/// "Unload all now" during a start gives it up, and the request waiting for it ends
+/// with `Unloaded` instead of starting the server again; the next request does.
+#[test]
+fn unload_now_during_a_start_ends_the_waiting_request() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = Arc::new(RuntimeSupervisor::new(config(
+        &w.layout,
+        &["hang", "ok"],
+        &seen,
+    )));
+    let s = sup.clone();
+    let asker = std::thread::spawn(move || s.endpoint(Role::Script).map(|_| ()));
+    assert!(eventually(5, || sup.status().pid.is_some()));
+    let first = pid_of(&sup);
+    let t = Instant::now();
+    sup.stop_all();
+    assert_eq!(
+        asker.join().unwrap(),
+        Err(RuntimeError::Unloaded(Role::Script))
+    );
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    assert!(gone(first));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(seen.count(), 1, "not started again");
+    assert_eq!(sup.status().last_error, None, "not shown as a fault");
+    let ep = sup.endpoint(Role::Script).unwrap();
+    assert!(ask(&ep).unwrap().starts_with("OK from script"));
+    assert_eq!(seen.count(), 2);
+    drop(ep);
+    sup.shutdown();
+}
+
+/// A stop after an install gives a start under way up too, but the request waiting
+/// for it gets a server started again on the new files.
+#[test]
+fn a_reload_after_an_install_during_a_start_serves_the_request() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = Arc::new(RuntimeSupervisor::new(config(
+        &w.layout,
+        &["hang", "ok"],
+        &seen,
+    )));
+    let s = sup.clone();
+    let asker = std::thread::spawn(move || s.endpoint(Role::Script).map(|ep| ask(&ep)));
+    assert!(eventually(5, || sup.status().pid.is_some()));
+    let first = pid_of(&sup);
+    sup.reload_on_next_use();
+    let answer = asker.join().unwrap().expect("not failed").unwrap();
+    assert!(gone(first));
+    assert_eq!(seen.count(), 2);
+    assert!(answer.starts_with("OK from script"), "{answer}");
+    sup.shutdown();
+}
+
+/// Closing during a start ends it, and the request waiting for it hears so.
+#[test]
+fn closing_during_a_start_tells_the_request() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = Arc::new(RuntimeSupervisor::new(config(&w.layout, &["hang"], &seen)));
+    let s = sup.clone();
+    let asker = std::thread::spawn(move || s.endpoint(Role::Script).map(|_| ()));
+    // The state says starting before the server is spawned: wait for its pid.
+    assert!(eventually(5, || sup.status().pid.is_some()));
+    let pid = pid_of(&sup);
+    let t = Instant::now();
+    sup.shutdown();
+    assert_eq!(asker.join().unwrap(), Err(RuntimeError::ShutDown));
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    assert!(gone(pid));
+    assert_eq!(seen.count(), 1);
+}
+
+/// A check still preparing when its time is up is ended, so it does not hold the
+/// server's one slot: the user's request is answered at once, not after the check.
+#[test]
+fn a_check_still_preparing_frees_the_slot() {
+    let _one = serial();
+    let w = updated_world();
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["oneslot:30000"], &seen);
+    cfg.check_timeout = Duration::from_millis(1000);
+    // The check's request itself would give up only after 4 × this (10 s).
+    cfg.first_check_limit = Duration::from_millis(2500);
+    let sup = RuntimeSupervisor::new(cfg);
+    let ep = sup.endpoint(Role::Script).unwrap();
+    assert_eq!(
+        sup.take_notice(),
+        Some(Notice::UpdateStillPreparing(Feature::Script))
+    );
+    let t = Instant::now();
+    let answer = ask(&ep).unwrap();
+    assert!(answer.starts_with("OK from script"), "{answer}");
+    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+    drop(ep);
+    sup.shutdown();
+}
+
+/// The check's request reads the server's answer: a working answer passes, an error
+/// fails the check (and the update is rolled back).
+#[test]
+fn a_check_answered_with_an_error_fails() {
+    let _one = serial();
+    let w = updated_world();
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["badchat", "ok"], &seen));
+    let _ = sup.endpoint(Role::Script);
+    assert_eq!(
+        sup.take_notice(),
+        Some(Notice::UpdateRolledBack(Feature::Script))
+    );
+    let log = fs::read_to_string(w.layout.runtime_log()).unwrap();
+    assert!(log.contains("HTTP 500"), "{log}");
+    sup.shutdown();
 }

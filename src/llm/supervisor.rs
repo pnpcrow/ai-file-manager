@@ -22,7 +22,6 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
@@ -174,6 +173,9 @@ pub enum RuntimeError {
     Timeout(Role),
     /// The app is closing.
     ShutDown,
+    /// The user pressed "Unload all now" while the server for this request was being
+    /// started (or checked).
+    Unloaded(Role),
     /// The supervisor thread stopped after an internal error; "retry" starts it again.
     Internal(String),
 }
@@ -248,6 +250,13 @@ impl RuntimeError {
                     "앱을 닫는 중입니다.".to_string()
                 } else {
                     "The app is closing.".to_string()
+                }
+            }
+            RuntimeError::Unloaded(r) => {
+                if is_ko {
+                    format!("\"지금 모두 내리기\"로 로컬 {} 모델을 올리던 중에 내려, 이 요청을 끝냈습니다. 다음에 쓸 때 다시 올립니다.", r.label(true))
+                } else {
+                    format!("The local {} model was unloaded (\"Unload all now\") while it was loading, so this request was ended. It is loaded again when next used.", r.label(false))
                 }
             }
             RuntimeError::Internal(why) => {
@@ -334,9 +343,20 @@ pub struct RuntimeStatus {
 enum Cmd {
     Ensure(Role),
     /// Stop everything; numbered so the asker knows when its request was done.
-    StopAll(u64),
+    StopAll(u64, Stop),
     Retry(Role),
     Shutdown,
+}
+
+/// Who asked for a stop. Each gives a start in progress up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    /// "Unload all now": running requests fail, waiting ones end as unloaded.
+    Unload,
+    /// After an install: waiting requests start the server again.
+    Reload,
+    /// For a change of files: running requests may finish first.
+    Pause,
 }
 
 struct Ready {
@@ -369,16 +389,20 @@ struct Inner {
     shut_down: bool,
     /// The supervisor thread ended after a panic (see `Drop for Worker`).
     worker_dead: Option<String>,
-    /// The number of the last stop asked for, and of the last one done.
+    /// The number of the last stop asked for, of the last one the supervisor thread
+    /// took up (done or skipped), and of the last one done.
     stop_asked: u64,
+    stop_seen: u64,
     stop_done: u64,
+    /// The number of the last stop the user asked for ("unload all now").
+    unload_asked: u64,
     /// Stops whose pause gave up waiting: the supervisor thread skips them if it has
-    /// not begun them yet.
+    /// not begun them yet (one already begun runs to its end).
     stop_withdrawn: BTreeSet<u64>,
-    /// The last stop the supervisor thread began.
-    stop_begun: u64,
     /// While above zero nothing is started (see [`RuntimeSupervisor::pause`]).
     paused: usize,
+    /// Closing was asked for.
+    closing: bool,
 }
 
 struct Shared {
@@ -386,14 +410,19 @@ struct Shared {
     inner: Mutex<Inner>,
     cv: Condvar,
     tx: Mutex<mpsc::Sender<Cmd>>,
-    /// Set by stop requests so a start in progress gives up.
-    cancel: AtomicBool,
     log_file: Mutex<Option<File>>,
 }
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether a start in progress gives up: a stop is waiting behind it (one not
+    /// withdrawn), or the app closes.
+    fn cancelled(&self) -> bool {
+        let g = self.lock();
+        g.closing || (g.stop_seen + 1..=g.stop_asked).any(|s| !g.stop_withdrawn.contains(&s))
     }
 
     fn send(&self, cmd: Cmd) {
@@ -449,14 +478,15 @@ impl RuntimeSupervisor {
                 shut_down: false,
                 worker_dead: None,
                 stop_asked: 0,
+                stop_seen: 0,
                 stop_done: 0,
+                unload_asked: 0,
                 stop_withdrawn: BTreeSet::new(),
-                stop_begun: 0,
                 paused: 0,
+                closing: false,
             }),
             cv: Condvar::new(),
             tx: Mutex::new(tx),
-            cancel: AtomicBool::new(false),
             log_file: Mutex::new(None),
         });
         let thread = spawn_worker(&shared, rx).expect("spawn the runtime thread");
@@ -542,27 +572,37 @@ impl RuntimeSupervisor {
     }
 
     /// "Unload all now": ends the server without waiting for running requests (they
-    /// fail). Returns at once.
+    /// fail). A start in progress gives up, and the requests waiting for it end with
+    /// [`RuntimeError::Unloaded`]. Returns at once.
     pub fn stop_all(&self) {
-        self.ask_stop();
+        self.ask_stop(Stop::Unload);
     }
 
-    /// Asks for a stop and returns its number.
-    fn ask_stop(&self) -> u64 {
-        let seq = {
-            let mut g = self.shared.lock();
-            g.stop_asked += 1;
-            g.stop_asked
-        };
-        self.shared.cancel.store(true, Ordering::SeqCst);
-        self.shared.send(Cmd::StopAll(seq));
-        seq
+    /// Ends the server so that the next use starts it on new files (after an install).
+    /// A start in progress gives up, and the requests waiting for it start the server
+    /// again after the stop. Returns at once.
+    pub fn reload_on_next_use(&self) {
+        self.ask_stop(Stop::Reload);
+    }
+
+    /// Asks for a stop and returns its number. A start in progress gives up instead of
+    /// being waited for (see [`Shared::cancelled`]).
+    fn ask_stop(&self, kind: Stop) -> u64 {
+        let mut g = self.shared.lock();
+        g.stop_asked += 1;
+        if kind == Stop::Unload {
+            g.unload_asked = g.stop_asked;
+        }
+        // Sent under the lock, so the stops are queued in the order of their numbers.
+        self.shared.send(Cmd::StopAll(g.stop_asked, kind));
+        g.stop_asked
     }
 
     /// Waits until the supervisor thread has done stop `seq`: its server is ended, its
     /// record cleared and its runtime lock given back. A thread that is gone (closed,
-    /// or ended by a panic) ended its server when it went.
-    fn wait_stopped(&self, seq: u64, timeout: Duration) -> bool {
+    /// or ended by a panic) ended its server when it went. With `withdraw`, a stop not
+    /// done in time is withdrawn (in the same look, so it cannot be done in between).
+    fn wait_stopped(&self, seq: u64, timeout: Duration, withdraw: bool) -> bool {
         let deadline = Instant::now() + timeout;
         let mut g = self.shared.lock();
         loop {
@@ -571,6 +611,11 @@ impl RuntimeSupervisor {
             }
             let now = Instant::now();
             if now >= deadline {
+                if withdraw {
+                    // A stop waiting for running requests gives up too, when the
+                    // caller's `PauseGuard` drop wakes the supervisor thread.
+                    g.stop_withdrawn.insert(seq);
+                }
                 return false;
             }
             g = self
@@ -586,39 +631,29 @@ impl RuntimeSupervisor {
     /// it is done. Returns whether it did. A server may be started again right after;
     /// use [`Self::pause`] to keep it off.
     pub fn stop_all_and_wait(&self, timeout: Duration) -> bool {
-        let seq = self.ask_stop();
-        self.wait_stopped(seq, timeout)
+        let seq = self.ask_stop(Stop::Unload);
+        self.wait_stopped(seq, timeout, false)
     }
 
     /// Ends the server and starts none until the returned guard is dropped; requests
     /// meanwhile wait. Returns [`super::lock::RUNTIME_NOT_STOPPED`] if the supervisor
     /// thread did not confirm the stop within `timeout` (nothing stays paused then).
     ///
-    /// Each pause's stop has its own number. When the pause gives up, its stop is
+    /// A start in progress gives up (a model that loads for minutes, or never, must
+    /// not hold up a change); the requests waiting for it ask again when the pause
+    /// ends. Each pause's stop has its own number. When the pause gives up, its stop is
     /// withdrawn: if the supervisor thread has not begun it, it never runs, so the
     /// server the user is working with is not ended later for a change that did not
     /// happen. A stop already begun runs to its end.
     pub fn pause(self: &Arc<Self>, timeout: Duration) -> Result<PauseGuard, String> {
         self.shared.lock().paused += 1;
         let guard = PauseGuard { sup: self.clone() };
-        let seq = self.ask_stop();
-        if self.wait_stopped(seq, timeout) {
+        let seq = self.ask_stop(Stop::Pause);
+        if self.wait_stopped(seq, timeout, true) {
             return Ok(guard);
         }
-        let mut g = self.shared.lock();
-        if g.stop_done >= seq {
-            // Confirmed just now.
-            return Ok(guard);
-        }
-        if g.stop_begun < seq {
-            g.stop_withdrawn.insert(seq);
-            // Nothing else asked for a stop since: let a start that is under way go on.
-            let others = (g.stop_done + 1..=g.stop_asked).any(|s| !g.stop_withdrawn.contains(&s));
-            if !others {
-                self.shared.cancel.store(false, Ordering::SeqCst);
-            }
-        }
-        Err(super::lock::RUNTIME_NOT_STOPPED.to_string())
+        let running = self.shared.lock().in_flight;
+        Err(super::lock::runtime_not_stopped(timeout, running))
     }
 
     /// Clears [`RuntimeState::Failed`] for `role`; the next request tries again. After
@@ -630,9 +665,14 @@ impl RuntimeSupervisor {
                 // It has ended (it set `worker_dead` last); this only collects it.
                 let _ = old.join();
             }
-            // A stop asked for while it was gone must not cancel the next start.
-            self.shared.cancel.store(false, Ordering::SeqCst);
             let (tx, rx) = mpsc::channel();
+            {
+                // Stops asked for while it was gone went with its queue: they must not
+                // cancel the next start.
+                let mut g = self.shared.lock();
+                g.stop_seen = g.stop_asked;
+                g.stop_withdrawn.clear();
+            }
             *self.shared.tx.lock().unwrap_or_else(|e| e.into_inner()) = tx;
             match spawn_worker(&self.shared, rx) {
                 Ok(h) => {
@@ -656,7 +696,7 @@ impl RuntimeSupervisor {
     /// Ends the server and the supervisor thread. Later requests get
     /// [`RuntimeError::ShutDown`].
     pub fn shutdown(&self) {
-        self.shared.cancel.store(true, Ordering::SeqCst);
+        self.shared.lock().closing = true;
         self.shared.send(Cmd::Shutdown);
         let handle = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(h) = handle {
@@ -808,7 +848,7 @@ enum CheckFail {
 }
 
 /// What the request of the check after an update came back with.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 enum CheckAnswer {
     Answered,
     /// The HTTP client gave up waiting.
@@ -821,6 +861,106 @@ enum CheckAnswer {
 /// preparing") decides, not the HTTP client giving up first.
 fn check_request_timeout(cfg: &SupervisorConfig) -> Duration {
     cfg.first_check_limit.saturating_mul(4)
+}
+
+/// The check's request, which the supervisor thread can end: llama-server then drops
+/// the task, so its one slot (`--parallel 1`) is free for the user's requests.
+#[derive(Default)]
+struct CheckConn(Mutex<(bool, Option<std::net::TcpStream>)>);
+
+impl CheckConn {
+    /// Keeps a handle on `conn` to end it later; `false` if already ended.
+    fn keep(&self, conn: &std::net::TcpStream) -> bool {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0 {
+            return false;
+        }
+        g.1 = conn.try_clone().ok();
+        true
+    }
+
+    fn end(&self) {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.0 = true;
+        if let Some(c) = g.1.take() {
+            let _ = c.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+/// Sends the check's chat request to the server on `port` and reads the answer.
+fn check_request(
+    port: u16,
+    key: &str,
+    model: &str,
+    timeout: Duration,
+    conn: &CheckConn,
+) -> CheckAnswer {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = match std::net::TcpStream::connect_timeout(&addr, timeout) {
+        Ok(s) => s,
+        Err(e) => return CheckAnswer::Failed(format!("cannot connect: {}", e)),
+    };
+    if !conn.keep(&stream) {
+        return CheckAnswer::Failed("ended".into());
+    }
+    let body = serde_json::json!({
+        "model": model,
+        "messages": [
+            { "role": "system", "content": "" },
+            { "role": "user", "content": "Reply with OK." }
+        ],
+        "max_tokens": 8
+    })
+    .to_string();
+    let request = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        port,
+        key,
+        body.len(),
+        body
+    );
+    let _ = stream.set_write_timeout(Some(timeout));
+    let _ = stream.set_read_timeout(Some(timeout));
+    let mut reply = Vec::new();
+    let sent = stream
+        .write_all(request.as_bytes())
+        .and_then(|()| stream.read_to_end(&mut reply));
+    match sent {
+        Ok(_) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) =>
+        {
+            return CheckAnswer::TimedOut(format!("no answer within {:?}", timeout));
+        }
+        Err(e) => return CheckAnswer::Failed(e.to_string()),
+    }
+    reply_to_check(&String::from_utf8_lossy(&reply), key)
+}
+
+/// What the server's HTTP reply to the check says: answered only with status 200 and
+/// a chat message.
+fn reply_to_check(reply: &str, key: &str) -> CheckAnswer {
+    let (head, text) = reply.split_once("\r\n\r\n").unwrap_or((reply, ""));
+    let status = head.split_whitespace().nth(1).unwrap_or("");
+    let answered = serde_json::from_str::<serde_json::Value>(text)
+        .is_ok_and(|v| v["choices"][0]["message"].is_object());
+    if status == "200" && answered {
+        CheckAnswer::Answered
+    } else {
+        // Hide the key before cutting, so no piece of it is left at the cut. An empty
+        // key hides nothing (replacing "" would put *** between every character).
+        let text = if key.is_empty() {
+            text.to_string()
+        } else {
+            text.replace(key, "***")
+        };
+        let text: String = text.chars().take(200).collect();
+        CheckAnswer::Failed(format!("HTTP {}: {}", status, text))
+    }
 }
 
 /// Judges an answer to the check. `working`: the server showed a sign of work within
@@ -906,7 +1046,7 @@ impl Worker {
         loop {
             match self.rx.recv_timeout(self.cfg().poll) {
                 Ok(Cmd::Ensure(role)) => self.ensure(role),
-                Ok(Cmd::StopAll(seq)) => self.stop_all(seq),
+                Ok(Cmd::StopAll(seq, kind)) => self.stop_all(seq, kind),
                 Ok(Cmd::Retry(role)) => {
                     self.failures.remove(&role);
                     let mut g = self.shared.lock();
@@ -935,18 +1075,39 @@ impl Worker {
     }
 
     /// Running → Stopping → Stopped, then the stop is marked done: only after the
-    /// server is ended, its record cleared and the lock given back.
-    fn stop_all(&mut self, seq: u64) {
+    /// server is ended, its record cleared and the lock given back. A pause's stop
+    /// first lets running requests finish (at most `swap_wait`, and only while the
+    /// pause still waits).
+    fn stop_all(&mut self, seq: u64, kind: Stop) {
         self.hook(Hook::StopAll);
         {
             let mut g = self.shared.lock();
+            g.stop_seen = g.stop_seen.max(seq);
+            if kind == Stop::Pause {
+                // New requests wait meanwhile instead of taking the server.
+                g.swapping = true;
+                let deadline = Instant::now() + self.cfg().swap_wait;
+                while g.in_flight > 0 && !g.stop_withdrawn.contains(&seq) {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    g = self
+                        .shared
+                        .cv
+                        .wait_timeout(g, deadline - now)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+            }
             if g.stop_withdrawn.remove(&seq) {
-                // Its pause gave up; nobody waits for it.
+                // Its pause gave up; nobody waits for it, and the server goes on.
+                g.swapping = false;
+                drop(g);
+                self.shared.cv.notify_all();
                 return;
             }
-            g.stop_begun = g.stop_begun.max(seq);
         }
-        self.shared.cancel.store(false, Ordering::SeqCst);
         self.restart_at = None;
         if let Some(r) = &self.running {
             self.shared.lock().state = RuntimeState::Stopping(r.role);
@@ -1026,6 +1187,22 @@ impl Worker {
         self.lock = None;
     }
 
+    /// Records the end of a start attempt given up for a stop. When the user unloads,
+    /// the requests waiting for it end with [`RuntimeError::Unloaded`]. Otherwise there
+    /// is no error: they ask again, after the stop (which is ahead of them in the
+    /// queue), when a pause ends, or hear that the app closed.
+    fn finish_cancelled(&mut self, role: Role) {
+        let unloaded = {
+            let g = self.shared.lock();
+            g.unload_asked > g.stop_seen && !g.closing
+        };
+        if unloaded {
+            return self.finish(role, Err(RuntimeError::Unloaded(role)));
+        }
+        self.shared.lock().attempts += 1;
+        self.shared.cv.notify_all();
+    }
+
     /// Records the end of a start attempt.
     fn finish(&mut self, role: Role, result: Result<(), RuntimeError>) {
         let mut g = self.shared.lock();
@@ -1033,12 +1210,16 @@ impl Worker {
         match result {
             Ok(()) => g.last_error = None,
             Err(e) => {
+                let shown = !matches!(e, RuntimeError::Unloaded(_));
                 let n = g.attempts;
                 if g.results.len() == 16 {
                     g.results.pop_front();
                 }
                 g.results.push_back((n, role, e.clone()));
-                g.last_error = Some(e);
+                // Not a fault to show: the user asked for it.
+                if shown {
+                    g.last_error = Some(e);
+                }
                 if g.state == RuntimeState::Starting(role) {
                     g.state = RuntimeState::Stopped;
                 }
@@ -1124,7 +1305,7 @@ impl Worker {
                 Err(StartFail::PortTaken(why)) => last = why,
                 Err(StartFail::Cancelled) => {
                     self.release();
-                    return self.finish(role, Err(RuntimeError::ShutDown));
+                    return self.finish_cancelled(role);
                 }
                 Err(StartFail::Other(why)) => {
                     last = why;
@@ -1181,26 +1362,20 @@ impl Worker {
         self.shared
             .log(&format!("[app] checking {} after the update", feature.id()));
         let port = r.port;
-        let mut cfg = self.cfg().clone();
-        cfg.request_timeout = check_request_timeout(&cfg);
-        let client =
-            OpenAiCompatClient::new(target(r.role, r.port, r.key.clone(), r.caps.clone(), &cfg));
-        let probe = ChatRequest {
-            system: String::new(),
-            user: "Reply with OK.".into(),
-            image_data_url: None,
-            max_tokens: Some(8),
-        };
+        let key = r.key.expose().to_string();
+        let model = r.role.alias().to_string();
+        let timeout = check_request_timeout(self.cfg());
         // On its own thread, so closing the app or "unload now" does not wait for it.
+        let conn = Arc::new(CheckConn::default());
         let (tx, rx) = mpsc::channel();
+        let c = conn.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(match client.chat(&probe) {
-                Ok(_) => CheckAnswer::Answered,
-                Err(AiError::Timeout(why)) => CheckAnswer::TimedOut(why),
-                Err(e) => CheckAnswer::Failed(e.to_string()),
-            });
+            let _ = tx.send(check_request(port, &key, &model, timeout, &c));
         });
         let answer = self.wait_for_check(&rx, port);
+        // Not answered (still preparing, cancelled, or failed): end the request, so it
+        // does not hold the server's one slot.
+        conn.end();
         let why = match answer {
             None => {
                 self.shared.log(&format!(
@@ -1209,7 +1384,7 @@ impl Worker {
                 ));
                 self.stop_running();
                 self.release();
-                self.finish(launch.role, Err(RuntimeError::ShutDown));
+                self.finish_cancelled(launch.role);
                 return false;
             }
             Some(Ok(_)) => {
@@ -1275,14 +1450,11 @@ impl Worker {
         // A health request runs on its own thread, so a stuck server cannot hold this up.
         let mut health_answer: Option<mpsc::Receiver<bool>> = None;
         loop {
-            if self.shared.cancel.load(Ordering::SeqCst) {
+            if self.shared.cancelled() {
                 return None;
             }
             match rx.recv_timeout(self.cfg().poll) {
                 Ok(answer) => {
-                    if self.shared.lock().log_seq != log_seen {
-                        last_sign = Instant::now();
-                    }
                     let working = last_sign.elapsed() < self.cfg().check_timeout;
                     return Some(judge_answer(answer, working));
                 }
@@ -1411,7 +1583,7 @@ impl Worker {
         let deadline = Instant::now() + self.cfg().load_timeout;
         let mut delay = Duration::from_millis(50);
         loop {
-            if self.shared.cancel.load(Ordering::SeqCst) {
+            if self.shared.cancelled() {
                 return Err(StartFail::Cancelled);
             }
             if let Ok(Some(status)) = child.try_wait() {
@@ -1722,6 +1894,44 @@ mod tests {
     fn the_check_request_outlasts_the_first_check_limit() {
         let cfg = SupervisorConfig::new(crate::llm::store::Layout::new("/x".into()));
         assert!(check_request_timeout(&cfg) >= cfg.first_check_limit * 4);
+    }
+
+    #[test]
+    fn a_check_reply_counts_only_with_status_200_and_a_message() {
+        let ok = r#"{"choices":[{"message":{"role":"assistant","content":"OK"}}]}"#;
+        let reply =
+            |status: &str, body: &str| format!("HTTP/1.1 {} X\r\nA: b\r\n\r\n{}", status, body);
+        assert_eq!(
+            reply_to_check(&reply("200", ok), "k"),
+            CheckAnswer::Answered
+        );
+        assert_eq!(
+            reply_to_check(&reply("200", "{}"), "k"),
+            CheckAnswer::Failed("HTTP 200: {}".into())
+        );
+        assert!(matches!(
+            reply_to_check(&reply("500", ok), "k"),
+            CheckAnswer::Failed(_)
+        ));
+        assert_eq!(
+            reply_to_check(&reply("401", "bad key sk-1"), "sk-1"),
+            CheckAnswer::Failed("HTTP 401: bad key ***".into())
+        );
+        assert_eq!(
+            reply_to_check("", "k"),
+            CheckAnswer::Failed("HTTP : ".into())
+        );
+        // No key: the text is kept as it is.
+        assert_eq!(
+            reply_to_check(&reply("401", "no key"), ""),
+            CheckAnswer::Failed("HTTP 401: no key".into())
+        );
+        // A key across the 200-character cut is still hidden, not half shown.
+        let long = format!("{}sk-secret-1", "x".repeat(195));
+        assert_eq!(
+            reply_to_check(&reply("401", &long), "sk-secret-1"),
+            CheckAnswer::Failed(format!("HTTP 401: {}***", "x".repeat(195)))
+        );
     }
 
     #[test]

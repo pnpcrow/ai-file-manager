@@ -44,12 +44,18 @@ pub fn localize(error: &str, is_ko: bool) -> String {
         } else {
             format!("Another running copy of the app{} uses the local AI of this data folder (for example another version of the app). Press \"Unload all now\" there, or close it, and try again.", who)
         }
-    } else if error == RUNTIME_NOT_STOPPED {
-        if is_ko {
-            "로컬 AI 서버가 제때 멈추지 않아 파일을 바꾸지 않았습니다. 잠시 뒤 다시 시도하세요."
-                .to_string()
-        } else {
-            "The local AI server did not stop in time, so no files were changed. Try again in a moment.".to_string()
+    } else if let Some(rest) = error.strip_prefix(RUNTIME_NOT_STOPPED) {
+        // " (after S s, N requests running)"
+        let mut nums = rest
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|n| n.parse::<u64>().ok());
+        let secs = nums.next().unwrap_or(0);
+        let running = nums.next().unwrap_or(0);
+        match (is_ko, running) {
+            (true, 0) => format!("로컬 AI 서버가 {}초 안에 멈추지 않아 파일을 바꾸지 않았습니다. 잠시 뒤 다시 시도하거나, [로컬 AI]에서 \"지금 모두 내리기\"를 먼저 누르세요.", secs),
+            (true, n) => format!("로컬 AI 서버가 처리 중인 요청 {}개 때문에 {}초 안에 멈추지 않아 파일을 바꾸지 않았습니다. 요청이 끝난 뒤 다시 시도하거나, [로컬 AI]에서 \"지금 모두 내리기\"를 먼저 누르세요.", n, secs),
+            (false, 0) => format!("The local AI server did not stop within {} s, so no files were changed. Try again in a moment, or press \"Unload all now\" under [Local AI] first.", secs),
+            (false, n) => format!("The local AI server did not stop within {} s because {} request(s) were still running, so no files were changed. Try again when they have finished, or press \"Unload all now\" under [Local AI] first.", secs, n),
         }
     } else {
         error.to_string()
@@ -101,8 +107,19 @@ impl InstallLock {
 /// pid follows as " (pid N)"; [`localize`] handles both.
 pub const RUNTIME_BUSY: &str = "Another app process is running the local AI";
 
-/// The error text when this process's own server did not stop in time for a change.
+/// The start of the error text when this process's own server did not stop in time for
+/// a change; [`runtime_not_stopped`] adds how long it waited and how many requests ran.
 pub const RUNTIME_NOT_STOPPED: &str = "The local AI server did not stop in time";
+
+/// [`RUNTIME_NOT_STOPPED`] after waiting `waited` with `running` requests still running.
+pub fn runtime_not_stopped(waited: std::time::Duration, running: usize) -> String {
+    format!(
+        "{} (after {} s, {} requests running)",
+        RUNTIME_NOT_STOPPED,
+        waited.as_secs().max(1),
+        running
+    )
+}
 
 /// [`RUNTIME_BUSY`] naming `owner` when known.
 pub fn runtime_busy(owner: Option<&RuntimeOwner>) -> String {
@@ -238,17 +255,54 @@ pub(crate) fn try_lock_path(path: &Path) -> Result<Option<File>, String> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
     }
-    let file = OpenOptions::new()
+    let file = match OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(path)
-        .map_err(|e| format!("Cannot open {}: {}", path.display(), e))?;
+    {
+        Ok(f) => f,
+        // A file this user may not write (read-only, or left by a run with other
+        // rights): the lock needs only an open file, so read-only does.
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => OpenOptions::new()
+            .read(true)
+            .open(path)
+            .map_err(|e| cannot_open(path, &e))?,
+        Err(e) => return Err(cannot_open(path, &e)),
+    };
     match imp::try_lock(&file) {
         Ok(true) => Ok(Some(file)),
         Ok(false) => Ok(None),
         Err(e) => Err(format!("Cannot lock {}: {}", path.display(), e)),
+    }
+}
+
+/// Names the file, and on Unix its owner when that is another user (a run with `sudo`
+/// can leave such a file).
+fn cannot_open(path: &Path, e: &std::io::Error) -> String {
+    let text = format!("Cannot open {}: {}", path.display(), e);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(m) = fs::symlink_metadata(path) {
+            // SAFETY: geteuid has no preconditions.
+            let me = unsafe { libc::geteuid() };
+            return owner_note(text, m.uid(), me);
+        }
+    }
+    text
+}
+
+#[cfg(unix)]
+fn owner_note(text: String, owner: u32, me: u32) -> String {
+    if owner == me {
+        format!("{}. Check its permissions, or remove it.", text)
+    } else {
+        format!(
+            "{}. It belongs to user id {}, not this user (id {}), for example after a run with sudo. Remove it if no such run is open.",
+            text, owner, me
+        )
     }
 }
 
@@ -320,5 +374,38 @@ mod imp {
 
     pub fn try_lock(_file: &File) -> io::Result<bool> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "no file locks"))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_server_not_stopped_says_how_long_and_why() {
+        let busy = runtime_not_stopped(std::time::Duration::from_secs(10), 2);
+        assert!(busy.starts_with(RUNTIME_NOT_STOPPED), "{busy}");
+        let en = localize(&busy, false);
+        assert!(en.contains("within 10 s because 2 request(s)"), "{en}");
+        let ko = localize(&busy, true);
+        assert!(ko.contains("요청 2개 때문에 10초 안에 멈추지 않아"), "{ko}");
+        let idle = localize(
+            &runtime_not_stopped(std::time::Duration::from_millis(300), 0),
+            false,
+        );
+        assert!(idle.contains("within 1 s, so no files"), "{idle}");
+    }
+
+    #[test]
+    fn a_lock_file_of_another_user_is_named_as_such() {
+        let theirs = owner_note("Cannot open x".into(), 0, 1000);
+        assert!(
+            theirs.contains("user id 0, not this user (id 1000)"),
+            "{theirs}"
+        );
+        assert!(theirs.contains("sudo"), "{theirs}");
+        let mine = owner_note("Cannot open x".into(), 1000, 1000);
+        assert!(mine.contains("Check its permissions"), "{mine}");
+        assert!(!mine.contains("sudo"), "{mine}");
     }
 }

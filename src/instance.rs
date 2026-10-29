@@ -210,6 +210,8 @@ fn start_within(
     let mut closing_since: Option<Instant> = None;
     let mut pid = None;
     loop {
+        // A lock file this user may only read still locks; another main process, of
+        // any rights, is only said to be there when it holds the lock.
         match try_lock_path(&layout.instance_lock_file()) {
             Err(e) => return Start::Unlocked(e),
             Ok(Some(lock)) => return Start::Primary(Primary::open(layout, lock)),
@@ -232,6 +234,22 @@ fn start_within(
             });
         }
         std::thread::sleep(RETRY_EVERY);
+    }
+}
+
+/// For tests: whether the lock can be taken within a few seconds. Another test's child
+/// process can hold a copy of a lock for a moment, between its fork and its exec.
+#[cfg(test)]
+pub(crate) fn lock_given_back(layout: &Layout) -> bool {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        if lock_only(layout).unwrap().is_some() {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -339,10 +357,16 @@ pub fn parse_request(line: &[u8], token: &str) -> Result<Command, Reply> {
     Ok(cmd)
 }
 
-/// Compares tokens in a time that does not depend on where they differ.
+/// Compares tokens in a time that does not depend on where they differ. `black_box`
+/// keeps the compiler from turning the fold into a loop that stops at the first
+/// difference.
 fn same_token(a: &str, b: &str) -> bool {
+    use std::hint::black_box;
     let (a, b) = (a.as_bytes(), b.as_bytes());
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+    a.len() == b.len()
+        && a.iter().zip(b).fold(0u8, |d, (x, y)| {
+            black_box(d | (black_box(*x) ^ black_box(*y)))
+        }) == 0
 }
 
 /// Who runs this process, as far as reaching its channel goes: the user id on Unix,
@@ -776,12 +800,128 @@ mod imp {
         (rc == 0).then_some(uid)
     }
 
+    /// Connects without waiting past `until`. A plain connect waits as long as the
+    /// other side's queue of connections is full, which a stuck or hostile process can
+    /// keep it.
+    pub fn connect_within(path: &str, until: Instant) -> std::io::Result<UnixStream> {
+        use std::io::{Error, ErrorKind};
+        use std::os::unix::io::FromRawFd;
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        let bytes = path.as_bytes();
+        if bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        for (d, s) in addr.sun_path.iter_mut().zip(bytes) {
+            *d = *s as libc::c_char;
+        }
+        let len = std::mem::size_of::<libc::sa_family_t>() + bytes.len() + 1;
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        {
+            addr.sun_len = len as u8;
+        }
+        // SAFETY: plain calls on a descriptor this function owns; `addr` outlives them.
+        unsafe {
+            // Close-on-exec from the start where the system allows it, so a child
+            // started meanwhile by another thread never gets a copy.
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly"
+            ))]
+            let sock = {
+                let kind = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+                let fd = libc::socket(libc::AF_UNIX, kind, 0);
+                if fd < 0 {
+                    return Err(Error::last_os_error());
+                }
+                UnixStream::from_raw_fd(fd)
+            };
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly"
+            )))]
+            let sock = {
+                let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+                if fd < 0 {
+                    return Err(Error::last_os_error());
+                }
+                let sock = UnixStream::from_raw_fd(fd);
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0
+                    || flags < 0
+                    || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0
+                {
+                    return Err(Error::last_os_error());
+                }
+                sock
+            };
+            let fd = std::os::unix::io::AsRawFd::as_raw_fd(&sock);
+            let addr_ptr = &addr as *const libc::sockaddr_un as *const libc::sockaddr;
+            loop {
+                if libc::connect(fd, addr_ptr, len as libc::socklen_t) == 0 {
+                    break;
+                }
+                let err = Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    // Linux: the queue is full; try again until the time is up.
+                    Some(libc::EAGAIN) => {
+                        let left = until.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            return Err(ErrorKind::TimedOut.into());
+                        }
+                        std::thread::sleep(left.min(Duration::from_millis(10)));
+                    }
+                    // Elsewhere: wait for the connect to finish, then ask how it went.
+                    Some(libc::EINPROGRESS) => {
+                        let mut pfd = libc::pollfd {
+                            fd,
+                            events: libc::POLLOUT,
+                            revents: 0,
+                        };
+                        let left = until.saturating_duration_since(Instant::now());
+                        let ms = left.as_millis().min(i32::MAX as u128) as libc::c_int;
+                        match libc::poll(&mut pfd, 1, ms) {
+                            0 => return Err(ErrorKind::TimedOut.into()),
+                            n if n < 0 => return Err(Error::last_os_error()),
+                            _ => {}
+                        }
+                        let (mut e, mut l) = (0 as libc::c_int, 4 as libc::socklen_t);
+                        let rc = libc::getsockopt(
+                            fd,
+                            libc::SOL_SOCKET,
+                            libc::SO_ERROR,
+                            &mut e as *mut libc::c_int as *mut libc::c_void,
+                            &mut l,
+                        );
+                        if rc < 0 {
+                            return Err(Error::last_os_error());
+                        }
+                        if e != 0 {
+                            return Err(Error::from_raw_os_error(e));
+                        }
+                        break;
+                    }
+                    _ => return Err(err),
+                }
+            }
+            sock.set_nonblocking(false)?;
+            Ok(sock)
+        }
+    }
+
     pub fn exchange(info: &InstanceInfo, line: &str, limit: Duration) -> std::io::Result<String> {
-        let conn = UnixStream::connect(&info.endpoint)?;
-        let mut conn = Timed {
-            conn: &conn,
-            until: Instant::now() + limit,
-        };
+        let until = Instant::now() + limit;
+        let conn = connect_within(&info.endpoint, until)?;
+        let mut conn = Timed { conn: &conn, until };
         conn.write_all(line.as_bytes())?;
         match read_line(&mut conn)? {
             Some(reply) => Ok(String::from_utf8_lossy(&reply).into_owned()),
@@ -789,8 +929,11 @@ mod imp {
         }
     }
 
+    /// How long one wake of the channel thread may try to connect.
+    const WAKE_LIMIT: Duration = Duration::from_millis(50);
+
     pub fn wake(endpoint: &str) {
-        let _ = UnixStream::connect(endpoint);
+        let _ = connect_within(endpoint, Instant::now() + WAKE_LIMIT);
     }
 
     pub fn remove(endpoint: &str) {
@@ -1173,6 +1316,18 @@ mod tests {
         }
     }
 
+    /// Ending the main process wakes its channel thread rather than waiting the full
+    /// answer limit for it.
+    #[test]
+    fn ending_the_main_process_does_not_wait_for_its_channel() {
+        let (_tmp, layout) = layout();
+        let p = primary(&layout);
+        let t = Instant::now();
+        drop(p);
+        assert!(t.elapsed() < ANSWER_LIMIT * 3 / 4, "{:?}", t.elapsed());
+        assert!(lock_given_back(&layout));
+    }
+
     #[test]
     fn a_second_start_hands_its_request_to_the_first() {
         let (_tmp, layout) = layout();
@@ -1441,18 +1596,24 @@ mod tests {
         let p = primary(&layout);
         p.begin_closing();
         let t = Instant::now();
+        // The first answer must come within `wait`: leave room for a busy machine.
         let r = start_within(
             Some(&layout),
             &open(abs()),
-            Duration::from_millis(100),
-            Duration::from_millis(600),
+            Duration::from_millis(1500),
+            Duration::from_millis(2000),
         );
         assert!(
             matches!(r, Start::Refused(Refusal::StillClosing { pid: Some(pid) }) if pid == std::process::id()),
-            "not reported"
+            "not reported: {}",
+            match &r {
+                Start::Refused(why) => format!("{why:?}"),
+                Start::Unlocked(why) => why.clone(),
+                _ => "taken".into(),
+            }
         );
         assert!(
-            t.elapsed() >= Duration::from_millis(600),
+            t.elapsed() >= Duration::from_millis(2000),
             "{:?}",
             t.elapsed()
         );
@@ -1494,6 +1655,89 @@ mod tests {
             start(Some(&layout), &open(abs())),
             Start::Refused(Refusal::OtherPrivileges)
         ));
+    }
+
+    /// A lock file this user may only read (left read-only, or by a run with `sudo`
+    /// under the default umask) is opened read-only and still locks: the app starts as
+    /// the main process, and a second launch finds the lock held.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_lock_file_still_locks() {
+        use std::os::unix::fs::PermissionsExt;
+        if imp::euid() == 0 {
+            return;
+        }
+        let (_tmp, layout) = layout();
+        let f = layout.instance_lock_file();
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, b"").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let Start::Primary(primary) = start(Some(&layout), &open(abs())) else {
+            panic!("expected the main process");
+        };
+        assert!(lock_only(&layout).unwrap().is_none(), "the lock is held");
+        drop(primary);
+        assert!(lock_given_back(&layout));
+    }
+
+    /// A lock file this user cannot open at all says nobody holds it, so the app starts
+    /// without the lock (emergency mode), naming the file and what to do; it does not
+    /// claim another run is open.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_file_that_cannot_be_opened_names_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        if imp::euid() == 0 {
+            return; // root opens it anyway
+        }
+        let (_tmp, layout) = layout();
+        let f = layout.instance_lock_file();
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, b"").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let t = Instant::now();
+        match start(Some(&layout), &open(abs())) {
+            Start::Unlocked(why) => {
+                assert!(why.contains(&f.display().to_string()), "{why}");
+                assert!(why.contains("Check its permissions"), "{why}");
+            }
+            _ => panic!("expected to start without the lock"),
+        }
+        assert!(t.elapsed() < Duration::from_secs(1));
+    }
+
+    /// A lock file that cannot be made at all is not someone else's: the app starts
+    /// without the lock (emergency mode).
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_file_that_cannot_be_made_starts_without_the_lock() {
+        use std::os::unix::fs::PermissionsExt;
+        if imp::euid() == 0 {
+            return;
+        }
+        let (_tmp, layout) = layout();
+        let f = layout.instance_lock_file();
+        let dir = f.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let started = start(Some(&layout), &open(abs()));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        match started {
+            Start::Unlocked(why) => assert!(why.contains("Cannot open"), "{why}"),
+            _ => panic!("expected to start without the lock"),
+        }
+    }
+
+    /// A lock path that is there but cannot be opened (here a folder) starts without
+    /// the lock.
+    #[test]
+    fn a_lock_path_that_is_a_folder_starts_without_the_lock() {
+        let (_tmp, layout) = layout();
+        std::fs::create_dir_all(layout.instance_lock_file()).unwrap();
+        match start(Some(&layout), &open(abs())) {
+            Start::Unlocked(why) => assert!(why.contains("Cannot open"), "{why}"),
+            _ => panic!("expected to start without the lock"),
+        }
     }
 
     #[cfg(unix)]
@@ -1642,5 +1886,133 @@ mod tests {
         assert!(p.channel_error.as_deref().unwrap().contains("not a socket"));
         assert_eq!(std::fs::read(&sock).unwrap(), b"not a socket");
         std::fs::remove_file(&sock).unwrap();
+    }
+
+    /// A listener whose queue of connections is full and that never takes one.
+    #[cfg(unix)]
+    fn full_listener(dir: &Path) -> (std::os::unix::net::UnixListener, String) {
+        use std::os::unix::io::AsRawFd;
+        let path = dir.join("full.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        // SAFETY: the descriptor is open; this only shortens its queue.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let path = path.to_string_lossy().into_owned();
+        let mut queued = Vec::new();
+        loop {
+            match imp::connect_within(&path, Instant::now() + Duration::from_millis(200)) {
+                Ok(c) => queued.push(c),
+                Err(e) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
+                    break;
+                }
+            }
+            assert!(queued.len() < 64, "the queue never filled");
+        }
+        std::mem::forget(queued);
+        (listener, path)
+    }
+
+    /// Runs `f` on its own thread and gives its result, or `None` if it takes longer
+    /// than `limit` (the thread is then left behind).
+    #[cfg(unix)]
+    fn within<T: Send + 'static>(
+        limit: Duration,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<(T, Duration)> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let t = Instant::now();
+            let _ = tx.send((f(), t.elapsed()));
+        });
+        rx.recv_timeout(limit).ok()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_full_connection_queue_does_not_hold_up_a_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_listener, path) = full_listener(tmp.path());
+        let info = InstanceInfo {
+            v: 1,
+            pid: 1,
+            started: 0,
+            exe: String::new(),
+            token: String::new(),
+            endpoint: path,
+            privilege: String::new(),
+        };
+        let (res, took) = within(Duration::from_secs(10), move || {
+            imp::exchange(&info, "{}\n", Duration::from_millis(300)).map_err(|e| e.kind())
+        })
+        .expect("the request waited for the full queue");
+        assert_eq!(res, Err(std::io::ErrorKind::TimedOut));
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_full_connection_queue_does_not_hold_up_a_wake() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_listener, path) = full_listener(tmp.path());
+        let ((), took) = within(Duration::from_secs(10), move || imp::wake(&path))
+            .expect("the wake waited for the full queue");
+        assert!(took < Duration::from_secs(1), "{took:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bounded_connect_reaches_a_listener_and_reports_a_missing_one() {
+        use std::io::{BufRead, Write};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ok.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(&conn).read_line(&mut line).unwrap();
+            (&conn).write_all(line.to_uppercase().as_bytes()).unwrap();
+        });
+        let path = path.to_string_lossy().into_owned();
+        let info = InstanceInfo {
+            v: 1,
+            pid: 1,
+            started: 0,
+            exe: String::new(),
+            token: String::new(),
+            endpoint: path.clone(),
+            privilege: String::new(),
+        };
+        let reply = imp::exchange(&info, "hello\n", Duration::from_secs(5)).unwrap();
+        assert_eq!(reply.trim_end(), "HELLO");
+        server.join().unwrap();
+        let gone = tmp.path().join("none.sock").to_string_lossy().into_owned();
+        let err = imp::connect_within(&gone, Instant::now() + Duration::from_secs(1)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        let long = "x".repeat(4096);
+        let err = imp::connect_within(&long, Instant::now() + Duration::from_secs(1)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    /// The connection is closed on exec, so a child started later gets no copy, and
+    /// blocking again for the exchange.
+    #[cfg(unix)]
+    #[test]
+    fn a_bounded_connect_is_closed_on_exec_and_blocking() {
+        use std::os::unix::io::AsRawFd;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ok.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let path = path.to_string_lossy().into_owned();
+        let conn = imp::connect_within(&path, Instant::now() + Duration::from_secs(1)).unwrap();
+        let fd = conn.as_raw_fd();
+        // SAFETY: reading the flags of a descriptor `conn` owns.
+        let (fd_flags, fl_flags) = unsafe {
+            (
+                libc::fcntl(fd, libc::F_GETFD),
+                libc::fcntl(fd, libc::F_GETFL),
+            )
+        };
+        assert_ne!(fd_flags & libc::FD_CLOEXEC, 0);
+        assert_eq!(fl_flags & libc::O_NONBLOCK, 0);
     }
 }
