@@ -951,8 +951,15 @@ fn reply_to_check(reply: &str, key: &str) -> CheckAnswer {
     if status == "200" && answered {
         CheckAnswer::Answered
     } else {
+        // Hide the key before cutting, so no piece of it is left at the cut. An empty
+        // key hides nothing (replacing "" would put *** between every character).
+        let text = if key.is_empty() {
+            text.to_string()
+        } else {
+            text.replace(key, "***")
+        };
         let text: String = text.chars().take(200).collect();
-        CheckAnswer::Failed(format!("HTTP {}: {}", status, text.replace(key, "***")))
+        CheckAnswer::Failed(format!("HTTP {}: {}", status, text))
     }
 }
 
@@ -1913,6 +1920,17 @@ mod tests {
         assert_eq!(
             reply_to_check("", "k"),
             CheckAnswer::Failed("HTTP : ".into())
+        );
+        // No key: the text is kept as it is.
+        assert_eq!(
+            reply_to_check(&reply("401", "no key"), ""),
+            CheckAnswer::Failed("HTTP 401: no key".into())
+        );
+        // A key across the 200-character cut is still hidden, not half shown.
+        let long = format!("{}sk-secret-1", "x".repeat(195));
+        assert_eq!(
+            reply_to_check(&reply("401", &long), "sk-secret-1"),
+            CheckAnswer::Failed(format!("HTTP 401: {}***", "x".repeat(195)))
         );
     }
 
