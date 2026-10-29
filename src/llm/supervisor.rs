@@ -16,7 +16,7 @@
 //! `LLAMA_API_KEY`. Readiness is `/health`, then `/v1/models` with the key must list
 //! the role's alias, which tells our server from another program on the same port.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -372,6 +372,11 @@ struct Inner {
     /// The number of the last stop asked for, and of the last one done.
     stop_asked: u64,
     stop_done: u64,
+    /// Stops whose pause gave up waiting: the supervisor thread skips them if it has
+    /// not begun them yet.
+    stop_withdrawn: BTreeSet<u64>,
+    /// The last stop the supervisor thread began.
+    stop_begun: u64,
     /// While above zero nothing is started (see [`RuntimeSupervisor::pause`]).
     paused: usize,
 }
@@ -445,6 +450,8 @@ impl RuntimeSupervisor {
                 worker_dead: None,
                 stop_asked: 0,
                 stop_done: 0,
+                stop_withdrawn: BTreeSet::new(),
+                stop_begun: 0,
                 paused: 0,
             }),
             cv: Condvar::new(),
@@ -586,15 +593,32 @@ impl RuntimeSupervisor {
     /// Ends the server and starts none until the returned guard is dropped; requests
     /// meanwhile wait. Returns [`super::lock::RUNTIME_NOT_STOPPED`] if the supervisor
     /// thread did not confirm the stop within `timeout` (nothing stays paused then).
+    ///
+    /// Each pause's stop has its own number. When the pause gives up, its stop is
+    /// withdrawn: if the supervisor thread has not begun it, it never runs, so the
+    /// server the user is working with is not ended later for a change that did not
+    /// happen. A stop already begun runs to its end.
     pub fn pause(self: &Arc<Self>, timeout: Duration) -> Result<PauseGuard, String> {
         self.shared.lock().paused += 1;
         let guard = PauseGuard { sup: self.clone() };
         let seq = self.ask_stop();
         if self.wait_stopped(seq, timeout) {
-            Ok(guard)
-        } else {
-            Err(super::lock::RUNTIME_NOT_STOPPED.to_string())
+            return Ok(guard);
         }
+        let mut g = self.shared.lock();
+        if g.stop_done >= seq {
+            // Confirmed just now.
+            return Ok(guard);
+        }
+        if g.stop_begun < seq {
+            g.stop_withdrawn.insert(seq);
+            // Nothing else asked for a stop since: let a start that is under way go on.
+            let others = (g.stop_done + 1..=g.stop_asked).any(|s| !g.stop_withdrawn.contains(&s));
+            if !others {
+                self.shared.cancel.store(false, Ordering::SeqCst);
+            }
+        }
+        Err(super::lock::RUNTIME_NOT_STOPPED.to_string())
     }
 
     /// Clears [`RuntimeState::Failed`] for `role`; the next request tries again. After
@@ -914,6 +938,14 @@ impl Worker {
     /// server is ended, its record cleared and the lock given back.
     fn stop_all(&mut self, seq: u64) {
         self.hook(Hook::StopAll);
+        {
+            let mut g = self.shared.lock();
+            if g.stop_withdrawn.remove(&seq) {
+                // Its pause gave up; nobody waits for it.
+                return;
+            }
+            g.stop_begun = g.stop_begun.max(seq);
+        }
         self.shared.cancel.store(false, Ordering::SeqCst);
         self.restart_at = None;
         if let Some(r) = &self.running {
@@ -928,6 +960,7 @@ impl Worker {
             g.state = RuntimeState::Stopped;
         }
         g.stop_done = g.stop_done.max(seq);
+        g.stop_withdrawn.retain(|s| *s > seq);
         drop(g);
         self.shared.cv.notify_all();
     }

@@ -1631,18 +1631,31 @@ fn a_request_during_a_change_waits_for_it() {
 }
 
 /// A stop the supervisor thread does not confirm in time leaves the files alone, says
-/// so, and leaves nothing paused.
+/// so, and leaves nothing paused. The stop is withdrawn: when the supervisor thread
+/// gets to it later, the server the user works with keeps running.
 #[test]
 fn a_change_is_refused_when_the_stop_is_not_confirmed_in_time() {
     let _one = serial();
     let w = world(&[Feature::Script]);
     let seen = Arc::new(Launches::default());
     let mut cfg = config(&w.layout, &["ok"], &seen);
-    let stuck = Arc::new(AtomicBool::new(true));
-    let st = stuck.clone();
+    // The supervisor thread is held at the stop until the test lets it go.
+    let (held, release) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let past = Arc::new(AtomicBool::new(false));
+    let (h, r, p) = (held.clone(), release.clone(), past.clone());
     cfg.test_hook = Some(Arc::new(move |at| {
-        if at == Hook::StopAll && st.swap(false, Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(1500));
+        // The first regular check after the stop was let go: the stop is behind it.
+        if at == Hook::Tick && r.load(Ordering::SeqCst) {
+            p.store(true, Ordering::SeqCst);
+        }
+        if at == Hook::StopAll && !h.swap(true, Ordering::SeqCst) {
+            let until = Instant::now() + Duration::from_secs(20);
+            while !r.load(Ordering::SeqCst) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }));
     let sup = supervisor::register(cfg);
@@ -1652,24 +1665,23 @@ fn a_change_is_refused_when_the_stop_is_not_confirmed_in_time() {
         feature: Feature::Script,
         delete: true,
     };
-    let t = Instant::now();
     assert_eq!(
         change_files_within(&w.layout, &change, Duration::from_millis(300)),
         Err(lock::RUNTIME_NOT_STOPPED.to_string())
     );
-    assert!(t.elapsed() < Duration::from_millis(1200));
+    assert!(held.load(Ordering::SeqCst), "the stop was not handled yet");
     assert!(lock::localize(lock::RUNTIME_NOT_STOPPED, true).contains("멈추지 않아"));
     let state = InstalledState::load(&w.layout).unwrap();
     assert!(state.record(Feature::Script).is_some());
     assert!(w.layout.blob(&sha(b"lfm3")).exists());
-    // Not left paused: the late stop ends the server, and the next request starts one.
-    assert!(eventually(5, || sup.status().state == RuntimeState::Stopped));
-    assert!(gone(pid));
+    // The supervisor thread now gets to the withdrawn stop and skips it.
+    release.store(true, Ordering::SeqCst);
+    assert!(eventually(10, || past.load(Ordering::SeqCst)));
     let ep = sup.endpoint(Role::Script).unwrap();
-    assert_eq!(
-        ask(&ep).unwrap(),
-        format!("OK from script pid {}", pid_of(&sup))
-    );
+    assert_eq!(ask(&ep).unwrap(), format!("OK from script pid {}", pid));
+    assert!(!gone(pid));
+    assert_eq!(sup.status().state, RuntimeState::Ready(Role::Script));
+    assert_eq!(seen.count(), 1, "not ended and started again");
     drop(ep);
     supervisor::shutdown_all();
 }
