@@ -802,7 +802,7 @@ enum CheckFail {
 }
 
 /// What the request of the check after an update came back with.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 enum CheckAnswer {
     Answered,
     /// The HTTP client gave up waiting.
@@ -892,7 +892,12 @@ fn check_request(
         }
         Err(e) => return CheckAnswer::Failed(e.to_string()),
     }
-    let reply = String::from_utf8_lossy(&reply);
+    reply_to_check(&String::from_utf8_lossy(&reply), key)
+}
+
+/// What the server's HTTP reply to the check says: answered only with status 200 and
+/// a chat message.
+fn reply_to_check(reply: &str, key: &str) -> CheckAnswer {
     let (head, text) = reply.split_once("\r\n\r\n").unwrap_or((&reply, ""));
     let status = head.split_whitespace().nth(1).unwrap_or("");
     let answered = serde_json::from_str::<serde_json::Value>(text)
@@ -1801,6 +1806,33 @@ mod tests {
     fn the_check_request_outlasts_the_first_check_limit() {
         let cfg = SupervisorConfig::new(crate::llm::store::Layout::new("/x".into()));
         assert!(check_request_timeout(&cfg) >= cfg.first_check_limit * 4);
+    }
+
+    #[test]
+    fn a_check_reply_counts_only_with_status_200_and_a_message() {
+        let ok = r#"{"choices":[{"message":{"role":"assistant","content":"OK"}}]}"#;
+        let reply =
+            |status: &str, body: &str| format!("HTTP/1.1 {} X\r\nA: b\r\n\r\n{}", status, body);
+        assert_eq!(
+            reply_to_check(&reply("200", ok), "k"),
+            CheckAnswer::Answered
+        );
+        assert_eq!(
+            reply_to_check(&reply("200", "{}"), "k"),
+            CheckAnswer::Failed("HTTP 200: {}".into())
+        );
+        assert!(matches!(
+            reply_to_check(&reply("500", ok), "k"),
+            CheckAnswer::Failed(_)
+        ));
+        assert_eq!(
+            reply_to_check(&reply("401", "bad key sk-1"), "sk-1"),
+            CheckAnswer::Failed("HTTP 401: bad key ***".into())
+        );
+        assert_eq!(
+            reply_to_check("", "k"),
+            CheckAnswer::Failed("HTTP : ".into())
+        );
     }
 
     #[test]
