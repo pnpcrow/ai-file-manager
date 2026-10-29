@@ -509,8 +509,22 @@ mod tests {
 
     impl FakeSlowStore {
         fn new(delay: Duration, answer: Result<(), KeyStoreError>) -> Self {
+            Self::with_timeout(Duration::from_millis(100), delay, answer)
+        }
+
+        /// For tests that are not about the timeout: on a busy machine the call's
+        /// thread may not even start within a short one.
+        fn patient(delay: Duration, answer: Result<(), KeyStoreError>) -> Self {
+            Self::with_timeout(Duration::from_secs(30), delay, answer)
+        }
+
+        fn with_timeout(
+            timeout: Duration,
+            delay: Duration,
+            answer: Result<(), KeyStoreError>,
+        ) -> Self {
             Self {
-                guard: CallGuard::with_timeout(Duration::from_millis(100)),
+                guard: CallGuard::with_timeout(timeout),
                 delay,
                 answer,
                 calls: Arc::default(),
@@ -568,7 +582,7 @@ mod tests {
 
     #[test]
     fn only_unavailable_answers_are_remembered() {
-        let unavailable = FakeSlowStore::new(
+        let unavailable = FakeSlowStore::patient(
             Duration::ZERO,
             Err(KeyStoreError::Unavailable("locked".into())),
         );
@@ -582,7 +596,7 @@ mod tests {
         ));
         assert_eq!(unavailable.calls(), 1);
 
-        let failed = FakeSlowStore::new(Duration::ZERO, Err(KeyStoreError::Failed("x".into())));
+        let failed = FakeSlowStore::patient(Duration::ZERO, Err(KeyStoreError::Failed("x".into())));
         assert!(failed.get("a").is_err());
         assert!(failed.get("a").is_err());
         assert_eq!(
@@ -591,7 +605,7 @@ mod tests {
             "a plain failure must not disable the store"
         );
 
-        let fine = FakeSlowStore::new(Duration::from_millis(10), Ok(()));
+        let fine = FakeSlowStore::patient(Duration::from_millis(10), Ok(()));
         assert_eq!(fine.get("a"), Ok(None));
         assert_eq!(fine.get("a"), Ok(None));
         assert_eq!(fine.calls(), 2);

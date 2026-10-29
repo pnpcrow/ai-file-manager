@@ -78,6 +78,12 @@ impl Layout {
         self.root.join("state").join("runtime.lock")
     }
 
+    /// Who holds the runtime lock (see [`super::lock::RuntimeOwner`]). A separate file,
+    /// because on Windows the locked byte of `runtime.lock` cannot be read.
+    pub fn runtime_owner_file(&self) -> PathBuf {
+        self.root.join("state").join("runtime.owner")
+    }
+
     /// The servers the holder of the runtime lock started (see [`super::child`]).
     pub fn runtime_pids_file(&self) -> PathBuf {
         self.root.join("state").join("runtime.pids")
@@ -87,6 +93,16 @@ impl Layout {
     /// [`super::supervisor`]).
     pub fn update_checks_file(&self) -> PathBuf {
         self.root.join("state").join("update_checks.json")
+    }
+
+    /// Held for its whole life by the app's main process (see [`crate::instance`]).
+    pub fn instance_lock_file(&self) -> PathBuf {
+        self.root.join("state").join("instance.lock")
+    }
+
+    /// How a second launch reaches the main process (see [`crate::instance`]).
+    pub fn instance_info_file(&self) -> PathBuf {
+        self.root.join("state").join("instance.json")
     }
 
     /// `llama-server` output.

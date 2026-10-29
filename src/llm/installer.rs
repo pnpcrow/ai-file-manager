@@ -630,7 +630,25 @@ pub fn spawn_install(
     }
 }
 
-/// Where the installer keeps its files, if a per-user folder is known.
+/// Where the installer keeps its files, if a per-user folder is known and the local AI
+/// is not off for this run (see [`turn_off_local_ai`]).
 pub fn default_layout() -> Option<Layout> {
+    if local_ai_off().is_some() {
+        return None;
+    }
     super::store::default_root().map(Layout::new)
+}
+
+static LOCAL_AI_OFF: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Emergency mode: this process could not take the instance lock, so it must not run
+/// the local AI or install anything (another copy of the app may). The app still opens.
+/// Lasts for the rest of the process; the first reason is kept.
+pub fn turn_off_local_ai(reason: String) {
+    let _ = LOCAL_AI_OFF.set(reason);
+}
+
+/// Why the local AI is off for this run, if it is.
+pub fn local_ai_off() -> Option<&'static str> {
+    LOCAL_AI_OFF.get().map(String::as_str)
 }

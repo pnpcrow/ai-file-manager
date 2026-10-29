@@ -3,7 +3,9 @@
 //!
 //! - Windows: every server joins one Job object created with
 //!   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`; when the app ends in any way the job handle
-//!   closes and the system ends the servers. No console window is opened.
+//!   closes and the system ends the servers. The server is started suspended, put in the
+//!   job, and only then resumed, so it cannot start a process outside the job first. No
+//!   console window is opened.
 //! - Linux: the server gets `PR_SET_PDEATHSIG = SIGKILL`. The signal fires when the
 //!   *thread* that started it ends, so servers are only started from the supervisor's
 //!   thread, which lives as long as the app.
@@ -75,12 +77,14 @@ pub fn spawn_guarded(cmd: &mut Command) -> io::Result<Child> {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+            use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+            // Suspended: it runs no code (and starts no process) until it is in the job.
+            cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
         }
         #[allow(unused_mut)]
         let mut child = cmd.spawn()?;
         #[cfg(windows)]
-        if let Err(e) = win::adopt(&child) {
+        if let Err(e) = win::adopt(&child).and_then(|()| win::resume(&child)) {
             // Without the job the server could outlive the app: do not use it.
             let _ = child.kill();
             let _ = child.wait();
@@ -177,6 +181,12 @@ pub fn write_records(
 /// Ends the servers a previous holder of the runtime lock recorded and left running,
 /// then clears the record. A pid is ended only if its program and start time are still
 /// the recorded ones, so a reused pid is never touched. Returns the pids ended.
+///
+/// A record without a start time (written before start times were recorded) cannot
+/// tell its server from a later process with the same pid. Where the system reports
+/// start times (Linux, Windows) it is therefore never ended, only cleared; there the
+/// server ended with the app anyway (parent-death signal, job object). On macOS no
+/// start times exist, so the program alone decides, as for every record there.
 pub fn clean_stale(layout: &Layout, held: &RuntimeLock) -> Vec<u32> {
     let mut ended = Vec::new();
     for rec in read_records(layout) {
@@ -203,8 +213,7 @@ fn end_if_recorded(rec: &PidRecord) -> bool {
     // SAFETY: pidfd_open(2) takes a pid and flags and returns a new descriptor or -1.
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
     if fd < 0 {
-        if io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS) {
-            // Kernels before 5.3: check, then a plain kill.
+        if pidfd_unavailable(io::Error::last_os_error().raw_os_error()) {
             return is_recorded(rec.pid, rec) && kill(rec.pid);
         }
         return false;
@@ -227,6 +236,14 @@ fn end_if_recorded(rec: &PidRecord) -> bool {
         )
     };
     sent == 0
+}
+
+/// Whether pidfd_open failed because pidfds cannot be used here, rather than because of
+/// the pid: ENOSYS on kernels before 5.3, EPERM where a seccomp filter (some container
+/// runtimes) blocks the call. Then the check is followed by a plain kill.
+#[cfg(target_os = "linux")]
+fn pidfd_unavailable(errno: Option<i32>) -> bool {
+    matches!(errno, Some(libc::ENOSYS) | Some(libc::EPERM))
 }
 
 #[cfg(windows)]
@@ -321,15 +338,19 @@ mod win {
     use std::path::PathBuf;
     use std::process::Child;
     use std::sync::OnceLock;
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
         SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
-        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+        GetProcessTimes, OpenProcess, OpenThread, QueryFullProcessImageNameW, ResumeThread,
+        TerminateProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+        THREAD_SUSPEND_RESUME,
     };
 
     /// The job handle, kept open for the life of the app; 0 if it could not be made.
@@ -373,6 +394,53 @@ mod win {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// Resumes the threads of `child`, which was started suspended (it has one: its
+    /// main thread). Fails when no thread could be resumed.
+    pub fn resume(child: &Child) -> io::Result<()> {
+        let pid = child.id();
+        // SAFETY: plain snapshot call; the handle is checked and closed below.
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snap == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let snap = Handle(snap);
+        // SAFETY: all-zero is a valid THREADENTRY32; dwSize is set as required.
+        let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let mut resumed = 0;
+        // SAFETY: `entry` is writable and sized; `snap` is open.
+        let mut more = unsafe { Thread32First(snap.0, &mut entry) } != 0;
+        while more {
+            if entry.th32OwnerProcessID == pid {
+                // SAFETY: plain OpenThread; the handle is checked.
+                let t = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+                if !t.is_null() {
+                    let t = Handle(t);
+                    // SAFETY: `t` is open with THREAD_SUSPEND_RESUME.
+                    if unsafe { ResumeThread(t.0) } != u32::MAX {
+                        resumed += 1;
+                    }
+                }
+            }
+            // SAFETY: as above.
+            more = unsafe { Thread32Next(snap.0, &mut entry) } != 0;
+        }
+        if resumed == 0 {
+            return Err(io::Error::other("could not resume the started server"));
+        }
+        Ok(())
+    }
+
+    /// An open handle, closed on drop.
+    struct Handle(HANDLE);
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // SAFETY: our open handle.
+            unsafe { CloseHandle(self.0) };
+        }
     }
 
     /// An open process handle, closed on drop.
@@ -442,5 +510,20 @@ mod win {
         };
         // SAFETY: `p` is open with PROCESS_TERMINATE.
         ours(exe, start) && unsafe { TerminateProcess(p.0, 1) } != 0
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocked_or_missing_pidfds_fall_back_to_a_checked_kill() {
+        assert!(pidfd_unavailable(Some(libc::ENOSYS)));
+        assert!(pidfd_unavailable(Some(libc::EPERM)));
+        // The pid is gone, or the call was wrong: nothing to end.
+        assert!(!pidfd_unavailable(Some(libc::ESRCH)));
+        assert!(!pidfd_unavailable(Some(libc::EINVAL)));
+        assert!(!pidfd_unavailable(None));
     }
 }

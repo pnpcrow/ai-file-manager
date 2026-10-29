@@ -317,6 +317,18 @@ impl CommanderWindow {
     }
 }
 
+/// The result of [`WindowManager::close_window`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Closed {
+    Secondary,
+    /// The root window closed; the window with this id is now at index 0.
+    RootHandedOver {
+        new_root: usize,
+    },
+    /// It was the last open window: the app should end.
+    LastWindow,
+}
+
 pub struct WindowManager {
     pub windows: Vec<CommanderWindow>,
     next_tab_id: u64,
@@ -336,6 +348,28 @@ impl WindowManager {
         };
         mgr.spawn_window(clean_dir, second_dir, show_hidden);
         mgr
+    }
+
+    /// Closes window `idx`. Closing the root window (index 0, drawn in the app's main
+    /// viewport) while others are open hands the root over: the next open window moves
+    /// into index 0, so the app keeps running. Only the last window ends the app.
+    pub fn close_window(&mut self, idx: usize) -> Closed {
+        if idx != 0 {
+            if let Some(w) = self.windows.get_mut(idx) {
+                w.open = false;
+            }
+            return Closed::Secondary;
+        }
+        if !self.windows.iter().skip(1).any(|w| w.open) {
+            return Closed::LastWindow;
+        }
+        self.windows.remove(0);
+        while !self.windows[0].open {
+            self.windows.remove(0);
+        }
+        Closed::RootHandedOver {
+            new_root: self.windows[0].window_id,
+        }
     }
 
     pub fn alloc_tab_id(&mut self) -> u64 {
@@ -498,5 +532,48 @@ impl WindowManager {
         for win in &mut self.windows {
             win.refresh_all(show_hidden);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manager(n: usize) -> (tempfile::TempDir, WindowManager) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut m = WindowManager::new(tmp.path().to_path_buf(), false);
+        for _ in 1..n {
+            m.spawn_window(tmp.path().to_path_buf(), tmp.path().to_path_buf(), false);
+        }
+        (tmp, m)
+    }
+
+    fn ids(m: &WindowManager) -> Vec<usize> {
+        m.windows.iter().map(|w| w.window_id).collect()
+    }
+
+    #[test]
+    fn closing_the_root_window_hands_it_to_the_next_open_one() {
+        let (_tmp, mut m) = manager(3);
+        assert_eq!(m.close_window(1), Closed::Secondary);
+        assert!(!m.windows[1].open);
+        // Window 1 is closed but not yet removed: window 2 becomes the root.
+        assert_eq!(m.close_window(0), Closed::RootHandedOver { new_root: 2 });
+        assert_eq!(ids(&m), vec![2]);
+        assert_eq!(m.close_window(0), Closed::LastWindow);
+        assert_eq!(
+            ids(&m),
+            vec![2],
+            "the last window is left for the app to end"
+        );
+    }
+
+    #[test]
+    fn a_single_window_is_the_last_one() {
+        let (_tmp, mut m) = manager(1);
+        assert_eq!(m.close_window(0), Closed::LastWindow);
+        let (_tmp2, mut m) = manager(2);
+        assert_eq!(m.close_window(0), Closed::RootHandedOver { new_root: 1 });
+        assert_eq!(ids(&m), vec![1]);
     }
 }

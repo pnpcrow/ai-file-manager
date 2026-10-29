@@ -17,13 +17,29 @@
 //! - `dieonmodels`: answers `/health`, then exits when asked for `/v1/models`.
 //! - `badchat`: chat requests fail with 500.
 //! - `slowchat:<ms>`: chat requests answer after that long.
+//! - `freeze`: works until the first chat request; from then on nothing is answered,
+//!   not even `/health` (connections are held open), and nothing is printed.
+//!
+//! With `AIFM_FAKE_HEALTH_LOG` set, every `/health` request appends a line to that
+//! file before it is answered.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+static FROZEN: AtomicBool = AtomicBool::new(false);
+
+fn hold(stream: TcpStream) {
+    std::thread::spawn(move || {
+        let _keep = stream;
+        std::thread::sleep(Duration::from_secs(3600));
+    });
+}
 
 pub const ARGS_ENV: &str = "AIFM_FAKE_ARGS";
 pub const MODE_ENV: &str = "AIFM_FAKE_MODE";
+pub const HEALTH_LOG_ENV: &str = "AIFM_FAKE_HEALTH_LOG";
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     let i = args.iter().position(|a| a == name)?;
@@ -86,6 +102,10 @@ pub fn fake_server_main() {
             continue;
         };
         let (mode, key, alias) = (mode.clone(), key.clone(), alias.clone());
+        if FROZEN.load(Ordering::SeqCst) {
+            hold(stream);
+            continue;
+        }
         let ready = started.elapsed() >= load;
         if let Some(ms) = mode.strip_prefix("mute:") {
             if started.elapsed() >= load + Duration::from_millis(ms.parse().unwrap()) {
@@ -131,6 +151,16 @@ fn handle(stream: TcpStream, mode: &str, key: &str, alias: &str, ready: bool) {
     let mut body = vec![0u8; len];
     let _ = reader.read_exact(&mut body);
     let authed = auth == format!("Bearer {}", key);
+    if path == "/health" {
+        if let Ok(log) = std::env::var(HEALTH_LOG_ENV) {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+                .unwrap();
+            f.write_all(b"health\n").unwrap();
+        }
+    }
     let (status, text) = match (method.as_str(), path.as_str()) {
         ("GET", "/health") if ready => (200, r#"{"status":"ok"}"#.to_string()),
         ("GET", "/health") => (503, r#"{"error":{"message":"Loading model"}}"#.to_string()),
@@ -149,6 +179,11 @@ fn handle(stream: TcpStream, mode: &str, key: &str, alias: &str, ready: bool) {
                 200,
                 format!(r#"{{"object":"list","data":[{{"id":"{}"}}]}}"#, id),
             )
+        }
+        ("POST", "/v1/chat/completions") if mode == "freeze" => {
+            FROZEN.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_secs(3600));
+            return;
         }
         ("POST", "/v1/chat/completions") if mode == "badchat" => {
             (500, r#"{"error":{"message":"broken"}}"#.to_string())

@@ -16,7 +16,7 @@
 //! `LLAMA_API_KEY`. Readiness is `/health`, then `/v1/models` with the key must list
 //! the role's alias, which tells our server from another program on the same port.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -81,12 +81,35 @@ pub struct SupervisorConfig {
     pub request_timeout: Duration,
     /// Time between `SIGTERM` and `SIGKILL` on Unix.
     pub grace: Duration,
-    /// Limit for the one chat request that checks a feature after an update.
+    /// The check after an update gives up as "stuck" when, for this long, it got no
+    /// answer and the server showed no sign of work (no `/health` answer, no output).
     pub check_timeout: Duration,
-    /// Called on the supervisor thread after an idle stop was decided, before the server
-    /// is ended. Only tests set it, to hold that moment open.
+    /// How long the check after an update may take while the server shows signs of
+    /// work (a first answer after an update can be slow). After that the new version
+    /// is kept and "still preparing" is shown; it is checked again at the next start.
+    pub first_check_limit: Duration,
+    /// Called on the supervisor thread at the points in [`Hook`]. Only tests set it, to
+    /// hold a moment open or to make the thread fail there.
     #[doc(hidden)]
-    pub idle_stop_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub test_hook: Option<Arc<dyn Fn(Hook) + Send + Sync>>,
+}
+
+/// Points on the supervisor thread where [`SupervisorConfig::test_hook`] is called.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hook {
+    /// An idle stop was decided; the server is not ended yet.
+    IdleStop,
+    /// A regular check of a running server begins.
+    Tick,
+    /// A stop request was received and is not handled yet.
+    StopAll,
+    /// A server is about to be started; the state is already "starting".
+    Start,
+    /// A request for a server was received and is not handled yet.
+    Ensure,
+    /// The state is "stopping"; the server is not ended yet.
+    Stopping,
 }
 
 impl SupervisorConfig {
@@ -114,7 +137,8 @@ impl SupervisorConfig {
             request_timeout: Duration::from_secs(120),
             grace: Duration::from_secs(3),
             check_timeout: Duration::from_secs(30),
-            idle_stop_hook: None,
+            first_check_limit: Duration::from_secs(5 * 60),
+            test_hook: None,
         }
     }
 }
@@ -127,6 +151,8 @@ pub enum RuntimeState {
     Ready(Role),
     /// It crashed and is started again shortly.
     Restarting(Role),
+    /// A stop was asked for and the server is being ended.
+    Stopping(Role),
     /// It failed too often; nothing is tried until "retry".
     Failed(Role),
 }
@@ -137,8 +163,9 @@ pub enum RuntimeError {
     NotInstalled(Role),
     /// Installed, but a file is missing or damaged.
     Broken(Role, String),
-    /// Another app process runs the local AI (`state/runtime.lock`).
-    Busy,
+    /// Another app process runs the local AI (`state/runtime.lock`); its pid when
+    /// known.
+    Busy(Option<u32>),
     /// Gave up after repeated failures; "retry" clears it.
     Failed(Role, String),
     /// This start failed.
@@ -147,6 +174,8 @@ pub enum RuntimeError {
     Timeout(Role),
     /// The app is closing.
     ShutDown,
+    /// The supervisor thread stopped after an internal error; "retry" starts it again.
+    Internal(String),
 }
 
 impl RuntimeError {
@@ -176,7 +205,16 @@ impl RuntimeError {
                     format!("The local {} model files are damaged ({}). Install it again under [Local AI].", r.label(false), why)
                 }
             }
-            RuntimeError::Busy => super::lock::localize(RUNTIME_BUSY, is_ko),
+            RuntimeError::Busy(pid) => super::lock::localize(
+                &super::lock::runtime_busy(
+                    pid.map(|pid| super::lock::RuntimeOwner {
+                        pid,
+                        instance: String::new(),
+                    })
+                    .as_ref(),
+                ),
+                is_ko,
+            ),
             RuntimeError::Failed(r, why) => {
                 if is_ko {
                     format!("로컬 {} 서버가 계속 실패해 멈췄습니다: {}. [로컬 AI]에서 \"다시 시도\"를 누르세요.", r.label(true), why)
@@ -212,6 +250,13 @@ impl RuntimeError {
                     "The app is closing.".to_string()
                 }
             }
+            RuntimeError::Internal(why) => {
+                if is_ko {
+                    format!("로컬 AI 관리 기능이 내부 오류로 멈췄습니다: {}. 서버는 끝냈습니다. [로컬 AI]에서 \"다시 시도\"를 누르세요.", why)
+                } else {
+                    format!("The local AI manager stopped after an internal error: {}. Its server was ended. Press \"Retry\" under [Local AI].", why)
+                }
+            }
         }
     }
 }
@@ -223,6 +268,9 @@ pub enum Notice {
     UpdateRolledBack(Feature),
     /// The check after an update failed and going back failed too.
     UpdateCheckFailed(Feature, String),
+    /// The updated version has not answered its check yet but is working; it is used
+    /// and checked again at its next start.
+    UpdateStillPreparing(Feature),
 }
 
 impl Notice {
@@ -236,6 +284,16 @@ impl Notice {
                     )
                 } else {
                     format!("⚠ {} failed its check after the update; the previous version is used again.", f.label(false))
+                }
+            }
+            Notice::UpdateStillPreparing(f) => {
+                if is_ko {
+                    format!(
+                        "⏳ 업데이트한 {}이(가) 아직 준비 중입니다(첫 답이 늦습니다). 새 판을 그대로 쓰고, 다음에 켤 때 다시 확인합니다.",
+                        f.label(true)
+                    )
+                } else {
+                    format!("⏳ The updated {} is still preparing (its first answer is slow). The new version is used and checked again at its next start.", f.label(false))
                 }
             }
             Notice::UpdateCheckFailed(f, why) => {
@@ -275,7 +333,8 @@ pub struct RuntimeStatus {
 
 enum Cmd {
     Ensure(Role),
-    StopAll,
+    /// Stop everything; numbered so the asker knows when its request was done.
+    StopAll(u64),
     Retry(Role),
     Shutdown,
 }
@@ -308,6 +367,18 @@ struct Inner {
     log_seq: u64,
     pid: Option<u32>,
     shut_down: bool,
+    /// The supervisor thread ended after a panic (see `Drop for Worker`).
+    worker_dead: Option<String>,
+    /// The number of the last stop asked for, and of the last one done.
+    stop_asked: u64,
+    stop_done: u64,
+    /// Stops whose pause gave up waiting: the supervisor thread skips them if it has
+    /// not begun them yet.
+    stop_withdrawn: BTreeSet<u64>,
+    /// The last stop the supervisor thread began.
+    stop_begun: u64,
+    /// While above zero nothing is started (see [`RuntimeSupervisor::pause`]).
+    paused: usize,
 }
 
 struct Shared {
@@ -376,24 +447,19 @@ impl RuntimeSupervisor {
                 log_seq: 0,
                 pid: None,
                 shut_down: false,
+                worker_dead: None,
+                stop_asked: 0,
+                stop_done: 0,
+                stop_withdrawn: BTreeSet::new(),
+                stop_begun: 0,
+                paused: 0,
             }),
             cv: Condvar::new(),
             tx: Mutex::new(tx),
             cancel: AtomicBool::new(false),
             log_file: Mutex::new(None),
         });
-        let worker = Worker {
-            shared: shared.clone(),
-            rx,
-            running: None,
-            lock: None,
-            failures: HashMap::new(),
-            restart_at: None,
-        };
-        let thread = std::thread::Builder::new()
-            .name("llama-runtime".into())
-            .spawn(move || worker.run())
-            .expect("spawn the runtime thread");
+        let thread = spawn_worker(&shared, rx).expect("spawn the runtime thread");
         Arc::new(RuntimeSupervisor {
             shared,
             thread: Mutex::new(Some(thread)),
@@ -413,6 +479,9 @@ impl RuntimeSupervisor {
         loop {
             if g.shut_down {
                 return Err(RuntimeError::ShutDown);
+            }
+            if let Some(why) = &g.worker_dead {
+                return Err(RuntimeError::Internal(why.clone()));
             }
             if let Some(why) = g.failed.get(&role) {
                 return Err(RuntimeError::Failed(role, why.clone()));
@@ -435,7 +504,9 @@ impl RuntimeSupervisor {
                     return Err(e.clone());
                 }
             }
-            if asked.is_none_or(|since| g.attempts > since) {
+            // Not sent while paused, but when the pause ends. One sent before is queued
+            // before the pause's stop, so it ends as a finished attempt (or `failed`).
+            if g.paused == 0 && asked.is_none_or(|since| g.attempts > since) {
                 asked = Some(g.attempts);
                 sh.send(Cmd::Ensure(role));
             }
@@ -473,18 +544,29 @@ impl RuntimeSupervisor {
     /// "Unload all now": ends the server without waiting for running requests (they
     /// fail). Returns at once.
     pub fn stop_all(&self) {
-        self.shared.cancel.store(true, Ordering::SeqCst);
-        self.shared.send(Cmd::StopAll);
+        self.ask_stop();
     }
 
-    /// [`Self::stop_all`], then waits up to `timeout` for the server to be gone.
-    /// Returns whether it is.
-    pub fn stop_all_and_wait(&self, timeout: Duration) -> bool {
-        self.stop_all();
+    /// Asks for a stop and returns its number.
+    fn ask_stop(&self) -> u64 {
+        let seq = {
+            let mut g = self.shared.lock();
+            g.stop_asked += 1;
+            g.stop_asked
+        };
+        self.shared.cancel.store(true, Ordering::SeqCst);
+        self.shared.send(Cmd::StopAll(seq));
+        seq
+    }
+
+    /// Waits until the supervisor thread has done stop `seq`: its server is ended, its
+    /// record cleared and its runtime lock given back. A thread that is gone (closed,
+    /// or ended by a panic) ended its server when it went.
+    fn wait_stopped(&self, seq: u64, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut g = self.shared.lock();
         loop {
-            if g.pid.is_none() && !matches!(g.state, RuntimeState::Starting(_)) {
+            if g.stop_done >= seq || g.worker_dead.is_some() || g.shut_down {
                 return true;
             }
             let now = Instant::now();
@@ -500,9 +582,75 @@ impl RuntimeSupervisor {
         }
     }
 
-    /// Clears [`RuntimeState::Failed`] for `role`; the next request tries again.
+    /// [`Self::stop_all`], then waits up to `timeout` for the supervisor thread to say
+    /// it is done. Returns whether it did. A server may be started again right after;
+    /// use [`Self::pause`] to keep it off.
+    pub fn stop_all_and_wait(&self, timeout: Duration) -> bool {
+        let seq = self.ask_stop();
+        self.wait_stopped(seq, timeout)
+    }
+
+    /// Ends the server and starts none until the returned guard is dropped; requests
+    /// meanwhile wait. Returns [`super::lock::RUNTIME_NOT_STOPPED`] if the supervisor
+    /// thread did not confirm the stop within `timeout` (nothing stays paused then).
+    ///
+    /// Each pause's stop has its own number. When the pause gives up, its stop is
+    /// withdrawn: if the supervisor thread has not begun it, it never runs, so the
+    /// server the user is working with is not ended later for a change that did not
+    /// happen. A stop already begun runs to its end.
+    pub fn pause(self: &Arc<Self>, timeout: Duration) -> Result<PauseGuard, String> {
+        self.shared.lock().paused += 1;
+        let guard = PauseGuard { sup: self.clone() };
+        let seq = self.ask_stop();
+        if self.wait_stopped(seq, timeout) {
+            return Ok(guard);
+        }
+        let mut g = self.shared.lock();
+        if g.stop_done >= seq {
+            // Confirmed just now.
+            return Ok(guard);
+        }
+        if g.stop_begun < seq {
+            g.stop_withdrawn.insert(seq);
+            // Nothing else asked for a stop since: let a start that is under way go on.
+            let others = (g.stop_done + 1..=g.stop_asked).any(|s| !g.stop_withdrawn.contains(&s));
+            if !others {
+                self.shared.cancel.store(false, Ordering::SeqCst);
+            }
+        }
+        Err(super::lock::RUNTIME_NOT_STOPPED.to_string())
+    }
+
+    /// Clears [`RuntimeState::Failed`] for `role`; the next request tries again. After
+    /// an internal error it starts a new supervisor thread first.
     pub fn retry(&self, role: Role) {
+        let mut thread = self.thread.lock().unwrap_or_else(|e| e.into_inner());
+        if self.shared.lock().worker_dead.is_some() {
+            if let Some(old) = thread.take() {
+                // It has ended (it set `worker_dead` last); this only collects it.
+                let _ = old.join();
+            }
+            // A stop asked for while it was gone must not cancel the next start.
+            self.shared.cancel.store(false, Ordering::SeqCst);
+            let (tx, rx) = mpsc::channel();
+            *self.shared.tx.lock().unwrap_or_else(|e| e.into_inner()) = tx;
+            match spawn_worker(&self.shared, rx) {
+                Ok(h) => {
+                    *thread = Some(h);
+                    let mut g = self.shared.lock();
+                    g.worker_dead = None;
+                    g.state = RuntimeState::Stopped;
+                    g.last_error = None;
+                }
+                Err(e) => {
+                    self.shared.lock().worker_dead = Some(format!("cannot start it again: {}", e));
+                    return;
+                }
+            }
+        }
+        drop(thread);
         self.shared.send(Cmd::Retry(role));
+        self.shared.cv.notify_all();
     }
 
     /// Ends the server and the supervisor thread. Later requests get
@@ -517,10 +665,40 @@ impl RuntimeSupervisor {
     }
 }
 
+/// Keeps servers off while it lives; see [`RuntimeSupervisor::pause`].
+#[must_use]
+pub struct PauseGuard {
+    sup: Arc<RuntimeSupervisor>,
+}
+
+impl Drop for PauseGuard {
+    fn drop(&mut self) {
+        let mut g = self.sup.shared.lock();
+        g.paused = g.paused.saturating_sub(1);
+        drop(g);
+        self.sup.shared.cv.notify_all();
+    }
+}
+
 impl Drop for RuntimeSupervisor {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Starts the supervisor thread.
+fn spawn_worker(shared: &Arc<Shared>, rx: mpsc::Receiver<Cmd>) -> std::io::Result<JoinHandle<()>> {
+    let worker = Worker {
+        shared: shared.clone(),
+        rx,
+        running: None,
+        lock: None,
+        failures: HashMap::new(),
+        restart_at: None,
+    };
+    std::thread::Builder::new()
+        .name("llama-runtime".into())
+        .spawn(move || worker.run())
 }
 
 fn target(
@@ -622,6 +800,39 @@ struct Running {
     health_fails: u32,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CheckFail {
+    /// No answer yet, but the server is working.
+    StillPreparing,
+    Failed(String),
+}
+
+/// What the request of the check after an update came back with.
+#[derive(Debug)]
+enum CheckAnswer {
+    Answered,
+    /// The HTTP client gave up waiting.
+    TimedOut(String),
+    Failed(String),
+}
+
+/// How long the request of the check after an update may take: clearly longer than
+/// `first_check_limit`, so the check's own clock (signs of work, then "still
+/// preparing") decides, not the HTTP client giving up first.
+fn check_request_timeout(cfg: &SupervisorConfig) -> Duration {
+    cfg.first_check_limit.saturating_mul(4)
+}
+
+/// Judges an answer to the check. `working`: the server showed a sign of work within
+/// `check_timeout`. A client timeout while it works means it is slow, not broken.
+fn judge_answer(answer: CheckAnswer, working: bool) -> Result<(), CheckFail> {
+    match answer {
+        CheckAnswer::Answered => Ok(()),
+        CheckAnswer::TimedOut(_) if working => Err(CheckFail::StillPreparing),
+        CheckAnswer::TimedOut(why) | CheckAnswer::Failed(why) => Err(CheckFail::Failed(why)),
+    }
+}
+
 enum StartFail {
     /// Another program had the port, or answered on it; try a new port.
     PortTaken(String),
@@ -640,9 +851,51 @@ struct Worker {
     restart_at: Option<(Role, Instant)>,
 }
 
+/// If the supervisor thread panics, its server must not be left running unwatched:
+/// this ends it, clears its record, gives the lock back and fails every waiting request.
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let role = self.running.as_ref().map(|r| r.role);
+        if let Some(mut r) = self.running.take() {
+            let _ = r.child.kill();
+            let _ = r.child.wait();
+        }
+        if let Some(lock) = &self.lock {
+            let _ = child::write_records(self.layout(), &[], lock);
+        }
+        let why = "the supervisor thread panicked".to_string();
+        let mut g = self.shared.lock();
+        let role = role.or(match &g.state {
+            RuntimeState::Starting(r)
+            | RuntimeState::Ready(r)
+            | RuntimeState::Restarting(r)
+            | RuntimeState::Stopping(r)
+            | RuntimeState::Failed(r) => Some(*r),
+            RuntimeState::Stopped => None,
+        });
+        g.state = role.map_or(RuntimeState::Stopped, RuntimeState::Failed);
+        g.ready = None;
+        g.pid = None;
+        g.swapping = false;
+        g.last_error = Some(RuntimeError::Internal(why.clone()));
+        g.worker_dead = Some(why);
+        drop(g);
+        self.shared.cv.notify_all();
+    }
+}
+
 impl Worker {
     fn cfg(&self) -> &SupervisorConfig {
         &self.shared.cfg
+    }
+
+    fn hook(&self, at: Hook) {
+        if let Some(h) = &self.shared.cfg.test_hook {
+            h(at);
+        }
     }
 
     fn layout(&self) -> &Layout {
@@ -653,18 +906,7 @@ impl Worker {
         loop {
             match self.rx.recv_timeout(self.cfg().poll) {
                 Ok(Cmd::Ensure(role)) => self.ensure(role),
-                Ok(Cmd::StopAll) => {
-                    self.shared.cancel.store(false, Ordering::SeqCst);
-                    self.restart_at = None;
-                    self.stop_running();
-                    self.release();
-                    let mut g = self.shared.lock();
-                    if !matches!(g.state, RuntimeState::Failed(_)) {
-                        g.state = RuntimeState::Stopped;
-                    }
-                    drop(g);
-                    self.shared.cv.notify_all();
-                }
+                Ok(Cmd::StopAll(seq)) => self.stop_all(seq),
                 Ok(Cmd::Retry(role)) => {
                     self.failures.remove(&role);
                     let mut g = self.shared.lock();
@@ -692,7 +934,41 @@ impl Worker {
         }
     }
 
+    /// Running → Stopping → Stopped, then the stop is marked done: only after the
+    /// server is ended, its record cleared and the lock given back.
+    fn stop_all(&mut self, seq: u64) {
+        self.hook(Hook::StopAll);
+        {
+            let mut g = self.shared.lock();
+            if g.stop_withdrawn.remove(&seq) {
+                // Its pause gave up; nobody waits for it.
+                return;
+            }
+            g.stop_begun = g.stop_begun.max(seq);
+        }
+        self.shared.cancel.store(false, Ordering::SeqCst);
+        self.restart_at = None;
+        if let Some(r) = &self.running {
+            self.shared.lock().state = RuntimeState::Stopping(r.role);
+            self.shared.cv.notify_all();
+            self.hook(Hook::Stopping);
+        }
+        self.stop_running();
+        self.release();
+        let mut g = self.shared.lock();
+        if !matches!(g.state, RuntimeState::Failed(_)) {
+            g.state = RuntimeState::Stopped;
+        }
+        g.stop_done = g.stop_done.max(seq);
+        g.stop_withdrawn.retain(|s| *s > seq);
+        drop(g);
+        self.shared.cv.notify_all();
+    }
+
+    /// Requests are not sent while paused (see `endpoint`), and one sent before a pause
+    /// is queued before its stop, so this never starts a server during a pause.
     fn ensure(&mut self, role: Role) {
+        self.hook(Hook::Ensure);
         if self.shared.lock().failed.contains_key(&role) {
             self.shared.cv.notify_all();
             return;
@@ -796,6 +1072,7 @@ impl Worker {
             g.ready = None;
         }
         self.shared.cv.notify_all();
+        self.hook(Hook::Start);
         if self.lock.is_none() {
             match RuntimeLock::try_acquire(self.layout()) {
                 Ok(lock) => {
@@ -808,7 +1085,10 @@ impl Worker {
                     }
                     self.lock = Some(lock);
                 }
-                Err(e) if e == RUNTIME_BUSY => return self.finish(role, Err(RuntimeError::Busy)),
+                Err(e) if e.starts_with(RUNTIME_BUSY) => {
+                    let pid = RuntimeLock::owner_of(self.layout()).map(|o| o.pid);
+                    return self.finish(role, Err(RuntimeError::Busy(pid)));
+                }
                 Err(e) => return self.finish(role, Err(RuntimeError::Start(role, e))),
             }
         }
@@ -900,8 +1180,9 @@ impl Worker {
         };
         self.shared
             .log(&format!("[app] checking {} after the update", feature.id()));
+        let port = r.port;
         let mut cfg = self.cfg().clone();
-        cfg.request_timeout = cfg.check_timeout;
+        cfg.request_timeout = check_request_timeout(&cfg);
         let client =
             OpenAiCompatClient::new(target(r.role, r.port, r.key.clone(), r.caps.clone(), &cfg));
         let probe = ChatRequest {
@@ -913,20 +1194,13 @@ impl Worker {
         // On its own thread, so closing the app or "unload now" does not wait for it.
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(client.chat(&probe).map_err(|e| e.to_string()));
+            let _ = tx.send(match client.chat(&probe) {
+                Ok(_) => CheckAnswer::Answered,
+                Err(AiError::Timeout(why)) => CheckAnswer::TimedOut(why),
+                Err(e) => CheckAnswer::Failed(e.to_string()),
+            });
         });
-        let answer = loop {
-            if self.shared.cancel.load(Ordering::SeqCst) {
-                break None;
-            }
-            match rx.recv_timeout(self.cfg().poll) {
-                Ok(a) => break Some(a),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    break Some(Err("the check ended without an answer".into()))
-                }
-            }
-        };
+        let answer = self.wait_for_check(&rx, port);
         let why = match answer {
             None => {
                 self.shared.log(&format!(
@@ -947,7 +1221,16 @@ impl Worker {
                 }
                 return true;
             }
-            Some(Err(why)) => why,
+            Some(Err(CheckFail::StillPreparing)) => {
+                // Working, just slow: keep it, and check again at the next start.
+                self.shared.log(&format!(
+                    "[app] {} has not answered its check yet but is working; keeping it",
+                    feature.id()
+                ));
+                self.shared.lock().notice = Some(Notice::UpdateStillPreparing(feature));
+                return true;
+            }
+            Some(Err(CheckFail::Failed(why))) => why,
         };
         self.shared.log(&format!(
             "[app] {} failed its check after the update: {}",
@@ -974,6 +1257,75 @@ impl Worker {
         }
         self.finish(launch.role, Err(RuntimeError::Failed(launch.role, failed)));
         false
+    }
+
+    /// Waits for the answer to the check after an update. While none came, the server
+    /// counts as loading as long as it shows signs of work (it runs and answers `/health`,
+    /// or writes output); after `check_timeout` without any it counts as stuck, and after
+    /// `first_check_limit` it is "still preparing". `None` when cancelled.
+    fn wait_for_check(
+        &mut self,
+        rx: &mpsc::Receiver<CheckAnswer>,
+        port: u16,
+    ) -> Option<Result<(), CheckFail>> {
+        let started = Instant::now();
+        let mut last_sign = Instant::now();
+        let mut log_seen = self.shared.lock().log_seq;
+        let mut asked_health = Instant::now();
+        // A health request runs on its own thread, so a stuck server cannot hold this up.
+        let mut health_answer: Option<mpsc::Receiver<bool>> = None;
+        loop {
+            if self.shared.cancel.load(Ordering::SeqCst) {
+                return None;
+            }
+            match rx.recv_timeout(self.cfg().poll) {
+                Ok(answer) => {
+                    if self.shared.lock().log_seq != log_seen {
+                        last_sign = Instant::now();
+                    }
+                    let working = last_sign.elapsed() < self.cfg().check_timeout;
+                    return Some(judge_answer(answer, working));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Some(Err(CheckFail::Failed(
+                        "the check ended without an answer".into(),
+                    )))
+                }
+            }
+            let seq = self.shared.lock().log_seq;
+            if seq != log_seen {
+                log_seen = seq;
+                last_sign = Instant::now();
+            }
+            if let Some(h) = &health_answer {
+                match h.try_recv() {
+                    Ok(true) => {
+                        last_sign = Instant::now();
+                        health_answer = None;
+                    }
+                    Ok(false) | Err(mpsc::TryRecvError::Disconnected) => health_answer = None,
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            if health_answer.is_none() && asked_health.elapsed() >= self.cfg().health_every {
+                asked_health = Instant::now();
+                let (tx, h) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(health(port).is_some());
+                });
+                health_answer = Some(h);
+            }
+            if last_sign.elapsed() >= self.cfg().check_timeout {
+                return Some(Err(CheckFail::Failed(format!(
+                    "no answer and no sign of work for {} s",
+                    self.cfg().check_timeout.as_secs_f32()
+                ))));
+            }
+            if started.elapsed() >= self.cfg().first_check_limit {
+                return Some(Err(CheckFail::StillPreparing));
+            }
+        }
     }
 
     fn open_log(&self) {
@@ -1129,6 +1481,9 @@ impl Worker {
             }
             return;
         };
+        if let Some(h) = &self.shared.cfg.test_hook {
+            h(Hook::Tick);
+        }
         if let Ok(Some(status)) = r.child.try_wait() {
             let why = format!("the server exited ({})", status);
             return self.crashed(why);
@@ -1140,10 +1495,11 @@ impl Worker {
                 // Decided under the same lock that hands out endpoints: from here on no
                 // request gets this server, so none can be cut off by the stop below.
                 g.ready = None;
-                g.swapping = true;
             }
             (std::mem::take(&mut g.suspect), idle)
         };
+        // Not when it is about to be ended anyway: a failed check would count a crash and
+        // restart a server nobody uses.
         if !idle && (suspect || r.last_health.elapsed() >= self.shared.cfg.health_every) {
             r.last_health = Instant::now();
             // Any HTTP answer counts as alive: a busy server may answer 503.
@@ -1158,9 +1514,7 @@ impl Worker {
         }
         if idle {
             let role = r.role;
-            if let Some(hook) = &self.shared.cfg.idle_stop_hook {
-                hook();
-            }
+            self.hook(Hook::IdleStop);
             self.shared.log(&format!(
                 "[app] unloading the {} server after idle time",
                 role.alias()
@@ -1250,7 +1604,9 @@ fn passed_checks(layout: &Layout) -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
-/// Only the holder of the runtime lock (the supervisor thread) writes this file.
+/// Only the holder of the runtime lock (the supervisor thread) writes this file. The
+/// new content is on disk before it replaces the old; on failure no temporary file is
+/// left behind.
 fn record_check(layout: &Layout, feature: Feature, print: &str) -> std::io::Result<()> {
     let mut all = passed_checks(layout);
     all.insert(feature.id().to_string(), print.to_string());
@@ -1259,6 +1615,8 @@ fn record_check(layout: &Layout, feature: Feature, print: &str) -> std::io::Resu
     fs::create_dir_all(dir)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(serde_json::to_string_pretty(&all)?.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    // A failed persist hands the temporary file back; dropping it deletes it.
     tmp.persist(&path).map_err(|e| e.error)?;
     Ok(())
 }
@@ -1355,5 +1713,81 @@ pub fn shutdown_all() {
     let all: Vec<_> = registry().drain().map(|(_, s)| s).collect();
     for s in all {
         s.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_check_request_outlasts_the_first_check_limit() {
+        let cfg = SupervisorConfig::new(crate::llm::store::Layout::new("/x".into()));
+        assert!(check_request_timeout(&cfg) >= cfg.first_check_limit * 4);
+    }
+
+    #[test]
+    fn a_check_timing_out_while_the_server_works_is_still_preparing() {
+        let late = || CheckAnswer::TimedOut("timed out reading response".into());
+        assert_eq!(judge_answer(late(), true), Err(CheckFail::StillPreparing));
+        assert_eq!(
+            judge_answer(late(), false),
+            Err(CheckFail::Failed("timed out reading response".into()))
+        );
+        assert_eq!(
+            judge_answer(CheckAnswer::Failed("500".into()), true),
+            Err(CheckFail::Failed("500".into()))
+        );
+        assert_eq!(judge_answer(CheckAnswer::Answered, false), Ok(()));
+    }
+
+    use super::*;
+    use crate::llm::store::BlobRef;
+
+    fn blob(sha: &str) -> BlobRef {
+        BlobRef {
+            sha256: sha.into(),
+            size: 1,
+            name: format!("{}.gguf", sha),
+        }
+    }
+
+    #[test]
+    fn a_fingerprint_covers_the_runtime_and_the_files_in_any_order() {
+        let set = |runtime: &str, shas: &[&str]| FileSet {
+            blobs: shas.iter().map(|s| blob(s)).collect(),
+            runtime: Some(runtime.into()),
+        };
+        let base = fingerprint(&set("llama-b1", &["a", "b"]));
+        assert_eq!(base, fingerprint(&set("llama-b1", &["b", "a"])));
+        // A new runtime with the same model files is checked again.
+        assert_ne!(base, fingerprint(&set("llama-b2", &["a", "b"])));
+        assert_ne!(base, fingerprint(&set("llama-b1", &["a", "c"])));
+    }
+
+    #[test]
+    fn a_recorded_check_is_kept_and_a_failed_write_leaves_no_temporary_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = Layout::new(tmp.path().join("data"));
+        record_check(&layout, Feature::Script, "r|a").unwrap();
+        record_check(&layout, Feature::Vision, "r|b").unwrap();
+        let all = passed_checks(&layout);
+        assert_eq!(
+            all.get(Feature::Script.id()).map(String::as_str),
+            Some("r|a")
+        );
+        assert_eq!(
+            all.get(Feature::Vision.id()).map(String::as_str),
+            Some("r|b")
+        );
+        // The target cannot be replaced (it is a folder): an error, and nothing left.
+        let path = layout.update_checks_file();
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("keep"), b"").unwrap();
+        assert!(record_check(&layout, Feature::Script, "r|c").is_err());
+        let names: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [path.file_name().unwrap()]);
     }
 }
