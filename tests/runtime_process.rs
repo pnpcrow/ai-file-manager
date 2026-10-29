@@ -1925,7 +1925,8 @@ fn a_check_still_preparing_frees_the_slot() {
     let seen = Arc::new(Launches::default());
     let mut cfg = config(&w.layout, &["oneslot:30000"], &seen);
     cfg.check_timeout = Duration::from_millis(1000);
-    cfg.first_check_limit = Duration::from_millis(1500);
+    // The check's request itself would give up only after 4 × this (10 s).
+    cfg.first_check_limit = Duration::from_millis(2500);
     let sup = RuntimeSupervisor::new(cfg);
     let ep = sup.endpoint(Role::Script).unwrap();
     assert_eq!(
@@ -1935,7 +1936,7 @@ fn a_check_still_preparing_frees_the_slot() {
     let t = Instant::now();
     let answer = ask(&ep).unwrap();
     assert!(answer.starts_with("OK from script"), "{answer}");
-    assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
     drop(ep);
     sup.shutdown();
 }
