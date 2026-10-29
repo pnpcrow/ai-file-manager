@@ -1249,8 +1249,19 @@ fn block_pidfd_open() {
         jf,
         k,
     };
+    // AUDIT_ARCH_X86_64. Syscall numbers mean something else for other ABIs (x32 or
+    // i386 calls from this process), so those are let through unchanged.
+    const ARCH_X86_64: u32 = 0xc000_003e;
     let filter = [
-        // The syscall number is the first field of seccomp_data.
+        // seccomp_data.arch, then the syscall number (the first field).
+        op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 4, 0, 0),
+        op(
+            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+            ARCH_X86_64,
+            1,
+            0,
+        ),
+        op(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW, 0, 0),
         op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
         op(
             libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
