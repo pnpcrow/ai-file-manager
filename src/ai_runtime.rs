@@ -306,10 +306,127 @@ const STATUS_TTL: Duration = Duration::from_secs(2);
 /// How long removing or rolling back waits for this process's server to end.
 const STOP_WAIT: Duration = Duration::from_secs(10);
 
-/// Ends this process's local AI server before its files are changed. Returns false
-/// when it did not end in time (the change is still tried; a file in use then fails).
+/// Ends this process's local AI server. Returns false when it did not end in time.
 pub fn stop_runtime(layout: &Layout) -> bool {
     supervisor::existing(&layout.root).is_none_or(|s| s.stop_all_and_wait(STOP_WAIT))
+}
+
+/// A change to installed files that the user asked for. See [`change_files`].
+#[derive(Debug, Clone)]
+pub enum FileChange {
+    /// Turn a feature off, deleting its files when `delete`.
+    Remove { feature: Feature, delete: bool },
+    /// Hash every file of a feature again; files that do not match are deleted.
+    Reverify {
+        feature: Feature,
+        state: Box<InstalledState>,
+    },
+    /// Go back to the previous version of a feature.
+    RollBack(Feature),
+}
+
+impl FileChange {
+    fn feature(&self) -> Feature {
+        match self {
+            FileChange::Remove { feature, .. } | FileChange::Reverify { feature, .. } => *feature,
+            FileChange::RollBack(f) => *f,
+        }
+    }
+}
+
+/// What a [`FileChange`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileChangeDone {
+    Removed {
+        deleted: bool,
+        freed: u64,
+    },
+    /// The names of the files that did not match (and were deleted).
+    Verified(Vec<String>),
+    RolledBack,
+}
+
+/// Ends this process's local AI server, then makes `change` while holding the runtime
+/// lock, so no window or process starts a server on these files meanwhile. Fails with
+/// [`lock::RUNTIME_BUSY`] and changes nothing when the server did not end in time or
+/// another app process runs the local AI. Blocks (hashing can take minutes): call it
+/// off the UI thread.
+pub fn change_files(layout: &Layout, change: &FileChange) -> Result<FileChangeDone, String> {
+    if !stop_runtime(layout) {
+        return Err(lock::RUNTIME_BUSY.to_string());
+    }
+    let _held = lock::RuntimeLock::try_acquire(layout)?;
+    match change {
+        FileChange::Remove { feature, delete } => {
+            installer::remove_feature(layout, *feature, *delete).map(|freed| {
+                FileChangeDone::Removed {
+                    deleted: *delete,
+                    freed,
+                }
+            })
+        }
+        FileChange::Reverify { feature, state } => {
+            installer::reverify(layout, state, *feature).map(FileChangeDone::Verified)
+        }
+        FileChange::RollBack(feature) => {
+            installer::roll_back(layout, *feature).map(|_| FileChangeDone::RolledBack)
+        }
+    }
+}
+
+/// The banner for a finished [`FileChange`] of `feature`.
+fn change_banner(feature: Feature, result: &Result<FileChangeDone, String>, is_ko: bool) -> String {
+    match result {
+        Err(e) => format!("❌ {}", lock::localize(e, is_ko)),
+        Ok(FileChangeDone::Removed {
+            deleted: true,
+            freed,
+        }) => {
+            if is_ko {
+                format!(
+                    "🗑 {}을(를) 껐고 {}를 지웠습니다.",
+                    feature.label(true),
+                    installer::gb(*freed)
+                )
+            } else {
+                format!(
+                    "🗑 Turned off {} and deleted {}.",
+                    feature.label(false),
+                    installer::gb(*freed)
+                )
+            }
+        }
+        Ok(FileChangeDone::Removed { .. }) => {
+            if is_ko {
+                format!(
+                    "{}을(를) 껐습니다. 파일은 남겨 두었습니다.",
+                    feature.label(true)
+                )
+            } else {
+                format!("Turned off {}. Its files are kept.", feature.label(false))
+            }
+        }
+        Ok(FileChangeDone::Verified(bad)) => match (bad.is_empty(), is_ko) {
+            (true, true) => "✅ 모든 파일이 맞습니다.".to_string(),
+            (true, false) => "✅ Every file matches.".to_string(),
+            (false, true) => format!(
+                "⚠ 맞지 않아 지운 파일: {}. 다시 설치하세요.",
+                bad.join(", ")
+            ),
+            (false, false) => format!(
+                "⚠ Deleted files that did not match: {}. Reinstall.",
+                bad.join(", ")
+            ),
+        },
+        Ok(FileChangeDone::RolledBack) if is_ko => "↩ 이전 버전으로 돌아갔습니다.".to_string(),
+        Ok(FileChangeDone::RolledBack) => "↩ Rolled back to the previous version.".to_string(),
+    }
+}
+
+/// A [`FileChange`] running off the UI thread.
+struct PendingChange {
+    feature: Feature,
+    result: Arc<Mutex<Option<Result<FileChangeDone, String>>>>,
 }
 
 /// A "try it" run of one role, done off the UI thread.
@@ -346,6 +463,7 @@ pub struct ModelInstallerHub {
     /// install lock.
     start_tried: Option<Instant>,
     trial: Option<Trial>,
+    change: Option<PendingChange>,
 }
 
 impl Default for ModelInstallerHub {
@@ -370,7 +488,45 @@ impl ModelInstallerHub {
             started: false,
             start_tried: None,
             trial: None,
+            change: None,
         }
+    }
+
+    /// An install or a file change is running; other changes wait.
+    fn busy(&self) -> bool {
+        self.job.is_some() || self.change.is_some()
+    }
+
+    /// Runs `change` (see [`change_files`]) on its own thread.
+    fn begin_change(&mut self, layout: &Layout, change: FileChange, ctx: &egui::Context) {
+        if self.busy() {
+            return;
+        }
+        let result = Arc::new(Mutex::new(None));
+        self.change = Some(PendingChange {
+            feature: change.feature(),
+            result: result.clone(),
+        });
+        self.banner = None;
+        let (layout, ctx) = (layout.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let done = change_files(&layout, &change);
+            *result.lock().unwrap_or_else(|e| e.into_inner()) = Some(done);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Collects a finished file change.
+    fn poll_change(&mut self, is_ko: bool) {
+        let Some(p) = &self.change else {
+            return;
+        };
+        let Some(done) = p.result.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        self.banner = Some(change_banner(p.feature, &done, is_ko));
+        self.change = None;
+        self.refresh();
     }
 
     /// The install record, re-read at most every [`STATUS_TTL`]. A missing file reads
@@ -444,7 +600,7 @@ impl ModelInstallerHub {
 
     /// Starts the install the user agreed to. Refuses a blocked plan.
     pub fn start_install(&mut self, feature: Feature, ctx: &egui::Context) {
-        if self.job.is_some() {
+        if self.busy() {
             return;
         }
         let Some(layout) = self.layout.clone() else {
@@ -538,6 +694,7 @@ impl ModelInstallerHub {
             ctx.request_repaint_after(STATUS_TTL);
         }
         self.poll_job(is_ko);
+        self.poll_change(is_ko);
 
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.small(if is_ko {
@@ -554,6 +711,16 @@ impl ModelInstallerHub {
         }
         if let Some(banner) = &self.banner {
             ui.colored_label(egui::Color32::from_rgb(56, 189, 248), banner);
+        }
+        if self.change.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(if is_ko {
+                    "로컬 AI를 멈추고 파일을 바꾸는 중…"
+                } else {
+                    "Stopping the local AI and changing files…"
+                });
+            });
         }
         let Some(layout) = self.layout.clone() else {
             ui.colored_label(
@@ -598,7 +765,7 @@ impl ModelInstallerHub {
                 }
             });
 
-        if self.job.is_none() {
+        if !self.busy() {
             let partial = installer::partial_downloads(&layout);
             if !partial.is_empty() {
                 let bytes: u64 = partial.iter().map(|(_, b, _)| b).sum();
@@ -982,7 +1149,7 @@ impl ModelInstallerHub {
             ui.colored_label(egui::Color32::from_rgb(248, 113, 113), b.message(is_ko));
         }
         ui.horizontal(|ui| {
-            let can = plan.blocked.is_none() && self.job.is_none();
+            let can = plan.blocked.is_none() && !self.busy();
             if ui
                 .add_enabled(
                     can,
@@ -1030,7 +1197,7 @@ impl ModelInstallerHub {
         });
         let mut choice = None;
         ui.horizontal(|ui| {
-            let idle = self.job.is_none();
+            let idle = !self.busy();
             if ui
                 .add_enabled(
                     idle,
@@ -1063,36 +1230,7 @@ impl ModelInstallerHub {
         });
         if let Some(delete) = choice {
             self.dialog = None;
-            stop_runtime(layout);
-            self.banner = Some(match installer::remove_feature(layout, feature, delete) {
-                Ok(bytes) if delete => {
-                    if is_ko {
-                        format!(
-                            "🗑 {}을(를) 껐고 {}를 지웠습니다.",
-                            feature.label(true),
-                            installer::gb(bytes)
-                        )
-                    } else {
-                        format!(
-                            "🗑 Turned off {} and deleted {}.",
-                            feature.label(false),
-                            installer::gb(bytes)
-                        )
-                    }
-                }
-                Ok(_) => {
-                    if is_ko {
-                        format!(
-                            "{}을(를) 껐습니다. 파일은 남겨 두었습니다.",
-                            feature.label(true)
-                        )
-                    } else {
-                        format!("Turned off {}. Its files are kept.", feature.label(false))
-                    }
-                }
-                Err(e) => format!("❌ {}", lock::localize(&e, is_ko)),
-            });
-            self.refresh();
+            self.begin_change(layout, FileChange::Remove { feature, delete }, ui.ctx());
         }
     }
 
@@ -1114,7 +1252,7 @@ impl ModelInstallerHub {
             .ok()
             .and_then(|s| s.record(feature))
             .is_some_and(|r| r.previous.is_some());
-        let idle = self.job.is_none() && state.is_ok();
+        let idle = !self.busy() && state.is_ok();
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(feature.label(is_ko));
@@ -1168,30 +1306,15 @@ impl ModelInstallerHub {
                             .clicked()
                         {
                             if let Ok(st) = state {
-                                stop_runtime(layout);
-                                self.banner = Some(match installer::reverify(layout, st, feature) {
-                                    Err(e) => format!("❌ {}", lock::localize(&e, is_ko)),
-                                    Ok(bad) => match (bad.is_empty(), is_ko) {
-                                        (true, true) => "✅ 모든 파일이 맞습니다.".to_string(),
-                                        (true, false) => "✅ Every file matches.".to_string(),
-                                        (false, true) => format!("⚠ 맞지 않아 지운 파일: {}. 다시 설치하세요.", bad.join(", ")),
-                                        (false, false) => format!("⚠ Deleted files that did not match: {}. Reinstall.", bad.join(", ")),
-                                    },
-                                });
-                                self.refresh();
+                                let state = Box::new(st.clone());
+                                self.begin_change(layout, FileChange::Reverify { feature, state }, ctx);
                             }
                         }
                     }
                     if has_previous
                         && ui.button(if is_ko { "↩ 이전 버전으로" } else { "↩ Roll back" }).clicked()
                     {
-                        stop_runtime(layout);
-                        self.banner = Some(match installer::roll_back(layout, feature) {
-                            Ok(_) if is_ko => "↩ 이전 버전으로 돌아갔습니다.".to_string(),
-                            Ok(_) => "↩ Rolled back to the previous version.".to_string(),
-                            Err(e) => format!("❌ {}", lock::localize(&e, is_ko)),
-                        });
-                        self.refresh();
+                        self.begin_change(layout, FileChange::RollBack(feature), ctx);
                     }
                 });
             });

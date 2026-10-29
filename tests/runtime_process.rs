@@ -5,10 +5,10 @@
 //! `installer_process.rs` for why forked children and lock files do not mix).
 
 use ai_file_manager::ai_connection::{AiEndpoint, ChatRequest};
+use ai_file_manager::ai_runtime::{change_files, FileChange, FileChangeDone};
 use ai_file_manager::llm::child::{self, PidRecord};
-use ai_file_manager::llm::installer;
 use ai_file_manager::llm::launch::{plan_launch, NotReady, Role};
-use ai_file_manager::llm::lock::{InstallLock, RuntimeLock};
+use ai_file_manager::llm::lock::{self, InstallLock, RuntimeLock};
 use ai_file_manager::llm::manifest::Feature;
 use ai_file_manager::llm::store::{BlobRef, FileSet, InstalledState, Layout, RuntimeRecord};
 use ai_file_manager::llm::supervisor::{
@@ -1108,11 +1108,45 @@ fn removing_a_feature_ends_its_server_first() {
     let ep = sup.endpoint(Role::Script).unwrap();
     let pid = pid_of(&sup);
     drop(ep);
-    assert!(ai_file_manager::ai_runtime::stop_runtime(&w.layout));
+    let change = FileChange::Remove {
+        feature: Feature::Script,
+        delete: true,
+    };
+    assert!(matches!(
+        change_files(&w.layout, &change),
+        Ok(FileChangeDone::Removed { deleted: true, .. })
+    ));
     assert!(gone(pid));
     assert_eq!(sup.status().state, RuntimeState::Stopped);
-    installer::remove_feature(&w.layout, Feature::Script, true).unwrap();
     let state = InstalledState::load(&w.layout).unwrap();
     assert!(state.record(Feature::Script).is_none());
     supervisor::shutdown_all();
+}
+
+/// While another app process runs the local AI, files are not changed under it.
+#[test]
+fn files_are_not_changed_while_another_process_runs_the_local_ai() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let holder = run_holder("serve", &w.layout.root);
+    let mut holder = KillOnDrop(holder);
+    let theirs: u32 = read_until(&mut holder.0, "SERVER-PID").parse().unwrap();
+    for change in [
+        FileChange::Remove {
+            feature: Feature::Script,
+            delete: true,
+        },
+        FileChange::RollBack(Feature::Script),
+    ] {
+        assert_eq!(
+            change_files(&w.layout, &change),
+            Err(lock::RUNTIME_BUSY.to_string())
+        );
+    }
+    let state = InstalledState::load(&w.layout).unwrap();
+    assert!(state.record(Feature::Script).is_some());
+    assert!(w.layout.blob(&sha(b"lfm3")).exists());
+    assert!(!gone(theirs));
+    fs::write(w.layout.root.join("go"), b"").unwrap();
+    assert!(holder.0.wait().unwrap().success());
 }
