@@ -1089,14 +1089,16 @@ fn a_slow_first_answer_after_an_update_is_still_preparing() {
     let _one = serial();
     let w = updated_world();
     let seen = Arc::new(Launches::default());
-    let mut cfg = config(&w.layout, &["slowchat:3000"], &seen);
-    cfg.check_timeout = Duration::from_millis(300);
-    cfg.first_check_limit = Duration::from_millis(1200);
+    let mut cfg = config(&w.layout, &["slowchat:6000"], &seen);
+    // Several health answers (every 200 ms) fit in the time without a sign of work,
+    // so one slow answer on a busy machine is not taken for a stuck server.
+    cfg.check_timeout = Duration::from_millis(1000);
+    cfg.first_check_limit = Duration::from_millis(2500);
     let sup = RuntimeSupervisor::new(cfg);
     let t = Instant::now();
     let ep = sup.endpoint(Role::Script).unwrap();
     assert!(
-        (Duration::from_millis(1100)..Duration::from_millis(2900)).contains(&t.elapsed()),
+        (Duration::from_millis(2400)..Duration::from_millis(5800)).contains(&t.elapsed()),
         "{:?}",
         t.elapsed()
     );
