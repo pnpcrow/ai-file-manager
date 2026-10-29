@@ -339,10 +339,16 @@ pub fn parse_request(line: &[u8], token: &str) -> Result<Command, Reply> {
     Ok(cmd)
 }
 
-/// Compares tokens in a time that does not depend on where they differ.
+/// Compares tokens in a time that does not depend on where they differ. `black_box`
+/// keeps the compiler from turning the fold into a loop that stops at the first
+/// difference.
 fn same_token(a: &str, b: &str) -> bool {
+    use std::hint::black_box;
     let (a, b) = (a.as_bytes(), b.as_bytes());
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+    a.len() == b.len()
+        && a.iter().zip(b).fold(0u8, |d, (x, y)| {
+            black_box(d | (black_box(*x) ^ black_box(*y)))
+        }) == 0
 }
 
 /// Who runs this process, as far as reaching its channel goes: the user id on Unix,
