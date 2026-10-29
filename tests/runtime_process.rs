@@ -160,6 +160,16 @@ fn ask(ep: &dyn AiEndpoint) -> Result<String, String> {
     .map_err(|e| e.to_string())
 }
 
+/// A child process of a test, ended when the test ends, also on a failed assertion.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Polls `f` for up to `secs`.
 fn eventually(secs: u64, mut f: impl FnMut() -> bool) -> bool {
     let until = Instant::now() + Duration::from_secs(secs);
@@ -990,6 +1000,66 @@ fn servers_left_by_a_crashed_run_are_ended() {
         let _ = u.kill();
         let _ = u.wait();
     }
+}
+
+/// A recorded pid that now runs the same program but was started at another time (the
+/// pid was reused) is not ended, and the record is cleared either way.
+#[test]
+fn a_reused_pid_with_another_start_time_is_not_ended() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let me = std::env::current_exe().unwrap();
+    let left = Command::new(&me)
+        .args(["fake_server", "--exact", "--nocapture", "--test-threads=1"])
+        .env(
+            fake::ARGS_ENV,
+            serde_json::to_string(&["--port", "0", "--alias", "script"]).unwrap(),
+        )
+        .env(fake::MODE_ENV, "ok")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut left = KillOnDrop(left);
+    let lock = RuntimeLock::try_acquire(&w.layout).unwrap();
+    let mut rec = PidRecord::new(left.0.id(), &me);
+    if cfg!(any(target_os = "linux", windows)) {
+        assert!(rec.start_id.is_some());
+    }
+    rec.start_id = rec.start_id.map(|t| t + 1);
+    child::write_records(&w.layout, &[rec], &lock).unwrap();
+    let ended = child::clean_stale(&w.layout, &lock);
+    if cfg!(any(target_os = "linux", windows)) {
+        assert!(ended.is_empty());
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(left.0.try_wait().unwrap().is_none(), "reused pid untouched");
+    }
+    assert!(child::read_records(&w.layout).is_empty());
+    // With the right start time it is ended.
+    child::write_records(&w.layout, &[PidRecord::new(left.0.id(), &me)], &lock).unwrap();
+    assert_eq!(child::clean_stale(&w.layout, &lock), vec![left.0.id()]);
+    assert!(eventually(5, || left.0.try_wait().unwrap().is_some()));
+    assert!(child::read_records(&w.layout).is_empty());
+}
+
+/// On Linux a server whose parent is already gone exits before it runs (the death
+/// signal would come too late).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_server_started_after_its_parent_ended_does_not_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let ran = dir.path().join("ran");
+    let run = |parent: u32| {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(format!("touch '{}'", ran.display()));
+        let status = child::spawn_expecting_parent(&mut cmd, parent)
+            .unwrap()
+            .wait()
+            .unwrap();
+        (status.code(), ran.exists())
+    };
+    assert_eq!(run(std::process::id() + 1), (Some(1), false));
+    assert_eq!(run(std::process::id()), (Some(0), true));
 }
 
 /// Turning a feature off ends this process's server before its files are deleted.
