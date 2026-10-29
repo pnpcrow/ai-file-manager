@@ -612,9 +612,9 @@ impl RuntimeSupervisor {
             let now = Instant::now();
             if now >= deadline {
                 if withdraw {
+                    // A stop waiting for running requests gives up too, when the
+                    // caller's `PauseGuard` drop wakes the supervisor thread.
                     g.stop_withdrawn.insert(seq);
-                    // A stop waiting for running requests gives up too.
-                    self.shared.cv.notify_all();
                 }
                 return false;
             }
