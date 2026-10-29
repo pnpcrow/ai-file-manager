@@ -1860,7 +1860,25 @@ fn unloading_then_closing_during_a_start_tells_the_request_of_the_close() {
     let w = world(&[Feature::Script]);
     let seen = Arc::new(Launches::default());
     let mut cfg = config(&w.layout, &["ok"], &seen);
-    let release = held_at_start(&mut cfg);
+    // The supervisor thread is held at the start, and then for a second at the stop
+    // after it (or until the request has its answer), so an answer from the given-up
+    // start reaches the request before the close does.
+    let (release, answered) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (r, a) = (release.clone(), answered.clone());
+    cfg.test_hook = Some(Arc::new(move |at| {
+        let (flag, wait) = match at {
+            Hook::Start => (&r, Duration::from_secs(20)),
+            Hook::StopAll => (&a, Duration::from_secs(1)),
+            _ => return,
+        };
+        let until = Instant::now() + wait;
+        while !flag.load(Ordering::SeqCst) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }));
     let sup = Arc::new(RuntimeSupervisor::new(cfg));
     let s = sup.clone();
     let asker = std::thread::spawn(move || s.endpoint(Role::Script).map(|_| ()));
@@ -1872,7 +1890,9 @@ fn unloading_then_closing_during_a_start_tells_the_request_of_the_close() {
     // `shutdown` marks the close at once, then waits for the supervisor thread.
     std::thread::sleep(Duration::from_millis(200));
     release.store(true, Ordering::SeqCst);
-    assert_eq!(asker.join().unwrap(), Err(RuntimeError::ShutDown));
+    let answer = asker.join().unwrap();
+    answered.store(true, Ordering::SeqCst);
+    assert_eq!(answer, Err(RuntimeError::ShutDown));
     closer.join().unwrap();
 }
 
