@@ -269,6 +269,8 @@ pub struct RuntimeStatus {
     pub pid: Option<u32>,
     pub port: Option<u16>,
     pub in_flight: usize,
+    /// A swap or stop waits for running requests; new ones wait for it.
+    pub swapping: bool,
 }
 
 enum Cmd {
@@ -459,6 +461,7 @@ impl RuntimeSupervisor {
             pid: g.pid,
             port: g.ready.as_ref().map(|r| r.port),
             in_flight: g.in_flight,
+            swapping: g.swapping,
         }
     }
 
@@ -1198,8 +1201,8 @@ impl Worker {
     }
 }
 
-/// Reads `pipe` line by line into the log, without the key, until it closes.
-/// Copies a pipe of the server into the log until it ends; the handle tells when.
+/// Copies a pipe of the server into the log, without the key, until it ends; the
+/// handle tells when.
 fn drain(
     pipe: Option<impl Read + Send + 'static>,
     shared: &Arc<Shared>,

@@ -12,6 +12,7 @@
 //! - `die:<ms>`: works, then exits that long after getting ready.
 //! - `mute:<ms>`: works, then stops answering that long after getting ready (but
 //!   keeps running).
+//! - `blip:<ms>:<len>`: like `mute`, but answers again `len` ms later.
 //! - `wrongalias`: lists another model in `/v1/models`.
 //! - `dieonmodels`: answers `/health`, then exits when asked for `/v1/models`.
 //! - `badchat`: chat requests fail with 500.
@@ -88,6 +89,14 @@ pub fn fake_server_main() {
         let ready = started.elapsed() >= load;
         if let Some(ms) = mode.strip_prefix("mute:") {
             if started.elapsed() >= load + Duration::from_millis(ms.parse().unwrap()) {
+                drop(stream);
+                continue;
+            }
+        }
+        if let Some((at, len)) = mode.strip_prefix("blip:").and_then(|b| b.split_once(':')) {
+            let at = load + Duration::from_millis(at.parse().unwrap());
+            let until = at + Duration::from_millis(len.parse().unwrap());
+            if (at..until).contains(&started.elapsed()) {
                 drop(stream);
                 continue;
             }

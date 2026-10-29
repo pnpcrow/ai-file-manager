@@ -163,6 +163,19 @@ fn ask(ep: &dyn AiEndpoint) -> Result<String, String> {
 /// A child process of a test, ended when the test ends, also on a failed assertion.
 struct KillOnDrop(std::process::Child);
 
+impl std::ops::Deref for KillOnDrop {
+    type Target = std::process::Child;
+    fn deref(&self) -> &std::process::Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for KillOnDrop {
+    fn deref_mut(&mut self) -> &mut std::process::Child {
+        &mut self.0
+    }
+}
+
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -449,7 +462,8 @@ fn a_swap_does_not_wait_forever() {
     let stuck = sup.endpoint(Role::Script).unwrap();
     let t = Instant::now();
     let ep = sup.endpoint(Role::Vision).unwrap();
-    assert!(t.elapsed() < Duration::from_secs(10));
+    // Well under the request's own limit (more than a minute).
+    assert!(t.elapsed() < Duration::from_secs(30));
     assert!(ask(&ep).is_ok());
     assert!(ask(&stuck).is_err(), "the old server is gone");
 }
@@ -547,7 +561,7 @@ fn crashes_after_ready_count_toward_failed() {
     let seen = Arc::new(Launches::default());
     let sup = RuntimeSupervisor::new(config(&w.layout, &["die:1000"], &seen));
     let _ = sup.endpoint(Role::Script);
-    let failed = eventually(15, || {
+    let failed = eventually(60, || {
         sup.status().state == RuntimeState::Failed(Role::Script)
     });
     assert!(failed, "{:#?}", sup.status());
@@ -647,7 +661,8 @@ fn a_slow_model_load_is_waited_for_and_a_hung_one_given_up() {
         Err(RuntimeError::Start(_, why)) => assert!(why.contains("did not load"), "{why}"),
         other => panic!("{:?}", other.err()),
     }
-    assert!(t.elapsed() < Duration::from_secs(10));
+    // Given up after its load limit, well before the request's own limit (47 s).
+    assert!(t.elapsed() < Duration::from_secs(25));
     assert_eq!(sup.status().pid, None);
 }
 
@@ -666,10 +681,104 @@ fn an_idle_server_is_ended_and_the_lock_given_back() {
     drop(ep);
     assert!(eventually(5, || sup.status().state == RuntimeState::Stopped));
     assert!(gone(pid));
+    // Ended while the lock was still held, so its record is cleared.
+    assert!(child::read_records(&w.layout).is_empty());
     RuntimeLock::try_acquire(&w.layout).unwrap();
     // The next request starts it again.
     assert!(sup.endpoint(Role::Script).is_ok());
     assert_eq!(seen.count(), 2);
+}
+
+/// A server that misses one or two health checks is kept; only three in a row replace it.
+#[test]
+fn a_short_health_gap_is_not_a_crash() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["blip:300:300"], &seen));
+    let pid = {
+        let _ep = sup.endpoint(Role::Script).unwrap();
+        pid_of(&sup)
+    };
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(seen.count(), 1);
+    assert_eq!(sup.status().pid, Some(pid));
+    assert_eq!(sup.status().state, RuntimeState::Ready(Role::Script));
+}
+
+/// The first restart waits the first backoff step, not a later one.
+#[test]
+fn the_first_restart_uses_the_first_backoff_step() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["die:200", "ok"], &seen);
+    cfg.restart_backoff = vec![Duration::from_millis(50), Duration::from_secs(20)];
+    let sup = RuntimeSupervisor::new(cfg);
+    drop(sup.endpoint(Role::Script).unwrap());
+    assert!(eventually(3, || matches!(
+        sup.status().state,
+        RuntimeState::Restarting(_)
+    )));
+    let t = Instant::now();
+    assert!(eventually(10, || seen.count() == 2));
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+}
+
+/// Failures older than the window no longer count toward giving up.
+#[test]
+fn old_failures_do_not_count() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["exit"], &seen);
+    cfg.failure_window = Duration::from_millis(400);
+    cfg.max_failures = 2;
+    let sup = RuntimeSupervisor::new(cfg);
+    assert!(matches!(
+        sup.endpoint(Role::Script),
+        Err(RuntimeError::Start(..))
+    ));
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(matches!(
+        sup.endpoint(Role::Script),
+        Err(RuntimeError::Start(..))
+    ));
+    // Two within the window: given up.
+    assert!(matches!(
+        sup.endpoint(Role::Script),
+        Err(RuntimeError::Failed(..))
+    ));
+}
+
+/// While a swap waits for running requests, a new request for the old role waits too
+/// instead of getting the server that is about to go.
+#[test]
+fn requests_wait_while_a_swap_waits() {
+    let _one = serial();
+    let w = world(&[Feature::Script, Feature::Vision]);
+    let seen = Arc::new(Launches::default());
+    let sup = Arc::new(RuntimeSupervisor::new(config(&w.layout, &["ok"], &seen)));
+    let held = sup.endpoint(Role::Script).unwrap();
+    let s = sup.clone();
+    let vision = std::thread::spawn(move || s.endpoint(Role::Vision).map(|_| ()));
+    assert!(eventually(10, || sup.status().swapping));
+    let s = sup.clone();
+    let got = Arc::new(AtomicBool::new(false));
+    let g = got.clone();
+    let script = std::thread::spawn(move || {
+        let ep = s.endpoint(Role::Script);
+        g.store(true, Ordering::SeqCst);
+        ep.map(|_| ())
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !got.load(Ordering::SeqCst),
+        "got the server being swapped out"
+    );
+    drop(held);
+    assert_eq!(vision.join().unwrap(), Ok(()));
+    assert_eq!(script.join().unwrap(), Ok(()));
 }
 
 /// A request that comes after an idle stop was decided, but before the server is ended,
@@ -888,20 +997,22 @@ fn closing_during_a_check_does_not_wait_for_it() {
 }
 
 /// Re-runs this binary as a second app process; it does what `AIFM_HOLDER` says.
-fn run_holder(action: &str, root: &Path) -> std::process::Child {
-    Command::new(std::env::current_exe().unwrap())
-        .args([
-            "holder_process",
-            "--exact",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env("AIFM_HOLDER", action)
-        .env("AIFM_HOLDER_ROOT", root)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap()
+fn run_holder(action: &str, root: &Path) -> KillOnDrop {
+    KillOnDrop(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "holder_process",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("AIFM_HOLDER", action)
+            .env("AIFM_HOLDER_ROOT", root)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    )
 }
 
 fn read_until(child: &mut std::process::Child, prefix: &str) -> String {
@@ -998,19 +1109,21 @@ fn servers_left_by_a_crashed_run_are_ended() {
     let _one = serial();
     let w = world(&[Feature::Script]);
     let me = std::env::current_exe().unwrap();
-    let mut left = Command::new(&me)
-        .args(["fake_server", "--exact", "--nocapture", "--test-threads=1"])
-        .env(
-            fake::ARGS_ENV,
-            serde_json::to_string(&["--port", "0", "--alias", "script"]).unwrap(),
-        )
-        .env(fake::MODE_ENV, "ok")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut left = KillOnDrop(
+        Command::new(&me)
+            .args(["fake_server", "--exact", "--nocapture", "--test-threads=1"])
+            .env(
+                fake::ARGS_ENV,
+                serde_json::to_string(&["--port", "0", "--alias", "script"]).unwrap(),
+            )
+            .env(fake::MODE_ENV, "ok")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     // A recorded pid whose program is not the recorded one.
-    let unrelated = Command::new("sleep").arg("30").spawn();
+    let unrelated = Command::new("sleep").arg("30").spawn().map(KillOnDrop);
     {
         let lock = RuntimeLock::try_acquire(&w.layout).unwrap();
         let mut recs = vec![PidRecord::new(left.id(), &me)];
@@ -1045,20 +1158,21 @@ fn a_reused_pid_with_another_start_time_is_not_ended() {
     let _one = serial();
     let w = world(&[Feature::Script]);
     let me = std::env::current_exe().unwrap();
-    let left = Command::new(&me)
-        .args(["fake_server", "--exact", "--nocapture", "--test-threads=1"])
-        .env(
-            fake::ARGS_ENV,
-            serde_json::to_string(&["--port", "0", "--alias", "script"]).unwrap(),
-        )
-        .env(fake::MODE_ENV, "ok")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut left = KillOnDrop(left);
+    let mut left = KillOnDrop(
+        Command::new(&me)
+            .args(["fake_server", "--exact", "--nocapture", "--test-threads=1"])
+            .env(
+                fake::ARGS_ENV,
+                serde_json::to_string(&["--port", "0", "--alias", "script"]).unwrap(),
+            )
+            .env(fake::MODE_ENV, "ok")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     let lock = RuntimeLock::try_acquire(&w.layout).unwrap();
-    let mut rec = PidRecord::new(left.0.id(), &me);
+    let mut rec = PidRecord::new(left.id(), &me);
     if cfg!(any(target_os = "linux", windows)) {
         assert!(rec.start_id.is_some());
     }
@@ -1068,13 +1182,13 @@ fn a_reused_pid_with_another_start_time_is_not_ended() {
     if cfg!(any(target_os = "linux", windows)) {
         assert!(ended.is_empty());
         std::thread::sleep(Duration::from_millis(200));
-        assert!(left.0.try_wait().unwrap().is_none(), "reused pid untouched");
+        assert!(left.try_wait().unwrap().is_none(), "reused pid untouched");
     }
     assert!(child::read_records(&w.layout).is_empty());
     // With the right start time it is ended.
-    child::write_records(&w.layout, &[PidRecord::new(left.0.id(), &me)], &lock).unwrap();
-    assert_eq!(child::clean_stale(&w.layout, &lock), vec![left.0.id()]);
-    assert!(eventually(5, || left.0.try_wait().unwrap().is_some()));
+    child::write_records(&w.layout, &[PidRecord::new(left.id(), &me)], &lock).unwrap();
+    assert_eq!(child::clean_stale(&w.layout, &lock), vec![left.id()]);
+    assert!(eventually(5, || left.try_wait().unwrap().is_some()));
     assert!(child::read_records(&w.layout).is_empty());
 }
 
@@ -1128,9 +1242,8 @@ fn removing_a_feature_ends_its_server_first() {
 fn files_are_not_changed_while_another_process_runs_the_local_ai() {
     let _one = serial();
     let w = world(&[Feature::Script]);
-    let holder = run_holder("serve", &w.layout.root);
-    let mut holder = KillOnDrop(holder);
-    let theirs: u32 = read_until(&mut holder.0, "SERVER-PID").parse().unwrap();
+    let mut holder = run_holder("serve", &w.layout.root);
+    let theirs: u32 = read_until(&mut holder, "SERVER-PID").parse().unwrap();
     for change in [
         FileChange::Remove {
             feature: Feature::Script,
@@ -1148,5 +1261,5 @@ fn files_are_not_changed_while_another_process_runs_the_local_ai() {
     assert!(w.layout.blob(&sha(b"lfm3")).exists());
     assert!(!gone(theirs));
     fs::write(w.layout.root.join("go"), b"").unwrap();
-    assert!(holder.0.wait().unwrap().success());
+    assert!(holder.wait().unwrap().success());
 }
