@@ -58,7 +58,8 @@ const OUTPUT_EOF_WAIT: Duration = Duration::from_secs(2);
 pub struct SupervisorConfig {
     pub layout: Layout,
     pub launcher: Launcher,
-    /// Longest wait for the model to load.
+    /// Longest wait for the model to load. Long, for big models on slow disks: the wait
+    /// only asks `/health`, which uses none of the server's slots.
     pub load_timeout: Duration,
     /// `--sleep-idle-seconds`: the server drops the model from memory after this.
     pub sleep_idle_secs: u64,
@@ -118,7 +119,7 @@ impl SupervisorConfig {
                 cmd.args(args);
                 cmd
             }),
-            load_timeout: Duration::from_secs(120),
+            load_timeout: Duration::from_secs(10 * 60),
             sleep_idle_secs: 300,
             stop_idle: Duration::from_secs(15 * 60),
             swap_wait: Duration::from_secs(10),
@@ -1570,6 +1571,8 @@ impl Worker {
         since: u64,
         output: &[Option<JoinHandle<()>>],
     ) -> Result<(), StartFail> {
+        // `/health` says 503 while the model loads and 200 when it is ready (pinned for
+        // b11945 by a test). Asked at growing intervals, each with a short timeout.
         let deadline = Instant::now() + self.cfg().load_timeout;
         let mut delay = Duration::from_millis(50);
         loop {
@@ -1880,6 +1883,13 @@ pub fn shutdown_all() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_big_model_has_minutes_to_load() {
+        let cfg = SupervisorConfig::new(crate::llm::store::Layout::new("/x".into()));
+        assert!(cfg.load_timeout >= Duration::from_secs(10 * 60));
+        assert!(cfg.check_timeout <= Duration::from_secs(30));
+    }
+
     #[test]
     fn a_check_reply_counts_only_with_status_200_and_a_message() {
         let ok = r#"{"choices":[{"message":{"role":"assistant","content":"OK"}}]}"#;
