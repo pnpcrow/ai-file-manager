@@ -12,7 +12,7 @@ use ai_file_manager::llm::lock::{self, InstallLock, RuntimeLock};
 use ai_file_manager::llm::manifest::Feature;
 use ai_file_manager::llm::store::{BlobRef, FileSet, InstalledState, Layout, RuntimeRecord};
 use ai_file_manager::llm::supervisor::{
-    self, random_key, Launcher, Notice, RuntimeError, RuntimeState, RuntimeSupervisor,
+    self, random_key, Hook, Launcher, Notice, RuntimeError, RuntimeState, RuntimeSupervisor,
     SupervisorConfig,
 };
 use sha2::{Digest, Sha256};
@@ -792,8 +792,8 @@ fn a_request_during_an_idle_stop_gets_a_working_server() {
     let mut cfg = config(&w.layout, &["ok"], &seen);
     cfg.stop_idle = Duration::from_millis(300);
     let d = decided.clone();
-    cfg.idle_stop_hook = Some(Arc::new(move || {
-        if !d.swap(true, Ordering::SeqCst) {
+    cfg.test_hook = Some(Arc::new(move |at| {
+        if at == Hook::IdleStop && !d.swap(true, Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(500));
         }
     }));
@@ -809,6 +809,67 @@ fn a_request_during_an_idle_stop_gets_a_working_server() {
     assert_ne!(pid, first);
     assert_eq!(ask(&ep).unwrap(), format!("OK from script pid {}", pid));
     assert_eq!(seen.count(), 2);
+}
+
+/// A panic on the supervisor thread ends its server, clears its record, gives the lock
+/// back and fails requests at once, also one already waiting; "retry" brings it back,
+/// even after a stop was asked for while the thread was gone.
+#[test]
+fn a_panic_in_the_supervisor_ends_its_server() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let fail_at: Arc<Mutex<Option<Hook>>> = Arc::new(Mutex::new(None));
+    let mut cfg = config(&w.layout, &["ok"], &seen);
+    let f = fail_at.clone();
+    cfg.test_hook = Some(Arc::new(move |at| {
+        let mut f = f.lock().unwrap();
+        if *f == Some(at) {
+            *f = None;
+            drop(f);
+            // Long enough for a waiting request to be waiting again.
+            std::thread::sleep(Duration::from_millis(200));
+            panic!("test panic in the supervisor at {:?}", at);
+        }
+    }));
+    let sup = RuntimeSupervisor::new(cfg);
+    let pid = {
+        let _ep = sup.endpoint(Role::Script).unwrap();
+        pid_of(&sup)
+    };
+    *fail_at.lock().unwrap() = Some(Hook::Tick);
+    assert!(eventually(5, || sup.status().state
+        == RuntimeState::Failed(Role::Script)));
+    assert!(eventually(5, || gone(pid)), "server ended");
+    assert_eq!(sup.status().pid, None);
+    assert!(child::read_records(&w.layout).is_empty());
+    RuntimeLock::try_acquire(&w.layout).unwrap();
+    let t = Instant::now();
+    assert!(matches!(
+        sup.endpoint(Role::Script),
+        Err(RuntimeError::Internal(_))
+    ));
+    assert!(t.elapsed() < Duration::from_secs(1), "failed at once");
+    // Nothing left to stop; the stop must not cancel the start after "retry".
+    assert!(sup.stop_all_and_wait(Duration::from_secs(1)));
+    sup.retry(Role::Script);
+    let ep = sup.endpoint(Role::Script).unwrap();
+    assert_eq!(
+        ask(&ep).unwrap(),
+        format!("OK from script pid {}", pid_of(&sup))
+    );
+    drop(ep);
+
+    // A request waiting for a start is woken by the panic.
+    assert!(sup.stop_all_and_wait(Duration::from_secs(5)));
+    *fail_at.lock().unwrap() = Some(Hook::Start);
+    let t = Instant::now();
+    assert!(matches!(
+        sup.endpoint(Role::Script),
+        Err(RuntimeError::Internal(_))
+    ));
+    assert!(t.elapsed() < Duration::from_secs(2), "woken at once");
+    assert_eq!(sup.status().state, RuntimeState::Failed(Role::Script));
 }
 
 #[test]

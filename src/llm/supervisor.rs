@@ -83,10 +83,24 @@ pub struct SupervisorConfig {
     pub grace: Duration,
     /// Limit for the one chat request that checks a feature after an update.
     pub check_timeout: Duration,
-    /// Called on the supervisor thread after an idle stop was decided, before the server
-    /// is ended. Only tests set it, to hold that moment open.
+    /// Called on the supervisor thread at the points in [`Hook`]. Only tests set it, to
+    /// hold a moment open or to make the thread fail there.
     #[doc(hidden)]
-    pub idle_stop_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub test_hook: Option<Arc<dyn Fn(Hook) + Send + Sync>>,
+}
+
+/// Points on the supervisor thread where [`SupervisorConfig::test_hook`] is called.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hook {
+    /// An idle stop was decided; the server is not ended yet.
+    IdleStop,
+    /// A regular check of a running server begins.
+    Tick,
+    /// A stop request was received and is not handled yet.
+    StopAll,
+    /// A server is about to be started; the state is already "starting".
+    Start,
 }
 
 impl SupervisorConfig {
@@ -114,7 +128,7 @@ impl SupervisorConfig {
             request_timeout: Duration::from_secs(120),
             grace: Duration::from_secs(3),
             check_timeout: Duration::from_secs(30),
-            idle_stop_hook: None,
+            test_hook: None,
         }
     }
 }
@@ -147,6 +161,8 @@ pub enum RuntimeError {
     Timeout(Role),
     /// The app is closing.
     ShutDown,
+    /// The supervisor thread stopped after an internal error; "retry" starts it again.
+    Internal(String),
 }
 
 impl RuntimeError {
@@ -210,6 +226,13 @@ impl RuntimeError {
                     "앱을 닫는 중입니다.".to_string()
                 } else {
                     "The app is closing.".to_string()
+                }
+            }
+            RuntimeError::Internal(why) => {
+                if is_ko {
+                    format!("로컬 AI 관리 기능이 내부 오류로 멈췄습니다: {}. 서버는 끝냈습니다. [로컬 AI]에서 \"다시 시도\"를 누르세요.", why)
+                } else {
+                    format!("The local AI manager stopped after an internal error: {}. Its server was ended. Press \"Retry\" under [Local AI].", why)
                 }
             }
         }
@@ -308,6 +331,8 @@ struct Inner {
     log_seq: u64,
     pid: Option<u32>,
     shut_down: bool,
+    /// The supervisor thread ended after a panic (see `Drop for Worker`).
+    worker_dead: Option<String>,
 }
 
 struct Shared {
@@ -376,24 +401,14 @@ impl RuntimeSupervisor {
                 log_seq: 0,
                 pid: None,
                 shut_down: false,
+                worker_dead: None,
             }),
             cv: Condvar::new(),
             tx: Mutex::new(tx),
             cancel: AtomicBool::new(false),
             log_file: Mutex::new(None),
         });
-        let worker = Worker {
-            shared: shared.clone(),
-            rx,
-            running: None,
-            lock: None,
-            failures: HashMap::new(),
-            restart_at: None,
-        };
-        let thread = std::thread::Builder::new()
-            .name("llama-runtime".into())
-            .spawn(move || worker.run())
-            .expect("spawn the runtime thread");
+        let thread = spawn_worker(&shared, rx).expect("spawn the runtime thread");
         Arc::new(RuntimeSupervisor {
             shared,
             thread: Mutex::new(Some(thread)),
@@ -413,6 +428,9 @@ impl RuntimeSupervisor {
         loop {
             if g.shut_down {
                 return Err(RuntimeError::ShutDown);
+            }
+            if let Some(why) = &g.worker_dead {
+                return Err(RuntimeError::Internal(why.clone()));
             }
             if let Some(why) = g.failed.get(&role) {
                 return Err(RuntimeError::Failed(role, why.clone()));
@@ -500,9 +518,36 @@ impl RuntimeSupervisor {
         }
     }
 
-    /// Clears [`RuntimeState::Failed`] for `role`; the next request tries again.
+    /// Clears [`RuntimeState::Failed`] for `role`; the next request tries again. After
+    /// an internal error it starts a new supervisor thread first.
     pub fn retry(&self, role: Role) {
+        let mut thread = self.thread.lock().unwrap_or_else(|e| e.into_inner());
+        if self.shared.lock().worker_dead.is_some() {
+            if let Some(old) = thread.take() {
+                // It has ended (it set `worker_dead` last); this only collects it.
+                let _ = old.join();
+            }
+            // A stop asked for while it was gone must not cancel the next start.
+            self.shared.cancel.store(false, Ordering::SeqCst);
+            let (tx, rx) = mpsc::channel();
+            *self.shared.tx.lock().unwrap_or_else(|e| e.into_inner()) = tx;
+            match spawn_worker(&self.shared, rx) {
+                Ok(h) => {
+                    *thread = Some(h);
+                    let mut g = self.shared.lock();
+                    g.worker_dead = None;
+                    g.state = RuntimeState::Stopped;
+                    g.last_error = None;
+                }
+                Err(e) => {
+                    self.shared.lock().worker_dead = Some(format!("cannot start it again: {}", e));
+                    return;
+                }
+            }
+        }
+        drop(thread);
         self.shared.send(Cmd::Retry(role));
+        self.shared.cv.notify_all();
     }
 
     /// Ends the server and the supervisor thread. Later requests get
@@ -521,6 +566,21 @@ impl Drop for RuntimeSupervisor {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Starts the supervisor thread.
+fn spawn_worker(shared: &Arc<Shared>, rx: mpsc::Receiver<Cmd>) -> std::io::Result<JoinHandle<()>> {
+    let worker = Worker {
+        shared: shared.clone(),
+        rx,
+        running: None,
+        lock: None,
+        failures: HashMap::new(),
+        restart_at: None,
+    };
+    std::thread::Builder::new()
+        .name("llama-runtime".into())
+        .spawn(move || worker.run())
 }
 
 fn target(
@@ -640,9 +700,50 @@ struct Worker {
     restart_at: Option<(Role, Instant)>,
 }
 
+/// If the supervisor thread panics, its server must not be left running unwatched:
+/// this ends it, clears its record, gives the lock back and fails every waiting request.
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let role = self.running.as_ref().map(|r| r.role);
+        if let Some(mut r) = self.running.take() {
+            let _ = r.child.kill();
+            let _ = r.child.wait();
+        }
+        if let Some(lock) = &self.lock {
+            let _ = child::write_records(self.layout(), &[], lock);
+        }
+        let why = "the supervisor thread panicked".to_string();
+        let mut g = self.shared.lock();
+        let role = role.or(match &g.state {
+            RuntimeState::Starting(r)
+            | RuntimeState::Ready(r)
+            | RuntimeState::Restarting(r)
+            | RuntimeState::Failed(r) => Some(*r),
+            RuntimeState::Stopped => None,
+        });
+        g.state = role.map_or(RuntimeState::Stopped, RuntimeState::Failed);
+        g.ready = None;
+        g.pid = None;
+        g.swapping = false;
+        g.last_error = Some(RuntimeError::Internal(why.clone()));
+        g.worker_dead = Some(why);
+        drop(g);
+        self.shared.cv.notify_all();
+    }
+}
+
 impl Worker {
     fn cfg(&self) -> &SupervisorConfig {
         &self.shared.cfg
+    }
+
+    fn hook(&self, at: Hook) {
+        if let Some(h) = &self.shared.cfg.test_hook {
+            h(at);
+        }
     }
 
     fn layout(&self) -> &Layout {
@@ -654,6 +755,7 @@ impl Worker {
             match self.rx.recv_timeout(self.cfg().poll) {
                 Ok(Cmd::Ensure(role)) => self.ensure(role),
                 Ok(Cmd::StopAll) => {
+                    self.hook(Hook::StopAll);
                     self.shared.cancel.store(false, Ordering::SeqCst);
                     self.restart_at = None;
                     self.stop_running();
@@ -796,6 +898,7 @@ impl Worker {
             g.ready = None;
         }
         self.shared.cv.notify_all();
+        self.hook(Hook::Start);
         if self.lock.is_none() {
             match RuntimeLock::try_acquire(self.layout()) {
                 Ok(lock) => {
@@ -1129,6 +1232,9 @@ impl Worker {
             }
             return;
         };
+        if let Some(h) = &self.shared.cfg.test_hook {
+            h(Hook::Tick);
+        }
         if let Ok(Some(status)) = r.child.try_wait() {
             let why = format!("the server exited ({})", status);
             return self.crashed(why);
@@ -1158,9 +1264,7 @@ impl Worker {
         }
         if idle {
             let role = r.role;
-            if let Some(hook) = &self.shared.cfg.idle_stop_hook {
-                hook();
-            }
+            self.hook(Hook::IdleStop);
             self.shared.log(&format!(
                 "[app] unloading the {} server after idle time",
                 role.alias()
