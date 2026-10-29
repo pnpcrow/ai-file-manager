@@ -1286,6 +1286,18 @@ mod tests {
         }
     }
 
+    /// Ending the main process wakes its channel thread rather than waiting the full
+    /// answer limit for it.
+    #[test]
+    fn ending_the_main_process_does_not_wait_for_its_channel() {
+        let (_tmp, layout) = layout();
+        let p = primary(&layout);
+        let t = Instant::now();
+        drop(p);
+        assert!(t.elapsed() < ANSWER_LIMIT * 3 / 4, "{:?}", t.elapsed());
+        assert!(lock_given_back(&layout));
+    }
+
     #[test]
     fn a_second_start_hands_its_request_to_the_first() {
         let (_tmp, layout) = layout();
