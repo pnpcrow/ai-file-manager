@@ -440,6 +440,15 @@ struct Trial {
     result: Arc<Mutex<Option<Result<String, String>>>>,
 }
 
+/// The banner of emergency mode (the instance lock could not be taken: `why`).
+pub fn emergency_message(why: &str, is_ko: bool) -> String {
+    if is_ko {
+        format!("⚠ 비상 모드: 앱 실행 잠금을 잡지 못해, 이번 실행에서는 로컬 AI와 설치를 끕니다. 파일 관리는 그대로 됩니다. ({})", why)
+    } else {
+        format!("⚠ Emergency mode: the app's run lock could not be taken, so the local AI and installs are off for this run. File management works as usual. ({})", why)
+    }
+}
+
 /// What the user is being asked right now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HubDialog {
@@ -730,10 +739,13 @@ impl ModelInstallerHub {
         let Some(layout) = self.layout.clone() else {
             ui.colored_label(
                 egui::Color32::from_rgb(248, 113, 113),
-                if is_ko {
-                    "사용자 데이터 폴더를 찾을 수 없어 설치할 수 없습니다."
-                } else {
-                    "No per-user data folder was found, so nothing can be installed."
+                match installer::local_ai_off() {
+                    Some(why) => emergency_message(why, is_ko),
+                    None if is_ko => {
+                        "사용자 데이터 폴더를 찾을 수 없어 설치할 수 없습니다.".to_string()
+                    }
+                    None => "No per-user data folder was found, so nothing can be installed."
+                        .to_string(),
                 },
             );
             return;

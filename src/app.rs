@@ -99,6 +99,15 @@ pub struct AiCommanderApp {
     /// The plaintext API key from config.json could not be moved to the key store and
     /// the user has not chosen what to do with it yet.
     pub legacy_key_prompt_open: bool,
+    /// The single-instance lock and channel: other launches ask for windows through it.
+    /// `None` in emergency mode (and in tests).
+    pub instance: Option<crate::instance::Primary>,
+    /// Emergency mode (the instance lock could not be taken), with the reason.
+    pub emergency: Option<String>,
+    /// The window (by id) to bring to the front on its next frame.
+    focus_window: Option<usize>,
+    /// The index of the window used last; new windows open on its folder.
+    last_active: usize,
 }
 
 impl AiCommanderApp {
@@ -137,6 +146,53 @@ impl AiCommanderApp {
             status_text,
             fonts_initialized: false,
             legacy_key_prompt_open,
+            instance: None,
+            emergency: None,
+            focus_window: None,
+            last_active: 0,
+        }
+    }
+
+    /// Hands the app the single-instance lock (see [`crate::instance`]), or the reason
+    /// for emergency mode when there is none.
+    pub fn with_instance(
+        mut self,
+        instance: Option<crate::instance::Primary>,
+        emergency: Option<String>,
+    ) -> Self {
+        self.instance = instance;
+        self.emergency = emergency;
+        self
+    }
+
+    /// Opens a new window and brings it to the front. Used by Ctrl/Cmd+N, the toolbar
+    /// and other launches of the app. It shows `dir` when given, else the folders of
+    /// window `from`.
+    pub fn open_window(&mut self, from: usize, dir: Option<PathBuf>) -> usize {
+        let show_hidden = self.config.layout.show_hidden_files;
+        let (l, r) = match dir {
+            Some(d) => (d, self.target_dir(from)),
+            None => (self.active_dir(from), self.target_dir(from)),
+        };
+        let id = self.window_mgr.spawn_window(l, r, show_hidden);
+        self.focus_window = Some(id);
+        self.window_mgr.windows.len() - 1
+    }
+
+    /// Opens the windows other launches asked for.
+    pub fn poll_instance(&mut self) {
+        let mut asked = Vec::new();
+        if let Some(p) = &self.instance {
+            while let Some(cmd) = p.try_recv() {
+                asked.push(cmd);
+            }
+        }
+        for cmd in asked {
+            if let crate::instance::Command::OpenWindow { dir, .. } = cmd {
+                let from = self.last_active.min(self.window_mgr.windows.len() - 1);
+                // A folder that does not exist opens the usual folders instead.
+                self.open_window(from, dir.filter(|d| d.is_dir()));
+            }
         }
     }
 
@@ -352,9 +408,7 @@ impl AiCommanderApp {
                 .create_tab_in_window(win_idx, active_pane, &dir, show_hidden);
         }
         if trigger_new_win {
-            let l_dir = self.active_dir(win_idx);
-            let r_dir = self.target_dir(win_idx);
-            self.window_mgr.spawn_window(l_dir, r_dir, show_hidden);
+            self.open_window(win_idx, None);
         }
 
         // Always keep Quick Look Preview synchronized with the currently selected file/folder!
@@ -525,9 +579,7 @@ impl AiCommanderApp {
                 let _ = self.config.save();
             }
             ToolbarActionKind::NewWindow => {
-                let l = self.active_dir(win_idx);
-                let r = self.target_dir(win_idx);
-                self.window_mgr.spawn_window(l, r, show_hidden);
+                self.open_window(win_idx, None);
             }
         }
     }
@@ -2748,6 +2800,33 @@ impl AiCommanderApp {
         }
     }
 
+    fn secondary_viewport(window_id: usize) -> egui::ViewportId {
+        egui::ViewportId::from_hash_of(format!("commander_secondary_win_{}", window_id))
+    }
+
+    /// The main viewport was asked to close. While other windows are open, the next
+    /// one moves into it (with its position and size) instead, and the app keeps
+    /// running; closing the last window ends the app.
+    fn close_root(&mut self, ctx: &egui::Context) {
+        use crate::tabs_windows::Closed;
+        if let Closed::RootHandedOver { new_root } = self.window_mgr.close_window(0) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            let (outer, inner) = ctx.input_for(Self::secondary_viewport(new_root), |i| {
+                (i.viewport().outer_rect, i.viewport().inner_rect)
+            });
+            if let Some(o) = outer {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(o.min));
+            }
+            if let Some(r) = inner {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(r.size()));
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(
+                self.window_mgr.windows[0].title.clone(),
+            ));
+            self.last_active = 0;
+        }
+    }
+
     fn render_secondary_windows(&mut self, ctx: &egui::Context) {
         if self.window_mgr.windows.len() <= 1 {
             return;
@@ -2758,10 +2837,7 @@ impl AiCommanderApp {
             if !self.window_mgr.windows[win_idx].open {
                 continue;
             }
-            let vp_id = egui::ViewportId::from_hash_of(format!(
-                "commander_secondary_win_{}",
-                self.window_mgr.windows[win_idx].window_id
-            ));
+            let vp_id = Self::secondary_viewport(self.window_mgr.windows[win_idx].window_id);
             let title = self.window_mgr.windows[win_idx].title.clone();
             let builder = egui::ViewportBuilder::default()
                 .with_title(&title)
@@ -2770,9 +2846,17 @@ impl AiCommanderApp {
                 .with_icon(std::sync::Arc::new(crate::icon::build_app_icon_data()));
 
             let border_color = ThemeEngine::to_color32(self.config.theme.border);
+            let focus = self.focus_window == Some(self.window_mgr.windows[win_idx].window_id);
             ctx.show_viewport_immediate(vp_id, builder, |ctx, _class| {
+                if focus {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    self.focus_window = None;
+                }
+                if ctx.input(|i| i.viewport().focused == Some(true)) {
+                    self.last_active = win_idx;
+                }
                 if ctx.input(|i| i.viewport().close_requested()) {
-                    self.window_mgr.windows[win_idx].open = false;
+                    self.window_mgr.close_window(win_idx);
                 }
                 self.handle_keyboard_shortcuts(ctx, win_idx);
 
@@ -2814,7 +2898,21 @@ impl eframe::App for AiCommanderApp {
         }
 
         self.tty_mgr.poll_all(ctx);
+        self.poll_instance();
+        if ctx.input(|i| i.viewport().focused == Some(true)) {
+            self.last_active = 0;
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.close_root(ctx);
+        }
         self.handle_keyboard_shortcuts(ctx, 0);
+        if let Some(why) = &self.emergency {
+            let text =
+                crate::ai_runtime::emergency_message(why, self.config.language == Language::Korean);
+            egui::TopBottomPanel::top("emergency_banner").show(ctx, |ui| {
+                ui.colored_label(egui::Color32::from_rgb(250, 204, 21), text);
+            });
+        }
 
         let i18n = I18n::new(self.config.language);
         let is_ko = self.config.language == Language::Korean;
