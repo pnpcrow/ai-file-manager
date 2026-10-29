@@ -496,32 +496,10 @@ fn open_part(path: &Path, start: u64, hasher: &mut Sha256) -> io::Result<File> {
             .create_new(true)
             .open(path);
     }
-    let not_plain = || {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "the partial file is not a plain file",
-        )
-    };
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(not_plain());
     }
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true);
-    // Open a link itself rather than what it points to; checked below.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let mut file = opts.open(path)?;
-    if !is_plain_single_link(&file)? {
-        return Err(not_plain());
-    }
+    let mut file = open_plain(path, true)?;
     let mut buf = vec![0u8; BUF_SIZE];
     let mut left = start;
     file.seek(SeekFrom::Start(0))?;
@@ -543,41 +521,129 @@ fn open_part(path: &Path, start: u64, hasher: &mut Sha256) -> io::Result<File> {
 }
 
 fn is_single_link(path: &Path) -> bool {
-    File::open(path)
-        .and_then(|f| is_plain_single_link(&f))
-        .unwrap_or(false)
+    open_plain(path, false).is_ok()
 }
 
-/// Whether the open `file` is a plain file (not a link, folder or reparse point) with
-/// no other name: writing to it changes nothing else.
+fn not_plain() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "the partial file is not a plain file",
+    )
+}
+
+/// Opens `path` if it is a plain file with no other name, so writing to it changes
+/// nothing else. A link, folder or file with a second name gives [`not_plain`]. The
+/// link itself is looked at, never what it points to.
 #[cfg(unix)]
-fn is_plain_single_link(file: &File) -> io::Result<bool> {
-    use std::os::unix::fs::MetadataExt;
+fn open_plain(path: &Path, write: bool) -> io::Result<File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = OpenOptions::new()
+        .read(true)
+        .write(write)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
     let meta = file.metadata()?;
-    Ok(meta.is_file() && meta.nlink() == 1)
+    if meta.is_file() && meta.nlink() == 1 {
+        Ok(file)
+    } else {
+        Err(not_plain())
+    }
 }
 
+/// On Windows a reparse point that stands for another name (a symbolic link or
+/// junction) is refused. Other reparse points mark plain files kept in a special way,
+/// such as OneDrive files, deduplicated or compressed (WOF) files; those are allowed
+/// and opened normally, so their data is read through the file system filter.
 #[cfg(windows)]
-fn is_plain_single_link(file: &File) -> io::Result<bool> {
-    use std::os::windows::io::AsRawHandle;
+fn open_plain(path: &Path, write: bool) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
     };
-    // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is valid plain data.
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: the handle is owned by `file` and open; `info` is writable.
-    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
+    let itself = OpenOptions::new()
+        .read(true)
+        .write(write)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let info = win::file_info(&itself)?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 || info.nNumberOfLinks != 1 {
+        return Err(not_plain());
     }
-    let odd = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
-    Ok(info.dwFileAttributes & odd == 0 && info.nNumberOfLinks == 1)
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(itself);
+    }
+    if is_name_surrogate(win::reparse_tag(&itself)?) {
+        return Err(not_plain());
+    }
+    let file = OpenOptions::new().read(true).write(write).open(path)?;
+    let again = win::file_info(&file)?;
+    let same = again.dwVolumeSerialNumber == info.dwVolumeSerialNumber
+        && again.nFileIndexHigh == info.nFileIndexHigh
+        && again.nFileIndexLow == info.nFileIndexLow;
+    if same && again.nNumberOfLinks == 1 && again.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        Ok(file)
+    } else {
+        Err(not_plain())
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
-fn is_plain_single_link(file: &File) -> io::Result<bool> {
-    Ok(file.metadata()?.is_file())
+fn open_plain(path: &Path, write: bool) -> io::Result<File> {
+    let file = OpenOptions::new().read(true).write(write).open(path)?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(not_plain())
+    }
+}
+
+/// Whether a Windows reparse tag makes the file stand for another name
+/// (`IsReparseTagNameSurrogate`): symbolic links and junctions do, OneDrive,
+/// deduplication and WOF compression do not.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_name_surrogate(tag: u32) -> bool {
+    tag & 0x2000_0000 != 0
+}
+
+#[cfg(windows)]
+mod win {
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileAttributeTagInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_TAG_INFO,
+    };
+
+    pub fn file_info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+        // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is valid plain data.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: the handle is owned by `file` and open; `info` is writable.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info)
+    }
+
+    pub fn reparse_tag(file: &File) -> io::Result<u32> {
+        // SAFETY: an all-zero FILE_ATTRIBUTE_TAG_INFO is valid plain data.
+        let mut info: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
+        // SAFETY: the handle is owned by `file` and open; `info` is writable and the
+        // size passed is its size.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle() as _,
+                FileAttributeTagInfo,
+                &mut info as *mut _ as *mut _,
+                std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info.ReparseTag)
+    }
 }
 
 fn io_failure(art: &Artifact, e: io::Error) -> Attempt {
@@ -724,5 +790,16 @@ mod tests {
                 assert!(!is_single_link(&part), "a second name is seen");
             }
         }
+    }
+
+    #[test]
+    fn only_link_reparse_tags_are_refused() {
+        // IO_REPARSE_TAG_SYMLINK and IO_REPARSE_TAG_MOUNT_POINT (junction).
+        assert!(is_name_surrogate(0xA000_000C));
+        assert!(is_name_surrogate(0xA000_0003));
+        // OneDrive (IO_REPARSE_TAG_CLOUD_6), deduplication and WOF compression.
+        assert!(!is_name_surrogate(0x9000_601A));
+        assert!(!is_name_surrogate(0x8000_0013));
+        assert!(!is_name_surrogate(0x8000_0017));
     }
 }

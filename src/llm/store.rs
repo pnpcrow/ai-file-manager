@@ -72,6 +72,27 @@ impl Layout {
     pub fn lock_file(&self) -> PathBuf {
         self.root.join("state").join("install.lock")
     }
+
+    /// See [`super::lock::RuntimeLock`].
+    pub fn runtime_lock_file(&self) -> PathBuf {
+        self.root.join("state").join("runtime.lock")
+    }
+
+    /// The servers the holder of the runtime lock started (see [`super::child`]).
+    pub fn runtime_pids_file(&self) -> PathBuf {
+        self.root.join("state").join("runtime.pids")
+    }
+
+    /// Which installed versions passed their check after an update (see
+    /// [`super::supervisor`]).
+    pub fn update_checks_file(&self) -> PathBuf {
+        self.root.join("state").join("update_checks.json")
+    }
+
+    /// `llama-server` output.
+    pub fn runtime_log(&self) -> PathBuf {
+        self.root.join("logs").join("runtime.log")
+    }
 }
 
 /// 64 lower-case hex digits.

@@ -1,0 +1,1265 @@
+//! The local runtime supervisor with a fake `llama-server` (this test binary started
+//! again as `fake_server`, see `support/fake_llama_server.rs`).
+//!
+//! These tests start child processes, so they run one at a time (see
+//! `installer_process.rs` for why forked children and lock files do not mix).
+
+use ai_file_manager::ai_connection::{AiEndpoint, ChatRequest};
+use ai_file_manager::ai_runtime::{change_files, FileChange, FileChangeDone};
+use ai_file_manager::llm::child::{self, PidRecord};
+use ai_file_manager::llm::launch::{plan_launch, NotReady, Role};
+use ai_file_manager::llm::lock::{self, InstallLock, RuntimeLock};
+use ai_file_manager::llm::manifest::Feature;
+use ai_file_manager::llm::store::{BlobRef, FileSet, InstalledState, Layout, RuntimeRecord};
+use ai_file_manager::llm::supervisor::{
+    self, random_key, Launcher, Notice, RuntimeError, RuntimeState, RuntimeSupervisor,
+    SupervisorConfig,
+};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[path = "support/fake_llama_server.rs"]
+mod fake;
+
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Not a test on its own: the body of the fake server process.
+#[test]
+fn fake_server() {
+    fake::fake_server_main();
+}
+
+const RUNTIME: &str = "llama-b0-test";
+
+struct World {
+    _tmp: tempfile::TempDir,
+    layout: Layout,
+}
+
+fn sha(data: &[u8]) -> String {
+    hex::encode(Sha256::digest(data))
+}
+
+/// Writes a blob and returns its record.
+fn blob(layout: &Layout, name: &str, data: &[u8]) -> BlobRef {
+    let sha = sha(data);
+    fs::create_dir_all(layout.blobs_dir()).unwrap();
+    fs::write(layout.blob(&sha), data).unwrap();
+    BlobRef {
+        sha256: sha,
+        size: data.len() as u64,
+        name: name.to_string(),
+    }
+}
+
+fn set(layout: &Layout, files: &[(&str, &[u8])]) -> FileSet {
+    FileSet {
+        blobs: files.iter().map(|(n, d)| blob(layout, n, d)).collect(),
+        runtime: Some(RUNTIME.to_string()),
+    }
+}
+
+/// A data folder with a runtime and `features` installed.
+fn world(features: &[Feature]) -> World {
+    let tmp = tempfile::tempdir().unwrap();
+    let layout = Layout::new(tmp.path().join("data"));
+    let exe = layout
+        .runtime_root()
+        .join(RUNTIME)
+        .join("bin")
+        .join("llama-server");
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    fs::write(&exe, b"not run in tests").unwrap();
+    let mut state = InstalledState::default();
+    state.runtimes.insert(
+        RUNTIME.to_string(),
+        RuntimeRecord {
+            tag: "b0".into(),
+            platform: "test".into(),
+            archive_sha256: "0".repeat(64),
+            exe_rel_path: "bin/llama-server".into(),
+        },
+    );
+    for f in features {
+        let files: Vec<(&str, &[u8])> = match f {
+            Feature::Classify => vec![("d1-2B-Q8_0.gguf", b"d1"), ("LICENSE", b"lic")],
+            Feature::ClassifyImages => vec![
+                ("d1-2B-Q8_0.gguf", b"d1"),
+                ("mmproj-d1-2B-F16.gguf", b"d1-proj"),
+                ("LICENSE", b"lic"),
+            ],
+            Feature::Vision => vec![
+                ("LFM3-VL-2B-QAD-Q4_0.gguf", b"vl"),
+                ("mmproj-LFM3-VL-2B-F16.gguf", b"vl-proj"),
+            ],
+            Feature::Script => vec![("LFM3-1.7B-QAD-Q4_0.gguf", b"lfm3")],
+        };
+        let s = set(&layout, &files);
+        state.set_current(*f, s);
+    }
+    state.save(&layout).unwrap();
+    World { _tmp: tmp, layout }
+}
+
+/// What the fake launcher saw.
+#[derive(Default)]
+struct Launches {
+    count: AtomicUsize,
+    args: Mutex<Vec<Vec<String>>>,
+}
+
+impl Launches {
+    fn count(&self) -> usize {
+        self.count.load(Ordering::SeqCst)
+    }
+}
+
+/// Runs this binary as the fake server; launch `i` uses `modes[i]` (the last repeats).
+fn fake_launcher(modes: &[&str], seen: Arc<Launches>) -> Launcher {
+    let modes: Vec<String> = modes.iter().map(|s| s.to_string()).collect();
+    Arc::new(move |_launch, args| {
+        let i = seen.count.fetch_add(1, Ordering::SeqCst);
+        seen.args.lock().unwrap().push(args.to_vec());
+        let mode = &modes[i.min(modes.len() - 1)];
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["fake_server", "--exact", "--nocapture", "--test-threads=1"])
+            .env(fake::ARGS_ENV, serde_json::to_string(args).unwrap())
+            .env(fake::MODE_ENV, mode);
+        cmd
+    })
+}
+
+fn config(layout: &Layout, modes: &[&str], seen: &Arc<Launches>) -> SupervisorConfig {
+    let mut c = SupervisorConfig::new(layout.clone());
+    c.launcher = fake_launcher(modes, seen.clone());
+    c.load_timeout = Duration::from_secs(20);
+    c.poll = Duration::from_millis(20);
+    c.health_every = Duration::from_millis(200);
+    c.restart_backoff = vec![Duration::from_millis(100)];
+    c.request_timeout = Duration::from_secs(10);
+    c.grace = Duration::from_millis(500);
+    c
+}
+
+fn ask(ep: &dyn AiEndpoint) -> Result<String, String> {
+    ep.chat(&ChatRequest {
+        system: String::new(),
+        user: "hi".into(),
+        image_data_url: None,
+        max_tokens: None,
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// A child process of a test, ended when the test ends, also on a failed assertion.
+struct KillOnDrop(std::process::Child);
+
+impl std::ops::Deref for KillOnDrop {
+    type Target = std::process::Child;
+    fn deref(&self) -> &std::process::Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for KillOnDrop {
+    fn deref_mut(&mut self) -> &mut std::process::Child {
+        &mut self.0
+    }
+}
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Polls `f` for up to `secs`.
+fn eventually(secs: u64, mut f: impl FnMut() -> bool) -> bool {
+    let until = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < until {
+        if f() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    f()
+}
+
+/// Whether no live process has `pid` (a zombie counts as gone).
+fn gone(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        match fs::read_to_string(format!("/proc/{}/stat", pid)) {
+            Err(_) => true,
+            Ok(s) => s
+                .rsplit_once(')')
+                .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        child::process_exe(pid).is_none()
+    }
+}
+
+fn pid_of(sup: &RuntimeSupervisor) -> u32 {
+    sup.status().pid.expect("a server runs")
+}
+
+#[test]
+fn the_command_line_names_the_role_files_and_never_the_key() {
+    let w = world(&[Feature::Classify, Feature::ClassifyImages, Feature::Script]);
+    let state = InstalledState::load(&w.layout).unwrap();
+    let l = plan_launch(&w.layout, &state, Role::Classify).unwrap();
+    assert_eq!(
+        l.feature,
+        Feature::ClassifyImages,
+        "images cover plain classify"
+    );
+    let args = l.args(4321, 300);
+    let joined = args.join(" ");
+    let model = w.layout.blob(&sha(b"d1"));
+    let proj = w.layout.blob(&sha(b"d1-proj"));
+    assert_eq!(
+        args[..4],
+        [
+            "-m".to_string(),
+            model.display().to_string(),
+            "--mmproj".into(),
+            proj.display().to_string()
+        ]
+    );
+    for part in [
+        "-b 8192 -ub 8192 -c 16384",
+        "--host 127.0.0.1 --port 4321 --alias classify",
+        "-ngl all --no-webui --parallel 1 --sleep-idle-seconds 300",
+    ] {
+        assert!(joined.contains(part), "{part} in {joined}");
+    }
+    assert!(!joined.contains("api-key") && !joined.contains("0.0.0.0"));
+
+    let l = plan_launch(&w.layout, &state, Role::Script).unwrap();
+    assert_eq!(l.mmproj, None);
+    assert!(l.args(1, 5).join(" ").contains("-c 16384 --jinja"));
+    assert_eq!(
+        l.exe,
+        w.layout
+            .runtime_root()
+            .join(RUNTIME)
+            .join("bin")
+            .join("llama-server")
+    );
+    assert_eq!(
+        plan_launch(&w.layout, &state, Role::Vision),
+        Err(NotReady::NotInstalled)
+    );
+}
+
+#[test]
+fn missing_or_damaged_files_are_not_started() {
+    let w = world(&[Feature::Script, Feature::Vision]);
+    let state = InstalledState::load(&w.layout).unwrap();
+    fs::write(w.layout.blob(&sha(b"lfm3")), b"lfm").unwrap();
+    assert!(matches!(
+        plan_launch(&w.layout, &state, Role::Script),
+        Err(NotReady::Broken(_))
+    ));
+    fs::remove_file(w.layout.blob(&sha(b"vl-proj"))).unwrap();
+    assert!(matches!(
+        plan_launch(&w.layout, &state, Role::Vision),
+        Err(NotReady::Broken(_))
+    ));
+    let mut bad = state.clone();
+    // A recorded path pointing out of the runtime folder, to a file that exists.
+    let outside = w.layout.state_file();
+    bad.runtimes.get_mut(RUNTIME).unwrap().exe_rel_path = outside.to_string_lossy().into_owned();
+    fs::write(w.layout.blob(&sha(b"lfm3")), b"lfm3").unwrap();
+    assert!(matches!(
+        plan_launch(&w.layout, &bad, Role::Script),
+        Err(NotReady::Broken(_))
+    ));
+}
+
+/// Names that would lead out of their folder are refused even when they reach a real
+/// file (a state built in memory skips the checks of `InstalledState::load`).
+#[test]
+fn recorded_names_must_stay_in_their_folders() {
+    let w = world(&[Feature::Script]);
+    let state = InstalledState::load(&w.layout).unwrap();
+    assert!(plan_launch(&w.layout, &state, Role::Script).is_ok());
+
+    let mut bad = state.clone();
+    let other = w.layout.runtime_root().join(RUNTIME).display().to_string();
+    let rec = bad.runtimes[RUNTIME].clone();
+    bad.runtimes.insert(other.clone(), rec);
+    bad.features
+        .get_mut(Feature::Script.id())
+        .unwrap()
+        .current
+        .runtime = Some(other);
+    assert!(matches!(
+        plan_launch(&w.layout, &bad, Role::Script),
+        Err(NotReady::Broken(_))
+    ));
+
+    let mut bad = state.clone();
+    let blob = &mut bad
+        .features
+        .get_mut(Feature::Script.id())
+        .unwrap()
+        .current
+        .blobs[0];
+    blob.sha256 = w.layout.blob(&blob.sha256).display().to_string();
+    assert!(matches!(
+        plan_launch(&w.layout, &bad, Role::Script),
+        Err(NotReady::Broken(_))
+    ));
+}
+
+#[test]
+fn keys_are_random_hex() {
+    let a = random_key().unwrap();
+    let b = random_key().unwrap();
+    assert_eq!(a.len(), 64);
+    assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+    assert_ne!(a, b);
+}
+
+#[test]
+fn nothing_installed_starts_nothing() {
+    let _one = serial();
+    let w = world(&[]);
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["ok"], &seen));
+    assert_eq!(
+        sup.endpoint(Role::Script).err(),
+        Some(RuntimeError::NotInstalled(Role::Script))
+    );
+    assert_eq!(seen.count(), 0);
+    assert_eq!(sup.status().state, RuntimeState::Stopped);
+    // The runtime lock was given back.
+    RuntimeLock::try_acquire(&w.layout).unwrap();
+}
+
+#[test]
+fn starts_on_first_use_and_answers_with_the_key() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["ok"], &seen));
+    assert_eq!(seen.count(), 0, "nothing starts before it is needed");
+    let ep = sup.endpoint(Role::Script).unwrap();
+    assert!(!ep.is_external());
+    assert!(ep.base_url().starts_with("http://127.0.0.1:"));
+    let pid = pid_of(&sup);
+    assert_eq!(ask(&ep).unwrap(), format!("OK from script pid {}", pid));
+    assert_eq!(sup.status().state, RuntimeState::Ready(Role::Script));
+    assert_eq!(sup.status().in_flight, 1);
+    drop(ep);
+    assert_eq!(sup.status().in_flight, 0);
+    // A second request reuses the server.
+    let ep = sup.endpoint(Role::Script).unwrap();
+    assert_eq!(pid_of(&sup), pid);
+    drop(ep);
+    assert_eq!(seen.count(), 1);
+    // Recorded for clean-up after a crash, and holding the runtime lock.
+    let recs = child::read_records(&w.layout);
+    assert_eq!(recs.iter().map(|r| r.pid).collect::<Vec<_>>(), [pid]);
+    assert_eq!(
+        RuntimeLock::try_acquire(&w.layout).unwrap_err(),
+        ai_file_manager::llm::lock::RUNTIME_BUSY
+    );
+    // The key is not on the command line, and output is logged.
+    let args = seen.args.lock().unwrap()[0].join(" ");
+    assert!(!args
+        .split(' ')
+        .any(|a| a.len() == 64 && a.bytes().all(|c| c.is_ascii_hexdigit())));
+    assert!(eventually(5, || sup
+        .status()
+        .log_tail
+        .iter()
+        .any(|l| l.contains("server is listening"))));
+    let log = fs::read_to_string(w.layout.runtime_log()).unwrap();
+    assert!(log.contains("starting the script server"));
+    // Output that repeats the key is logged without it.
+    assert!(log.contains("fake llama-server: echo ["), "{log}");
+    let hex64 = |l: &str| {
+        l.split(|c: char| !c.is_ascii_hexdigit())
+            .any(|w| w.len() == 64)
+    };
+    assert!(!log.lines().any(hex64), "{log}");
+    assert!(!sup.status().log_tail.iter().any(|l| hex64(l)));
+
+    sup.shutdown();
+    assert!(gone(pid));
+    assert!(child::read_records(&w.layout).is_empty());
+    RuntimeLock::try_acquire(&w.layout).unwrap();
+    assert_eq!(
+        sup.endpoint(Role::Script).err(),
+        Some(RuntimeError::ShutDown)
+    );
+}
+
+#[test]
+fn another_role_replaces_the_running_server() {
+    let _one = serial();
+    let w = world(&[Feature::Script, Feature::Vision]);
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["ok"], &seen));
+    let first = {
+        let ep = sup.endpoint(Role::Script).unwrap();
+        ask(&ep).unwrap();
+        pid_of(&sup)
+    };
+    let ep = sup.endpoint(Role::Vision).unwrap();
+    let second = pid_of(&sup);
+    assert_ne!(first, second);
+    assert!(gone(first), "only one server at a time");
+    assert!(ask(&ep).unwrap().starts_with("OK from vision"));
+    assert!(ep.caps().vision);
+    assert_eq!(seen.count(), 2);
+}
+
+#[test]
+fn a_swap_waits_for_running_requests() {
+    let _one = serial();
+    let w = world(&[Feature::Script, Feature::Vision]);
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["ok"], &seen));
+    let busy = sup.endpoint(Role::Script).unwrap();
+    let first = pid_of(&sup);
+    let sup2 = sup.clone();
+    let other = std::thread::spawn(move || {
+        let ep = sup2.endpoint(Role::Vision).unwrap();
+        ask(&ep).unwrap()
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!gone(first), "the running request is not cut off");
+    assert!(ask(&busy).unwrap().starts_with("OK from script"));
+    drop(busy);
+    assert!(other.join().unwrap().starts_with("OK from vision"));
+    assert!(gone(first));
+}
+
+#[test]
+fn a_swap_does_not_wait_forever() {
+    let _one = serial();
+    let w = world(&[Feature::Script, Feature::Vision]);
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["ok"], &seen);
+    cfg.swap_wait = Duration::from_millis(300);
+    let sup = RuntimeSupervisor::new(cfg);
+    let stuck = sup.endpoint(Role::Script).unwrap();
+    let t = Instant::now();
+    let ep = sup.endpoint(Role::Vision).unwrap();
+    // Well under the request's own limit (more than a minute).
+    assert!(t.elapsed() < Duration::from_secs(30));
+    assert!(ask(&ep).is_ok());
+    assert!(ask(&stuck).is_err(), "the old server is gone");
+}
+
+#[test]
+fn a_crashed_server_is_started_again() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["die:300", "ok"], &seen));
+    let first = {
+        let ep = sup.endpoint(Role::Script).unwrap();
+        ask(&ep).unwrap();
+        pid_of(&sup)
+    };
+    assert!(eventually(10, || seen.count() == 2
+        && sup.status().state == RuntimeState::Ready(Role::Script)));
+    assert_ne!(pid_of(&sup), first);
+    let ep = sup.endpoint(Role::Script).unwrap();
+    assert!(ask(&ep).is_ok());
+    assert!(sup
+        .status()
+        .log_tail
+        .iter()
+        .any(|l| l.contains("the server exited")));
+}
+
+#[test]
+fn a_server_that_stops_answering_is_replaced() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["mute:300", "ok"], &seen));
+    drop(sup.endpoint(Role::Script).unwrap());
+    let first = pid_of(&sup);
+    assert!(eventually(10, || sup
+        .status()
+        .log_tail
+        .iter()
+        .any(|l| l.contains("stopped answering /health"))));
+    assert!(eventually(10, || seen.count() == 2
+        && sup.status().state == RuntimeState::Ready(Role::Script)));
+    assert!(gone(first), "the silent server is ended");
+    let ep = sup.endpoint(Role::Script).unwrap();
+    let pid = pid_of(&sup);
+    assert_ne!(pid, first);
+    assert_eq!(ask(&ep).unwrap(), format!("OK from script pid {}", pid));
+    drop(ep);
+    sup.shutdown();
+}
+
+#[test]
+fn repeated_failures_stop_until_retry() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["exit"], &seen));
+    for _ in 0..2 {
+        assert!(matches!(
+            sup.endpoint(Role::Script),
+            Err(RuntimeError::Start(Role::Script, _))
+        ));
+    }
+    assert!(matches!(
+        sup.endpoint(Role::Script),
+        Err(RuntimeError::Failed(Role::Script, _))
+    ));
+    assert_eq!(sup.status().state, RuntimeState::Failed(Role::Script));
+    assert!(matches!(
+        sup.endpoint(Role::Script),
+        Err(RuntimeError::Failed(Role::Script, _))
+    ));
+    assert_eq!(seen.count(), 3, "nothing is tried while failed");
+    assert!(sup
+        .status()
+        .log_tail
+        .iter()
+        .any(|l| l.contains("failed to load model")));
+    sup.retry(Role::Script);
+    assert!(eventually(5, || sup.status().state == RuntimeState::Stopped));
+    // Retry starts the count again: one more failure is not "failed" yet.
+    let got = sup.endpoint(Role::Script).err();
+    assert!(
+        matches!(got, Some(RuntimeError::Start(Role::Script, _))),
+        "{got:?}"
+    );
+    assert_eq!(sup.status().state, RuntimeState::Stopped);
+    assert_eq!(seen.count(), 4);
+}
+
+#[test]
+fn crashes_after_ready_count_toward_failed() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["die:1000"], &seen));
+    let _ = sup.endpoint(Role::Script);
+    let failed = eventually(60, || {
+        sup.status().state == RuntimeState::Failed(Role::Script)
+    });
+    assert!(failed, "{:#?}", sup.status());
+    assert_eq!(seen.count(), 3);
+    assert_eq!(sup.status().pid, None);
+    // The lock is given back once it gave up.
+    RuntimeLock::try_acquire(&w.layout).unwrap();
+}
+
+#[test]
+fn a_taken_port_is_tried_again_with_another() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["taken", "ok"], &seen));
+    let ep = sup.endpoint(Role::Script).unwrap();
+    assert!(ask(&ep).is_ok());
+    assert_eq!(seen.count(), 2);
+    let args = seen.args.lock().unwrap();
+    let port = |a: &Vec<String>| a[a.iter().position(|x| x == "--port").unwrap() + 1].clone();
+    assert_ne!(port(&args[0]), port(&args[1]));
+}
+
+/// The bind error is the last of many lines: all output is read before deciding.
+#[test]
+fn a_bind_error_after_much_output_is_still_a_taken_port() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["taken:100", "ok"], &seen));
+    let ep = sup.endpoint(Role::Script).unwrap();
+    assert!(ask(&ep).is_ok());
+    assert_eq!(seen.count(), 2);
+}
+
+#[test]
+fn an_earlier_bind_error_does_not_make_a_later_failure_a_taken_port() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["taken", "exit"], &seen));
+    let got = sup.endpoint(Role::Script).err();
+    assert!(
+        matches!(got, Some(RuntimeError::Start(Role::Script, _))),
+        "{got:?}"
+    );
+    assert_eq!(
+        seen.count(),
+        2,
+        "the load error is not retried on a third port"
+    );
+}
+
+#[test]
+fn a_server_without_our_alias_is_not_used() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["wrongalias"], &seen));
+    let got = sup.endpoint(Role::Script).err();
+    assert!(
+        matches!(got, Some(RuntimeError::Start(Role::Script, _))),
+        "{got:?}"
+    );
+    assert_eq!(seen.count(), 3, "three ports tried");
+    assert_eq!(sup.status().pid, None);
+}
+
+#[test]
+fn a_server_dying_before_the_alias_check_is_a_failed_start() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["dieonmodels"], &seen));
+    let got = sup.endpoint(Role::Script).err();
+    assert!(
+        matches!(&got, Some(RuntimeError::Start(Role::Script, why)) if why.contains("exited")),
+        "{got:?}"
+    );
+    assert_eq!(seen.count(), 1, "not retried on another port");
+}
+
+#[test]
+fn a_slow_model_load_is_waited_for_and_a_hung_one_given_up() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["slow:700", "hang"], &seen);
+    cfg.load_timeout = Duration::from_millis(2500);
+    let sup = RuntimeSupervisor::new(cfg);
+    let ep = sup.endpoint(Role::Script).unwrap();
+    assert!(ask(&ep).is_ok());
+    drop(ep);
+    assert!(sup.stop_all_and_wait(Duration::from_secs(5)));
+    let t = Instant::now();
+    match sup.endpoint(Role::Script) {
+        Err(RuntimeError::Start(_, why)) => assert!(why.contains("did not load"), "{why}"),
+        other => panic!("{:?}", other.err()),
+    }
+    // Given up after its load limit, well before the request's own limit (47 s).
+    assert!(t.elapsed() < Duration::from_secs(25));
+    assert_eq!(sup.status().pid, None);
+}
+
+#[test]
+fn an_idle_server_is_ended_and_the_lock_given_back() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["ok"], &seen);
+    cfg.stop_idle = Duration::from_millis(400);
+    let sup = RuntimeSupervisor::new(cfg);
+    let ep = sup.endpoint(Role::Script).unwrap();
+    let pid = pid_of(&sup);
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(!gone(pid), "not while a request holds it");
+    drop(ep);
+    assert!(eventually(5, || sup.status().state == RuntimeState::Stopped));
+    assert!(gone(pid));
+    // Ended while the lock was still held, so its record is cleared.
+    assert!(child::read_records(&w.layout).is_empty());
+    RuntimeLock::try_acquire(&w.layout).unwrap();
+    // The next request starts it again.
+    assert!(sup.endpoint(Role::Script).is_ok());
+    assert_eq!(seen.count(), 2);
+}
+
+/// A server that misses one or two health checks is kept; only three in a row replace it.
+#[test]
+fn a_short_health_gap_is_not_a_crash() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["blip:300:300"], &seen));
+    let pid = {
+        let _ep = sup.endpoint(Role::Script).unwrap();
+        pid_of(&sup)
+    };
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(seen.count(), 1);
+    assert_eq!(sup.status().pid, Some(pid));
+    assert_eq!(sup.status().state, RuntimeState::Ready(Role::Script));
+}
+
+/// The first restart waits the first backoff step, not a later one.
+#[test]
+fn the_first_restart_uses_the_first_backoff_step() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["die:200", "ok"], &seen);
+    cfg.restart_backoff = vec![Duration::from_millis(50), Duration::from_secs(20)];
+    let sup = RuntimeSupervisor::new(cfg);
+    drop(sup.endpoint(Role::Script).unwrap());
+    assert!(eventually(3, || matches!(
+        sup.status().state,
+        RuntimeState::Restarting(_)
+    )));
+    let t = Instant::now();
+    assert!(eventually(10, || seen.count() == 2));
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+}
+
+/// Failures older than the window no longer count toward giving up.
+#[test]
+fn old_failures_do_not_count() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["exit"], &seen);
+    cfg.failure_window = Duration::from_millis(400);
+    cfg.max_failures = 2;
+    let sup = RuntimeSupervisor::new(cfg);
+    assert!(matches!(
+        sup.endpoint(Role::Script),
+        Err(RuntimeError::Start(..))
+    ));
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(matches!(
+        sup.endpoint(Role::Script),
+        Err(RuntimeError::Start(..))
+    ));
+    // Two within the window: given up.
+    assert!(matches!(
+        sup.endpoint(Role::Script),
+        Err(RuntimeError::Failed(..))
+    ));
+}
+
+/// While a swap waits for running requests, a new request for the old role waits too
+/// instead of getting the server that is about to go.
+#[test]
+fn requests_wait_while_a_swap_waits() {
+    let _one = serial();
+    let w = world(&[Feature::Script, Feature::Vision]);
+    let seen = Arc::new(Launches::default());
+    let sup = Arc::new(RuntimeSupervisor::new(config(&w.layout, &["ok"], &seen)));
+    let held = sup.endpoint(Role::Script).unwrap();
+    let s = sup.clone();
+    let vision = std::thread::spawn(move || s.endpoint(Role::Vision).map(|_| ()));
+    assert!(eventually(10, || sup.status().swapping));
+    let s = sup.clone();
+    let got = Arc::new(AtomicBool::new(false));
+    let g = got.clone();
+    let script = std::thread::spawn(move || {
+        let ep = s.endpoint(Role::Script);
+        g.store(true, Ordering::SeqCst);
+        ep.map(|_| ())
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !got.load(Ordering::SeqCst),
+        "got the server being swapped out"
+    );
+    drop(held);
+    assert_eq!(vision.join().unwrap(), Ok(()));
+    assert_eq!(script.join().unwrap(), Ok(()));
+}
+
+/// A request that comes after an idle stop was decided, but before the server is ended,
+/// waits for a new server instead of getting the one about to go.
+#[test]
+fn a_request_during_an_idle_stop_gets_a_working_server() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let decided = Arc::new(AtomicBool::new(false));
+    let mut cfg = config(&w.layout, &["ok"], &seen);
+    cfg.stop_idle = Duration::from_millis(300);
+    let d = decided.clone();
+    cfg.idle_stop_hook = Some(Arc::new(move || {
+        if !d.swap(true, Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }));
+    let sup = RuntimeSupervisor::new(cfg);
+    drop(sup.endpoint(Role::Script).unwrap());
+    let first = pid_of(&sup);
+    assert!(eventually(10, || decided.load(Ordering::SeqCst)));
+    let ep = sup.endpoint(Role::Script).unwrap();
+    // Past the stop of the first server.
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(gone(first));
+    let pid = pid_of(&sup);
+    assert_ne!(pid, first);
+    assert_eq!(ask(&ep).unwrap(), format!("OK from script pid {}", pid));
+    assert_eq!(seen.count(), 2);
+}
+
+#[test]
+fn unload_all_now_ends_the_server() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["ok"], &seen));
+    let pid = {
+        let _ep = sup.endpoint(Role::Script).unwrap();
+        pid_of(&sup)
+    };
+    assert!(sup.stop_all_and_wait(Duration::from_secs(5)));
+    assert!(gone(pid));
+    assert_eq!(sup.status().state, RuntimeState::Stopped);
+    RuntimeLock::try_acquire(&w.layout).unwrap();
+}
+
+#[test]
+fn a_failed_check_after_an_update_rolls_back() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let mut state = InstalledState::load(&w.layout).unwrap();
+    let new = set(&w.layout, &[("LFM3-1.7B-QAD-Q4_0.gguf", b"lfm3-new")]);
+    state.set_current(Feature::Script, new);
+    state.save(&w.layout).unwrap();
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["badchat", "ok"], &seen));
+    let ep = sup.endpoint(Role::Script).unwrap();
+    assert!(ask(&ep).is_ok());
+    assert_eq!(seen.count(), 2);
+    let args = seen.args.lock().unwrap().clone();
+    assert_eq!(
+        args[0][1],
+        w.layout.blob(&sha(b"lfm3-new")).display().to_string()
+    );
+    assert_eq!(
+        args[1][1],
+        w.layout.blob(&sha(b"lfm3")).display().to_string()
+    );
+    assert_eq!(
+        sup.take_notice(),
+        Some(Notice::UpdateRolledBack(Feature::Script))
+    );
+    let after = InstalledState::load(&w.layout).unwrap();
+    assert_eq!(
+        after.record(Feature::Script).unwrap().current.blobs[0].sha256,
+        sha(b"lfm3")
+    );
+    drop(ep);
+    // The restored version is not checked: it is not an update any more.
+    assert!(sup.stop_all_and_wait(Duration::from_secs(5)));
+    assert!(sup.endpoint(Role::Script).is_ok());
+    assert_eq!(seen.count(), 3);
+}
+
+#[test]
+fn a_passed_check_after_an_update_keeps_it() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let mut state = InstalledState::load(&w.layout).unwrap();
+    let new = set(&w.layout, &[("LFM3-1.7B-QAD-Q4_0.gguf", b"lfm3-new")]);
+    state.set_current(Feature::Script, new);
+    state.save(&w.layout).unwrap();
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["ok"], &seen));
+    assert!(sup.endpoint(Role::Script).is_ok());
+    assert_eq!(seen.count(), 1);
+    assert_eq!(sup.take_notice(), None);
+    let after = InstalledState::load(&w.layout).unwrap();
+    assert_eq!(
+        after.record(Feature::Script).unwrap().current.blobs[0].sha256,
+        sha(b"lfm3-new")
+    );
+    // The check runs once per update, not on every start.
+    assert!(sup.stop_all_and_wait(Duration::from_secs(10)));
+    assert!(sup.endpoint(Role::Script).is_ok());
+    assert_eq!(seen.count(), 2);
+    // Nor on the next app launch, while the previous version is still kept.
+    assert!(sup.stop_all_and_wait(Duration::from_secs(10)));
+    drop(sup);
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["ok"], &seen));
+    assert!(sup.endpoint(Role::Script).is_ok());
+    assert_eq!(seen.count(), 3);
+    let log = fs::read_to_string(w.layout.runtime_log()).unwrap();
+    assert_eq!(log.matches("works after the update").count(), 1, "{log}");
+    assert_eq!(
+        log.matches("checking script after the update").count(),
+        1,
+        "{log}"
+    );
+}
+
+fn updated_world() -> World {
+    let w = world(&[Feature::Script]);
+    let mut state = InstalledState::load(&w.layout).unwrap();
+    let new = set(&w.layout, &[("LFM3-1.7B-QAD-Q4_0.gguf", b"lfm3-new")]);
+    state.set_current(Feature::Script, new);
+    state.save(&w.layout).unwrap();
+    w
+}
+
+fn current_sha(layout: &Layout) -> String {
+    let state = InstalledState::load(layout).unwrap();
+    state.record(Feature::Script).unwrap().current.blobs[0]
+        .sha256
+        .clone()
+}
+
+/// When the previous version cannot be restored, the version that failed is not started
+/// again until "retry", which checks it again.
+#[test]
+fn a_failed_check_that_cannot_roll_back_leaves_the_role_failed() {
+    let _one = serial();
+    let w = updated_world();
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["badchat", "badchat", "ok"], &seen));
+    let install = InstallLock::try_acquire(&w.layout).unwrap();
+    assert!(matches!(
+        sup.endpoint(Role::Script),
+        Err(RuntimeError::Failed(Role::Script, _))
+    ));
+    assert_eq!(sup.status().state, RuntimeState::Failed(Role::Script));
+    assert!(matches!(
+        sup.take_notice(),
+        Some(Notice::UpdateCheckFailed(Feature::Script, _))
+    ));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(seen.count(), 1);
+    assert_eq!(sup.status().pid, None);
+    assert_eq!(current_sha(&w.layout), sha(b"lfm3-new"));
+    drop(install);
+    sup.retry(Role::Script);
+    assert!(eventually(5, || sup.status().state == RuntimeState::Stopped));
+    let ep = sup.endpoint(Role::Script).unwrap();
+    assert!(ask(&ep).is_ok());
+    assert_eq!(seen.count(), 3);
+    assert_eq!(
+        sup.take_notice(),
+        Some(Notice::UpdateRolledBack(Feature::Script))
+    );
+    assert_eq!(current_sha(&w.layout), sha(b"lfm3"));
+}
+
+#[test]
+fn a_check_that_does_not_answer_in_time_rolls_back() {
+    let _one = serial();
+    let w = updated_world();
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["slowchat:5000", "ok"], &seen);
+    cfg.check_timeout = Duration::from_millis(300);
+    let sup = RuntimeSupervisor::new(cfg);
+    let t = Instant::now();
+    let ep = sup.endpoint(Role::Script).unwrap();
+    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+    assert!(ask(&ep).is_ok());
+    assert_eq!(seen.count(), 2);
+    assert_eq!(current_sha(&w.layout), sha(b"lfm3"));
+}
+
+/// Closing the app during the check does not wait for the check to end, and an
+/// unfinished check is not recorded as passed.
+#[test]
+fn closing_during_a_check_does_not_wait_for_it() {
+    let _one = serial();
+    let w = updated_world();
+    let seen = Arc::new(Launches::default());
+    let sup = Arc::new(RuntimeSupervisor::new(config(
+        &w.layout,
+        &["slowchat:8000"],
+        &seen,
+    )));
+    let s = sup.clone();
+    let asker = std::thread::spawn(move || s.endpoint(Role::Script).map(|_| ()));
+    let log = w.layout.runtime_log();
+    assert!(eventually(20, || fs::read_to_string(&log)
+        .is_ok_and(|l| l.contains("checking script after the update"))));
+    let pid = pid_of(&sup);
+    let t = Instant::now();
+    assert!(sup.stop_all_and_wait(Duration::from_secs(4)));
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    assert_eq!(asker.join().unwrap(), Err(RuntimeError::ShutDown));
+    assert!(gone(pid));
+    assert!(!w.layout.update_checks_file().exists());
+    assert_eq!(current_sha(&w.layout), sha(b"lfm3-new"));
+}
+
+/// Re-runs this binary as a second app process; it does what `AIFM_HOLDER` says.
+fn run_holder(action: &str, root: &Path) -> KillOnDrop {
+    KillOnDrop(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "holder_process",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("AIFM_HOLDER", action)
+            .env("AIFM_HOLDER_ROOT", root)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    )
+}
+
+fn read_until(child: &mut std::process::Child, prefix: &str) -> String {
+    use std::io::BufRead;
+    let out = child.stdout.as_mut().unwrap();
+    let mut lines = std::io::BufReader::new(out).lines();
+    for line in lines.by_ref() {
+        let line = line.unwrap();
+        if let Some((_, rest)) = line.split_once(prefix) {
+            return rest.trim().to_string();
+        }
+    }
+    panic!("the holder ended without {}", prefix);
+}
+
+/// Not a test on its own: the second app process in the tests below.
+#[test]
+fn holder_process() {
+    let (Ok(action), Ok(root)) = (
+        std::env::var("AIFM_HOLDER"),
+        std::env::var("AIFM_HOLDER_ROOT"),
+    ) else {
+        return;
+    };
+    let layout = Layout::new(PathBuf::from(root));
+    let go = layout.root.join("go");
+    let wait_go = || {
+        while !go.exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    match action.as_str() {
+        // Another app process running the local AI until "go", or until it is killed.
+        "serve" => {
+            let seen = Arc::new(Launches::default());
+            let sup = RuntimeSupervisor::new(config(&layout, &["ok"], &seen));
+            let ep = sup.endpoint(Role::Script).unwrap();
+            println!("SERVER-PID {}", pid_of(&sup));
+            std::io::Write::flush(&mut std::io::stdout()).unwrap();
+            wait_go();
+            drop(ep);
+            sup.shutdown();
+        }
+        other => panic!("unknown holder action {}", other),
+    }
+}
+
+#[test]
+fn a_second_process_does_not_start_another_server() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let mut holder = run_holder("serve", &w.layout.root);
+    let theirs: u32 = read_until(&mut holder, "SERVER-PID").parse().unwrap();
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["ok"], &seen));
+    assert_eq!(sup.endpoint(Role::Script).err(), Some(RuntimeError::Busy));
+    assert_eq!(seen.count(), 0);
+    assert!(!gone(theirs), "their server is left alone");
+    fs::write(w.layout.root.join("go"), b"").unwrap();
+    assert!(holder.wait().unwrap().success());
+    assert!(gone(theirs));
+    // Once they are done, this process may run it.
+    assert!(sup.endpoint(Role::Script).is_ok());
+}
+
+/// The holder is killed (`SIGKILL`, `TerminateProcess`) while its server runs. On Linux
+/// (parent death signal) and Windows (job object) the server ends with it; everywhere
+/// the next process can take over.
+#[test]
+fn a_process_crashing_with_a_server_leaves_no_server_and_no_lock() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let mut holder = run_holder("serve", &w.layout.root);
+    let theirs: u32 = read_until(&mut holder, "SERVER-PID").parse().unwrap();
+    holder.kill().unwrap();
+    assert!(!holder.wait().unwrap().success());
+    #[cfg(any(target_os = "linux", windows))]
+    assert!(
+        eventually(2, || gone(theirs)),
+        "orphan server {theirs} left"
+    );
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["ok"], &seen));
+    let ep = sup.endpoint(Role::Script).unwrap();
+    assert!(ask(&ep).is_ok());
+    assert!(gone(theirs));
+}
+
+/// A server left by a crashed run (as on macOS, which has no parent death signal) is
+/// ended by the next holder of the runtime lock; a recorded pid now running another
+/// program is not touched.
+#[test]
+fn servers_left_by_a_crashed_run_are_ended() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let me = std::env::current_exe().unwrap();
+    let mut left = KillOnDrop(
+        Command::new(&me)
+            .args(["fake_server", "--exact", "--nocapture", "--test-threads=1"])
+            .env(
+                fake::ARGS_ENV,
+                serde_json::to_string(&["--port", "0", "--alias", "script"]).unwrap(),
+            )
+            .env(fake::MODE_ENV, "ok")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    // A recorded pid whose program is not the recorded one.
+    let unrelated = Command::new("sleep").arg("30").spawn().map(KillOnDrop);
+    {
+        let lock = RuntimeLock::try_acquire(&w.layout).unwrap();
+        let mut recs = vec![PidRecord::new(left.id(), &me)];
+        if let Ok(u) = &unrelated {
+            recs.push(PidRecord::new(u.id(), &me));
+        }
+        child::write_records(&w.layout, &recs, &lock).unwrap();
+    }
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["ok"], &seen));
+    assert!(sup.endpoint(Role::Script).is_ok());
+    assert!(
+        eventually(5, || left.try_wait().unwrap().is_some()),
+        "left server ended"
+    );
+    assert!(sup
+        .status()
+        .log_tail
+        .iter()
+        .any(|l| l.contains(&format!("ended server {}", left.id()))));
+    if let Ok(mut u) = unrelated {
+        assert!(u.try_wait().unwrap().is_none(), "other program untouched");
+        let _ = u.kill();
+        let _ = u.wait();
+    }
+}
+
+/// A recorded pid that now runs the same program but was started at another time (the
+/// pid was reused) is not ended, and the record is cleared either way.
+#[test]
+fn a_reused_pid_with_another_start_time_is_not_ended() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let me = std::env::current_exe().unwrap();
+    let mut left = KillOnDrop(
+        Command::new(&me)
+            .args(["fake_server", "--exact", "--nocapture", "--test-threads=1"])
+            .env(
+                fake::ARGS_ENV,
+                serde_json::to_string(&["--port", "0", "--alias", "script"]).unwrap(),
+            )
+            .env(fake::MODE_ENV, "ok")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let lock = RuntimeLock::try_acquire(&w.layout).unwrap();
+    let mut rec = PidRecord::new(left.id(), &me);
+    if cfg!(any(target_os = "linux", windows)) {
+        assert!(rec.start_id.is_some());
+    }
+    rec.start_id = rec.start_id.map(|t| t + 1);
+    child::write_records(&w.layout, &[rec], &lock).unwrap();
+    let ended = child::clean_stale(&w.layout, &lock);
+    if cfg!(any(target_os = "linux", windows)) {
+        assert!(ended.is_empty());
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(left.try_wait().unwrap().is_none(), "reused pid untouched");
+    }
+    assert!(child::read_records(&w.layout).is_empty());
+    // With the right start time it is ended.
+    child::write_records(&w.layout, &[PidRecord::new(left.id(), &me)], &lock).unwrap();
+    assert_eq!(child::clean_stale(&w.layout, &lock), vec![left.id()]);
+    assert!(eventually(5, || left.try_wait().unwrap().is_some()));
+    assert!(child::read_records(&w.layout).is_empty());
+}
+
+/// On Linux a server whose parent is already gone exits before it runs (the death
+/// signal would come too late).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_server_started_after_its_parent_ended_does_not_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let ran = dir.path().join("ran");
+    let run = |parent: u32| {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(format!("touch '{}'", ran.display()));
+        let status = child::spawn_expecting_parent(&mut cmd, parent)
+            .unwrap()
+            .wait()
+            .unwrap();
+        (status.code(), ran.exists())
+    };
+    assert_eq!(run(std::process::id() + 1), (Some(1), false));
+    assert_eq!(run(std::process::id()), (Some(0), true));
+}
+
+/// Turning a feature off ends this process's server before its files are deleted.
+#[test]
+fn removing_a_feature_ends_its_server_first() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = supervisor::register(config(&w.layout, &["ok"], &seen));
+    let ep = sup.endpoint(Role::Script).unwrap();
+    let pid = pid_of(&sup);
+    drop(ep);
+    let change = FileChange::Remove {
+        feature: Feature::Script,
+        delete: true,
+    };
+    assert!(matches!(
+        change_files(&w.layout, &change),
+        Ok(FileChangeDone::Removed { deleted: true, .. })
+    ));
+    assert!(gone(pid));
+    assert_eq!(sup.status().state, RuntimeState::Stopped);
+    let state = InstalledState::load(&w.layout).unwrap();
+    assert!(state.record(Feature::Script).is_none());
+    supervisor::shutdown_all();
+}
+
+/// While another app process runs the local AI, files are not changed under it.
+#[test]
+fn files_are_not_changed_while_another_process_runs_the_local_ai() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let mut holder = run_holder("serve", &w.layout.root);
+    let theirs: u32 = read_until(&mut holder, "SERVER-PID").parse().unwrap();
+    for change in [
+        FileChange::Remove {
+            feature: Feature::Script,
+            delete: true,
+        },
+        FileChange::RollBack(Feature::Script),
+    ] {
+        assert_eq!(
+            change_files(&w.layout, &change),
+            Err(lock::RUNTIME_BUSY.to_string())
+        );
+    }
+    let state = InstalledState::load(&w.layout).unwrap();
+    assert!(state.record(Feature::Script).is_some());
+    assert!(w.layout.blob(&sha(b"lfm3")).exists());
+    assert!(!gone(theirs));
+    fs::write(w.layout.root.join("go"), b"").unwrap();
+    assert!(holder.wait().unwrap().success());
+}
