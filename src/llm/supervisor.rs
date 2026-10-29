@@ -101,6 +101,10 @@ pub enum Hook {
     StopAll,
     /// A server is about to be started; the state is already "starting".
     Start,
+    /// A request for a server was received and is not handled yet.
+    Ensure,
+    /// The state is "stopping"; the server is not ended yet.
+    Stopping,
 }
 
 impl SupervisorConfig {
@@ -141,6 +145,8 @@ pub enum RuntimeState {
     Ready(Role),
     /// It crashed and is started again shortly.
     Restarting(Role),
+    /// A stop was asked for and the server is being ended.
+    Stopping(Role),
     /// It failed too often; nothing is tried until "retry".
     Failed(Role),
 }
@@ -151,8 +157,9 @@ pub enum RuntimeError {
     NotInstalled(Role),
     /// Installed, but a file is missing or damaged.
     Broken(Role, String),
-    /// Another app process runs the local AI (`state/runtime.lock`).
-    Busy,
+    /// Another app process runs the local AI (`state/runtime.lock`); its pid when
+    /// known.
+    Busy(Option<u32>),
     /// Gave up after repeated failures; "retry" clears it.
     Failed(Role, String),
     /// This start failed.
@@ -192,7 +199,16 @@ impl RuntimeError {
                     format!("The local {} model files are damaged ({}). Install it again under [Local AI].", r.label(false), why)
                 }
             }
-            RuntimeError::Busy => super::lock::localize(RUNTIME_BUSY, is_ko),
+            RuntimeError::Busy(pid) => super::lock::localize(
+                &super::lock::runtime_busy(
+                    pid.map(|pid| super::lock::RuntimeOwner {
+                        pid,
+                        instance: String::new(),
+                    })
+                    .as_ref(),
+                ),
+                is_ko,
+            ),
             RuntimeError::Failed(r, why) => {
                 if is_ko {
                     format!("로컬 {} 서버가 계속 실패해 멈췄습니다: {}. [로컬 AI]에서 \"다시 시도\"를 누르세요.", r.label(true), why)
@@ -298,7 +314,8 @@ pub struct RuntimeStatus {
 
 enum Cmd {
     Ensure(Role),
-    StopAll,
+    /// Stop everything; numbered so the asker knows when its request was done.
+    StopAll(u64),
     Retry(Role),
     Shutdown,
 }
@@ -333,6 +350,11 @@ struct Inner {
     shut_down: bool,
     /// The supervisor thread ended after a panic (see `Drop for Worker`).
     worker_dead: Option<String>,
+    /// The number of the last stop asked for, and of the last one done.
+    stop_asked: u64,
+    stop_done: u64,
+    /// While above zero nothing is started (see [`RuntimeSupervisor::pause`]).
+    paused: usize,
 }
 
 struct Shared {
@@ -402,6 +424,9 @@ impl RuntimeSupervisor {
                 pid: None,
                 shut_down: false,
                 worker_dead: None,
+                stop_asked: 0,
+                stop_done: 0,
+                paused: 0,
             }),
             cv: Condvar::new(),
             tx: Mutex::new(tx),
@@ -453,7 +478,9 @@ impl RuntimeSupervisor {
                     return Err(e.clone());
                 }
             }
-            if asked.is_none_or(|since| g.attempts > since) {
+            // Not sent while paused, but when the pause ends. One sent before is queued
+            // before the pause's stop, so it ends as a finished attempt (or `failed`).
+            if g.paused == 0 && asked.is_none_or(|since| g.attempts > since) {
                 asked = Some(g.attempts);
                 sh.send(Cmd::Ensure(role));
             }
@@ -491,18 +518,29 @@ impl RuntimeSupervisor {
     /// "Unload all now": ends the server without waiting for running requests (they
     /// fail). Returns at once.
     pub fn stop_all(&self) {
-        self.shared.cancel.store(true, Ordering::SeqCst);
-        self.shared.send(Cmd::StopAll);
+        self.ask_stop();
     }
 
-    /// [`Self::stop_all`], then waits up to `timeout` for the server to be gone.
-    /// Returns whether it is.
-    pub fn stop_all_and_wait(&self, timeout: Duration) -> bool {
-        self.stop_all();
+    /// Asks for a stop and returns its number.
+    fn ask_stop(&self) -> u64 {
+        let seq = {
+            let mut g = self.shared.lock();
+            g.stop_asked += 1;
+            g.stop_asked
+        };
+        self.shared.cancel.store(true, Ordering::SeqCst);
+        self.shared.send(Cmd::StopAll(seq));
+        seq
+    }
+
+    /// Waits until the supervisor thread has done stop `seq`: its server is ended, its
+    /// record cleared and its runtime lock given back. A thread that is gone (closed,
+    /// or ended by a panic) ended its server when it went.
+    fn wait_stopped(&self, seq: u64, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut g = self.shared.lock();
         loop {
-            if g.pid.is_none() && !matches!(g.state, RuntimeState::Starting(_)) {
+            if g.stop_done >= seq || g.worker_dead.is_some() || g.shut_down {
                 return true;
             }
             let now = Instant::now();
@@ -515,6 +553,28 @@ impl RuntimeSupervisor {
                 .wait_timeout(g, deadline - now)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
+        }
+    }
+
+    /// [`Self::stop_all`], then waits up to `timeout` for the supervisor thread to say
+    /// it is done. Returns whether it did. A server may be started again right after;
+    /// use [`Self::pause`] to keep it off.
+    pub fn stop_all_and_wait(&self, timeout: Duration) -> bool {
+        let seq = self.ask_stop();
+        self.wait_stopped(seq, timeout)
+    }
+
+    /// Ends the server and starts none until the returned guard is dropped; requests
+    /// meanwhile wait. Returns [`super::lock::RUNTIME_NOT_STOPPED`] if the supervisor
+    /// thread did not confirm the stop within `timeout` (nothing stays paused then).
+    pub fn pause(self: &Arc<Self>, timeout: Duration) -> Result<PauseGuard, String> {
+        self.shared.lock().paused += 1;
+        let guard = PauseGuard { sup: self.clone() };
+        let seq = self.ask_stop();
+        if self.wait_stopped(seq, timeout) {
+            Ok(guard)
+        } else {
+            Err(super::lock::RUNTIME_NOT_STOPPED.to_string())
         }
     }
 
@@ -559,6 +619,21 @@ impl RuntimeSupervisor {
         if let Some(h) = handle {
             let _ = h.join();
         }
+    }
+}
+
+/// Keeps servers off while it lives; see [`RuntimeSupervisor::pause`].
+#[must_use]
+pub struct PauseGuard {
+    sup: Arc<RuntimeSupervisor>,
+}
+
+impl Drop for PauseGuard {
+    fn drop(&mut self) {
+        let mut g = self.sup.shared.lock();
+        g.paused = g.paused.saturating_sub(1);
+        drop(g);
+        self.sup.shared.cv.notify_all();
     }
 }
 
@@ -721,6 +796,7 @@ impl Drop for Worker {
             RuntimeState::Starting(r)
             | RuntimeState::Ready(r)
             | RuntimeState::Restarting(r)
+            | RuntimeState::Stopping(r)
             | RuntimeState::Failed(r) => Some(*r),
             RuntimeState::Stopped => None,
         });
@@ -754,19 +830,7 @@ impl Worker {
         loop {
             match self.rx.recv_timeout(self.cfg().poll) {
                 Ok(Cmd::Ensure(role)) => self.ensure(role),
-                Ok(Cmd::StopAll) => {
-                    self.hook(Hook::StopAll);
-                    self.shared.cancel.store(false, Ordering::SeqCst);
-                    self.restart_at = None;
-                    self.stop_running();
-                    self.release();
-                    let mut g = self.shared.lock();
-                    if !matches!(g.state, RuntimeState::Failed(_)) {
-                        g.state = RuntimeState::Stopped;
-                    }
-                    drop(g);
-                    self.shared.cv.notify_all();
-                }
+                Ok(Cmd::StopAll(seq)) => self.stop_all(seq),
                 Ok(Cmd::Retry(role)) => {
                     self.failures.remove(&role);
                     let mut g = self.shared.lock();
@@ -794,7 +858,32 @@ impl Worker {
         }
     }
 
+    /// Running → Stopping → Stopped, then the stop is marked done: only after the
+    /// server is ended, its record cleared and the lock given back.
+    fn stop_all(&mut self, seq: u64) {
+        self.hook(Hook::StopAll);
+        self.shared.cancel.store(false, Ordering::SeqCst);
+        self.restart_at = None;
+        if let Some(r) = &self.running {
+            self.shared.lock().state = RuntimeState::Stopping(r.role);
+            self.shared.cv.notify_all();
+            self.hook(Hook::Stopping);
+        }
+        self.stop_running();
+        self.release();
+        let mut g = self.shared.lock();
+        if !matches!(g.state, RuntimeState::Failed(_)) {
+            g.state = RuntimeState::Stopped;
+        }
+        g.stop_done = g.stop_done.max(seq);
+        drop(g);
+        self.shared.cv.notify_all();
+    }
+
+    /// Requests are not sent while paused (see `endpoint`), and one sent before a pause
+    /// is queued before its stop, so this never starts a server during a pause.
     fn ensure(&mut self, role: Role) {
+        self.hook(Hook::Ensure);
         if self.shared.lock().failed.contains_key(&role) {
             self.shared.cv.notify_all();
             return;
@@ -911,7 +1000,10 @@ impl Worker {
                     }
                     self.lock = Some(lock);
                 }
-                Err(e) if e == RUNTIME_BUSY => return self.finish(role, Err(RuntimeError::Busy)),
+                Err(e) if e.starts_with(RUNTIME_BUSY) => {
+                    let pid = RuntimeLock::owner_of(self.layout()).map(|o| o.pid);
+                    return self.finish(role, Err(RuntimeError::Busy(pid)));
+                }
                 Err(e) => return self.finish(role, Err(RuntimeError::Start(role, e))),
             }
         }

@@ -306,11 +306,6 @@ const STATUS_TTL: Duration = Duration::from_secs(2);
 /// How long removing or rolling back waits for this process's server to end.
 const STOP_WAIT: Duration = Duration::from_secs(10);
 
-/// Ends this process's local AI server. Returns false when it did not end in time.
-pub fn stop_runtime(layout: &Layout) -> bool {
-    supervisor::existing(&layout.root).is_none_or(|s| s.stop_all_and_wait(STOP_WAIT))
-}
-
 /// A change to installed files that the user asked for. See [`change_files`].
 #[derive(Debug, Clone)]
 pub enum FileChange {
@@ -346,15 +341,25 @@ pub enum FileChangeDone {
     RolledBack,
 }
 
-/// Ends this process's local AI server, then makes `change` while holding the runtime
-/// lock, so no window or process starts a server on these files meanwhile. Fails with
-/// [`lock::RUNTIME_BUSY`] and changes nothing when the server did not end in time or
-/// another app process runs the local AI. Blocks (hashing can take minutes): call it
-/// off the UI thread.
+/// Ends this process's local AI server and keeps it off, then makes `change` while
+/// holding the runtime lock, so no window or process starts a server on these files
+/// meanwhile. Changes nothing and fails with [`lock::RUNTIME_NOT_STOPPED`] when the
+/// server was not confirmed ended in time, or with [`lock::RUNTIME_BUSY`] (naming its
+/// pid) when another app process runs the local AI. Blocks (hashing can take minutes):
+/// call it off the UI thread.
 pub fn change_files(layout: &Layout, change: &FileChange) -> Result<FileChangeDone, String> {
-    if !stop_runtime(layout) {
-        return Err(lock::RUNTIME_BUSY.to_string());
-    }
+    change_files_within(layout, change, STOP_WAIT)
+}
+
+/// [`change_files`] waiting at most `stop_wait` for the server to end.
+#[doc(hidden)]
+pub fn change_files_within(
+    layout: &Layout,
+    change: &FileChange,
+    stop_wait: Duration,
+) -> Result<FileChangeDone, String> {
+    // Made if missing, so no other window can start a server during the change.
+    let _paused = supervisor::for_layout(layout).pause(stop_wait)?;
     let _held = lock::RuntimeLock::try_acquire(layout)?;
     match change {
         FileChange::Remove { feature, delete } => {
@@ -896,6 +901,14 @@ impl ModelInstallerHub {
                             format!("● {} 모델 실행 중", r.label(true))
                         } else {
                             format!("● {} model running", r.label(false))
+                        },
+                    ),
+                    RuntimeState::Stopping(r) => (
+                        egui::Color32::from_rgb(250, 204, 21),
+                        if is_ko {
+                            format!("{} 모델 내리는 중…", r.label(true))
+                        } else {
+                            format!("Unloading the {} model…", r.label(false))
                         },
                     ),
                     RuntimeState::Restarting(r) => (

@@ -5,7 +5,7 @@
 //! `installer_process.rs` for why forked children and lock files do not mix).
 
 use ai_file_manager::ai_connection::{AiEndpoint, ChatRequest};
-use ai_file_manager::ai_runtime::{change_files, FileChange, FileChangeDone};
+use ai_file_manager::ai_runtime::{change_files, change_files_within, FileChange, FileChangeDone};
 use ai_file_manager::llm::child::{self, PidRecord};
 use ai_file_manager::llm::launch::{plan_launch, NotReady, Role};
 use ai_file_manager::llm::lock::{self, InstallLock, RuntimeLock};
@@ -348,7 +348,7 @@ fn nothing_installed_starts_nothing() {
     assert_eq!(seen.count(), 0);
     assert_eq!(sup.status().state, RuntimeState::Stopped);
     // The runtime lock was given back.
-    RuntimeLock::try_acquire(&w.layout).unwrap();
+    assert!(!RuntimeLock::held_in_process(&w.layout));
 }
 
 #[test]
@@ -375,10 +375,7 @@ fn starts_on_first_use_and_answers_with_the_key() {
     // Recorded for clean-up after a crash, and holding the runtime lock.
     let recs = child::read_records(&w.layout);
     assert_eq!(recs.iter().map(|r| r.pid).collect::<Vec<_>>(), [pid]);
-    assert_eq!(
-        RuntimeLock::try_acquire(&w.layout).unwrap_err(),
-        ai_file_manager::llm::lock::RUNTIME_BUSY
-    );
+    assert!(RuntimeLock::held_in_process(&w.layout));
     // The key is not on the command line, and output is logged.
     let args = seen.args.lock().unwrap()[0].join(" ");
     assert!(!args
@@ -403,7 +400,7 @@ fn starts_on_first_use_and_answers_with_the_key() {
     sup.shutdown();
     assert!(gone(pid));
     assert!(child::read_records(&w.layout).is_empty());
-    RuntimeLock::try_acquire(&w.layout).unwrap();
+    assert!(!RuntimeLock::held_in_process(&w.layout));
     assert_eq!(
         sup.endpoint(Role::Script).err(),
         Some(RuntimeError::ShutDown)
@@ -568,7 +565,7 @@ fn crashes_after_ready_count_toward_failed() {
     assert_eq!(seen.count(), 3);
     assert_eq!(sup.status().pid, None);
     // The lock is given back once it gave up.
-    RuntimeLock::try_acquire(&w.layout).unwrap();
+    assert!(!RuntimeLock::held_in_process(&w.layout));
 }
 
 #[test]
@@ -683,7 +680,7 @@ fn an_idle_server_is_ended_and_the_lock_given_back() {
     assert!(gone(pid));
     // Ended while the lock was still held, so its record is cleared.
     assert!(child::read_records(&w.layout).is_empty());
-    RuntimeLock::try_acquire(&w.layout).unwrap();
+    assert!(!RuntimeLock::held_in_process(&w.layout));
     // The next request starts it again.
     assert!(sup.endpoint(Role::Script).is_ok());
     assert_eq!(seen.count(), 2);
@@ -843,7 +840,7 @@ fn a_panic_in_the_supervisor_ends_its_server() {
     assert!(eventually(5, || gone(pid)), "server ended");
     assert_eq!(sup.status().pid, None);
     assert!(child::read_records(&w.layout).is_empty());
-    RuntimeLock::try_acquire(&w.layout).unwrap();
+    assert!(!RuntimeLock::held_in_process(&w.layout));
     let t = Instant::now();
     assert!(matches!(
         sup.endpoint(Role::Script),
@@ -870,6 +867,9 @@ fn a_panic_in_the_supervisor_ends_its_server() {
     ));
     assert!(t.elapsed() < Duration::from_secs(2), "woken at once");
     assert_eq!(sup.status().state, RuntimeState::Failed(Role::Script));
+    // Stopping waits for nothing, and a change of files goes ahead.
+    assert!(sup.stop_all_and_wait(Duration::from_secs(1)));
+    assert!(sup.pause(Duration::from_secs(1)).is_ok());
 }
 
 #[test]
@@ -885,7 +885,7 @@ fn unload_all_now_ends_the_server() {
     assert!(sup.stop_all_and_wait(Duration::from_secs(5)));
     assert!(gone(pid));
     assert_eq!(sup.status().state, RuntimeState::Stopped);
-    RuntimeLock::try_acquire(&w.layout).unwrap();
+    assert!(!RuntimeLock::held_in_process(&w.layout));
 }
 
 #[test]
@@ -1106,6 +1106,13 @@ fn holder_process() {
         }
     };
     match action.as_str() {
+        // Another app process holding the runtime lock until "go".
+        "lock" => {
+            let held = RuntimeLock::try_acquire(&layout).unwrap();
+            println!("LOCKED {}", held.owner().pid);
+            std::io::Write::flush(&mut std::io::stdout()).unwrap();
+            wait_go();
+        }
         // Another app process running the local AI until "go", or until it is killed.
         "serve" => {
             let seen = Arc::new(Launches::default());
@@ -1129,7 +1136,12 @@ fn a_second_process_does_not_start_another_server() {
     let theirs: u32 = read_until(&mut holder, "SERVER-PID").parse().unwrap();
     let seen = Arc::new(Launches::default());
     let sup = RuntimeSupervisor::new(config(&w.layout, &["ok"], &seen));
-    assert_eq!(sup.endpoint(Role::Script).err(), Some(RuntimeError::Busy));
+    let busy = sup.endpoint(Role::Script).err();
+    assert_eq!(busy, Some(RuntimeError::Busy(Some(holder.id()))));
+    assert!(busy
+        .unwrap()
+        .message(true)
+        .contains(&format!("pid {}", holder.id())));
     assert_eq!(seen.count(), 0);
     assert!(!gone(theirs), "their server is left alone");
     fs::write(w.layout.root.join("go"), b"").unwrap();
@@ -1312,10 +1324,10 @@ fn files_are_not_changed_while_another_process_runs_the_local_ai() {
         },
         FileChange::RollBack(Feature::Script),
     ] {
-        assert_eq!(
-            change_files(&w.layout, &change),
-            Err(lock::RUNTIME_BUSY.to_string())
-        );
+        let err = change_files(&w.layout, &change).unwrap_err();
+        // Names the other process.
+        assert_eq!(err, format!("{} (pid {})", lock::RUNTIME_BUSY, holder.id()));
+        assert!(lock::localize(&err, true).contains(&format!("pid {}", holder.id())));
     }
     let state = InstalledState::load(&w.layout).unwrap();
     assert!(state.record(Feature::Script).is_some());
@@ -1323,4 +1335,210 @@ fn files_are_not_changed_while_another_process_runs_the_local_ai() {
     assert!(!gone(theirs));
     fs::write(w.layout.root.join("go"), b"").unwrap();
     assert!(holder.wait().unwrap().success());
+    supervisor::shutdown_all();
+}
+
+/// The runtime lock is shared inside one process and records its owner; another
+/// process is refused.
+#[test]
+fn the_runtime_lock_is_shared_in_a_process_and_names_its_owner() {
+    let _one = serial();
+    let w = world(&[]);
+    let a = RuntimeLock::try_acquire(&w.layout).unwrap();
+    let b = RuntimeLock::try_acquire(&w.layout).unwrap();
+    assert_eq!(a.owner(), b.owner());
+    assert_eq!(a.owner().pid, std::process::id());
+    assert_eq!(a.owner().instance, lock::instance_id());
+    assert_eq!(RuntimeLock::owner_of(&w.layout).as_ref(), Some(a.owner()));
+    drop(a);
+    // Still held through `b`.
+    assert!(RuntimeLock::held_in_process(&w.layout));
+    drop(b);
+    assert!(!RuntimeLock::held_in_process(&w.layout));
+    // Given back to the system: another process takes it.
+    let mut holder = run_holder("lock", &w.layout.root);
+    read_until(&mut holder, "LOCKED");
+    assert_eq!(
+        RuntimeLock::try_acquire(&w.layout).unwrap_err(),
+        format!("{} (pid {})", lock::RUNTIME_BUSY, holder.id())
+    );
+    fs::write(w.layout.root.join("go"), b"").unwrap();
+    assert!(holder.wait().unwrap().success());
+    RuntimeLock::try_acquire(&w.layout).unwrap();
+}
+
+/// A change while this process's own server waits to be restarted goes ahead: the
+/// stop is confirmed by the supervisor thread, and nothing starts during the change.
+#[test]
+fn a_change_during_a_restart_of_our_own_server_goes_ahead() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["die:100", "ok"], &seen);
+    cfg.restart_backoff = vec![Duration::from_millis(400)];
+    // The stop is handled late, after the restart would be due.
+    cfg.test_hook = Some(Arc::new(|at| {
+        if at == Hook::StopAll {
+            std::thread::sleep(Duration::from_millis(600));
+        }
+    }));
+    let sup = supervisor::register(cfg);
+    drop(sup.endpoint(Role::Script).unwrap());
+    assert!(eventually(5, || sup.status().state
+        == RuntimeState::Restarting(Role::Script)));
+    // The supervisor holds the lock while it waits to restart.
+    assert!(RuntimeLock::held_in_process(&w.layout));
+    let change = FileChange::Remove {
+        feature: Feature::Script,
+        delete: false,
+    };
+    assert!(matches!(
+        change_files(&w.layout, &change),
+        Ok(FileChangeDone::Removed { deleted: false, .. })
+    ));
+    assert_eq!(seen.count(), 1, "nothing started during the change");
+    assert_eq!(sup.status().state, RuntimeState::Stopped);
+    assert_eq!(
+        sup.endpoint(Role::Script).err(),
+        Some(RuntimeError::NotInstalled(Role::Script))
+    );
+    assert_eq!(seen.count(), 1);
+    supervisor::shutdown_all();
+}
+
+/// A change waits for the supervisor thread to confirm the stop, also when a start was
+/// asked for just before and has not begun yet: that server is started and ended
+/// before the change, never during it.
+#[test]
+fn a_change_waits_for_a_start_asked_for_before_it() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["ok"], &seen);
+    cfg.test_hook = Some(Arc::new(|at| {
+        if at == Hook::Ensure {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }));
+    let sup = supervisor::register(cfg);
+    let s = sup.clone();
+    let asker = std::thread::spawn(move || s.endpoint(Role::Script).map(|_| ()));
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(sup.status().state, RuntimeState::Stopped, "not begun yet");
+    let change = FileChange::Remove {
+        feature: Feature::Script,
+        delete: false,
+    };
+    assert!(change_files(&w.layout, &change).is_ok());
+    assert_eq!(seen.count(), 1, "started and ended before the change");
+    assert!(child::read_records(&w.layout).is_empty());
+    assert_eq!(sup.status().pid, None);
+    let _ = asker.join().unwrap();
+    supervisor::shutdown_all();
+}
+
+/// "Unload all" goes Ready → Stopping → Stopped, and the stop is confirmed only after
+/// the server is ended and its record cleared.
+#[test]
+fn a_stop_goes_through_stopping_before_it_is_confirmed() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["ok"], &seen);
+    cfg.test_hook = Some(Arc::new(|at| {
+        if at == Hook::Stopping {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }));
+    let sup = RuntimeSupervisor::new(cfg);
+    drop(sup.endpoint(Role::Script).unwrap());
+    let pid = pid_of(&sup);
+    sup.stop_all();
+    assert!(eventually(2, || sup.status().state
+        == RuntimeState::Stopping(Role::Script)));
+    assert!(!gone(pid), "still running while stopping");
+    assert!(sup.stop_all_and_wait(Duration::from_secs(5)));
+    assert!(gone(pid));
+    assert!(child::read_records(&w.layout).is_empty());
+    assert!(!RuntimeLock::held_in_process(&w.layout));
+    assert_eq!(sup.status().state, RuntimeState::Stopped);
+}
+
+/// A change in a process with no supervisor yet makes one, paused, so no window starts
+/// a server on the files during the change.
+#[test]
+fn a_change_makes_the_supervisor_it_pauses() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    supervisor::shutdown_all();
+    assert!(supervisor::existing(&w.layout.root).is_none());
+    let change = FileChange::Remove {
+        feature: Feature::Script,
+        delete: false,
+    };
+    assert!(change_files(&w.layout, &change).is_ok());
+    assert!(supervisor::existing(&w.layout.root).is_some());
+    supervisor::shutdown_all();
+}
+
+/// A request during a change waits, then gets a server started after it.
+#[test]
+fn a_request_during_a_change_waits_for_it() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["ok"], &seen));
+    let pause = sup.pause(Duration::from_secs(5)).unwrap();
+    let s = sup.clone();
+    let asker = std::thread::spawn(move || s.endpoint(Role::Script).map(|_| ()));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(seen.count(), 0, "nothing starts while paused");
+    assert!(!asker.is_finished());
+    drop(pause);
+    assert_eq!(asker.join().unwrap(), Ok(()));
+    assert_eq!(seen.count(), 1);
+}
+
+/// A stop the supervisor thread does not confirm in time leaves the files alone, says
+/// so, and leaves nothing paused.
+#[test]
+fn a_change_is_refused_when_the_stop_is_not_confirmed_in_time() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["ok"], &seen);
+    let stuck = Arc::new(AtomicBool::new(true));
+    let st = stuck.clone();
+    cfg.test_hook = Some(Arc::new(move |at| {
+        if at == Hook::StopAll && st.swap(false, Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+    }));
+    let sup = supervisor::register(cfg);
+    drop(sup.endpoint(Role::Script).unwrap());
+    let pid = pid_of(&sup);
+    let change = FileChange::Remove {
+        feature: Feature::Script,
+        delete: true,
+    };
+    let t = Instant::now();
+    assert_eq!(
+        change_files_within(&w.layout, &change, Duration::from_millis(300)),
+        Err(lock::RUNTIME_NOT_STOPPED.to_string())
+    );
+    assert!(t.elapsed() < Duration::from_millis(1200));
+    assert!(lock::localize(lock::RUNTIME_NOT_STOPPED, true).contains("멈추지 않아"));
+    let state = InstalledState::load(&w.layout).unwrap();
+    assert!(state.record(Feature::Script).is_some());
+    assert!(w.layout.blob(&sha(b"lfm3")).exists());
+    // Not left paused: the late stop ends the server, and the next request starts one.
+    assert!(eventually(5, || sup.status().state == RuntimeState::Stopped));
+    assert!(gone(pid));
+    let ep = sup.endpoint(Role::Script).unwrap();
+    assert_eq!(
+        ask(&ep).unwrap(),
+        format!("OK from script pid {}", pid_of(&sup))
+    );
+    drop(ep);
+    supervisor::shutdown_all();
 }
