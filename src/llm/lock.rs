@@ -164,7 +164,8 @@ impl RuntimeLock {
         if let Some(h) = held
             .iter()
             .filter_map(Weak::upgrade)
-            .find(|h| h.path == path && h.owner.instance == instance_id())
+            // Every entry is this process's own: the list lives in its memory.
+            .find(|h| h.path == path)
         {
             return Ok(RuntimeLock { held: h });
         }
