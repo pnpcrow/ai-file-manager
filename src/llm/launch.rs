@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use super::manifest::Feature;
-use super::store::{BlobRef, FileSet, InstalledState, Layout};
+use super::store::{is_runtime_dir_name, is_sha256_hex, BlobRef, FileSet, InstalledState, Layout};
 
 /// One job a local model does. At most one role's server runs at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -132,6 +132,15 @@ pub fn plan_launch(
     launch_for(layout, state, role, feature, set)
 }
 
+/// `name` is exactly one plain path component (no `..`, root, prefix or separator).
+fn is_one_component(name: &str) -> bool {
+    let mut parts = std::path::Path::new(name).components();
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(std::path::Component::Normal(n)), None) if n == name
+    )
+}
+
 fn launch_for(
     layout: &Layout,
     state: &InstalledState,
@@ -143,6 +152,10 @@ fn launch_for(
         .runtime
         .as_ref()
         .ok_or_else(|| NotReady::Broken("no runtime recorded".into()))?;
+    // `InstalledState::load` checks these too; a state built in memory is checked here.
+    if !is_runtime_dir_name(runtime) || !is_one_component(runtime) {
+        return Err(NotReady::Broken("bad runtime folder recorded".into()));
+    }
     let rec = state
         .runtimes
         .get(runtime)
@@ -164,6 +177,9 @@ fn launch_for(
     let mmproj = set.blobs.iter().filter(gguf).find(|b| is_proj(b));
     let model = model.ok_or_else(|| NotReady::Broken("no model file recorded".into()))?;
     let path_of = |b: &BlobRef| -> Result<PathBuf, NotReady> {
+        if !is_sha256_hex(&b.sha256) {
+            return Err(NotReady::Broken("bad file hash recorded".into()));
+        }
         let p = layout.blob(&b.sha256);
         match fs::symlink_metadata(&p) {
             Ok(m) if m.is_file() && m.len() == b.size => Ok(p),

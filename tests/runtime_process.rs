@@ -277,6 +277,42 @@ fn missing_or_damaged_files_are_not_started() {
     ));
 }
 
+/// Names that would lead out of their folder are refused even when they reach a real
+/// file (a state built in memory skips the checks of `InstalledState::load`).
+#[test]
+fn recorded_names_must_stay_in_their_folders() {
+    let w = world(&[Feature::Script]);
+    let state = InstalledState::load(&w.layout).unwrap();
+    assert!(plan_launch(&w.layout, &state, Role::Script).is_ok());
+
+    let mut bad = state.clone();
+    let other = w.layout.runtime_root().join(RUNTIME).display().to_string();
+    let rec = bad.runtimes[RUNTIME].clone();
+    bad.runtimes.insert(other.clone(), rec);
+    bad.features
+        .get_mut(Feature::Script.id())
+        .unwrap()
+        .current
+        .runtime = Some(other);
+    assert!(matches!(
+        plan_launch(&w.layout, &bad, Role::Script),
+        Err(NotReady::Broken(_))
+    ));
+
+    let mut bad = state.clone();
+    let blob = &mut bad
+        .features
+        .get_mut(Feature::Script.id())
+        .unwrap()
+        .current
+        .blobs[0];
+    blob.sha256 = w.layout.blob(&blob.sha256).display().to_string();
+    assert!(matches!(
+        plan_launch(&w.layout, &bad, Role::Script),
+        Err(NotReady::Broken(_))
+    ));
+}
+
 #[test]
 fn keys_are_random_hex() {
     let a = random_key().unwrap();
