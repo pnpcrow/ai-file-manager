@@ -22,7 +22,6 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
@@ -369,14 +368,18 @@ struct Inner {
     shut_down: bool,
     /// The supervisor thread ended after a panic (see `Drop for Worker`).
     worker_dead: Option<String>,
-    /// The number of the last stop asked for, and of the last one done.
+    /// The number of the last stop asked for, of the last one the supervisor thread
+    /// took up (done or skipped), and of the last one done.
     stop_asked: u64,
+    stop_seen: u64,
     stop_done: u64,
     /// Stops whose pause gave up waiting: the supervisor thread skips them if it has
     /// not begun them yet (one already begun runs to its end).
     stop_withdrawn: BTreeSet<u64>,
     /// While above zero nothing is started (see [`RuntimeSupervisor::pause`]).
     paused: usize,
+    /// Closing was asked for.
+    closing: bool,
 }
 
 struct Shared {
@@ -384,14 +387,19 @@ struct Shared {
     inner: Mutex<Inner>,
     cv: Condvar,
     tx: Mutex<mpsc::Sender<Cmd>>,
-    /// Set by "unload now" and by closing, so a start in progress gives up.
-    cancel: AtomicBool,
     log_file: Mutex<Option<File>>,
 }
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether a start in progress gives up: a stop is waiting behind it (one not
+    /// withdrawn), or the app closes.
+    fn cancelled(&self) -> bool {
+        let g = self.lock();
+        g.closing || (g.stop_seen + 1..=g.stop_asked).any(|s| !g.stop_withdrawn.contains(&s))
     }
 
     fn send(&self, cmd: Cmd) {
@@ -447,13 +455,14 @@ impl RuntimeSupervisor {
                 shut_down: false,
                 worker_dead: None,
                 stop_asked: 0,
+                stop_seen: 0,
                 stop_done: 0,
                 stop_withdrawn: BTreeSet::new(),
                 paused: 0,
+                closing: false,
             }),
             cv: Condvar::new(),
             tx: Mutex::new(tx),
-            cancel: AtomicBool::new(false),
             log_file: Mutex::new(None),
         });
         let thread = spawn_worker(&shared, rx).expect("spawn the runtime thread");
@@ -542,22 +551,17 @@ impl RuntimeSupervisor {
     /// fail). A start in progress gives up; a request waiting for it starts the server
     /// again after the stop. Returns at once.
     pub fn stop_all(&self) {
-        self.ask_stop(true);
+        self.ask_stop();
     }
 
-    /// Asks for a stop and returns its number. `cancel`: a start in progress gives up
-    /// instead of being waited for.
-    fn ask_stop(&self, cancel: bool) -> u64 {
-        let seq = {
-            let mut g = self.shared.lock();
-            g.stop_asked += 1;
-            g.stop_asked
-        };
-        if cancel {
-            self.shared.cancel.store(true, Ordering::SeqCst);
-        }
-        self.shared.send(Cmd::StopAll(seq));
-        seq
+    /// Asks for a stop and returns its number. A start in progress gives up instead of
+    /// being waited for (see [`Shared::cancelled`]).
+    fn ask_stop(&self) -> u64 {
+        let mut g = self.shared.lock();
+        g.stop_asked += 1;
+        // Sent under the lock, so the stops are queued in the order of their numbers.
+        self.shared.send(Cmd::StopAll(g.stop_asked));
+        g.stop_asked
     }
 
     /// Waits until the supervisor thread has done stop `seq`: its server is ended, its
@@ -591,7 +595,7 @@ impl RuntimeSupervisor {
     /// it is done. Returns whether it did. A server may be started again right after;
     /// use [`Self::pause`] to keep it off.
     pub fn stop_all_and_wait(&self, timeout: Duration) -> bool {
-        let seq = self.ask_stop(true);
+        let seq = self.ask_stop();
         self.wait_stopped(seq, timeout, false)
     }
 
@@ -599,16 +603,16 @@ impl RuntimeSupervisor {
     /// meanwhile wait. Returns [`super::lock::RUNTIME_NOT_STOPPED`] if the supervisor
     /// thread did not confirm the stop within `timeout` (nothing stays paused then).
     ///
-    /// A start in progress is not given up for a pause: the stop comes after it, and
-    /// the requests waiting for it get their server. Each pause's stop has its own
-    /// number. When the pause gives up, its stop is withdrawn: if the supervisor thread
-    /// has not begun it, it never runs, so the server the user is working with is not
-    /// ended later for a change that did not happen. A stop already begun runs to its
-    /// end.
+    /// A start in progress gives up (a model that loads for minutes, or never, must
+    /// not hold up a change); the requests waiting for it ask again when the pause
+    /// ends. Each pause's stop has its own number. When the pause gives up, its stop is
+    /// withdrawn: if the supervisor thread has not begun it, it never runs, so the
+    /// server the user is working with is not ended later for a change that did not
+    /// happen. A stop already begun runs to its end.
     pub fn pause(self: &Arc<Self>, timeout: Duration) -> Result<PauseGuard, String> {
         self.shared.lock().paused += 1;
         let guard = PauseGuard { sup: self.clone() };
-        let seq = self.ask_stop(false);
+        let seq = self.ask_stop();
         if self.wait_stopped(seq, timeout, true) {
             return Ok(guard);
         }
@@ -624,9 +628,14 @@ impl RuntimeSupervisor {
                 // It has ended (it set `worker_dead` last); this only collects it.
                 let _ = old.join();
             }
-            // A stop asked for while it was gone must not cancel the next start.
-            self.shared.cancel.store(false, Ordering::SeqCst);
             let (tx, rx) = mpsc::channel();
+            {
+                // Stops asked for while it was gone went with its queue: they must not
+                // cancel the next start.
+                let mut g = self.shared.lock();
+                g.stop_seen = g.stop_asked;
+                g.stop_withdrawn.clear();
+            }
             *self.shared.tx.lock().unwrap_or_else(|e| e.into_inner()) = tx;
             match spawn_worker(&self.shared, rx) {
                 Ok(h) => {
@@ -650,7 +659,7 @@ impl RuntimeSupervisor {
     /// Ends the server and the supervisor thread. Later requests get
     /// [`RuntimeError::ShutDown`].
     pub fn shutdown(&self) {
-        self.shared.cancel.store(true, Ordering::SeqCst);
+        self.shared.lock().closing = true;
         self.shared.send(Cmd::Shutdown);
         let handle = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(h) = handle {
@@ -1027,12 +1036,12 @@ impl Worker {
         self.hook(Hook::StopAll);
         {
             let mut g = self.shared.lock();
+            g.stop_seen = g.stop_seen.max(seq);
             if g.stop_withdrawn.remove(&seq) {
                 // Its pause gave up; nobody waits for it.
                 return;
             }
         }
-        self.shared.cancel.store(false, Ordering::SeqCst);
         self.restart_at = None;
         if let Some(r) = &self.running {
             self.shared.lock().state = RuntimeState::Stopping(r.role);
@@ -1113,10 +1122,11 @@ impl Worker {
     }
 
     /// Records the end of a start attempt given up for a stop, without an error: the
-    /// requests waiting for it ask again, after the stop (or hear that the app closed).
-    /// The stop, next in the queue, wakes them when done.
+    /// requests waiting for it ask again, after the stop (which is ahead of them in the
+    /// queue), when a pause ends, or hear that the app closed.
     fn finish_cancelled(&mut self) {
         self.shared.lock().attempts += 1;
+        self.shared.cv.notify_all();
     }
 
     /// Records the end of a start attempt.
@@ -1362,7 +1372,7 @@ impl Worker {
         // A health request runs on its own thread, so a stuck server cannot hold this up.
         let mut health_answer: Option<mpsc::Receiver<bool>> = None;
         loop {
-            if self.shared.cancel.load(Ordering::SeqCst) {
+            if self.shared.cancelled() {
                 return None;
             }
             match rx.recv_timeout(self.cfg().poll) {
@@ -1495,7 +1505,7 @@ impl Worker {
         let deadline = Instant::now() + self.cfg().load_timeout;
         let mut delay = Duration::from_millis(50);
         loop {
-            if self.shared.cancel.load(Ordering::SeqCst) {
+            if self.shared.cancelled() {
                 return Err(StartFail::Cancelled);
             }
             if let Ok(Some(status)) = child.try_wait() {

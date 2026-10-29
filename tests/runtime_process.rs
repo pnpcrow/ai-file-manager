@@ -1658,8 +1658,8 @@ fn a_change_during_a_restart_of_our_own_server_goes_ahead() {
 }
 
 /// A change waits for the supervisor thread to confirm the stop, also when a start was
-/// asked for just before and has not begun yet: that server is started and ended
-/// before the change, never during it.
+/// asked for just before and has not begun yet: that start gives up before the change,
+/// and no server runs during it.
 #[test]
 fn a_change_waits_for_a_start_asked_for_before_it() {
     let _one = serial();
@@ -1681,7 +1681,7 @@ fn a_change_waits_for_a_start_asked_for_before_it() {
         delete: false,
     };
     assert!(change_files(&w.layout, &change).is_ok());
-    assert_eq!(seen.count(), 1, "started and ended before the change");
+    assert_eq!(seen.count(), 1, "given up before the change");
     assert!(child::read_records(&w.layout).is_empty());
     assert_eq!(sup.status().pid, None);
     let _ = asker.join().unwrap();
@@ -1806,66 +1806,62 @@ fn a_change_is_refused_when_the_stop_is_not_confirmed_in_time() {
     supervisor::shutdown_all();
 }
 
-/// A change does not give up a start that is under way: the request waiting for it
-/// gets its server. When the change gives up waiting, that server keeps running.
+/// A change gives up a start that is under way, so a model that loads for long (or
+/// never) does not hold it up; the request waiting for that start hears what the change
+/// left (here: nothing installed).
 #[test]
-fn a_change_does_not_cancel_a_start_under_way() {
+fn a_change_gives_up_a_start_under_way() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = supervisor::register(config(&w.layout, &["hang"], &seen));
+    let s = sup.clone();
+    let asker = std::thread::spawn(move || s.endpoint(Role::Script).map(|_| ()));
+    assert!(eventually(5, || sup.status().pid.is_some()));
+    let pid = pid_of(&sup);
+    let change = FileChange::Remove {
+        feature: Feature::Script,
+        delete: true,
+    };
+    let t = Instant::now();
+    assert!(change_files(&w.layout, &change).is_ok());
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    assert!(gone(pid));
+    assert_eq!(
+        asker.join().unwrap(),
+        Err(RuntimeError::NotInstalled(Role::Script))
+    );
+    assert_eq!(seen.count(), 1);
+    supervisor::shutdown_all();
+}
+
+/// A request waiting for a start a pause gave up waits for the pause, then gets a
+/// server started after it.
+#[test]
+fn a_request_waiting_for_a_start_given_up_for_a_pause_is_served_after_it() {
     let _one = serial();
     let w = world(&[Feature::Script]);
     let seen = Arc::new(Launches::default());
     let sup = Arc::new(RuntimeSupervisor::new(config(
         &w.layout,
-        &["slow:1500", "ok"],
+        &["hang", "ok"],
         &seen,
     )));
     let s = sup.clone();
     let asker = std::thread::spawn(move || s.endpoint(Role::Script).map(|ep| ask(&ep)));
-    assert!(eventually(5, || sup.status().state
-        == RuntimeState::Starting(Role::Script)));
-    assert_eq!(
-        sup.pause(Duration::from_millis(300)).err(),
-        Some(lock::RUNTIME_NOT_STOPPED.to_string())
-    );
-    let pid = {
-        let answer = asker.join().unwrap().expect("the start went on").unwrap();
-        answer.rsplit(' ').next().unwrap().parse::<u32>().unwrap()
-    };
-    // Its stop was withdrawn: the server is not ended after the start.
-    std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(sup.status().state, RuntimeState::Ready(Role::Script));
-    assert!(!gone(pid));
-    assert_eq!(seen.count(), 1);
-    sup.shutdown();
-}
-
-/// A change that waits long enough gets its stop after the start under way: the
-/// request is answered, then the server is ended for the change.
-#[test]
-fn a_change_stops_the_server_after_a_start_under_way() {
-    let _one = serial();
-    let w = world(&[Feature::Script]);
-    let seen = Arc::new(Launches::default());
-    let sup = Arc::new(RuntimeSupervisor::new(config(
-        &w.layout,
-        &["slow:800", "ok"],
-        &seen,
-    )));
-    let s = sup.clone();
-    let asker = std::thread::spawn(move || s.endpoint(Role::Script).map(|_| ()));
-    assert!(eventually(5, || sup.status().state
-        == RuntimeState::Starting(Role::Script)));
+    assert!(eventually(5, || sup.status().pid.is_some()));
+    let first = pid_of(&sup);
     let pause = sup
-        .pause(Duration::from_secs(10))
-        .expect("stopped after the start");
-    assert_eq!(asker.join().unwrap(), Ok(()));
-    assert_eq!(
-        seen.count(),
-        1,
-        "started once, not given up and started again"
-    );
-    assert_eq!(sup.status().state, RuntimeState::Stopped);
-    assert_eq!(sup.status().pid, None);
+        .pause(Duration::from_secs(5))
+        .expect("the start gave up");
+    assert!(gone(first));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!asker.is_finished(), "waits for the pause");
+    assert_eq!(seen.count(), 1, "nothing starts while paused");
     drop(pause);
+    let answer = asker.join().unwrap().expect("served").unwrap();
+    assert!(answer.starts_with("OK from script"), "{answer}");
+    assert_eq!(seen.count(), 2);
     sup.shutdown();
 }
 
