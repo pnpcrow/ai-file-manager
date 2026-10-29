@@ -902,9 +902,9 @@ impl ModelInstallerHub {
                     RuntimeState::Starting(r) => (
                         egui::Color32::from_rgb(250, 204, 21),
                         if is_ko {
-                            format!("{} 모델 올리는 중…", r.label(true))
+                            format!("{} 모델 준비 중…", r.label(true))
                         } else {
-                            format!("Loading the {} model…", r.label(false))
+                            format!("Getting the {} model ready…", r.label(false))
                         },
                     ),
                     RuntimeState::Ready(r) => (
@@ -1071,10 +1071,22 @@ impl ModelInstallerHub {
                 }
             }
         });
+        let preparing = |role| {
+            supervisor::existing(&layout.root)
+                .is_some_and(|s| s.status().state == RuntimeState::Starting(role))
+        };
         if let Some(t) = &self.trial {
             let result = t.result.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let label = t.role.label(is_ko);
             match result {
+                // The model may take minutes to load; say so rather than "asking".
+                None if preparing(t.role) => {
+                    ui.small(if is_ko {
+                        format!("⏳ {} 모델 준비 중…", label)
+                    } else {
+                        format!("⏳ Getting the {} model ready…", label)
+                    });
+                }
                 None => {
                     ui.small(if is_ko {
                         format!("⏳ {} 모델에 묻는 중…", label)
