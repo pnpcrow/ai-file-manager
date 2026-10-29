@@ -1639,6 +1639,18 @@ mod tests {
         }
     }
 
+    /// Only a refused open means other rights: a lock path that is there but cannot be
+    /// opened for another reason (here a folder) starts without the lock.
+    #[test]
+    fn a_lock_path_that_is_a_folder_starts_without_the_lock() {
+        let (_tmp, layout) = layout();
+        std::fs::create_dir_all(layout.instance_lock_file()).unwrap();
+        match start(Some(&layout), &open(abs())) {
+            Start::Unlocked(why) => assert!(why.contains("Cannot open"), "{why}"),
+            _ => panic!("expected to start without the lock"),
+        }
+    }
+
     #[cfg(unix)]
     fn fake_main(layout: &Layout, reply: &'static str) -> std::thread::JoinHandle<Vec<u8>> {
         let sock = layout.root.join("fake.sock");
