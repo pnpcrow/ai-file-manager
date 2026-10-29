@@ -169,6 +169,9 @@ pub enum RuntimeError {
     Start(Role, String),
     /// Waited too long for the server.
     Timeout(Role),
+    /// The model is still loading (or being checked); it goes on in the background.
+    /// Only from [`RuntimeSupervisor::endpoint_within`].
+    Preparing(Role),
     /// The app is closing.
     ShutDown,
     /// The user pressed "Unload all now" while the server for this request was being
@@ -239,6 +242,19 @@ impl RuntimeError {
                 } else {
                     format!(
                         "The local {} server did not get ready in time.",
+                        r.label(false)
+                    )
+                }
+            }
+            RuntimeError::Preparing(r) => {
+                if is_ko {
+                    format!(
+                        "⏳ 로컬 {} 모델 준비 중입니다. 잠시 뒤 다시 시도하세요.",
+                        r.label(true)
+                    )
+                } else {
+                    format!(
+                        "⏳ The local {} model is getting ready. Try again in a moment.",
                         r.label(false)
                     )
                 }
@@ -498,10 +514,30 @@ impl RuntimeSupervisor {
     /// ready, so call it from a worker thread, never the UI thread. Not installed means
     /// an error at once and no server.
     pub fn endpoint(&self, role: Role) -> Result<LocalRuntimeEndpoint, RuntimeError> {
+        self.wait_endpoint(role, None)
+    }
+
+    /// Like [`endpoint`](Self::endpoint), but waits at most `wait`: a model still
+    /// loading then gives [`RuntimeError::Preparing`] ("모델 준비 중") and goes on
+    /// loading, so a chat can say so instead of hanging until the model is in memory.
+    pub fn endpoint_within(
+        &self,
+        role: Role,
+        wait: Duration,
+    ) -> Result<LocalRuntimeEndpoint, RuntimeError> {
+        self.wait_endpoint(role, Some(wait))
+    }
+
+    fn wait_endpoint(
+        &self,
+        role: Role,
+        wait: Option<Duration>,
+    ) -> Result<LocalRuntimeEndpoint, RuntimeError> {
         let sh = &self.shared;
         let cfg = &sh.cfg;
         let limit = cfg.swap_wait + cfg.load_timeout * PORT_TRIES as u32 + Duration::from_secs(30);
-        let deadline = Instant::now() + limit;
+        let short = wait.filter(|w| *w < limit);
+        let deadline = Instant::now() + short.unwrap_or(limit);
         let mut g = sh.lock();
         let mut asked: Option<u64> = None;
         loop {
@@ -540,7 +576,11 @@ impl RuntimeSupervisor {
             }
             let now = Instant::now();
             if now >= deadline {
-                return Err(RuntimeError::Timeout(role));
+                return Err(if short.is_some() {
+                    RuntimeError::Preparing(role)
+                } else {
+                    RuntimeError::Timeout(role)
+                });
             }
             g = sh
                 .cv

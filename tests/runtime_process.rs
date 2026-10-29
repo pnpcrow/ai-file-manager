@@ -641,6 +641,46 @@ fn a_server_dying_before_the_alias_check_is_a_failed_start() {
     assert_eq!(seen.count(), 1, "not retried on another port");
 }
 
+/// A chat never hangs while the model loads: `endpoint_within` says "preparing" after
+/// its short wait, the load goes on (no second launch), and once loaded the same call
+/// gets the server at once.
+#[test]
+fn a_request_during_the_load_is_told_the_model_is_preparing() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["slow:2500"], &seen));
+    let t = Instant::now();
+    match sup.endpoint_within(Role::Script, Duration::from_millis(300)) {
+        Err(RuntimeError::Preparing(Role::Script)) => {}
+        other => panic!("{:?}", other.err()),
+    }
+    assert!(
+        t.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        t.elapsed()
+    );
+    assert_eq!(sup.status().state, RuntimeState::Starting(Role::Script));
+    assert!(RuntimeError::Preparing(Role::Script)
+        .message(true)
+        .contains("모델 준비 중"));
+    let ep = sup
+        .endpoint_within(Role::Script, Duration::from_secs(20))
+        .unwrap();
+    assert!(ask(&ep).is_ok());
+    drop(ep);
+    let t = Instant::now();
+    let ep = sup.endpoint_within(Role::Script, Duration::ZERO).unwrap();
+    assert!(
+        t.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        t.elapsed()
+    );
+    drop(ep);
+    assert_eq!(seen.count(), 1);
+    sup.shutdown();
+}
+
 #[test]
 fn a_slow_model_load_is_waited_for_and_a_hung_one_given_up() {
     let _one = serial();
