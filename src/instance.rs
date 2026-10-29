@@ -822,18 +822,48 @@ mod imp {
         }
         // SAFETY: plain calls on a descriptor this function owns; `addr` outlives them.
         unsafe {
-            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
-            if fd < 0 {
-                return Err(Error::last_os_error());
-            }
-            let sock = UnixStream::from_raw_fd(fd);
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0
-                || flags < 0
-                || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0
-            {
-                return Err(Error::last_os_error());
-            }
+            // Close-on-exec from the start where the system allows it, so a child
+            // started meanwhile by another thread never gets a copy.
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly"
+            ))]
+            let sock = {
+                let kind = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+                let fd = libc::socket(libc::AF_UNIX, kind, 0);
+                if fd < 0 {
+                    return Err(Error::last_os_error());
+                }
+                UnixStream::from_raw_fd(fd)
+            };
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly"
+            )))]
+            let sock = {
+                let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+                if fd < 0 {
+                    return Err(Error::last_os_error());
+                }
+                let sock = UnixStream::from_raw_fd(fd);
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0
+                    || flags < 0
+                    || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0
+                {
+                    return Err(Error::last_os_error());
+                }
+                sock
+            };
+            let fd = std::os::unix::io::AsRawFd::as_raw_fd(&sock);
             let addr_ptr = &addr as *const libc::sockaddr_un as *const libc::sockaddr;
             loop {
                 if libc::connect(fd, addr_ptr, len as libc::socklen_t) == 0 {
@@ -1961,5 +1991,28 @@ mod tests {
         let long = "x".repeat(4096);
         let err = imp::connect_within(&long, Instant::now() + Duration::from_secs(1)).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    /// The connection is closed on exec, so a child started later gets no copy, and
+    /// blocking again for the exchange.
+    #[cfg(unix)]
+    #[test]
+    fn a_bounded_connect_is_closed_on_exec_and_blocking() {
+        use std::os::unix::io::AsRawFd;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ok.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let path = path.to_string_lossy().into_owned();
+        let conn = imp::connect_within(&path, Instant::now() + Duration::from_secs(1)).unwrap();
+        let fd = conn.as_raw_fd();
+        // SAFETY: reading the flags of a descriptor `conn` owns.
+        let (fd_flags, fl_flags) = unsafe {
+            (
+                libc::fcntl(fd, libc::F_GETFD),
+                libc::fcntl(fd, libc::F_GETFL),
+            )
+        };
+        assert_ne!(fd_flags & libc::FD_CLOEXEC, 0);
+        assert_eq!(fl_flags & libc::O_NONBLOCK, 0);
     }
 }
