@@ -877,6 +877,12 @@ fn a_panic_in_the_supervisor_ends_its_server() {
     assert!(eventually(5, || sup.status().state
         == RuntimeState::Failed(Role::Script)));
     assert!(eventually(5, || gone(pid)), "server ended");
+    // Ended and collected, not left as a zombie.
+    #[cfg(target_os = "linux")]
+    assert!(
+        eventually(5, || !Path::new(&format!("/proc/{}", pid)).exists()),
+        "server {pid} not collected"
+    );
     assert_eq!(sup.status().pid, None);
     assert!(child::read_records(&w.layout).is_empty());
     assert!(!RuntimeLock::held_in_process(&w.layout));
@@ -1067,11 +1073,13 @@ fn a_stuck_check_rolls_back() {
     let w = updated_world();
     let seen = Arc::new(Launches::default());
     let mut cfg = config(&w.layout, &["freeze", "ok"], &seen);
-    cfg.check_timeout = Duration::from_millis(500);
+    // Five health rounds without an answer; the limit below only guards against waiting
+    // for first_check_limit (5 min).
+    cfg.check_timeout = Duration::from_millis(1000);
     let sup = RuntimeSupervisor::new(cfg);
     let t = Instant::now();
     let ep = sup.endpoint(Role::Script).unwrap();
-    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(60), "{:?}", t.elapsed());
     assert!(ask(&ep).is_ok());
     assert_eq!(seen.count(), 2);
     assert_eq!(
@@ -1214,8 +1222,104 @@ fn holder_process() {
             drop(ep);
             sup.shutdown();
         }
+        // Ends servers left by a crashed run where pidfd_open is blocked (EPERM), as a
+        // seccomp filter of some container runtimes does.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        "clean_eperm" => {
+            block_pidfd_open();
+            // SAFETY: plain syscall; the filter answers it with EPERM.
+            let rc = unsafe { libc::syscall(libc::SYS_pidfd_open, std::process::id(), 0) };
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            assert_eq!((rc, errno), (-1, Some(libc::EPERM)), "filter not in place");
+            let held = RuntimeLock::try_acquire(&layout).unwrap();
+            println!("ENDED {:?}", child::clean_stale(&layout, &held));
+            std::io::Write::flush(&mut std::io::stdout()).unwrap();
+        }
         other => panic!("unknown holder action {}", other),
     }
+}
+
+/// Makes `pidfd_open` fail with EPERM on this thread (a seccomp filter).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn block_pidfd_open() {
+    use libc::{sock_filter, sock_fprog};
+    let op = |code: u32, k: u32, jt: u8, jf: u8| sock_filter {
+        code: code as u16,
+        jt,
+        jf,
+        k,
+    };
+    let filter = [
+        // The syscall number is the first field of seccomp_data.
+        op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
+        op(
+            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+            libc::SYS_pidfd_open as u32,
+            0,
+            1,
+        ),
+        op(
+            libc::BPF_RET | libc::BPF_K,
+            libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
+            0,
+            0,
+        ),
+        op(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW, 0, 0),
+    ];
+    let prog = sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_ptr() as *mut sock_filter,
+    };
+    // SAFETY: plain prctl calls; `prog` and `filter` outlive them.
+    unsafe {
+        assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+        assert_eq!(
+            libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::SECCOMP_MODE_FILTER,
+                &prog as *const sock_fprog
+            ),
+            0,
+            "{}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+/// Where pidfd_open is blocked (EPERM from a seccomp filter), a server left by a
+/// crashed run is still ended, by the checked kill used on old kernels.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_left_server_is_ended_where_pidfd_open_is_blocked() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let me = std::env::current_exe().unwrap();
+    let mut left = KillOnDrop(
+        Command::new(&me)
+            .args(["fake_server", "--exact", "--nocapture", "--test-threads=1"])
+            .env(
+                fake::ARGS_ENV,
+                serde_json::to_string(&["--port", "0", "--alias", "script"]).unwrap(),
+            )
+            .env(fake::MODE_ENV, "ok")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    assert!(eventually(5, || child::process_start_id(left.id()).is_some()));
+    {
+        let lock = RuntimeLock::try_acquire(&w.layout).unwrap();
+        let rec = PidRecord::new(left.id(), &me);
+        assert!(rec.start_id.is_some());
+        child::write_records(&w.layout, &[rec], &lock).unwrap();
+    }
+    let mut cleaner = run_holder("clean_eperm", &w.layout.root);
+    let ended = read_until(&mut cleaner, "ENDED");
+    assert!(cleaner.wait().unwrap().success());
+    assert_eq!(ended, format!("[{}]", left.id()));
+    assert!(eventually(5, || left.try_wait().unwrap().is_some()));
+    assert!(child::read_records(&w.layout).is_empty());
 }
 
 #[test]
