@@ -235,43 +235,57 @@ fn lock_file(path: &Path, busy: &str) -> Result<File, String> {
 /// close-on-exec (Unix) and not inheritable (Windows), so child processes never hold
 /// the lock.
 pub(crate) fn try_lock_path(path: &Path) -> Result<Option<File>, String> {
-    try_lock_path_or_denied(path).map_err(|e| e.text)
-}
-
-/// Why [`try_lock_path_or_denied`] could not lock.
-#[derive(Debug)]
-pub(crate) struct LockFailed {
-    pub text: String,
-    /// The file is there but this process may not open it: it belongs to another user
-    /// or was made with other rights (an elevated run on Windows).
-    pub denied: bool,
-}
-
-/// [`try_lock_path`], telling apart a lock file this process is not allowed to open.
-pub(crate) fn try_lock_path_or_denied(path: &Path) -> Result<Option<File>, LockFailed> {
-    let other = |text: String| LockFailed {
-        text,
-        denied: false,
-    };
     if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)
-            .map_err(|e| other(format!("Cannot create {}: {}", dir.display(), e)))?;
+        fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
     }
-    let file = OpenOptions::new()
+    let file = match OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(path)
-        .map_err(|e| LockFailed {
-            text: format!("Cannot open {}: {}", path.display(), e),
-            denied: e.kind() == std::io::ErrorKind::PermissionDenied
-                && fs::symlink_metadata(path).is_ok(),
-        })?;
+    {
+        Ok(f) => f,
+        // A file this user may not write (read-only, or left by a run with other
+        // rights): the lock needs only an open file, so read-only does.
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => OpenOptions::new()
+            .read(true)
+            .open(path)
+            .map_err(|e| cannot_open(path, &e))?,
+        Err(e) => return Err(cannot_open(path, &e)),
+    };
     match imp::try_lock(&file) {
         Ok(true) => Ok(Some(file)),
         Ok(false) => Ok(None),
-        Err(e) => Err(other(format!("Cannot lock {}: {}", path.display(), e))),
+        Err(e) => Err(format!("Cannot lock {}: {}", path.display(), e)),
+    }
+}
+
+/// Names the file, and on Unix its owner when that is another user (a run with `sudo`
+/// can leave such a file).
+fn cannot_open(path: &Path, e: &std::io::Error) -> String {
+    let text = format!("Cannot open {}: {}", path.display(), e);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(m) = fs::symlink_metadata(path) {
+            // SAFETY: geteuid has no preconditions.
+            let me = unsafe { libc::geteuid() };
+            return owner_note(text, m.uid(), me);
+        }
+    }
+    text
+}
+
+#[cfg(unix)]
+fn owner_note(text: String, owner: u32, me: u32) -> String {
+    if owner == me {
+        format!("{}. Check its permissions, or remove it.", text)
+    } else {
+        format!(
+            "{}. It belongs to user id {}, not this user (id {}), for example after a run with sudo. Remove it if no such run is open.",
+            text, owner, me
+        )
     }
 }
 
@@ -343,5 +357,23 @@ mod imp {
 
     pub fn try_lock(_file: &File) -> io::Result<bool> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "no file locks"))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lock_file_of_another_user_is_named_as_such() {
+        let theirs = owner_note("Cannot open x".into(), 0, 1000);
+        assert!(
+            theirs.contains("user id 0, not this user (id 1000)"),
+            "{theirs}"
+        );
+        assert!(theirs.contains("sudo"), "{theirs}");
+        let mine = owner_note("Cannot open x".into(), 1000, 1000);
+        assert!(mine.contains("Check its permissions"), "{mine}");
+        assert!(!mine.contains("sudo"), "{mine}");
     }
 }

@@ -31,7 +31,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::llm::lock::{try_lock_path, try_lock_path_or_denied};
+use crate::llm::lock::try_lock_path;
 use crate::llm::store::Layout;
 
 /// The protocol version spoken here.
@@ -210,11 +210,10 @@ fn start_within(
     let mut closing_since: Option<Instant> = None;
     let mut pid = None;
     loop {
-        match try_lock_path_or_denied(&layout.instance_lock_file()) {
-            // Left by a run with other rights, which may still be running: starting
-            // without the lock could make a second main process.
-            Err(e) if e.denied => return Start::Refused(Refusal::OtherPrivileges),
-            Err(e) => return Start::Unlocked(e.text),
+        // A lock file this user may only read still locks; another main process, of
+        // any rights, is only said to be there when it holds the lock.
+        match try_lock_path(&layout.instance_lock_file()) {
+            Err(e) => return Start::Unlocked(e),
             Ok(Some(lock)) => return Start::Primary(Primary::open(layout, lock)),
             Ok(None) => {}
         }
@@ -1594,12 +1593,35 @@ mod tests {
         ));
     }
 
-    /// A lock file this user may not open was left by a run with other rights (root,
-    /// or another user sharing the folder): that is said, instead of starting without
-    /// the lock.
+    /// A lock file this user may only read (left read-only, or by a run with `sudo`
+    /// under the default umask) is opened read-only and still locks: the app starts as
+    /// the main process, and a second launch finds the lock held.
     #[cfg(unix)]
     #[test]
-    fn a_lock_file_that_cannot_be_opened_is_another_users() {
+    fn a_read_only_lock_file_still_locks() {
+        use std::os::unix::fs::PermissionsExt;
+        if imp::euid() == 0 {
+            return;
+        }
+        let (_tmp, layout) = layout();
+        let f = layout.instance_lock_file();
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, b"").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let Start::Primary(primary) = start(Some(&layout), &open(abs())) else {
+            panic!("expected the main process");
+        };
+        assert!(lock_only(&layout).unwrap().is_none(), "the lock is held");
+        drop(primary);
+        assert!(lock_only(&layout).unwrap().is_some());
+    }
+
+    /// A lock file this user cannot open at all says nobody holds it, so the app starts
+    /// without the lock (emergency mode), naming the file and what to do; it does not
+    /// claim another run is open.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_file_that_cannot_be_opened_names_the_file() {
         use std::os::unix::fs::PermissionsExt;
         if imp::euid() == 0 {
             return; // root opens it anyway
@@ -1610,10 +1632,13 @@ mod tests {
         std::fs::write(&f, b"").unwrap();
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
         let t = Instant::now();
-        assert!(matches!(
-            start(Some(&layout), &open(abs())),
-            Start::Refused(Refusal::OtherPrivileges)
-        ));
+        match start(Some(&layout), &open(abs())) {
+            Start::Unlocked(why) => {
+                assert!(why.contains(&f.display().to_string()), "{why}");
+                assert!(why.contains("Check its permissions"), "{why}");
+            }
+            _ => panic!("expected to start without the lock"),
+        }
         assert!(t.elapsed() < Duration::from_secs(1));
     }
 
@@ -1639,8 +1664,8 @@ mod tests {
         }
     }
 
-    /// Only a refused open means other rights: a lock path that is there but cannot be
-    /// opened for another reason (here a folder) starts without the lock.
+    /// A lock path that is there but cannot be opened (here a folder) starts without
+    /// the lock.
     #[test]
     fn a_lock_path_that_is_a_folder_starts_without_the_lock() {
         let (_tmp, layout) = layout();
