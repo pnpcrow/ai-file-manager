@@ -1,0 +1,1118 @@
+//! One main process per data folder (plan 3.8, decision 10).
+//!
+//! The main process holds the OS lock `state/instance.lock` for its whole life. A
+//! second launch finds the lock taken, reads `state/instance.json` and asks the main
+//! process over a local channel to open a window, then ends. Whether a file exists is
+//! never used to decide who runs: only the lock, and only its holder replaces the
+//! channel and `instance.json` (also those a crashed main left behind).
+//!
+//! The channel is a Unix socket (only the same user may connect: the socket lives in a
+//! private folder or is 0600, and the peer's uid is checked) or a Windows named pipe
+//! (a fresh name per run, made with `FILE_FLAG_FIRST_PIPE_INSTANCE`, a DACL for the
+//! current user only and `PIPE_REJECT_REMOTE_CLIENTS`; the client checks the server's
+//! pid). Every request carries the token from `instance.json` (new each run, 0600 on
+//! Unix): it keeps out stale and mistaken connections, not the same user's programs,
+//! which have the same rights anyway.
+//!
+//! Protocol, one JSON line each way (at most [`MAX_LINE`] bytes):
+//! `{"v":1,"token":"…","cmd":"open_window","dir":"/abs/path","args":[]}` or
+//! `{"v":1,"token":"…","cmd":"ping"}`, answered with `{"ok":true,"v":1}` or
+//! `{"ok":false,"error":"…","v":1}`.
+//!
+//! Lock order across the app: instance, then runtime, then install.
+
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::llm::lock::try_lock_path;
+use crate::llm::store::Layout;
+
+/// The protocol version spoken here.
+pub const PROTOCOL: u32 = 1;
+/// The longest request or answer line, in bytes.
+pub const MAX_LINE: usize = 64 * 1024;
+/// How long a second launch keeps trying to reach the main process.
+pub const FORWARD_WAIT: Duration = Duration::from_secs(3);
+const RETRY_EVERY: Duration = Duration::from_millis(100);
+
+/// What a launch asks the main process for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum Command {
+    /// A new window showing `dir` (an absolute path), or the last active window's
+    /// folder when `None`.
+    OpenWindow {
+        #[serde(default)]
+        dir: Option<PathBuf>,
+        #[serde(default)]
+        args: Vec<String>,
+    },
+    /// Only checks that the main process answers.
+    Ping,
+}
+
+/// Written by the main process to `state/instance.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceInfo {
+    pub v: u32,
+    pub pid: u32,
+    /// Seconds since 1970.
+    pub started: u64,
+    pub exe: String,
+    pub token: String,
+    /// The socket path or pipe name.
+    pub endpoint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reply {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub v: u32,
+}
+
+impl Reply {
+    fn ok() -> Self {
+        Reply {
+            ok: true,
+            error: None,
+            v: PROTOCOL,
+        }
+    }
+
+    fn error(why: &str) -> Self {
+        Reply {
+            ok: false,
+            error: Some(why.to_string()),
+            v: PROTOCOL,
+        }
+    }
+}
+
+/// Error texts in a [`Reply`].
+pub const BAD_TOKEN: &str = "wrong token";
+pub const BAD_VERSION: &str = "other protocol version";
+pub const TOO_LONG: &str = "request too long";
+pub const NOT_ABSOLUTE: &str = "the folder must be an absolute path";
+
+/// The result of [`start`].
+pub enum Start {
+    /// This process is the main one; it holds the lock and serves the channel.
+    Primary(Primary),
+    /// The main process took the request; this launch should end with code 0.
+    Forwarded,
+    /// The lock could not be taken at all (no data folder, no write access, …). The app
+    /// should open in emergency mode without the local AI runtime and installs.
+    Unlocked(String),
+    /// Another process holds the lock but did not take the request.
+    Refused(Refusal),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// No answer within [`FORWARD_WAIT`].
+    NotAnswering { pid: Option<u32> },
+    /// The main process speaks another protocol version (another app version).
+    OtherVersion { theirs: u32 },
+    /// It answered with an error.
+    Rejected(String),
+}
+
+impl Refusal {
+    pub fn message(&self, is_ko: bool) -> String {
+        match (self, is_ko) {
+            (Refusal::NotAnswering { pid }, true) => format!(
+                "이미 실행 중인 앱이 응답하지 않습니다{}. 그 앱을 닫거나 잠시 뒤 다시 실행하세요.",
+                pid.map(|p| format!("(pid {})", p)).unwrap_or_default()
+            ),
+            (Refusal::NotAnswering { pid }, false) => format!(
+                "The app that is already running does not answer{}. Close it or try again in a moment.",
+                pid.map(|p| format!(" (pid {})", p)).unwrap_or_default()
+            ),
+            (Refusal::OtherVersion { .. }, true) => {
+                "이미 실행 중인 앱의 버전이 다릅니다. 앱을 업데이트한 뒤 다시 시작하세요."
+                    .to_string()
+            }
+            (Refusal::OtherVersion { .. }, false) => {
+                "The app that is already running is another version. Update the app, then start it again."
+                    .to_string()
+            }
+            (Refusal::Rejected(why), true) => {
+                format!("이미 실행 중인 앱이 요청을 거절했습니다: {}", why)
+            }
+            (Refusal::Rejected(why), false) => {
+                format!("The app that is already running refused the request: {}", why)
+            }
+        }
+    }
+}
+
+/// Decides at start-up whether this process is the main one. If another process holds
+/// the lock, sends it `cmd`, trying again every 100 ms for up to [`FORWARD_WAIT`] (it
+/// may just be starting, or just ending: then this process becomes the main one).
+/// Call it first thing in `main`, before anything writes files.
+pub fn start(layout: Option<&Layout>, cmd: &Command) -> Start {
+    let Some(layout) = layout else {
+        return Start::Unlocked("no per-user data folder was found".into());
+    };
+    let deadline = Instant::now() + FORWARD_WAIT;
+    let mut pid = None;
+    loop {
+        match try_lock_path(&layout.instance_lock_file()) {
+            Err(e) => return Start::Unlocked(e),
+            Ok(Some(lock)) => return Start::Primary(Primary::open(layout, lock)),
+            Ok(None) => {}
+        }
+        match forward_once(layout, cmd, deadline) {
+            Ok(()) => return Start::Forwarded,
+            Err(Attempt::Final(r)) => return Start::Refused(r),
+            Err(Attempt::Again(p)) => pid = p.or(pid),
+        }
+        if Instant::now() >= deadline {
+            return Start::Refused(Refusal::NotAnswering { pid });
+        }
+        std::thread::sleep(RETRY_EVERY);
+    }
+}
+
+/// Takes only the instance lock (tests use it to play a main process that never
+/// answers).
+#[doc(hidden)]
+pub fn lock_only(layout: &Layout) -> Result<Option<File>, String> {
+    try_lock_path(&layout.instance_lock_file())
+}
+
+enum Attempt {
+    /// Not reached this time (the main process may be starting); the pid it wrote, if
+    /// read.
+    Again(Option<u32>),
+    Final(Refusal),
+}
+
+fn forward_once(layout: &Layout, cmd: &Command, deadline: Instant) -> Result<(), Attempt> {
+    let text =
+        std::fs::read_to_string(layout.instance_info_file()).map_err(|_| Attempt::Again(None))?;
+    let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| Attempt::Again(None))?;
+    let theirs = value.get("v").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let pid = value.get("pid").and_then(|v| v.as_u64()).map(|p| p as u32);
+    if theirs != PROTOCOL {
+        return Err(Attempt::Final(Refusal::OtherVersion { theirs }));
+    }
+    let info: InstanceInfo = serde_json::from_value(value).map_err(|_| Attempt::Again(pid))?;
+    let line = request_line(&info.token, cmd);
+    // The exchange runs on its own thread so that a main process that never answers
+    // cannot hold this launch past the deadline (Windows pipes have no read timeout).
+    let left = deadline.saturating_duration_since(Instant::now());
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(imp::exchange(&info, &line, left));
+    });
+    let reply = match rx.recv_timeout(left) {
+        Ok(Ok(reply)) => reply,
+        _ => return Err(Attempt::Again(pid)),
+    };
+    let reply: Reply = serde_json::from_str(&reply).map_err(|_| Attempt::Again(pid))?;
+    if reply.ok {
+        Ok(())
+    } else if reply.v != PROTOCOL {
+        Err(Attempt::Final(Refusal::OtherVersion { theirs: reply.v }))
+    } else if reply.error.as_deref() == Some(BAD_TOKEN) {
+        // instance.json was being replaced by a new main process.
+        Err(Attempt::Again(pid))
+    } else {
+        Err(Attempt::Final(Refusal::Rejected(
+            reply.error.unwrap_or_default(),
+        )))
+    }
+}
+
+fn request_line(token: &str, cmd: &Command) -> String {
+    let mut v = serde_json::to_value(cmd).unwrap_or_default();
+    if let Some(o) = v.as_object_mut() {
+        o.insert("v".into(), PROTOCOL.into());
+        o.insert("token".into(), token.into());
+    }
+    let mut line = v.to_string();
+    line.push('\n');
+    line
+}
+
+/// Checks one request line against `token`.
+pub fn parse_request(line: &[u8], token: &str) -> Result<Command, Reply> {
+    if line.len() > MAX_LINE {
+        return Err(Reply::error(TOO_LONG));
+    }
+    let v: serde_json::Value =
+        serde_json::from_slice(line).map_err(|e| Reply::error(&format!("bad request: {}", e)))?;
+    if v.get("v").and_then(|v| v.as_u64()) != Some(PROTOCOL as u64) {
+        return Err(Reply::error(BAD_VERSION));
+    }
+    if v.get("token").and_then(|t| t.as_str()) != Some(token) {
+        return Err(Reply::error(BAD_TOKEN));
+    }
+    let cmd: Command =
+        serde_json::from_value(v).map_err(|e| Reply::error(&format!("bad request: {}", e)))?;
+    if let Command::OpenWindow { dir: Some(d), .. } = &cmd {
+        if !d.is_absolute() {
+            return Err(Reply::error(NOT_ABSOLUTE));
+        }
+    }
+    Ok(cmd)
+}
+
+/// Reads one line of at most [`MAX_LINE`] bytes; `None` when longer or cut off.
+fn read_line(r: impl Read) -> std::io::Result<Option<Vec<u8>>> {
+    let mut buf = Vec::new();
+    BufReader::new(r.take(MAX_LINE as u64 + 1)).read_until(b'\n', &mut buf)?;
+    if buf.last() != Some(&b'\n') {
+        return Ok(None);
+    }
+    buf.pop();
+    Ok(Some(buf))
+}
+
+type Waker = Arc<Mutex<Option<Box<dyn Fn() + Send>>>>;
+
+/// What a connection handler needs.
+#[derive(Clone)]
+struct Serve {
+    token: String,
+    tx: mpsc::Sender<Command>,
+    waker: Waker,
+}
+
+impl Serve {
+    /// Answers one connection: reads its request, hands it to the app, replies.
+    fn answer(&self, mut conn: impl Read + Write) {
+        let reply = match read_line(&mut conn) {
+            Ok(Some(line)) => match parse_request(&line, &self.token) {
+                Ok(cmd) => {
+                    if !matches!(cmd, Command::Ping) {
+                        let _ = self.tx.send(cmd);
+                        if let Some(wake) = &*self.waker.lock().unwrap_or_else(|e| e.into_inner()) {
+                            wake();
+                        }
+                    }
+                    Reply::ok()
+                }
+                Err(r) => r,
+            },
+            Ok(None) => Reply::error(TOO_LONG),
+            Err(_) => return,
+        };
+        let mut out = serde_json::to_string(&reply).unwrap_or_default();
+        out.push('\n');
+        let _ = conn.write_all(out.as_bytes());
+        let _ = conn.flush();
+    }
+}
+
+/// The main process's side: the lock, the channel and its thread. Dropping it stops
+/// the channel and removes the socket and `instance.json`, then gives the lock back.
+pub struct Primary {
+    _lock: File,
+    info_file: PathBuf,
+    /// Set when the channel could not be opened: this process still is the main one
+    /// (it holds the lock), but second launches cannot reach it.
+    pub channel_error: Option<String>,
+    endpoint: Option<String>,
+    rx: mpsc::Receiver<Command>,
+    waker: Waker,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Primary {
+    fn open(layout: &Layout, lock: File) -> Primary {
+        let (tx, rx) = mpsc::channel();
+        let waker: Waker = Arc::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut p = Primary {
+            _lock: lock,
+            info_file: layout.instance_info_file(),
+            channel_error: None,
+            endpoint: None,
+            rx,
+            waker: waker.clone(),
+            stop: stop.clone(),
+            thread: None,
+        };
+        let token = match random_hex(32) {
+            Ok(t) => t,
+            Err(e) => {
+                p.channel_error = Some(e);
+                return p;
+            }
+        };
+        let serve = Serve {
+            token: token.clone(),
+            tx,
+            waker,
+        };
+        let opened = imp::listen(layout, &token, serve, stop).and_then(|(endpoint, thread)| {
+            p.endpoint = Some(endpoint.clone());
+            p.thread = Some(thread);
+            let info = InstanceInfo {
+                v: PROTOCOL,
+                pid: std::process::id(),
+                started: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+                exe: std::env::current_exe()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+                token,
+                endpoint,
+            };
+            write_private(&p.info_file, &serde_json::to_vec(&info).unwrap_or_default())
+                .map_err(|e| format!("Cannot write {}: {}", p.info_file.display(), e))
+        });
+        if let Err(e) = opened {
+            p.channel_error = Some(e);
+        }
+        p
+    }
+
+    /// The next request from another launch, if one came.
+    pub fn try_recv(&self) -> Option<Command> {
+        self.rx.try_recv().ok()
+    }
+
+    /// Waits up to `wait` for the next request.
+    pub fn recv_timeout(&self, wait: Duration) -> Option<Command> {
+        self.rx.recv_timeout(wait).ok()
+    }
+
+    /// Called (from the channel's thread) after each request is queued, for example
+    /// `egui::Context::request_repaint`.
+    pub fn set_waker(&self, wake: impl Fn() + Send + 'static) {
+        *self.waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(wake));
+    }
+}
+
+impl Drop for Primary {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(endpoint) = &self.endpoint {
+            imp::wake(endpoint);
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        let _ = std::fs::remove_file(&self.info_file);
+        if let Some(endpoint) = &self.endpoint {
+            imp::remove(endpoint);
+        }
+    }
+}
+
+/// Writes `bytes` to `path` atomically, readable by this user only (Unix).
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+fn random_hex(len: usize) -> Result<String, String> {
+    let mut b = vec![0u8; len];
+    getrandom::getrandom(&mut b).map_err(|e| format!("no random numbers: {}", e))?;
+    Ok(b.iter().map(|x| format!("{:02x}", x)).collect())
+}
+
+/// A short name for the data folder, so two data folders never share a channel.
+fn folder_tag(layout: &Layout) -> String {
+    use sha2::{Digest, Sha256};
+    let h = Sha256::digest(layout.root.to_string_lossy().as_bytes());
+    h[..6].iter().map(|x| format!("{:02x}", x)).collect()
+}
+
+#[cfg(unix)]
+mod imp {
+    use super::*;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    /// How long the main process waits for a connection's request. (Windows pipes
+    /// have no read timeout: there a silent client holds only its own thread.)
+    const READ_LIMIT: Duration = Duration::from_secs(2);
+
+    /// Longest socket path used (`sun_path` is 104 bytes on macOS, 108 on Linux).
+    const MAX_SOCKET_PATH: usize = 100;
+
+    fn euid() -> u32 {
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() }
+    }
+
+    /// A folder only this user can use: created 0700 when missing; refused when it is
+    /// a link or someone else's, and made 0700 when looser.
+    fn private_dir(dir: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
+        let meta = std::fs::symlink_metadata(dir)
+            .map_err(|e| format!("Cannot read {}: {}", dir.display(), e))?;
+        if !meta.is_dir() || meta.uid() != euid() {
+            return Err(format!("{} is not a private folder", dir.display()));
+        }
+        if meta.mode() & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("Cannot protect {}: {}", dir.display(), e))?;
+        }
+        Ok(())
+    }
+
+    /// Where the socket goes: `$XDG_RUNTIME_DIR/ai-file-manager/` (Linux), else
+    /// `state/instance.sock`, else a private folder in the temp dir when that path is
+    /// too long for a socket.
+    pub fn socket_path(layout: &Layout) -> Result<PathBuf, String> {
+        let name = format!("instance-{}.sock", folder_tag(layout));
+        let mut tried = Vec::new();
+        if cfg!(target_os = "linux") {
+            if let Some(run) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+                let dir = PathBuf::from(run).join("ai-file-manager");
+                tried.push((dir.join(&name), dir));
+            }
+        }
+        let state = layout.root.join("state");
+        tried.push((state.join("instance.sock"), state));
+        let tmp = std::env::temp_dir().join(format!("ai-file-manager-{}", euid()));
+        tried.push((tmp.join(&name), tmp));
+        let mut last = String::from("no socket path");
+        for (path, dir) in tried {
+            if path.as_os_str().len() > MAX_SOCKET_PATH {
+                last = format!("{} is too long for a socket", path.display());
+                continue;
+            }
+            match private_dir(&dir) {
+                Ok(()) => return Ok(path),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    pub fn listen(
+        layout: &Layout,
+        _token: &str,
+        serve: Serve,
+        stop: Arc<AtomicBool>,
+    ) -> Result<(String, JoinHandle<()>), String> {
+        let path = socket_path(layout)?;
+        // Only the lock holder gets here: a socket left at this path is a crashed main
+        // process's. Anything else there is left alone.
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if !meta.file_type().is_socket() {
+                return Err(format!("{} exists and is not a socket", path.display()));
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+        let listener = UnixListener::bind(&path)
+            .map_err(|e| format!("Cannot listen on {}: {}", path.display(), e))?;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        let endpoint = path.display().to_string();
+        let thread = std::thread::Builder::new()
+            .name("instance-channel".into())
+            .spawn(move || {
+                for conn in listener.incoming() {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(conn) = conn else { continue };
+                    if peer_uid(&conn) != Some(euid()) {
+                        continue;
+                    }
+                    let serve = serve.clone();
+                    std::thread::spawn(move || {
+                        let _ = conn.set_read_timeout(Some(READ_LIMIT));
+                        let _ = conn.set_write_timeout(Some(READ_LIMIT));
+                        serve.answer(conn);
+                    });
+                }
+            })
+            .map_err(|e| format!("Cannot start the channel thread: {}", e))?;
+        Ok((endpoint, thread))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn peer_uid(conn: &UnixStream) -> Option<u32> {
+        use std::os::unix::io::AsRawFd;
+        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: the descriptor is open; `cred` and `len` describe a valid buffer.
+        let rc = unsafe {
+            libc::getsockopt(
+                conn.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                &mut cred as *mut libc::ucred as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        (rc == 0).then_some(cred.uid)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn peer_uid(conn: &UnixStream) -> Option<u32> {
+        use std::os::unix::io::AsRawFd;
+        let (mut uid, mut gid) = (0, 0);
+        // SAFETY: the descriptor is open; both out-pointers are valid.
+        let rc = unsafe { libc::getpeereid(conn.as_raw_fd(), &mut uid, &mut gid) };
+        (rc == 0).then_some(uid)
+    }
+
+    pub fn exchange(info: &InstanceInfo, line: &str, limit: Duration) -> std::io::Result<String> {
+        let mut conn = UnixStream::connect(&info.endpoint)?;
+        let limit = limit.max(Duration::from_millis(1));
+        conn.set_read_timeout(Some(limit))?;
+        conn.set_write_timeout(Some(limit))?;
+        conn.write_all(line.as_bytes())?;
+        match read_line(&mut conn)? {
+            Some(reply) => Ok(String::from_utf8_lossy(&reply).into_owned()),
+            None => Err(std::io::ErrorKind::InvalidData.into()),
+        }
+    }
+
+    pub fn wake(endpoint: &str) {
+        let _ = UnixStream::connect(endpoint);
+    }
+
+    pub fn remove(endpoint: &str) {
+        let _ = std::fs::remove_file(endpoint);
+    }
+}
+
+#[cfg(windows)]
+mod imp {
+    use super::*;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+        TOKEN_USER,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+    };
+    use windows_sys::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeServerProcessId, PIPE_READMODE_BYTE,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// The current user's SID as text ("S-1-5-21-…").
+    fn user_sid() -> Result<String, String> {
+        let err = |what: &str| format!("{}: {}", what, std::io::Error::last_os_error());
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: valid out-pointer; the pseudo handle needs no closing.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(err("OpenProcessToken"));
+        }
+        let mut len = 0u32;
+        // SAFETY: a size query with no buffer.
+        unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len) };
+        let mut buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
+        // SAFETY: `buf` holds `len` bytes, aligned for TOKEN_USER.
+        let ok = unsafe {
+            GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len)
+        };
+        // SAFETY: `token` was opened above.
+        unsafe { CloseHandle(token) };
+        if ok == 0 {
+            return Err(err("GetTokenInformation"));
+        }
+        // SAFETY: filled by GetTokenInformation(TokenUser).
+        let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+        let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
+        // SAFETY: the SID points into `buf`, which is alive.
+        if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut text) } == 0 {
+            return Err(err("ConvertSidToStringSidW"));
+        }
+        // SAFETY: a NUL-terminated string allocated by the call above.
+        let s = unsafe {
+            let mut n = 0;
+            while *text.add(n) != 0 {
+                n += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
+            LocalFree(text.cast());
+            s
+        };
+        Ok(s)
+    }
+
+    /// A security descriptor allowing only the current user. Freed on drop.
+    struct OnlyMe(PSECURITY_DESCRIPTOR);
+    // SAFETY: the descriptor is plain memory owned by this value.
+    unsafe impl Send for OnlyMe {}
+
+    impl OnlyMe {
+        fn new() -> Result<OnlyMe, String> {
+            let sddl = wide(&format!("D:P(A;;GA;;;{})", user_sid()?));
+            let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            // SAFETY: `sddl` is NUL-terminated; `sd` is a valid out-pointer.
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(format!(
+                    "Cannot build the pipe's access list: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(OnlyMe(sd))
+        }
+
+        fn attributes(&self) -> SECURITY_ATTRIBUTES {
+            SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: self.0,
+                bInheritHandle: 0,
+            }
+        }
+    }
+
+    impl Drop for OnlyMe {
+        fn drop(&mut self) {
+            // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+            unsafe { LocalFree(self.0) };
+        }
+    }
+
+    fn create(name: &[u16], first: bool, sd: &OnlyMe) -> std::io::Result<File> {
+        let sa = sd.attributes();
+        let open = PIPE_ACCESS_DUPLEX
+            | if first {
+                FILE_FLAG_FIRST_PIPE_INSTANCE
+            } else {
+                0
+            };
+        // SAFETY: `name` is NUL-terminated; `sa` lives through the call.
+        let h = unsafe {
+            CreateNamedPipeW(
+                name.as_ptr(),
+                open,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_UNLIMITED_INSTANCES,
+                4096,
+                4096,
+                0,
+                &sa,
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: a new handle owned by nobody else.
+        Ok(unsafe { File::from_raw_handle(h as _) })
+    }
+
+    pub fn listen(
+        layout: &Layout,
+        token: &str,
+        serve: Serve,
+        stop: Arc<AtomicBool>,
+    ) -> Result<(String, JoinHandle<()>), String> {
+        // A new name each run: nobody can take it in advance.
+        let endpoint = format!(
+            r"\\.\pipe\ai-file-manager-{}-{}",
+            folder_tag(layout),
+            &token[..16]
+        );
+        let name = wide(&endpoint);
+        let sd = OnlyMe::new()?;
+        let mut pipe = Some(
+            create(&name, true, &sd)
+                .map_err(|e| format!("Cannot create the pipe {}: {}", endpoint, e))?,
+        );
+        let thread = std::thread::Builder::new()
+            .name("instance-channel".into())
+            .spawn(move || loop {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let conn = match pipe.take() {
+                    Some(p) => p,
+                    None => match create(&name, false, &sd) {
+                        Ok(p) => p,
+                        Err(_) => {
+                            std::thread::sleep(RETRY_EVERY);
+                            continue;
+                        }
+                    },
+                };
+                // SAFETY: the handle is an open pipe server end.
+                let ok =
+                    unsafe { ConnectNamedPipe(conn.as_raw_handle() as _, std::ptr::null_mut()) };
+                if ok == 0 && unsafe { GetLastError() } != ERROR_PIPE_CONNECTED {
+                    continue;
+                }
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let serve = serve.clone();
+                // A client that never writes holds only its own thread.
+                std::thread::spawn(move || serve.answer(conn));
+            })
+            .map_err(|e| format!("Cannot start the channel thread: {}", e))?;
+        Ok((endpoint, thread))
+    }
+
+    pub fn exchange(info: &InstanceInfo, line: &str, _limit: Duration) -> std::io::Result<String> {
+        let mut conn = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&info.endpoint)?;
+        let mut server = 0u32;
+        // SAFETY: the handle is an open pipe client end; valid out-pointer.
+        let ok = unsafe { GetNamedPipeServerProcessId(conn.as_raw_handle() as _, &mut server) };
+        if ok == 0 || server != info.pid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "the pipe is not served by the process in instance.json",
+            ));
+        }
+        // Lets the main process bring its new window to the front.
+        // SAFETY: no pointers.
+        unsafe { AllowSetForegroundWindow(info.pid) };
+        conn.write_all(line.as_bytes())?;
+        match read_line(&mut conn)? {
+            Some(reply) => Ok(String::from_utf8_lossy(&reply).into_owned()),
+            None => Err(std::io::ErrorKind::InvalidData.into()),
+        }
+    }
+
+    pub fn wake(endpoint: &str) {
+        let _ = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(endpoint);
+    }
+
+    pub fn remove(_endpoint: &str) {}
+}
+
+#[cfg(not(any(unix, windows)))]
+mod imp {
+    use super::*;
+
+    pub fn listen(
+        _: &Layout,
+        _: &str,
+        _: Serve,
+        _: Arc<AtomicBool>,
+    ) -> Result<(String, JoinHandle<()>), String> {
+        Err("no local channel on this platform".into())
+    }
+
+    pub fn exchange(_: &InstanceInfo, _: &str, _: Duration) -> std::io::Result<String> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    pub fn wake(_: &str) {}
+
+    pub fn remove(_: &str) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout() -> (tempfile::TempDir, Layout) {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = Layout::new(tmp.path().join("data"));
+        (tmp, layout)
+    }
+
+    fn open(dir: &str) -> Command {
+        Command::OpenWindow {
+            dir: Some(PathBuf::from(dir)),
+            args: vec![],
+        }
+    }
+
+    fn primary(layout: &Layout) -> Primary {
+        match start(Some(layout), &Command::Ping) {
+            Start::Primary(p) => {
+                assert_eq!(p.channel_error, None);
+                p
+            }
+            _ => panic!("not the main process"),
+        }
+    }
+
+    fn info(layout: &Layout) -> InstanceInfo {
+        serde_json::from_slice(&std::fs::read(layout.instance_info_file()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn requests_are_checked() {
+        let line = |v: serde_json::Value| v.to_string().into_bytes();
+        let ok = line(serde_json::json!({"v":1,"token":"t","cmd":"open_window","dir":abs()}));
+        assert_eq!(
+            parse_request(&ok, "t"),
+            Ok(Command::OpenWindow {
+                dir: Some(PathBuf::from(abs())),
+                args: vec![]
+            })
+        );
+        assert_eq!(
+            parse_request(
+                &line(serde_json::json!({"v":1,"token":"t","cmd":"ping"})),
+                "t"
+            ),
+            Ok(Command::Ping)
+        );
+        let err = |l: &[u8]| parse_request(l, "t").unwrap_err().error.unwrap();
+        assert_eq!(
+            err(&line(serde_json::json!({"v":1,"token":"x","cmd":"ping"}))),
+            BAD_TOKEN
+        );
+        assert_eq!(
+            err(&line(serde_json::json!({"v":2,"token":"t","cmd":"ping"}))),
+            BAD_VERSION
+        );
+        assert_eq!(
+            err(&line(
+                serde_json::json!({"v":1,"token":"t","cmd":"open_window","dir":"rel/dir"})
+            )),
+            NOT_ABSOLUTE
+        );
+        assert!(err(&line(
+            serde_json::json!({"v":1,"token":"t","cmd":"format_disk"})
+        ))
+        .starts_with("bad request"));
+        assert_eq!(err(&vec![b' '; MAX_LINE + 1]), TOO_LONG);
+        // Every refusal names the version spoken here.
+        assert_eq!(parse_request(b"{}", "t").unwrap_err().v, PROTOCOL);
+    }
+
+    fn abs() -> &'static str {
+        if cfg!(windows) {
+            r"C:\data\photos"
+        } else {
+            "/data/photos"
+        }
+    }
+
+    #[test]
+    fn a_second_start_hands_its_request_to_the_first() {
+        let (_tmp, layout) = layout();
+        let p = primary(&layout);
+        let woken = Arc::new(AtomicBool::new(false));
+        let w = woken.clone();
+        p.set_waker(move || w.store(true, Ordering::SeqCst));
+        assert!(matches!(
+            start(Some(&layout), &open(abs())),
+            Start::Forwarded
+        ));
+        assert_eq!(p.recv_timeout(Duration::from_secs(2)), Some(open(abs())));
+        assert!(woken.load(Ordering::SeqCst));
+        // A ping is answered but not handed to the app.
+        assert!(matches!(
+            start(Some(&layout), &Command::Ping),
+            Start::Forwarded
+        ));
+        assert_eq!(p.recv_timeout(Duration::from_millis(300)), None);
+        assert_eq!(info(&layout).pid, std::process::id());
+    }
+
+    #[test]
+    fn the_last_holder_cleans_up_and_the_next_start_is_the_main_process() {
+        let (_tmp, layout) = layout();
+        let p = primary(&layout);
+        let endpoint = info(&layout).endpoint;
+        let token = info(&layout).token;
+        drop(p);
+        assert!(!layout.instance_info_file().exists());
+        #[cfg(unix)]
+        assert!(!Path::new(&endpoint).exists());
+        let again = primary(&layout);
+        assert_ne!(info(&layout).token, token, "a new token each run");
+        drop(again);
+        let _ = endpoint;
+    }
+
+    #[test]
+    fn a_lock_holder_that_never_answers_is_reported_after_the_wait() {
+        let (_tmp, layout) = layout();
+        let _held = lock_only(&layout).unwrap().unwrap();
+        let t = Instant::now();
+        let r = start(Some(&layout), &open(abs()));
+        assert!(
+            matches!(r, Start::Refused(Refusal::NotAnswering { pid: None })),
+            "not refused"
+        );
+        assert!(t.elapsed() >= FORWARD_WAIT, "{:?}", t.elapsed());
+        assert!(
+            t.elapsed() < FORWARD_WAIT + Duration::from_secs(1),
+            "{:?}",
+            t.elapsed()
+        );
+    }
+
+    #[test]
+    fn another_protocol_version_is_reported_at_once() {
+        let (_tmp, layout) = layout();
+        let _held = lock_only(&layout).unwrap().unwrap();
+        std::fs::write(
+            layout.instance_info_file(),
+            r#"{"v":2,"pid":7,"something":"new"}"#,
+        )
+        .unwrap();
+        let t = Instant::now();
+        assert!(matches!(
+            start(Some(&layout), &open(abs())),
+            Start::Refused(Refusal::OtherVersion { theirs: 2 })
+        ));
+        assert!(t.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn no_lock_at_all_is_emergency_mode() {
+        let (tmp, _) = layout();
+        // `state` cannot be created inside a file.
+        std::fs::write(tmp.path().join("file"), b"x").unwrap();
+        let layout = Layout::new(tmp.path().join("file"));
+        assert!(matches!(
+            start(Some(&layout), &Command::Ping),
+            Start::Unlocked(_)
+        ));
+        assert!(matches!(start(None, &Command::Ping), Start::Unlocked(_)));
+    }
+
+    #[test]
+    fn refusals_have_messages_in_both_languages() {
+        for r in [
+            Refusal::NotAnswering { pid: Some(42) },
+            Refusal::OtherVersion { theirs: 2 },
+            Refusal::Rejected("x".into()),
+        ] {
+            assert_ne!(r.message(true), r.message(false));
+        }
+        assert!(Refusal::NotAnswering { pid: Some(42) }
+            .message(false)
+            .contains("pid 42"));
+    }
+
+    #[cfg(unix)]
+    fn raw(endpoint: &str, bytes: &[u8]) -> Reply {
+        use std::os::unix::net::UnixStream;
+        let mut c = UnixStream::connect(endpoint).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let _ = c.write_all(bytes);
+        let line = read_line(&mut c).unwrap().unwrap();
+        serde_json::from_slice(&line).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_channel_refuses_bad_requests_and_queues_nothing() {
+        let (_tmp, layout) = layout();
+        let p = primary(&layout);
+        let i = info(&layout);
+        let bad = format!(
+            "{{\"v\":1,\"token\":\"{}x\",\"cmd\":\"open_window\"}}\n",
+            i.token
+        );
+        assert_eq!(
+            raw(&i.endpoint, bad.as_bytes()).error.as_deref(),
+            Some(BAD_TOKEN)
+        );
+        let other = format!("{{\"v\":9,\"token\":\"{}\",\"cmd\":\"ping\"}}\n", i.token);
+        let r = raw(&i.endpoint, other.as_bytes());
+        assert_eq!((r.ok, r.v), (false, PROTOCOL));
+        let mut long = vec![b'x'; MAX_LINE + 10];
+        long.push(b'\n');
+        assert_eq!(raw(&i.endpoint, &long).error.as_deref(), Some(TOO_LONG));
+        assert_eq!(p.recv_timeout(Duration::from_millis(200)), None);
+        let good = format!(
+            "{{\"v\":1,\"token\":\"{}\",\"cmd\":\"open_window\"}}\n",
+            i.token
+        );
+        assert!(raw(&i.endpoint, good.as_bytes()).ok);
+        assert_eq!(
+            p.recv_timeout(Duration::from_secs(2)),
+            Some(Command::OpenWindow {
+                dir: None,
+                args: vec![]
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, layout) = layout();
+        let _p = primary(&layout);
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&layout.instance_info_file()), 0o600);
+        let sock = PathBuf::from(info(&layout).endpoint);
+        assert_eq!(mode(&sock), 0o600);
+        let dir = sock.parent().unwrap();
+        if dir != layout.root.join("state") {
+            assert_eq!(mode(dir), 0o700);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_leftover_socket_is_replaced_but_nothing_else_is() {
+        let (_tmp, layout) = layout();
+        let sock = imp::socket_path(&layout).unwrap();
+        // What a crashed main process leaves behind: a socket nobody listens on.
+        drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+        assert!(sock.exists());
+        let p = primary(&layout);
+        assert_eq!(PathBuf::from(info(&layout).endpoint), sock);
+        assert!(matches!(
+            start(Some(&layout), &Command::Ping),
+            Start::Forwarded
+        ));
+        drop(p);
+        std::fs::write(&sock, b"not a socket").unwrap();
+        let p = match start(Some(&layout), &Command::Ping) {
+            Start::Primary(p) => p,
+            _ => panic!("not the main process"),
+        };
+        assert!(p.channel_error.as_deref().unwrap().contains("not a socket"));
+        assert_eq!(std::fs::read(&sock).unwrap(), b"not a socket");
+        std::fs::remove_file(&sock).unwrap();
+    }
+}

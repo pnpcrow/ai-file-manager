@@ -95,6 +95,16 @@ impl Layout {
         self.root.join("state").join("update_checks.json")
     }
 
+    /// Held for its whole life by the app's main process (see [`crate::instance`]).
+    pub fn instance_lock_file(&self) -> PathBuf {
+        self.root.join("state").join("instance.lock")
+    }
+
+    /// How a second launch reaches the main process (see [`crate::instance`]).
+    pub fn instance_info_file(&self) -> PathBuf {
+        self.root.join("state").join("instance.json")
+    }
+
     /// `llama-server` output.
     pub fn runtime_log(&self) -> PathBuf {
         self.root.join("logs").join("runtime.log")

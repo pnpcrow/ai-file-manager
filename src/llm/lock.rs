@@ -226,6 +226,14 @@ fn write_owner(path: &Path, owner: &RuntimeOwner) -> std::io::Result<()> {
 /// Opens (creating it and its folder when missing) and locks `path`; `busy` is the
 /// error when another holder has it.
 fn lock_file(path: &Path, busy: &str) -> Result<File, String> {
+    try_lock_path(path)?.ok_or_else(|| busy.to_string())
+}
+
+/// Opens (creating it and its folder when missing) and locks `path`: `Ok(None)` when
+/// another holder has it, `Err` when it cannot be locked at all. The file is opened
+/// close-on-exec (Unix) and not inheritable (Windows), so child processes never hold
+/// the lock.
+pub(crate) fn try_lock_path(path: &Path) -> Result<Option<File>, String> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
     }
@@ -237,8 +245,8 @@ fn lock_file(path: &Path, busy: &str) -> Result<File, String> {
         .open(path)
         .map_err(|e| format!("Cannot open {}: {}", path.display(), e))?;
     match imp::try_lock(&file) {
-        Ok(true) => Ok(file),
-        Ok(false) => Err(busy.to_string()),
+        Ok(true) => Ok(Some(file)),
+        Ok(false) => Ok(None),
         Err(e) => Err(format!("Cannot lock {}: {}", path.display(), e)),
     }
 }
