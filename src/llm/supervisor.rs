@@ -373,10 +373,8 @@ struct Inner {
     stop_asked: u64,
     stop_done: u64,
     /// Stops whose pause gave up waiting: the supervisor thread skips them if it has
-    /// not begun them yet.
+    /// not begun them yet (one already begun runs to its end).
     stop_withdrawn: BTreeSet<u64>,
-    /// The last stop the supervisor thread began.
-    stop_begun: u64,
     /// While above zero nothing is started (see [`RuntimeSupervisor::pause`]).
     paused: usize,
 }
@@ -386,7 +384,7 @@ struct Shared {
     inner: Mutex<Inner>,
     cv: Condvar,
     tx: Mutex<mpsc::Sender<Cmd>>,
-    /// Set by stop requests so a start in progress gives up.
+    /// Set by "unload now" and by closing, so a start in progress gives up.
     cancel: AtomicBool,
     log_file: Mutex<Option<File>>,
 }
@@ -451,7 +449,6 @@ impl RuntimeSupervisor {
                 stop_asked: 0,
                 stop_done: 0,
                 stop_withdrawn: BTreeSet::new(),
-                stop_begun: 0,
                 paused: 0,
             }),
             cv: Condvar::new(),
@@ -542,27 +539,32 @@ impl RuntimeSupervisor {
     }
 
     /// "Unload all now": ends the server without waiting for running requests (they
-    /// fail). Returns at once.
+    /// fail). A start in progress gives up; a request waiting for it starts the server
+    /// again after the stop. Returns at once.
     pub fn stop_all(&self) {
-        self.ask_stop();
+        self.ask_stop(true);
     }
 
-    /// Asks for a stop and returns its number.
-    fn ask_stop(&self) -> u64 {
+    /// Asks for a stop and returns its number. `cancel`: a start in progress gives up
+    /// instead of being waited for.
+    fn ask_stop(&self, cancel: bool) -> u64 {
         let seq = {
             let mut g = self.shared.lock();
             g.stop_asked += 1;
             g.stop_asked
         };
-        self.shared.cancel.store(true, Ordering::SeqCst);
+        if cancel {
+            self.shared.cancel.store(true, Ordering::SeqCst);
+        }
         self.shared.send(Cmd::StopAll(seq));
         seq
     }
 
     /// Waits until the supervisor thread has done stop `seq`: its server is ended, its
     /// record cleared and its runtime lock given back. A thread that is gone (closed,
-    /// or ended by a panic) ended its server when it went.
-    fn wait_stopped(&self, seq: u64, timeout: Duration) -> bool {
+    /// or ended by a panic) ended its server when it went. With `withdraw`, a stop not
+    /// done in time is withdrawn (in the same look, so it cannot be done in between).
+    fn wait_stopped(&self, seq: u64, timeout: Duration, withdraw: bool) -> bool {
         let deadline = Instant::now() + timeout;
         let mut g = self.shared.lock();
         loop {
@@ -571,6 +573,9 @@ impl RuntimeSupervisor {
             }
             let now = Instant::now();
             if now >= deadline {
+                if withdraw {
+                    g.stop_withdrawn.insert(seq);
+                }
                 return false;
             }
             g = self
@@ -586,37 +591,26 @@ impl RuntimeSupervisor {
     /// it is done. Returns whether it did. A server may be started again right after;
     /// use [`Self::pause`] to keep it off.
     pub fn stop_all_and_wait(&self, timeout: Duration) -> bool {
-        let seq = self.ask_stop();
-        self.wait_stopped(seq, timeout)
+        let seq = self.ask_stop(true);
+        self.wait_stopped(seq, timeout, false)
     }
 
     /// Ends the server and starts none until the returned guard is dropped; requests
     /// meanwhile wait. Returns [`super::lock::RUNTIME_NOT_STOPPED`] if the supervisor
     /// thread did not confirm the stop within `timeout` (nothing stays paused then).
     ///
-    /// Each pause's stop has its own number. When the pause gives up, its stop is
-    /// withdrawn: if the supervisor thread has not begun it, it never runs, so the
-    /// server the user is working with is not ended later for a change that did not
-    /// happen. A stop already begun runs to its end.
+    /// A start in progress is not given up for a pause: the stop comes after it, and
+    /// the requests waiting for it get their server. Each pause's stop has its own
+    /// number. When the pause gives up, its stop is withdrawn: if the supervisor thread
+    /// has not begun it, it never runs, so the server the user is working with is not
+    /// ended later for a change that did not happen. A stop already begun runs to its
+    /// end.
     pub fn pause(self: &Arc<Self>, timeout: Duration) -> Result<PauseGuard, String> {
         self.shared.lock().paused += 1;
         let guard = PauseGuard { sup: self.clone() };
-        let seq = self.ask_stop();
-        if self.wait_stopped(seq, timeout) {
+        let seq = self.ask_stop(false);
+        if self.wait_stopped(seq, timeout, true) {
             return Ok(guard);
-        }
-        let mut g = self.shared.lock();
-        if g.stop_done >= seq {
-            // Confirmed just now.
-            return Ok(guard);
-        }
-        if g.stop_begun < seq {
-            g.stop_withdrawn.insert(seq);
-            // Nothing else asked for a stop since: let a start that is under way go on.
-            let others = (g.stop_done + 1..=g.stop_asked).any(|s| !g.stop_withdrawn.contains(&s));
-            if !others {
-                self.shared.cancel.store(false, Ordering::SeqCst);
-            }
         }
         Err(super::lock::RUNTIME_NOT_STOPPED.to_string())
     }
@@ -944,7 +938,6 @@ impl Worker {
                 // Its pause gave up; nobody waits for it.
                 return;
             }
-            g.stop_begun = g.stop_begun.max(seq);
         }
         self.shared.cancel.store(false, Ordering::SeqCst);
         self.restart_at = None;
@@ -1024,6 +1017,13 @@ impl Worker {
 
     fn release(&mut self) {
         self.lock = None;
+    }
+
+    /// Records the end of a start attempt given up for a stop, without an error: the
+    /// requests waiting for it ask again, after the stop (or hear that the app closed).
+    fn finish_cancelled(&mut self) {
+        self.shared.lock().attempts += 1;
+        self.shared.cv.notify_all();
     }
 
     /// Records the end of a start attempt.
@@ -1124,7 +1124,7 @@ impl Worker {
                 Err(StartFail::PortTaken(why)) => last = why,
                 Err(StartFail::Cancelled) => {
                     self.release();
-                    return self.finish(role, Err(RuntimeError::ShutDown));
+                    return self.finish_cancelled();
                 }
                 Err(StartFail::Other(why)) => {
                     last = why;
@@ -1209,7 +1209,7 @@ impl Worker {
                 ));
                 self.stop_running();
                 self.release();
-                self.finish(launch.role, Err(RuntimeError::ShutDown));
+                self.finish_cancelled();
                 return false;
             }
             Some(Ok(_)) => {

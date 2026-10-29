@@ -1149,8 +1149,13 @@ fn closing_during_a_check_does_not_wait_for_it() {
     let t = Instant::now();
     assert!(sup.stop_all_and_wait(Duration::from_secs(4)));
     assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
-    assert_eq!(asker.join().unwrap(), Err(RuntimeError::ShutDown));
     assert!(gone(pid));
+    // The request was not told the app closed; it closes now.
+    assert!(!asker.is_finished());
+    let t = Instant::now();
+    sup.shutdown();
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    assert_eq!(asker.join().unwrap(), Err(RuntimeError::ShutDown));
     assert!(!w.layout.update_checks_file().exists());
     assert_eq!(current_sha(&w.layout), sha(b"lfm3-new"));
 }
@@ -1799,4 +1804,114 @@ fn a_change_is_refused_when_the_stop_is_not_confirmed_in_time() {
     assert_eq!(seen.count(), 1, "not ended and started again");
     drop(ep);
     supervisor::shutdown_all();
+}
+
+/// A change does not give up a start that is under way: the request waiting for it
+/// gets its server. When the change gives up waiting, that server keeps running.
+#[test]
+fn a_change_does_not_cancel_a_start_under_way() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = Arc::new(RuntimeSupervisor::new(config(
+        &w.layout,
+        &["slow:1500", "ok"],
+        &seen,
+    )));
+    let s = sup.clone();
+    let asker = std::thread::spawn(move || s.endpoint(Role::Script).map(|ep| ask(&ep)));
+    assert!(eventually(5, || sup.status().state
+        == RuntimeState::Starting(Role::Script)));
+    assert_eq!(
+        sup.pause(Duration::from_millis(300)).err(),
+        Some(lock::RUNTIME_NOT_STOPPED.to_string())
+    );
+    let pid = {
+        let answer = asker.join().unwrap().expect("the start went on").unwrap();
+        answer.rsplit(' ').next().unwrap().parse::<u32>().unwrap()
+    };
+    // Its stop was withdrawn: the server is not ended after the start.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(sup.status().state, RuntimeState::Ready(Role::Script));
+    assert!(!gone(pid));
+    assert_eq!(seen.count(), 1);
+    sup.shutdown();
+}
+
+/// A change that waits long enough gets its stop after the start under way: the
+/// request is answered, then the server is ended for the change.
+#[test]
+fn a_change_stops_the_server_after_a_start_under_way() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = Arc::new(RuntimeSupervisor::new(config(
+        &w.layout,
+        &["slow:800", "ok"],
+        &seen,
+    )));
+    let s = sup.clone();
+    let asker = std::thread::spawn(move || s.endpoint(Role::Script).map(|_| ()));
+    assert!(eventually(5, || sup.status().state
+        == RuntimeState::Starting(Role::Script)));
+    let pause = sup
+        .pause(Duration::from_secs(10))
+        .expect("stopped after the start");
+    assert_eq!(asker.join().unwrap(), Ok(()));
+    assert_eq!(
+        seen.count(),
+        1,
+        "started once, not given up and started again"
+    );
+    assert_eq!(sup.status().state, RuntimeState::Stopped);
+    assert_eq!(sup.status().pid, None);
+    drop(pause);
+    sup.shutdown();
+}
+
+/// "Unload now" during a start gives the start up, but the request waiting for it is
+/// not told the app is closing: it gets a server started again after the stop.
+#[test]
+fn unload_now_during_a_start_does_not_fail_the_request() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = Arc::new(RuntimeSupervisor::new(config(
+        &w.layout,
+        &["slow:3000", "ok"],
+        &seen,
+    )));
+    let s = sup.clone();
+    let asker = std::thread::spawn(move || s.endpoint(Role::Script).map(|ep| ask(&ep)));
+    assert!(eventually(5, || sup.status().state
+        == RuntimeState::Starting(Role::Script)));
+    let first = pid_of(&sup);
+    let t = Instant::now();
+    sup.stop_all();
+    let answer = asker.join().unwrap().expect("not failed").unwrap();
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    assert!(gone(first));
+    assert_eq!(seen.count(), 2);
+    assert!(answer.starts_with("OK from script"), "{answer}");
+    sup.shutdown();
+}
+
+/// Closing during a start ends it, and the request waiting for it hears so.
+#[test]
+fn closing_during_a_start_tells_the_request() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = Arc::new(RuntimeSupervisor::new(config(&w.layout, &["hang"], &seen)));
+    let s = sup.clone();
+    let asker = std::thread::spawn(move || s.endpoint(Role::Script).map(|_| ()));
+    assert!(eventually(5, || sup.status().state
+        == RuntimeState::Starting(Role::Script)));
+    let pid = pid_of(&sup);
+    let t = Instant::now();
+    sup.shutdown();
+    assert_eq!(asker.join().unwrap(), Err(RuntimeError::ShutDown));
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    assert!(gone(pid));
+    assert_eq!(seen.count(), 1);
 }
