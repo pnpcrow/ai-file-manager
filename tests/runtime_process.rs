@@ -1788,12 +1788,14 @@ fn a_change_is_refused_when_the_stop_is_not_confirmed_in_time() {
         feature: Feature::Script,
         delete: true,
     };
+    let refused =
+        change_files_within(&w.layout, &change, Duration::from_millis(300)).expect_err("refused");
     assert_eq!(
-        change_files_within(&w.layout, &change, Duration::from_millis(300)),
-        Err(lock::RUNTIME_NOT_STOPPED.to_string())
+        refused,
+        lock::runtime_not_stopped(Duration::from_millis(300), 0)
     );
     assert!(held.load(Ordering::SeqCst), "the stop was not handled yet");
-    assert!(lock::localize(lock::RUNTIME_NOT_STOPPED, true).contains("멈추지 않아"));
+    assert!(lock::localize(&refused, true).contains("멈추지 않아"));
     let state = InstalledState::load(&w.layout).unwrap();
     assert!(state.record(Feature::Script).is_some());
     assert!(w.layout.blob(&sha(b"lfm3")).exists());
@@ -1865,6 +1867,69 @@ fn a_request_waiting_for_a_start_given_up_for_a_pause_is_served_after_it() {
     let answer = asker.join().unwrap().expect("served").unwrap();
     assert!(answer.starts_with("OK from script"), "{answer}");
     assert_eq!(seen.count(), 2);
+    sup.shutdown();
+}
+
+/// A change lets a request that is running finish before it ends the server: the
+/// request is answered, not cut off.
+#[test]
+fn a_change_lets_a_running_request_finish() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = Arc::new(RuntimeSupervisor::new(config(
+        &w.layout,
+        &["slowchat:1500"],
+        &seen,
+    )));
+    let ep = sup.endpoint(Role::Script).unwrap();
+    let pid = pid_of(&sup);
+    let asker = std::thread::spawn(move || ask(&ep));
+    std::thread::sleep(Duration::from_millis(200));
+    let t = Instant::now();
+    let pause = sup.pause(Duration::from_secs(5)).expect("stopped after it");
+    assert!(
+        t.elapsed() > Duration::from_millis(800),
+        "{:?}",
+        t.elapsed()
+    );
+    let answer = asker.join().unwrap().expect("answered, not cut off");
+    assert_eq!(answer, format!("OK from script pid {}", pid));
+    assert!(gone(pid));
+    drop(pause);
+    sup.shutdown();
+}
+
+/// A change that gives up waiting for a running request says so, and the server the
+/// request uses keeps running.
+#[test]
+fn a_change_refused_for_a_running_request_leaves_the_server() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = Arc::new(RuntimeSupervisor::new(config(
+        &w.layout,
+        &["slowchat:1500"],
+        &seen,
+    )));
+    let ep = sup.endpoint(Role::Script).unwrap();
+    let pid = pid_of(&sup);
+    let asker = std::thread::spawn(move || ask(&ep));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        sup.pause(Duration::from_millis(300)).err(),
+        Some(lock::runtime_not_stopped(Duration::from_millis(300), 1))
+    );
+    assert_eq!(
+        asker.join().unwrap().unwrap(),
+        format!("OK from script pid {}", pid)
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!gone(pid));
+    let ep = sup.endpoint(Role::Script).unwrap();
+    assert_eq!(ask(&ep).unwrap(), format!("OK from script pid {}", pid));
+    assert_eq!(seen.count(), 1);
+    drop(ep);
     sup.shutdown();
 }
 

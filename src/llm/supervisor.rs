@@ -343,9 +343,20 @@ pub struct RuntimeStatus {
 enum Cmd {
     Ensure(Role),
     /// Stop everything; numbered so the asker knows when its request was done.
-    StopAll(u64),
+    StopAll(u64, Stop),
     Retry(Role),
     Shutdown,
+}
+
+/// Who asked for a stop. Each gives a start in progress up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    /// "Unload all now": running requests fail, waiting ones end as unloaded.
+    Unload,
+    /// After an install: waiting requests start the server again.
+    Reload,
+    /// For a change of files: running requests may finish first.
+    Pause,
 }
 
 struct Ready {
@@ -564,26 +575,26 @@ impl RuntimeSupervisor {
     /// fail). A start in progress gives up, and the requests waiting for it end with
     /// [`RuntimeError::Unloaded`]. Returns at once.
     pub fn stop_all(&self) {
-        self.ask_stop(true);
+        self.ask_stop(Stop::Unload);
     }
 
     /// Ends the server so that the next use starts it on new files (after an install).
     /// A start in progress gives up, and the requests waiting for it start the server
     /// again after the stop. Returns at once.
     pub fn reload_on_next_use(&self) {
-        self.ask_stop(false);
+        self.ask_stop(Stop::Reload);
     }
 
     /// Asks for a stop and returns its number. A start in progress gives up instead of
-    /// being waited for (see [`Shared::cancelled`]). `unload`: the user asked for it.
-    fn ask_stop(&self, unload: bool) -> u64 {
+    /// being waited for (see [`Shared::cancelled`]).
+    fn ask_stop(&self, kind: Stop) -> u64 {
         let mut g = self.shared.lock();
         g.stop_asked += 1;
-        if unload {
+        if kind == Stop::Unload {
             g.unload_asked = g.stop_asked;
         }
         // Sent under the lock, so the stops are queued in the order of their numbers.
-        self.shared.send(Cmd::StopAll(g.stop_asked));
+        self.shared.send(Cmd::StopAll(g.stop_asked, kind));
         g.stop_asked
     }
 
@@ -602,6 +613,8 @@ impl RuntimeSupervisor {
             if now >= deadline {
                 if withdraw {
                     g.stop_withdrawn.insert(seq);
+                    // A stop waiting for running requests gives up too.
+                    self.shared.cv.notify_all();
                 }
                 return false;
             }
@@ -618,7 +631,7 @@ impl RuntimeSupervisor {
     /// it is done. Returns whether it did. A server may be started again right after;
     /// use [`Self::pause`] to keep it off.
     pub fn stop_all_and_wait(&self, timeout: Duration) -> bool {
-        let seq = self.ask_stop(true);
+        let seq = self.ask_stop(Stop::Unload);
         self.wait_stopped(seq, timeout, false)
     }
 
@@ -635,11 +648,12 @@ impl RuntimeSupervisor {
     pub fn pause(self: &Arc<Self>, timeout: Duration) -> Result<PauseGuard, String> {
         self.shared.lock().paused += 1;
         let guard = PauseGuard { sup: self.clone() };
-        let seq = self.ask_stop(false);
+        let seq = self.ask_stop(Stop::Pause);
         if self.wait_stopped(seq, timeout, true) {
             return Ok(guard);
         }
-        Err(super::lock::RUNTIME_NOT_STOPPED.to_string())
+        let running = self.shared.lock().in_flight;
+        Err(super::lock::runtime_not_stopped(timeout, running))
     }
 
     /// Clears [`RuntimeState::Failed`] for `role`; the next request tries again. After
@@ -1025,7 +1039,7 @@ impl Worker {
         loop {
             match self.rx.recv_timeout(self.cfg().poll) {
                 Ok(Cmd::Ensure(role)) => self.ensure(role),
-                Ok(Cmd::StopAll(seq)) => self.stop_all(seq),
+                Ok(Cmd::StopAll(seq, kind)) => self.stop_all(seq, kind),
                 Ok(Cmd::Retry(role)) => {
                     self.failures.remove(&role);
                     let mut g = self.shared.lock();
@@ -1054,14 +1068,36 @@ impl Worker {
     }
 
     /// Running → Stopping → Stopped, then the stop is marked done: only after the
-    /// server is ended, its record cleared and the lock given back.
-    fn stop_all(&mut self, seq: u64) {
+    /// server is ended, its record cleared and the lock given back. A pause's stop
+    /// first lets running requests finish (at most `swap_wait`, and only while the
+    /// pause still waits).
+    fn stop_all(&mut self, seq: u64, kind: Stop) {
         self.hook(Hook::StopAll);
         {
             let mut g = self.shared.lock();
             g.stop_seen = g.stop_seen.max(seq);
+            if kind == Stop::Pause {
+                // New requests wait meanwhile instead of taking the server.
+                g.swapping = true;
+                let deadline = Instant::now() + self.cfg().swap_wait;
+                while g.in_flight > 0 && !g.stop_withdrawn.contains(&seq) {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    g = self
+                        .shared
+                        .cv
+                        .wait_timeout(g, deadline - now)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+            }
             if g.stop_withdrawn.remove(&seq) {
-                // Its pause gave up; nobody waits for it.
+                // Its pause gave up; nobody waits for it, and the server goes on.
+                g.swapping = false;
+                drop(g);
+                self.shared.cv.notify_all();
                 return;
             }
         }
