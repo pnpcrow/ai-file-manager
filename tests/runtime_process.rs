@@ -8,7 +8,7 @@ use ai_file_manager::ai_connection::{AiEndpoint, ChatRequest};
 use ai_file_manager::llm::child::{self, PidRecord};
 use ai_file_manager::llm::installer;
 use ai_file_manager::llm::launch::{plan_launch, NotReady, Role};
-use ai_file_manager::llm::lock::RuntimeLock;
+use ai_file_manager::llm::lock::{InstallLock, RuntimeLock};
 use ai_file_manager::llm::manifest::Feature;
 use ai_file_manager::llm::store::{BlobRef, FileSet, InstalledState, Layout, RuntimeRecord};
 use ai_file_manager::llm::supervisor::{
@@ -692,7 +692,7 @@ fn a_failed_check_after_an_update_rolls_back() {
         sha(b"lfm3")
     );
     drop(ep);
-    // Checked once per run: a restart does not ask again.
+    // The restored version is not checked: it is not an update any more.
     assert!(sup.stop_all_and_wait(Duration::from_secs(5)));
     assert!(sup.endpoint(Role::Script).is_ok());
     assert_eq!(seen.count(), 3);
@@ -720,8 +720,113 @@ fn a_passed_check_after_an_update_keeps_it() {
     assert!(sup.stop_all_and_wait(Duration::from_secs(10)));
     assert!(sup.endpoint(Role::Script).is_ok());
     assert_eq!(seen.count(), 2);
+    // Nor on the next app launch, while the previous version is still kept.
+    assert!(sup.stop_all_and_wait(Duration::from_secs(10)));
+    drop(sup);
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["ok"], &seen));
+    assert!(sup.endpoint(Role::Script).is_ok());
+    assert_eq!(seen.count(), 3);
     let log = fs::read_to_string(w.layout.runtime_log()).unwrap();
     assert_eq!(log.matches("works after the update").count(), 1, "{log}");
+    assert_eq!(
+        log.matches("checking script after the update").count(),
+        1,
+        "{log}"
+    );
+}
+
+fn updated_world() -> World {
+    let w = world(&[Feature::Script]);
+    let mut state = InstalledState::load(&w.layout).unwrap();
+    let new = set(&w.layout, &[("LFM3-1.7B-QAD-Q4_0.gguf", b"lfm3-new")]);
+    state.set_current(Feature::Script, new);
+    state.save(&w.layout).unwrap();
+    w
+}
+
+fn current_sha(layout: &Layout) -> String {
+    let state = InstalledState::load(layout).unwrap();
+    state.record(Feature::Script).unwrap().current.blobs[0]
+        .sha256
+        .clone()
+}
+
+/// When the previous version cannot be restored, the version that failed is not started
+/// again until "retry", which checks it again.
+#[test]
+fn a_failed_check_that_cannot_roll_back_leaves_the_role_failed() {
+    let _one = serial();
+    let w = updated_world();
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["badchat", "badchat", "ok"], &seen));
+    let install = InstallLock::try_acquire(&w.layout).unwrap();
+    assert!(matches!(
+        sup.endpoint(Role::Script),
+        Err(RuntimeError::Failed(Role::Script, _))
+    ));
+    assert_eq!(sup.status().state, RuntimeState::Failed(Role::Script));
+    assert!(matches!(
+        sup.take_notice(),
+        Some(Notice::UpdateCheckFailed(Feature::Script, _))
+    ));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(seen.count(), 1);
+    assert_eq!(sup.status().pid, None);
+    assert_eq!(current_sha(&w.layout), sha(b"lfm3-new"));
+    drop(install);
+    sup.retry(Role::Script);
+    assert!(eventually(5, || sup.status().state == RuntimeState::Stopped));
+    let ep = sup.endpoint(Role::Script).unwrap();
+    assert!(ask(&ep).is_ok());
+    assert_eq!(seen.count(), 3);
+    assert_eq!(
+        sup.take_notice(),
+        Some(Notice::UpdateRolledBack(Feature::Script))
+    );
+    assert_eq!(current_sha(&w.layout), sha(b"lfm3"));
+}
+
+#[test]
+fn a_check_that_does_not_answer_in_time_rolls_back() {
+    let _one = serial();
+    let w = updated_world();
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["slowchat:5000", "ok"], &seen);
+    cfg.check_timeout = Duration::from_millis(300);
+    let sup = RuntimeSupervisor::new(cfg);
+    let t = Instant::now();
+    let ep = sup.endpoint(Role::Script).unwrap();
+    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+    assert!(ask(&ep).is_ok());
+    assert_eq!(seen.count(), 2);
+    assert_eq!(current_sha(&w.layout), sha(b"lfm3"));
+}
+
+/// Closing the app during the check does not wait for the check to end, and an
+/// unfinished check is not recorded as passed.
+#[test]
+fn closing_during_a_check_does_not_wait_for_it() {
+    let _one = serial();
+    let w = updated_world();
+    let seen = Arc::new(Launches::default());
+    let sup = Arc::new(RuntimeSupervisor::new(config(
+        &w.layout,
+        &["slowchat:8000"],
+        &seen,
+    )));
+    let s = sup.clone();
+    let asker = std::thread::spawn(move || s.endpoint(Role::Script).map(|_| ()));
+    let log = w.layout.runtime_log();
+    assert!(eventually(20, || fs::read_to_string(&log)
+        .is_ok_and(|l| l.contains("checking script after the update"))));
+    let pid = pid_of(&sup);
+    let t = Instant::now();
+    assert!(sup.stop_all_and_wait(Duration::from_secs(4)));
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    assert_eq!(asker.join().unwrap(), Err(RuntimeError::ShutDown));
+    assert!(gone(pid));
+    assert!(!w.layout.update_checks_file().exists());
+    assert_eq!(current_sha(&w.layout), sha(b"lfm3-new"));
 }
 
 /// Re-runs this binary as a second app process; it does what `AIFM_HOLDER` says.

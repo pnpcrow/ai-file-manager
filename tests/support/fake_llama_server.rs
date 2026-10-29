@@ -13,6 +13,7 @@
 //! - `wrongalias`: lists another model in `/v1/models`.
 //! - `dieonmodels`: answers `/health`, then exits when asked for `/v1/models`.
 //! - `badchat`: chat requests fail with 500.
+//! - `slowchat:<ms>`: chat requests answer after that long.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -135,14 +136,19 @@ fn handle(stream: TcpStream, mode: &str, key: &str, alias: &str, ready: bool) {
         ("POST", "/v1/chat/completions") if mode == "badchat" => {
             (500, r#"{"error":{"message":"broken"}}"#.to_string())
         }
-        ("POST", "/v1/chat/completions") => (
-            200,
-            format!(
-                r#"{{"choices":[{{"message":{{"role":"assistant","content":"OK from {} pid {}"}}}}]}}"#,
-                alias,
-                std::process::id()
-            ),
-        ),
+        ("POST", "/v1/chat/completions") => {
+            if let Some(ms) = mode.strip_prefix("slowchat:") {
+                std::thread::sleep(Duration::from_millis(ms.parse().unwrap()));
+            }
+            (
+                200,
+                format!(
+                    r#"{{"choices":[{{"message":{{"role":"assistant","content":"OK from {} pid {}"}}}}]}}"#,
+                    alias,
+                    std::process::id()
+                ),
+            )
+        }
         _ => (404, "{}".to_string()),
     };
     let mut out = stream;

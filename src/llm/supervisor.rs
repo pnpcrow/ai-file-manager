@@ -16,7 +16,7 @@
 //! `LLAMA_API_KEY`. Readiness is `/health`, then `/v1/models` with the key must list
 //! the role's alias, which tells our server from another program on the same port.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -40,7 +40,7 @@ use super::installer;
 use super::launch::{self, NotReady, Role, ServerLaunch};
 use super::lock::{RuntimeLock, RUNTIME_BUSY};
 use super::manifest::Feature;
-use super::store::{InstalledState, Layout};
+use super::store::{FileSet, InstalledState, Layout};
 
 /// Builds the command for a launch, given its arguments. The default runs
 /// [`ServerLaunch::exe`]; tests run a fake server instead.
@@ -79,6 +79,8 @@ pub struct SupervisorConfig {
     pub request_timeout: Duration,
     /// Time between `SIGTERM` and `SIGKILL` on Unix.
     pub grace: Duration,
+    /// Limit for the one chat request that checks a feature after an update.
+    pub check_timeout: Duration,
     /// Called on the supervisor thread after an idle stop was decided, before the server
     /// is ended. Only tests set it, to hold that moment open.
     #[doc(hidden)]
@@ -109,6 +111,7 @@ impl SupervisorConfig {
             max_failures: 3,
             request_timeout: Duration::from_secs(120),
             grace: Duration::from_secs(3),
+            check_timeout: Duration::from_secs(30),
             idle_stop_hook: None,
         }
     }
@@ -380,7 +383,6 @@ impl RuntimeSupervisor {
             rx,
             running: None,
             lock: None,
-            confirmed: BTreeSet::new(),
             failures: HashMap::new(),
             restart_at: None,
         };
@@ -629,8 +631,6 @@ struct Worker {
     rx: mpsc::Receiver<Cmd>,
     running: Option<Running>,
     lock: Option<RuntimeLock>,
-    /// Features whose update was checked this run.
-    confirmed: BTreeSet<Feature>,
     failures: HashMap<Role, Vec<Instant>>,
     restart_at: Option<(Role, Instant)>,
 }
@@ -874,20 +874,29 @@ impl Worker {
         self.shared.cv.notify_all();
     }
 
-    /// After an update, the first start of the feature asks one short question. If it
-    /// fails the previous version is restored and started instead. Returns whether the
-    /// caller should go on publishing the running server.
+    /// After an update, checks once that the new version answers a chat request. If it
+    /// fails the previous version is restored and started instead; if it cannot be
+    /// restored the role is left failed and the new version is not started again
+    /// until "retry". A passed check is recorded (see [`passed_checks`]) so it runs once
+    /// per installed version, not on every launch while the previous version is kept.
+    /// Returns whether the caller should go on publishing the running server; when it
+    /// returns `false` the attempt has been finished here.
     fn check_update(&mut self, state: &InstalledState, launch: &ServerLaunch) -> bool {
         let feature = launch.feature;
-        let updated = state.record(feature).is_some_and(|r| r.previous.is_some());
-        if !updated || !self.confirmed.insert(feature) {
+        let Some(rec) = state.record(feature).filter(|r| r.previous.is_some()) else {
+            return true;
+        };
+        let print = fingerprint(&rec.current);
+        if passed_checks(self.layout()).get(feature.id()) == Some(&print) {
             return true;
         }
         let Some(r) = &self.running else {
             return true;
         };
+        self.shared
+            .log(&format!("[app] checking {} after the update", feature.id()));
         let mut cfg = self.cfg().clone();
-        cfg.request_timeout = cfg.request_timeout.min(Duration::from_secs(60));
+        cfg.request_timeout = cfg.check_timeout;
         let client =
             OpenAiCompatClient::new(target(r.role, r.port, r.key.clone(), r.caps.clone(), &cfg));
         let probe = ChatRequest {
@@ -896,13 +905,44 @@ impl Worker {
             image_data_url: None,
             max_tokens: Some(8),
         };
-        let why = match client.chat(&probe) {
-            Ok(_) => {
+        // On its own thread, so closing the app or "unload now" does not wait for it.
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(client.chat(&probe).map_err(|e| e.to_string()));
+        });
+        let answer = loop {
+            if self.shared.cancel.load(Ordering::SeqCst) {
+                break None;
+            }
+            match rx.recv_timeout(self.cfg().poll) {
+                Ok(a) => break Some(a),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    break Some(Err("the check ended without an answer".into()))
+                }
+            }
+        };
+        let why = match answer {
+            None => {
+                self.shared.log(&format!(
+                    "[app] the check of {} was cancelled",
+                    feature.id()
+                ));
+                self.stop_running();
+                self.release();
+                self.finish(launch.role, Err(RuntimeError::ShutDown));
+                return false;
+            }
+            Some(Ok(_)) => {
                 self.shared
                     .log(&format!("[app] {} works after the update", feature.id()));
+                if let Err(e) = record_check(self.layout(), feature, &print) {
+                    self.shared
+                        .log(&format!("[app] cannot record the passed check: {}", e));
+                }
                 return true;
             }
-            Err(e) => e.to_string(),
+            Some(Err(why)) => why,
         };
         self.shared.log(&format!(
             "[app] {} failed its check after the update: {}",
@@ -910,13 +950,24 @@ impl Worker {
             why
         ));
         self.stop_running();
-        let notice = match installer::roll_back(self.layout(), feature) {
-            Ok(true) => Notice::UpdateRolledBack(feature),
-            Ok(false) => Notice::UpdateCheckFailed(feature, why),
-            Err(e) => Notice::UpdateCheckFailed(feature, e),
+        let failed = match installer::roll_back(self.layout(), feature) {
+            Ok(true) => {
+                self.shared.lock().notice = Some(Notice::UpdateRolledBack(feature));
+                self.start(launch.role, false);
+                return false;
+            }
+            Ok(false) => why,
+            Err(e) => format!("{}; the previous version could not be restored: {}", why, e),
         };
-        self.shared.lock().notice = Some(notice);
-        self.start(launch.role, false);
+        // Not restored: never start the version that just failed without the user asking.
+        self.release();
+        {
+            let mut g = self.shared.lock();
+            g.notice = Some(Notice::UpdateCheckFailed(feature, failed.clone()));
+            g.failed.insert(launch.role, failed.clone());
+            g.state = RuntimeState::Failed(launch.role);
+        }
+        self.finish(launch.role, Err(RuntimeError::Failed(launch.role, failed)));
         false
     }
 
@@ -1161,6 +1212,39 @@ fn drain(pipe: Option<impl Read + Send + 'static>, shared: &Arc<Shared>, key: &S
 /// the start then fails and is tried with a new port.
 fn free_port() -> std::io::Result<u16> {
     Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+}
+
+/// Names one installed version of a feature: its runtime folder and file hashes.
+fn fingerprint(set: &FileSet) -> String {
+    let mut shas: Vec<&str> = set.blobs.iter().map(|b| b.sha256.as_str()).collect();
+    shas.sort_unstable();
+    format!(
+        "{}|{}",
+        set.runtime.as_deref().unwrap_or(""),
+        shas.join(",")
+    )
+}
+
+/// Feature id to [`fingerprint`] of the version that passed its check after an update.
+/// A missing or unreadable file means nothing has passed yet.
+fn passed_checks(layout: &Layout) -> BTreeMap<String, String> {
+    fs::read_to_string(layout.update_checks_file())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+/// Only the holder of the runtime lock (the supervisor thread) writes this file.
+fn record_check(layout: &Layout, feature: Feature, print: &str) -> std::io::Result<()> {
+    let mut all = passed_checks(layout);
+    all.insert(feature.id().to_string(), print.to_string());
+    let path = layout.update_checks_file();
+    let dir = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(serde_json::to_string_pretty(&all)?.as_bytes())?;
+    tmp.persist(&path).map_err(|e| e.error)?;
+    Ok(())
 }
 
 /// 32 random bytes from the operating system, as hex.

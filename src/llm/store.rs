@@ -83,6 +83,12 @@ impl Layout {
         self.root.join("state").join("runtime.pids")
     }
 
+    /// Which installed versions passed their check after an update (see
+    /// [`super::supervisor`]).
+    pub fn update_checks_file(&self) -> PathBuf {
+        self.root.join("state").join("update_checks.json")
+    }
+
     /// `llama-server` output.
     pub fn runtime_log(&self) -> PathBuf {
         self.root.join("logs").join("runtime.log")
