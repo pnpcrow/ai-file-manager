@@ -1073,8 +1073,7 @@ fn a_stuck_check_rolls_back() {
     let w = updated_world();
     let seen = Arc::new(Launches::default());
     let mut cfg = config(&w.layout, &["freeze", "ok"], &seen);
-    // Five health rounds without an answer; the limit below only guards against waiting
-    // for first_check_limit (5 min).
+    // Five health rounds without an answer.
     cfg.check_timeout = Duration::from_millis(1000);
     let sup = RuntimeSupervisor::new(cfg);
     let t = Instant::now();
@@ -1090,7 +1089,7 @@ fn a_stuck_check_rolls_back() {
 }
 
 /// A check that gets no answer while the server is working (it answers `/health`) is
-/// not stuck: past `first_check_limit` the new version is kept as "still preparing",
+/// not stuck: past `check_timeout` the new version is kept as "still preparing",
 /// not rolled back, and checked again at its next start.
 #[test]
 fn a_slow_first_answer_after_an_update_is_still_preparing() {
@@ -1098,10 +1097,9 @@ fn a_slow_first_answer_after_an_update_is_still_preparing() {
     let w = updated_world();
     let seen = Arc::new(Launches::default());
     let mut cfg = config(&w.layout, &["slowchat:6000"], &seen);
-    // Several health answers (every 200 ms) fit in the time without a sign of work,
-    // so one slow answer on a busy machine is not taken for a stuck server.
-    cfg.check_timeout = Duration::from_millis(1000);
-    cfg.first_check_limit = Duration::from_millis(2500);
+    // Several health answers (every 200 ms) fit in the check's time, so one slow
+    // answer on a busy machine is not taken for a stuck server.
+    cfg.check_timeout = Duration::from_millis(2500);
     let sup = RuntimeSupervisor::new(cfg);
     let t = Instant::now();
     let ep = sup.endpoint(Role::Script).unwrap();
@@ -2129,9 +2127,7 @@ fn a_check_still_preparing_frees_the_slot() {
     let w = updated_world();
     let seen = Arc::new(Launches::default());
     let mut cfg = config(&w.layout, &["oneslot:30000"], &seen);
-    cfg.check_timeout = Duration::from_millis(1000);
-    // The check's request itself would give up only after 4 × this (10 s).
-    cfg.first_check_limit = Duration::from_millis(2500);
+    cfg.check_timeout = Duration::from_millis(2500);
     let sup = RuntimeSupervisor::new(cfg);
     let ep = sup.endpoint(Role::Script).unwrap();
     assert_eq!(

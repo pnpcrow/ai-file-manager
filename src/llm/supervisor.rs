@@ -80,13 +80,11 @@ pub struct SupervisorConfig {
     pub request_timeout: Duration,
     /// Time between `SIGTERM` and `SIGKILL` on Unix.
     pub grace: Duration,
-    /// The check after an update gives up as "stuck" when, for this long, it got no
-    /// answer and the server showed no sign of work (no `/health` answer, no output).
+    /// Longest wait for the one short request of the check after an update. It is sent
+    /// only once the model has loaded (`/health` said 200), so it holds the server's one
+    /// slot only this long. No answer by then: "still preparing" if the server showed
+    /// signs of work (a `/health` answer, output) in that time, else stuck.
     pub check_timeout: Duration,
-    /// How long the check after an update may take while the server shows signs of
-    /// work (a first answer after an update can be slow). After that the new version
-    /// is kept and "still preparing" is shown; it is checked again at the next start.
-    pub first_check_limit: Duration,
     /// Called on the supervisor thread at the points in [`Hook`]. Only tests set it, to
     /// hold a moment open or to make the thread fail there.
     #[doc(hidden)]
@@ -136,7 +134,6 @@ impl SupervisorConfig {
             request_timeout: Duration::from_secs(120),
             grace: Duration::from_secs(3),
             check_timeout: Duration::from_secs(30),
-            first_check_limit: Duration::from_secs(5 * 60),
             test_hook: None,
         }
     }
@@ -856,13 +853,6 @@ enum CheckAnswer {
     Failed(String),
 }
 
-/// How long the request of the check after an update may take: clearly longer than
-/// `first_check_limit`, so the check's own clock (signs of work, then "still
-/// preparing") decides, not the HTTP client giving up first.
-fn check_request_timeout(cfg: &SupervisorConfig) -> Duration {
-    cfg.first_check_limit.saturating_mul(4)
-}
-
 /// The check's request, which the supervisor thread can end: llama-server then drops
 /// the task, so its one slot (`--parallel 1`) is free for the user's requests.
 #[derive(Default)]
@@ -1364,7 +1354,7 @@ impl Worker {
         let port = r.port;
         let key = r.key.expose().to_string();
         let model = r.role.alias().to_string();
-        let timeout = check_request_timeout(self.cfg());
+        let timeout = self.cfg().check_timeout;
         // On its own thread, so closing the app or "unload now" does not wait for it.
         let conn = Arc::new(CheckConn::default());
         let (tx, rx) = mpsc::channel();
@@ -1434,10 +1424,9 @@ impl Worker {
         false
     }
 
-    /// Waits for the answer to the check after an update. While none came, the server
-    /// counts as loading as long as it shows signs of work (it runs and answers `/health`,
-    /// or writes output); after `check_timeout` without any it counts as stuck, and after
-    /// `first_check_limit` it is "still preparing". `None` when cancelled.
+    /// Waits at most `check_timeout` for the answer to the check after an update. With no
+    /// answer by then the server is "still preparing" if it showed signs of work in that
+    /// time (it answered `/health`, or wrote output), else stuck. `None` when cancelled.
     fn wait_for_check(
         &mut self,
         rx: &mpsc::Receiver<CheckAnswer>,
@@ -1488,14 +1477,15 @@ impl Worker {
                 });
                 health_answer = Some(h);
             }
-            if last_sign.elapsed() >= self.cfg().check_timeout {
-                return Some(Err(CheckFail::Failed(format!(
-                    "no answer and no sign of work for {} s",
-                    self.cfg().check_timeout.as_secs_f32()
-                ))));
-            }
-            if started.elapsed() >= self.cfg().first_check_limit {
-                return Some(Err(CheckFail::StillPreparing));
+            if started.elapsed() >= self.cfg().check_timeout {
+                let working = last_sign.elapsed() < self.cfg().check_timeout;
+                return Some(judge_answer(
+                    CheckAnswer::TimedOut(format!(
+                        "no answer within {} s",
+                        self.cfg().check_timeout.as_secs_f32()
+                    )),
+                    working,
+                ));
             }
         }
     }
@@ -1890,12 +1880,6 @@ pub fn shutdown_all() {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn the_check_request_outlasts_the_first_check_limit() {
-        let cfg = SupervisorConfig::new(crate::llm::store::Layout::new("/x".into()));
-        assert!(check_request_timeout(&cfg) >= cfg.first_check_limit * 4);
-    }
-
     #[test]
     fn a_check_reply_counts_only_with_status_200_and_a_message() {
         let ok = r#"{"choices":[{"message":{"role":"assistant","content":"OK"}}]}"#;
