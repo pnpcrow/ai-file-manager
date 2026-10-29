@@ -1447,7 +1447,9 @@ fn passed_checks(layout: &Layout) -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
-/// Only the holder of the runtime lock (the supervisor thread) writes this file.
+/// Only the holder of the runtime lock (the supervisor thread) writes this file. The
+/// new content is on disk before it replaces the old; on failure no temporary file is
+/// left behind.
 fn record_check(layout: &Layout, feature: Feature, print: &str) -> std::io::Result<()> {
     let mut all = passed_checks(layout);
     all.insert(feature.id().to_string(), print.to_string());
@@ -1456,6 +1458,8 @@ fn record_check(layout: &Layout, feature: Feature, print: &str) -> std::io::Resu
     fs::create_dir_all(dir)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(serde_json::to_string_pretty(&all)?.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    // A failed persist hands the temporary file back; dropping it deletes it.
     tmp.persist(&path).map_err(|e| e.error)?;
     Ok(())
 }
@@ -1579,5 +1583,33 @@ mod tests {
         // A new runtime with the same model files is checked again.
         assert_ne!(base, fingerprint(&set("llama-b2", &["a", "b"])));
         assert_ne!(base, fingerprint(&set("llama-b1", &["a", "c"])));
+    }
+
+    #[test]
+    fn a_recorded_check_is_kept_and_a_failed_write_leaves_no_temporary_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = Layout::new(tmp.path().join("data"));
+        record_check(&layout, Feature::Script, "r|a").unwrap();
+        record_check(&layout, Feature::Vision, "r|b").unwrap();
+        let all = passed_checks(&layout);
+        assert_eq!(
+            all.get(Feature::Script.id()).map(String::as_str),
+            Some("r|a")
+        );
+        assert_eq!(
+            all.get(Feature::Vision.id()).map(String::as_str),
+            Some("r|b")
+        );
+        // The target cannot be replaced (it is a folder): an error, and nothing left.
+        let path = layout.update_checks_file();
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("keep"), b"").unwrap();
+        assert!(record_check(&layout, Feature::Script, "r|c").is_err());
+        let names: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [path.file_name().unwrap()]);
     }
 }
