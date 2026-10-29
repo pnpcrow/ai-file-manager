@@ -1128,8 +1128,9 @@ fn a_slow_first_answer_after_an_update_is_still_preparing() {
     );
 }
 
-/// Closing the app during the check does not wait for the check to end, and an
-/// unfinished check is not recorded as passed.
+/// "Unload all now" during the check does not wait for the check to end, the request
+/// waiting for it ends as unloaded, closing then is quick, and an unfinished check is
+/// not recorded as passed.
 #[test]
 fn closing_during_a_check_does_not_wait_for_it() {
     let _one = serial();
@@ -1150,12 +1151,14 @@ fn closing_during_a_check_does_not_wait_for_it() {
     assert!(sup.stop_all_and_wait(Duration::from_secs(4)));
     assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
     assert!(gone(pid));
-    // The request was not told the app closed; it closes now.
-    assert!(!asker.is_finished());
+    // The user unloaded: the request is not told the app closed.
+    assert_eq!(
+        asker.join().unwrap(),
+        Err(RuntimeError::Unloaded(Role::Script))
+    );
     let t = Instant::now();
     sup.shutdown();
     assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
-    assert_eq!(asker.join().unwrap(), Err(RuntimeError::ShutDown));
     assert!(!w.layout.update_checks_file().exists());
     assert_eq!(current_sha(&w.layout), sha(b"lfm3-new"));
 }
@@ -1865,27 +1868,58 @@ fn a_request_waiting_for_a_start_given_up_for_a_pause_is_served_after_it() {
     sup.shutdown();
 }
 
-/// "Unload now" during a start gives the start up, but the request waiting for it is
-/// not told the app is closing: it gets a server started again after the stop.
+/// "Unload all now" during a start gives it up, and the request waiting for it ends
+/// with `Unloaded` instead of starting the server again; the next request does.
 #[test]
-fn unload_now_during_a_start_does_not_fail_the_request() {
+fn unload_now_during_a_start_ends_the_waiting_request() {
     let _one = serial();
     let w = world(&[Feature::Script]);
     let seen = Arc::new(Launches::default());
     let sup = Arc::new(RuntimeSupervisor::new(config(
         &w.layout,
-        &["slow:3000", "ok"],
+        &["hang", "ok"],
+        &seen,
+    )));
+    let s = sup.clone();
+    let asker = std::thread::spawn(move || s.endpoint(Role::Script).map(|_| ()));
+    assert!(eventually(5, || sup.status().pid.is_some()));
+    let first = pid_of(&sup);
+    let t = Instant::now();
+    sup.stop_all();
+    assert_eq!(
+        asker.join().unwrap(),
+        Err(RuntimeError::Unloaded(Role::Script))
+    );
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    assert!(gone(first));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(seen.count(), 1, "not started again");
+    assert_eq!(sup.status().last_error, None, "not shown as a fault");
+    let ep = sup.endpoint(Role::Script).unwrap();
+    assert!(ask(&ep).unwrap().starts_with("OK from script"));
+    assert_eq!(seen.count(), 2);
+    drop(ep);
+    sup.shutdown();
+}
+
+/// A stop after an install gives a start under way up too, but the request waiting
+/// for it gets a server started again on the new files.
+#[test]
+fn a_reload_after_an_install_during_a_start_serves_the_request() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = Arc::new(RuntimeSupervisor::new(config(
+        &w.layout,
+        &["hang", "ok"],
         &seen,
     )));
     let s = sup.clone();
     let asker = std::thread::spawn(move || s.endpoint(Role::Script).map(|ep| ask(&ep)));
-    assert!(eventually(5, || sup.status().state
-        == RuntimeState::Starting(Role::Script)));
+    assert!(eventually(5, || sup.status().pid.is_some()));
     let first = pid_of(&sup);
-    let t = Instant::now();
-    sup.stop_all();
+    sup.reload_on_next_use();
     let answer = asker.join().unwrap().expect("not failed").unwrap();
-    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
     assert!(gone(first));
     assert_eq!(seen.count(), 2);
     assert!(answer.starts_with("OK from script"), "{answer}");

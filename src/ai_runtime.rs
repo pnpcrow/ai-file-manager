@@ -655,7 +655,7 @@ impl ModelInstallerHub {
                 .as_ref()
                 .and_then(|l| supervisor::existing(&l.root))
             {
-                s.stop_all();
+                s.reload_on_next_use();
             }
         }
         let label = feature.label(is_ko);
@@ -962,9 +962,9 @@ impl ModelInstallerHub {
                                 "⏏ Unload all now"
                             })
                             .on_hover_text(if is_ko {
-                                "실행 중인 모델을 메모리에서 내립니다. 처리 중인 요청은 실패합니다. 다음에 쓸 때 다시 올립니다."
+                                "실행 중이거나 올리는 중인 모델을 메모리에서 내립니다. 처리 중인 요청과 모델을 기다리던 요청은 실패합니다. 다음에 쓸 때 다시 올립니다."
                             } else {
-                                "Unloads the running model from memory. Running requests fail. It is loaded again when next used."
+                                "Unloads the running or loading model from memory. Running requests, and those waiting for the model, fail. It is loaded again when next used."
                             })
                             .clicked()
                     {

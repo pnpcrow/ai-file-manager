@@ -173,6 +173,9 @@ pub enum RuntimeError {
     Timeout(Role),
     /// The app is closing.
     ShutDown,
+    /// The user pressed "Unload all now" while the server for this request was being
+    /// started (or checked).
+    Unloaded(Role),
     /// The supervisor thread stopped after an internal error; "retry" starts it again.
     Internal(String),
 }
@@ -247,6 +250,13 @@ impl RuntimeError {
                     "앱을 닫는 중입니다.".to_string()
                 } else {
                     "The app is closing.".to_string()
+                }
+            }
+            RuntimeError::Unloaded(r) => {
+                if is_ko {
+                    format!("\"지금 모두 내리기\"로 로컬 {} 모델을 올리던 중에 내려, 이 요청을 끝냈습니다. 다음에 쓸 때 다시 올립니다.", r.label(true))
+                } else {
+                    format!("The local {} model was unloaded (\"Unload all now\") while it was loading, so this request was ended. It is loaded again when next used.", r.label(false))
                 }
             }
             RuntimeError::Internal(why) => {
@@ -373,6 +383,8 @@ struct Inner {
     stop_asked: u64,
     stop_seen: u64,
     stop_done: u64,
+    /// The number of the last stop the user asked for ("unload all now").
+    unload_asked: u64,
     /// Stops whose pause gave up waiting: the supervisor thread skips them if it has
     /// not begun them yet (one already begun runs to its end).
     stop_withdrawn: BTreeSet<u64>,
@@ -457,6 +469,7 @@ impl RuntimeSupervisor {
                 stop_asked: 0,
                 stop_seen: 0,
                 stop_done: 0,
+                unload_asked: 0,
                 stop_withdrawn: BTreeSet::new(),
                 paused: 0,
                 closing: false,
@@ -548,17 +561,27 @@ impl RuntimeSupervisor {
     }
 
     /// "Unload all now": ends the server without waiting for running requests (they
-    /// fail). A start in progress gives up; a request waiting for it starts the server
-    /// again after the stop. Returns at once.
+    /// fail). A start in progress gives up, and the requests waiting for it end with
+    /// [`RuntimeError::Unloaded`]. Returns at once.
     pub fn stop_all(&self) {
-        self.ask_stop();
+        self.ask_stop(true);
+    }
+
+    /// Ends the server so that the next use starts it on new files (after an install).
+    /// A start in progress gives up, and the requests waiting for it start the server
+    /// again after the stop. Returns at once.
+    pub fn reload_on_next_use(&self) {
+        self.ask_stop(false);
     }
 
     /// Asks for a stop and returns its number. A start in progress gives up instead of
-    /// being waited for (see [`Shared::cancelled`]).
-    fn ask_stop(&self) -> u64 {
+    /// being waited for (see [`Shared::cancelled`]). `unload`: the user asked for it.
+    fn ask_stop(&self, unload: bool) -> u64 {
         let mut g = self.shared.lock();
         g.stop_asked += 1;
+        if unload {
+            g.unload_asked = g.stop_asked;
+        }
         // Sent under the lock, so the stops are queued in the order of their numbers.
         self.shared.send(Cmd::StopAll(g.stop_asked));
         g.stop_asked
@@ -595,7 +618,7 @@ impl RuntimeSupervisor {
     /// it is done. Returns whether it did. A server may be started again right after;
     /// use [`Self::pause`] to keep it off.
     pub fn stop_all_and_wait(&self, timeout: Duration) -> bool {
-        let seq = self.ask_stop();
+        let seq = self.ask_stop(true);
         self.wait_stopped(seq, timeout, false)
     }
 
@@ -612,7 +635,7 @@ impl RuntimeSupervisor {
     pub fn pause(self: &Arc<Self>, timeout: Duration) -> Result<PauseGuard, String> {
         self.shared.lock().paused += 1;
         let guard = PauseGuard { sup: self.clone() };
-        let seq = self.ask_stop();
+        let seq = self.ask_stop(false);
         if self.wait_stopped(seq, timeout, true) {
             return Ok(guard);
         }
@@ -1121,10 +1144,18 @@ impl Worker {
         self.lock = None;
     }
 
-    /// Records the end of a start attempt given up for a stop, without an error: the
-    /// requests waiting for it ask again, after the stop (which is ahead of them in the
+    /// Records the end of a start attempt given up for a stop. When the user unloads,
+    /// the requests waiting for it end with [`RuntimeError::Unloaded`]. Otherwise there
+    /// is no error: they ask again, after the stop (which is ahead of them in the
     /// queue), when a pause ends, or hear that the app closed.
-    fn finish_cancelled(&mut self) {
+    fn finish_cancelled(&mut self, role: Role) {
+        let unloaded = {
+            let g = self.shared.lock();
+            g.unload_asked > g.stop_seen && !g.closing
+        };
+        if unloaded {
+            return self.finish(role, Err(RuntimeError::Unloaded(role)));
+        }
         self.shared.lock().attempts += 1;
         self.shared.cv.notify_all();
     }
@@ -1136,12 +1167,16 @@ impl Worker {
         match result {
             Ok(()) => g.last_error = None,
             Err(e) => {
+                let shown = !matches!(e, RuntimeError::Unloaded(_));
                 let n = g.attempts;
                 if g.results.len() == 16 {
                     g.results.pop_front();
                 }
                 g.results.push_back((n, role, e.clone()));
-                g.last_error = Some(e);
+                // Not a fault to show: the user asked for it.
+                if shown {
+                    g.last_error = Some(e);
+                }
                 if g.state == RuntimeState::Starting(role) {
                     g.state = RuntimeState::Stopped;
                 }
@@ -1227,7 +1262,7 @@ impl Worker {
                 Err(StartFail::PortTaken(why)) => last = why,
                 Err(StartFail::Cancelled) => {
                     self.release();
-                    return self.finish_cancelled();
+                    return self.finish_cancelled(role);
                 }
                 Err(StartFail::Other(why)) => {
                     last = why;
@@ -1306,7 +1341,7 @@ impl Worker {
                 ));
                 self.stop_running();
                 self.release();
-                self.finish_cancelled();
+                self.finish_cancelled(launch.role);
                 return false;
             }
             Some(Ok(_)) => {
