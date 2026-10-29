@@ -181,6 +181,12 @@ pub fn write_records(
 /// Ends the servers a previous holder of the runtime lock recorded and left running,
 /// then clears the record. A pid is ended only if its program and start time are still
 /// the recorded ones, so a reused pid is never touched. Returns the pids ended.
+///
+/// A record without a start time (written before start times were recorded) cannot
+/// tell its server from a later process with the same pid. Where the system reports
+/// start times (Linux, Windows) it is therefore never ended, only cleared; there the
+/// server ended with the app anyway (parent-death signal, job object). On macOS no
+/// start times exist, so the program alone decides, as for every record there.
 pub fn clean_stale(layout: &Layout, held: &RuntimeLock) -> Vec<u32> {
     let mut ended = Vec::new();
     for rec in read_records(layout) {
@@ -207,8 +213,7 @@ fn end_if_recorded(rec: &PidRecord) -> bool {
     // SAFETY: pidfd_open(2) takes a pid and flags and returns a new descriptor or -1.
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
     if fd < 0 {
-        if io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS) {
-            // Kernels before 5.3: check, then a plain kill.
+        if pidfd_unavailable(io::Error::last_os_error().raw_os_error()) {
             return is_recorded(rec.pid, rec) && kill(rec.pid);
         }
         return false;
@@ -231,6 +236,14 @@ fn end_if_recorded(rec: &PidRecord) -> bool {
         )
     };
     sent == 0
+}
+
+/// Whether pidfd_open failed because pidfds cannot be used here, rather than because of
+/// the pid: ENOSYS on kernels before 5.3, EPERM where a seccomp filter (some container
+/// runtimes) blocks the call. Then the check is followed by a plain kill.
+#[cfg(target_os = "linux")]
+fn pidfd_unavailable(errno: Option<i32>) -> bool {
+    matches!(errno, Some(libc::ENOSYS) | Some(libc::EPERM))
 }
 
 #[cfg(windows)]
@@ -497,5 +510,20 @@ mod win {
         };
         // SAFETY: `p` is open with PROCESS_TERMINATE.
         ours(exe, start) && unsafe { TerminateProcess(p.0, 1) } != 0
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocked_or_missing_pidfds_fall_back_to_a_checked_kill() {
+        assert!(pidfd_unavailable(Some(libc::ENOSYS)));
+        assert!(pidfd_unavailable(Some(libc::EPERM)));
+        // The pid is gone, or the call was wrong: nothing to end.
+        assert!(!pidfd_unavailable(Some(libc::ESRCH)));
+        assert!(!pidfd_unavailable(Some(libc::EINVAL)));
+        assert!(!pidfd_unavailable(None));
     }
 }

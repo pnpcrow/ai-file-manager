@@ -1269,6 +1269,47 @@ fn servers_left_by_a_crashed_run_are_ended() {
     }
 }
 
+/// A record from before start times were recorded is only cleared where the system
+/// reports start times: the pid might have been reused by now.
+#[test]
+fn a_record_without_a_start_time_is_cleared_but_not_ended() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let me = std::env::current_exe().unwrap();
+    let mut left = KillOnDrop(
+        Command::new(&me)
+            .args(["fake_server", "--exact", "--nocapture", "--test-threads=1"])
+            .env(
+                fake::ARGS_ENV,
+                serde_json::to_string(&["--port", "0", "--alias", "script"]).unwrap(),
+            )
+            .env(fake::MODE_ENV, "ok")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut old = serde_json::to_value(PidRecord::new(left.id(), &me)).unwrap();
+    old.as_object_mut().unwrap().remove("start_id");
+    fs::create_dir_all(w.layout.runtime_pids_file().parent().unwrap()).unwrap();
+    fs::write(
+        w.layout.runtime_pids_file(),
+        serde_json::to_vec(&[old]).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(child::read_records(&w.layout)[0].start_id, None);
+    let lock = RuntimeLock::try_acquire(&w.layout).unwrap();
+    let ended = child::clean_stale(&w.layout, &lock);
+    if cfg!(any(target_os = "linux", windows)) {
+        assert!(ended.is_empty());
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(left.try_wait().unwrap().is_none(), "not ended");
+    } else {
+        assert_eq!(ended, [left.id()]);
+    }
+    assert!(child::read_records(&w.layout).is_empty());
+}
+
 /// A recorded pid that now runs the same program but was started at another time (the
 /// pid was reused) is not ended, and the record is cleared either way.
 #[test]
