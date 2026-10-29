@@ -81,8 +81,13 @@ pub struct SupervisorConfig {
     pub request_timeout: Duration,
     /// Time between `SIGTERM` and `SIGKILL` on Unix.
     pub grace: Duration,
-    /// Limit for the one chat request that checks a feature after an update.
+    /// The check after an update gives up as "stuck" when, for this long, it got no
+    /// answer and the server showed no sign of work (no `/health` answer, no output).
     pub check_timeout: Duration,
+    /// How long the check after an update may take while the server shows signs of
+    /// work (a first answer after an update can be slow). After that the new version
+    /// is kept and "still preparing" is shown; it is checked again at the next start.
+    pub first_check_limit: Duration,
     /// Called on the supervisor thread at the points in [`Hook`]. Only tests set it, to
     /// hold a moment open or to make the thread fail there.
     #[doc(hidden)]
@@ -132,6 +137,7 @@ impl SupervisorConfig {
             request_timeout: Duration::from_secs(120),
             grace: Duration::from_secs(3),
             check_timeout: Duration::from_secs(30),
+            first_check_limit: Duration::from_secs(5 * 60),
             test_hook: None,
         }
     }
@@ -262,6 +268,9 @@ pub enum Notice {
     UpdateRolledBack(Feature),
     /// The check after an update failed and going back failed too.
     UpdateCheckFailed(Feature, String),
+    /// The updated version has not answered its check yet but is working; it is used
+    /// and checked again at its next start.
+    UpdateStillPreparing(Feature),
 }
 
 impl Notice {
@@ -275,6 +284,16 @@ impl Notice {
                     )
                 } else {
                     format!("⚠ {} failed its check after the update; the previous version is used again.", f.label(false))
+                }
+            }
+            Notice::UpdateStillPreparing(f) => {
+                if is_ko {
+                    format!(
+                        "⏳ 업데이트한 {}이(가) 아직 준비 중입니다(첫 답이 늦습니다). 새 판을 그대로 쓰고, 다음에 켤 때 다시 확인합니다.",
+                        f.label(true)
+                    )
+                } else {
+                    format!("⏳ The updated {} is still preparing (its first answer is slow). The new version is used and checked again at its next start.", f.label(false))
                 }
             }
             Notice::UpdateCheckFailed(f, why) => {
@@ -757,6 +776,12 @@ struct Running {
     health_fails: u32,
 }
 
+enum CheckFail {
+    /// No answer yet, but the server is working.
+    StillPreparing,
+    Failed(String),
+}
+
 enum StartFail {
     /// Another program had the port, or answered on it; try a new port.
     PortTaken(String),
@@ -1095,8 +1120,9 @@ impl Worker {
         };
         self.shared
             .log(&format!("[app] checking {} after the update", feature.id()));
+        let port = r.port;
         let mut cfg = self.cfg().clone();
-        cfg.request_timeout = cfg.check_timeout;
+        cfg.request_timeout = cfg.first_check_limit;
         let client =
             OpenAiCompatClient::new(target(r.role, r.port, r.key.clone(), r.caps.clone(), &cfg));
         let probe = ChatRequest {
@@ -1110,18 +1136,7 @@ impl Worker {
         std::thread::spawn(move || {
             let _ = tx.send(client.chat(&probe).map_err(|e| e.to_string()));
         });
-        let answer = loop {
-            if self.shared.cancel.load(Ordering::SeqCst) {
-                break None;
-            }
-            match rx.recv_timeout(self.cfg().poll) {
-                Ok(a) => break Some(a),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    break Some(Err("the check ended without an answer".into()))
-                }
-            }
-        };
+        let answer = self.wait_for_check(&rx, port);
         let why = match answer {
             None => {
                 self.shared.log(&format!(
@@ -1142,7 +1157,16 @@ impl Worker {
                 }
                 return true;
             }
-            Some(Err(why)) => why,
+            Some(Err(CheckFail::StillPreparing)) => {
+                // Working, just slow: keep it, and check again at the next start.
+                self.shared.log(&format!(
+                    "[app] {} has not answered its check yet but is working; keeping it",
+                    feature.id()
+                ));
+                self.shared.lock().notice = Some(Notice::UpdateStillPreparing(feature));
+                return true;
+            }
+            Some(Err(CheckFail::Failed(why))) => why,
         };
         self.shared.log(&format!(
             "[app] {} failed its check after the update: {}",
@@ -1169,6 +1193,70 @@ impl Worker {
         }
         self.finish(launch.role, Err(RuntimeError::Failed(launch.role, failed)));
         false
+    }
+
+    /// Waits for the answer to the check after an update. While none came, the server
+    /// counts as loading as long as it shows signs of work (it runs and answers `/health`,
+    /// or writes output); after `check_timeout` without any it counts as stuck, and after
+    /// `first_check_limit` it is "still preparing". `None` when cancelled.
+    fn wait_for_check(
+        &mut self,
+        rx: &mpsc::Receiver<Result<String, String>>,
+        port: u16,
+    ) -> Option<Result<(), CheckFail>> {
+        let started = Instant::now();
+        let mut last_sign = Instant::now();
+        let mut log_seen = self.shared.lock().log_seq;
+        let mut asked_health = Instant::now();
+        // A health request runs on its own thread, so a stuck server cannot hold this up.
+        let mut health_answer: Option<mpsc::Receiver<bool>> = None;
+        loop {
+            if self.shared.cancel.load(Ordering::SeqCst) {
+                return None;
+            }
+            match rx.recv_timeout(self.cfg().poll) {
+                Ok(Ok(_)) => return Some(Ok(())),
+                Ok(Err(why)) => return Some(Err(CheckFail::Failed(why))),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Some(Err(CheckFail::Failed(
+                        "the check ended without an answer".into(),
+                    )))
+                }
+            }
+            let seq = self.shared.lock().log_seq;
+            if seq != log_seen {
+                log_seen = seq;
+                last_sign = Instant::now();
+            }
+            if let Some(h) = &health_answer {
+                match h.try_recv() {
+                    Ok(true) => {
+                        last_sign = Instant::now();
+                        health_answer = None;
+                    }
+                    Ok(false) | Err(mpsc::TryRecvError::Disconnected) => health_answer = None,
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            if health_answer.is_none() && asked_health.elapsed() >= self.cfg().health_every {
+                asked_health = Instant::now();
+                let (tx, h) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(health(port).is_some());
+                });
+                health_answer = Some(h);
+            }
+            if last_sign.elapsed() >= self.cfg().check_timeout {
+                return Some(Err(CheckFail::Failed(format!(
+                    "no answer and no sign of work for {} s",
+                    self.cfg().check_timeout.as_secs_f32()
+                ))));
+            }
+            if started.elapsed() >= self.cfg().first_check_limit {
+                return Some(Err(CheckFail::StillPreparing));
+            }
+        }
     }
 
     fn open_log(&self) {

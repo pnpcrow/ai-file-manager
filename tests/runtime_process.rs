@@ -1059,20 +1059,63 @@ fn a_failed_check_that_cannot_roll_back_leaves_the_role_failed() {
     assert_eq!(current_sha(&w.layout), sha(b"lfm3"));
 }
 
+/// A check that gets no answer while the server shows no sign of work (no `/health`
+/// answer, no output) is stuck: the update is rolled back.
 #[test]
-fn a_check_that_does_not_answer_in_time_rolls_back() {
+fn a_stuck_check_rolls_back() {
     let _one = serial();
     let w = updated_world();
     let seen = Arc::new(Launches::default());
-    let mut cfg = config(&w.layout, &["slowchat:5000", "ok"], &seen);
-    cfg.check_timeout = Duration::from_millis(300);
+    let mut cfg = config(&w.layout, &["freeze", "ok"], &seen);
+    cfg.check_timeout = Duration::from_millis(500);
     let sup = RuntimeSupervisor::new(cfg);
     let t = Instant::now();
     let ep = sup.endpoint(Role::Script).unwrap();
     assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
     assert!(ask(&ep).is_ok());
     assert_eq!(seen.count(), 2);
+    assert_eq!(
+        sup.take_notice(),
+        Some(Notice::UpdateRolledBack(Feature::Script))
+    );
     assert_eq!(current_sha(&w.layout), sha(b"lfm3"));
+}
+
+/// A check that gets no answer while the server is working (it answers `/health`) is
+/// not stuck: past `first_check_limit` the new version is kept as "still preparing",
+/// not rolled back, and checked again at its next start.
+#[test]
+fn a_slow_first_answer_after_an_update_is_still_preparing() {
+    let _one = serial();
+    let w = updated_world();
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["slowchat:3000"], &seen);
+    cfg.check_timeout = Duration::from_millis(300);
+    cfg.first_check_limit = Duration::from_millis(1200);
+    let sup = RuntimeSupervisor::new(cfg);
+    let t = Instant::now();
+    let ep = sup.endpoint(Role::Script).unwrap();
+    assert!(
+        (Duration::from_millis(1100)..Duration::from_millis(2900)).contains(&t.elapsed()),
+        "{:?}",
+        t.elapsed()
+    );
+    assert_eq!(
+        sup.take_notice(),
+        Some(Notice::UpdateStillPreparing(Feature::Script))
+    );
+    assert_eq!(seen.count(), 1);
+    assert_eq!(current_sha(&w.layout), sha(b"lfm3-new"));
+    assert!(!w.layout.update_checks_file().exists());
+    drop(ep);
+    assert!(sup.stop_all_and_wait(Duration::from_secs(5)));
+    let _ = sup.endpoint(Role::Script).unwrap();
+    let log = fs::read_to_string(w.layout.runtime_log()).unwrap();
+    assert_eq!(
+        log.matches("checking script after the update").count(),
+        2,
+        "{log}"
+    );
 }
 
 /// Closing the app during the check does not wait for the check to end, and an

@@ -17,13 +17,25 @@
 //! - `dieonmodels`: answers `/health`, then exits when asked for `/v1/models`.
 //! - `badchat`: chat requests fail with 500.
 //! - `slowchat:<ms>`: chat requests answer after that long.
+//! - `freeze`: works until the first chat request; from then on nothing is answered,
+//!   not even `/health` (connections are held open), and nothing is printed.
 //!
 //! With `AIFM_FAKE_HEALTH_LOG` set, every `/health` request appends a line to that
 //! file before it is answered.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+static FROZEN: AtomicBool = AtomicBool::new(false);
+
+fn hold(stream: TcpStream) {
+    std::thread::spawn(move || {
+        let _keep = stream;
+        std::thread::sleep(Duration::from_secs(3600));
+    });
+}
 
 pub const ARGS_ENV: &str = "AIFM_FAKE_ARGS";
 pub const MODE_ENV: &str = "AIFM_FAKE_MODE";
@@ -90,6 +102,10 @@ pub fn fake_server_main() {
             continue;
         };
         let (mode, key, alias) = (mode.clone(), key.clone(), alias.clone());
+        if FROZEN.load(Ordering::SeqCst) {
+            hold(stream);
+            continue;
+        }
         let ready = started.elapsed() >= load;
         if let Some(ms) = mode.strip_prefix("mute:") {
             if started.elapsed() >= load + Duration::from_millis(ms.parse().unwrap()) {
@@ -163,6 +179,11 @@ fn handle(stream: TcpStream, mode: &str, key: &str, alias: &str, ready: bool) {
                 200,
                 format!(r#"{{"object":"list","data":[{{"id":"{}"}}]}}"#, id),
             )
+        }
+        ("POST", "/v1/chat/completions") if mode == "freeze" => {
+            FROZEN.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_secs(3600));
+            return;
         }
         ("POST", "/v1/chat/completions") if mode == "badchat" => {
             (500, r#"{"error":{"message":"broken"}}"#.to_string())
