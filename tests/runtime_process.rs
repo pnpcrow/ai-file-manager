@@ -2000,8 +2000,8 @@ fn closing_during_a_start_tells_the_request() {
     let sup = Arc::new(RuntimeSupervisor::new(config(&w.layout, &["hang"], &seen)));
     let s = sup.clone();
     let asker = std::thread::spawn(move || s.endpoint(Role::Script).map(|_| ()));
-    assert!(eventually(5, || sup.status().state
-        == RuntimeState::Starting(Role::Script)));
+    // The state says starting before the server is spawned: wait for its pid.
+    assert!(eventually(5, || sup.status().pid.is_some()));
     let pid = pid_of(&sup);
     let t = Instant::now();
     sup.shutdown();
