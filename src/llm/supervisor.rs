@@ -73,7 +73,8 @@ pub struct SupervisorConfig {
     pub health_every: Duration,
     /// Waits before each restart after a crash; the last repeats.
     pub restart_backoff: Vec<Duration>,
-    /// Failures counted within this window...
+    /// Failures counted within this window (for failed starts at least `max_failures` ×
+    /// (`load_timeout` + `grace` + the last backoff), so hung loads add up too)...
     pub failure_window: Duration,
     /// ...that make a role [`RuntimeState::Failed`].
     pub max_failures: usize,
@@ -1260,9 +1261,9 @@ impl Worker {
         self.shared.cv.notify_all();
     }
 
-    /// Counts a failure of `role`; returns whether it now counts as failed for good.
-    fn count_failure(&mut self, role: Role, why: &str) -> bool {
-        let window = self.cfg().failure_window;
+    /// Counts a failure of `role` within the last `window`; returns whether it now counts
+    /// as failed for good.
+    fn count_failure(&mut self, role: Role, why: &str, window: Duration) -> bool {
         let max = self.cfg().max_failures;
         let list = self.failures.entry(role).or_default();
         list.retain(|t| t.elapsed() < window);
@@ -1345,7 +1346,16 @@ impl Worker {
             }
         }
         self.release();
-        if self.count_failure(role, &last) {
+        // A start that hangs fails only after load_timeout (and the stop after it), so
+        // `max_failures` of them take that long: the window must cover them, or a stuck
+        // load would never become Failed.
+        let cfg = self.cfg();
+        let one =
+            cfg.load_timeout + cfg.grace + cfg.restart_backoff.last().copied().unwrap_or_default();
+        let window = cfg
+            .failure_window
+            .max(one.saturating_mul(cfg.max_failures as u32));
+        if self.count_failure(role, &last, window) {
             return self.finish(role, Err(RuntimeError::Failed(role, last)));
         }
         self.finish(role, Err(RuntimeError::Start(role, last)))
@@ -1727,7 +1737,7 @@ impl Worker {
         };
         self.shared.log(&format!("[app] {}", why));
         self.stop_running();
-        let gave_up = self.count_failure(role, &why);
+        let gave_up = self.count_failure(role, &why, self.cfg().failure_window);
         let mut g = self.shared.lock();
         if gave_up {
             g.last_error = Some(RuntimeError::Failed(role, why));

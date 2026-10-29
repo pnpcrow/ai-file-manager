@@ -641,6 +641,32 @@ fn a_server_dying_before_the_alias_check_is_a_failed_start() {
     assert_eq!(seen.count(), 1, "not retried on another port");
 }
 
+/// Loads that hang until `load_timeout` still add up to Failed, even when each takes
+/// longer than `failure_window`: the window stretches to `max_failures` loads.
+#[test]
+fn hung_loads_longer_than_the_failure_window_still_fail_for_good() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["hang"], &seen);
+    cfg.load_timeout = Duration::from_millis(400);
+    cfg.failure_window = Duration::from_millis(100);
+    let sup = RuntimeSupervisor::new(cfg);
+    for _ in 0..2 {
+        match sup.endpoint(Role::Script) {
+            Err(RuntimeError::Start(_, why)) => assert!(why.contains("did not load"), "{why}"),
+            other => panic!("{:?}", other.err()),
+        }
+    }
+    match sup.endpoint(Role::Script) {
+        Err(RuntimeError::Failed(Role::Script, _)) => {}
+        other => panic!("{:?}", other.err()),
+    }
+    assert_eq!(sup.status().state, RuntimeState::Failed(Role::Script));
+    assert_eq!(seen.count(), 3);
+    sup.shutdown();
+}
+
 /// A chat never hangs while the model loads: `endpoint_within` says "preparing" after
 /// its short wait, the load goes on (no second launch), and once loaded the same call
 /// gets the server at once.
@@ -810,6 +836,9 @@ fn old_failures_do_not_count() {
     let mut cfg = config(&w.layout, &["exit"], &seen);
     cfg.failure_window = Duration::from_millis(400);
     cfg.max_failures = 2;
+    // Failed starts count over at least 2 × (load_timeout + grace + backoff) = 600 ms.
+    cfg.load_timeout = Duration::from_millis(100);
+    cfg.grace = Duration::from_millis(100);
     let sup = RuntimeSupervisor::new(cfg);
     assert!(matches!(
         sup.endpoint(Role::Script),
