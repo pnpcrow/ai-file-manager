@@ -3200,19 +3200,30 @@ fn legacy_key_prompt_stays_open(open: bool, ai: &crate::config::AiConfig) -> boo
 /// was ending. The new process becomes the main one, or hands the window to whichever
 /// launch did.
 fn relaunch_for(dir: Option<PathBuf>) {
-    let started = std::env::current_exe().and_then(|exe| {
-        let mut cmd = std::process::Command::new(exe);
-        if let Some(d) = dir {
-            cmd.arg(d);
+    let _ = relaunch(std::env::current_exe(), dir);
+}
+
+/// Starts the app at `exe` on `dir`; a failure is only logged, as the app is ending.
+fn relaunch(exe: std::io::Result<PathBuf>, dir: Option<PathBuf>) -> Option<std::process::Child> {
+    match exe.and_then(|exe| relaunch_command(exe, dir).spawn()) {
+        Ok(child) => Some(child),
+        Err(e) => {
+            eprintln!(
+                "Cannot start the app again for a window asked for at the end: {}",
+                e
+            );
+            None
         }
-        cmd.spawn()
-    });
-    if let Err(e) = started {
-        eprintln!(
-            "Cannot start the app again for a window asked for at the end: {}",
-            e
-        );
     }
+}
+
+/// The app at `exe`, opening a window on `dir` (or its usual folder).
+fn relaunch_command(exe: PathBuf, dir: Option<PathBuf>) -> std::process::Command {
+    let mut cmd = std::process::Command::new(exe);
+    if let Some(d) = dir {
+        cmd.arg(d);
+    }
+    cmd
 }
 
 #[cfg(test)]
@@ -3223,6 +3234,33 @@ mod instance_tests {
     use crate::llm::store::Layout;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
+
+    /// A window asked for at the end is opened by the app started again on its folder.
+    #[test]
+    fn the_app_is_started_again_on_the_folder_asked_for() {
+        let exe = PathBuf::from("/opt/app/ai-file-manager");
+        let dir = PathBuf::from("/data/photos");
+        let cmd = super::relaunch_command(exe.clone(), Some(dir.clone()));
+        assert_eq!(cmd.get_program(), exe.as_os_str());
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), [dir.as_os_str()]);
+        let cmd = super::relaunch_command(exe, None);
+        assert_eq!(cmd.get_args().count(), 0);
+    }
+
+    /// The command really starts: `sh` stands in for the app and runs the "folder",
+    /// a script that leaves a mark.
+    #[cfg(unix)]
+    #[test]
+    fn the_app_started_again_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mark = tmp.path().join("mark");
+        let script = tmp.path().join("script");
+        std::fs::write(&script, format!("echo started > '{}'\n", mark.display())).unwrap();
+        let mut child = super::relaunch(Ok(PathBuf::from("/bin/sh")), Some(script)).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(super::relaunch(Ok(tmp.path().join("missing")), None).is_none());
+        assert_eq!(std::fs::read_to_string(&mark).unwrap(), "started\n");
+    }
 
     /// The app with the single-instance lock of a fresh data folder, and a request
     /// for a window on `asked` that the channel accepted but the app did not take yet.
