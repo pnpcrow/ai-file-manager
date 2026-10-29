@@ -516,7 +516,7 @@ fn a_taken_port_is_tried_again_with_another() {
     let _one = serial();
     let w = world(&[Feature::Script]);
     let seen = Arc::new(Launches::default());
-    let sup = RuntimeSupervisor::new(config(&w.layout, &["bindfail", "ok"], &seen));
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["taken", "ok"], &seen));
     let ep = sup.endpoint(Role::Script).unwrap();
     assert!(ask(&ep).is_ok());
     assert_eq!(seen.count(), 2);
@@ -525,12 +525,24 @@ fn a_taken_port_is_tried_again_with_another() {
     assert_ne!(port(&args[0]), port(&args[1]));
 }
 
+/// The bind error is the last of many lines: all output is read before deciding.
+#[test]
+fn a_bind_error_after_much_output_is_still_a_taken_port() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["taken:100", "ok"], &seen));
+    let ep = sup.endpoint(Role::Script).unwrap();
+    assert!(ask(&ep).is_ok());
+    assert_eq!(seen.count(), 2);
+}
+
 #[test]
 fn an_earlier_bind_error_does_not_make_a_later_failure_a_taken_port() {
     let _one = serial();
     let w = world(&[Feature::Script]);
     let seen = Arc::new(Launches::default());
-    let sup = RuntimeSupervisor::new(config(&w.layout, &["bindfail", "exit"], &seen));
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["taken", "exit"], &seen));
     let got = sup.endpoint(Role::Script).err();
     assert!(
         matches!(got, Some(RuntimeError::Start(Role::Script, _))),

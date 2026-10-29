@@ -52,6 +52,8 @@ pub const LOG_TAIL_LINES: usize = 50;
 const LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
 /// Tries with a new port when the first one was taken in the meantime.
 const PORT_TRIES: usize = 3;
+/// How long to wait for the output of a server that exited while starting.
+const OUTPUT_EOF_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct SupervisorConfig {
@@ -1017,9 +1019,11 @@ impl Worker {
         {
             self.shared.lock().pid = Some(child.id());
         }
-        drain(child.stdout.take(), &self.shared, &key);
-        drain(child.stderr.take(), &self.shared, &key);
-        match self.wait_ready(&mut child, launch.role, port, &key, since) {
+        let output = [
+            drain(child.stdout.take(), &self.shared, &key),
+            drain(child.stderr.take(), &self.shared, &key),
+        ];
+        match self.wait_ready(&mut child, launch.role, port, &key, since, &output) {
             Ok(()) => Ok(Running {
                 role: launch.role,
                 port,
@@ -1047,6 +1051,7 @@ impl Worker {
         port: u16,
         key: &SecretString,
         since: u64,
+        output: &[Option<JoinHandle<()>>],
     ) -> Result<(), StartFail> {
         let deadline = Instant::now() + self.cfg().load_timeout;
         let mut delay = Duration::from_millis(50);
@@ -1055,8 +1060,12 @@ impl Worker {
                 return Err(StartFail::Cancelled);
             }
             if let Ok(Some(status)) = child.try_wait() {
-                // Let the output threads catch up before reading the tail.
-                std::thread::sleep(Duration::from_millis(50));
+                // Read all it printed before looking for a bind error. The pipes end
+                // when it exits, unless something it started still holds them.
+                let until = Instant::now() + OUTPUT_EOF_WAIT;
+                while output.iter().flatten().any(|h| !h.is_finished()) && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 // Only this server's lines: an earlier one may have had a bind error.
                 let tail: Vec<String> = {
                     let g = self.shared.lock();
@@ -1190,13 +1199,16 @@ impl Worker {
 }
 
 /// Reads `pipe` line by line into the log, without the key, until it closes.
-fn drain(pipe: Option<impl Read + Send + 'static>, shared: &Arc<Shared>, key: &SecretString) {
-    let Some(pipe) = pipe else {
-        return;
-    };
+/// Copies a pipe of the server into the log until it ends; the handle tells when.
+fn drain(
+    pipe: Option<impl Read + Send + 'static>,
+    shared: &Arc<Shared>,
+    key: &SecretString,
+) -> Option<JoinHandle<()>> {
+    let pipe = pipe?;
     let shared = shared.clone();
     let key = key.clone();
-    let _ = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("llama-output".into())
         .spawn(move || {
             for line in BufReader::new(pipe).lines() {
@@ -1205,7 +1217,8 @@ fn drain(pipe: Option<impl Read + Send + 'static>, shared: &Arc<Shared>, key: &S
                 };
                 shared.log(&crate::secrets::redact(&line, &key));
             }
-        });
+        })
+        .ok()
 }
 
 /// A port nobody listens on now. Another program may take it before the server does;

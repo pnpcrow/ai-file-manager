@@ -5,7 +5,9 @@
 //! - `ok`: answers at once.
 //! - `slow:<ms>`: `/health` says 503 (loading) for that long.
 //! - `hang`: never gets ready.
-//! - `bindfail`: prints llama.cpp's bind error and exits 1.
+//! - `taken`: prints llama.cpp's bind error and exits 1. (The mode is echoed in the
+//!   output, so its name must not contain "bind".)
+//! - `taken:<n>`: the same after `n` other lines.
 //! - `exit`: prints an error and exits 1.
 //! - `die:<ms>`: works, then exits that long after getting ready.
 //! - `mute:<ms>`: works, then stops answering that long after getting ready (but
@@ -48,8 +50,14 @@ pub fn fake_server_main() {
         std::process::exit(1);
     }
     let listener = match TcpListener::bind(("127.0.0.1", port)) {
-        Ok(l) if mode != "bindfail" => l,
+        Ok(l) if !mode.starts_with("taken") => l,
         _ => {
+            let lines: usize = mode
+                .strip_prefix("taken:")
+                .map_or(0, |n| n.parse().unwrap());
+            // Short lines: many fit in the pipe, still unread when it exits.
+            let filler = ".";
+            eprint!("{}", format!("{}\n", filler).repeat(lines));
             eprintln!(
                 "couldn't bind HTTP server socket, hostname: 127.0.0.1, port: {}",
                 port
