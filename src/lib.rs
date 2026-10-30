@@ -4,6 +4,7 @@ pub mod ai_needle3;
 pub mod ai_runtime;
 pub mod ai_settings;
 pub mod app;
+pub mod classify;
 pub mod config;
 pub mod fs_engine;
 pub mod i18n;
