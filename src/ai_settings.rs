@@ -82,6 +82,7 @@ impl AiSettingsWindow {
         health: &ConnectionHealth,
         hub: &mut ModelInstallerHub,
         is_ko: bool,
+        inert: bool,
     ) {
         if !self.open {
             return;
@@ -99,6 +100,7 @@ impl AiSettingsWindow {
         })
         .open(&mut open)
         .default_width(960.0)
+        .enabled(!inert)
         .show(ctx, |ui| {
             // The footer with [Save] stays in view; the two columns scroll.
             let height = (ctx.screen_rect().height() - 200.0).max(240.0);

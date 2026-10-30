@@ -12,6 +12,9 @@
 //! the app can list is opened. Anything else (a file, a missing or unreadable folder,
 //! a URL that is not a local `file://` URL) is left out with a reason.
 //!
+//! A click on the Dock icon while the app runs comes the same way, as a "reopen"
+//! Apple Event; the app then brings a window forward, or opens one if none is open.
+//!
 //! Only the macOS part (`mac`) talks to the system; the rest is the same on every OS
 //! and is tested on Linux.
 
@@ -94,11 +97,13 @@ pub struct Batch {
     pub folders: Vec<PathBuf>,
     /// Items left out: what was asked (a path when the URL named one) and why.
     pub rejected: Vec<(String, Rejected)>,
+    /// The Dock icon was clicked while the app runs (one or more times).
+    pub reopen: bool,
 }
 
 impl Batch {
     pub fn is_empty(&self) -> bool {
-        self.folders.is_empty() && self.rejected.is_empty()
+        self.folders.is_empty() && self.rejected.is_empty() && !self.reopen
     }
 
     /// The commands for [`crate::app::AiCommanderApp`]'s handler, the same a second
@@ -140,6 +145,8 @@ pub struct OpenQueue {
     started_on: Option<String>,
     /// When the app first took the queue.
     first_taken: Option<Instant>,
+    /// A "reopen" came since the app last took the queue.
+    reopen: bool,
 }
 
 impl OpenQueue {
@@ -151,6 +158,14 @@ impl OpenQueue {
             if let Some(wake) = &self.waker {
                 wake();
             }
+        }
+    }
+
+    /// Notes a click on the Dock icon for the app and wakes it, if it is there yet.
+    pub fn ask_reopen(&mut self) {
+        self.reopen = true;
+        if let Some(wake) = &self.waker {
+            wake();
         }
     }
 
@@ -172,7 +187,10 @@ impl OpenQueue {
         if now.duration_since(first) <= LAUNCH_BURST {
             seen.extend(self.started_on.clone());
         }
-        let mut batch = Batch::default();
+        let mut batch = Batch {
+            reopen: std::mem::take(&mut self.reopen),
+            ..Batch::default()
+        };
         for url in std::mem::take(&mut self.pending) {
             match path_from_url(&url) {
                 Err(why) => batch.rejected.push((url, why)),
@@ -205,6 +223,11 @@ pub fn deliver(urls: Vec<String>) {
     queue().push(urls);
 }
 
+/// See [`OpenQueue::ask_reopen`].
+pub fn reopen() {
+    queue().ask_reopen();
+}
+
 /// See [`OpenQueue::started_on`].
 pub fn started_on(dir: &Path) {
     queue().started_on(dir);
@@ -220,14 +243,14 @@ pub fn take() -> Batch {
     queue().take(Instant::now())
 }
 
-/// Starts listening for the system's "open documents" events. Call it on the main
+/// Starts listening for the system's "open documents" and "reopen" events. Call it on the main
 /// thread before the event loop runs. Does nothing outside macOS.
 pub fn install() {
     #[cfg(target_os = "macos")]
     mac::install();
 }
 
-/// The macOS part: an Apple Event handler for "open documents".
+/// The macOS part: Apple Event handlers for "open documents" and "reopen".
 ///
 /// winit (under eframe) owns the application delegate and does not forward
 /// `application:openURLs:`, so the app does not touch the delegate. It installs its own
@@ -235,6 +258,10 @@ pub fn install() {
 /// AppKit puts its default handlers in place while launching, so the handler is
 /// installed (again) on `NSApplicationWillFinishLaunchingNotification`, which comes
 /// after that and before the launch's own "open documents" event.
+///
+/// "Reopen" (`kAEReopenApplication`) is what AppKit's default handler turns into
+/// `applicationShouldHandleReopen:hasVisibleWindows:` on the delegate, which winit does
+/// not answer. The app's own handler replaces that default.
 #[cfg(target_os = "macos")]
 mod mac {
     use objc2::rc::Retained;
@@ -248,6 +275,7 @@ mod mac {
     // Four-character codes from the Apple Event Manager (AppleEvents.h, AEDataModel.h).
     const CORE_EVENT_CLASS: u32 = u32::from_be_bytes(*b"aevt");
     const OPEN_DOCUMENTS: u32 = u32::from_be_bytes(*b"odoc");
+    const REOPEN_APPLICATION: u32 = u32::from_be_bytes(*b"rapp");
     const DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
     /// The value of AppKit's `NSApplicationWillFinishLaunchingNotification` (its name),
     /// so that the app does not need AppKit bindings for one string.
@@ -272,23 +300,37 @@ mod mac {
             ) {
                 super::deliver(file_urls(event));
             }
+
+            #[unsafe(method(reopenApplication:withReplyEvent:))]
+            fn reopen_application(
+                &self,
+                _event: &NSAppleEventDescriptor,
+                _reply: &NSAppleEventDescriptor,
+            ) {
+                super::reopen();
+            }
         }
     );
 
     fn install_event_handler(handler: &Handler) {
         let manager = NSAppleEventManager::sharedAppleEventManager();
-        let selector: Sel = sel!(openDocuments:withReplyEvent:);
         let target: &AnyObject = handler.as_ref();
-        // SAFETY: `handler` lives for the rest of the process (see `install`) and
-        // implements `selector` with the signature the manager calls.
-        unsafe {
-            let _: () = msg_send![
-                &manager,
-                setEventHandler: target,
-                andSelector: selector,
-                forEventClass: CORE_EVENT_CLASS,
-                andEventID: OPEN_DOCUMENTS
-            ];
+        let events: [(Sel, u32); 2] = [
+            (sel!(openDocuments:withReplyEvent:), OPEN_DOCUMENTS),
+            (sel!(reopenApplication:withReplyEvent:), REOPEN_APPLICATION),
+        ];
+        for (selector, event) in events {
+            // SAFETY: `handler` lives for the rest of the process (see `install`) and
+            // implements `selector` with the signature the manager calls.
+            unsafe {
+                let _: () = msg_send![
+                    &manager,
+                    setEventHandler: target,
+                    andSelector: selector,
+                    forEventClass: CORE_EVENT_CLASS,
+                    andEventID: event
+                ];
+            }
         }
     }
 
@@ -439,6 +481,31 @@ mod tests {
         assert_eq!(woken.load(Ordering::SeqCst), 1);
     }
 
+    /// A Dock click wakes the app and is taken once; clicks before the app takes the
+    /// queue are one.
+    #[test]
+    fn a_dock_click_wakes_the_app_and_is_taken_once() {
+        let mut q = OpenQueue::default();
+        q.ask_reopen();
+        let woken = Arc::new(AtomicUsize::new(0));
+        let w = woken.clone();
+        q.set_waker(move || {
+            w.fetch_add(1, Ordering::SeqCst);
+        });
+        let now = Instant::now();
+        let batch = q.take(now);
+        assert!(batch.reopen && !batch.is_empty(), "{batch:?}");
+        assert!(batch.folders.is_empty() && batch.commands().is_empty());
+        assert!(q.take(now).is_empty(), "nothing is given twice");
+
+        q.ask_reopen();
+        q.ask_reopen();
+        assert_eq!(woken.load(Ordering::SeqCst), 2);
+        let batch = q.take(now);
+        assert!(batch.reopen);
+        assert!(!q.take(now).reopen);
+    }
+
     #[test]
     fn one_folder_asked_twice_at_once_opens_once() {
         let a = tempfile::tempdir().unwrap();
@@ -530,7 +597,7 @@ mod tests {
     fn folders_become_the_second_launch_command() {
         let batch = Batch {
             folders: vec![PathBuf::from("/a"), PathBuf::from("/b")],
-            rejected: vec![],
+            ..Batch::default()
         };
         let want: Vec<Command> = ["/a", "/b"]
             .iter()

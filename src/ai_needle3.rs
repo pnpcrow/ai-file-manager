@@ -705,6 +705,7 @@ impl Needle3Engine {
     }
 
     /// Renders the local organize tools window (rule-based organize, rename, conflict resolver, model downloads)
+    #[allow(clippy::too_many_arguments)]
     pub fn render_window(
         &mut self,
         ctx: &egui::Context,
@@ -713,6 +714,7 @@ impl Needle3Engine {
         ai_cfg: &mut AiConfig,
         i18n: &I18n,
         is_ko: bool,
+        inert: bool,
     ) -> bool {
         if !self.open_modal && self.pending_conflicts.is_empty() {
             return false;
@@ -729,6 +731,7 @@ impl Needle3Engine {
             .open(&mut open)
             .resizable(true)
             .default_size([880.0, 640.0])
+            .enabled(!inert)
             .show(ctx, |ui| {
                 // Status header: classification is rule-based, no model is running.
                 egui::Frame::group(ui.style()).show(ui, |ui| {
