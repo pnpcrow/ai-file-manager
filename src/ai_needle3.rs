@@ -58,6 +58,9 @@ pub struct OrganizeProposal {
     pub selected: bool,
     /// Who picked `target_subfolder`: the rules or an AI.
     pub source: Source,
+    /// A confident rule result an AI disagreed with: the AI's folder. The plan keeps
+    /// the rule result; the row is marked for review.
+    pub ai_conflict: Option<String>,
 }
 
 /// An AI classification of the shown plan, running on a worker thread.
@@ -276,6 +279,7 @@ impl Needle3Engine {
                 reason,
                 selected: true,
                 source: Source::Rules,
+                ai_conflict: None,
             });
             files.push(FileFacts::of(entry));
         }
@@ -336,6 +340,7 @@ impl Needle3Engine {
                     confidence: Some(p.confidence),
                     source: Source::Rules,
                     reason: p.reason.clone(),
+                    conflict: None,
                 })
                 .collect(),
             folders: classify::candidate_folders(tpl),
@@ -376,7 +381,7 @@ impl Needle3Engine {
     }
 
     /// Applies a finished classification to the plan, keeping what the user ticked.
-    fn poll_organize_classify(&mut self, ai_cfg: &mut AiConfig) {
+    fn poll_organize_classify(&mut self, ai_cfg: &mut AiConfig, is_ko: bool) {
         let Some(job) = &self.organize_job else {
             return;
         };
@@ -402,8 +407,22 @@ impl Needle3Engine {
             p.confidence = g.confidence.unwrap_or(0.0);
             p.reason = g.reason;
             p.source = g.source;
+            p.ai_conflict = g.conflict;
         }
-        self.organize_note = out.note;
+        let conflicts = self
+            .organize_proposals
+            .iter()
+            .filter(|p| p.ai_conflict.is_some())
+            .count();
+        self.organize_note = out.note.or_else(|| {
+            (conflicts > 0).then(|| {
+                if is_ko {
+                    format!("규칙과 AI 답이 다른 파일 {conflicts}개는 규칙대로 두었습니다. '충돌' 표시를 확인하세요.")
+                } else {
+                    format!("{conflicts} file(s) where the AI disagreed with a confident rule keep the rule's folder. Please review the rows marked 'conflict'.")
+                }
+            })
+        });
         self.organize_install_hint = out.install_hint;
         self.organize_consent_revoked = out.consent_revoked;
     }
@@ -948,7 +967,7 @@ impl Needle3Engine {
         }
 
         // Poll before starting, so a result is seen at the earliest one frame later.
-        self.poll_organize_classify(ai_cfg);
+        self.poll_organize_classify(ai_cfg, is_ko);
         self.start_organize_classify(ctx, ai_cfg, is_ko);
         let route_label = Self::organize_route_label(ai_cfg, is_ko);
 
@@ -1211,7 +1230,17 @@ impl Needle3Engine {
                             Source::D1Local | Source::D1External => Tone::Accent,
                             Source::ExternalChat => Tone::Warning,
                         };
-                        chip(ui, prop.source.label(is_ko), tone);
+                        ui.horizontal(|ui| {
+                            chip(ui, prop.source.label(is_ko), tone);
+                            if let Some(ai) = &prop.ai_conflict {
+                                chip(ui, if is_ko { "충돌" } else { "conflict" }, Tone::Danger)
+                                    .on_hover_text(if is_ko {
+                                        format!("AI 답: {ai}/")
+                                    } else {
+                                        format!("The AI's answer: {ai}/")
+                                    });
+                            }
+                        });
                         if prop.source == Source::ExternalChat {
                             // An external chat model gives no probability.
                             ui.label("—");

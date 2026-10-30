@@ -221,9 +221,11 @@ fn job(n: usize, layout: Option<&Layout>) -> Job {
     let rules = (0..n)
         .map(|i| Guess {
             folder: "Misc_Files".into(),
-            confidence: Some(0.98),
+            // Below RULE_TRUST_THRESHOLD, so acceptable AI answers replace it.
+            confidence: Some(0.5),
             source: Source::Rules,
             reason: format!("rule {}", i),
+            conflict: None,
         })
         .collect();
     Job {
@@ -655,6 +657,11 @@ impl Window {
         engine.open_modal = true;
         let files = window_files(&dir, n);
         engine.generate_organize_plan(&dir, &files, true);
+        // The real rules are confident (96–98%) and would win over the AI; these
+        // tests are about the AI's part, so the rule results are made weak.
+        for p in &mut engine.organize_proposals {
+            p.confidence = 0.5;
+        }
         Window {
             engine,
             ctx: eframe::egui::Context::default(),
@@ -932,4 +939,41 @@ fn a_cancelled_window_run_sends_no_further_request() {
     }
     assert_eq!(w.requests(), ["POST /v1/systemone"]);
     assert_eq!(win.folders(), rules_plan(70));
+}
+
+#[test]
+fn a_confident_rule_keeps_its_folder_and_a_disagreeing_ai_is_marked_for_review() {
+    let _g = serial();
+    let w = world(false);
+    let srv = external(&w, Some(&format!("pick:{}", SCREENSHOTS)));
+    let _ext = treat_as_external_for_tests("127.0.0.1");
+    let (mut cfg, _) = external_config(&srv.base, true, true);
+    let mut win = Window::open(&w, 3);
+    // The file-kind rule's own confidence (98%) for the first file.
+    win.engine.organize_proposals[0].confidence = 0.98;
+    frames_until_requests(&mut win, &mut cfg, &w, 1);
+    frames_until_done(&mut win, &mut cfg);
+    let p = &win.engine.organize_proposals;
+    assert_eq!(
+        (p[0].target_subfolder.as_str(), p[0].source),
+        ("Misc_Files", Source::Rules)
+    );
+    assert_eq!(p[0].ai_conflict.as_deref(), Some(SCREENSHOTS));
+    assert_eq!(
+        p[0].target_path,
+        win.dir.join("Misc_Files").join("blob0.qqq")
+    );
+    assert!(p[0].selected);
+    for q in &p[1..] {
+        assert_eq!(
+            (
+                q.target_subfolder.as_str(),
+                q.source,
+                q.ai_conflict.as_deref()
+            ),
+            (SCREENSHOTS, Source::D1External, None)
+        );
+    }
+    let note = win.engine.organize_note.clone().unwrap_or_default();
+    assert!(note.contains("1개는 규칙대로"), "{}", note);
 }

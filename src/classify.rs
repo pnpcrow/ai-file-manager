@@ -4,8 +4,10 @@
 //! [`chat_request`], [`read_chat`], [`decide`]) builds the requests and checks the
 //! answers. The model sees a file's name, extension, size and modified date, never its
 //! contents. An answer counts only if it is one of the offered folders; a d1 answer
-//! also needs at least the confidence threshold. Every other file keeps its rule result,
-//! with the reason why.
+//! also needs at least the confidence threshold. It replaces a rule result only below
+//! [`RULE_TRUST_THRESHOLD`]; a more confident rule result is kept, and marked as a
+//! conflict when the AI disagrees. Every other file keeps its rule result, with the
+//! reason why.
 //!
 //! [`route_for`] picks where the requests go (on the UI thread: it only reads the
 //! config, the install record and the connection health) and [`run`] sends them (on a
@@ -86,6 +88,9 @@ pub struct Guess {
     pub confidence: Option<f32>,
     pub source: Source,
     pub reason: String,
+    /// A confident rule result that an acceptable AI answer disagreed with: the AI's
+    /// folder, for the user to review. The rule result is kept.
+    pub conflict: Option<String>,
 }
 
 /// What a model said about one file, after the whitelist check.
@@ -304,9 +309,16 @@ fn pct(x: f32) -> String {
     format!("{:.0}%", x * 100.0)
 }
 
-/// One file's result: the model's answer when it is acceptable, else `rule` with a
-/// note why. d1 answers need a confidence of at least `threshold`; chat answers have
-/// none and get no threshold.
+/// A rule result at least this confident is kept: an AI answer replaces only a rule
+/// result below it ([`decide`]).
+pub const RULE_TRUST_THRESHOLD: f32 = 0.9;
+
+/// One file's result. An AI answer is acceptable when it is an offered folder and, for
+/// d1, has a confidence of at least `threshold` (chat answers have none and get no
+/// threshold). It replaces the rule result only when the rule's confidence is below
+/// [`RULE_TRUST_THRESHOLD`]. Against a more confident rule result the rule result is
+/// kept: when the two disagree it is marked as a conflict for the user to review.
+/// Every other file keeps its rule result, with the reason why.
 pub fn decide(
     rule: &Guess,
     verdict: &Verdict,
@@ -318,23 +330,21 @@ pub fn decide(
         reason: format!("{} ({})", rule.reason, why),
         ..rule.clone()
     };
-    match verdict {
+    let (folder, confidence, said) = match verdict {
         Verdict::Answer(folder, conf) => match (source, conf) {
-            (Source::ExternalChat, _) => Guess {
-                folder: folder.clone(),
-                confidence: None,
-                source,
-                reason: if is_ko {
+            (Source::ExternalChat, _) => (
+                folder,
+                None,
+                if is_ko {
                     format!("외부 LLM 판단(확률 없음) → {}", folder)
                 } else {
                     format!("External LLM's pick (no probability) → {}", folder)
                 },
-            },
-            (_, Some(p)) if *p >= threshold => Guess {
-                folder: folder.clone(),
-                confidence: Some(*p),
-                source,
-                reason: match (source, is_ko) {
+            ),
+            (_, Some(p)) if *p >= threshold => (
+                folder,
+                Some(*p),
+                match (source, is_ko) {
                     (Source::D1External, true) => format!("d1(외부) 판단 {} → {}", pct(*p), folder),
                     (Source::D1External, false) => {
                         format!("d1 (external) {} → {}", pct(*p), folder)
@@ -342,28 +352,79 @@ pub fn decide(
                     (_, true) => format!("d1(로컬) 판단 {} → {}", pct(*p), folder),
                     (_, false) => format!("d1 (local) {} → {}", pct(*p), folder),
                 },
-            },
-            (_, Some(p)) => fallback(if is_ko {
-                format!("AI 확률 {} < 기준 {}", pct(*p), pct(threshold))
-            } else {
-                format!("AI confidence {} < threshold {}", pct(*p), pct(threshold))
-            }),
-            (_, None) => fallback(if is_ko {
-                "AI 답에 확률 없음".to_string()
-            } else {
-                "the AI's answer has no confidence".to_string()
-            }),
+            ),
+            (_, Some(p)) => {
+                return fallback(if is_ko {
+                    format!("AI 확률 {} < 기준 {}", pct(*p), pct(threshold))
+                } else {
+                    format!("AI confidence {} < threshold {}", pct(*p), pct(threshold))
+                })
+            }
+            (_, None) => {
+                return fallback(if is_ko {
+                    "AI 답에 확률 없음".to_string()
+                } else {
+                    "the AI's answer has no confidence".to_string()
+                })
+            }
         },
-        Verdict::NotInList(v) => fallback(if is_ko {
-            format!("AI 답 '{}'은 후보 폴더가 아님", v)
+        Verdict::NotInList(v) => {
+            return fallback(if is_ko {
+                format!("AI 답 '{}'은 후보 폴더가 아님", v)
+            } else {
+                format!("the AI's answer '{}' is not an offered folder", v)
+            })
+        }
+        Verdict::Missing => {
+            return fallback(if is_ko {
+                "AI 답 없음".to_string()
+            } else {
+                "no answer from the AI".to_string()
+            })
+        }
+    };
+    let rule_conf = rule.confidence.unwrap_or(0.0);
+    if rule_conf < RULE_TRUST_THRESHOLD {
+        return Guess {
+            folder: folder.clone(),
+            confidence,
+            source,
+            reason: said,
+            conflict: None,
+        };
+    }
+    if *folder == rule.folder {
+        return fallback(if is_ko {
+            format!(
+                "규칙 {} ≥ {}, AI도 같은 답",
+                pct(rule_conf),
+                pct(RULE_TRUST_THRESHOLD)
+            )
         } else {
-            format!("the AI's answer '{}' is not an offered folder", v)
-        }),
-        Verdict::Missing => fallback(if is_ko {
-            "AI 답 없음".to_string()
+            format!(
+                "rule {} ≥ {}, the AI agrees",
+                pct(rule_conf),
+                pct(RULE_TRUST_THRESHOLD)
+            )
+        });
+    }
+    Guess {
+        conflict: Some(folder.clone()),
+        ..fallback(if is_ko {
+            format!(
+                "충돌: 규칙 {} ≥ {}라 규칙을 유지, {} — 확인하세요",
+                pct(rule_conf),
+                pct(RULE_TRUST_THRESHOLD),
+                said
+            )
         } else {
-            "no answer from the AI".to_string()
-        }),
+            format!(
+                "conflict: the rule is {} ≥ {}, so it is kept; {} — please review",
+                pct(rule_conf),
+                pct(RULE_TRUST_THRESHOLD),
+                said
+            )
+        })
     }
 }
 
@@ -822,12 +883,61 @@ mod tests {
         vec!["Docs/Finance".into(), "Media/사진".into(), "Code".into()]
     }
 
+    /// A rule result below [`RULE_TRUST_THRESHOLD`], which an acceptable AI answer
+    /// replaces.
     fn rule() -> Guess {
         Guess {
             folder: "Misc_Files".into(),
-            confidence: Some(0.98),
+            confidence: Some(0.5),
             source: Source::Rules,
             reason: "규칙: 확장자 .bin → Misc_Files".into(),
+            conflict: None,
+        }
+    }
+
+    fn confident_rule(conf: f32) -> Guess {
+        Guess {
+            folder: "Code".into(),
+            confidence: Some(conf),
+            reason: "규칙: 확장자 .rs → Code".into(),
+            ..rule()
+        }
+    }
+
+    #[test]
+    fn a_confident_rule_result_is_kept_and_a_disagreeing_ai_is_a_conflict() {
+        let other = Verdict::Answer("Docs/Finance".into(), Some(0.95));
+        let same = Verdict::Answer("Code".into(), Some(0.95));
+        let low = Verdict::Answer("Docs/Finance".into(), Some(0.5));
+        for src in [Source::D1Local, Source::D1External, Source::ExternalChat] {
+            // 0.9 is already trusted: the bound is inclusive.
+            for conf in [RULE_TRUST_THRESHOLD, 0.98] {
+                let r = confident_rule(conf);
+                let g = decide(&r, &other, src, 0.65, true);
+                assert_eq!((g.folder.as_str(), g.source), ("Code", Source::Rules));
+                assert_eq!(g.confidence, Some(conf));
+                assert_eq!(g.conflict.as_deref(), Some("Docs/Finance"), "{src:?}");
+                assert!(
+                    g.reason.starts_with("규칙: 확장자 .rs → Code (충돌: "),
+                    "{}",
+                    g.reason
+                );
+
+                let g = decide(&r, &same, src, 0.65, true);
+                assert_eq!((g.folder.as_str(), g.source), ("Code", Source::Rules));
+                assert_eq!(g.conflict, None);
+                assert!(g.reason.contains("AI도 같은 답"), "{}", g.reason);
+            }
+            // A weak rule result is replaced.
+            let g = decide(&confident_rule(0.89), &other, src, 0.65, true);
+            assert_eq!((g.folder.as_str(), g.source), ("Docs/Finance", src));
+            assert_eq!(g.conflict, None);
+        }
+        // An AI answer below its threshold is no conflict: it does not count.
+        for conf in [0.5, 0.98] {
+            let g = decide(&confident_rule(conf), &low, Source::D1Local, 0.65, true);
+            assert_eq!((g.folder.as_str(), g.source), ("Code", Source::Rules));
+            assert_eq!(g.conflict, None);
         }
     }
 
@@ -937,7 +1047,7 @@ mod tests {
         let g = decide(&rule(), &low, Source::D1Local, 0.65, true);
         assert_eq!(g.source, Source::Rules);
         assert_eq!(g.folder, "Misc_Files");
-        assert_eq!(g.confidence, Some(0.98));
+        assert_eq!(g.confidence, Some(0.5));
         assert!(
             g.reason.starts_with("규칙: 확장자 .bin") && g.reason.contains("64% < 기준 65%"),
             "{}",
