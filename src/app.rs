@@ -282,8 +282,16 @@ impl AiCommanderApp {
         }
     }
 
+    /// Keys go to a text field, or a dialog covers the window: then the file pane
+    /// takes no shortcuts (F8 must not open a delete confirmation under a modal).
+    fn shortcuts_blocked(&self, ctx: &egui::Context) -> bool {
+        ctx.wants_keyboard_input()
+            || !matches!(self.modal, ModalDialog::None)
+            || self.needle3.runtime.dialog_open()
+    }
+
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context, win_idx: usize) {
-        if ctx.wants_keyboard_input() || !matches!(self.modal, ModalDialog::None) {
+        if self.shortcuts_blocked(ctx) {
             return;
         }
 
@@ -3363,6 +3371,189 @@ mod instance_tests {
         assert!(ended_ai);
         assert!(app.instance.is_none());
         assert_eq!(relaunched, vec![Some(asked.path().to_path_buf())]);
+    }
+}
+
+#[cfg(test)]
+mod shortcut_guard_tests {
+    use super::{AiCommanderApp, ModalDialog};
+    use crate::ai_runtime::{HubDialog, ModelInstallerHub};
+    use crate::config::AppConfig;
+    use crate::llm::manifest::Feature;
+    use crate::llm::store::Layout;
+    use eframe::egui;
+    use std::path::PathBuf;
+
+    /// An app on a folder with three files, the middle one selected in the left
+    /// pane, the right pane on another folder, and an installer hub on a fresh data
+    /// folder.
+    fn app_with_a_selected_file() -> (tempfile::TempDir, PathBuf, AiCommanderApp) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        let other = tmp.path().join("other");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+        let file = dir.join("b.txt");
+        let mut app = AiCommanderApp::with_config(dir, AppConfig::default());
+        let data = Layout::new(tmp.path().join("data"));
+        app.needle3.runtime = ModelInstallerHub::new(Some(data));
+        let win = &mut app.window_mgr.windows[0];
+        win.target_pane_mut()
+            .active_tab_mut()
+            .navigate_to(other, false);
+        let tab = win.active_pane_mut().active_tab_mut();
+        tab.selected_idx = tab.entries.iter().position(|e| e.path == file).unwrap();
+        (tmp, file, app)
+    }
+
+    /// One frame in which `keys` are pressed, given to the shortcut handler.
+    fn press(app: &mut AiCommanderApp, keys: &[egui::Key]) {
+        let ctx = egui::Context::default();
+        let events = keys
+            .iter()
+            .map(|&key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .collect();
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.handle_keyboard_shortcuts(ctx, 0));
+    }
+
+    fn open_consent(app: &mut AiCommanderApp) {
+        app.needle3.runtime.ask_install(Feature::Classify);
+        assert!(matches!(
+            app.needle3.runtime.dialog,
+            Some(HubDialog::Consent(_))
+        ));
+    }
+
+    /// What a file-pane key can change, and the files on disk.
+    fn snapshot(tmp: &tempfile::TempDir, app: &AiCommanderApp) -> String {
+        let win = &app.window_mgr.windows[0];
+        let tab = win.active_pane().active_tab();
+        let mut files: Vec<_> = walkdir::WalkDir::new(tmp.path().join("files"))
+            .into_iter()
+            .chain(walkdir::WalkDir::new(tmp.path().join("other")))
+            .filter_map(|e| e.ok())
+            .map(|e| e.path().to_path_buf())
+            .collect();
+        files.sort();
+        format!(
+            "modal={} preview={} pane={} sel={} marked={} dir={:?} status={:?} windows={} \
+             tabs={} files={files:?}",
+            !matches!(app.modal, ModalDialog::None),
+            app.preview.open,
+            win.active_pane,
+            tab.selected_idx,
+            tab.marked_paths.len(),
+            app.active_dir(0),
+            app.status_text,
+            app.window_mgr.windows.len(),
+            win.active_pane().tabs.len(),
+        )
+    }
+
+    /// The keys the file pane takes. Each changes something without a dialog (see
+    /// `each_file_pane_key_acts_without_a_dialog`).
+    const PANE_KEYS: [egui::Key; 20] = {
+        use egui::Key::*;
+        [
+            Space, F3, F4, F5, F6, F7, F8, Delete, Enter, ArrowDown, ArrowUp, PageDown, PageUp,
+            Home, End, Insert, Backspace, ArrowLeft, ArrowRight, Tab,
+        ]
+    };
+
+    /// The app for trying `key`: ArrowLeft starts in the right pane so that it
+    /// has something to do.
+    fn app_for(key: egui::Key) -> (tempfile::TempDir, AiCommanderApp) {
+        let (tmp, _file, mut app) = app_with_a_selected_file();
+        if key == egui::Key::ArrowLeft {
+            app.window_mgr.windows[0].active_pane = 1;
+        }
+        (tmp, app)
+    }
+
+    /// Without a dialog F8 asks to delete the selected file: the frames above reach
+    /// the handler.
+    #[test]
+    fn f8_asks_to_delete_the_selected_file() {
+        let (_tmp, file, mut app) = app_with_a_selected_file();
+        press(&mut app, &[egui::Key::F8]);
+        assert!(
+            matches!(&app.modal, ModalDialog::ConfirmDelete { targets } if *targets == vec![file])
+        );
+    }
+
+    #[test]
+    fn f8_does_nothing_while_the_install_consent_is_open() {
+        let (_tmp, file, mut app) = app_with_a_selected_file();
+        open_consent(&mut app);
+        press(&mut app, &[egui::Key::F8]);
+        press(&mut app, &[egui::Key::Delete]);
+        assert!(matches!(app.modal, ModalDialog::None));
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn f8_does_nothing_while_the_remove_files_dialog_is_open() {
+        let (_tmp, _file, mut app) = app_with_a_selected_file();
+        app.needle3.runtime.dialog = Some(HubDialog::Remove {
+            feature: Feature::Classify,
+            freed: 0,
+        });
+        press(&mut app, &[egui::Key::F8]);
+        assert!(matches!(app.modal, ModalDialog::None));
+    }
+
+    /// The control for the test below: every listed key does something.
+    #[test]
+    fn each_file_pane_key_acts_without_a_dialog() {
+        for key in PANE_KEYS {
+            let (tmp, mut app) = app_for(key);
+            let before = snapshot(&tmp, &app);
+            press(&mut app, &[key]);
+            assert_ne!(snapshot(&tmp, &app), before, "{key:?} did nothing");
+        }
+    }
+
+    /// No file-pane key acts under the install consent, each tried on its own.
+    #[test]
+    fn no_file_pane_key_acts_under_the_install_consent() {
+        for key in PANE_KEYS {
+            let (tmp, mut app) = app_for(key);
+            open_consent(&mut app);
+            let before = snapshot(&tmp, &app);
+            press(&mut app, &[key]);
+            assert_eq!(
+                snapshot(&tmp, &app),
+                before,
+                "{key:?} acted under the modal"
+            );
+        }
+    }
+
+    /// Once the dialog is closed the shortcuts work again.
+    #[test]
+    fn shortcuts_come_back_when_the_dialog_closes() {
+        let (_tmp, file, mut app) = app_with_a_selected_file();
+        open_consent(&mut app);
+        press(&mut app, &[egui::Key::F8]);
+        assert!(matches!(app.modal, ModalDialog::None));
+        app.needle3.runtime.dialog = None;
+        press(&mut app, &[egui::Key::F8]);
+        assert!(
+            matches!(&app.modal, ModalDialog::ConfirmDelete { targets } if *targets == vec![file])
+        );
     }
 }
 

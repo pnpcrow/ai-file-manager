@@ -939,6 +939,12 @@ impl ModelInstallerHub {
         LocalModelLine { model, name, size }
     }
 
+    /// A modal of the hub (install consent, removing files) is open. It covers the
+    /// whole window, so the app's keyboard shortcuts stay off while it is.
+    pub fn dialog_open(&self) -> bool {
+        self.dialog.is_some()
+    }
+
     /// Opens the consent screen for `feature`. Reads sizes and free space only.
     pub fn ask_install(&mut self, feature: Feature) {
         let Some(layout) = self.layout.clone() else {
