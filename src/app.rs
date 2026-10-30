@@ -135,14 +135,18 @@ impl AiCommanderApp {
         let window_mgr = WindowManager::new(initial_dir.clone(), show_hidden);
         let tty_mgr = TtyManager::new(initial_dir);
         let available_drives = list_available_drives();
+        // One health for both, so a connection that failed in one waits in the other.
+        let large_ai = LargeAiAgent::default();
+        let mut needle3 = Needle3Engine::default();
+        needle3.health = large_ai.health.clone();
 
         Self {
             config,
             window_mgr,
             preview: QuickLookPreview::default(),
             tty_mgr,
-            needle3: Needle3Engine::default(),
-            large_ai: LargeAiAgent::default(),
+            needle3,
+            large_ai,
             ai_settings: Default::default(),
             theme_editor: ThemeLayoutEditorState::default(),
             modal: ModalDialog::None,

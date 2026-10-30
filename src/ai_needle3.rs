@@ -1,18 +1,24 @@
+use crate::ai_connection::{AiFeature, ConnectionHealth};
 use crate::ai_runtime::{
     builtin_conflict_templates, builtin_organize_templates, builtin_rename_templates,
     BuiltInOrganizeTemplate, ModelInstallerHub,
 };
-use crate::config::AiConfig;
+use crate::classify::{self, FileFacts, Guess, Progress, Route, Source};
+use crate::config::{AiConfig, FeatureRoute};
 use crate::fs_engine::{
     compute_checksums, copy_path_recursive, format_bytes, move_path, FileCategory, FileEntry,
 };
 use crate::i18n::I18n;
+use crate::ui_kit::{chip, Tone};
 use chrono::{DateTime, Local};
 use eframe::egui;
 use regex::Regex;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 // ============================================================================
 // 1. AUTO FOLDER CLASSIFICATION (자동 폴더 분류)
@@ -50,6 +56,24 @@ pub struct OrganizeProposal {
     pub confidence: f32,
     pub reason: String,
     pub selected: bool,
+    /// Who picked `target_subfolder`: the rules or an AI.
+    pub source: Source,
+}
+
+/// An AI classification of the shown plan, running on a worker thread.
+struct OrganizeJob {
+    progress: Arc<Progress>,
+    /// Set once by the worker.
+    result: Arc<Mutex<Option<classify::Outcome>>>,
+    total: usize,
+    dir: PathBuf,
+}
+
+/// The files of a fresh template plan, waiting for `render_window` (it has the AI
+/// settings) to start their classification.
+struct PendingClassify {
+    files: Vec<FileFacts>,
+    dir: PathBuf,
 }
 
 // ============================================================================
@@ -153,6 +177,14 @@ pub struct Needle3Engine {
     pub organize_strategy: OrganizeStrategy,
     pub organize_proposals: Vec<OrganizeProposal>,
     pub organize_undo_stack: Vec<Vec<(PathBuf, PathBuf)>>,
+    /// One line about the last AI classification (why rules were used, …).
+    pub organize_note: Option<String>,
+    /// The note is about a local model that is missing or damaged.
+    organize_install_hint: bool,
+    organize_pending: Option<PendingClassify>,
+    organize_job: Option<OrganizeJob>,
+    /// Shared with the large-AI agent, so a connection that failed there waits here too.
+    pub health: ConnectionHealth,
     // Rename state
     pub active_rename_template_idx: usize,
     pub rename_mode: SmartRenameMode,
@@ -177,6 +209,11 @@ impl Default for Needle3Engine {
             organize_strategy: OrganizeStrategy::TemplateRules,
             organize_proposals: Vec::new(),
             organize_undo_stack: Vec::new(),
+            organize_note: None,
+            organize_install_hint: false,
+            organize_pending: None,
+            organize_job: None,
+            health: ConnectionHealth::default(),
             active_rename_template_idx: 0,
             rename_mode: SmartRenameMode::AutoClean,
             rename_custom_prefix: String::new(),
@@ -196,7 +233,12 @@ impl Needle3Engine {
     // Feature 1: Auto Folder Classification (built-in template rules + file-kind rules)
     // ------------------------------------------------------------------------
     pub fn generate_organize_plan(&mut self, dir: &Path, entries: &[FileEntry], is_ko: bool) {
+        // A new plan makes the results of a running classification stale.
+        self.cancel_organize_classify();
+        self.organize_note = None;
+        self.organize_install_hint = false;
         self.organize_proposals.clear();
+        let mut files = Vec::new();
         let org_templates = builtin_organize_templates();
         let tpl = org_templates
             .get(self.active_organize_template_idx)
@@ -227,11 +269,157 @@ impl Needle3Engine {
                 confidence,
                 reason,
                 selected: true,
+                source: Source::Rules,
+            });
+            files.push(FileFacts::of(entry));
+        }
+        // Only template plans are worth asking a model about: the other strategies
+        // are exact (by kind, date or prefix).
+        if self.organize_strategy == OrganizeStrategy::TemplateRules && !files.is_empty() {
+            self.organize_pending = Some(PendingClassify {
+                files,
+                dir: dir.to_path_buf(),
             });
         }
     }
 
+    /// The classification is running.
+    pub fn organize_classifying(&self) -> bool {
+        self.organize_job.is_some()
+    }
+
+    /// Stops the running classification and forgets its results.
+    pub fn cancel_organize_classify(&mut self) {
+        if let Some(job) = self.organize_job.take() {
+            job.progress.cancel.store(true, Ordering::SeqCst);
+        }
+        self.organize_pending = None;
+    }
+
+    /// Starts the classification asked by `generate_organize_plan`. Only cheap work
+    /// runs here (the route and the cached install record); the requests, the model
+    /// start and its wait run on the worker.
+    fn start_organize_classify(&mut self, ctx: &egui::Context, ai_cfg: &AiConfig, is_ko: bool) {
+        let Some(pending) = self.organize_pending.take() else {
+            return;
+        };
+        if pending.files.len() != self.organize_proposals.len() {
+            return;
+        }
+        let local = classify::local_state(&mut self.runtime);
+        let route = classify::route_for(ai_cfg, &local, &self.health, Instant::now());
+        if let Route::Rules(why) = &route {
+            self.organize_note = why.message(is_ko);
+            self.organize_install_hint = why.wants_install();
+            return;
+        }
+        let org_templates = builtin_organize_templates();
+        let Some(tpl) = org_templates
+            .get(self.active_organize_template_idx)
+            .or_else(|| org_templates.first())
+        else {
+            return;
+        };
+        let job = classify::Job {
+            files: pending.files,
+            rules: self
+                .organize_proposals
+                .iter()
+                .map(|p| Guess {
+                    folder: p.target_subfolder.clone(),
+                    confidence: Some(p.confidence),
+                    source: Source::Rules,
+                    reason: p.reason.clone(),
+                })
+                .collect(),
+            folders: classify::candidate_folders(tpl),
+            hints: classify::folder_hints(tpl),
+            threshold: ai_cfg.local_ai_confidence_threshold,
+            is_ko,
+            layout: self.runtime.layout.clone(),
+        };
+        let progress = Arc::new(Progress::default());
+        let result = Arc::new(Mutex::new(None));
+        let (p, r) = (progress.clone(), result.clone());
+        let (health, ctx2) = (self.health.clone(), ctx.clone());
+        let spawned = std::thread::Builder::new()
+            .name("organize-classify".into())
+            .spawn(move || {
+                let out = classify::run(&job, route, &health, &p);
+                if let Ok(mut slot) = r.lock() {
+                    *slot = Some(out);
+                }
+                ctx2.request_repaint();
+            });
+        if spawned.is_err() {
+            self.organize_note = Some(if is_ko {
+                "AI 분류를 시작하지 못해 규칙으로 분류했습니다".to_string()
+            } else {
+                "Could not start the AI classification; rules were used".to_string()
+            });
+            return;
+        }
+        self.organize_job = Some(OrganizeJob {
+            progress,
+            result,
+            total: self.organize_proposals.len(),
+            dir: pending.dir,
+        });
+    }
+
+    /// Applies a finished classification to the plan, keeping what the user ticked.
+    fn poll_organize_classify(&mut self, ai_cfg: &mut AiConfig) {
+        let Some(job) = &self.organize_job else {
+            return;
+        };
+        let Some(out) = job.result.lock().ok().and_then(|mut slot| slot.take()) else {
+            return;
+        };
+        let Some(job) = self.organize_job.take() else {
+            return;
+        };
+        if out.cancelled || out.guesses.len() != self.organize_proposals.len() {
+            return;
+        }
+        if let Some(id) = &out.systemone_unsupported {
+            // Remembered for this session: the next run goes to chat directly.
+            if let Some(conn) = ai_cfg.connection_mut(id) {
+                conn.caps.systemone = false;
+            }
+        }
+        for (p, g) in self.organize_proposals.iter_mut().zip(out.guesses) {
+            p.target_path = job.dir.join(&g.folder).join(&p.file_name);
+            p.target_subfolder = g.folder;
+            p.confidence = g.confidence.unwrap_or(0.0);
+            p.reason = g.reason;
+            p.source = g.source;
+        }
+        self.organize_note = out.note;
+        self.organize_install_hint = out.install_hint;
+    }
+
+    /// What the header says about who classifies.
+    fn organize_route_label(ai_cfg: &AiConfig, is_ko: bool) -> String {
+        match (ai_cfg.route(AiFeature::Classify), is_ko) {
+            (FeatureRoute::Off, true) => "● 규칙 기반 분류".to_string(),
+            (FeatureRoute::Off, false) => "● Rule-based classification".to_string(),
+            (FeatureRoute::Local, true) => "● 로컬 AI 분류 (d1)".to_string(),
+            (FeatureRoute::Local, false) => "● Local AI classification (d1)".to_string(),
+            (FeatureRoute::External(id), _) => {
+                let name = ai_cfg
+                    .connection(id)
+                    .map_or(id.clone(), |c| c.name.clone());
+                if is_ko {
+                    format!("● 외부 AI 분류: {name}")
+                } else {
+                    format!("● External AI classification: {name}")
+                }
+            }
+        }
+    }
+
     pub fn execute_organize_plan(&mut self, is_ko: bool) -> usize {
+        self.cancel_organize_classify();
         let mut moved_pairs = Vec::new();
         let mut count = 0usize;
 
@@ -714,6 +902,10 @@ impl Needle3Engine {
         i18n: &I18n,
         is_ko: bool,
     ) -> bool {
+        if !self.open_modal {
+            // Closed: a running classification is stale.
+            self.cancel_organize_classify();
+        }
         if !self.open_modal && self.pending_conflicts.is_empty() {
             return false;
         }
@@ -721,6 +913,11 @@ impl Needle3Engine {
             self.open_modal = true;
             self.active_tab = 2;
         }
+
+        // Poll before starting, so a result is seen at the earliest one frame later.
+        self.poll_organize_classify(ai_cfg);
+        self.start_organize_classify(ctx, ai_cfg, is_ko);
+        let route_label = Self::organize_route_label(ai_cfg, is_ko);
 
         let mut disk_changed = false;
         let mut open = self.open_modal;
@@ -730,17 +927,10 @@ impl Needle3Engine {
             .resizable(true)
             .default_size([880.0, 640.0])
             .show(ctx, |ui| {
-                // Status header: classification is rule-based, no model is running.
+                // Status header: who classifies (the Classify route of the settings).
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(250, 204, 21),
-                            if is_ko {
-                                "● 규칙 기반 분류 (설치된 모델 없음)"
-                            } else {
-                                "● Rule-based classification (no model installed)"
-                            },
-                        );
+                        ui.colored_label(egui::Color32::from_rgb(250, 204, 21), &route_label);
                         ui.separator();
                         ui.label(format!("📂 {}", current_dir.display()));
                         ui.separator();
@@ -834,6 +1024,15 @@ impl Needle3Engine {
             });
 
         self.open_modal = open;
+        if !open {
+            self.cancel_organize_classify();
+        } else if self.organize_pending.is_some() {
+            // A new plan was made this frame: start its classification next frame.
+            ctx.request_repaint();
+        } else if self.organize_job.is_some() {
+            // The worker repaints when it ends; this keeps the progress moving.
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
         disk_changed
     }
 
@@ -909,16 +1108,20 @@ impl Needle3Engine {
                 self.generate_organize_plan(current_dir, entries, is_ko);
             }
 
+            // Not while the AI is still changing the plan.
             if !self.organize_proposals.is_empty()
                 && ui
-                    .button(
-                        egui::RichText::new(if is_ko {
-                            "✅ 선택한 파일 자동 폴더 분류 실행"
-                        } else {
-                            "✅ Execute Auto Folder Classification"
-                        })
-                        .strong()
-                        .color(egui::Color32::from_rgb(52, 211, 153)),
+                    .add_enabled(
+                        !self.organize_classifying(),
+                        egui::Button::new(
+                            egui::RichText::new(if is_ko {
+                                "✅ 선택한 파일 자동 폴더 분류 실행"
+                            } else {
+                                "✅ Execute Auto Folder Classification"
+                            })
+                            .strong()
+                            .color(egui::Color32::from_rgb(52, 211, 153)),
+                        ),
                     )
                     .clicked()
             {
@@ -942,11 +1145,13 @@ impl Needle3Engine {
             }
         });
 
+        self.render_organize_classify_status(ui, is_ko);
+
         ui.separator();
         egui::ScrollArea::vertical().show(ui, |ui| {
             egui::Grid::new("needle3_organize_grid")
                 .striped(true)
-                .num_columns(5)
+                .num_columns(6)
                 .spacing([12.0, 6.0])
                 .show(ui, |ui| {
                     ui.strong("✔");
@@ -956,6 +1161,7 @@ impl Needle3Engine {
                     } else {
                         "Target Folder"
                     });
+                    ui.strong(if is_ko { "출처" } else { "Source" });
                     ui.strong(if is_ko { "신뢰도" } else { "Confidence" });
                     ui.strong(if is_ko { "분류 근거" } else { "Reason" });
                     ui.end_row();
@@ -967,7 +1173,18 @@ impl Needle3Engine {
                             egui::Color32::from_rgb(250, 204, 21),
                             format!("📁 {}/", prop.target_subfolder),
                         );
-                        ui.label(format!("{:.0}%", prop.confidence * 100.0));
+                        let tone = match prop.source {
+                            Source::Rules => Tone::Neutral,
+                            Source::D1Local | Source::D1External => Tone::Accent,
+                            Source::ExternalChat => Tone::Warning,
+                        };
+                        chip(ui, prop.source.label(is_ko), tone);
+                        if prop.source == Source::ExternalChat {
+                            // An external chat model gives no probability.
+                            ui.label("—");
+                        } else {
+                            ui.label(format!("{:.0}%", prop.confidence * 100.0));
+                        }
                         ui.small(&prop.reason);
                         ui.end_row();
                     }
@@ -975,6 +1192,55 @@ impl Needle3Engine {
         });
 
         changed
+    }
+
+    /// The progress of the classification, or why the rules were used.
+    fn render_organize_classify_status(&mut self, ui: &mut egui::Ui, is_ko: bool) {
+        let mut cancel = false;
+        if let Some(job) = &self.organize_job {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                if job.progress.preparing.load(Ordering::SeqCst) {
+                    ui.label(if is_ko {
+                        "로컬 분류 모델 준비 중…"
+                    } else {
+                        "Preparing the local classify model…"
+                    });
+                } else {
+                    let done = job.progress.done.load(Ordering::SeqCst).min(job.total);
+                    ui.label(if is_ko {
+                        format!("AI 분류 중… {done}/{}", job.total)
+                    } else {
+                        format!("AI classifying… {done}/{}", job.total)
+                    });
+                }
+                cancel = ui.button(if is_ko { "취소" } else { "Cancel" }).clicked();
+            });
+        } else if let Some(note) = &self.organize_note {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(egui::Color32::from_rgb(251, 146, 60), format!("ⓘ {note}"));
+                if self.organize_install_hint
+                    && ui
+                        .button(if is_ko {
+                            "로컬 AI 기능 설치로 이동"
+                        } else {
+                            "Go to Local AI features"
+                        })
+                        .clicked()
+                {
+                    self.active_tab = 3;
+                }
+            });
+        }
+        if cancel {
+            // The plan keeps its rule results.
+            self.cancel_organize_classify();
+            self.organize_note = Some(if is_ko {
+                "AI 분류를 취소해 규칙으로 분류했습니다".to_string()
+            } else {
+                "AI classification cancelled; rules were used".to_string()
+            });
+        }
     }
 
     fn render_rename_tab(&mut self, ui: &mut egui::Ui, entries: &[FileEntry], is_ko: bool) -> bool {
