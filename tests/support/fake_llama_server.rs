@@ -24,16 +24,32 @@
 //!   not even `/health` (connections are held open), and nothing is printed.
 //!
 //! With `AIFM_FAKE_HEALTH_LOG` set, every `/health` request appends a line to that
-//! file before it is answered.
+//! file before it is answered. With `AIFM_FAKE_REQUEST_LOG` set, every other request
+//! appends `METHOD path` to that file.
+//!
+//! `POST /v1/systemone` (b11945's decision API) answers as `AIFM_FAKE_DECIDE` says;
+//! unset, it is 404 like a server without the route:
+//!
+//! - `pick:<option>`: every question chooses that option with confidence 0.9.
+//! - `first`: every question chooses its first option (keys sorted) with 0.9.
+//! - `low:<option>`: like `pick`, with confidence 0.3.
+//! - `outside`: every question chooses `Not/A/Folder`, which was not offered.
+//! - `garbage`: 200 with a body that is not JSON.
+//! - `dieafter:<n>`: like `first` for `n` requests; at the next one the server exits
+//!   without answering.
+//!
+//! A chat request whose user message is classify JSON (`folders` and `files`) gets,
+//! in prose and a code fence, every file id mapped to the first folder.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 static FROZEN: AtomicBool = AtomicBool::new(false);
 static SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static SLOW_ONE_SEEN: AtomicBool = AtomicBool::new(false);
+static DECIDED: AtomicUsize = AtomicUsize::new(0);
 
 fn hold(stream: TcpStream) {
     std::thread::spawn(move || {
@@ -50,6 +66,84 @@ pub const LOADING_BODY: &str =
 pub const ARGS_ENV: &str = "AIFM_FAKE_ARGS";
 pub const MODE_ENV: &str = "AIFM_FAKE_MODE";
 pub const HEALTH_LOG_ENV: &str = "AIFM_FAKE_HEALTH_LOG";
+pub const REQUEST_LOG_ENV: &str = "AIFM_FAKE_REQUEST_LOG";
+pub const DECIDE_ENV: &str = "AIFM_FAKE_DECIDE";
+
+fn append(log_env: &str, line: &str) {
+    if let Ok(log) = std::env::var(log_env) {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+            .unwrap();
+        f.write_all(format!("{}\n", line).as_bytes()).unwrap();
+    }
+}
+
+/// The `/v1/systemone` answer for `body` (see the module docs), or `None` for 404.
+fn decide(body: &[u8]) -> Option<(u16, String)> {
+    let mode = std::env::var(DECIDE_ENV).ok()?;
+    if mode == "garbage" {
+        return Some((200, r#"{"answers": {"#.to_string()));
+    }
+    let n = DECIDED.fetch_add(1, Ordering::SeqCst);
+    if let Some(max) = mode.strip_prefix("dieafter:") {
+        if n >= max.parse().unwrap() {
+            eprintln!("fake llama-server: crashing");
+            std::process::exit(3);
+        }
+    }
+    let req: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let mut answers = serde_json::Map::new();
+    for (id, q) in req["questions"].as_object()? {
+        let first = q["criteria"].as_object()?.keys().next()?.clone();
+        let (choice, conf) = match mode.split_once(':') {
+            Some(("pick", o)) => (o.to_string(), 0.9),
+            Some(("low", o)) => (o.to_string(), 0.3),
+            _ if mode == "outside" => ("Not/A/Folder".to_string(), 0.95),
+            _ => (first, 0.9),
+        };
+        answers.insert(
+            id.clone(),
+            serde_json::json!({
+                "type": "choice",
+                "choice": choice,
+                "probabilities": { choice.clone(): conf },
+                "confidence": conf,
+            }),
+        );
+    }
+    let out = serde_json::json!({
+        "model": "classify",
+        "answers": answers,
+        "usage": {"input_tokens": 100, "output_tokens": 0},
+    });
+    Some((200, out.to_string()))
+}
+
+/// A chat answer for classify JSON (see the module docs), or `None` for other chats.
+fn classify_chat(body: &[u8]) -> Option<String> {
+    let req: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let user = req["messages"]
+        .as_array()?
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")?;
+    let user: serde_json::Value = serde_json::from_str(user["content"].as_str()?).ok()?;
+    let folder = user["folders"].as_array()?.first()?.as_str()?.to_string();
+    let mut answers = serde_json::Map::new();
+    for f in user["files"].as_array()? {
+        answers.insert(f["id"].as_str()?.to_string(), folder.clone().into());
+    }
+    let text = format!(
+        "Here you go:\n```json\n{}\n```",
+        serde_json::json!({ "answers": answers })
+    );
+    Some(
+        serde_json::json!({"choices":[{"message":{"role":"assistant","content":text}}]})
+            .to_string(),
+    )
+}
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     let i = args.iter().position(|a| a == name)?;
@@ -162,14 +256,9 @@ fn handle(stream: TcpStream, mode: &str, key: &str, alias: &str, ready: bool) {
     let _ = reader.read_exact(&mut body);
     let authed = auth == format!("Bearer {}", key);
     if path == "/health" {
-        if let Ok(log) = std::env::var(HEALTH_LOG_ENV) {
-            let mut f = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(log)
-                .unwrap();
-            f.write_all(b"health\n").unwrap();
-        }
+        append(HEALTH_LOG_ENV, "health");
+    } else {
+        append(REQUEST_LOG_ENV, &format!("{} {}", method, path));
     }
     let (status, text) = match (method.as_str(), path.as_str()) {
         ("GET", "/health") if ready => (200, r#"{"status":"ok"}"#.to_string()),
@@ -225,6 +314,13 @@ fn handle(stream: TcpStream, mode: &str, key: &str, alias: &str, ready: bool) {
                     std::process::id()
                 ),
             )
+        }
+        ("POST", "/v1/systemone") => match decide(&body) {
+            Some(reply) => reply,
+            None => (404, "{}".to_string()),
+        },
+        ("POST", "/v1/chat/completions") if classify_chat(&body).is_some() => {
+            (200, classify_chat(&body).unwrap())
         }
         ("POST", "/v1/chat/completions") if mode == "badchat" => {
             (500, r#"{"error":{"message":"broken"}}"#.to_string())
