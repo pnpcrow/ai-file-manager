@@ -751,36 +751,86 @@ mod tests {
             .contains("이미지를 열 수 없습니다"));
     }
 
+    /// A JPEG of `img` at `path`, with an EXIF Orientation tag when `orientation` is set.
+    fn jpeg_with_orientation(path: &Path, img: &image::RgbImage, orientation: Option<u8>) {
+        use image::ImageEncoder;
+        let mut bytes = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 95);
+        if let Some(o) = orientation {
+            // A TIFF block with one entry: Orientation (0x0112), a SHORT.
+            let exif = [
+                b"II*\0".as_slice(),
+                &[8, 0, 0, 0, 1, 0],
+                &[0x12, 0x01, 3, 0, 1, 0, 0, 0, o, 0, 0, 0],
+                &[0, 0, 0, 0],
+            ]
+            .concat();
+            enc.set_exif_metadata(exif).unwrap();
+        }
+        let (w, h) = img.dimensions();
+        enc.write_image(img, w, h, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
     #[test]
     fn the_reduced_copy_is_turned_upright_by_the_exif_orientation() {
-        use image::ImageEncoder;
-        // A TIFF block with one entry: Orientation (0x0112) = 6, "turn 90° clockwise".
-        let exif = [
-            b"II*\0".as_slice(),
-            &[8, 0, 0, 0, 1, 0],
-            &[0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0],
-            &[0, 0, 0, 0],
-        ]
-        .concat();
         let dir = tempfile::tempdir().unwrap();
-        for (name, wide) in [("plain.jpg", false), ("sideways.jpg", true)] {
-            let mut bytes = Vec::new();
-            let mut enc = image::codecs::jpeg::JpegEncoder::new(&mut bytes);
-            if wide {
-                enc.set_exif_metadata(exif.clone()).unwrap();
-            }
-            let img = image::RgbImage::new(1600, 800);
-            enc.write_image(&img, 1600, 800, image::ExtendedColorType::Rgb8)
-                .unwrap();
+        for (name, sideways) in [("plain.jpg", None), ("sideways.jpg", Some(6))] {
             let path = dir.path().join(name);
-            std::fs::write(&path, bytes).unwrap();
+            jpeg_with_orientation(&path, &image::RgbImage::new(1600, 800), sideways);
             let back = upright_thumbnail(&path).unwrap();
-            let size = if wide {
+            let size = if sideways.is_some() {
                 (THUMB_MAX / 2, THUMB_MAX)
             } else {
                 (THUMB_MAX, THUMB_MAX / 2)
             };
             assert_eq!((back.width(), back.height()), size, "{name}");
+        }
+    }
+
+    #[test]
+    fn every_exif_orientation_puts_the_corners_where_they_belong() {
+        const R: [u8; 3] = [255, 0, 0];
+        const G: [u8; 3] = [0, 255, 0];
+        const B: [u8; 3] = [0, 0, 255];
+        const W: [u8; 3] = [255, 255, 255];
+        // Stored: red top left, green top right, blue bottom left, white bottom right.
+        let img = image::RgbImage::from_fn(64, 32, |x, y| {
+            image::Rgb(match (x < 32, y < 16) {
+                (true, true) => R,
+                (false, true) => G,
+                (true, false) => B,
+                (false, false) => W,
+            })
+        });
+        let dir = tempfile::tempdir().unwrap();
+        // EXIF orientation -> upright size and corners (top left, top right,
+        // bottom left, bottom right).
+        for (o, size, corners) in [
+            (1, (64, 32), [R, G, B, W]),
+            (2, (64, 32), [G, R, W, B]), // mirrored left-right
+            (3, (64, 32), [W, B, G, R]), // turned 180°
+            (4, (64, 32), [B, W, R, G]), // mirrored top-bottom
+            (5, (32, 64), [R, B, G, W]), // mirrored across the main diagonal
+            (6, (32, 64), [B, R, W, G]), // turned 90° clockwise
+            (7, (32, 64), [W, G, B, R]), // mirrored across the other diagonal
+            (8, (32, 64), [G, W, R, B]), // turned 90° counterclockwise
+        ] {
+            let path = dir.path().join(format!("o{o}.jpg"));
+            jpeg_with_orientation(&path, &img, Some(o));
+            let back = upright_thumbnail(&path).unwrap().to_rgb8();
+            assert_eq!(back.dimensions(), size, "orientation {o}");
+            let (w, h) = size;
+            let at = [(4, 4), (w - 5, 4), (4, h - 5), (w - 5, h - 5)];
+            for ((x, y), want) in at.into_iter().zip(corners) {
+                let got = back.get_pixel(x, y).0;
+                let near = got.iter().zip(want).all(|(g, w)| g.abs_diff(w) < 40);
+                assert!(
+                    near,
+                    "orientation {o} at ({x}, {y}): {got:?}, want {want:?}"
+                );
+            }
         }
     }
 
