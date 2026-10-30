@@ -107,6 +107,11 @@ fn main() -> eframe::Result<()> {
         }
     };
 
+    // Folders Finder asks for come as an event, also during the launch (macOS only).
+    ai_file_manager::open_documents::install();
+    if let Some(d) = folder.as_ref().filter(|d| d.is_dir()) {
+        ai_file_manager::open_documents::started_on(d);
+    }
     let initial_dir = folder.filter(|d| d.is_dir()).unwrap_or(cwd);
     let _ = save_app_icon_assets(Path::new("assets"));
 
@@ -130,6 +135,8 @@ fn main() -> eframe::Result<()> {
                 let ctx = cc.egui_ctx.clone();
                 p.set_waker(move || ctx.request_repaint());
             }
+            let ctx = cc.egui_ctx.clone();
+            ai_file_manager::open_documents::set_waker(move || ctx.request_repaint());
             Ok(Box::new(
                 AiCommanderApp::new(initial_dir).with_instance(primary, emergency),
             ))
