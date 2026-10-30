@@ -6,7 +6,9 @@
 
 use ai_file_manager::ai_agent::LargeAiAgent;
 use ai_file_manager::ai_connection::AiFeature;
-use ai_file_manager::config::{AiConfig, AppConfig, FeatureRoute};
+use ai_file_manager::ai_runtime::ModelInstallerHub;
+use ai_file_manager::config::{AiConfig, AppConfig, FeatureRoute, Language};
+use ai_file_manager::i18n::I18n;
 use ai_file_manager::llm::manifest::Feature;
 use ai_file_manager::llm::store::{BlobRef, FileSet, InstalledState, Layout, RuntimeRecord};
 use ai_file_manager::llm::supervisor::{self, Launcher, RuntimeSupervisor, SupervisorConfig};
@@ -222,9 +224,17 @@ fn a_slow_answer_times_out_and_try_again_asks_the_model_again() {
     assert!(agent.pending_review.is_none());
     assert_eq!(w.script_requests().len(), 2);
 
-    // With the time it needs, the same model answers.
+    // With the time it needs, the same model answers. The server is up, so the
+    // panel says "writing", not "getting ready", while it does.
     agent.local_timeout = Duration::from_secs(10);
-    ask(&mut agent, &cfg, &w);
+    let dir = w.tmp.path();
+    agent.request_script_generation(&cfg, dir, dir, &[], &[], true);
+    let until = std::time::Instant::now() + Duration::from_millis(1000);
+    while agent.is_preparing() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(agent.is_busy() && !agent.is_preparing());
+    agent.wait(&cfg, true, Duration::from_secs(40));
     sup.shutdown();
     assert_eq!(agent.pending_review.expect("a script").script_code, SCRIPT);
 }
@@ -250,4 +260,22 @@ fn a_model_still_loading_says_so_and_try_again_gets_the_script() {
     ask(&mut agent, &cfg, &w);
     sup.shutdown();
     assert_eq!(agent.pending_review.expect("a script").script_code, SCRIPT);
+}
+
+#[test]
+fn the_panel_hands_the_hubs_data_folder_to_the_local_request() {
+    let _g = serial();
+    let w = world(false);
+    let mut cfg = local_config();
+    let mut hub = ModelInstallerHub::new(Some(w.layout.clone()));
+    let mut agent = LargeAiAgent::default();
+    let i18n = I18n::new(Language::Korean);
+    let dir = w.tmp.path().to_path_buf();
+    let ctx = eframe::egui::Context::default();
+    let _ = ctx.run(Default::default(), |ctx| {
+        eframe::egui::CentralPanel::default().show(ctx, |ui| {
+            agent.render_panel(ui, &mut cfg, &mut hub, &dir, &dir, &[], &[], &i18n, true);
+        });
+    });
+    assert_eq!(agent.runtime_layout, Some(w.layout.clone()));
 }
