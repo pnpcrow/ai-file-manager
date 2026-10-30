@@ -302,9 +302,13 @@ impl AiCommanderApp {
     /// Keys go to a text field, or a dialog covers the window: then the file pane
     /// takes no shortcuts (F8 must not open a delete confirmation under a modal).
     fn shortcuts_blocked(&self, ctx: &egui::Context) -> bool {
-        ctx.wants_keyboard_input()
-            || !matches!(self.modal, ModalDialog::None)
-            || self.needle3.runtime.dialog_open()
+        ctx.wants_keyboard_input() || self.modal_open()
+    }
+
+    /// A dialog of the app or of the installer hub is open. The rest of the UI is
+    /// drawn inert meanwhile.
+    fn modal_open(&self) -> bool {
+        !matches!(self.modal, ModalDialog::None) || self.needle3.runtime.dialog_open()
     }
 
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context, win_idx: usize) {
@@ -2916,6 +2920,7 @@ impl AiCommanderApp {
             return;
         }
         let show_hidden = self.config.layout.show_hidden_files;
+        let inert = self.modal_open();
 
         for win_idx in 1..self.window_mgr.windows.len() {
             if !self.window_mgr.windows[win_idx].open {
@@ -2945,12 +2950,15 @@ impl AiCommanderApp {
                 self.handle_keyboard_shortcuts(ctx, win_idx);
 
                 egui::TopBottomPanel::top(format!("top_bar_win_{}", win_idx)).show(ctx, |ui| {
+                    crate::ui_kit::inert_behind_modal(ui, inert);
                     self.render_top_menu_and_toolbar(ui, ctx, win_idx);
                 });
                 egui::TopBottomPanel::bottom(format!("bot_bar_win_{}", win_idx)).show(ctx, |ui| {
+                    crate::ui_kit::inert_behind_modal(ui, inert);
                     self.render_bottom_bars(ui, ctx, win_idx);
                 });
                 egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::ui_kit::inert_behind_modal(ui, inert);
                     self.render_commander_panes(ui, ctx, win_idx);
                 });
                 ThemeEngine::render_chromeless_window_frame(ctx, border_color);
@@ -2978,6 +2986,13 @@ impl eframe::App for AiCommanderApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frame(ctx);
+    }
+}
+
+impl AiCommanderApp {
+    /// One frame of the app; [`eframe::App::update`] without the frame handle.
+    fn frame(&mut self, ctx: &egui::Context) {
         if !self.fonts_initialized {
             ThemeEngine::apply_theme(ctx, &self.config.theme);
             self.fonts_initialized = true;
@@ -2993,6 +3008,8 @@ impl eframe::App for AiCommanderApp {
             self.close_root(ctx);
         }
         self.handle_keyboard_shortcuts(ctx, 0);
+        // While a dialog is open, nothing behind it takes clicks, Tab or Enter.
+        let inert = self.modal_open();
         if let Some(why) = &self.emergency {
             let text =
                 crate::ai_runtime::emergency_message(why, self.config.language == Language::Korean);
@@ -3007,11 +3024,13 @@ impl eframe::App for AiCommanderApp {
 
         // Top Menu & Toolbar
         egui::TopBottomPanel::top("main_top_panel").show(ctx, |ui| {
+            crate::ui_kit::inert_behind_modal(ui, inert);
             self.render_top_menu_and_toolbar(ui, ctx, 0);
         });
 
         // Bottom Status & Function Key Bar
         egui::TopBottomPanel::bottom("main_bottom_status_bar").show(ctx, |ui| {
+            crate::ui_kit::inert_behind_modal(ui, inert);
             self.render_bottom_bars(ui, ctx, 0);
         });
 
@@ -3024,6 +3043,7 @@ impl eframe::App for AiCommanderApp {
                 egui::TopBottomPanel::bottom("tty_bottom_dock")
                     .exact_height(tty_height)
                     .show(ctx, |ui| {
+                        crate::ui_kit::inert_behind_modal(ui, inert);
                         self.tty_mgr.render_ui(
                             ui,
                             &active_dir_0,
@@ -3038,6 +3058,7 @@ impl eframe::App for AiCommanderApp {
                 egui::TopBottomPanel::top("tty_top_dock")
                     .exact_height(tty_height)
                     .show(ctx, |ui| {
+                        crate::ui_kit::inert_behind_modal(ui, inert);
                         self.tty_mgr.render_ui(
                             ui,
                             &active_dir_0,
@@ -3054,6 +3075,7 @@ impl eframe::App for AiCommanderApp {
                     .open(&mut open)
                     .resizable(true)
                     .default_size([720.0, 340.0])
+                    .enabled(!inert)
                     .show(ctx, |ui| {
                         self.tty_mgr.render_ui(
                             ui,
@@ -3089,10 +3111,11 @@ impl eframe::App for AiCommanderApp {
             match self.config.layout.ai_sidebar_position {
                 DockPosition::Right => {
                     egui::SidePanel::right("large_ai_right_sidebar")
-                        .resizable(true)
+                        .resizable(!inert)
                         .default_width(self.config.layout.ai_sidebar_width)
                         .min_width(280.0)
                         .show(ctx, |ui| {
+                            crate::ui_kit::inert_behind_modal(ui, inert);
                             ai_executed = self.large_ai.render_panel(
                                 ui,
                                 &mut self.config.ai,
@@ -3107,10 +3130,11 @@ impl eframe::App for AiCommanderApp {
                 }
                 DockPosition::Left => {
                     egui::SidePanel::left("large_ai_left_sidebar")
-                        .resizable(true)
+                        .resizable(!inert)
                         .default_width(self.config.layout.ai_sidebar_width)
                         .min_width(280.0)
                         .show(ctx, |ui| {
+                            crate::ui_kit::inert_behind_modal(ui, inert);
                             ai_executed = self.large_ai.render_panel(
                                 ui,
                                 &mut self.config.ai,
@@ -3129,6 +3153,7 @@ impl eframe::App for AiCommanderApp {
                         .open(&mut open)
                         .resizable(true)
                         .default_size([480.0, 560.0])
+                        .enabled(!inert)
                         .show(ctx, |ui| {
                             ai_executed = self.large_ai.render_panel(
                                 ui,
@@ -3166,6 +3191,7 @@ impl eframe::App for AiCommanderApp {
             &self.large_ai.health,
             &mut self.needle3.runtime,
             is_ko,
+            inert,
         );
         if let Some(notice) = self.ai_settings.notice.take() {
             self.status_text = notice;
@@ -3173,6 +3199,7 @@ impl eframe::App for AiCommanderApp {
 
         // Central Commander Panes
         egui::CentralPanel::default().show(ctx, |ui| {
+            crate::ui_kit::inert_behind_modal(ui, inert);
             self.render_commander_panes(ui, ctx, 0);
         });
 
@@ -3203,6 +3230,7 @@ impl eframe::App for AiCommanderApp {
             &mut self.config.ai,
             &i18n,
             is_ko,
+            inert,
         ) {
             self.window_mgr.refresh_all_windows(show_hidden);
         }
@@ -3211,7 +3239,9 @@ impl eframe::App for AiCommanderApp {
 
         // Live Theme & Layout Editor Studio
         let prev_show_hidden = self.config.layout.show_hidden_files;
-        if self.theme_editor.render_window(ctx, &mut self.config)
+        if self
+            .theme_editor
+            .render_window(ctx, &mut self.config, inert)
             && self.config.layout.show_hidden_files != prev_show_hidden
         {
             self.window_mgr
@@ -3607,6 +3637,243 @@ mod shortcut_guard_tests {
         assert!(
             matches!(&app.modal, ModalDialog::ConfirmDelete { targets } if *targets == vec![file])
         );
+    }
+}
+
+#[cfg(test)]
+mod modal_focus_tests {
+    use super::AiCommanderApp;
+    use crate::ai_runtime::{HubDialog, ModelInstallerHub};
+    use crate::config::{AppConfig, ConnectionPreset, DockPosition, Language};
+    use crate::llm::manifest::Feature;
+    use crate::llm::store::Layout;
+    use crate::secrets::{KeyStoreHandle, MemoryKeyStore};
+    use crate::ui_kit;
+    use eframe::egui;
+    use std::sync::Arc;
+
+    const CONSENT: &str = "ai_install_consent";
+
+    /// The app in Korean with the terminal docked, one AI connection, and the AI
+    /// settings window open, so that "연결 삭제" and the terminal's input are on
+    /// screen.
+    fn app() -> (tempfile::TempDir, AiCommanderApp) {
+        app_in(DockPosition::Bottom, DockPosition::Right)
+    }
+
+    /// [`app`] with the terminal and the AI sidebar at `tty` and `ai`.
+    fn app_in(tty: DockPosition, ai: DockPosition) -> (tempfile::TempDir, AiCommanderApp) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "x").unwrap();
+        let mut cfg = AppConfig {
+            language: Language::Korean,
+            ..AppConfig::default()
+        };
+        cfg.layout.tty_position = tty;
+        cfg.layout.ai_sidebar_position = ai;
+        cfg.ai.large_ai_enabled = true;
+        cfg.layout.show_function_key_bar = true;
+        cfg.ai.add_connection(ConnectionPreset::Ollama);
+        cfg.key_store = KeyStoreHandle(Arc::new(MemoryKeyStore::new()));
+        let mut app = AiCommanderApp::with_config(dir, cfg);
+        let data = Layout::new(tmp.path().join("data"));
+        app.needle3.runtime = ModelInstallerHub::new(Some(data));
+        app.ai_settings.open = true;
+        (tmp, app)
+    }
+
+    fn run(app: &mut AiCommanderApp, ctx: &egui::Context, keys: &[egui::Key]) {
+        let events = keys
+            .iter()
+            .map(|&key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .collect();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 1000.0),
+            )),
+            // Long frames, so windows finish fading in (and take input) at once.
+            predicted_dt: 1.0,
+            events,
+            ..Default::default()
+        };
+        // Keeps the widgets' labels for `focusable` (debug builds only).
+        ctx.style_mut(|s| s.debug.show_interactive_widgets = true);
+        let _ = ctx.run(input, |ctx| app.frame(ctx));
+    }
+
+    fn open_consent(app: &mut AiCommanderApp) {
+        app.needle3.runtime.ask_install(Feature::Classify);
+        assert!(matches!(
+            app.needle3.runtime.dialog,
+            Some(HubDialog::Consent(_))
+        ));
+    }
+
+    fn focused(ctx: &egui::Context) -> Option<(egui::Id, egui::LayerId)> {
+        let id = ctx.memory(|m| m.focused())?;
+        Some((id, ctx.read_response(id)?.layer_id))
+    }
+
+    /// A widget drawn in the last frame.
+    #[derive(Debug)]
+    struct Widget {
+        id: egui::Id,
+        layer: egui::LayerId,
+        enabled: bool,
+        label: Option<String>,
+    }
+
+    /// The widgets of the last frame that Tab can stop at.
+    fn focusable(ctx: &egui::Context) -> Vec<Widget> {
+        ctx.viewport(|vp| {
+            // After `run`, `prev_pass` holds the frame that just ended.
+            let w = &vp.prev_pass.widgets;
+            w.layers()
+                .flat_map(|(_, rects)| rects.iter())
+                .filter(|r| r.sense.focusable)
+                .map(|r| Widget {
+                    id: r.id,
+                    layer: r.layer_id,
+                    enabled: r.enabled,
+                    label: w.info(r.id).and_then(|i| i.label.clone()),
+                })
+                .collect()
+        })
+    }
+
+    fn remove_button(ctx: &egui::Context) -> Widget {
+        let mut found = focusable(ctx);
+        found.retain(|w| w.label.as_deref() == Some("연결 삭제"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        found.pop().unwrap()
+    }
+
+    /// Focuses the "연결 삭제" button and presses Enter on it.
+    fn enter_on_remove(app: &mut AiCommanderApp, ctx: &egui::Context) -> Widget {
+        let button = remove_button(ctx);
+        ctx.memory_mut(|m| m.request_focus(button.id));
+        run(app, ctx, &[egui::Key::Enter]);
+        run(app, ctx, &[]);
+        button
+    }
+
+    /// The control for the tests below: without a dialog the screen's widgets are
+    /// enabled, and Enter on a focused "연결 삭제" removes the connection.
+    #[test]
+    fn without_a_dialog_enter_on_remove_removes_the_connection() {
+        let (_tmp, mut app) = app();
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        run(&mut app, &ctx, &[]);
+        let enabled = focusable(&ctx).iter().filter(|w| w.enabled).count();
+        assert!(enabled > 20, "{enabled}");
+        let button = enter_on_remove(&mut app, &ctx);
+        assert!(button.enabled);
+        assert!(app.config.ai.connections.is_empty());
+    }
+
+    /// Under the consent, every widget Tab could stop at outside the consent is
+    /// disabled: in the second window as well, with the terminal and the AI sidebar
+    /// docked on every side or floating, with the other tool windows open, "연결 삭제",
+    /// the terminal's input and the function keys (F8 deletes) included.
+    #[test]
+    fn the_screen_behind_the_consent_is_inert() {
+        use DockPosition::{Bottom, Floating, Left, Right, Top};
+        for (tty, ai) in [(Bottom, Right), (Top, Left), (Floating, Floating)] {
+            let (_tmp, mut app) = app_in(tty, ai);
+            app.open_window(0, None);
+            app.needle3.open_modal = true;
+            app.theme_editor.open = true;
+            let ctx = egui::Context::default();
+            run(&mut app, &ctx, &[]);
+            run(&mut app, &ctx, &[]);
+            let before = focusable(&ctx);
+            assert!(before.iter().filter(|w| w.enabled).count() > 40, "{tty:?}");
+            open_consent(&mut app);
+            run(&mut app, &ctx, &[]);
+            run(&mut app, &ctx, &[]);
+            let modal = ui_kit::modal_layer(CONSENT);
+            let behind: Vec<Widget> = focusable(&ctx)
+                .into_iter()
+                .filter(|w| w.layer != modal)
+                .collect();
+            // Most are still drawn; resize handles and the like go.
+            let (n, m) = (behind.len(), before.len());
+            assert!(n * 4 > m * 3, "{tty:?}: {n} of {m}");
+            let enabled: Vec<&Widget> = behind.iter().filter(|w| w.enabled).collect();
+            assert!(enabled.is_empty(), "{tty:?}/{ai:?}: {enabled:?}");
+            assert!(!remove_button(&ctx).enabled);
+        }
+    }
+
+    /// Enter on "연결 삭제" does nothing while the consent is open.
+    #[test]
+    fn enter_cannot_remove_a_connection_under_the_consent() {
+        let (_tmp, mut app) = app();
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        open_consent(&mut app);
+        run(&mut app, &ctx, &[]);
+        enter_on_remove(&mut app, &ctx);
+        assert_eq!(app.config.ai.connections.len(), 1);
+        assert!(matches!(
+            app.needle3.runtime.dialog,
+            Some(HubDialog::Consent(_))
+        ));
+    }
+
+    /// The consent takes the focus when it opens.
+    #[test]
+    fn the_consent_takes_the_focus_when_it_opens() {
+        let (_tmp, mut app) = app();
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        open_consent(&mut app);
+        run(&mut app, &ctx, &[]);
+        let anchor = ui_kit::modal_focus_anchor(CONSENT);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(anchor));
+    }
+
+    /// Pressing Tab again and again keeps the focus in the consent, and it moves
+    /// between the consent's own widgets. Enter on the way removes no connection.
+    #[test]
+    fn repeated_tab_never_leaves_the_consent() {
+        let (_tmp, mut app) = app();
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        open_consent(&mut app);
+        run(&mut app, &ctx, &[]);
+        let modal = ui_kit::modal_layer(CONSENT);
+        let anchor = ui_kit::modal_focus_anchor(CONSENT);
+        let mut seen = Vec::new();
+        for i in 0..120 {
+            run(&mut app, &ctx, &[egui::Key::Tab]);
+            let f = focused(&ctx);
+            assert!(f.is_some_and(|(_, l)| l == modal), "Tab {i}: {f:?}");
+            let (id, _) = f.unwrap();
+            if !seen.contains(&id) {
+                seen.push(id);
+            }
+            // Enter only on the anchor: on the consent's buttons it would install.
+            if id == anchor {
+                run(&mut app, &ctx, &[egui::Key::Enter]);
+            }
+        }
+        assert!(seen.len() >= 3, "{seen:?}");
+        assert_eq!(app.config.ai.connections.len(), 1);
+        assert!(matches!(
+            app.needle3.runtime.dialog,
+            Some(HubDialog::Consent(_))
+        ));
     }
 }
 
