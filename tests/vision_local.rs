@@ -370,3 +370,45 @@ fn a_connection_that_reads_images_describes_them_and_starts_no_local_model() {
         .unwrap()
         .contains("English"));
 }
+
+#[test]
+fn the_rename_plan_offers_the_models_names_unticked_and_applies_only_ticked_ones() {
+    use ai_file_manager::ai_needle3::{Needle3Engine, SmartRenameMode};
+    use ai_file_manager::fs_engine::FileEntry;
+    let _g = serial();
+    let w = world(true);
+    let (sup, _, _) = local_supervisor(&w, "ok");
+    let out = ask(&w, Task::Name, Limits::default());
+    sup.shutdown();
+    let entries: Vec<FileEntry> = w
+        .images
+        .iter()
+        .map(|p| FileEntry::from_path(p.clone()).unwrap())
+        .collect();
+    let mut n3 = Needle3Engine::default();
+    n3.rename_mode = SmartRenameMode::ImageContent;
+    n3.add_image_names(out.answers);
+    n3.generate_rename_plan(&entries, true);
+    let proposed: Vec<_> = n3
+        .rename_proposals
+        .iter()
+        .map(|p| (p.proposed_name.as_str(), p.selected))
+        .collect();
+    assert_eq!(
+        proposed,
+        [
+            ("Sunset_over_the_sea.JPG", false),
+            ("Sunset_over_the_sea.png", false)
+        ]
+    );
+    assert_eq!(n3.execute_rename_plan(true), 0);
+    assert!(w.images.iter().all(|p| p.exists()));
+
+    n3.generate_rename_plan(&entries, true);
+    n3.rename_proposals[1].selected = true;
+    assert_eq!(n3.execute_rename_plan(true), 1);
+    let dir = w.images[1].parent().unwrap();
+    assert!(w.images[0].exists());
+    assert!(!w.images[1].exists());
+    assert!(dir.join("Sunset_over_the_sea.png").exists());
+}
