@@ -6,10 +6,27 @@
 //! contents. An answer counts only if it is one of the offered folders; a d1 answer
 //! also needs at least the confidence threshold. Every other file keeps its rule result,
 //! with the reason why.
+//!
+//! [`route_for`] picks where the requests go (on the UI thread: it only reads the
+//! config, the install record and the connection health) and [`run`] sends them (on a
+//! worker thread). Nothing goes to an external connection without the user's consent
+//! for classification, and a route that cannot be used falls back to the rules, never
+//! to another AI (plan 3.7.5).
 
-use crate::ai_runtime::BuiltInOrganizeTemplate;
+use crate::ai_connection::{
+    AiEndpoint, AiError, AiFeature, ConnectionHealth, ConnectionTarget, OpenAiCompatClient,
+};
+use crate::ai_runtime::{BuiltInOrganizeTemplate, LocalModel, ModelInstallerHub};
+use crate::config::{AiConfig, FeatureRoute};
 use crate::fs_engine::FileEntry;
+use crate::llm::installer::FeatureStatus;
+use crate::llm::launch::Role;
+use crate::llm::manifest::Feature;
+use crate::llm::store::Layout;
+use crate::llm::supervisor::{self, RuntimeError};
 use serde_json::{json, Map, Value};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 /// Files per request: one shared state and one choice question per file.
 pub const BATCH_SIZE: usize = 32;
@@ -95,7 +112,7 @@ pub fn candidate_folders(tpl: &BuiltInOrganizeTemplate) -> Vec<String> {
 }
 
 /// The template's keywords per folder, as option descriptions for d1.
-fn folder_hints(tpl: &BuiltInOrganizeTemplate) -> Vec<(String, String)> {
+pub fn folder_hints(tpl: &BuiltInOrganizeTemplate) -> Vec<(String, String)> {
     candidate_folders(tpl)
         .into_iter()
         .map(|f| {
@@ -331,6 +348,382 @@ pub fn decide(
         } else {
             "no answer from the AI".to_string()
         }),
+    }
+}
+
+/// How long the worker waits for the local model to load. Longer, and this run uses
+/// the rules with "모델 준비 중" while the model goes on loading.
+pub const LOCAL_READY_WAIT: Duration = Duration::from_secs(20);
+
+/// Where the local classify model stands, from the install record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalState {
+    Ready,
+    NotInstalled,
+    Damaged(String),
+    Installing,
+    /// No data folder or no runtime for this computer.
+    Unavailable,
+}
+
+/// The local classify model's state as the hub knows it. Reads the install record at
+/// most every few seconds and checks file sizes only, so it is cheap on the UI thread.
+pub fn local_state(hub: &mut ModelInstallerHub) -> LocalState {
+    let ready = |m: &LocalModel| {
+        matches!(
+            m,
+            LocalModel::Status(FeatureStatus::Installed | FeatureStatus::UpdateAvailable)
+        )
+    };
+    let plain = hub.local_model_line(Feature::Classify).model;
+    if ready(&plain) || ready(&hub.local_model_line(Feature::ClassifyImages).model) {
+        return LocalState::Ready;
+    }
+    match plain {
+        LocalModel::Installing => LocalState::Installing,
+        LocalModel::Unavailable => LocalState::Unavailable,
+        LocalModel::Status(FeatureStatus::Damaged(f)) => LocalState::Damaged(f),
+        LocalModel::Status(_) => LocalState::NotInstalled,
+    }
+}
+
+/// Why a run uses the rules only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RulesWhy {
+    /// Classification is set to the rules: today's behaviour, nothing to say.
+    Off,
+    /// The local model was chosen but cannot be used.
+    Local(LocalState),
+    /// The chosen connection is gone from the settings.
+    NoConnection,
+    /// The connection (named) is external and classification was not allowed for it.
+    NoConsent(String),
+    /// The connection (named) failed too often and is left alone for a while.
+    Disconnected(String, Duration),
+    /// The connection (named) has neither chat nor `/v1/systemone`.
+    NoCapability(String),
+}
+
+impl RulesWhy {
+    /// The line shown above the plan; `None` for [`RulesWhy::Off`].
+    pub fn message(&self, is_ko: bool) -> Option<String> {
+        let ko = is_ko;
+        Some(match self {
+            RulesWhy::Off => return None,
+            RulesWhy::Local(LocalState::NotInstalled) if ko => {
+                "로컬 분류 모델(d1)이 설치되지 않아 규칙으로 분류했습니다.".into()
+            }
+            RulesWhy::Local(LocalState::NotInstalled) => {
+                "The local classify model (d1) is not installed, so the rules were used.".into()
+            }
+            RulesWhy::Local(LocalState::Damaged(f)) if ko => {
+                format!("로컬 분류 모델 파일({})이 손상되어 규칙으로 분류했습니다.", f)
+            }
+            RulesWhy::Local(LocalState::Damaged(f)) => {
+                format!("A file of the local classify model ({}) is damaged, so the rules were used.", f)
+            }
+            RulesWhy::Local(LocalState::Installing) if ko => {
+                "로컬 분류 모델을 설치하는 중이라 규칙으로 분류했습니다.".into()
+            }
+            RulesWhy::Local(LocalState::Installing) => {
+                "The local classify model is being installed, so the rules were used.".into()
+            }
+            RulesWhy::Local(_) if ko => {
+                "이 컴퓨터에서는 로컬 분류 모델을 쓸 수 없어 규칙으로 분류했습니다.".into()
+            }
+            RulesWhy::Local(_) => {
+                "The local classify model cannot run on this computer, so the rules were used.".into()
+            }
+            RulesWhy::NoConnection if ko => {
+                "분류에 고른 AI 연결이 없어 규칙으로 분류했습니다. 설정에서 다시 고르세요.".into()
+            }
+            RulesWhy::NoConnection => {
+                "The AI connection chosen for classification is gone, so the rules were used. Choose one again in the settings.".into()
+            }
+            RulesWhy::NoConsent(name) if ko => format!(
+                "'{}'에 파일 정보를 보내는 데 동의하지 않아 아무것도 보내지 않고 규칙으로 분류했습니다. AI 설정에서 동의할 수 있습니다.",
+                name
+            ),
+            RulesWhy::NoConsent(name) => format!(
+                "Sending file details to '{}' was not allowed, so nothing was sent and the rules were used. You can allow it in the AI settings.",
+                name
+            ),
+            RulesWhy::Disconnected(name, left) if ko => format!(
+                "'{}' 연결이 끊겨({}초 뒤 다시 시도) 규칙으로 분류했습니다.",
+                name,
+                left.as_secs()
+            ),
+            RulesWhy::Disconnected(name, left) => format!(
+                "'{}' is disconnected (tried again in {} s), so the rules were used.",
+                name,
+                left.as_secs()
+            ),
+            RulesWhy::NoCapability(name) if ko => {
+                format!("'{}'는 분류에 쓸 수 없어(채팅·결정 API 없음) 규칙으로 분류했습니다.", name)
+            }
+            RulesWhy::NoCapability(name) => format!(
+                "'{}' cannot classify (no chat or decision API), so the rules were used.",
+                name
+            ),
+        })
+    }
+
+    /// Whether to offer installing the local model.
+    pub fn wants_install(&self) -> bool {
+        matches!(
+            self,
+            RulesWhy::Local(LocalState::NotInstalled | LocalState::Damaged(_))
+        )
+    }
+}
+
+/// Where one run's requests go.
+#[derive(Debug, Clone)]
+pub enum Route {
+    Rules(RulesWhy),
+    /// d1 on the app's llama-server ([`Role::Classify`]).
+    Local,
+    /// `/v1/systemone` of an external connection (it falls back to chat on 404).
+    D1External(ConnectionTarget),
+    /// Chat classification on an external connection.
+    Chat(ConnectionTarget),
+}
+
+/// Picks the route of a run from the classify setting. Cheap: no network.
+pub fn route_for(
+    cfg: &AiConfig,
+    local: &LocalState,
+    health: &ConnectionHealth,
+    now: Instant,
+) -> Route {
+    let available = *local == LocalState::Ready;
+    match cfg.routes.effective_classify(available) {
+        FeatureRoute::Off => match cfg.route(AiFeature::Classify) {
+            FeatureRoute::Local => Route::Rules(RulesWhy::Local(local.clone())),
+            _ => Route::Rules(RulesWhy::Off),
+        },
+        FeatureRoute::Local => Route::Local,
+        FeatureRoute::External(id) => {
+            let (Some(conn), Some(target)) = (cfg.connection(&id), cfg.connection_target(&id))
+            else {
+                return Route::Rules(RulesWhy::NoConnection);
+            };
+            if !conn.has_consent(AiFeature::Classify) {
+                return Route::Rules(RulesWhy::NoConsent(conn.name.clone()));
+            }
+            if let Some(left) = health.disconnected_for(&id, now) {
+                return Route::Rules(RulesWhy::Disconnected(conn.name.clone(), left));
+            }
+            if target.caps.systemone {
+                Route::D1External(target)
+            } else if target.caps.chat {
+                Route::Chat(target)
+            } else {
+                Route::Rules(RulesWhy::NoCapability(conn.name.clone()))
+            }
+        }
+    }
+}
+
+/// What a run is about. `rules[i]` is the rule result of `files[i]`.
+#[derive(Debug, Clone)]
+pub struct Job {
+    pub files: Vec<FileFacts>,
+    pub rules: Vec<Guess>,
+    pub folders: Vec<String>,
+    pub hints: Vec<(String, String)>,
+    pub threshold: f32,
+    pub is_ko: bool,
+    /// The data folder of the local runtime.
+    pub layout: Option<Layout>,
+}
+
+/// Shared between the worker and the UI.
+#[derive(Debug, Default)]
+pub struct Progress {
+    /// Files answered (by the model or the rules) so far.
+    pub done: AtomicUsize,
+    /// Waiting for the local model to load.
+    pub preparing: AtomicBool,
+    /// Set by the UI: stop after the current request.
+    pub cancel: AtomicBool,
+}
+
+/// The result of a run.
+#[derive(Debug, Clone, Default)]
+pub struct Outcome {
+    /// One per file of the job, in order.
+    pub guesses: Vec<Guess>,
+    /// A line for the user: why the rules were used, or "일부 규칙으로 처리됨".
+    pub note: Option<String>,
+    /// Offer installing the local model.
+    pub install_hint: bool,
+    /// The connection whose `/v1/systemone` turned out missing (404/405/501).
+    pub systemone_unsupported: Option<String>,
+    pub cancelled: bool,
+}
+
+fn local_error_note(e: &RuntimeError, is_ko: bool) -> String {
+    match (e, is_ko) {
+        (RuntimeError::Preparing(_), true) => {
+            "로컬 분류 모델을 준비하는 중이라 이번에는 규칙으로 분류했습니다. 준비가 끝나면 다시 분석하세요.".into()
+        }
+        (RuntimeError::Preparing(_), false) => {
+            "The local classify model is getting ready, so the rules were used this time. Analyze again when it is ready.".into()
+        }
+        (e, true) => format!("로컬 AI를 쓸 수 없어 규칙으로 분류했습니다: {}", e.message(true)),
+        (e, false) => format!("The local AI cannot be used, so the rules were used: {}", e.message(false)),
+    }
+}
+
+/// Sends the batches one after another with `ask`. A failed request ends the model's
+/// part of the run: that batch and the rest keep their rule results.
+fn batches(
+    job: &Job,
+    progress: &Progress,
+    out: &mut Outcome,
+    external: bool,
+    mut ask: impl FnMut(&[FileFacts]) -> Result<(Vec<Verdict>, Source), AiError>,
+) {
+    let is_ko = job.is_ko;
+    let mut failed: Option<AiError> = None;
+    for (b, chunk) in job.files.chunks(BATCH_SIZE).enumerate() {
+        if progress.cancel.load(Ordering::SeqCst) {
+            out.cancelled = true;
+            return;
+        }
+        let start = b * BATCH_SIZE;
+        if failed.is_none() {
+            match ask(chunk) {
+                Ok((verdicts, source)) => {
+                    for (i, v) in verdicts.iter().enumerate().take(chunk.len()) {
+                        out.guesses[start + i] =
+                            decide(&job.rules[start + i], v, source, job.threshold, is_ko);
+                    }
+                }
+                Err(e) => failed = Some(e),
+            }
+        }
+        if failed.is_some() {
+            for i in start..start + chunk.len() {
+                let rule = &job.rules[i];
+                out.guesses[i] = Guess {
+                    reason: if is_ko {
+                        format!("{} (AI 요청 실패)", rule.reason)
+                    } else {
+                        format!("{} (the AI request failed)", rule.reason)
+                    },
+                    ..rule.clone()
+                };
+            }
+        }
+        progress.done.fetch_add(chunk.len(), Ordering::SeqCst);
+    }
+    if let Some(e) = failed {
+        out.note = Some(match (external, is_ko) {
+            (true, true) => format!("일부 규칙으로 처리됨(외부 서버 오류): {}", e.message(true)),
+            (true, false) => format!(
+                "Partly sorted by the rules (external server error): {}",
+                e.message(false)
+            ),
+            (false, true) => format!(
+                "일부 규칙으로 처리됨(로컬 AI 서버 오류): {}",
+                e.message(true)
+            ),
+            (false, false) => format!(
+                "Partly sorted by the rules (local AI server error): {}",
+                e.message(false)
+            ),
+        });
+    }
+}
+
+/// Runs `job` on `route`. Blocks on the network and on the local model, so call it on
+/// a worker thread. Every file gets a result: the model's when it is acceptable, else
+/// its rule result with the reason.
+pub fn run(job: &Job, route: Route, health: &ConnectionHealth, progress: &Progress) -> Outcome {
+    let is_ko = job.is_ko;
+    let mut out = Outcome {
+        guesses: job.rules.clone(),
+        ..Outcome::default()
+    };
+    let n = job.files.len().min(job.rules.len());
+    out.guesses.truncate(n);
+    let job = &Job {
+        files: job.files[..n].to_vec(),
+        rules: job.rules[..n].to_vec(),
+        ..job.clone()
+    };
+    let folders = &job.folders;
+    let sleep = |d: Duration| std::thread::sleep(d);
+    match route {
+        Route::Rules(why) => {
+            out.note = why.message(is_ko);
+            out.install_hint = why.wants_install();
+            progress.done.store(n, Ordering::SeqCst);
+        }
+        Route::Local => {
+            let Some(layout) = &job.layout else {
+                out.note = RulesWhy::Local(LocalState::Unavailable).message(is_ko);
+                return out;
+            };
+            progress.preparing.store(true, Ordering::SeqCst);
+            let ep =
+                supervisor::for_layout(layout).endpoint_within(Role::Classify, LOCAL_READY_WAIT);
+            progress.preparing.store(false, Ordering::SeqCst);
+            match ep {
+                Err(e) => {
+                    out.install_hint =
+                        matches!(e, RuntimeError::NotInstalled(_) | RuntimeError::Broken(..));
+                    out.note = Some(local_error_note(&e, is_ko));
+                }
+                Ok(ep) => batches(job, progress, &mut out, false, |b| {
+                    let req = systemone_request(b, folders, &job.hints);
+                    let a = ep.decide(&req)?;
+                    Ok((read_systemone(&a, b.len(), folders), Source::D1Local))
+                }),
+            }
+        }
+        Route::D1External(target) | Route::Chat(target) => {
+            run_external(job, target, health, progress, &mut out, sleep);
+        }
+    }
+    out
+}
+
+fn run_external(
+    job: &Job,
+    target: ConnectionTarget,
+    health: &ConnectionHealth,
+    progress: &Progress,
+    out: &mut Outcome,
+    sleep: impl Fn(Duration) + Copy,
+) {
+    let folders = &job.folders;
+    let id = target.id.clone();
+    let mut use_d1 = target.caps.systemone;
+    let chat_ok = target.caps.chat;
+    let client = OpenAiCompatClient::new(target);
+    let mut unsupported = false;
+    batches(job, progress, out, true, |b| {
+        if use_d1 {
+            let req = systemone_request(b, folders, &job.hints);
+            match health.run(&id, || client.decide(&req), sleep) {
+                Ok(a) => return Ok((read_systemone(&a, b.len(), folders), Source::D1External)),
+                // No decision API after all: the same connection's chat (brief PR 8).
+                Err(AiError::Unsupported { .. }) if chat_ok => {
+                    use_d1 = false;
+                    unsupported = true;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let req = chat_request(b, folders);
+        let text = health.run(&id, || client.chat(&req), sleep)?;
+        Ok((read_chat(&text, b.len(), folders), Source::ExternalChat))
+    });
+    if unsupported {
+        out.systemone_unsupported = Some(id);
     }
 }
 
