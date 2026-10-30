@@ -11,6 +11,7 @@
 use crate::secrets::SecretString;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -315,6 +316,8 @@ pub enum AiError {
     Disconnected {
         remaining: Duration,
     },
+    /// Not sent: the run was cancelled or its consent revoked ([`SendGuard`]).
+    Stopped(Halt),
 }
 
 impl AiError {
@@ -392,6 +395,14 @@ impl AiError {
                 "Disconnected after repeated failures, pausing for {} s. Press [Reconnect] in the settings to try now",
                 remaining.as_secs()
             ),
+            (Self::Stopped(Halt::ConsentRevoked), true) => {
+                "중단됨: 동의가 철회되어 보내지 않았습니다".to_string()
+            }
+            (Self::Stopped(Halt::ConsentRevoked), false) => {
+                "Stopped: the consent was revoked, so nothing was sent".to_string()
+            }
+            (Self::Stopped(Halt::Cancelled), true) => "취소되어 보내지 않았습니다".to_string(),
+            (Self::Stopped(Halt::Cancelled), false) => "Cancelled; not sent".to_string(),
         }
     }
 }
@@ -669,6 +680,52 @@ impl AiEndpoint for OpenAiCompatClient {
     }
 }
 
+/// Why a [`SendGuard`] let nothing more go out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Halt {
+    /// The settings no longer allow this run's connection and host (the UI checks
+    /// them every frame and sets the flag).
+    ConsentRevoked,
+    Cancelled,
+}
+
+/// The flags a worker's requests obey. Checked right before every network send,
+/// retries included, and while a retry waits.
+#[derive(Debug, Clone, Copy)]
+pub struct SendGuard<'a> {
+    pub cancel: &'a AtomicBool,
+    pub consent_revoked: &'a AtomicBool,
+}
+
+/// How often a retry wait looks at its [`SendGuard`].
+pub const GUARD_POLL: Duration = Duration::from_millis(50);
+
+impl SendGuard<'_> {
+    /// `Err` once nothing more may be sent. A revoked consent wins over a cancel.
+    pub fn check(&self) -> Result<(), Halt> {
+        if self.consent_revoked.load(Ordering::SeqCst) {
+            return Err(Halt::ConsentRevoked);
+        }
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(Halt::Cancelled);
+        }
+        Ok(())
+    }
+
+    /// `sleep`s `wait` in steps of at most [`GUARD_POLL`], ending early when the guard
+    /// stops the run.
+    fn wait(&self, wait: Duration, sleep: &impl Fn(Duration)) -> Result<(), Halt> {
+        let mut left = wait;
+        while !left.is_zero() {
+            self.check()?;
+            let step = left.min(GUARD_POLL);
+            sleep(step);
+            left -= step;
+        }
+        self.check()
+    }
+}
+
 /// Failures in a row that mark a connection disconnected.
 pub const FAILURES_TO_DISCONNECT: u32 = 3;
 /// How long a disconnected connection is left alone.
@@ -727,11 +784,38 @@ impl ConnectionHealth {
     pub fn run<T>(
         &self,
         id: &str,
+        call: impl FnMut() -> Result<T, AiError>,
+        sleep: impl Fn(Duration),
+    ) -> Result<T, AiError> {
+        self.run_with(id, None, call, sleep)
+    }
+
+    /// [`run`](Self::run) for a worker that can be cancelled or lose its consent: the
+    /// guard is checked right before each send (the retry too) and during the retry
+    /// wait, which it cuts short. A stop ends with [`AiError::Stopped`] and is not
+    /// counted as a failure of the connection.
+    pub fn run_guarded<T>(
+        &self,
+        id: &str,
+        guard: &SendGuard,
+        call: impl FnMut() -> Result<T, AiError>,
+        sleep: impl Fn(Duration),
+    ) -> Result<T, AiError> {
+        self.run_with(id, Some(guard), call, sleep)
+    }
+
+    fn run_with<T>(
+        &self,
+        id: &str,
+        guard: Option<&SendGuard>,
         mut call: impl FnMut() -> Result<T, AiError>,
         sleep: impl Fn(Duration),
     ) -> Result<T, AiError> {
         if let Some(remaining) = self.disconnected_for(id, Instant::now()) {
             return Err(AiError::Disconnected { remaining });
+        }
+        if let Some(g) = guard {
+            g.check().map_err(AiError::Stopped)?;
         }
         let mut result = call();
         if let Err(AiError::RateLimited {
@@ -740,7 +824,17 @@ impl ConnectionHealth {
         }) = &result
         {
             if *wait <= MAX_RETRY_AFTER {
-                sleep(*wait);
+                let waited = match guard {
+                    Some(g) => g.wait(*wait, &sleep),
+                    None => {
+                        sleep(*wait);
+                        Ok(())
+                    }
+                };
+                if let Err(halt) = waited {
+                    self.record(id, result.as_ref().map(|_| ()), Instant::now());
+                    return Err(AiError::Stopped(halt));
+                }
                 result = call();
             }
         }

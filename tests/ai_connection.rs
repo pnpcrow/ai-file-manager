@@ -2,12 +2,14 @@
 
 use ai_file_manager::ai_connection::{
     endpoint_url, is_loopback, test_connection, turn_off_unsupported, AiEndpoint, AiError,
-    AiFeature, Capabilities, ChatRequest, ConnectionHealth, ConnectionTarget, OpenAiCompatClient,
-    StepOutcome, TestStep, ThinkingOff, DISCONNECT_FOR, FAILURES_TO_DISCONNECT,
+    AiFeature, Capabilities, ChatRequest, ConnectionHealth, ConnectionTarget, Halt,
+    OpenAiCompatClient, SendGuard, StepOutcome, TestStep, ThinkingOff, DISCONNECT_FOR,
+    FAILURES_TO_DISCONNECT, GUARD_POLL,
 };
 use ai_file_manager::config::{AppConfig, ConnectionPreset};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -390,6 +392,139 @@ fn a_429_waits_for_retry_after_once() {
         |_| panic!("no wait for a 401"),
     );
     assert_eq!(tries, 1);
+}
+
+fn busy() -> Result<(), AiError> {
+    Err(AiError::RateLimited {
+        retry_after: Some(Duration::from_secs(1)),
+        body: String::new(),
+    })
+}
+
+#[test]
+fn a_guarded_send_checks_consent_and_cancel_before_every_try() {
+    let (cancel, revoked) = (AtomicBool::new(false), AtomicBool::new(false));
+    let guard = SendGuard {
+        cancel: &cancel,
+        consent_revoked: &revoked,
+    };
+    let health = ConnectionHealth::default();
+
+    // Stopped before the first send: nothing is sent and nothing counts as a failure.
+    for (c, r, halt) in [
+        (true, false, Halt::Cancelled),
+        (false, true, Halt::ConsentRevoked),
+        (true, true, Halt::ConsentRevoked),
+    ] {
+        cancel.store(c, Ordering::SeqCst);
+        revoked.store(r, Ordering::SeqCst);
+        for _ in 0..FAILURES_TO_DISCONNECT {
+            let out = health.run_guarded("c1", &guard, || -> Result<(), _> { panic!() }, |_| {});
+            assert_eq!(out, Err(AiError::Stopped(halt)));
+        }
+    }
+    assert!(health.disconnected_for("c1", Instant::now()).is_none());
+    cancel.store(false, Ordering::SeqCst);
+    revoked.store(false, Ordering::SeqCst);
+
+    // A 429 wait is slept in short steps; a revoke in the first ends it, unsent.
+    let mut tries = 0;
+    let slept = Mutex::new(Vec::new());
+    let out = health.run_guarded(
+        "c1",
+        &guard,
+        || {
+            tries += 1;
+            busy()
+        },
+        |d| {
+            slept.lock().unwrap().push(d);
+            revoked.store(true, Ordering::SeqCst);
+        },
+    );
+    assert_eq!(out, Err(AiError::Stopped(Halt::ConsentRevoked)));
+    assert_eq!(
+        (tries, slept.lock().unwrap().clone()),
+        (1, vec![GUARD_POLL])
+    );
+
+    // A cancel in the last step still keeps the retry unsent.
+    revoked.store(false, Ordering::SeqCst);
+    let mut tries = 0;
+    let total = Mutex::new(Duration::ZERO);
+    let out = health.run_guarded(
+        "c1",
+        &guard,
+        || {
+            tries += 1;
+            busy()
+        },
+        |d| {
+            let mut t = total.lock().unwrap();
+            *t += d;
+            if *t == Duration::from_secs(1) {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        },
+    );
+    assert_eq!(out, Err(AiError::Stopped(Halt::Cancelled)));
+    assert_eq!((tries, *total.lock().unwrap()), (1, Duration::from_secs(1)));
+
+    // Nothing set: the retry goes out once after the whole wait, as without a guard.
+    cancel.store(false, Ordering::SeqCst);
+    let mut tries = 0;
+    let total = Mutex::new(Duration::ZERO);
+    let out = health.run_guarded(
+        "c1",
+        &guard,
+        || {
+            tries += 1;
+            busy()
+        },
+        |d| *total.lock().unwrap() += d,
+    );
+    assert!(matches!(out, Err(AiError::RateLimited { .. })));
+    assert_eq!((tries, *total.lock().unwrap()), (2, Duration::from_secs(1)));
+}
+
+#[test]
+fn a_revoke_during_a_real_429_wait_ends_it_at_once() {
+    let calls = Arc::new(Mutex::new(0));
+    let n = calls.clone();
+    let (base, _) = fake_server(move |_, _| {
+        *n.lock().unwrap() += 1;
+        Some((
+            "429 Too Many Requests",
+            vec![("Retry-After", "5".to_string())],
+            String::new(),
+        ))
+    });
+    let client = OpenAiCompatClient::new(target(&base, ""));
+    let (cancel, revoked) = (AtomicBool::new(false), AtomicBool::new(false));
+    let guard = SendGuard {
+        cancel: &cancel,
+        consent_revoked: &revoked,
+    };
+    let started = Instant::now();
+    let out = std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            revoked.store(true, Ordering::SeqCst);
+        });
+        ConnectionHealth::default().run_guarded(
+            "c1",
+            &guard,
+            || client.chat(&hello()),
+            std::thread::sleep,
+        )
+    });
+    assert_eq!(out, Err(AiError::Stopped(Halt::ConsentRevoked)));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(*calls.lock().unwrap(), 1);
 }
 
 #[test]

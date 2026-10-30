@@ -94,6 +94,15 @@ fn decide(body: &[u8]) -> Option<(u16, String)> {
     if mode == "garbage" {
         return Some((200, r#"{"answers": {"#.to_string()));
     }
+    // Too many requests; the answer says to retry after 2 s.
+    if mode == "busy" {
+        return Some((429, r#"{"error":{"message":"busy"}}"#.to_string()));
+    }
+    // No decision API, answered after a pause.
+    if let Some(ms) = mode.strip_prefix("slow404:") {
+        std::thread::sleep(Duration::from_millis(ms.parse().ok()?));
+        return None;
+    }
     let n = DECIDED.fetch_add(1, Ordering::SeqCst);
     if let Some(max) = mode.strip_prefix("dieafter:") {
         if n >= max.parse().unwrap() {
@@ -371,9 +380,10 @@ fn handle(stream: TcpStream, mode: &str, key: &str, alias: &str, ready: bool) {
     let mut out = stream;
     let _ = write!(
         out,
-        "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n{}",
         status,
         text.len(),
+        if status == 429 { "Retry-After: 2\r\n" } else { "" },
         text
     );
 }
