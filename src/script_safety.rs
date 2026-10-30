@@ -90,6 +90,9 @@ pub enum Reason {
     /// A loop in a script that changes files: it may never end, or change more than
     /// the list shows.
     LoopChange,
+    /// A character PowerShell reads as a quote, dash or space although it does not
+    /// look like one (`’`, `–`, a no-break space).
+    LookAlike(char),
 }
 
 impl Reason {
@@ -177,6 +180,14 @@ impl Reason {
                 "파일을 바꾸는 스크립트에는 반복문을 쓸 수 없습니다. 파일마다 한 줄씩 써 주세요"
                     .to_string()
             }
+            (Self::LookAlike(c), true) => format!(
+                "PowerShell이 따옴표·대시·공백으로 읽는 문자 U+{:04X}('{c}')는 쓸 수 없습니다. ' \" - 와 일반 공백을 써 주세요",
+                *c as u32
+            ),
+            (Self::LookAlike(c), false) => format!(
+                "U+{:04X} ('{c}') is read by PowerShell as a quote, dash or space; use ' \" - and plain spaces",
+                *c as u32
+            ),
             (Self::LoopChange, false) => {
                 "A script that changes files cannot use loops; write one line per file".to_string()
             }
@@ -281,6 +292,16 @@ fn shown(p: &Path, root: &Path) -> String {
 /// reasons it may not run.
 pub fn plan(script: &str, root: &Path, shell: Shell) -> Plan {
     let mut ctx = Ctx::new(script, root, shell);
+    if shell.ps() {
+        for (i, text) in script.lines().enumerate() {
+            if text.trim_start().starts_with('#') {
+                continue;
+            }
+            if let Some(c) = text.chars().find(|c| is_look_alike(*c)) {
+                ctx.problem(i + 1, Reason::LookAlike(c));
+            }
+        }
+    }
     for line in logical_lines(script, shell) {
         match line {
             Logical::Code { line, text, joined } => ctx.line(line, &text, joined),
@@ -348,6 +369,24 @@ fn logical_lines(script: &str, shell: Shell) -> Vec<Logical> {
         i += 1;
     }
     out
+}
+
+/// Quotes, dashes and spaces PowerShell takes for `'`, `"`, `-` and ` `.
+fn is_look_alike(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2018}'..='\u{201E}'
+            | '\u{2013}'..='\u{2015}'
+            | '\u{00A0}'
+            | '\u{0085}'
+            | '\u{2000}'..='\u{200B}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{3000}'
+            | '\u{FEFF}'
+    )
 }
 
 fn contains_unquoted(text: &str, needle: &str) -> bool {
@@ -475,6 +514,20 @@ impl Lexer<'_> {
                     self.end_statement();
                     self.i += 1;
                 }
+                '@' if self.shell.ps()
+                    && self
+                        .peek(1)
+                        .is_some_and(|c| c.is_alphanumeric() || c == '_') =>
+                {
+                    // `@params`: splatting passes options nobody sees here.
+                    self.out
+                        .problems
+                        .push(Reason::Dynamic("@… (splatting)".into()));
+                    match self.word() {
+                        Some(w) => self.stmt.push(w),
+                        None => return,
+                    }
+                }
                 '@' if self.shell.ps() && matches!(self.peek(1), Some('{') | Some('(')) => {
                     // `@{…}` hashtable, `@(…)` array.
                     let hashtable = self.peek(1) == Some('{');
@@ -539,9 +592,15 @@ impl Lexer<'_> {
                 '1' | '2' | '3' | '4' | '5' | '6' | '*' if self.peek(1) == Some('>') => {
                     self.redirect()
                 }
+                // `. script`, `.('cmd')`, `.'cmd'`, `.$cmd`, `.{…}` where a command
+                // starts.
                 '.' if self.shell.ps()
-                    && self.stmt.is_empty()
-                    && matches!(self.peek(1), Some(' ') | Some('\t')) =>
+                    && (self.stmt.is_empty()
+                        || matches!(self.stmt.last(), Some(Word::Op(op)) if op == "="))
+                    && matches!(
+                        self.peek(1),
+                        Some(' ' | '\t' | '\'' | '"' | '$' | '(' | '{')
+                    ) =>
                 {
                     self.out
                         .problems
@@ -823,6 +882,12 @@ impl Lexer<'_> {
                 let name: String = self.c[self.i + 1..end].iter().collect();
                 self.i = end + 1;
                 let plain = name.chars().all(|c| c.is_alphanumeric() || c == '_');
+                if self.shell.ps() && !plain {
+                    // `${C:\x}` reads or writes a file; `${function:f}` and friends.
+                    self.out
+                        .problems
+                        .push(Reason::Dynamic(format!("${{{name}}}")));
+                }
                 let text = self.c[start..self.i].iter().collect();
                 (text, plain.then(|| self.var_name(&name)))
             }
@@ -849,6 +914,13 @@ impl Lexer<'_> {
                 let text = self.c[start..self.i].iter().collect();
                 // `$env:X` and other scoped names are not script variables.
                 let plain = !name.contains(':');
+                if let Some((scope, _)) = name.split_once(':') {
+                    let known = ["env", "global", "local", "script", "private", "using"];
+                    if !known.contains(&scope.to_lowercase().as_str()) {
+                        // `$C:x` is a file, `$alias:ls` an alias, `$function:f` code.
+                        self.out.problems.push(Reason::Dynamic(format!("${name}")));
+                    }
+                }
                 (text, plain.then(|| self.var_name(&name)))
             }
         }
@@ -1470,7 +1542,8 @@ impl<'a> Ctx<'a> {
                     return self.statement(rest, line, false);
                 }
                 [Word::Expr(t), Word::Op(eq), ..] if eq == "=" && t.starts_with('$') => {
-                    if t.contains('.') {
+                    if t.contains('.') || t.contains(':') {
+                        // `$env:Path = …` changes what later commands run.
                         // `$file.IsReadOnly = $false` changes the file.
                         self.problem(line, Reason::Dynamic(t.clone()));
                     }
@@ -2820,6 +2893,81 @@ mod tests {
                 "{script}"
             );
         }
+    }
+
+    #[test]
+    fn look_alike_quotes_dashes_and_spaces_are_refused() {
+        let (_t, root) = folder();
+        for script in [
+            "Get-Content \u{2018}a.txt\u{2019}",
+            "Remove-Item 'a.txt'\u{2019}; Remove-Item \u{2018}docs'",
+            "Write-Output \u{201C}x\u{201D}",
+            "Get-ChildItem \u{2013}Recurse",
+            "Get-ChildItem\u{00A0}-Recurse",
+            "Write-Output 'x\u{3000}y'",
+        ] {
+            let p = ps(script, &root);
+            assert!(
+                matches!(reasons(&p).first(), Some(Reason::LookAlike(_))),
+                "{script}: {:?}",
+                p.problems
+            );
+        }
+        // In a comment, and in sh, they are only text.
+        assert!(ps("# \u{2018}메모\u{2019}\nGet-ChildItem", &root).can_run());
+        assert!(sh("echo \u{2018}x\u{2019}", &root).can_run());
+    }
+
+    #[test]
+    fn splatting_and_dot_calls_are_refused() {
+        let (_t, root) = folder();
+        for script in [
+            "$p = @{ Path = 'C:\\' }\nGet-ChildItem @p",
+            "Remove-Item @args",
+            ".('Remove-Item') 'a.txt'",
+            ".'Remove-Item' 'a.txt'",
+            ".\"Remove-Item\" 'a.txt'",
+            "$c = 'Remove-Item'\n.$c 'a.txt'",
+            ".{ Remove-Item 'a.txt' }",
+            "$x = .('Remove-Item') 'a.txt'",
+            "Get-ChildItem | .('Remove-Item')",
+        ] {
+            let p = ps(script, &root);
+            assert!(
+                reasons(&p).iter().any(|r| matches!(r, Reason::Dynamic(_))),
+                "{script}: {:?}",
+                p.problems
+            );
+        }
+        // Not a call: a number, a relative path, an e-mail address in a word.
+        assert!(ps("Write-Output .5", &root).can_run());
+        assert!(ps("Write-Output a@b.c", &root).can_run());
+    }
+
+    #[test]
+    fn provider_and_scoped_variables_are_refused() {
+        let (_t, root) = folder();
+        for (script, why) in [
+            ("${C:\\x} = 'data'", "${C:\\x}"),
+            ("Write-Output ${C:\\x}", "${C:\\x}"),
+            ("$c:x = 'data'", "$c:x"),
+            ("$alias:ls = 'Remove-Item'", "$alias:ls"),
+            ("$function:f = { Remove-Item 'a.txt' }", "$function:f"),
+            ("Write-Output ${env:Path}", "${env:Path}"),
+        ] {
+            assert!(
+                reasons(&ps(script, &root)).contains(&Reason::Dynamic(why.into())),
+                "{script}: {:?}",
+                ps(script, &root).problems
+            );
+        }
+        assert_eq!(
+            reasons(&ps("$env:Path = 'x'", &root)),
+            [Reason::Dynamic("$env:Path".into())]
+        );
+        assert!(ps("Write-Output $env:USERNAME $script:x", &root).can_run());
+        // sh `${x:-y}` is only a default.
+        assert!(sh("echo ${x:-y}", &root).can_run());
     }
 
     #[test]
