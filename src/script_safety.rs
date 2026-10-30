@@ -2629,6 +2629,31 @@ mod tests {
     }
 
     #[test]
+    fn a_new_name_is_a_name_not_a_path() {
+        let (_t, root) = folder();
+        for name in ["../x.txt", "docs/x.txt", ".."] {
+            let p = ps(
+                &format!("Rename-Item -LiteralPath 'a.txt' -NewName '{name}'"),
+                &root,
+            );
+            assert_eq!(reasons(&p), vec![Reason::Outside(name.into())], "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_named_outside_is_outside_even_through_a_link_back_in() {
+        let (tmp, root) = folder();
+        let link = tmp.path().join("into-work");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        let raw = link.join("a.txt").display().to_string();
+        assert_eq!(
+            reasons(&sh(&format!("rm '{raw}'"), &root)),
+            vec![Reason::Outside(raw)]
+        );
+    }
+
+    #[test]
     fn links_are_refused() {
         let (_t, root) = folder();
         assert_eq!(reasons(&sh("ln -s /etc x", &root)), vec![Reason::Link]);

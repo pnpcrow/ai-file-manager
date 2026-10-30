@@ -1161,9 +1161,7 @@ impl LargeAiAgent {
                             );
                         }
 
-                        let can_execute = !review.audit.blocked_by_policy
-                            && review.plan.can_run()
-                            && (!needs_high_risk_ack || review.user_confirmed_high_risk);
+                        let can_execute = review.can_approve();
 
                         ui.horizontal_wrapped(|ui| {
                             ui.add_enabled_ui(can_execute, |ui| {
@@ -1287,6 +1285,20 @@ fn run_script(script: &str, dir: &Path) -> std::io::Result<std::process::Output>
             .args(["-c", script])
             .current_dir(dir)
             .output()
+    }
+}
+
+impl PendingScriptReview {
+    /// The approve button is enabled: the policy allows it, the change list has no
+    /// reason against it, and a high risk was confirmed.
+    pub fn can_approve(&self) -> bool {
+        let needs_high_risk_ack = matches!(
+            self.audit.overall_risk,
+            SecurityRiskLevel::HighWarning | SecurityRiskLevel::CriticalDanger
+        );
+        !self.audit.blocked_by_policy
+            && self.plan.can_run()
+            && (!needs_high_risk_ack || self.user_confirmed_high_risk)
     }
 }
 
@@ -2174,6 +2186,22 @@ mod tests {
         assert!(!work.join("n.txt").exists());
         assert!(agent.execution_history[0].undone);
         assert!(!agent.undo_run(0, true), "once only");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approve_needs_a_clean_change_list_and_a_confirmed_risk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (agent, _) = reviewed(tmp.path(), "ls");
+        assert!(agent.pending_review.unwrap().can_approve());
+        let (agent, _) = reviewed(tmp.path(), "touch ../x");
+        assert!(!agent.pending_review.unwrap().can_approve());
+        let (agent, _) = reviewed(tmp.path(), "rm -rf docs");
+        let mut review = agent.pending_review.unwrap();
+        assert!(review.plan.can_run());
+        assert!(!review.can_approve(), "a high risk is confirmed first");
+        review.user_confirmed_high_risk = true;
+        assert!(review.can_approve());
     }
 
     #[cfg(unix)]

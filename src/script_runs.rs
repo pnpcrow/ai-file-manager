@@ -535,6 +535,18 @@ mod tests {
         assert_eq!(read(away.join("b.txt")), "outside");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn links_are_not_followed_into_a_backup_or_the_trash() {
+        let f = folder();
+        let away = f.runs.parent().unwrap().join("away");
+        fs::create_dir(&away).unwrap();
+        std::os::unix::fs::symlink(&away, f.root.join("docs/link")).unwrap();
+        let mut budget = u64::MAX;
+        let e = copy_tree(&f.root.join("docs"), &f.runs.join("x"), &mut budget).unwrap_err();
+        assert!(e.to_string().contains("link"), "{e}");
+    }
+
     #[test]
     fn backups_over_the_limit_stop_the_run() {
         let mut budget = 0;
