@@ -3449,9 +3449,9 @@ mod shortcut_guard_tests {
             .collect();
         files.sort();
         format!(
-            "modal={} preview={} pane={} sel={} marked={} dir={:?} status={:?} windows={} \
+            "modal={:?} preview={} pane={} sel={} marked={} dir={:?} status={:?} windows={} \
              tabs={} files={files:?}",
-            !matches!(app.modal, ModalDialog::None),
+            std::mem::discriminant(&app.modal),
             app.preview.open,
             win.active_pane,
             tab.selected_idx,
@@ -3532,6 +3532,23 @@ mod shortcut_guard_tests {
         for key in PANE_KEYS {
             let (tmp, mut app) = app_for(key);
             open_consent(&mut app);
+            let before = snapshot(&tmp, &app);
+            press(&mut app, &[key]);
+            assert_eq!(
+                snapshot(&tmp, &app),
+                before,
+                "{key:?} acted under the modal"
+            );
+        }
+    }
+
+    /// The app's own dialogs keep the file pane's keys off as well. F8 under the
+    /// checksum list must not swap it for a delete confirmation.
+    #[test]
+    fn no_file_pane_key_acts_under_an_app_dialog() {
+        for key in PANE_KEYS {
+            let (tmp, mut app) = app_for(key);
+            app.modal = ModalDialog::ChecksumsView { items: Vec::new() };
             let before = snapshot(&tmp, &app);
             press(&mut app, &[key]);
             assert_eq!(
