@@ -1588,8 +1588,14 @@ impl<'a> Ctx<'a> {
 
     /// Network addresses, .NET calls and file methods anywhere in a word.
     fn check_word(&mut self, w: &Word, line: usize) {
+        let var;
         let text = match w {
             Word::Lit { text, .. } | Word::Expr(text) | Word::Group(text) => text,
+            // `$ExecutionContext` passed on as it is.
+            Word::Var(name) => {
+                var = format!("${name}");
+                &var
+            }
             _ => return,
         };
         let lower = text.to_lowercase();
@@ -2797,6 +2803,23 @@ mod tests {
         assert_eq!(p.changes[1].to, root.join("b/a.txt"));
         let p = sh("mkdir -p b/c\nmv a.txt b/c/d", &root);
         assert_eq!(p.changes[1].to, root.join("b/c/d"));
+    }
+
+    #[test]
+    fn the_execution_context_is_refused_however_it_is_reached() {
+        let (_t, root) = folder();
+        for script in [
+            "Write-Output $ExecutionContext",
+            "$ExecutionContext.InvokeCommand.InvokeScript('ls')",
+            "Write-Output \"$($executioncontext.SessionState)\"",
+            "Get-ChildItem | Select-Object @{n='x';e={$ExecutionContext.SessionState}}",
+        ] {
+            assert_eq!(
+                reasons(&ps(script, &root)),
+                [Reason::Dynamic("$ExecutionContext".into())],
+                "{script}"
+            );
+        }
     }
 
     #[test]
