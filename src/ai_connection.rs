@@ -81,6 +81,32 @@ impl AiFeature {
         }
     }
 
+    /// What this feature sends to a connection, as the consent question says it.
+    /// Changing it means bumping [`Self::sent_fields_version`].
+    pub fn sent_fields(self, is_ko: bool) -> &'static str {
+        match (self, is_ko) {
+            (Self::Script, true) => "입력한 요청 문장, 현재 폴더와 대상 폴더의 전체 경로, 선택한 파일 이름(최대 30개)",
+            (Self::Script, false) => "your request, the full paths of the current and target folders, and the names of up to 30 selected files",
+            (Self::Classify, true) => "파일 이름, 크기, 수정일(폴더 경로와 파일 내용은 보내지 않음)",
+            (Self::Classify, false) => "file names, sizes and modification dates (no folder paths and no file contents)",
+            (Self::Vision, true) => "이미지 파일의 축소본",
+            (Self::Vision, false) => "reduced copies of image files",
+            (Self::Embed, true) => "파일 이름과 문서 내용 일부",
+            (Self::Embed, false) => "file names and parts of document text",
+        }
+    }
+
+    /// The version of [`Self::sent_fields`]. A consent counts only for the version it
+    /// was given for, so the user is asked again when what is sent changes. Consent
+    /// saved before versions existed reads as 0.
+    pub fn sent_fields_version(self) -> u32 {
+        match self {
+            // 1: name, extension, size and modified date (PR 8).
+            Self::Classify => 1,
+            Self::Vision | Self::Script | Self::Embed => 0,
+        }
+    }
+
     /// Whether a connection with `caps` can serve this feature, and if not, why.
     pub fn supported_by(self, caps: &Capabilities, is_ko: bool) -> Result<(), &'static str> {
         let ok = match self {

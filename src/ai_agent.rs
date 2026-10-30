@@ -127,16 +127,7 @@ struct ScriptJob {
 /// What the consent prompt says about sending `feature` to `conn`.
 pub fn consent_text(conn: &ConnectionProfile, feature: AiFeature, is_ko: bool) -> String {
     let host = crate::ai_connection::url_host(&conn.base_url);
-    let what = match (feature, is_ko) {
-        (AiFeature::Script, true) => "입력한 요청 문장, 현재 폴더와 대상 폴더의 전체 경로, 선택한 파일 이름(최대 30개)",
-        (AiFeature::Script, false) => "your request, the full paths of the current and target folders, and the names of up to 30 selected files",
-        (AiFeature::Classify, true) => "파일 이름, 경로, 크기, 수정 날짜",
-        (AiFeature::Classify, false) => "file names, paths, sizes and modification dates",
-        (AiFeature::Vision, true) => "이미지 파일의 축소본",
-        (AiFeature::Vision, false) => "reduced copies of image files",
-        (AiFeature::Embed, true) => "파일 이름과 문서 내용 일부",
-        (AiFeature::Embed, false) => "file names and parts of document text",
-    };
+    let what = feature.sent_fields(is_ko);
     if conn.is_external() {
         if is_ko {
             format!(
