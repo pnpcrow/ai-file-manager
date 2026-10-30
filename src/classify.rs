@@ -547,6 +547,38 @@ pub struct Progress {
     pub preparing: AtomicBool,
     /// Set by the UI: stop after the current request.
     pub cancel: AtomicBool,
+    /// Set by the UI when the current settings no longer allow sending to this run's
+    /// connection and host ([`ConsentScope::still_given`]): no further batch is sent.
+    pub consent_revoked: AtomicBool,
+}
+
+/// The connection and host an external run sends to, checked against the current
+/// settings before each batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsentScope {
+    pub connection_id: String,
+    /// [`crate::ai_connection::url_origin`] of the address the run sends to.
+    pub origin: String,
+}
+
+impl ConsentScope {
+    /// The scope of `route`; `None` for a route that sends nothing off this computer.
+    pub fn of(route: &Route) -> Option<Self> {
+        match route {
+            Route::D1External(t) | Route::Chat(t) => Some(ConsentScope {
+                connection_id: t.id.clone(),
+                origin: crate::ai_connection::url_origin(&t.base_url),
+            }),
+            Route::Rules(_) | Route::Local => None,
+        }
+    }
+
+    /// Whether `cfg` still lets classification data go to this connection and host:
+    /// the connection exists, still points at the same origin and has the consent.
+    pub fn still_given(&self, cfg: &AiConfig) -> bool {
+        cfg.connection(&self.connection_id)
+            .is_some_and(|c| c.origin() == self.origin && c.has_consent(AiFeature::Classify))
+    }
 }
 
 /// The result of a run.
@@ -561,6 +593,9 @@ pub struct Outcome {
     /// The connection whose `/v1/systemone` turned out missing (404/405/501).
     pub systemone_unsupported: Option<String>,
     pub cancelled: bool,
+    /// Stopped because the consent was revoked during the run: the files not sent yet
+    /// kept their rule results.
+    pub consent_revoked: bool,
 }
 
 fn local_error_note(e: &RuntimeError, is_ko: bool) -> String {
@@ -593,7 +628,23 @@ fn batches(
             return;
         }
         let start = b * BATCH_SIZE;
-        if failed.is_none() {
+        // Checked before every batch: a consent revoked mid-run sends nothing more.
+        if failed.is_none() && progress.consent_revoked.load(Ordering::SeqCst) {
+            out.consent_revoked = true;
+        }
+        if out.consent_revoked {
+            for i in start..start + chunk.len() {
+                let rule = &job.rules[i];
+                out.guesses[i] = Guess {
+                    reason: if is_ko {
+                        format!("{} (동의 철회로 보내지 않음)", rule.reason)
+                    } else {
+                        format!("{} (not sent: consent revoked)", rule.reason)
+                    },
+                    ..rule.clone()
+                };
+            }
+        } else if failed.is_none() {
             match ask(chunk) {
                 Ok((verdicts, source)) => {
                     for (i, v) in verdicts.iter().enumerate().take(chunk.len()) {
@@ -618,6 +669,14 @@ fn batches(
             }
         }
         progress.done.fetch_add(chunk.len(), Ordering::SeqCst);
+    }
+    if out.consent_revoked {
+        out.note = Some(if is_ko {
+            "중단됨: 분류 동의가 철회되어 남은 파일은 보내지 않고 규칙으로 분류했습니다. 이미 받은 답은 그대로 씁니다.".into()
+        } else {
+            "Stopped: the consent for classification was revoked, so the remaining files were not sent and the rules were used. Answers already received are kept.".into()
+        });
+        return;
     }
     if let Some(e) = failed {
         out.note = Some(match (external, is_ko) {

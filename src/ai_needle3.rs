@@ -67,6 +67,8 @@ struct OrganizeJob {
     result: Arc<Mutex<Option<classify::Outcome>>>,
     total: usize,
     dir: PathBuf,
+    /// The connection and host an external run sends to; `None` for the local model.
+    consent: Option<classify::ConsentScope>,
 }
 
 /// The files of a fresh template plan, waiting for `render_window` (it has the AI
@@ -181,6 +183,8 @@ pub struct Needle3Engine {
     pub organize_note: Option<String>,
     /// The note is about a local model that is missing or damaged.
     organize_install_hint: bool,
+    /// The last classification stopped because its consent was revoked.
+    pub organize_consent_revoked: bool,
     organize_pending: Option<PendingClassify>,
     organize_job: Option<OrganizeJob>,
     /// Shared with the large-AI agent, so a connection that failed there waits here too.
@@ -211,6 +215,7 @@ impl Default for Needle3Engine {
             organize_undo_stack: Vec::new(),
             organize_note: None,
             organize_install_hint: false,
+            organize_consent_revoked: false,
             organize_pending: None,
             organize_job: None,
             health: ConnectionHealth::default(),
@@ -237,6 +242,7 @@ impl Needle3Engine {
         self.cancel_organize_classify();
         self.organize_note = None;
         self.organize_install_hint = false;
+        self.organize_consent_revoked = false;
         self.organize_proposals.clear();
         let mut files = Vec::new();
         let org_templates = builtin_organize_templates();
@@ -338,6 +344,7 @@ impl Needle3Engine {
             is_ko,
             layout: self.runtime.layout.clone(),
         };
+        let consent = classify::ConsentScope::of(&route);
         let progress = Arc::new(Progress::default());
         let result = Arc::new(Mutex::new(None));
         let (p, r) = (progress.clone(), result.clone());
@@ -364,6 +371,7 @@ impl Needle3Engine {
             result,
             total: self.organize_proposals.len(),
             dir: pending.dir,
+            consent,
         });
     }
 
@@ -397,6 +405,20 @@ impl Needle3Engine {
         }
         self.organize_note = out.note;
         self.organize_install_hint = out.install_hint;
+        self.organize_consent_revoked = out.consent_revoked;
+    }
+
+    /// Tells a running external classification to send no further batch once the
+    /// current settings no longer allow its connection and host. Runs every frame, in
+    /// the same frame as a change in the settings window (it renders first).
+    fn check_organize_consent(&self, ai_cfg: &AiConfig) {
+        if let Some(job) = &self.organize_job {
+            if let Some(scope) = &job.consent {
+                if !scope.still_given(ai_cfg) {
+                    job.progress.consent_revoked.store(true, Ordering::SeqCst);
+                }
+            }
+        }
     }
 
     /// What the header says about who classifies.
@@ -916,6 +938,7 @@ impl Needle3Engine {
             // Closed: a running classification is stale.
             self.cancel_organize_classify();
         }
+        self.check_organize_consent(ai_cfg);
         if !self.open_modal && self.pending_conflicts.is_empty() {
             return false;
         }

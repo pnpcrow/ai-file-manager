@@ -587,6 +587,37 @@ fn a_cancelled_run_stops_before_the_next_batch() {
     assert!(w.requests().is_empty());
 }
 
+#[test]
+fn a_run_whose_consent_is_revoked_sends_nothing_more_and_says_so() {
+    let _g = serial();
+    let w = world(false);
+    let srv = external(&w, Some("first"));
+    let (cfg, _) = external_config(&srv.base, true, true);
+    let route = route_for(
+        &cfg,
+        &LocalState::Ready,
+        &ConnectionHealth::default(),
+        Instant::now(),
+    );
+    let progress = Progress::default();
+    progress.consent_revoked.store(true, Ordering::SeqCst);
+    let out = run(
+        &job(40, None),
+        route,
+        &ConnectionHealth::default(),
+        &progress,
+    );
+    assert!(out.consent_revoked && !out.cancelled);
+    rules_kept(&out, 0..40, "(동의 철회로 보내지 않음)");
+    assert!(out
+        .note
+        .clone()
+        .unwrap()
+        .starts_with("중단됨: 분류 동의가 철회되어"));
+    assert_eq!(progress.done.load(Ordering::SeqCst), 40);
+    assert!(w.requests().is_empty());
+}
+
 /// The organize window: plain files the rules put in `Misc_Files`.
 fn window_files(dir: &Path, n: usize) -> Vec<ai_file_manager::fs_engine::FileEntry> {
     (0..n)
@@ -803,4 +834,82 @@ fn the_window_says_why_the_rules_were_used_when_the_local_model_is_missing() {
     let note = win.engine.organize_note.clone().unwrap_or_default();
     assert!(note.contains("규칙"), "{}", note);
     assert_eq!(win.folders(), rules_plan(3));
+}
+
+/// Frames `win` until the fake server logged `n` requests.
+fn frames_until_requests(win: &mut Window, cfg: &mut AiConfig, w: &World, n: usize) {
+    let until = Instant::now() + Duration::from_secs(20);
+    while w.requests().len() < n {
+        assert!(Instant::now() < until, "no request reached the server");
+        win.frame(cfg);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn frames_until_done(win: &mut Window, cfg: &mut AiConfig) {
+    let until = Instant::now() + Duration::from_secs(20);
+    while win.engine.organize_classifying() {
+        assert!(Instant::now() < until, "the classification did not end");
+        win.frame(cfg);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Answers arrive 1.5 s after each request, so the test acts while the first of the
+/// three batches (70 files) is on the server.
+const SLOW: &str = "slowpick:1500:Media/Screenshots";
+
+#[test]
+fn revoking_the_consent_mid_run_stops_the_remaining_batches() {
+    let _g = serial();
+    let w = world(false);
+    let srv = external(&w, Some(SLOW));
+    let _ext = treat_as_external_for_tests("127.0.0.1");
+    let (mut cfg, id) = external_config(&srv.base, true, true);
+    let mut win = Window::open(&w, 70);
+    frames_until_requests(&mut win, &mut cfg, &w, 1);
+    // The settings window revokes the consent; the organize window sees it this frame.
+    cfg.revoke_consent(&id, AiFeature::Classify);
+    frames_until_done(&mut win, &mut cfg);
+
+    assert_eq!(w.requests(), ["POST /v1/systemone"]);
+    assert!(win.engine.organize_consent_revoked);
+    let note = win.engine.organize_note.clone().unwrap_or_default();
+    assert!(note.starts_with("중단됨: 분류 동의가 철회되어"), "{}", note);
+    let p = &win.engine.organize_proposals;
+    // The batch that was already sent keeps its answers; the rest keep the rules.
+    for (i, prop) in p.iter().enumerate() {
+        if i < 32 {
+            assert_eq!(prop.source, Source::D1External, "{i}");
+        } else {
+            assert_eq!(
+                (prop.source, prop.target_subfolder.as_str()),
+                (Source::Rules, "Misc_Files"),
+                "{i}"
+            );
+            assert!(
+                prop.reason.ends_with("(동의 철회로 보내지 않음)"),
+                "{}",
+                prop.reason
+            );
+        }
+    }
+}
+
+#[test]
+fn moving_the_connection_to_another_host_mid_run_stops_the_remaining_batches() {
+    let _g = serial();
+    let w = world(false);
+    let srv = external(&w, Some(SLOW));
+    let _ext = treat_as_external_for_tests("127.0.0.1");
+    let (mut cfg, id) = external_config(&srv.base, true, true);
+    let mut win = Window::open(&w, 70);
+    frames_until_requests(&mut win, &mut cfg, &w, 1);
+    // The run sends to the old host and port. A consent given for the new address
+    // replaces the old one and does not cover the run.
+    cfg.connection_mut(&id).unwrap().base_url = "http://127.0.0.1:9".into();
+    assert!(cfg.grant_consent(&id, AiFeature::Classify, "http://127.0.0.1:9"));
+    frames_until_done(&mut win, &mut cfg);
+    assert_eq!(w.requests(), ["POST /v1/systemone"]);
+    assert!(win.engine.organize_consent_revoked);
 }

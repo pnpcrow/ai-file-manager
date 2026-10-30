@@ -37,6 +37,8 @@
 //! - `garbage`: 200 with a body that is not JSON.
 //! - `dieafter:<n>`: like `first` for `n` requests; at the next one the server exits
 //!   without answering.
+//! - `slowpick:<ms>:<option>`: like `pick`, each answer sent that long after the
+//!   request (which is logged at once).
 //!
 //! A chat request whose user message is classify JSON (`folders` and `files`) gets,
 //! in prose and a code fence, every file id mapped to the first folder.
@@ -93,6 +95,14 @@ fn decide(body: &[u8]) -> Option<(u16, String)> {
             std::process::exit(3);
         }
     }
+    let mode = match mode.strip_prefix("slowpick:") {
+        Some(rest) => {
+            let (ms, option) = rest.split_once(':')?;
+            std::thread::sleep(Duration::from_millis(ms.parse().ok()?));
+            format!("pick:{option}")
+        }
+        None => mode,
+    };
     let req: serde_json::Value = serde_json::from_slice(body).ok()?;
     let mut answers = serde_json::Map::new();
     for (id, q) in req["questions"].as_object()? {
