@@ -456,6 +456,23 @@ impl Lexer<'_> {
                     self.end_statement();
                     self.i += 1;
                 }
+                '@' if self.shell.ps() && matches!(self.peek(1), Some('{') | Some('(')) => {
+                    // `@{…}` hashtable, `@(…)` array.
+                    let hashtable = self.peek(1) == Some('{');
+                    match self.matching(self.i + 1) {
+                        Some(end) => {
+                            let inner: String = self.c[self.i + 2..end].iter().collect();
+                            self.out.nested.push((inner, hashtable));
+                            self.stmt
+                                .push(Word::Expr(self.c[self.i..=end].iter().collect()));
+                            self.i = end + 1;
+                        }
+                        None => {
+                            self.out.problems.push(Reason::Unclosed);
+                            return;
+                        }
+                    }
+                }
                 '{' => match self.matching(self.i) {
                     Some(end) => {
                         let inner: String = self.c[self.i + 1..end].iter().collect();
@@ -1463,6 +1480,12 @@ impl<'a> Ctx<'a> {
             return;
         };
         let name = match first {
+            // `0, 16` in `.Substring(0, 16)`: a number starts an expression.
+            Word::Lit { text, .. }
+                if self.shell.ps() && text.starts_with(|c: char| c.is_ascii_digit()) =>
+            {
+                return
+            }
             Word::Lit { text, quoted } if !quoted || !self.shell.ps() => command_name(text),
             // An expression on its own (a string, a variable, `(…)`) prints it.
             _ => return,
@@ -2582,6 +2605,27 @@ mod tests {
         assert_eq!(reasons(&p), vec![Reason::UnknownPath("b.txt".into())]);
         let p = sh("cd \"$X\"\ncd docs\nrm b.txt", &root);
         assert_eq!(reasons(&p), vec![Reason::UnknownPath("b.txt".into())]);
+    }
+
+    #[test]
+    fn hashtables_and_arrays_are_read_inside() {
+        let (_t, root) = folder();
+        let p = ps(
+            "Get-ChildItem | Select-Object Name, @{Name='KB';Expression={[math]::Round($_.Length / 1KB, 1)}}\n\
+             $names = @('a.txt', 'docs')",
+            &root,
+        );
+        assert_eq!(p, Plan::default());
+        let p = ps(
+            "Get-ChildItem | Select-Object @{Name='x';Expression={Remove-Item 'a.txt'}}",
+            &root,
+        );
+        assert_eq!(reasons(&p), vec![Reason::DeleteNotAlone]);
+        let p = ps("$x = @(Invoke-WebRequest 'example.com')", &root);
+        assert_eq!(
+            reasons(&p),
+            vec![Reason::Network("invoke-webrequest".into())]
+        );
     }
 
     #[test]
