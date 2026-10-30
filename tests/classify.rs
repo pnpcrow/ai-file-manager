@@ -644,7 +644,7 @@ impl Window {
             files,
         } = self;
         let _ = ctx.run(Default::default(), |ctx| {
-            engine.render_window(ctx, dir, files, cfg, i18n, true);
+            engine.render_window(ctx, dir, files, cfg, i18n, true, false);
         });
         start.elapsed()
     }

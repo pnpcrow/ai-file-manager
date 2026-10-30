@@ -289,8 +289,33 @@ pub struct ModalResponse<R> {
     pub dismissed: bool,
 }
 
+/// Greys out `ui` and everything added to it after this while a modal is open, so
+/// that neither clicks nor Tab and Enter reach it. A disabled widget gives up the
+/// keyboard focus the moment it would get it.
+pub fn inert_behind_modal(ui: &mut egui::Ui, modal_open: bool) {
+    if modal_open {
+        ui.disable();
+    }
+}
+
+/// The id of the invisible widget at the top of a [`modal`] that holds the keyboard
+/// focus when nothing in the modal has it.
+pub fn modal_focus_anchor(id: &str) -> egui::Id {
+    egui::Id::new((id, "focus"))
+}
+
+/// The layer a [`modal`] with this `id` is drawn on.
+pub fn modal_layer(id: &str) -> egui::LayerId {
+    egui::LayerId::new(egui::Order::Foreground, egui::Id::new((id, "modal")))
+}
+
 /// A centred, `width` wide window over a dimmed backdrop that takes the clicks meant
 /// for the screen behind it. There is no title bar; `add` draws everything inside.
+///
+/// The modal keeps the keyboard: when it opens, and whenever the focus is outside it
+/// (Tab past its last widget, Escape), the focus goes to an invisible anchor at its
+/// top, and the next Tab reaches its first widget. The screen behind should be drawn
+/// with [`inert_behind_modal`] so that Tab never stops there.
 pub fn modal<R>(
     ctx: &egui::Context,
     id: &str,
@@ -302,8 +327,15 @@ pub fn modal<R>(
     let backdrop_clicked = egui::Area::new(egui::Id::new((id, "backdrop")))
         .order(egui::Order::Foreground)
         .fixed_pos(screen.min)
+        .movable(false)
+        .sense(egui::Sense::hover())
         .show(ctx, |ui| {
-            let (rect, response) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            // Clicks only: Tab does not stop on the backdrop.
+            let sense = egui::Sense {
+                focusable: false,
+                ..egui::Sense::click()
+            };
+            let (rect, response) = ui.allocate_exact_size(screen.size(), sense);
             ui.painter().rect_filled(rect, 0.0, p.backdrop);
             response.clicked()
         })
@@ -322,11 +354,28 @@ pub fn modal<R>(
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .fixed_size(egui::vec2(width, 0.0))
         .frame(frame)
-        .show(ctx, |ui| add(ui));
+        .show(ctx, |ui| {
+            let at = egui::Rect::from_min_size(ui.cursor().min, egui::Vec2::ZERO);
+            let anchor = ui.interact(
+                at,
+                modal_focus_anchor(id),
+                egui::Sense::focusable_noninteractive(),
+            );
+            (anchor, add(ui))
+        });
     let inner = shown.and_then(|r| {
         // Keep the window above its own backdrop.
         ctx.move_to_top(r.response.layer_id);
-        r.inner
+        let (anchor, inner) = r.inner?;
+        let layer = r.response.layer_id;
+        let focus_inside = ctx
+            .memory(|m| m.focused())
+            .and_then(|f| ctx.read_response(f))
+            .is_some_and(|f| f.layer_id == layer);
+        if !focus_inside {
+            anchor.request_focus();
+        }
+        Some(inner)
     });
     let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     ModalResponse {
@@ -357,6 +406,53 @@ mod tests {
         );
         assert_eq!(DARK.tone(Tone::Danger), (DARK.danger, DARK.danger_soft));
         assert_eq!(LIGHT.tone(Tone::Neutral).1, LIGHT.bg_subtle);
+    }
+
+    /// One frame: a button on the screen, then a modal with two buttons.
+    fn modal_frame(ctx: &egui::Context, key: Option<egui::Key>) {
+        let events = key
+            .into_iter()
+            .map(|key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .collect();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            predicted_dt: 1.0,
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.push_id("screen", |ui| ui.button("screen"));
+            });
+            modal(ctx, "m", 300.0, |ui| {
+                ui.push_id("first", |ui| ui.button("first"));
+                ui.push_id("second", |ui| ui.button("second"));
+            });
+        });
+    }
+
+    /// Tab from the modal's anchor goes to the modal's first widget, even when the
+    /// screen behind is not made inert.
+    #[test]
+    fn tab_from_the_anchor_goes_to_the_first_widget_of_the_modal() {
+        let ctx = egui::Context::default();
+        modal_frame(&ctx, None);
+        modal_frame(&ctx, None);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(modal_focus_anchor("m")));
+        modal_frame(&ctx, Some(egui::Key::Tab));
+        let first = ctx.memory(|m| m.focused()).unwrap();
+        let layer = ctx.read_response(first).unwrap().layer_id;
+        assert_eq!(layer, modal_layer("m"));
+        assert_ne!(first, modal_focus_anchor("m"));
     }
 
     #[test]

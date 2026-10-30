@@ -901,6 +901,7 @@ impl Needle3Engine {
     }
 
     /// Renders the local organize tools window (rule-based organize, rename, conflict resolver, model downloads)
+    #[allow(clippy::too_many_arguments)]
     pub fn render_window(
         &mut self,
         ctx: &egui::Context,
@@ -909,6 +910,7 @@ impl Needle3Engine {
         ai_cfg: &mut AiConfig,
         i18n: &I18n,
         is_ko: bool,
+        inert: bool,
     ) -> bool {
         if !self.open_modal {
             // Closed: a running classification is stale.
@@ -934,6 +936,7 @@ impl Needle3Engine {
             .open(&mut open)
             .resizable(true)
             .default_size([880.0, 640.0])
+            .enabled(!inert)
             .show(ctx, |ui| {
                 // Status header: who classifies (the Classify route of the settings).
                 egui::Frame::group(ui.style()).show(ui, |ui| {

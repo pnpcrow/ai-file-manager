@@ -236,7 +236,12 @@ impl Default for ThemeLayoutEditorState {
 }
 
 impl ThemeLayoutEditorState {
-    pub fn render_window(&mut self, ctx: &egui::Context, config: &mut AppConfig) -> bool {
+    pub fn render_window(
+        &mut self,
+        ctx: &egui::Context,
+        config: &mut AppConfig,
+        inert: bool,
+    ) -> bool {
         if !self.open {
             return false;
         }
@@ -254,6 +259,7 @@ impl ThemeLayoutEditorState {
             .open(&mut open)
             .resizable(true)
             .default_size([720.0, 600.0])
+            .enabled(!inert)
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if ui
