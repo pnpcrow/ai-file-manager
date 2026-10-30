@@ -94,6 +94,7 @@ pub enum Verdict {
     /// One of the offered folders, with the model's confidence when it gives one.
     Answer(String, Option<f32>),
     /// An answer that is not one of the offered folders.
+    /// The model's text, cut to [`MAX_ANSWER_CHARS`] ([`clip_answer`]).
     NotInList(String),
     /// No usable answer for this file.
     Missing,
@@ -205,7 +206,7 @@ pub fn read_systemone(answer: &Value, n: usize, folders: &[String]) -> Vec<Verdi
                 return Verdict::Missing;
             };
             if !folders.iter().any(|f| f == choice) {
-                return Verdict::NotInList(choice.to_string());
+                return Verdict::NotInList(clip_answer(choice));
             }
             let conf = a
                 .get("confidence")
@@ -278,10 +279,25 @@ pub fn read_chat(text: &str, n: usize, folders: &[String]) -> Vec<Verdict> {
             Some(Value::String(s)) if folders.iter().any(|f| f == s.trim()) => {
                 Verdict::Answer(s.trim().to_string(), None)
             }
-            Some(Value::String(s)) => Verdict::NotInList(s.clone()),
-            Some(other) => Verdict::NotInList(other.to_string()),
+            Some(Value::String(s)) => Verdict::NotInList(clip_answer(s)),
+            Some(other) => Verdict::NotInList(clip_answer(&other.to_string())),
         })
         .collect()
+}
+
+/// The most of a model's unusable answer kept for the reason line.
+pub const MAX_ANSWER_CHARS: usize = 64;
+
+/// A model's answer as shown in a reason: control characters become spaces, and past
+/// [`MAX_ANSWER_CHARS`] characters it is cut and ends with "…".
+pub fn clip_answer(text: &str) -> String {
+    let clean = |c: char| if c.is_control() { ' ' } else { c };
+    if text.chars().count() <= MAX_ANSWER_CHARS {
+        return text.chars().map(clean).collect();
+    }
+    let mut out: String = text.chars().take(MAX_ANSWER_CHARS).map(clean).collect();
+    out.push('…');
+    out
 }
 
 fn pct(x: f32) -> String {
@@ -813,6 +829,32 @@ mod tests {
             source: Source::Rules,
             reason: "규칙: 확장자 .bin → Misc_Files".into(),
         }
+    }
+
+    #[test]
+    fn an_answer_outside_the_list_is_cut_to_64_characters_in_the_reason() {
+        let long = "가".repeat(40) + &"x".repeat(40) + "\nend";
+        let folders = folders();
+        let v = read_chat(
+            &json!({ "answers": { "f0": long } }).to_string(),
+            1,
+            &folders,
+        );
+        let Verdict::NotInList(shown) = &v[0] else {
+            panic!("{v:?}");
+        };
+        assert_eq!(shown.chars().count(), MAX_ANSWER_CHARS + 1);
+        assert_eq!(*shown, "가".repeat(40) + &"x".repeat(24) + "…");
+        let g = decide(&rule(), &v[0], Source::ExternalChat, 0.65, true);
+        assert!(g.reason.contains(&format!("'{shown}'")), "{}", g.reason);
+        let d1 = read_systemone(
+            &json!({"answers": {"f0": {"type": "choice", "choice": long, "confidence": 0.9}}}),
+            1,
+            &folders,
+        );
+        assert_eq!(d1, [Verdict::NotInList(shown.clone())]);
+        assert_eq!(clip_answer("a\nb"), "a b");
+        assert_eq!(clip_answer(&"y".repeat(64)), "y".repeat(64));
     }
 
     #[test]
