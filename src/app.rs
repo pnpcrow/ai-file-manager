@@ -563,11 +563,11 @@ impl AiCommanderApp {
                 self.needle3.active_tab = 3;
             }
             ToolbarActionKind::AiSidebarToggle => {
-                self.config.layout.ai_sidebar_position = match self.config.layout.ai_sidebar_position
-                {
-                    DockPosition::Hidden => DockPosition::Right,
-                    _ => DockPosition::Hidden,
-                };
+                self.config.layout.ai_sidebar_position =
+                    match self.config.layout.ai_sidebar_position {
+                        DockPosition::Hidden => DockPosition::Right,
+                        _ => DockPosition::Hidden,
+                    };
                 let _ = self.config.save();
             }
             ToolbarActionKind::OpenTerminal => {
@@ -638,11 +638,9 @@ impl AiCommanderApp {
             ToolbarActionKind::Copy => (VectorIcon::Copy, None, false),
             ToolbarActionKind::Move => (VectorIcon::Move, None, false),
             ToolbarActionKind::Delete => (VectorIcon::Delete, Some(danger), false),
-            ToolbarActionKind::QuickPreview => (
-                VectorIcon::PreviewEye,
-                Some(accent),
-                self.preview.open,
-            ),
+            ToolbarActionKind::QuickPreview => {
+                (VectorIcon::PreviewEye, Some(accent), self.preview.open)
+            }
             ToolbarActionKind::SearchFiles => (VectorIcon::Search, None, false),
             ToolbarActionKind::PackZip => (VectorIcon::ArchiveZip, Some(warning), false),
             ToolbarActionKind::DirectorySync => (VectorIcon::SyncDirs, Some(accent), false),
@@ -884,15 +882,27 @@ impl AiCommanderApp {
                             ui.separator();
                             let _ = ui.checkbox(
                                 &mut self.config.layout.show_toolbar,
-                                if is_ko { "빠른 실행 툴바 표시" } else { "Show Action Toolbar" },
+                                if is_ko {
+                                    "빠른 실행 툴바 표시"
+                                } else {
+                                    "Show Action Toolbar"
+                                },
                             );
                             let _ = ui.checkbox(
                                 &mut self.config.layout.show_drive_bar,
-                                if is_ko { "드라이브/즐겨찾기 바 표시" } else { "Show Drive Bar" },
+                                if is_ko {
+                                    "드라이브/즐겨찾기 바 표시"
+                                } else {
+                                    "Show Drive Bar"
+                                },
                             );
                             let _ = ui.checkbox(
                                 &mut self.config.layout.show_breadcrumbs,
-                                if is_ko { "경로 브레드크럼 바 표시" } else { "Show Breadcrumbs" },
+                                if is_ko {
+                                    "경로 브레드크럼 바 표시"
+                                } else {
+                                    "Show Breadcrumbs"
+                                },
                             );
                             let _ = ui.checkbox(
                                 &mut self.config.layout.show_function_key_bar,
@@ -905,7 +915,11 @@ impl AiCommanderApp {
                             if ui
                                 .checkbox(
                                     &mut self.config.layout.show_hidden_files,
-                                    if is_ko { "숨김 파일 표시" } else { "Show Hidden Files" },
+                                    if is_ko {
+                                        "숨김 파일 표시"
+                                    } else {
+                                        "Show Hidden Files"
+                                    },
                                 )
                                 .changed()
                             {
@@ -1159,7 +1173,11 @@ impl AiCommanderApp {
                             }
                             ui.separator();
                             ui.menu_button(
-                                if is_ko { "테마 프리셋 변경" } else { "Theme Presets" },
+                                if is_ko {
+                                    "테마 프리셋 변경"
+                                } else {
+                                    "Theme Presets"
+                                },
                                 |ui| {
                                     for preset in crate::config::ThemeColors::presets() {
                                         if ui
@@ -1246,9 +1264,7 @@ impl AiCommanderApp {
             // Chromeless Window Controls (Minimize, Maximize/Restore, Close)
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .button(
-                        egui::RichText::new("✕").color(egui::Color32::from_rgb(248, 113, 113)),
-                    )
+                    .button(egui::RichText::new("✕").color(egui::Color32::from_rgb(248, 113, 113)))
                     .on_hover_text(if is_ko { "닫기" } else { "Close" })
                     .clicked()
                 {
@@ -1488,6 +1504,14 @@ impl AiCommanderApp {
             ui.separator();
             ui.horizontal(|ui| {
                 ui.small(&self.status_text);
+                let is_ko = self.config.language == Language::Korean;
+                let (tone, runtime, passing) = crate::ai_runtime::runtime_status_line(
+                    self.needle3.runtime.layout.as_ref(),
+                    is_ko,
+                );
+                if passing {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(500));
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.small(format!(
                         "Windows: {} | Language: {} | Theme: {}",
@@ -1495,6 +1519,8 @@ impl AiCommanderApp {
                         self.config.language.code().to_uppercase(),
                         self.config.theme.name
                     ));
+                    ui.separator();
+                    crate::ui_kit::toned(ui, runtime, tone);
                 });
             });
         }
@@ -1708,7 +1734,11 @@ impl AiCommanderApp {
                         }
                         ui.separator();
                         if ui
-                            .button(if is_ko { "📑 탭 복제" } else { "📑 Duplicate Tab" })
+                            .button(if is_ko {
+                                "📑 탭 복제"
+                            } else {
+                                "📑 Duplicate Tab"
+                            })
                             .clicked()
                         {
                             tab_to_duplicate = Some(tab.current_dir.clone());
@@ -2193,8 +2223,8 @@ impl AiCommanderApp {
                                         })
                                         .clicked()
                                     {
-                                        let zip_out = current_dir_clone
-                                            .join(format!("{}.zip", entry.name));
+                                        let zip_out =
+                                            current_dir_clone.join(format!("{}.zip", entry.name));
                                         deferred_actions.push(DeferredPaneAction::PackZip(
                                             zip_out,
                                             vec![entry.path.clone()],
@@ -2223,14 +2253,11 @@ impl AiCommanderApp {
                                         ui.close_menu();
                                     }
                                     if !entry.is_dir {
-                                        if ui
-                                            .button("🔢 SHA-256 / MD5 Checksum")
-                                            .clicked()
-                                        {
+                                        if ui.button("🔢 SHA-256 / MD5 Checksum").clicked() {
                                             deferred_actions.push(
-                                                DeferredPaneAction::ShowChecksums(vec![
-                                                    entry.path.clone(),
-                                                ]),
+                                                DeferredPaneAction::ShowChecksums(vec![entry
+                                                    .path
+                                                    .clone()]),
                                             );
                                             ui.close_menu();
                                         }
@@ -2273,11 +2300,11 @@ impl AiCommanderApp {
                                 |ui| {
                                     if show_date && !entry.modified_str.is_empty() {
                                         ui.monospace(
-                                            egui::RichText::new(&entry.modified_str)
-                                                .small()
-                                                .color(ThemeEngine::to_color32(
+                                            egui::RichText::new(&entry.modified_str).small().color(
+                                                ThemeEngine::to_color32(
                                                     self.config.theme.text_secondary,
-                                                )),
+                                                ),
+                                            ),
                                         );
                                         ui.add_space(6.0);
                                     }
@@ -2383,9 +2410,7 @@ impl AiCommanderApp {
                 DeferredPaneAction::CombineParts(first_part) => {
                     let out = PathBuf::from(format!(
                         "{}_combined",
-                        first_part
-                            .to_string_lossy()
-                            .trim_end_matches(".001")
+                        first_part.to_string_lossy().trim_end_matches(".001")
                     ));
                     if let Ok(bytes) = combine_file_parts(&first_part, &out) {
                         self.status_text =
@@ -2620,8 +2645,16 @@ impl AiCommanderApp {
                 egui::Window::new("⚖ File Comparison (SHA-256 & Diff)")
                     .default_size([680.0, 460.0])
                     .show(ctx, |ui| {
-                        ui.label(format!("Left:  {} ({})", result.left_path.display(), format_bytes(result.left_size)));
-                        ui.label(format!("Right: {} ({})", result.right_path.display(), format_bytes(result.right_size)));
+                        ui.label(format!(
+                            "Left:  {} ({})",
+                            result.left_path.display(),
+                            format_bytes(result.left_size)
+                        ));
+                        ui.label(format!(
+                            "Right: {} ({})",
+                            result.right_path.display(),
+                            format_bytes(result.right_size)
+                        ));
                         if result.identical {
                             ui.colored_label(
                                 egui::Color32::from_rgb(52, 211, 153),
@@ -2780,7 +2813,8 @@ impl AiCommanderApp {
                                 if let Ok(parts) =
                                     split_file_into_parts(source_file, *chunk_kb * 1024)
                                 {
-                                    self.status_text = format!("Created {} split parts", parts.len());
+                                    self.status_text =
+                                        format!("Created {} split parts", parts.len());
                                     self.window_mgr.refresh_all_windows(show_hidden);
                                 }
                                 close_modal = true;

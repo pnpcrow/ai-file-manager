@@ -8,6 +8,7 @@ use crate::llm::lock;
 use crate::llm::manifest::{self, ArtifactKind, Feature, Manifest};
 use crate::llm::store::{InstalledState, Layout};
 use crate::llm::supervisor::{self, RuntimeState};
+use crate::ui_kit::{self, Tone};
 use eframe::egui;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -447,6 +448,78 @@ pub fn emergency_message(why: &str, is_ko: bool) -> String {
     } else {
         format!("⚠ Emergency mode: the app's run lock could not be taken, so the local AI and installs are off for this run. File management works as usual. ({})", why)
     }
+}
+
+/// How the local runtime's state is named, in the status bar and the local AI panel.
+/// `Starting` is the "모델 준비 중" state of PR 7d: the model is loading and requests
+/// get [`supervisor::RuntimeError::Preparing`] instead of waiting.
+pub fn runtime_badge(state: &RuntimeState, is_ko: bool) -> (Tone, String) {
+    match state {
+        RuntimeState::Stopped => (
+            Tone::Neutral,
+            if is_ko { "꺼짐" } else { "Off" }.to_string(),
+        ),
+        RuntimeState::Starting(r) => (
+            Tone::Accent,
+            if is_ko {
+                format!("{} 모델 준비 중…", r.label(true))
+            } else {
+                format!("Getting the {} model ready…", r.label(false))
+            },
+        ),
+        RuntimeState::Ready(r) => (
+            Tone::Success,
+            if is_ko {
+                format!("{} 서버 실행 중", r.label(true))
+            } else {
+                format!("{} server running", r.label(false))
+            },
+        ),
+        RuntimeState::Stopping(r) => (
+            Tone::Neutral,
+            if is_ko {
+                format!("{} 모델 내리는 중…", r.label(true))
+            } else {
+                format!("Unloading the {} model…", r.label(false))
+            },
+        ),
+        RuntimeState::Restarting(r) => (
+            Tone::Warning,
+            if is_ko {
+                format!("{} 서버가 멈춰 다시 시작하는 중…", r.label(true))
+            } else {
+                format!("The {} server stopped; starting it again…", r.label(false))
+            },
+        ),
+        RuntimeState::Failed(r) => (
+            Tone::Danger,
+            if is_ko {
+                format!("{} 서버가 계속 실패해 멈춤", r.label(true))
+            } else {
+                format!("The {} server kept failing and was stopped", r.label(false))
+            },
+        ),
+    }
+}
+
+/// The status bar's "로컬 런타임" item for the server under `layout` ("off" when none
+/// was started in this run), and whether the state is passing, so the caller keeps
+/// repainting until it settles.
+pub fn runtime_status_line(layout: Option<&Layout>, is_ko: bool) -> (Tone, String, bool) {
+    let state = layout
+        .and_then(|l| supervisor::existing(&l.root))
+        .map_or(RuntimeState::Stopped, |s| s.status().state);
+    let passing = matches!(
+        state,
+        RuntimeState::Starting(_) | RuntimeState::Stopping(_) | RuntimeState::Restarting(_)
+    );
+    let (tone, text) = runtime_badge(&state, is_ko);
+    let prefix = if is_ko {
+        "로컬 런타임"
+    } else {
+        "Local runtime"
+    };
+    (tone, format!("{}: {}", prefix, text), passing)
 }
 
 /// What the user is being asked right now.
@@ -894,53 +967,8 @@ impl ModelInstallerHub {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(if is_ko { "로컬 AI 서버" } else { "Local AI server" });
                 let state = status.as_ref().map_or(RuntimeState::Stopped, |s| s.state.clone());
-                let (color, text) = match &state {
-                    RuntimeState::Stopped => (
-                        egui::Color32::GRAY,
-                        if is_ko { "꺼짐".to_string() } else { "Off".to_string() },
-                    ),
-                    RuntimeState::Starting(r) => (
-                        egui::Color32::from_rgb(250, 204, 21),
-                        if is_ko {
-                            format!("{} 모델 준비 중…", r.label(true))
-                        } else {
-                            format!("Getting the {} model ready…", r.label(false))
-                        },
-                    ),
-                    RuntimeState::Ready(r) => (
-                        egui::Color32::from_rgb(52, 211, 153),
-                        if is_ko {
-                            format!("● {} 모델 실행 중", r.label(true))
-                        } else {
-                            format!("● {} model running", r.label(false))
-                        },
-                    ),
-                    RuntimeState::Stopping(r) => (
-                        egui::Color32::from_rgb(250, 204, 21),
-                        if is_ko {
-                            format!("{} 모델 내리는 중…", r.label(true))
-                        } else {
-                            format!("Unloading the {} model…", r.label(false))
-                        },
-                    ),
-                    RuntimeState::Restarting(r) => (
-                        egui::Color32::from_rgb(250, 204, 21),
-                        if is_ko {
-                            format!("{} 서버가 멈춰 다시 시작하는 중…", r.label(true))
-                        } else {
-                            format!("The {} server stopped; starting it again…", r.label(false))
-                        },
-                    ),
-                    RuntimeState::Failed(r) => (
-                        egui::Color32::from_rgb(248, 113, 113),
-                        if is_ko {
-                            format!("⚠ {} 서버가 계속 실패해 멈춤", r.label(true))
-                        } else {
-                            format!("⚠ The {} server kept failing and was stopped", r.label(false))
-                        },
-                    ),
-                };
-                ui.colored_label(color, text);
+                let (tone, text) = runtime_badge(&state, is_ko);
+                ui_kit::chip(ui, text, tone);
                 if let Some(s) = &status {
                     if let (Some(pid), Some(port)) = (s.pid, s.port) {
                         ui.small(format!("pid {} · 127.0.0.1:{}", pid, port));
@@ -1356,5 +1384,69 @@ impl ModelInstallerHub {
                 });
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn all(role: Role) -> Vec<RuntimeState> {
+        vec![
+            RuntimeState::Stopped,
+            RuntimeState::Starting(role),
+            RuntimeState::Ready(role),
+            RuntimeState::Stopping(role),
+            RuntimeState::Restarting(role),
+            RuntimeState::Failed(role),
+        ]
+    }
+
+    #[test]
+    fn preparing_is_named_and_tinted_apart_from_running() {
+        let (tone, ko) = runtime_badge(&RuntimeState::Starting(Role::Classify), true);
+        assert_eq!(tone, Tone::Accent);
+        assert!(ko.contains("준비 중"), "{}", ko);
+        let (tone, en) = runtime_badge(&RuntimeState::Starting(Role::Classify), false);
+        assert_eq!(tone, Tone::Accent);
+        assert!(en.contains("ready"), "{}", en);
+        let (tone, ko) = runtime_badge(&RuntimeState::Ready(Role::Classify), true);
+        assert_eq!(tone, Tone::Success);
+        assert!(ko.contains("실행 중") && !ko.contains("준비"), "{}", ko);
+    }
+
+    #[test]
+    fn every_state_has_its_own_text_in_both_languages() {
+        for is_ko in [true, false] {
+            let texts: Vec<String> = all(Role::Classify)
+                .iter()
+                .map(|s| runtime_badge(s, is_ko).1)
+                .collect();
+            for (i, a) in texts.iter().enumerate() {
+                assert!(!a.is_empty());
+                for b in &texts[i + 1..] {
+                    assert_ne!(a, b);
+                }
+            }
+        }
+        assert_eq!(runtime_badge(&RuntimeState::Stopped, true).1, "꺼짐");
+        assert_eq!(
+            runtime_badge(&RuntimeState::Failed(Role::Classify), true).0,
+            Tone::Danger
+        );
+        assert_eq!(
+            runtime_badge(&RuntimeState::Restarting(Role::Classify), true).0,
+            Tone::Warning
+        );
+    }
+
+    #[test]
+    fn the_status_line_is_off_without_a_server() {
+        let layout = Layout::new(std::env::temp_dir().join("aifm-u1-no-supervisor-here"));
+        let (tone, text, passing) = runtime_status_line(Some(&layout), true);
+        assert_eq!((tone, passing), (Tone::Neutral, false));
+        assert_eq!(text, "로컬 런타임: 꺼짐");
+        let (_, text, _) = runtime_status_line(None, false);
+        assert_eq!(text, "Local runtime: Off");
     }
 }
