@@ -194,6 +194,23 @@ impl AiCommanderApp {
         self.open_asked(asked);
     }
 
+    /// Opens the folders macOS asked for (Finder, see [`crate::open_documents`]) the
+    /// way other launches' windows are opened.
+    pub fn poll_open_documents(&mut self) {
+        let batch = crate::open_documents::take();
+        if !batch.is_empty() {
+            self.open_documents(batch);
+        }
+    }
+
+    fn open_documents(&mut self, batch: crate::open_documents::Batch) {
+        let is_ko = self.config.language == Language::Korean;
+        if let Some(notice) = batch.notice(is_ko) {
+            self.status_text = notice;
+        }
+        self.open_asked(batch.commands());
+    }
+
     fn open_asked(&mut self, asked: Vec<crate::instance::Command>) {
         for cmd in asked {
             if let crate::instance::Command::OpenWindow { dir, .. } = cmd {
@@ -2950,6 +2967,7 @@ impl eframe::App for AiCommanderApp {
 
         self.tty_mgr.poll_all(ctx);
         self.poll_instance();
+        self.poll_open_documents();
         if ctx.input(|i| i.viewport().focused == Some(true)) {
             self.last_active = 0;
         }
@@ -3311,6 +3329,24 @@ mod instance_tests {
             Start::Forwarded
         ));
         assert!(t.elapsed() < Duration::from_secs(3));
+    }
+
+    /// Folders from Finder open through the handler for other launches: each once, a
+    /// file is left out with a notice.
+    #[test]
+    fn folders_from_finder_open_like_a_second_launch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let photos = tmp.path().join("사진");
+        std::fs::create_dir(&photos).unwrap();
+        let note = tmp.path().join("note.txt");
+        std::fs::write(&note, "x").unwrap();
+        let mut app = AiCommanderApp::with_config(tmp.path().to_path_buf(), AppConfig::default());
+        let url = |p: &std::path::Path| url::Url::from_file_path(p).unwrap().to_string();
+        let mut queue = crate::open_documents::OpenQueue::default();
+        queue.push([url(&photos), url(&note), url(&photos)]);
+        app.open_documents(queue.take(Instant::now()));
+        assert_eq!(shown(&app), vec![tmp.path().to_path_buf(), photos]);
+        assert!(app.status_text.contains(&note.display().to_string()));
     }
 
     /// While other windows stay open, closing the main one is not the app's end.
