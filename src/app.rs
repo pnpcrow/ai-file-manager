@@ -110,6 +110,33 @@ pub struct AiCommanderApp {
     restore_window: bool,
     /// The index of the window used last; new windows open on its folder.
     last_active: usize,
+    /// A dialog opened from a secondary window, while it is open (see [`DialogHandoff`]).
+    dialog_handoff: Option<DialogHandoff>,
+}
+
+/// A dialog opened from a secondary window. Dialogs are drawn in the main window
+/// only, so the main window is brought forward; the opener shows a notice and gets
+/// the focus back when the dialog closes. If the main window does not get the focus
+/// within [`HANDOFF_FOCUS_TIMEOUT`] (the system refused it), the dialog is cancelled
+/// rather than leaving every window inert.
+struct DialogHandoff {
+    /// The window (by id) the dialog was opened from.
+    opener: usize,
+    since: std::time::Instant,
+    /// The main window had the focus at some point since.
+    main_focused: bool,
+}
+
+/// How long the main window may take to get the focus for a handed-off dialog.
+const HANDOFF_FOCUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The notice a secondary window shows while a dialog is open in the main window.
+fn handoff_notice(is_ko: bool) -> &'static str {
+    if is_ko {
+        "메인 창에서 확인하세요 (Esc: 취소)"
+    } else {
+        "Confirm in the main window (Esc: cancel)"
+    }
 }
 
 impl AiCommanderApp {
@@ -157,6 +184,7 @@ impl AiCommanderApp {
             focus_window: None,
             restore_window: false,
             last_active: 0,
+            dialog_handoff: None,
         }
     }
 
@@ -246,6 +274,66 @@ impl AiCommanderApp {
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         self.focus_window = None;
+    }
+
+    /// Closes the open dialog as if Cancel was pressed: nothing it asks about is done.
+    fn cancel_dialog(&mut self) {
+        self.modal = ModalDialog::None;
+        self.needle3.runtime.dialog = None;
+    }
+
+    /// A dialog was just opened from the secondary window `opener` (by id): bring the
+    /// main window, which draws it, forward and restored.
+    fn hand_dialog_to_main(&mut self, opener: usize) {
+        self.dialog_handoff = Some(DialogHandoff {
+            opener,
+            since: std::time::Instant::now(),
+            main_focused: false,
+        });
+        self.focus_window = Some(self.window_mgr.windows[0].window_id);
+        self.restore_window = true;
+    }
+
+    /// Follows a handed-off dialog from the main window's frame: notes when the main
+    /// window has the focus, cancels the dialog if it never got it in time, and gives
+    /// the focus back to the opener once the dialog is closed.
+    fn follow_dialog_handoff(&mut self, ctx: &egui::Context, now: std::time::Instant) {
+        let Some(handoff) = &mut self.dialog_handoff else {
+            return;
+        };
+        if ctx.input(|i| i.viewport().focused == Some(true)) {
+            handoff.main_focused = true;
+        }
+        let (main_focused, since) = (handoff.main_focused, handoff.since);
+        if self.modal_open() && !main_focused {
+            let waited = now.saturating_duration_since(since);
+            if waited < HANDOFF_FOCUS_TIMEOUT {
+                ctx.request_repaint_after(HANDOFF_FOCUS_TIMEOUT - waited);
+                return;
+            }
+            self.cancel_dialog();
+            self.status_text = if self.config.language == Language::Korean {
+                "메인 창을 앞으로 가져오지 못해 대화상자를 취소했어요. 아무것도 바뀌지 않았어요."
+            } else {
+                "The main window could not be brought forward, so the dialog was cancelled. Nothing was changed."
+            }
+            .to_string();
+        }
+        if self.modal_open() {
+            return;
+        }
+        let Some(handoff) = self.dialog_handoff.take() else {
+            return;
+        };
+        let opener_open = self
+            .window_mgr
+            .windows
+            .iter()
+            .any(|w| w.window_id == handoff.opener && w.open);
+        if opener_open {
+            self.focus_window = Some(handoff.opener);
+            self.restore_window = false;
+        }
     }
 
     fn open_asked(&mut self, asked: Vec<crate::instance::Command>) {
@@ -2667,7 +2755,9 @@ impl AiCommanderApp {
                             self.window_mgr.refresh_all_windows(show_hidden);
                             close_modal = true;
                         }
-                        if ui.button("✖ Cancel").clicked() {
+                        if ui.button("✖ Cancel").clicked()
+                            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                        {
                             close_modal = true;
                         }
                     });
@@ -2972,11 +3062,18 @@ impl AiCommanderApp {
                 .with_icon(std::sync::Arc::new(crate::icon::build_app_icon_data()));
 
             let border_color = ThemeEngine::to_color32(self.config.theme.border);
-            let focus = self.focus_window == Some(self.window_mgr.windows[win_idx].window_id);
+            let window_id = self.window_mgr.windows[win_idx].window_id;
+            let focus = self.focus_window == Some(window_id);
+            let is_ko = self.config.language == Language::Korean;
             ctx.show_viewport_immediate(vp_id, builder, |ctx, _class| {
                 if focus {
                     self.bring_forward(ctx);
                 }
+                // Dialogs are drawn in the main window; Esc here cancels the open one.
+                if self.modal_open() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.cancel_dialog();
+                }
+                let dialog_was_open = self.modal_open();
                 if ctx.input(|i| i.viewport().focused == Some(true)) {
                     self.last_active = win_idx;
                 }
@@ -2997,6 +3094,20 @@ impl AiCommanderApp {
                     crate::ui_kit::inert_behind_modal(ui, inert);
                     self.render_commander_panes(ui, ctx, win_idx);
                 });
+                if !dialog_was_open && self.modal_open() {
+                    self.hand_dialog_to_main(window_id);
+                }
+                if inert && self.modal_open() {
+                    egui::Area::new(egui::Id::new(("dialog_handoff_notice", window_id)))
+                        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                        .order(egui::Order::Foreground)
+                        .interactable(false)
+                        .show(ctx, |ui| {
+                            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                ui.label(egui::RichText::new(handoff_notice(is_ko)).strong());
+                            });
+                        });
+                }
                 ThemeEngine::render_chromeless_window_frame(ctx, border_color);
             });
         }
@@ -3037,6 +3148,7 @@ impl AiCommanderApp {
         self.tty_mgr.poll_all(ctx);
         self.poll_instance();
         self.poll_open_documents();
+        self.follow_dialog_handoff(ctx, std::time::Instant::now());
         if self.focus_window == Some(self.window_mgr.windows[0].window_id) {
             self.bring_forward(ctx);
         }
@@ -4036,5 +4148,243 @@ mod legacy_key_prompt_tests {
         *cfg.ai.script_key_mut() = "sk-replacement-0123456789".into();
         cfg.save_with_key_store(&path).unwrap();
         assert!(!legacy_key_prompt_stays_open(true, &cfg.ai));
+    }
+}
+
+#[cfg(test)]
+mod dialog_handoff_tests {
+    use super::{AiCommanderApp, ModalDialog, HANDOFF_FOCUS_TIMEOUT};
+    use crate::config::AppConfig;
+    use eframe::egui::{self, ViewportCommand};
+    use std::path::PathBuf;
+
+    /// The main window on an empty folder and a second window with `files/b.txt`
+    /// selected, so that F8 asks to delete only from the second window.
+    fn app_with_a_second_window() -> (tempfile::TempDir, PathBuf, AiCommanderApp) {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = tmp.path().join("files");
+        let empty = tmp.path().join("empty");
+        std::fs::create_dir(&files).unwrap();
+        std::fs::create_dir(&empty).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(files.join(name), "x").unwrap();
+        }
+        let file = files.join("b.txt");
+        let mut app = AiCommanderApp::with_config(empty.clone(), AppConfig::default());
+        for pane in &mut app.window_mgr.windows[0].panes {
+            pane.active_tab_mut().navigate_to(empty.clone(), false);
+        }
+        let second = app.open_window(0, Some(files));
+        let tab = app.window_mgr.windows[second]
+            .active_pane_mut()
+            .active_tab_mut();
+        tab.selected_idx = tab.entries.iter().position(|e| e.path == file).unwrap();
+        app.focus_window = None;
+        (tmp, file, app)
+    }
+
+    /// One frame with `keys` pressed and the main window's focus as `focused`; the
+    /// viewport commands it sent.
+    fn frame(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        keys: &[egui::Key],
+        focused: bool,
+    ) -> Vec<ViewportCommand> {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 1000.0),
+            )),
+            events: keys
+                .iter()
+                .map(|&key| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .focused = Some(focused);
+        let out = ctx.run(input, |ctx| app.frame(ctx));
+        out.viewport_output
+            .into_values()
+            .flat_map(|v| v.commands)
+            .collect()
+    }
+
+    fn second_id(app: &AiCommanderApp) -> usize {
+        app.window_mgr.windows[1].window_id
+    }
+
+    /// F8 in the second window: the main window, which draws the dialog, is
+    /// restored and focused on the next frame.
+    #[test]
+    fn a_dialog_opened_in_a_second_window_brings_the_main_window_forward() {
+        let (_tmp, file, mut app) = app_with_a_second_window();
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, &[], false);
+        frame(&mut app, &ctx, &[egui::Key::F8], false);
+        assert!(
+            matches!(&app.modal, ModalDialog::ConfirmDelete { targets } if *targets == vec![file])
+        );
+        assert_eq!(
+            app.dialog_handoff.as_ref().map(|h| h.opener),
+            Some(second_id(&app))
+        );
+        let cmds = frame(&mut app, &ctx, &[], false);
+        let at = |c: &ViewportCommand| cmds.iter().position(|x| x == c);
+        assert!(at(&ViewportCommand::Minimized(false)).is_some(), "{cmds:?}");
+        assert!(
+            at(&ViewportCommand::Minimized(false)) < at(&ViewportCommand::Focus),
+            "{cmds:?}"
+        );
+    }
+
+    /// A dialog opened in the main window is not handed off.
+    #[test]
+    fn a_dialog_opened_in_the_main_window_is_not_handed_off() {
+        let (_tmp, _file, mut app) = app_with_a_second_window();
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, &[], true);
+        app.window_mgr.windows[1].open = false;
+        frame(&mut app, &ctx, &[], true);
+        let win = &mut app.window_mgr.windows[0];
+        win.active_pane_mut()
+            .active_tab_mut()
+            .navigate_to(_tmp.path().join("files"), false);
+        win.active_pane_mut().active_tab_mut().selected_idx = 1;
+        frame(&mut app, &ctx, &[egui::Key::F8], true);
+        assert!(matches!(app.modal, ModalDialog::ConfirmDelete { .. }));
+        assert!(app.dialog_handoff.is_none());
+    }
+
+    /// The second window shows where to look while the dialog is open.
+    #[test]
+    fn the_second_window_says_to_confirm_in_the_main_window() {
+        let (_tmp, _file, mut app) = app_with_a_second_window();
+        let ctx = egui::Context::default();
+        let notice = egui::Id::new(("dialog_handoff_notice", second_id(&app)));
+        frame(&mut app, &ctx, &[], false);
+        assert!(ctx.memory(|m| m.area_rect(notice)).is_none());
+        frame(&mut app, &ctx, &[egui::Key::F8], false);
+        frame(&mut app, &ctx, &[], false);
+        assert!(ctx.memory(|m| m.area_rect(notice)).is_some());
+        assert_eq!(
+            super::handoff_notice(true),
+            "메인 창에서 확인하세요 (Esc: 취소)"
+        );
+    }
+
+    /// Once the dialog closes, the second window that opened it gets the focus back.
+    #[test]
+    fn the_focus_goes_back_to_the_opener_when_the_dialog_closes() {
+        let (_tmp, file, mut app) = app_with_a_second_window();
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, &[], false);
+        frame(&mut app, &ctx, &[egui::Key::F8], false);
+        frame(&mut app, &ctx, &[], false);
+        frame(&mut app, &ctx, &[], true);
+        assert!(app.dialog_handoff.as_ref().unwrap().main_focused);
+        frame(&mut app, &ctx, &[egui::Key::Escape], true);
+        assert!(matches!(app.modal, ModalDialog::None));
+        assert!(file.exists());
+        // The next frame hands the focus to the opener, which takes it (without a
+        // restore) in the same frame.
+        let cmds = frame(&mut app, &ctx, &[], true);
+        assert!(app.dialog_handoff.is_none());
+        assert!(cmds.contains(&ViewportCommand::Focus), "{cmds:?}");
+        assert!(
+            !cmds.contains(&ViewportCommand::Minimized(false)),
+            "{cmds:?}"
+        );
+        assert_eq!(app.focus_window, None);
+        let cmds = frame(&mut app, &ctx, &[], true);
+        assert!(!cmds.contains(&ViewportCommand::Focus), "{cmds:?}");
+    }
+
+    /// If the main window never gets the focus, the dialog is cancelled after the
+    /// timeout: nothing is deleted and no window stays inert.
+    #[test]
+    fn the_dialog_is_cancelled_when_the_main_window_never_gets_the_focus() {
+        let (_tmp, file, mut app) = app_with_a_second_window();
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, &[], false);
+        frame(&mut app, &ctx, &[egui::Key::F8], false);
+        frame(&mut app, &ctx, &[], false);
+        // Before the timeout the dialog waits.
+        frame(&mut app, &ctx, &[], false);
+        assert!(matches!(app.modal, ModalDialog::ConfirmDelete { .. }));
+        let h = app.dialog_handoff.as_mut().unwrap();
+        h.since -= HANDOFF_FOCUS_TIMEOUT;
+        let cmds = frame(&mut app, &ctx, &[], false);
+        assert!(matches!(app.modal, ModalDialog::None));
+        assert!(!app.modal_open());
+        assert!(app.dialog_handoff.is_none());
+        assert!(file.exists());
+        assert!(app.status_text.contains("취소"), "{}", app.status_text);
+        // The opener gets the focus back.
+        assert!(cmds.contains(&ViewportCommand::Focus), "{cmds:?}");
+        // Nothing is deleted on the frames after either.
+        frame(&mut app, &ctx, &[egui::Key::Enter], false);
+        assert!(file.exists());
+    }
+
+    /// The control: with the main window focused the dialog stays open past the
+    /// timeout.
+    #[test]
+    fn the_dialog_stays_open_once_the_main_window_has_the_focus() {
+        let (_tmp, _file, mut app) = app_with_a_second_window();
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, &[], false);
+        frame(&mut app, &ctx, &[egui::Key::F8], false);
+        frame(&mut app, &ctx, &[], true);
+        let h = app.dialog_handoff.as_mut().unwrap();
+        h.since -= HANDOFF_FOCUS_TIMEOUT * 2;
+        frame(&mut app, &ctx, &[], false);
+        assert!(matches!(app.modal, ModalDialog::ConfirmDelete { .. }));
+    }
+
+    /// Esc in a second window cancels a dialog that does not close on Esc itself;
+    /// the control shows that with the main window alone it stays open.
+    #[test]
+    fn esc_in_a_second_window_cancels_the_dialog() {
+        for second in [false, true] {
+            let (_tmp, _file, mut app) = app_with_a_second_window();
+            app.window_mgr.windows[1].open = second;
+            let ctx = egui::Context::default();
+            frame(&mut app, &ctx, &[], false);
+            app.modal = ModalDialog::ChecksumsView { items: Vec::new() };
+            frame(&mut app, &ctx, &[], false);
+            frame(&mut app, &ctx, &[egui::Key::Escape], false);
+            assert_eq!(
+                matches!(app.modal, ModalDialog::None),
+                second,
+                "second window open: {second}"
+            );
+        }
+    }
+
+    /// Esc closes the delete confirmation like Cancel; the file stays.
+    #[test]
+    fn esc_closes_the_delete_confirmation() {
+        let (_tmp, file, mut app) = app_with_a_second_window();
+        app.window_mgr.windows[1].open = false;
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, &[], true);
+        app.modal = ModalDialog::ConfirmDelete {
+            targets: vec![file.clone()],
+        };
+        frame(&mut app, &ctx, &[], true);
+        frame(&mut app, &ctx, &[egui::Key::Escape], true);
+        assert!(matches!(app.modal, ModalDialog::None));
+        assert!(file.exists());
     }
 }
