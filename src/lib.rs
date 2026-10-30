@@ -18,3 +18,4 @@ pub mod tabs_windows;
 pub mod theme;
 pub mod tty;
 pub mod ui_icons;
+pub mod ui_kit;
