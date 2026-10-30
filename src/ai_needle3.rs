@@ -378,7 +378,8 @@ impl Needle3Engine {
         let Some(job) = self.organize_job.take() else {
             return;
         };
-        if out.cancelled || out.guesses.len() != self.organize_proposals.len() {
+        // A cancelled job was dropped with its result (`cancel_organize_classify`).
+        if out.guesses.len() != self.organize_proposals.len() {
             return;
         }
         if let Some(id) = &out.systemone_unsupported {
@@ -1024,12 +1025,11 @@ impl Needle3Engine {
             });
 
         self.open_modal = open;
-        if !open {
-            self.cancel_organize_classify();
-        } else if self.organize_pending.is_some() {
+        // Closed: the next frame cancels the classification (top of this function).
+        if open && self.organize_pending.is_some() {
             // A new plan was made this frame: start its classification next frame.
             ctx.request_repaint();
-        } else if self.organize_job.is_some() {
+        } else if open && self.organize_job.is_some() {
             // The worker repaints when it ends; this keeps the progress moving.
             ctx.request_repaint_after(Duration::from_millis(200));
         }
