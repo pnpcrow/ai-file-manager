@@ -990,16 +990,16 @@ impl ConnectionProfile {
     }
 
     /// A consent for `feature` and the current origin was given, but for other fields
-    /// than are sent now: it no longer counts and the user is asked again.
+    /// than are sent now: it no longer counts and the user is asked again. (A grant
+    /// for the current fields would make `consent_given` true, so only the version
+    /// can differ here.)
     pub fn consent_outdated(&self, feature: AiFeature) -> bool {
         let origin = self.origin();
         !self.consent_given(feature)
-            && self.consent.iter().any(|g| {
-                g.feature == feature
-                    && g.external
-                    && g.origin == origin
-                    && g.fields_version != feature.sent_fields_version()
-            })
+            && self
+                .consent
+                .iter()
+                .any(|g| g.feature == feature && g.external && g.origin == origin)
     }
 
     /// Records consent for `feature` and the current origin (replacing an older one).
