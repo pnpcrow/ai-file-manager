@@ -677,6 +677,25 @@ impl Lexer<'_> {
     /// One word; `None` after an unclosed quote (reported).
     fn word(&mut self) -> Option<Word> {
         let start = self.i;
+        // `-Path:'x'`, `-Path:$p`: the option, then its value as the next word.
+        if self.shell.ps()
+            && self.peek(0) == Some('-')
+            && self.peek(1).is_some_and(|c| c.is_alphabetic())
+        {
+            let mut j = self.i + 1;
+            while self
+                .c
+                .get(j)
+                .is_some_and(|c| c.is_alphanumeric() || *c == '_')
+            {
+                j += 1;
+            }
+            if self.c.get(j) == Some(&':') {
+                let name: String = self.c[self.i + 1..=j].iter().collect();
+                self.i = j + 1;
+                return Some(Word::Param(name));
+            }
+        }
         let mut text = String::new();
         let mut literal = true;
         let mut quoted = false;
@@ -778,7 +797,12 @@ impl Lexer<'_> {
         let raw: String = self.c[start..self.i].iter().collect();
         Some(if let (Some(n), 1) = (&var, parts) {
             Word::Var(n.clone())
-        } else if literal && !quoted && text.len() > 1 && text.starts_with('-') {
+        } else if literal
+            // In sh `'-delete'` is still an option.
+            && (!quoted || !self.shell.ps())
+            && text.len() > 1
+            && text.starts_with('-')
+        {
             Word::Param(text[1..].to_string())
         } else if literal {
             Word::Lit { text, quoted }
@@ -1519,7 +1543,7 @@ impl<'a> Ctx<'a> {
             // `-OutVariable x` and friends set `x`.
             for pair in words.windows(2) {
                 if let [Word::Param(p), Word::Lit { text, .. }] = pair {
-                    let p = p.to_lowercase();
+                    let p = p.trim_end_matches(':').to_lowercase();
                     if [
                         "outvariable",
                         "ov",
@@ -1705,7 +1729,7 @@ impl<'a> Ctx<'a> {
             }
             if name == "find" {
                 for w in &args {
-                    if let Word::Param(p) = w {
+                    if let Some(p) = self.sh_option(w) {
                         if [
                             "delete", "exec", "execdir", "ok", "okdir", "fprint", "fprint0",
                         ]
@@ -1815,7 +1839,7 @@ impl<'a> Ctx<'a> {
         while i < args.len() {
             match &args[i] {
                 Word::Param(p) => {
-                    let p = p.to_lowercase();
+                    let p = p.trim_end_matches(':').to_lowercase();
                     let v = self.value(args.get(i + 1)?)?;
                     if "path".starts_with(&p) {
                         parent = Some(v);
@@ -1911,9 +1935,13 @@ impl<'a> Ctx<'a> {
                     };
                     i += 1;
                     if arg == Arg::Switch {
+                        // `-Force:$true` takes the next word.
+                        if inline.as_deref() == Some("") {
+                            i += 1;
+                        }
                         continue;
                     }
-                    (arg, inline)
+                    (arg, inline.filter(|v| !v.is_empty()))
                 }
                 Word::Op(op) if op == "," => {
                     i += 1;
@@ -2064,8 +2092,8 @@ impl<'a> Ctx<'a> {
         let mut paths = Vec::new();
         let mut options_done = false;
         for w in args {
-            match w {
-                Word::Param(p) if !options_done => {
+            match self.sh_option(w).filter(|_| !options_done) {
+                Some(p) => {
                     if p == "-" {
                         options_done = true;
                         continue;
@@ -2075,7 +2103,11 @@ impl<'a> Ctx<'a> {
                     }
                     return self.problem(line, Reason::Option(name.into(), format!("-{p}")));
                 }
-                w => match self.value(w) {
+                None => match self.value(w).or_else(|| match w {
+                    // After `--`.
+                    Word::Param(p) => Some(format!("-{p}")),
+                    _ => None,
+                }) {
                     Some(v) => paths.push(v),
                     None => {
                         let raw = w.text();
@@ -2118,6 +2150,18 @@ impl<'a> Ctx<'a> {
                     self.add_pair(line, kind, &p, true, &to);
                 }
             }
+        }
+    }
+
+    /// An sh option, written out or held by a variable (`"$o"` with `o=-delete`).
+    fn sh_option(&self, w: &Word) -> Option<String> {
+        match w {
+            Word::Param(p) => Some(p.clone()),
+            Word::Var(_) => self
+                .value(w)
+                .filter(|v| v.len() > 1 && v.starts_with('-'))
+                .map(|v| v[1..].to_string()),
+            _ => None,
         }
     }
 
@@ -2961,6 +3005,62 @@ mod tests {
                 "{script}"
             );
         }
+    }
+
+    #[test]
+    fn options_are_read_however_they_are_quoted() {
+        let (_t, root) = folder();
+        let outside = tempfile::tempdir().unwrap();
+        let out = outside.path().display().to_string();
+        // PowerShell `-Name:value` with a quoted or variable value.
+        for script in [
+            format!("Remove-Item -Path:'{out}'"),
+            format!("Remove-Item -LiteralPath:\"{out}\""),
+            format!("$p = '{out}'\nRemove-Item -Path:$p"),
+            format!("Copy-Item 'a.txt' -Destination:'{out}'"),
+        ] {
+            let p = ps(&script, &root);
+            assert!(
+                reasons(&p).iter().any(|r| matches!(r, Reason::Outside(_))),
+                "{script}: {:?}",
+                p.problems
+            );
+        }
+        assert_eq!(
+            reasons(&ps(
+                "New-Item -ItemType:'SymbolicLink' -Path 'l' -Value 'a.txt'",
+                &root
+            )),
+            [Reason::Link]
+        );
+        let p = ps("Remove-Item -LiteralPath:'a.txt' -Force:$true", &root);
+        assert!(p.can_run(), "{:?}", p.problems);
+        assert_eq!(p.changes[0].to, root.join("a.txt"));
+        let p = ps(
+            "Copy-Item -Path:'a.txt' -Destination:(Join-Path -Path:'docs' -ChildPath:'b.txt')",
+            &root,
+        );
+        assert!(p.can_run(), "{:?}", p.problems);
+        assert_eq!(p.changes[0].to, root.join("docs").join("b.txt"));
+        // sh options stay options in quotes or variables.
+        for (script, why) in [
+            ("find . '-delete'", Reason::Dynamic("find -delete".into())),
+            (
+                "o=-delete\nfind . \"$o\"",
+                Reason::Dynamic("find -delete".into()),
+            ),
+            (
+                "mv a.txt '--target-directory=docs'",
+                Reason::Option("mv".into(), "--target-directory=docs".into()),
+            ),
+            (
+                "o=-t\ncp \"$o\" docs a.txt",
+                Reason::Option("cp".into(), "-t".into()),
+            ),
+        ] {
+            assert_eq!(reasons(&sh(script, &root)), [why], "{script}");
+        }
+        assert!(sh("rm -- '-x'", &root).can_run());
     }
 
     #[test]
