@@ -418,7 +418,16 @@ impl Needle3Engine {
     }
 
     pub fn execute_organize_plan(&mut self, is_ko: bool) -> usize {
-        self.cancel_organize_classify();
+        // The AI may still change the plan: move nothing yet (the button is off too).
+        if self.organize_classifying() {
+            self.status_message = Some(if is_ko {
+                "AI 분류가 끝난 뒤 실행하세요.".to_string()
+            } else {
+                "Run it after the AI classification ends.".to_string()
+            });
+            return 0;
+        }
+        self.organize_pending = None;
         let mut moved_pairs = Vec::new();
         let mut count = 0usize;
 

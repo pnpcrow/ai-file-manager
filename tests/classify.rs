@@ -731,6 +731,40 @@ fn a_new_plan_or_closing_the_window_drops_the_running_classification() {
 }
 
 #[test]
+fn nothing_moves_while_the_ai_may_still_change_the_plan() {
+    let _g = serial();
+    let w = world(false);
+    let srv = external(&w, Some(&format!("pick:{}", SCREENSHOTS)));
+    let _ext = treat_as_external_for_tests("127.0.0.1");
+    let (mut cfg, _) = external_config(&srv.base, true, true);
+    let mut win = Window::open(&w, 3);
+    win.frame(&mut cfg);
+    assert!(win.engine.organize_classifying());
+    assert_eq!(win.engine.execute_organize_plan(true), 0);
+    assert_eq!(win.folders(), rules_plan(3));
+    assert!(win.engine.organize_classifying());
+}
+
+#[test]
+fn a_result_for_a_plan_that_changed_is_not_applied() {
+    let _g = serial();
+    let w = world(false);
+    let srv = external(&w, Some(&format!("pick:{}", SCREENSHOTS)));
+    let _ext = treat_as_external_for_tests("127.0.0.1");
+    let (mut cfg, _) = external_config(&srv.base, true, true);
+    let mut win = Window::open(&w, 3);
+    win.frame(&mut cfg);
+    win.engine.organize_proposals.pop();
+    let until = Instant::now() + Duration::from_secs(20);
+    while win.engine.organize_classifying() {
+        assert!(Instant::now() < until, "the classification did not end");
+        win.frame(&mut cfg);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(win.folders(), rules_plan(2));
+}
+
+#[test]
 fn only_template_plans_are_sent_to_the_ai() {
     let _g = serial();
     let w = world(false);
