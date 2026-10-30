@@ -752,8 +752,8 @@ pub fn local_feature(feature: AiFeature) -> Option<Feature> {
 }
 
 /// "끔 | 로컬 | 외부 연결" for `feature`, each with why it cannot be picked.
-/// Classification and scripts run on the built-in model; image understanding does not
-/// yet, and semantic search is not in the app yet. Built right to left, so "외부 연결" comes first.
+/// Classification, scripts and image understanding run on the built-in model;
+/// semantic search is not in the app yet. Built right to left, so "외부 연결" comes first.
 pub fn route_segments(
     feature: AiFeature,
     no_connections: bool,
@@ -762,12 +762,8 @@ pub fn route_segments(
 ) -> Vec<Segment<'static, RouteKind>> {
     let planned = |ko: &str, en: &str| Some(if is_ko { ko } else { en }.to_string());
     let local_why = match feature {
-        AiFeature::Classify | AiFeature::Script => None,
+        AiFeature::Classify | AiFeature::Script | AiFeature::Vision => None,
         AiFeature::Embed => planned("아직 앱에 없는 기능입니다", "Not in the app yet"),
-        _ => planned(
-            "로컬 모델로 쓰는 것은 다음 버전에서 됩니다",
-            "Using the local model comes in the next version",
-        ),
     };
     let external_why = if feature == AiFeature::Embed {
         planned("아직 앱에 없는 기능입니다", "Not in the app yet")
@@ -816,6 +812,12 @@ fn local_note(feature: AiFeature, is_ko: bool) -> Option<&'static str> {
         ),
         (AiFeature::Script, false) => Some(
             "While the model is missing or getting ready, no script is made and you are told (no rule template instead)",
+        ),
+        (AiFeature::Vision, true) => Some(
+            "모델이 없거나 준비 중이면 이미지 설명·이름 추천을 하지 않고 알려 줍니다",
+        ),
+        (AiFeature::Vision, false) => Some(
+            "While the model is missing or getting ready, no image is described or named and you are told",
         ),
         _ => None,
     }
@@ -1119,22 +1121,22 @@ mod tests {
     }
 
     #[test]
-    fn classification_and_scripts_can_use_the_local_model() {
+    fn classification_scripts_and_images_can_use_the_local_model() {
         for feature in AiFeature::ALL {
             let segments = route_segments(feature, false, false, true);
             assert_eq!(segments.len(), 3);
             assert_eq!(why(&segments, RouteKind::Off), None);
             assert_eq!(
                 why(&segments, RouteKind::Local).is_none(),
-                matches!(feature, AiFeature::Classify | AiFeature::Script),
+                feature != AiFeature::Embed,
                 "{:?}",
                 feature
             );
         }
-        let vision = route_segments(AiFeature::Vision, false, false, true);
-        assert!(why(&vision, RouteKind::Local)
+        let embed = route_segments(AiFeature::Embed, false, false, true);
+        assert!(why(&embed, RouteKind::Local)
             .unwrap()
-            .contains("다음 버전"));
+            .contains("아직 앱에 없는"));
     }
 
     #[test]
@@ -1148,7 +1150,16 @@ mod tests {
         assert!(local_note(AiFeature::Script, false)
             .unwrap()
             .contains("no rule template"));
-        assert_eq!(local_note(AiFeature::Vision, true), None);
+        let vision = local_note(AiFeature::Vision, true).unwrap();
+        assert!(
+            vision.contains("이미지 설명·이름 추천을 하지 않고"),
+            "{}",
+            vision
+        );
+        assert!(local_note(AiFeature::Vision, false)
+            .unwrap()
+            .contains("no image is described"));
+        assert_eq!(local_note(AiFeature::Embed, true), None);
     }
 
     #[test]
