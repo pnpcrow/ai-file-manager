@@ -641,6 +641,72 @@ fn a_server_dying_before_the_alias_check_is_a_failed_start() {
     assert_eq!(seen.count(), 1, "not retried on another port");
 }
 
+/// Loads that hang until `load_timeout` still add up to Failed, even when each takes
+/// longer than `failure_window`: the window stretches to `max_failures` loads.
+#[test]
+fn hung_loads_longer_than_the_failure_window_still_fail_for_good() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["hang"], &seen);
+    cfg.load_timeout = Duration::from_millis(400);
+    cfg.failure_window = Duration::from_millis(100);
+    let sup = RuntimeSupervisor::new(cfg);
+    for _ in 0..2 {
+        match sup.endpoint(Role::Script) {
+            Err(RuntimeError::Start(_, why)) => assert!(why.contains("did not load"), "{why}"),
+            other => panic!("{:?}", other.err()),
+        }
+    }
+    match sup.endpoint(Role::Script) {
+        Err(RuntimeError::Failed(Role::Script, _)) => {}
+        other => panic!("{:?}", other.err()),
+    }
+    assert_eq!(sup.status().state, RuntimeState::Failed(Role::Script));
+    assert_eq!(seen.count(), 3);
+    sup.shutdown();
+}
+
+/// A chat never hangs while the model loads: `endpoint_within` says "preparing" after
+/// its short wait, the load goes on (no second launch), and once loaded the same call
+/// gets the server at once.
+#[test]
+fn a_request_during_the_load_is_told_the_model_is_preparing() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["slow:2500"], &seen));
+    let t = Instant::now();
+    match sup.endpoint_within(Role::Script, Duration::from_millis(300)) {
+        Err(RuntimeError::Preparing(Role::Script)) => {}
+        other => panic!("{:?}", other.err()),
+    }
+    assert!(
+        t.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        t.elapsed()
+    );
+    assert_eq!(sup.status().state, RuntimeState::Starting(Role::Script));
+    assert!(RuntimeError::Preparing(Role::Script)
+        .message(true)
+        .contains("모델 준비 중"));
+    let ep = sup
+        .endpoint_within(Role::Script, Duration::from_secs(20))
+        .unwrap();
+    assert!(ask(&ep).is_ok());
+    drop(ep);
+    let t = Instant::now();
+    let ep = sup.endpoint_within(Role::Script, Duration::ZERO).unwrap();
+    assert!(
+        t.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        t.elapsed()
+    );
+    drop(ep);
+    assert_eq!(seen.count(), 1);
+    sup.shutdown();
+}
+
 #[test]
 fn a_slow_model_load_is_waited_for_and_a_hung_one_given_up() {
     let _one = serial();
@@ -770,6 +836,9 @@ fn old_failures_do_not_count() {
     let mut cfg = config(&w.layout, &["exit"], &seen);
     cfg.failure_window = Duration::from_millis(400);
     cfg.max_failures = 2;
+    // Failed starts count over at least 2 × (load_timeout + grace + backoff) = 600 ms.
+    cfg.load_timeout = Duration::from_millis(100);
+    cfg.grace = Duration::from_millis(100);
     let sup = RuntimeSupervisor::new(cfg);
     assert!(matches!(
         sup.endpoint(Role::Script),
@@ -1073,8 +1142,7 @@ fn a_stuck_check_rolls_back() {
     let w = updated_world();
     let seen = Arc::new(Launches::default());
     let mut cfg = config(&w.layout, &["freeze", "ok"], &seen);
-    // Five health rounds without an answer; the limit below only guards against waiting
-    // for first_check_limit (5 min).
+    // Five health rounds without an answer.
     cfg.check_timeout = Duration::from_millis(1000);
     let sup = RuntimeSupervisor::new(cfg);
     let t = Instant::now();
@@ -1090,7 +1158,7 @@ fn a_stuck_check_rolls_back() {
 }
 
 /// A check that gets no answer while the server is working (it answers `/health`) is
-/// not stuck: past `first_check_limit` the new version is kept as "still preparing",
+/// not stuck: past `check_timeout` the new version is kept as "still preparing",
 /// not rolled back, and checked again at its next start.
 #[test]
 fn a_slow_first_answer_after_an_update_is_still_preparing() {
@@ -1098,10 +1166,9 @@ fn a_slow_first_answer_after_an_update_is_still_preparing() {
     let w = updated_world();
     let seen = Arc::new(Launches::default());
     let mut cfg = config(&w.layout, &["slowchat:6000"], &seen);
-    // Several health answers (every 200 ms) fit in the time without a sign of work,
-    // so one slow answer on a busy machine is not taken for a stuck server.
-    cfg.check_timeout = Duration::from_millis(1000);
-    cfg.first_check_limit = Duration::from_millis(2500);
+    // Several health answers (every 200 ms) fit in the check's time, so one slow
+    // answer on a busy machine is not taken for a stuck server.
+    cfg.check_timeout = Duration::from_millis(2500);
     let sup = RuntimeSupervisor::new(cfg);
     let t = Instant::now();
     let ep = sup.endpoint(Role::Script).unwrap();
@@ -2129,9 +2196,7 @@ fn a_check_still_preparing_frees_the_slot() {
     let w = updated_world();
     let seen = Arc::new(Launches::default());
     let mut cfg = config(&w.layout, &["oneslot:30000"], &seen);
-    cfg.check_timeout = Duration::from_millis(1000);
-    // The check's request itself would give up only after 4 × this (10 s).
-    cfg.first_check_limit = Duration::from_millis(2500);
+    cfg.check_timeout = Duration::from_millis(2500);
     let sup = RuntimeSupervisor::new(cfg);
     let ep = sup.endpoint(Role::Script).unwrap();
     assert_eq!(
@@ -2162,4 +2227,126 @@ fn a_check_answered_with_an_error_fails() {
     let log = fs::read_to_string(w.layout.runtime_log()).unwrap();
     assert!(log.contains("HTTP 500"), "{log}");
     sup.shutdown();
+}
+
+/// One answer seen while a server loads: the path, the HTTP status and the body.
+type Answer = (&'static str, u16, String);
+
+fn get(port: u16, path: &'static str, key: &str) -> Option<Answer> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(2))
+        .build();
+    let url = format!("http://127.0.0.1:{}{}", port, path);
+    let reply = match agent
+        .get(&url)
+        .set("Authorization", &format!("Bearer {}", key))
+        .call()
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(_, r)) => r,
+        Err(_) => return None,
+    };
+    let status = reply.status();
+    Some((path, status, reply.into_string().unwrap_or_default()))
+}
+
+/// Polls `/health` and `/v1/models` on `port` until `/health` says 200 (or `limit`
+/// passes) and returns the different answers in the order first seen.
+fn loading_answers(port: u16, key: &str, limit: Duration) -> Vec<Answer> {
+    let until = Instant::now() + limit;
+    let mut seen: Vec<Answer> = Vec::new();
+    while Instant::now() < until {
+        let answers = [get(port, "/health", key), get(port, "/v1/models", key)];
+        let mut ready = false;
+        for a in answers.into_iter().flatten() {
+            ready |= a.0 == "/health" && a.1 == 200;
+            if !seen.contains(&a) {
+                seen.push(a);
+            }
+        }
+        if ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    seen
+}
+
+/// What llama-server b11945 does while it loads the model, which the readiness wait
+/// relies on: `/health` (no slot, no key) and `/v1/models` both say 503 "Loading
+/// model", and then `/health` says 200 `{"status":"ok"}`.
+fn assert_loads_like_b11945(seen: &[Answer]) {
+    let loading = |path| (path, 503, fake::LOADING_BODY.to_string());
+    let ok = ("/health", 200, r#"{"status":"ok"}"#.to_string());
+    let at = |a: &Answer| seen.iter().position(|s| s == a);
+    let ready = at(&ok).unwrap_or_else(|| panic!("never ready: {:?}", seen));
+    for path in ["/health", "/v1/models"] {
+        let i = at(&loading(path)).unwrap_or_else(|| panic!("{} not 503: {:?}", path, seen));
+        assert!(i < ready, "{:?}", seen);
+    }
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// The fake server loads the way the pinned llama-server does (see the test below,
+/// run by hand against the real one).
+#[test]
+fn the_fake_server_loads_like_b11945() {
+    let port = free_port();
+    let args = [
+        "--port".to_string(),
+        port.to_string(),
+        "--alias".into(),
+        "x".into(),
+    ];
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["fake_server", "--exact", "--nocapture", "--test-threads=1"])
+        .env(fake::ARGS_ENV, serde_json::to_string(&args).unwrap())
+        .env(fake::MODE_ENV, "slow:1000")
+        .env("LLAMA_API_KEY", "k")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let seen = loading_answers(port, "k", Duration::from_secs(20));
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_loads_like_b11945(&seen);
+}
+
+/// Pins the real llama-server b11945 to that behaviour. Not run by default: it needs
+/// the server and a model, `AIFM_REAL_LLAMA_SERVER=<path to llama-server>` and
+/// `AIFM_REAL_LLAMA_MODEL=<path to a .gguf>`, then
+/// `cargo test --test runtime_process -- --ignored real_llama_server`.
+#[test]
+#[ignore = "needs a real llama-server and model"]
+fn the_real_llama_server_loads_like_b11945() {
+    let exe = PathBuf::from(std::env::var("AIFM_REAL_LLAMA_SERVER").unwrap());
+    let model = std::env::var("AIFM_REAL_LLAMA_MODEL").unwrap();
+    let port = free_port();
+    let mut child = Command::new(&exe)
+        .args([
+            "-m",
+            &model,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+        ])
+        .env("LLAMA_API_KEY", "k")
+        .env("LD_LIBRARY_PATH", exe.parent().unwrap())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let seen = loading_answers(port, "k", Duration::from_secs(300));
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_loads_like_b11945(&seen);
 }

@@ -58,7 +58,8 @@ const OUTPUT_EOF_WAIT: Duration = Duration::from_secs(2);
 pub struct SupervisorConfig {
     pub layout: Layout,
     pub launcher: Launcher,
-    /// Longest wait for the model to load.
+    /// Longest wait for the model to load. Long, for big models on slow disks: the wait
+    /// only asks `/health`, which uses none of the server's slots.
     pub load_timeout: Duration,
     /// `--sleep-idle-seconds`: the server drops the model from memory after this.
     pub sleep_idle_secs: u64,
@@ -72,7 +73,8 @@ pub struct SupervisorConfig {
     pub health_every: Duration,
     /// Waits before each restart after a crash; the last repeats.
     pub restart_backoff: Vec<Duration>,
-    /// Failures counted within this window...
+    /// Failures counted within this window (for failed starts at least `max_failures` ×
+    /// (`load_timeout` + `grace` + the last backoff), so hung loads add up too)...
     pub failure_window: Duration,
     /// ...that make a role [`RuntimeState::Failed`].
     pub max_failures: usize,
@@ -80,13 +82,11 @@ pub struct SupervisorConfig {
     pub request_timeout: Duration,
     /// Time between `SIGTERM` and `SIGKILL` on Unix.
     pub grace: Duration,
-    /// The check after an update gives up as "stuck" when, for this long, it got no
-    /// answer and the server showed no sign of work (no `/health` answer, no output).
+    /// Longest wait for the one short request of the check after an update. It is sent
+    /// only once the model has loaded (`/health` said 200), so it holds the server's one
+    /// slot only this long. No answer by then: "still preparing" if the server showed
+    /// signs of work (a `/health` answer, output) in that time, else stuck.
     pub check_timeout: Duration,
-    /// How long the check after an update may take while the server shows signs of
-    /// work (a first answer after an update can be slow). After that the new version
-    /// is kept and "still preparing" is shown; it is checked again at the next start.
-    pub first_check_limit: Duration,
     /// Called on the supervisor thread at the points in [`Hook`]. Only tests set it, to
     /// hold a moment open or to make the thread fail there.
     #[doc(hidden)]
@@ -120,7 +120,7 @@ impl SupervisorConfig {
                 cmd.args(args);
                 cmd
             }),
-            load_timeout: Duration::from_secs(120),
+            load_timeout: Duration::from_secs(10 * 60),
             sleep_idle_secs: 300,
             stop_idle: Duration::from_secs(15 * 60),
             swap_wait: Duration::from_secs(10),
@@ -136,7 +136,6 @@ impl SupervisorConfig {
             request_timeout: Duration::from_secs(120),
             grace: Duration::from_secs(3),
             check_timeout: Duration::from_secs(30),
-            first_check_limit: Duration::from_secs(5 * 60),
             test_hook: None,
         }
     }
@@ -171,6 +170,9 @@ pub enum RuntimeError {
     Start(Role, String),
     /// Waited too long for the server.
     Timeout(Role),
+    /// The model is still loading (or being checked); it goes on in the background.
+    /// Only from [`RuntimeSupervisor::endpoint_within`].
+    Preparing(Role),
     /// The app is closing.
     ShutDown,
     /// The user pressed "Unload all now" while the server for this request was being
@@ -241,6 +243,19 @@ impl RuntimeError {
                 } else {
                     format!(
                         "The local {} server did not get ready in time.",
+                        r.label(false)
+                    )
+                }
+            }
+            RuntimeError::Preparing(r) => {
+                if is_ko {
+                    format!(
+                        "⏳ 로컬 {} 모델 준비 중입니다. 잠시 뒤 다시 시도하세요.",
+                        r.label(true)
+                    )
+                } else {
+                    format!(
+                        "⏳ The local {} model is getting ready. Try again in a moment.",
                         r.label(false)
                     )
                 }
@@ -500,10 +515,30 @@ impl RuntimeSupervisor {
     /// ready, so call it from a worker thread, never the UI thread. Not installed means
     /// an error at once and no server.
     pub fn endpoint(&self, role: Role) -> Result<LocalRuntimeEndpoint, RuntimeError> {
+        self.wait_endpoint(role, None)
+    }
+
+    /// Like [`endpoint`](Self::endpoint), but waits at most `wait`: a model still
+    /// loading then gives [`RuntimeError::Preparing`] ("모델 준비 중") and goes on
+    /// loading, so a chat can say so instead of hanging until the model is in memory.
+    pub fn endpoint_within(
+        &self,
+        role: Role,
+        wait: Duration,
+    ) -> Result<LocalRuntimeEndpoint, RuntimeError> {
+        self.wait_endpoint(role, Some(wait))
+    }
+
+    fn wait_endpoint(
+        &self,
+        role: Role,
+        wait: Option<Duration>,
+    ) -> Result<LocalRuntimeEndpoint, RuntimeError> {
         let sh = &self.shared;
         let cfg = &sh.cfg;
         let limit = cfg.swap_wait + cfg.load_timeout * PORT_TRIES as u32 + Duration::from_secs(30);
-        let deadline = Instant::now() + limit;
+        let short = wait.filter(|w| *w < limit);
+        let deadline = Instant::now() + short.unwrap_or(limit);
         let mut g = sh.lock();
         let mut asked: Option<u64> = None;
         loop {
@@ -542,7 +577,11 @@ impl RuntimeSupervisor {
             }
             let now = Instant::now();
             if now >= deadline {
-                return Err(RuntimeError::Timeout(role));
+                return Err(if short.is_some() {
+                    RuntimeError::Preparing(role)
+                } else {
+                    RuntimeError::Timeout(role)
+                });
             }
             g = sh
                 .cv
@@ -856,19 +895,22 @@ enum CheckAnswer {
     Failed(String),
 }
 
-/// How long the request of the check after an update may take: clearly longer than
-/// `first_check_limit`, so the check's own clock (signs of work, then "still
-/// preparing") decides, not the HTTP client giving up first.
-fn check_request_timeout(cfg: &SupervisorConfig) -> Duration {
-    cfg.first_check_limit.saturating_mul(4)
-}
-
 /// The check's request, which the supervisor thread can end: llama-server then drops
 /// the task, so its one slot (`--parallel 1`) is free for the user's requests.
+/// It also records when the request was sent, so only signs of work after that count.
 #[derive(Default)]
-struct CheckConn(Mutex<(bool, Option<std::net::TcpStream>)>);
+struct CheckConn(Mutex<(bool, Option<std::net::TcpStream>, Option<Instant>)>);
 
 impl CheckConn {
+    fn mark_sent(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).2 = Some(Instant::now());
+    }
+
+    /// When the whole request was written to the server.
+    fn sent_at(&self) -> Option<Instant> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).2
+    }
+
     /// Keeps a handle on `conn` to end it later; `false` if already ended.
     fn keep(&self, conn: &std::net::TcpStream) -> bool {
         let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -925,6 +967,7 @@ fn check_request(
     let mut reply = Vec::new();
     let sent = stream
         .write_all(request.as_bytes())
+        .map(|()| conn.mark_sent())
         .and_then(|()| stream.read_to_end(&mut reply));
     match sent {
         Ok(_) => {}
@@ -1229,9 +1272,9 @@ impl Worker {
         self.shared.cv.notify_all();
     }
 
-    /// Counts a failure of `role`; returns whether it now counts as failed for good.
-    fn count_failure(&mut self, role: Role, why: &str) -> bool {
-        let window = self.cfg().failure_window;
+    /// Counts a failure of `role` within the last `window`; returns whether it now counts
+    /// as failed for good.
+    fn count_failure(&mut self, role: Role, why: &str, window: Duration) -> bool {
         let max = self.cfg().max_failures;
         let list = self.failures.entry(role).or_default();
         list.retain(|t| t.elapsed() < window);
@@ -1314,7 +1357,16 @@ impl Worker {
             }
         }
         self.release();
-        if self.count_failure(role, &last) {
+        // A start that hangs fails only after load_timeout (and the stop after it), so
+        // `max_failures` of them take that long: the window must cover them, or a stuck
+        // load would never become Failed.
+        let cfg = self.cfg();
+        let one =
+            cfg.load_timeout + cfg.grace + cfg.restart_backoff.last().copied().unwrap_or_default();
+        let window = cfg
+            .failure_window
+            .max(one.saturating_mul(cfg.max_failures as u32));
+        if self.count_failure(role, &last, window) {
             return self.finish(role, Err(RuntimeError::Failed(role, last)));
         }
         self.finish(role, Err(RuntimeError::Start(role, last)))
@@ -1364,7 +1416,7 @@ impl Worker {
         let port = r.port;
         let key = r.key.expose().to_string();
         let model = r.role.alias().to_string();
-        let timeout = check_request_timeout(self.cfg());
+        let timeout = self.cfg().check_timeout;
         // On its own thread, so closing the app or "unload now" does not wait for it.
         let conn = Arc::new(CheckConn::default());
         let (tx, rx) = mpsc::channel();
@@ -1372,7 +1424,7 @@ impl Worker {
         std::thread::spawn(move || {
             let _ = tx.send(check_request(port, &key, &model, timeout, &c));
         });
-        let answer = self.wait_for_check(&rx, port);
+        let answer = self.wait_for_check(&rx, port, &conn);
         // Not answered (still preparing, cancelled, or failed): end the request, so it
         // does not hold the server's one slot.
         conn.end();
@@ -1434,17 +1486,19 @@ impl Worker {
         false
     }
 
-    /// Waits for the answer to the check after an update. While none came, the server
-    /// counts as loading as long as it shows signs of work (it runs and answers `/health`,
-    /// or writes output); after `check_timeout` without any it counts as stuck, and after
-    /// `first_check_limit` it is "still preparing". `None` when cancelled.
+    /// Waits for the answer to the check after an update; its request gives up after
+    /// `check_timeout`. With no answer by then the server is "still preparing" if it
+    /// showed signs of work in the last half of that time (it answered a `/health` asked
+    /// after the request was sent, or wrote output after it), else stuck. A server that
+    /// froze on the request may still have answered just before or around it, so those
+    /// answers do not count. `None` when cancelled.
     fn wait_for_check(
         &mut self,
         rx: &mpsc::Receiver<CheckAnswer>,
         port: u16,
+        conn: &CheckConn,
     ) -> Option<Result<(), CheckFail>> {
-        let started = Instant::now();
-        let mut last_sign = Instant::now();
+        let mut last_sign: Option<Instant> = None;
         let mut log_seen = self.shared.lock().log_seq;
         let mut asked_health = Instant::now();
         // A health request runs on its own thread, so a stuck server cannot hold this up.
@@ -1455,7 +1509,10 @@ impl Worker {
             }
             match rx.recv_timeout(self.cfg().poll) {
                 Ok(answer) => {
-                    let working = last_sign.elapsed() < self.cfg().check_timeout;
+                    // Recent signs only: a server that froze on the request may still
+                    // have answered `/health` around the time it got it.
+                    let recent = self.cfg().check_timeout / 2;
+                    let working = last_sign.is_some_and(|t| t.elapsed() < recent);
                     return Some(judge_answer(answer, working));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -1465,15 +1522,20 @@ impl Worker {
                     )))
                 }
             }
+            let sent = conn.sent_at();
             let seq = self.shared.lock().log_seq;
             if seq != log_seen {
                 log_seen = seq;
-                last_sign = Instant::now();
+                if sent.is_some() {
+                    last_sign = Some(Instant::now());
+                }
             }
             if let Some(h) = &health_answer {
                 match h.try_recv() {
                     Ok(true) => {
-                        last_sign = Instant::now();
+                        if sent.is_some_and(|at| asked_health >= at) {
+                            last_sign = Some(Instant::now());
+                        }
                         health_answer = None;
                     }
                     Ok(false) | Err(mpsc::TryRecvError::Disconnected) => health_answer = None,
@@ -1487,15 +1549,6 @@ impl Worker {
                     let _ = tx.send(health(port).is_some());
                 });
                 health_answer = Some(h);
-            }
-            if last_sign.elapsed() >= self.cfg().check_timeout {
-                return Some(Err(CheckFail::Failed(format!(
-                    "no answer and no sign of work for {} s",
-                    self.cfg().check_timeout.as_secs_f32()
-                ))));
-            }
-            if started.elapsed() >= self.cfg().first_check_limit {
-                return Some(Err(CheckFail::StillPreparing));
             }
         }
     }
@@ -1580,6 +1633,8 @@ impl Worker {
         since: u64,
         output: &[Option<JoinHandle<()>>],
     ) -> Result<(), StartFail> {
+        // `/health` says 503 while the model loads and 200 when it is ready (pinned for
+        // b11945 by a test). Asked at growing intervals, each with a short timeout.
         let deadline = Instant::now() + self.cfg().load_timeout;
         let mut delay = Duration::from_millis(50);
         loop {
@@ -1704,7 +1759,7 @@ impl Worker {
         };
         self.shared.log(&format!("[app] {}", why));
         self.stop_running();
-        let gave_up = self.count_failure(role, &why);
+        let gave_up = self.count_failure(role, &why, self.cfg().failure_window);
         let mut g = self.shared.lock();
         if gave_up {
             g.last_error = Some(RuntimeError::Failed(role, why));
@@ -1891,9 +1946,10 @@ pub fn shutdown_all() {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_check_request_outlasts_the_first_check_limit() {
+    fn a_big_model_has_minutes_to_load() {
         let cfg = SupervisorConfig::new(crate::llm::store::Layout::new("/x".into()));
-        assert!(check_request_timeout(&cfg) >= cfg.first_check_limit * 4);
+        assert!(cfg.load_timeout >= Duration::from_secs(10 * 60));
+        assert!(cfg.check_timeout <= Duration::from_secs(30));
     }
 
     #[test]
