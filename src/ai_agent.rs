@@ -1469,12 +1469,14 @@ fn synthesize_local_agent_script(
     active_dir: &Path,
     target_dir: &Path,
     selected_paths: &[PathBuf],
-    _entries: &[FileEntry],
+    entries: &[FileEntry],
     is_ko: bool,
 ) -> (String, String) {
     let lower = prompt.to_lowercase();
     let cwd_str = active_dir.to_string_lossy();
-    let dst_str = target_dir.to_string_lossy();
+    // Quoted for PowerShell: a folder name may hold `'`.
+    let cwd_q = ps_quote(active_dir);
+    let dst_q = ps_quote(target_dir);
 
     // Case 1: Extension statistics / summary
     if lower.contains("통계")
@@ -1490,11 +1492,11 @@ fn synthesize_local_agent_script(
         };
         let code = format!(
             "# AI Agent Script: Extension Statistics in '{}'\n\
-             Get-ChildItem -LiteralPath '{}' -File | \n\
+             Get-ChildItem -LiteralPath {} -File | \n\
              Group-Object Extension | \n\
              Select-Object Name, Count, @{{Name='TotalKB';Expression={{[math]::Round(($_.Group | Measure-Object Length -Sum).Sum / 1KB, 1)}}}} | \n\
              Sort-Object TotalKB -Descending | Format-Table -AutoSize",
-            cwd_str, cwd_str
+            cwd_str, cwd_q
         );
         return (exp, code);
     }
@@ -1510,19 +1512,38 @@ fn synthesize_local_agent_script(
         } else {
             "Copies files in the current directory into date-based (YYYY-MM-DD) backup subfolders.".to_string()
         };
-        let code = format!(
-            "# AI Agent Script: Date-Organized Backup in '{}'\n\
-             $files = Get-ChildItem -LiteralPath '{}' -File\n\
-             foreach ($f in $files) {{\n\
-                 $dateFolder = Join-Path '{}' ($f.LastWriteTime.ToString('yyyy-MM-dd'))\n\
-                 if (!(Test-Path -LiteralPath $dateFolder)) {{\n\
-                     New-Item -ItemType Directory -Path $dateFolder | Out-Null\n\
-                 }}\n\
-                 Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $dateFolder $f.Name)\n\
-             }}\n\
-             Write-Output \"Backup by date completed for $($files.Count) files.\"",
-            cwd_str, cwd_str, cwd_str
-        );
+        // Every path written out, so the review can list each copy.
+        let mut code = format!("# AI Agent Script: Date-Organized Backup in '{}'", cwd_str);
+        let mut folders = Vec::new();
+        let mut copied = 0;
+        for e in entries
+            .iter()
+            .filter(|e| !e.is_dir && e.path.parent() == Some(active_dir))
+        {
+            let Some(modified) = e.modified else {
+                continue;
+            };
+            let day = chrono::DateTime::<chrono::Local>::from(modified)
+                .format("%Y-%m-%d")
+                .to_string();
+            let folder = active_dir.join(&day);
+            if !folders.contains(&day) {
+                code.push_str(&format!(
+                    "\nNew-Item -ItemType Directory -Path {} -Force | Out-Null",
+                    ps_quote(&folder)
+                ));
+                folders.push(day);
+            }
+            code.push_str(&format!(
+                "\nCopy-Item -LiteralPath {} -Destination {}",
+                ps_quote(&e.path),
+                ps_quote(&folder.join(&e.name))
+            ));
+            copied += 1;
+        }
+        code.push_str(&format!(
+            "\nWrite-Output 'Backup by date completed for {copied} files.'"
+        ));
         return (exp, code);
     }
 
@@ -1540,11 +1561,11 @@ fn synthesize_local_agent_script(
         };
         let code = format!(
             "# AI Agent Script: Find Top 10 Largest Files\n\
-             Get-ChildItem -LiteralPath '{}' -File -Recurse -ErrorAction SilentlyContinue | \n\
+             Get-ChildItem -LiteralPath {} -File -Recurse -ErrorAction SilentlyContinue | \n\
              Sort-Object Length -Descending | \n\
              Select-Object -First 10 Name, @{{Name='SizeKB';Expression={{[math]::Round($_.Length / 1KB, 1)}}}}, DirectoryName | \n\
              Format-Table -AutoSize",
-            cwd_str
+            cwd_q
         );
         return (exp, code);
     }
@@ -1556,13 +1577,14 @@ fn synthesize_local_agent_script(
         } else {
             "Creates a timestamped ZIP archive of the current files.".to_string()
         };
+        // The name is fixed now, so the review shows the file it creates.
+        let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
         let code = format!(
             "# AI Agent Script: Create ZIP Archive\n\
-             $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'\n\
-             $destZip = Join-Path '{}' \"archive_$stamp.zip\"\n\
-             Compress-Archive -Path (Join-Path '{}' '*') -DestinationPath $destZip -Force\n\
+             $destZip = Join-Path {} 'archive_{stamp}.zip'\n\
+             Compress-Archive -Path (Join-Path {} '*') -DestinationPath $destZip -Force\n\
              Write-Output \"Created archive: $destZip\"",
-            cwd_str, cwd_str
+            cwd_q, cwd_q
         );
         return (exp, code);
     }
@@ -1582,10 +1604,10 @@ fn synthesize_local_agent_script(
         let code = format!(
             "# AI Agent Script: Inspect Empty Folders & Temp Files\n\
              Write-Output '--- Empty Directories ---'\n\
-             Get-ChildItem -LiteralPath '{}' -Directory | Where-Object {{ ($_.GetFileSystemInfos().Count) -eq 0 }} | Select-Object FullName\n\
+             Get-ChildItem -LiteralPath {} -Directory | Where-Object {{ ($_.GetFileSystemInfos().Count) -eq 0 }} | Select-Object FullName\n\
              Write-Output '--- Temporary Files (.tmp, .bak, .log) ---'\n\
-             Get-ChildItem -LiteralPath '{}' -File -Include *.tmp,*.bak,*.log -Recurse | Select-Object Name, Length",
-            cwd_str, cwd_str
+             Get-ChildItem -LiteralPath {} -File -Include *.tmp,*.bak,*.log -Recurse | Select-Object Name, Length",
+            cwd_q, cwd_q
         );
         return (exp, code);
     }
@@ -1604,7 +1626,7 @@ fn synthesize_local_agent_script(
         };
         let code = format!(
             "# AI Agent Script: SHA-256 Duplicate File Finder\n\
-             $dups = Get-ChildItem -LiteralPath '{}' -File | Get-FileHash -Algorithm SHA256 | Group-Object Hash | Where-Object {{ $_.Count -gt 1 }}\n\
+             $dups = Get-ChildItem -LiteralPath {} -File | Get-FileHash -Algorithm SHA256 | Group-Object Hash | Where-Object {{ $_.Count -gt 1 }}\n\
              if ($dups.Count -eq 0) {{\n\
                  Write-Output 'No exact SHA-256 duplicate files found.'\n\
              }} else {{\n\
@@ -1613,7 +1635,7 @@ fn synthesize_local_agent_script(
                      $g.Group | Select-Object Path, Algorithm | Format-Table -AutoSize\n\
                  }}\n\
              }}",
-            cwd_str
+            cwd_q
         );
         return (exp, code);
     }
@@ -1631,10 +1653,10 @@ fn synthesize_local_agent_script(
         };
         let code = format!(
             "# AI Agent Script: Export File Inventory to CSV\n\
-             $csvPath = Join-Path '{}' 'file_inventory.csv'\n\
-             Get-ChildItem -LiteralPath '{}' -File | Select-Object Name, Extension, Length, LastWriteTime | Export-Csv -LiteralPath $csvPath -NoTypeInformation -Encoding UTF8\n\
+             $csvPath = Join-Path {} 'file_inventory.csv'\n\
+             Get-ChildItem -LiteralPath {} -File | Select-Object Name, Extension, Length, LastWriteTime | Export-Csv -LiteralPath $csvPath -NoTypeInformation -Encoding UTF8\n\
              Write-Output \"Exported file inventory to: $csvPath\"",
-            cwd_str, cwd_str
+            cwd_q, cwd_q
         );
         return (exp, code);
     }
@@ -1646,19 +1668,19 @@ fn synthesize_local_agent_script(
         let items: Vec<String> = selected_paths
             .iter()
             .take(20)
-            .map(|p| format!("'{}'", p.display()))
+            .map(|p| ps_quote(p))
             .collect();
         format!("$SelectedFiles = @({})", items.join(", "))
     };
 
     let exp = if is_ko {
         format!(
-            "요청하신 프롬프트('{}')를 수행하기 위해 생성된 맞춤 스크립트입니다. 실행 전 아래 코드를 검토하거나 필요에 맞게 수정할 수 있습니다.",
+            "요청하신 프롬프트({})를 수행하기 위해 생성된 맞춤 스크립트입니다. 실행 전 아래 코드를 검토하거나 필요에 맞게 수정할 수 있습니다.",
             prompt
         )
     } else {
         format!(
-            "Synthesized script for prompt ('{}'). Review or customize the code below before approving execution.",
+            "Synthesized script for prompt ({}). Review or customize the code below before approving execution.",
             prompt
         )
     };
@@ -1666,14 +1688,14 @@ fn synthesize_local_agent_script(
     let code = format!(
         "# AI Agent Generated Script\n\
          # Request: {}\n\
-         $ActiveDir = '{}'\n\
-         $TargetPaneDir = '{}'\n\
+         $ActiveDir = {}\n\
+         $TargetPaneDir = {}\n\
          {}\n\
          Set-Location -LiteralPath $ActiveDir\n\
          Get-ChildItem -LiteralPath $ActiveDir | Select-Object Mode, LastWriteTime, Length, Name | Format-Table -AutoSize",
         prompt.replace('\n', " "),
-        cwd_str,
-        dst_str,
+        cwd_q,
+        dst_q,
         selected_list
     );
 
@@ -1695,11 +1717,22 @@ fn build_system_instruction(
          Active Pane Directory: {}\n\
          Opposite Target Pane Directory: {}\n\
          Selected Files: {:?}\n\
-         Put a brief comment at the top explaining what the script does, followed by clean PowerShell commands. Do not wrap in markdown backticks.",
+         Put a brief comment at the top explaining what the script does, followed by clean PowerShell commands. Do not wrap in markdown backticks.\n\
+         The app lists every file change before the user approves, and refuses scripts it cannot list. Rules:\n\
+         - Write every path you create, write, copy, move, rename or delete in single quotes, or in a variable set once to such a path or to Join-Path of such paths. No wildcards, no loops or pipelines feeding a change command; write one command per file instead.\n\
+         - Stay inside the active pane directory: no '..', no other drives, network (\\\\server) or home (~) paths.\n\
+         - Use only Get-ChildItem, Get-Content, Select-Object, Where-Object, Sort-Object, Format-Table and similar read-only commands, plus New-Item, Copy-Item, Move-Item, Rename-Item, Remove-Item, Set-Content, Add-Content, Out-File, Export-Csv and Compress-Archive with -Path/-LiteralPath and -Destination.\n\
+         - Put each Remove-Item on its own line with nothing else; the app moves those paths to its trash after the script.\n\
+         - No network commands, Invoke-Expression, Start-Process, other shells, .NET file methods or links.",
         active_dir.display(),
         target_dir.display(),
         sel_names
     )
+}
+
+/// `p` as a PowerShell single-quoted string.
+fn ps_quote(p: &Path) -> String {
+    format!("'{}'", p.to_string_lossy().replace('\'', "''"))
 }
 
 /// `raw` without the model's thinking: every `<think>…</think>` block (LFM3 writes an
@@ -2191,6 +2224,59 @@ mod tests {
         agent.pending_review.as_mut().unwrap().script_code = "ls".into();
         agent.re_audit_pending(false, true);
         assert!(agent.approve_and_execute_pending(true));
+    }
+
+    #[test]
+    fn every_rule_template_can_be_listed_before_it_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = dunce::canonicalize(tmp.path()).unwrap().join("it's work");
+        std::fs::create_dir_all(work.join("docs")).unwrap();
+        std::fs::write(work.join("a.txt"), "a").unwrap();
+        std::fs::write(work.join("o'neil.txt"), "o").unwrap();
+        let entries: Vec<FileEntry> = ["a.txt", "o'neil.txt", "docs"]
+            .iter()
+            .filter_map(|n| FileEntry::from_path(work.join(n)))
+            .collect();
+        for prompt in [
+            "통계",
+            "백업",
+            "큰 파일",
+            "압축",
+            "빈 폴더",
+            "중복",
+            "csv",
+            "안녕",
+        ] {
+            let (_, code) =
+                synthesize_local_agent_script(prompt, &work, &work, &[], &entries, true);
+            let plan = script_safety::plan(&code, &work, Shell::PowerShell);
+            assert!(plan.can_run(), "{prompt}: {:?}\n{code}", plan.problems);
+            let kinds: Vec<_> = plan.changes.iter().map(|c| c.kind).collect();
+            use script_safety::ChangeKind::*;
+            let want: &[_] = match prompt {
+                "백업" => &[CreateDir, Copy, Copy],
+                "압축" | "csv" => &[Write],
+                _ => &[],
+            };
+            assert_eq!(kinds, want, "{prompt}");
+        }
+        let (_, code) = synthesize_local_agent_script("백업", &work, &work, &[], &entries, true);
+        let plan = script_safety::plan(&code, &work, Shell::PowerShell);
+        let day = plan.changes[0].to.clone();
+        assert_eq!(plan.changes[2].to, day.join("o'neil.txt"));
+    }
+
+    #[test]
+    fn the_model_is_told_the_script_rules() {
+        let s = build_system_instruction(Path::new("w"), Path::new("t"), &[]);
+        for rule in [
+            "single quotes",
+            "no '..'",
+            "own line",
+            "No network commands",
+        ] {
+            assert!(s.contains(rule), "{rule}");
+        }
     }
 
     #[test]
