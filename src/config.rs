@@ -906,6 +906,20 @@ pub struct ConsentGrant {
     /// Whether that origin was external then. Consent is only asked for (and only
     /// counts for) external hosts.
     pub external: bool,
+    /// [`AiFeature::sent_fields_version`] when the user agreed; 0 for consent saved
+    /// before versions existed. Counts only while it matches.
+    #[serde(default)]
+    pub fields_version: u32,
+}
+
+impl ConsentGrant {
+    /// Whether this grant lets `feature` data go to `origin` now.
+    pub fn counts_for(&self, feature: AiFeature, origin: &str) -> bool {
+        self.feature == feature
+            && self.external
+            && self.origin == origin
+            && self.fields_version == feature.sent_fields_version()
+    }
 }
 
 fn deserialize_consent<'de, D: serde::Deserializer<'de>>(
@@ -972,7 +986,16 @@ impl ConnectionProfile {
     /// Whether the user agreed to send `feature` data to the current (external) origin.
     pub fn consent_given(&self, feature: AiFeature) -> bool {
         let origin = self.origin();
-        !origin.is_empty()
+        !origin.is_empty() && self.consent.iter().any(|g| g.counts_for(feature, &origin))
+    }
+
+    /// A consent for `feature` and the current origin was given, but for other fields
+    /// than are sent now: it no longer counts and the user is asked again. (A grant
+    /// for the current fields would make `consent_given` true, so only the version
+    /// can differ here.)
+    pub fn consent_outdated(&self, feature: AiFeature) -> bool {
+        let origin = self.origin();
+        !self.consent_given(feature)
             && self
                 .consent
                 .iter()
@@ -986,6 +1009,7 @@ impl ConnectionProfile {
             feature,
             origin: self.origin(),
             external: self.is_external(),
+            fields_version: feature.sent_fields_version(),
         });
     }
 

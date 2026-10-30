@@ -1,0 +1,576 @@
+## TemplateRules 0 ko=true
+Screenshot 2026-10-01.png | Media/Screenshots | Media/Screenshots/Screenshot 2026-10-01.png | 0.9600 | [📁 표준 올인원 규칙 분류 (기본)] 규칙: 이름에 'screenshot' 포함 → Media/Screenshots | true
+스크린샷_캡처.jpg | Media/Screenshots | Media/Screenshots/스크린샷_캡처.jpg | 0.9600 | [📁 표준 올인원 규칙 분류 (기본)] 규칙: 이름에 '스크린샷' 포함 → Media/Screenshots | true
+IMG_0001.HEIC | Media/Camera_Photos | Media/Camera_Photos/IMG_0001.HEIC | 0.9600 | [📁 표준 올인원 규칙 분류 (기본)] 규칙: 이름에 'img_' 포함 → Media/Camera_Photos | true
+DSC_1234.jpg | Media/Camera_Photos | Media/Camera_Photos/DSC_1234.jpg | 0.9600 | [📁 표준 올인원 규칙 분류 (기본)] 규칙: 이름에 'dsc_' 포함 → Media/Camera_Photos | true
+사진 모음.png | Media/Camera_Photos | Media/Camera_Photos/사진 모음.png | 0.9600 | [📁 표준 올인원 규칙 분류 (기본)] 규칙: 이름에 '사진' 포함 → Media/Camera_Photos | true
+invoice_2026_Q3.pdf | Documents/Finance_Contracts | Documents/Finance_Contracts/invoice_2026_Q3.pdf | 0.9600 | [📁 표준 올인원 규칙 분류 (기본)] 규칙: 이름에 'invoice' 포함 → Documents/Finance_Contracts | true
+영수증-스타벅스.jpg | Documents/Finance_Contracts | Documents/Finance_Contracts/영수증-스타벅스.jpg | 0.9600 | [📁 표준 올인원 규칙 분류 (기본)] 규칙: 이름에 '영수증' 포함 → Documents/Finance_Contracts | true
+세금계산서.xlsx | Documents/Finance_Contracts | Documents/Finance_Contracts/세금계산서.xlsx | 0.9600 | [📁 표준 올인원 규칙 분류 (기본)] 규칙: 이름에 '세금' 포함 → Documents/Finance_Contracts | true
+견적서 v2.docx | Documents/Finance_Contracts | Documents/Finance_Contracts/견적서 v2.docx | 0.9600 | [📁 표준 올인원 규칙 분류 (기본)] 규칙: 이름에 '견적' 포함 → Documents/Finance_Contracts | true
+계약서_최종.hwp | Documents/Finance_Contracts | Documents/Finance_Contracts/계약서_최종.hwp | 0.9600 | [📁 표준 올인원 규칙 분류 (기본)] 규칙: 이름에 '계약' 포함 → Documents/Finance_Contracts | true
+report final.pptx | Documents/Reports_Proposals | Documents/Reports_Proposals/report final.pptx | 0.9600 | [📁 표준 올인원 규칙 분류 (기본)] 규칙: 이름에 'report' 포함 → Documents/Reports_Proposals | true
+회의록 10월.md | Documents/Reports_Proposals | Documents/Reports_Proposals/회의록 10월.md | 0.9600 | [📁 표준 올인원 규칙 분류 (기본)] 규칙: 이름에 '회의록' 포함 → Documents/Reports_Proposals | true
+기획안 draft.txt | Documents/Reports_Proposals | Documents/Reports_Proposals/기획안 draft.txt | 0.9600 | [📁 표준 올인원 규칙 분류 (기본)] 규칙: 이름에 '기획' 포함 → Documents/Reports_Proposals | true
+setup_v1.2.exe | Software/Installers_Binaries | Software/Installers_Binaries/setup_v1.2.exe | 0.9600 | [📁 표준 올인원 규칙 분류 (기본)] 규칙: 이름에 'setup' 포함 → Software/Installers_Binaries | true
+installer.msi | Software/Installers_Binaries | Software/Installers_Binaries/installer.msi | 0.9600 | [📁 표준 올인원 규칙 분류 (기본)] 규칙: 이름에 'installer' 포함 → Software/Installers_Binaries | true
+patch.zip | Software/Installers_Binaries | Software/Installers_Binaries/patch.zip | 0.9600 | [📁 표준 올인원 규칙 분류 (기본)] 규칙: 이름에 'patch' 포함 → Software/Installers_Binaries | true
+backup-2026.tar.gz | Archives_Backups | Archives_Backups/backup-2026.tar.gz | 0.9600 | [📁 표준 올인원 규칙 분류 (기본)] 규칙: 이름에 'backup' 포함 → Archives_Backups | true
+db_dump.sql | Archives_Backups | Archives_Backups/db_dump.sql | 0.9600 | [📁 표준 올인원 규칙 분류 (기본)] 규칙: 이름에 'dump' 포함 → Archives_Backups | true
+archive.7z | Archives_Backups | Archives_Backups/archive.7z | 0.9600 | [📁 표준 올인원 규칙 분류 (기본)] 규칙: 이름에 'archive' 포함 → Archives_Backups | true
+main.rs | Source_Code | Source_Code/main.rs | 0.9800 | 규칙: 확장자 .rs → Source_Code | true
+index.html | Source_Code | Source_Code/index.html | 0.9800 | 규칙: 확장자 .html → Source_Code | true
+styles.css | Source_Code | Source_Code/styles.css | 0.9800 | 규칙: 확장자 .css → Source_Code | true
+notes.txt | Notes_Text | Notes_Text/notes.txt | 0.9800 | 규칙: 확장자 .txt → Notes_Text | true
+song.mp3 | Audio | Audio/song.mp3 | 0.9800 | 규칙: 확장자 .mp3 → Audio | true
+movie.mkv | Videos | Videos/movie.mkv | 0.9800 | 규칙: 확장자 .mkv → Videos | true
+paper.pdf | PDFs | PDFs/paper.pdf | 0.9800 | 규칙: 확장자 .pdf → PDFs | true
+data.csv | Documents | Documents/data.csv | 0.9800 | 규칙: 확장자 .csv → Documents | true
+README | Misc_Files | Misc_Files/README | 0.9800 | 규칙: 확장자 없음 → Misc_Files | true
+proj-alpha_spec.docx | Documents | Documents/proj-alpha_spec.docx | 0.9800 | 규칙: 확장자 .docx → Documents | true
+proj-alpha_logo.png | Images | Images/proj-alpha_logo.png | 0.9800 | 규칙: 확장자 .png → Images | true
+naïve café menu.pdf | PDFs | PDFs/naïve café menu.pdf | 0.9800 | 규칙: 확장자 .pdf → PDFs | true
+UPPER CASE REPORT.PDF | Documents/Reports_Proposals | Documents/Reports_Proposals/UPPER CASE REPORT.PDF | 0.9600 | [📁 표준 올인원 규칙 분류 (기본)] 규칙: 이름에 'report' 포함 → Documents/Reports_Proposals | true
+mixed 한글 English 2026.jpeg | Images | Images/mixed 한글 English 2026.jpeg | 0.9800 | 규칙: 확장자 .jpeg → Images | true
+font.ttf | Misc_Files | Misc_Files/font.ttf | 0.9800 | 규칙: 확장자 .ttf → Misc_Files | true
+tool.dll | Executables | Executables/tool.dll | 0.9800 | 규칙: 확장자 .dll → Executables | true
+## TemplateRules 0 ko=false
+Screenshot 2026-10-01.png | Media/Screenshots | Media/Screenshots/Screenshot 2026-10-01.png | 0.9600 | [📁 Standard All-in-One Rule Organize] Rule: name contains 'screenshot' → Media/Screenshots | true
+스크린샷_캡처.jpg | Media/Screenshots | Media/Screenshots/스크린샷_캡처.jpg | 0.9600 | [📁 Standard All-in-One Rule Organize] Rule: name contains '스크린샷' → Media/Screenshots | true
+IMG_0001.HEIC | Media/Camera_Photos | Media/Camera_Photos/IMG_0001.HEIC | 0.9600 | [📁 Standard All-in-One Rule Organize] Rule: name contains 'img_' → Media/Camera_Photos | true
+DSC_1234.jpg | Media/Camera_Photos | Media/Camera_Photos/DSC_1234.jpg | 0.9600 | [📁 Standard All-in-One Rule Organize] Rule: name contains 'dsc_' → Media/Camera_Photos | true
+사진 모음.png | Media/Camera_Photos | Media/Camera_Photos/사진 모음.png | 0.9600 | [📁 Standard All-in-One Rule Organize] Rule: name contains '사진' → Media/Camera_Photos | true
+invoice_2026_Q3.pdf | Documents/Finance_Contracts | Documents/Finance_Contracts/invoice_2026_Q3.pdf | 0.9600 | [📁 Standard All-in-One Rule Organize] Rule: name contains 'invoice' → Documents/Finance_Contracts | true
+영수증-스타벅스.jpg | Documents/Finance_Contracts | Documents/Finance_Contracts/영수증-스타벅스.jpg | 0.9600 | [📁 Standard All-in-One Rule Organize] Rule: name contains '영수증' → Documents/Finance_Contracts | true
+세금계산서.xlsx | Documents/Finance_Contracts | Documents/Finance_Contracts/세금계산서.xlsx | 0.9600 | [📁 Standard All-in-One Rule Organize] Rule: name contains '세금' → Documents/Finance_Contracts | true
+견적서 v2.docx | Documents/Finance_Contracts | Documents/Finance_Contracts/견적서 v2.docx | 0.9600 | [📁 Standard All-in-One Rule Organize] Rule: name contains '견적' → Documents/Finance_Contracts | true
+계약서_최종.hwp | Documents/Finance_Contracts | Documents/Finance_Contracts/계약서_최종.hwp | 0.9600 | [📁 Standard All-in-One Rule Organize] Rule: name contains '계약' → Documents/Finance_Contracts | true
+report final.pptx | Documents/Reports_Proposals | Documents/Reports_Proposals/report final.pptx | 0.9600 | [📁 Standard All-in-One Rule Organize] Rule: name contains 'report' → Documents/Reports_Proposals | true
+회의록 10월.md | Documents/Reports_Proposals | Documents/Reports_Proposals/회의록 10월.md | 0.9600 | [📁 Standard All-in-One Rule Organize] Rule: name contains '회의록' → Documents/Reports_Proposals | true
+기획안 draft.txt | Documents/Reports_Proposals | Documents/Reports_Proposals/기획안 draft.txt | 0.9600 | [📁 Standard All-in-One Rule Organize] Rule: name contains '기획' → Documents/Reports_Proposals | true
+setup_v1.2.exe | Software/Installers_Binaries | Software/Installers_Binaries/setup_v1.2.exe | 0.9600 | [📁 Standard All-in-One Rule Organize] Rule: name contains 'setup' → Software/Installers_Binaries | true
+installer.msi | Software/Installers_Binaries | Software/Installers_Binaries/installer.msi | 0.9600 | [📁 Standard All-in-One Rule Organize] Rule: name contains 'installer' → Software/Installers_Binaries | true
+patch.zip | Software/Installers_Binaries | Software/Installers_Binaries/patch.zip | 0.9600 | [📁 Standard All-in-One Rule Organize] Rule: name contains 'patch' → Software/Installers_Binaries | true
+backup-2026.tar.gz | Archives_Backups | Archives_Backups/backup-2026.tar.gz | 0.9600 | [📁 Standard All-in-One Rule Organize] Rule: name contains 'backup' → Archives_Backups | true
+db_dump.sql | Archives_Backups | Archives_Backups/db_dump.sql | 0.9600 | [📁 Standard All-in-One Rule Organize] Rule: name contains 'dump' → Archives_Backups | true
+archive.7z | Archives_Backups | Archives_Backups/archive.7z | 0.9600 | [📁 Standard All-in-One Rule Organize] Rule: name contains 'archive' → Archives_Backups | true
+main.rs | Source_Code | Source_Code/main.rs | 0.9800 | Rule: extension .rs → Source_Code | true
+index.html | Source_Code | Source_Code/index.html | 0.9800 | Rule: extension .html → Source_Code | true
+styles.css | Source_Code | Source_Code/styles.css | 0.9800 | Rule: extension .css → Source_Code | true
+notes.txt | Notes_Text | Notes_Text/notes.txt | 0.9800 | Rule: extension .txt → Notes_Text | true
+song.mp3 | Audio | Audio/song.mp3 | 0.9800 | Rule: extension .mp3 → Audio | true
+movie.mkv | Videos | Videos/movie.mkv | 0.9800 | Rule: extension .mkv → Videos | true
+paper.pdf | PDFs | PDFs/paper.pdf | 0.9800 | Rule: extension .pdf → PDFs | true
+data.csv | Documents | Documents/data.csv | 0.9800 | Rule: extension .csv → Documents | true
+README | Misc_Files | Misc_Files/README | 0.9800 | Rule: no extension → Misc_Files | true
+proj-alpha_spec.docx | Documents | Documents/proj-alpha_spec.docx | 0.9800 | Rule: extension .docx → Documents | true
+proj-alpha_logo.png | Images | Images/proj-alpha_logo.png | 0.9800 | Rule: extension .png → Images | true
+naïve café menu.pdf | PDFs | PDFs/naïve café menu.pdf | 0.9800 | Rule: extension .pdf → PDFs | true
+UPPER CASE REPORT.PDF | Documents/Reports_Proposals | Documents/Reports_Proposals/UPPER CASE REPORT.PDF | 0.9600 | [📁 Standard All-in-One Rule Organize] Rule: name contains 'report' → Documents/Reports_Proposals | true
+mixed 한글 English 2026.jpeg | Images | Images/mixed 한글 English 2026.jpeg | 0.9800 | Rule: extension .jpeg → Images | true
+font.ttf | Misc_Files | Misc_Files/font.ttf | 0.9800 | Rule: extension .ttf → Misc_Files | true
+tool.dll | Executables | Executables/tool.dll | 0.9800 | Rule: extension .dll → Executables | true
+## TemplateRules 1 ko=true
+Screenshot 2026-10-01.png | Images | Images/Screenshot 2026-10-01.png | 0.9800 | 규칙: 확장자 .png → Images | true
+스크린샷_캡처.jpg | Images | Images/스크린샷_캡처.jpg | 0.9800 | 규칙: 확장자 .jpg → Images | true
+IMG_0001.HEIC | Misc_Files | Misc_Files/IMG_0001.HEIC | 0.9800 | 규칙: 확장자 .HEIC → Misc_Files | true
+DSC_1234.jpg | Images | Images/DSC_1234.jpg | 0.9800 | 규칙: 확장자 .jpg → Images | true
+사진 모음.png | Images | Images/사진 모음.png | 0.9800 | 규칙: 확장자 .png → Images | true
+invoice_2026_Q3.pdf | 01_Finance_Invoices | 01_Finance_Invoices/invoice_2026_Q3.pdf | 0.9600 | [💼 업무·재무·계약 문서 특화 템플릿] 규칙: 이름에 'invoice' 포함 → 01_Finance_Invoices | true
+영수증-스타벅스.jpg | 01_Finance_Invoices | 01_Finance_Invoices/영수증-스타벅스.jpg | 0.9600 | [💼 업무·재무·계약 문서 특화 템플릿] 규칙: 이름에 '영수증' 포함 → 01_Finance_Invoices | true
+세금계산서.xlsx | 01_Finance_Invoices | 01_Finance_Invoices/세금계산서.xlsx | 0.9600 | [💼 업무·재무·계약 문서 특화 템플릿] 규칙: 이름에 '세금' 포함 → 01_Finance_Invoices | true
+견적서 v2.docx | 01_Finance_Invoices | 01_Finance_Invoices/견적서 v2.docx | 0.9600 | [💼 업무·재무·계약 문서 특화 템플릿] 규칙: 이름에 '견적' 포함 → 01_Finance_Invoices | true
+계약서_최종.hwp | 02_Legal_Contracts | 02_Legal_Contracts/계약서_최종.hwp | 0.9600 | [💼 업무·재무·계약 문서 특화 템플릿] 규칙: 이름에 '계약' 포함 → 02_Legal_Contracts | true
+report final.pptx | 03_Reports_Proposals | 03_Reports_Proposals/report final.pptx | 0.9600 | [💼 업무·재무·계약 문서 특화 템플릿] 규칙: 이름에 'report' 포함 → 03_Reports_Proposals | true
+회의록 10월.md | 04_Meeting_Notes | 04_Meeting_Notes/회의록 10월.md | 0.9600 | [💼 업무·재무·계약 문서 특화 템플릿] 규칙: 이름에 '회의' 포함 → 04_Meeting_Notes | true
+기획안 draft.txt | 03_Reports_Proposals | 03_Reports_Proposals/기획안 draft.txt | 0.9600 | [💼 업무·재무·계약 문서 특화 템플릿] 규칙: 이름에 '기획' 포함 → 03_Reports_Proposals | true
+setup_v1.2.exe | Executables | Executables/setup_v1.2.exe | 0.9800 | 규칙: 확장자 .exe → Executables | true
+installer.msi | Executables | Executables/installer.msi | 0.9800 | 규칙: 확장자 .msi → Executables | true
+patch.zip | Archives | Archives/patch.zip | 0.9800 | 규칙: 확장자 .zip → Archives | true
+backup-2026.tar.gz | Archives | Archives/backup-2026.tar.gz | 0.9800 | 규칙: 확장자 .gz → Archives | true
+db_dump.sql | Source_Code | Source_Code/db_dump.sql | 0.9800 | 규칙: 확장자 .sql → Source_Code | true
+archive.7z | Archives | Archives/archive.7z | 0.9800 | 규칙: 확장자 .7z → Archives | true
+main.rs | Source_Code | Source_Code/main.rs | 0.9800 | 규칙: 확장자 .rs → Source_Code | true
+index.html | Source_Code | Source_Code/index.html | 0.9800 | 규칙: 확장자 .html → Source_Code | true
+styles.css | Source_Code | Source_Code/styles.css | 0.9800 | 규칙: 확장자 .css → Source_Code | true
+notes.txt | 04_Meeting_Notes | 04_Meeting_Notes/notes.txt | 0.9600 | [💼 업무·재무·계약 문서 특화 템플릿] 규칙: 이름에 'note' 포함 → 04_Meeting_Notes | true
+song.mp3 | Audio | Audio/song.mp3 | 0.9800 | 규칙: 확장자 .mp3 → Audio | true
+movie.mkv | Videos | Videos/movie.mkv | 0.9800 | 규칙: 확장자 .mkv → Videos | true
+paper.pdf | PDFs | PDFs/paper.pdf | 0.9800 | 규칙: 확장자 .pdf → PDFs | true
+data.csv | 05_Spreadsheets_Data | 05_Spreadsheets_Data/data.csv | 0.9600 | [💼 업무·재무·계약 문서 특화 템플릿] 규칙: 이름에 'csv' 포함 → 05_Spreadsheets_Data | true
+README | Misc_Files | Misc_Files/README | 0.9800 | 규칙: 확장자 없음 → Misc_Files | true
+proj-alpha_spec.docx | Documents | Documents/proj-alpha_spec.docx | 0.9800 | 규칙: 확장자 .docx → Documents | true
+proj-alpha_logo.png | Images | Images/proj-alpha_logo.png | 0.9800 | 규칙: 확장자 .png → Images | true
+naïve café menu.pdf | PDFs | PDFs/naïve café menu.pdf | 0.9800 | 규칙: 확장자 .pdf → PDFs | true
+UPPER CASE REPORT.PDF | 03_Reports_Proposals | 03_Reports_Proposals/UPPER CASE REPORT.PDF | 0.9600 | [💼 업무·재무·계약 문서 특화 템플릿] 규칙: 이름에 'report' 포함 → 03_Reports_Proposals | true
+mixed 한글 English 2026.jpeg | Images | Images/mixed 한글 English 2026.jpeg | 0.9800 | 규칙: 확장자 .jpeg → Images | true
+font.ttf | Misc_Files | Misc_Files/font.ttf | 0.9800 | 규칙: 확장자 .ttf → Misc_Files | true
+tool.dll | Executables | Executables/tool.dll | 0.9800 | 규칙: 확장자 .dll → Executables | true
+## TemplateRules 1 ko=false
+Screenshot 2026-10-01.png | Images | Images/Screenshot 2026-10-01.png | 0.9800 | Rule: extension .png → Images | true
+스크린샷_캡처.jpg | Images | Images/스크린샷_캡처.jpg | 0.9800 | Rule: extension .jpg → Images | true
+IMG_0001.HEIC | Misc_Files | Misc_Files/IMG_0001.HEIC | 0.9800 | Rule: extension .HEIC → Misc_Files | true
+DSC_1234.jpg | Images | Images/DSC_1234.jpg | 0.9800 | Rule: extension .jpg → Images | true
+사진 모음.png | Images | Images/사진 모음.png | 0.9800 | Rule: extension .png → Images | true
+invoice_2026_Q3.pdf | 01_Finance_Invoices | 01_Finance_Invoices/invoice_2026_Q3.pdf | 0.9600 | [💼 Business, Finance & Contracts Template] Rule: name contains 'invoice' → 01_Finance_Invoices | true
+영수증-스타벅스.jpg | 01_Finance_Invoices | 01_Finance_Invoices/영수증-스타벅스.jpg | 0.9600 | [💼 Business, Finance & Contracts Template] Rule: name contains '영수증' → 01_Finance_Invoices | true
+세금계산서.xlsx | 01_Finance_Invoices | 01_Finance_Invoices/세금계산서.xlsx | 0.9600 | [💼 Business, Finance & Contracts Template] Rule: name contains '세금' → 01_Finance_Invoices | true
+견적서 v2.docx | 01_Finance_Invoices | 01_Finance_Invoices/견적서 v2.docx | 0.9600 | [💼 Business, Finance & Contracts Template] Rule: name contains '견적' → 01_Finance_Invoices | true
+계약서_최종.hwp | 02_Legal_Contracts | 02_Legal_Contracts/계약서_최종.hwp | 0.9600 | [💼 Business, Finance & Contracts Template] Rule: name contains '계약' → 02_Legal_Contracts | true
+report final.pptx | 03_Reports_Proposals | 03_Reports_Proposals/report final.pptx | 0.9600 | [💼 Business, Finance & Contracts Template] Rule: name contains 'report' → 03_Reports_Proposals | true
+회의록 10월.md | 04_Meeting_Notes | 04_Meeting_Notes/회의록 10월.md | 0.9600 | [💼 Business, Finance & Contracts Template] Rule: name contains '회의' → 04_Meeting_Notes | true
+기획안 draft.txt | 03_Reports_Proposals | 03_Reports_Proposals/기획안 draft.txt | 0.9600 | [💼 Business, Finance & Contracts Template] Rule: name contains '기획' → 03_Reports_Proposals | true
+setup_v1.2.exe | Executables | Executables/setup_v1.2.exe | 0.9800 | Rule: extension .exe → Executables | true
+installer.msi | Executables | Executables/installer.msi | 0.9800 | Rule: extension .msi → Executables | true
+patch.zip | Archives | Archives/patch.zip | 0.9800 | Rule: extension .zip → Archives | true
+backup-2026.tar.gz | Archives | Archives/backup-2026.tar.gz | 0.9800 | Rule: extension .gz → Archives | true
+db_dump.sql | Source_Code | Source_Code/db_dump.sql | 0.9800 | Rule: extension .sql → Source_Code | true
+archive.7z | Archives | Archives/archive.7z | 0.9800 | Rule: extension .7z → Archives | true
+main.rs | Source_Code | Source_Code/main.rs | 0.9800 | Rule: extension .rs → Source_Code | true
+index.html | Source_Code | Source_Code/index.html | 0.9800 | Rule: extension .html → Source_Code | true
+styles.css | Source_Code | Source_Code/styles.css | 0.9800 | Rule: extension .css → Source_Code | true
+notes.txt | 04_Meeting_Notes | 04_Meeting_Notes/notes.txt | 0.9600 | [💼 Business, Finance & Contracts Template] Rule: name contains 'note' → 04_Meeting_Notes | true
+song.mp3 | Audio | Audio/song.mp3 | 0.9800 | Rule: extension .mp3 → Audio | true
+movie.mkv | Videos | Videos/movie.mkv | 0.9800 | Rule: extension .mkv → Videos | true
+paper.pdf | PDFs | PDFs/paper.pdf | 0.9800 | Rule: extension .pdf → PDFs | true
+data.csv | 05_Spreadsheets_Data | 05_Spreadsheets_Data/data.csv | 0.9600 | [💼 Business, Finance & Contracts Template] Rule: name contains 'csv' → 05_Spreadsheets_Data | true
+README | Misc_Files | Misc_Files/README | 0.9800 | Rule: no extension → Misc_Files | true
+proj-alpha_spec.docx | Documents | Documents/proj-alpha_spec.docx | 0.9800 | Rule: extension .docx → Documents | true
+proj-alpha_logo.png | Images | Images/proj-alpha_logo.png | 0.9800 | Rule: extension .png → Images | true
+naïve café menu.pdf | PDFs | PDFs/naïve café menu.pdf | 0.9800 | Rule: extension .pdf → PDFs | true
+UPPER CASE REPORT.PDF | 03_Reports_Proposals | 03_Reports_Proposals/UPPER CASE REPORT.PDF | 0.9600 | [💼 Business, Finance & Contracts Template] Rule: name contains 'report' → 03_Reports_Proposals | true
+mixed 한글 English 2026.jpeg | Images | Images/mixed 한글 English 2026.jpeg | 0.9800 | Rule: extension .jpeg → Images | true
+font.ttf | Misc_Files | Misc_Files/font.ttf | 0.9800 | Rule: extension .ttf → Misc_Files | true
+tool.dll | Executables | Executables/tool.dll | 0.9800 | Rule: extension .dll → Executables | true
+## TemplateRules 2 ko=true
+Screenshot 2026-10-01.png | Photos_CameraRoll | Photos_CameraRoll/Screenshot 2026-10-01.png | 0.9600 | [📸 사진·스크린샷·미디어 에셋 템플릿] 규칙: 파일 종류 Image → Photos_CameraRoll | true
+스크린샷_캡처.jpg | Photos_CameraRoll | Photos_CameraRoll/스크린샷_캡처.jpg | 0.9600 | [📸 사진·스크린샷·미디어 에셋 템플릿] 규칙: 파일 종류 Image → Photos_CameraRoll | true
+IMG_0001.HEIC | Photos_CameraRoll | Photos_CameraRoll/IMG_0001.HEIC | 0.9600 | [📸 사진·스크린샷·미디어 에셋 템플릿] 규칙: 이름에 'img_' 포함 → Photos_CameraRoll | true
+DSC_1234.jpg | Photos_CameraRoll | Photos_CameraRoll/DSC_1234.jpg | 0.9600 | [📸 사진·스크린샷·미디어 에셋 템플릿] 규칙: 이름에 'dsc_' 포함 → Photos_CameraRoll | true
+사진 모음.png | Photos_CameraRoll | Photos_CameraRoll/사진 모음.png | 0.9600 | [📸 사진·스크린샷·미디어 에셋 템플릿] 규칙: 이름에 '사진' 포함 → Photos_CameraRoll | true
+invoice_2026_Q3.pdf | Audio_BGM_Voice | Audio_BGM_Voice/invoice_2026_Q3.pdf | 0.9600 | [📸 사진·스크린샷·미디어 에셋 템플릿] 규칙: 이름에 'voice' 포함 → Audio_BGM_Voice | true
+영수증-스타벅스.jpg | Photos_CameraRoll | Photos_CameraRoll/영수증-스타벅스.jpg | 0.9600 | [📸 사진·스크린샷·미디어 에셋 템플릿] 규칙: 파일 종류 Image → Photos_CameraRoll | true
+세금계산서.xlsx | Documents | Documents/세금계산서.xlsx | 0.9800 | 규칙: 확장자 .xlsx → Documents | true
+견적서 v2.docx | Documents | Documents/견적서 v2.docx | 0.9800 | 규칙: 확장자 .docx → Documents | true
+계약서_최종.hwp | Documents | Documents/계약서_최종.hwp | 0.9800 | 규칙: 확장자 .hwp → Documents | true
+report final.pptx | Documents | Documents/report final.pptx | 0.9800 | 규칙: 확장자 .pptx → Documents | true
+회의록 10월.md | Notes_Text | Notes_Text/회의록 10월.md | 0.9800 | 규칙: 확장자 .md → Notes_Text | true
+기획안 draft.txt | Notes_Text | Notes_Text/기획안 draft.txt | 0.9800 | 규칙: 확장자 .txt → Notes_Text | true
+setup_v1.2.exe | Executables | Executables/setup_v1.2.exe | 0.9800 | 규칙: 확장자 .exe → Executables | true
+installer.msi | Executables | Executables/installer.msi | 0.9800 | 규칙: 확장자 .msi → Executables | true
+patch.zip | Archives | Archives/patch.zip | 0.9800 | 규칙: 확장자 .zip → Archives | true
+backup-2026.tar.gz | Archives | Archives/backup-2026.tar.gz | 0.9800 | 규칙: 확장자 .gz → Archives | true
+db_dump.sql | Source_Code | Source_Code/db_dump.sql | 0.9800 | 규칙: 확장자 .sql → Source_Code | true
+archive.7z | Archives | Archives/archive.7z | 0.9800 | 규칙: 확장자 .7z → Archives | true
+main.rs | Source_Code | Source_Code/main.rs | 0.9800 | 규칙: 확장자 .rs → Source_Code | true
+index.html | Source_Code | Source_Code/index.html | 0.9800 | 규칙: 확장자 .html → Source_Code | true
+styles.css | Source_Code | Source_Code/styles.css | 0.9800 | 규칙: 확장자 .css → Source_Code | true
+notes.txt | Notes_Text | Notes_Text/notes.txt | 0.9800 | 규칙: 확장자 .txt → Notes_Text | true
+song.mp3 | Audio_BGM_Voice | Audio_BGM_Voice/song.mp3 | 0.9600 | [📸 사진·스크린샷·미디어 에셋 템플릿] 규칙: 이름에 'mp3' 포함 → Audio_BGM_Voice | true
+movie.mkv | Video_Footage | Video_Footage/movie.mkv | 0.9600 | [📸 사진·스크린샷·미디어 에셋 템플릿] 규칙: 이름에 'movie' 포함 → Video_Footage | true
+paper.pdf | PDFs | PDFs/paper.pdf | 0.9800 | 규칙: 확장자 .pdf → PDFs | true
+data.csv | Documents | Documents/data.csv | 0.9800 | 규칙: 확장자 .csv → Documents | true
+README | Misc_Files | Misc_Files/README | 0.9800 | 규칙: 확장자 없음 → Misc_Files | true
+proj-alpha_spec.docx | Documents | Documents/proj-alpha_spec.docx | 0.9800 | 규칙: 확장자 .docx → Documents | true
+proj-alpha_logo.png | Photos_CameraRoll | Photos_CameraRoll/proj-alpha_logo.png | 0.9600 | [📸 사진·스크린샷·미디어 에셋 템플릿] 규칙: 파일 종류 Image → Photos_CameraRoll | true
+naïve café menu.pdf | PDFs | PDFs/naïve café menu.pdf | 0.9800 | 규칙: 확장자 .pdf → PDFs | true
+UPPER CASE REPORT.PDF | PDFs | PDFs/UPPER CASE REPORT.PDF | 0.9800 | 규칙: 확장자 .PDF → PDFs | true
+mixed 한글 English 2026.jpeg | Photos_CameraRoll | Photos_CameraRoll/mixed 한글 English 2026.jpeg | 0.9600 | [📸 사진·스크린샷·미디어 에셋 템플릿] 규칙: 파일 종류 Image → Photos_CameraRoll | true
+font.ttf | Misc_Files | Misc_Files/font.ttf | 0.9800 | 규칙: 확장자 .ttf → Misc_Files | true
+tool.dll | Executables | Executables/tool.dll | 0.9800 | 규칙: 확장자 .dll → Executables | true
+## TemplateRules 2 ko=false
+Screenshot 2026-10-01.png | Photos_CameraRoll | Photos_CameraRoll/Screenshot 2026-10-01.png | 0.9600 | [📸 Photos, Screenshots & Media Assets Template] Rule: file kind Image → Photos_CameraRoll | true
+스크린샷_캡처.jpg | Photos_CameraRoll | Photos_CameraRoll/스크린샷_캡처.jpg | 0.9600 | [📸 Photos, Screenshots & Media Assets Template] Rule: file kind Image → Photos_CameraRoll | true
+IMG_0001.HEIC | Photos_CameraRoll | Photos_CameraRoll/IMG_0001.HEIC | 0.9600 | [📸 Photos, Screenshots & Media Assets Template] Rule: name contains 'img_' → Photos_CameraRoll | true
+DSC_1234.jpg | Photos_CameraRoll | Photos_CameraRoll/DSC_1234.jpg | 0.9600 | [📸 Photos, Screenshots & Media Assets Template] Rule: name contains 'dsc_' → Photos_CameraRoll | true
+사진 모음.png | Photos_CameraRoll | Photos_CameraRoll/사진 모음.png | 0.9600 | [📸 Photos, Screenshots & Media Assets Template] Rule: name contains '사진' → Photos_CameraRoll | true
+invoice_2026_Q3.pdf | Audio_BGM_Voice | Audio_BGM_Voice/invoice_2026_Q3.pdf | 0.9600 | [📸 Photos, Screenshots & Media Assets Template] Rule: name contains 'voice' → Audio_BGM_Voice | true
+영수증-스타벅스.jpg | Photos_CameraRoll | Photos_CameraRoll/영수증-스타벅스.jpg | 0.9600 | [📸 Photos, Screenshots & Media Assets Template] Rule: file kind Image → Photos_CameraRoll | true
+세금계산서.xlsx | Documents | Documents/세금계산서.xlsx | 0.9800 | Rule: extension .xlsx → Documents | true
+견적서 v2.docx | Documents | Documents/견적서 v2.docx | 0.9800 | Rule: extension .docx → Documents | true
+계약서_최종.hwp | Documents | Documents/계약서_최종.hwp | 0.9800 | Rule: extension .hwp → Documents | true
+report final.pptx | Documents | Documents/report final.pptx | 0.9800 | Rule: extension .pptx → Documents | true
+회의록 10월.md | Notes_Text | Notes_Text/회의록 10월.md | 0.9800 | Rule: extension .md → Notes_Text | true
+기획안 draft.txt | Notes_Text | Notes_Text/기획안 draft.txt | 0.9800 | Rule: extension .txt → Notes_Text | true
+setup_v1.2.exe | Executables | Executables/setup_v1.2.exe | 0.9800 | Rule: extension .exe → Executables | true
+installer.msi | Executables | Executables/installer.msi | 0.9800 | Rule: extension .msi → Executables | true
+patch.zip | Archives | Archives/patch.zip | 0.9800 | Rule: extension .zip → Archives | true
+backup-2026.tar.gz | Archives | Archives/backup-2026.tar.gz | 0.9800 | Rule: extension .gz → Archives | true
+db_dump.sql | Source_Code | Source_Code/db_dump.sql | 0.9800 | Rule: extension .sql → Source_Code | true
+archive.7z | Archives | Archives/archive.7z | 0.9800 | Rule: extension .7z → Archives | true
+main.rs | Source_Code | Source_Code/main.rs | 0.9800 | Rule: extension .rs → Source_Code | true
+index.html | Source_Code | Source_Code/index.html | 0.9800 | Rule: extension .html → Source_Code | true
+styles.css | Source_Code | Source_Code/styles.css | 0.9800 | Rule: extension .css → Source_Code | true
+notes.txt | Notes_Text | Notes_Text/notes.txt | 0.9800 | Rule: extension .txt → Notes_Text | true
+song.mp3 | Audio_BGM_Voice | Audio_BGM_Voice/song.mp3 | 0.9600 | [📸 Photos, Screenshots & Media Assets Template] Rule: name contains 'mp3' → Audio_BGM_Voice | true
+movie.mkv | Video_Footage | Video_Footage/movie.mkv | 0.9600 | [📸 Photos, Screenshots & Media Assets Template] Rule: name contains 'movie' → Video_Footage | true
+paper.pdf | PDFs | PDFs/paper.pdf | 0.9800 | Rule: extension .pdf → PDFs | true
+data.csv | Documents | Documents/data.csv | 0.9800 | Rule: extension .csv → Documents | true
+README | Misc_Files | Misc_Files/README | 0.9800 | Rule: no extension → Misc_Files | true
+proj-alpha_spec.docx | Documents | Documents/proj-alpha_spec.docx | 0.9800 | Rule: extension .docx → Documents | true
+proj-alpha_logo.png | Photos_CameraRoll | Photos_CameraRoll/proj-alpha_logo.png | 0.9600 | [📸 Photos, Screenshots & Media Assets Template] Rule: file kind Image → Photos_CameraRoll | true
+naïve café menu.pdf | PDFs | PDFs/naïve café menu.pdf | 0.9800 | Rule: extension .pdf → PDFs | true
+UPPER CASE REPORT.PDF | PDFs | PDFs/UPPER CASE REPORT.PDF | 0.9800 | Rule: extension .PDF → PDFs | true
+mixed 한글 English 2026.jpeg | Photos_CameraRoll | Photos_CameraRoll/mixed 한글 English 2026.jpeg | 0.9600 | [📸 Photos, Screenshots & Media Assets Template] Rule: file kind Image → Photos_CameraRoll | true
+font.ttf | Misc_Files | Misc_Files/font.ttf | 0.9800 | Rule: extension .ttf → Misc_Files | true
+tool.dll | Executables | Executables/tool.dll | 0.9800 | Rule: extension .dll → Executables | true
+## TemplateRules 3 ko=true
+Screenshot 2026-10-01.png | Clean_04_Images_Media | Clean_04_Images_Media/Screenshot 2026-10-01.png | 0.9600 | [🧹 다운로드 폴더 클린업 템플릿] 규칙: 이름에 'png' 포함 → Clean_04_Images_Media | true
+스크린샷_캡처.jpg | Clean_04_Images_Media | Clean_04_Images_Media/스크린샷_캡처.jpg | 0.9600 | [🧹 다운로드 폴더 클린업 템플릿] 규칙: 이름에 'jpg' 포함 → Clean_04_Images_Media | true
+IMG_0001.HEIC | Misc_Files | Misc_Files/IMG_0001.HEIC | 0.9800 | 규칙: 확장자 .HEIC → Misc_Files | true
+DSC_1234.jpg | Clean_04_Images_Media | Clean_04_Images_Media/DSC_1234.jpg | 0.9600 | [🧹 다운로드 폴더 클린업 템플릿] 규칙: 이름에 'jpg' 포함 → Clean_04_Images_Media | true
+사진 모음.png | Clean_04_Images_Media | Clean_04_Images_Media/사진 모음.png | 0.9600 | [🧹 다운로드 폴더 클린업 템플릿] 규칙: 이름에 'png' 포함 → Clean_04_Images_Media | true
+invoice_2026_Q3.pdf | Clean_03_PDF_Manuals | Clean_03_PDF_Manuals/invoice_2026_Q3.pdf | 0.9600 | [🧹 다운로드 폴더 클린업 템플릿] 규칙: 이름에 'pdf' 포함 → Clean_03_PDF_Manuals | true
+영수증-스타벅스.jpg | Clean_04_Images_Media | Clean_04_Images_Media/영수증-스타벅스.jpg | 0.9600 | [🧹 다운로드 폴더 클린업 템플릿] 규칙: 이름에 'jpg' 포함 → Clean_04_Images_Media | true
+세금계산서.xlsx | Documents | Documents/세금계산서.xlsx | 0.9800 | 규칙: 확장자 .xlsx → Documents | true
+견적서 v2.docx | Documents | Documents/견적서 v2.docx | 0.9800 | 규칙: 확장자 .docx → Documents | true
+계약서_최종.hwp | Documents | Documents/계약서_최종.hwp | 0.9800 | 규칙: 확장자 .hwp → Documents | true
+report final.pptx | Documents | Documents/report final.pptx | 0.9800 | 규칙: 확장자 .pptx → Documents | true
+회의록 10월.md | Notes_Text | Notes_Text/회의록 10월.md | 0.9800 | 규칙: 확장자 .md → Notes_Text | true
+기획안 draft.txt | Notes_Text | Notes_Text/기획안 draft.txt | 0.9800 | 규칙: 확장자 .txt → Notes_Text | true
+setup_v1.2.exe | Clean_01_Installers | Clean_01_Installers/setup_v1.2.exe | 0.9600 | [🧹 다운로드 폴더 클린업 템플릿] 규칙: 이름에 'setup' 포함 → Clean_01_Installers | true
+installer.msi | Clean_01_Installers | Clean_01_Installers/installer.msi | 0.9600 | [🧹 다운로드 폴더 클린업 템플릿] 규칙: 이름에 'install' 포함 → Clean_01_Installers | true
+patch.zip | Clean_02_Archives | Clean_02_Archives/patch.zip | 0.9600 | [🧹 다운로드 폴더 클린업 템플릿] 규칙: 이름에 'zip' 포함 → Clean_02_Archives | true
+backup-2026.tar.gz | Clean_02_Archives | Clean_02_Archives/backup-2026.tar.gz | 0.9600 | [🧹 다운로드 폴더 클린업 템플릿] 규칙: 이름에 'tar' 포함 → Clean_02_Archives | true
+db_dump.sql | Source_Code | Source_Code/db_dump.sql | 0.9800 | 규칙: 확장자 .sql → Source_Code | true
+archive.7z | Clean_02_Archives | Clean_02_Archives/archive.7z | 0.9600 | [🧹 다운로드 폴더 클린업 템플릿] 규칙: 이름에 '7z' 포함 → Clean_02_Archives | true
+main.rs | Source_Code | Source_Code/main.rs | 0.9800 | 규칙: 확장자 .rs → Source_Code | true
+index.html | Source_Code | Source_Code/index.html | 0.9800 | 규칙: 확장자 .html → Source_Code | true
+styles.css | Source_Code | Source_Code/styles.css | 0.9800 | 규칙: 확장자 .css → Source_Code | true
+notes.txt | Notes_Text | Notes_Text/notes.txt | 0.9800 | 규칙: 확장자 .txt → Notes_Text | true
+song.mp3 | Audio | Audio/song.mp3 | 0.9800 | 규칙: 확장자 .mp3 → Audio | true
+movie.mkv | Videos | Videos/movie.mkv | 0.9800 | 규칙: 확장자 .mkv → Videos | true
+paper.pdf | Clean_03_PDF_Manuals | Clean_03_PDF_Manuals/paper.pdf | 0.9600 | [🧹 다운로드 폴더 클린업 템플릿] 규칙: 이름에 'pdf' 포함 → Clean_03_PDF_Manuals | true
+data.csv | Documents | Documents/data.csv | 0.9800 | 규칙: 확장자 .csv → Documents | true
+README | Misc_Files | Misc_Files/README | 0.9800 | 규칙: 확장자 없음 → Misc_Files | true
+proj-alpha_spec.docx | Documents | Documents/proj-alpha_spec.docx | 0.9800 | 규칙: 확장자 .docx → Documents | true
+proj-alpha_logo.png | Clean_04_Images_Media | Clean_04_Images_Media/proj-alpha_logo.png | 0.9600 | [🧹 다운로드 폴더 클린업 템플릿] 규칙: 이름에 'png' 포함 → Clean_04_Images_Media | true
+naïve café menu.pdf | Clean_03_PDF_Manuals | Clean_03_PDF_Manuals/naïve café menu.pdf | 0.9600 | [🧹 다운로드 폴더 클린업 템플릿] 규칙: 이름에 'pdf' 포함 → Clean_03_PDF_Manuals | true
+UPPER CASE REPORT.PDF | Clean_03_PDF_Manuals | Clean_03_PDF_Manuals/UPPER CASE REPORT.PDF | 0.9600 | [🧹 다운로드 폴더 클린업 템플릿] 규칙: 이름에 'pdf' 포함 → Clean_03_PDF_Manuals | true
+mixed 한글 English 2026.jpeg | Clean_04_Images_Media | Clean_04_Images_Media/mixed 한글 English 2026.jpeg | 0.9600 | [🧹 다운로드 폴더 클린업 템플릿] 규칙: 파일 종류 Image → Clean_04_Images_Media | true
+font.ttf | Misc_Files | Misc_Files/font.ttf | 0.9800 | 규칙: 확장자 .ttf → Misc_Files | true
+tool.dll | Clean_01_Installers | Clean_01_Installers/tool.dll | 0.9600 | [🧹 다운로드 폴더 클린업 템플릿] 규칙: 파일 종류 Executable → Clean_01_Installers | true
+## TemplateRules 3 ko=false
+Screenshot 2026-10-01.png | Clean_04_Images_Media | Clean_04_Images_Media/Screenshot 2026-10-01.png | 0.9600 | [🧹 Downloads Folder Declutter Template] Rule: name contains 'png' → Clean_04_Images_Media | true
+스크린샷_캡처.jpg | Clean_04_Images_Media | Clean_04_Images_Media/스크린샷_캡처.jpg | 0.9600 | [🧹 Downloads Folder Declutter Template] Rule: name contains 'jpg' → Clean_04_Images_Media | true
+IMG_0001.HEIC | Misc_Files | Misc_Files/IMG_0001.HEIC | 0.9800 | Rule: extension .HEIC → Misc_Files | true
+DSC_1234.jpg | Clean_04_Images_Media | Clean_04_Images_Media/DSC_1234.jpg | 0.9600 | [🧹 Downloads Folder Declutter Template] Rule: name contains 'jpg' → Clean_04_Images_Media | true
+사진 모음.png | Clean_04_Images_Media | Clean_04_Images_Media/사진 모음.png | 0.9600 | [🧹 Downloads Folder Declutter Template] Rule: name contains 'png' → Clean_04_Images_Media | true
+invoice_2026_Q3.pdf | Clean_03_PDF_Manuals | Clean_03_PDF_Manuals/invoice_2026_Q3.pdf | 0.9600 | [🧹 Downloads Folder Declutter Template] Rule: name contains 'pdf' → Clean_03_PDF_Manuals | true
+영수증-스타벅스.jpg | Clean_04_Images_Media | Clean_04_Images_Media/영수증-스타벅스.jpg | 0.9600 | [🧹 Downloads Folder Declutter Template] Rule: name contains 'jpg' → Clean_04_Images_Media | true
+세금계산서.xlsx | Documents | Documents/세금계산서.xlsx | 0.9800 | Rule: extension .xlsx → Documents | true
+견적서 v2.docx | Documents | Documents/견적서 v2.docx | 0.9800 | Rule: extension .docx → Documents | true
+계약서_최종.hwp | Documents | Documents/계약서_최종.hwp | 0.9800 | Rule: extension .hwp → Documents | true
+report final.pptx | Documents | Documents/report final.pptx | 0.9800 | Rule: extension .pptx → Documents | true
+회의록 10월.md | Notes_Text | Notes_Text/회의록 10월.md | 0.9800 | Rule: extension .md → Notes_Text | true
+기획안 draft.txt | Notes_Text | Notes_Text/기획안 draft.txt | 0.9800 | Rule: extension .txt → Notes_Text | true
+setup_v1.2.exe | Clean_01_Installers | Clean_01_Installers/setup_v1.2.exe | 0.9600 | [🧹 Downloads Folder Declutter Template] Rule: name contains 'setup' → Clean_01_Installers | true
+installer.msi | Clean_01_Installers | Clean_01_Installers/installer.msi | 0.9600 | [🧹 Downloads Folder Declutter Template] Rule: name contains 'install' → Clean_01_Installers | true
+patch.zip | Clean_02_Archives | Clean_02_Archives/patch.zip | 0.9600 | [🧹 Downloads Folder Declutter Template] Rule: name contains 'zip' → Clean_02_Archives | true
+backup-2026.tar.gz | Clean_02_Archives | Clean_02_Archives/backup-2026.tar.gz | 0.9600 | [🧹 Downloads Folder Declutter Template] Rule: name contains 'tar' → Clean_02_Archives | true
+db_dump.sql | Source_Code | Source_Code/db_dump.sql | 0.9800 | Rule: extension .sql → Source_Code | true
+archive.7z | Clean_02_Archives | Clean_02_Archives/archive.7z | 0.9600 | [🧹 Downloads Folder Declutter Template] Rule: name contains '7z' → Clean_02_Archives | true
+main.rs | Source_Code | Source_Code/main.rs | 0.9800 | Rule: extension .rs → Source_Code | true
+index.html | Source_Code | Source_Code/index.html | 0.9800 | Rule: extension .html → Source_Code | true
+styles.css | Source_Code | Source_Code/styles.css | 0.9800 | Rule: extension .css → Source_Code | true
+notes.txt | Notes_Text | Notes_Text/notes.txt | 0.9800 | Rule: extension .txt → Notes_Text | true
+song.mp3 | Audio | Audio/song.mp3 | 0.9800 | Rule: extension .mp3 → Audio | true
+movie.mkv | Videos | Videos/movie.mkv | 0.9800 | Rule: extension .mkv → Videos | true
+paper.pdf | Clean_03_PDF_Manuals | Clean_03_PDF_Manuals/paper.pdf | 0.9600 | [🧹 Downloads Folder Declutter Template] Rule: name contains 'pdf' → Clean_03_PDF_Manuals | true
+data.csv | Documents | Documents/data.csv | 0.9800 | Rule: extension .csv → Documents | true
+README | Misc_Files | Misc_Files/README | 0.9800 | Rule: no extension → Misc_Files | true
+proj-alpha_spec.docx | Documents | Documents/proj-alpha_spec.docx | 0.9800 | Rule: extension .docx → Documents | true
+proj-alpha_logo.png | Clean_04_Images_Media | Clean_04_Images_Media/proj-alpha_logo.png | 0.9600 | [🧹 Downloads Folder Declutter Template] Rule: name contains 'png' → Clean_04_Images_Media | true
+naïve café menu.pdf | Clean_03_PDF_Manuals | Clean_03_PDF_Manuals/naïve café menu.pdf | 0.9600 | [🧹 Downloads Folder Declutter Template] Rule: name contains 'pdf' → Clean_03_PDF_Manuals | true
+UPPER CASE REPORT.PDF | Clean_03_PDF_Manuals | Clean_03_PDF_Manuals/UPPER CASE REPORT.PDF | 0.9600 | [🧹 Downloads Folder Declutter Template] Rule: name contains 'pdf' → Clean_03_PDF_Manuals | true
+mixed 한글 English 2026.jpeg | Clean_04_Images_Media | Clean_04_Images_Media/mixed 한글 English 2026.jpeg | 0.9600 | [🧹 Downloads Folder Declutter Template] Rule: file kind Image → Clean_04_Images_Media | true
+font.ttf | Misc_Files | Misc_Files/font.ttf | 0.9800 | Rule: extension .ttf → Misc_Files | true
+tool.dll | Clean_01_Installers | Clean_01_Installers/tool.dll | 0.9600 | [🧹 Downloads Folder Declutter Template] Rule: file kind Executable → Clean_01_Installers | true
+## TemplateRules 4 ko=true
+Screenshot 2026-10-01.png | Images | Images/Screenshot 2026-10-01.png | 0.9800 | 규칙: 확장자 .png → Images | true
+스크린샷_캡처.jpg | Images | Images/스크린샷_캡처.jpg | 0.9800 | 규칙: 확장자 .jpg → Images | true
+IMG_0001.HEIC | Misc_Files | Misc_Files/IMG_0001.HEIC | 0.9800 | 규칙: 확장자 .HEIC → Misc_Files | true
+DSC_1234.jpg | Images | Images/DSC_1234.jpg | 0.9800 | 규칙: 확장자 .jpg → Images | true
+사진 모음.png | Images | Images/사진 모음.png | 0.9800 | 규칙: 확장자 .png → Images | true
+invoice_2026_Q3.pdf | PDFs | PDFs/invoice_2026_Q3.pdf | 0.9800 | 규칙: 확장자 .pdf → PDFs | true
+영수증-스타벅스.jpg | Images | Images/영수증-스타벅스.jpg | 0.9800 | 규칙: 확장자 .jpg → Images | true
+세금계산서.xlsx | Documents | Documents/세금계산서.xlsx | 0.9800 | 규칙: 확장자 .xlsx → Documents | true
+견적서 v2.docx | Dev_Documentation | Dev_Documentation/견적서 v2.docx | 0.9600 | [💻 개발자 소스·설정·문서 분류 템플릿] 규칙: 이름에 'doc' 포함 → Dev_Documentation | true
+계약서_최종.hwp | Documents | Documents/계약서_최종.hwp | 0.9800 | 규칙: 확장자 .hwp → Documents | true
+report final.pptx | Documents | Documents/report final.pptx | 0.9800 | 규칙: 확장자 .pptx → Documents | true
+회의록 10월.md | Dev_Documentation | Dev_Documentation/회의록 10월.md | 0.9600 | [💻 개발자 소스·설정·문서 분류 템플릿] 규칙: 파일 종류 Text → Dev_Documentation | true
+기획안 draft.txt | Dev_Documentation | Dev_Documentation/기획안 draft.txt | 0.9600 | [💻 개발자 소스·설정·문서 분류 템플릿] 규칙: 파일 종류 Text → Dev_Documentation | true
+setup_v1.2.exe | Executables | Executables/setup_v1.2.exe | 0.9800 | 규칙: 확장자 .exe → Executables | true
+installer.msi | Executables | Executables/installer.msi | 0.9800 | 규칙: 확장자 .msi → Executables | true
+patch.zip | Archives | Archives/patch.zip | 0.9800 | 규칙: 확장자 .zip → Archives | true
+backup-2026.tar.gz | Archives | Archives/backup-2026.tar.gz | 0.9800 | 규칙: 확장자 .gz → Archives | true
+db_dump.sql | Dev_SourceCode | Dev_SourceCode/db_dump.sql | 0.9600 | [💻 개발자 소스·설정·문서 분류 템플릿] 규칙: 파일 종류 Code → Dev_SourceCode | true
+archive.7z | Archives | Archives/archive.7z | 0.9800 | 규칙: 확장자 .7z → Archives | true
+main.rs | Dev_SourceCode | Dev_SourceCode/main.rs | 0.9600 | [💻 개발자 소스·설정·문서 분류 템플릿] 규칙: 이름에 'main' 포함 → Dev_SourceCode | true
+index.html | Dev_SourceCode | Dev_SourceCode/index.html | 0.9600 | [💻 개발자 소스·설정·문서 분류 템플릿] 규칙: 파일 종류 Code → Dev_SourceCode | true
+styles.css | Dev_SourceCode | Dev_SourceCode/styles.css | 0.9600 | [💻 개발자 소스·설정·문서 분류 템플릿] 규칙: 파일 종류 Code → Dev_SourceCode | true
+notes.txt | Dev_Documentation | Dev_Documentation/notes.txt | 0.9600 | [💻 개발자 소스·설정·문서 분류 템플릿] 규칙: 파일 종류 Text → Dev_Documentation | true
+song.mp3 | Audio | Audio/song.mp3 | 0.9800 | 규칙: 확장자 .mp3 → Audio | true
+movie.mkv | Videos | Videos/movie.mkv | 0.9800 | 규칙: 확장자 .mkv → Videos | true
+paper.pdf | PDFs | PDFs/paper.pdf | 0.9800 | 규칙: 확장자 .pdf → PDFs | true
+data.csv | Dev_Assets_Data | Dev_Assets_Data/data.csv | 0.9600 | [💻 개발자 소스·설정·문서 분류 템플릿] 규칙: 이름에 'data' 포함 → Dev_Assets_Data | true
+README | Dev_Documentation | Dev_Documentation/README | 0.9600 | [💻 개발자 소스·설정·문서 분류 템플릿] 규칙: 이름에 'readme' 포함 → Dev_Documentation | true
+proj-alpha_spec.docx | Dev_Documentation | Dev_Documentation/proj-alpha_spec.docx | 0.9600 | [💻 개발자 소스·설정·문서 분류 템플릿] 규칙: 이름에 'doc' 포함 → Dev_Documentation | true
+proj-alpha_logo.png | Images | Images/proj-alpha_logo.png | 0.9800 | 규칙: 확장자 .png → Images | true
+naïve café menu.pdf | PDFs | PDFs/naïve café menu.pdf | 0.9800 | 규칙: 확장자 .pdf → PDFs | true
+UPPER CASE REPORT.PDF | PDFs | PDFs/UPPER CASE REPORT.PDF | 0.9800 | 규칙: 확장자 .PDF → PDFs | true
+mixed 한글 English 2026.jpeg | Images | Images/mixed 한글 English 2026.jpeg | 0.9800 | 규칙: 확장자 .jpeg → Images | true
+font.ttf | Misc_Files | Misc_Files/font.ttf | 0.9800 | 규칙: 확장자 .ttf → Misc_Files | true
+tool.dll | Executables | Executables/tool.dll | 0.9800 | 규칙: 확장자 .dll → Executables | true
+## TemplateRules 4 ko=false
+Screenshot 2026-10-01.png | Images | Images/Screenshot 2026-10-01.png | 0.9800 | Rule: extension .png → Images | true
+스크린샷_캡처.jpg | Images | Images/스크린샷_캡처.jpg | 0.9800 | Rule: extension .jpg → Images | true
+IMG_0001.HEIC | Misc_Files | Misc_Files/IMG_0001.HEIC | 0.9800 | Rule: extension .HEIC → Misc_Files | true
+DSC_1234.jpg | Images | Images/DSC_1234.jpg | 0.9800 | Rule: extension .jpg → Images | true
+사진 모음.png | Images | Images/사진 모음.png | 0.9800 | Rule: extension .png → Images | true
+invoice_2026_Q3.pdf | PDFs | PDFs/invoice_2026_Q3.pdf | 0.9800 | Rule: extension .pdf → PDFs | true
+영수증-스타벅스.jpg | Images | Images/영수증-스타벅스.jpg | 0.9800 | Rule: extension .jpg → Images | true
+세금계산서.xlsx | Documents | Documents/세금계산서.xlsx | 0.9800 | Rule: extension .xlsx → Documents | true
+견적서 v2.docx | Dev_Documentation | Dev_Documentation/견적서 v2.docx | 0.9600 | [💻 Developer Source, Config & Docs Template] Rule: name contains 'doc' → Dev_Documentation | true
+계약서_최종.hwp | Documents | Documents/계약서_최종.hwp | 0.9800 | Rule: extension .hwp → Documents | true
+report final.pptx | Documents | Documents/report final.pptx | 0.9800 | Rule: extension .pptx → Documents | true
+회의록 10월.md | Dev_Documentation | Dev_Documentation/회의록 10월.md | 0.9600 | [💻 Developer Source, Config & Docs Template] Rule: file kind Text → Dev_Documentation | true
+기획안 draft.txt | Dev_Documentation | Dev_Documentation/기획안 draft.txt | 0.9600 | [💻 Developer Source, Config & Docs Template] Rule: file kind Text → Dev_Documentation | true
+setup_v1.2.exe | Executables | Executables/setup_v1.2.exe | 0.9800 | Rule: extension .exe → Executables | true
+installer.msi | Executables | Executables/installer.msi | 0.9800 | Rule: extension .msi → Executables | true
+patch.zip | Archives | Archives/patch.zip | 0.9800 | Rule: extension .zip → Archives | true
+backup-2026.tar.gz | Archives | Archives/backup-2026.tar.gz | 0.9800 | Rule: extension .gz → Archives | true
+db_dump.sql | Dev_SourceCode | Dev_SourceCode/db_dump.sql | 0.9600 | [💻 Developer Source, Config & Docs Template] Rule: file kind Code → Dev_SourceCode | true
+archive.7z | Archives | Archives/archive.7z | 0.9800 | Rule: extension .7z → Archives | true
+main.rs | Dev_SourceCode | Dev_SourceCode/main.rs | 0.9600 | [💻 Developer Source, Config & Docs Template] Rule: name contains 'main' → Dev_SourceCode | true
+index.html | Dev_SourceCode | Dev_SourceCode/index.html | 0.9600 | [💻 Developer Source, Config & Docs Template] Rule: file kind Code → Dev_SourceCode | true
+styles.css | Dev_SourceCode | Dev_SourceCode/styles.css | 0.9600 | [💻 Developer Source, Config & Docs Template] Rule: file kind Code → Dev_SourceCode | true
+notes.txt | Dev_Documentation | Dev_Documentation/notes.txt | 0.9600 | [💻 Developer Source, Config & Docs Template] Rule: file kind Text → Dev_Documentation | true
+song.mp3 | Audio | Audio/song.mp3 | 0.9800 | Rule: extension .mp3 → Audio | true
+movie.mkv | Videos | Videos/movie.mkv | 0.9800 | Rule: extension .mkv → Videos | true
+paper.pdf | PDFs | PDFs/paper.pdf | 0.9800 | Rule: extension .pdf → PDFs | true
+data.csv | Dev_Assets_Data | Dev_Assets_Data/data.csv | 0.9600 | [💻 Developer Source, Config & Docs Template] Rule: name contains 'data' → Dev_Assets_Data | true
+README | Dev_Documentation | Dev_Documentation/README | 0.9600 | [💻 Developer Source, Config & Docs Template] Rule: name contains 'readme' → Dev_Documentation | true
+proj-alpha_spec.docx | Dev_Documentation | Dev_Documentation/proj-alpha_spec.docx | 0.9600 | [💻 Developer Source, Config & Docs Template] Rule: name contains 'doc' → Dev_Documentation | true
+proj-alpha_logo.png | Images | Images/proj-alpha_logo.png | 0.9800 | Rule: extension .png → Images | true
+naïve café menu.pdf | PDFs | PDFs/naïve café menu.pdf | 0.9800 | Rule: extension .pdf → PDFs | true
+UPPER CASE REPORT.PDF | PDFs | PDFs/UPPER CASE REPORT.PDF | 0.9800 | Rule: extension .PDF → PDFs | true
+mixed 한글 English 2026.jpeg | Images | Images/mixed 한글 English 2026.jpeg | 0.9800 | Rule: extension .jpeg → Images | true
+font.ttf | Misc_Files | Misc_Files/font.ttf | 0.9800 | Rule: extension .ttf → Misc_Files | true
+tool.dll | Executables | Executables/tool.dll | 0.9800 | Rule: extension .dll → Executables | true
+## ByFileCategory 0 ko=true
+Screenshot 2026-10-01.png | Images | Images/Screenshot 2026-10-01.png | 0.9800 | 규칙: 확장자 .png → Images | true
+스크린샷_캡처.jpg | Images | Images/스크린샷_캡처.jpg | 0.9800 | 규칙: 확장자 .jpg → Images | true
+IMG_0001.HEIC | Misc_Files | Misc_Files/IMG_0001.HEIC | 0.9800 | 규칙: 확장자 .HEIC → Misc_Files | true
+DSC_1234.jpg | Images | Images/DSC_1234.jpg | 0.9800 | 규칙: 확장자 .jpg → Images | true
+사진 모음.png | Images | Images/사진 모음.png | 0.9800 | 규칙: 확장자 .png → Images | true
+invoice_2026_Q3.pdf | PDFs | PDFs/invoice_2026_Q3.pdf | 0.9800 | 규칙: 확장자 .pdf → PDFs | true
+영수증-스타벅스.jpg | Images | Images/영수증-스타벅스.jpg | 0.9800 | 규칙: 확장자 .jpg → Images | true
+세금계산서.xlsx | Documents | Documents/세금계산서.xlsx | 0.9800 | 규칙: 확장자 .xlsx → Documents | true
+견적서 v2.docx | Documents | Documents/견적서 v2.docx | 0.9800 | 규칙: 확장자 .docx → Documents | true
+계약서_최종.hwp | Documents | Documents/계약서_최종.hwp | 0.9800 | 규칙: 확장자 .hwp → Documents | true
+report final.pptx | Documents | Documents/report final.pptx | 0.9800 | 규칙: 확장자 .pptx → Documents | true
+회의록 10월.md | Notes_Text | Notes_Text/회의록 10월.md | 0.9800 | 규칙: 확장자 .md → Notes_Text | true
+기획안 draft.txt | Notes_Text | Notes_Text/기획안 draft.txt | 0.9800 | 규칙: 확장자 .txt → Notes_Text | true
+setup_v1.2.exe | Executables | Executables/setup_v1.2.exe | 0.9800 | 규칙: 확장자 .exe → Executables | true
+installer.msi | Executables | Executables/installer.msi | 0.9800 | 규칙: 확장자 .msi → Executables | true
+patch.zip | Archives | Archives/patch.zip | 0.9800 | 규칙: 확장자 .zip → Archives | true
+backup-2026.tar.gz | Archives | Archives/backup-2026.tar.gz | 0.9800 | 규칙: 확장자 .gz → Archives | true
+db_dump.sql | Source_Code | Source_Code/db_dump.sql | 0.9800 | 규칙: 확장자 .sql → Source_Code | true
+archive.7z | Archives | Archives/archive.7z | 0.9800 | 규칙: 확장자 .7z → Archives | true
+main.rs | Source_Code | Source_Code/main.rs | 0.9800 | 규칙: 확장자 .rs → Source_Code | true
+index.html | Source_Code | Source_Code/index.html | 0.9800 | 규칙: 확장자 .html → Source_Code | true
+styles.css | Source_Code | Source_Code/styles.css | 0.9800 | 규칙: 확장자 .css → Source_Code | true
+notes.txt | Notes_Text | Notes_Text/notes.txt | 0.9800 | 규칙: 확장자 .txt → Notes_Text | true
+song.mp3 | Audio | Audio/song.mp3 | 0.9800 | 규칙: 확장자 .mp3 → Audio | true
+movie.mkv | Videos | Videos/movie.mkv | 0.9800 | 규칙: 확장자 .mkv → Videos | true
+paper.pdf | PDFs | PDFs/paper.pdf | 0.9800 | 규칙: 확장자 .pdf → PDFs | true
+data.csv | Documents | Documents/data.csv | 0.9800 | 규칙: 확장자 .csv → Documents | true
+README | Misc_Files | Misc_Files/README | 0.9800 | 규칙: 확장자 없음 → Misc_Files | true
+proj-alpha_spec.docx | Documents | Documents/proj-alpha_spec.docx | 0.9800 | 규칙: 확장자 .docx → Documents | true
+proj-alpha_logo.png | Images | Images/proj-alpha_logo.png | 0.9800 | 규칙: 확장자 .png → Images | true
+naïve café menu.pdf | PDFs | PDFs/naïve café menu.pdf | 0.9800 | 규칙: 확장자 .pdf → PDFs | true
+UPPER CASE REPORT.PDF | PDFs | PDFs/UPPER CASE REPORT.PDF | 0.9800 | 규칙: 확장자 .PDF → PDFs | true
+mixed 한글 English 2026.jpeg | Images | Images/mixed 한글 English 2026.jpeg | 0.9800 | 규칙: 확장자 .jpeg → Images | true
+font.ttf | Misc_Files | Misc_Files/font.ttf | 0.9800 | 규칙: 확장자 .ttf → Misc_Files | true
+tool.dll | Executables | Executables/tool.dll | 0.9800 | 규칙: 확장자 .dll → Executables | true
+## ByFileCategory 0 ko=false
+Screenshot 2026-10-01.png | Images | Images/Screenshot 2026-10-01.png | 0.9800 | Rule: extension .png → Images | true
+스크린샷_캡처.jpg | Images | Images/스크린샷_캡처.jpg | 0.9800 | Rule: extension .jpg → Images | true
+IMG_0001.HEIC | Misc_Files | Misc_Files/IMG_0001.HEIC | 0.9800 | Rule: extension .HEIC → Misc_Files | true
+DSC_1234.jpg | Images | Images/DSC_1234.jpg | 0.9800 | Rule: extension .jpg → Images | true
+사진 모음.png | Images | Images/사진 모음.png | 0.9800 | Rule: extension .png → Images | true
+invoice_2026_Q3.pdf | PDFs | PDFs/invoice_2026_Q3.pdf | 0.9800 | Rule: extension .pdf → PDFs | true
+영수증-스타벅스.jpg | Images | Images/영수증-스타벅스.jpg | 0.9800 | Rule: extension .jpg → Images | true
+세금계산서.xlsx | Documents | Documents/세금계산서.xlsx | 0.9800 | Rule: extension .xlsx → Documents | true
+견적서 v2.docx | Documents | Documents/견적서 v2.docx | 0.9800 | Rule: extension .docx → Documents | true
+계약서_최종.hwp | Documents | Documents/계약서_최종.hwp | 0.9800 | Rule: extension .hwp → Documents | true
+report final.pptx | Documents | Documents/report final.pptx | 0.9800 | Rule: extension .pptx → Documents | true
+회의록 10월.md | Notes_Text | Notes_Text/회의록 10월.md | 0.9800 | Rule: extension .md → Notes_Text | true
+기획안 draft.txt | Notes_Text | Notes_Text/기획안 draft.txt | 0.9800 | Rule: extension .txt → Notes_Text | true
+setup_v1.2.exe | Executables | Executables/setup_v1.2.exe | 0.9800 | Rule: extension .exe → Executables | true
+installer.msi | Executables | Executables/installer.msi | 0.9800 | Rule: extension .msi → Executables | true
+patch.zip | Archives | Archives/patch.zip | 0.9800 | Rule: extension .zip → Archives | true
+backup-2026.tar.gz | Archives | Archives/backup-2026.tar.gz | 0.9800 | Rule: extension .gz → Archives | true
+db_dump.sql | Source_Code | Source_Code/db_dump.sql | 0.9800 | Rule: extension .sql → Source_Code | true
+archive.7z | Archives | Archives/archive.7z | 0.9800 | Rule: extension .7z → Archives | true
+main.rs | Source_Code | Source_Code/main.rs | 0.9800 | Rule: extension .rs → Source_Code | true
+index.html | Source_Code | Source_Code/index.html | 0.9800 | Rule: extension .html → Source_Code | true
+styles.css | Source_Code | Source_Code/styles.css | 0.9800 | Rule: extension .css → Source_Code | true
+notes.txt | Notes_Text | Notes_Text/notes.txt | 0.9800 | Rule: extension .txt → Notes_Text | true
+song.mp3 | Audio | Audio/song.mp3 | 0.9800 | Rule: extension .mp3 → Audio | true
+movie.mkv | Videos | Videos/movie.mkv | 0.9800 | Rule: extension .mkv → Videos | true
+paper.pdf | PDFs | PDFs/paper.pdf | 0.9800 | Rule: extension .pdf → PDFs | true
+data.csv | Documents | Documents/data.csv | 0.9800 | Rule: extension .csv → Documents | true
+README | Misc_Files | Misc_Files/README | 0.9800 | Rule: no extension → Misc_Files | true
+proj-alpha_spec.docx | Documents | Documents/proj-alpha_spec.docx | 0.9800 | Rule: extension .docx → Documents | true
+proj-alpha_logo.png | Images | Images/proj-alpha_logo.png | 0.9800 | Rule: extension .png → Images | true
+naïve café menu.pdf | PDFs | PDFs/naïve café menu.pdf | 0.9800 | Rule: extension .pdf → PDFs | true
+UPPER CASE REPORT.PDF | PDFs | PDFs/UPPER CASE REPORT.PDF | 0.9800 | Rule: extension .PDF → PDFs | true
+mixed 한글 English 2026.jpeg | Images | Images/mixed 한글 English 2026.jpeg | 0.9800 | Rule: extension .jpeg → Images | true
+font.ttf | Misc_Files | Misc_Files/font.ttf | 0.9800 | Rule: extension .ttf → Misc_Files | true
+tool.dll | Executables | Executables/tool.dll | 0.9800 | Rule: extension .dll → Executables | true
+## ByModifiedYearMonth 0 ko=true
+Screenshot 2026-10-01.png | 2026-01 | 2026-01/Screenshot 2026-10-01.png | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+스크린샷_캡처.jpg | 2026-02 | 2026-02/스크린샷_캡처.jpg | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+IMG_0001.HEIC | 2026-03 | 2026-03/IMG_0001.HEIC | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+DSC_1234.jpg | 2026-04 | 2026-04/DSC_1234.jpg | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+사진 모음.png | 2026-05 | 2026-05/사진 모음.png | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+invoice_2026_Q3.pdf | 2026-06 | 2026-06/invoice_2026_Q3.pdf | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+영수증-스타벅스.jpg | 2026-07 | 2026-07/영수증-스타벅스.jpg | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+세금계산서.xlsx | 2026-08 | 2026-08/세금계산서.xlsx | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+견적서 v2.docx | 2026-09 | 2026-09/견적서 v2.docx | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+계약서_최종.hwp | 2026-10 | 2026-10/계약서_최종.hwp | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+report final.pptx | 2026-11 | 2026-11/report final.pptx | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+회의록 10월.md | 2026-12 | 2026-12/회의록 10월.md | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+기획안 draft.txt | 2026-01 | 2026-01/기획안 draft.txt | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+setup_v1.2.exe | 2026-02 | 2026-02/setup_v1.2.exe | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+installer.msi | 2026-03 | 2026-03/installer.msi | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+patch.zip | 2026-04 | 2026-04/patch.zip | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+backup-2026.tar.gz | 2026-05 | 2026-05/backup-2026.tar.gz | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+db_dump.sql | 2026-06 | 2026-06/db_dump.sql | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+archive.7z | 2026-07 | 2026-07/archive.7z | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+main.rs | 2026-08 | 2026-08/main.rs | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+index.html | 2026-09 | 2026-09/index.html | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+styles.css | 2026-10 | 2026-10/styles.css | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+notes.txt | 2026-11 | 2026-11/notes.txt | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+song.mp3 | 2026-12 | 2026-12/song.mp3 | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+movie.mkv | 2026-01 | 2026-01/movie.mkv | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+paper.pdf | 2026-02 | 2026-02/paper.pdf | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+data.csv | 2026-03 | 2026-03/data.csv | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+README | 2026-04 | 2026-04/README | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+proj-alpha_spec.docx | 2026-05 | 2026-05/proj-alpha_spec.docx | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+proj-alpha_logo.png | 2026-06 | 2026-06/proj-alpha_logo.png | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+naïve café menu.pdf | 2026-07 | 2026-07/naïve café menu.pdf | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+UPPER CASE REPORT.PDF | 2026-08 | 2026-08/UPPER CASE REPORT.PDF | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+mixed 한글 English 2026.jpeg | 2026-09 | 2026-09/mixed 한글 English 2026.jpeg | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+font.ttf | 2026-10 | 2026-10/font.ttf | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+tool.dll | 2026-11 | 2026-11/tool.dll | 0.9900 | 파일 수정 타임스탬프(연-월) 기준 분류 | true
+## ByModifiedYearMonth 0 ko=false
+Screenshot 2026-10-01.png | 2026-01 | 2026-01/Screenshot 2026-10-01.png | 0.9900 | Grouped by modification Year-Month | true
+스크린샷_캡처.jpg | 2026-02 | 2026-02/스크린샷_캡처.jpg | 0.9900 | Grouped by modification Year-Month | true
+IMG_0001.HEIC | 2026-03 | 2026-03/IMG_0001.HEIC | 0.9900 | Grouped by modification Year-Month | true
+DSC_1234.jpg | 2026-04 | 2026-04/DSC_1234.jpg | 0.9900 | Grouped by modification Year-Month | true
+사진 모음.png | 2026-05 | 2026-05/사진 모음.png | 0.9900 | Grouped by modification Year-Month | true
+invoice_2026_Q3.pdf | 2026-06 | 2026-06/invoice_2026_Q3.pdf | 0.9900 | Grouped by modification Year-Month | true
+영수증-스타벅스.jpg | 2026-07 | 2026-07/영수증-스타벅스.jpg | 0.9900 | Grouped by modification Year-Month | true
+세금계산서.xlsx | 2026-08 | 2026-08/세금계산서.xlsx | 0.9900 | Grouped by modification Year-Month | true
+견적서 v2.docx | 2026-09 | 2026-09/견적서 v2.docx | 0.9900 | Grouped by modification Year-Month | true
+계약서_최종.hwp | 2026-10 | 2026-10/계약서_최종.hwp | 0.9900 | Grouped by modification Year-Month | true
+report final.pptx | 2026-11 | 2026-11/report final.pptx | 0.9900 | Grouped by modification Year-Month | true
+회의록 10월.md | 2026-12 | 2026-12/회의록 10월.md | 0.9900 | Grouped by modification Year-Month | true
+기획안 draft.txt | 2026-01 | 2026-01/기획안 draft.txt | 0.9900 | Grouped by modification Year-Month | true
+setup_v1.2.exe | 2026-02 | 2026-02/setup_v1.2.exe | 0.9900 | Grouped by modification Year-Month | true
+installer.msi | 2026-03 | 2026-03/installer.msi | 0.9900 | Grouped by modification Year-Month | true
+patch.zip | 2026-04 | 2026-04/patch.zip | 0.9900 | Grouped by modification Year-Month | true
+backup-2026.tar.gz | 2026-05 | 2026-05/backup-2026.tar.gz | 0.9900 | Grouped by modification Year-Month | true
+db_dump.sql | 2026-06 | 2026-06/db_dump.sql | 0.9900 | Grouped by modification Year-Month | true
+archive.7z | 2026-07 | 2026-07/archive.7z | 0.9900 | Grouped by modification Year-Month | true
+main.rs | 2026-08 | 2026-08/main.rs | 0.9900 | Grouped by modification Year-Month | true
+index.html | 2026-09 | 2026-09/index.html | 0.9900 | Grouped by modification Year-Month | true
+styles.css | 2026-10 | 2026-10/styles.css | 0.9900 | Grouped by modification Year-Month | true
+notes.txt | 2026-11 | 2026-11/notes.txt | 0.9900 | Grouped by modification Year-Month | true
+song.mp3 | 2026-12 | 2026-12/song.mp3 | 0.9900 | Grouped by modification Year-Month | true
+movie.mkv | 2026-01 | 2026-01/movie.mkv | 0.9900 | Grouped by modification Year-Month | true
+paper.pdf | 2026-02 | 2026-02/paper.pdf | 0.9900 | Grouped by modification Year-Month | true
+data.csv | 2026-03 | 2026-03/data.csv | 0.9900 | Grouped by modification Year-Month | true
+README | 2026-04 | 2026-04/README | 0.9900 | Grouped by modification Year-Month | true
+proj-alpha_spec.docx | 2026-05 | 2026-05/proj-alpha_spec.docx | 0.9900 | Grouped by modification Year-Month | true
+proj-alpha_logo.png | 2026-06 | 2026-06/proj-alpha_logo.png | 0.9900 | Grouped by modification Year-Month | true
+naïve café menu.pdf | 2026-07 | 2026-07/naïve café menu.pdf | 0.9900 | Grouped by modification Year-Month | true
+UPPER CASE REPORT.PDF | 2026-08 | 2026-08/UPPER CASE REPORT.PDF | 0.9900 | Grouped by modification Year-Month | true
+mixed 한글 English 2026.jpeg | 2026-09 | 2026-09/mixed 한글 English 2026.jpeg | 0.9900 | Grouped by modification Year-Month | true
+font.ttf | 2026-10 | 2026-10/font.ttf | 0.9900 | Grouped by modification Year-Month | true
+tool.dll | 2026-11 | 2026-11/tool.dll | 0.9900 | Grouped by modification Year-Month | true
+## ByProjectPrefix 0 ko=true
+Screenshot 2026-10-01.png | Topic_Screenshot | Topic_Screenshot/Screenshot 2026-10-01.png | 0.8600 | 공통 주제 토큰 'Screenshot' 클러스터링 | true
+스크린샷_캡처.jpg | Topic_스크린샷 | Topic_스크린샷/스크린샷_캡처.jpg | 0.8600 | 공통 주제 토큰 '스크린샷' 클러스터링 | true
+IMG_0001.HEIC | Topic_Img | Topic_Img/IMG_0001.HEIC | 0.8600 | 공통 주제 토큰 'Img' 클러스터링 | true
+DSC_1234.jpg | Topic_Dsc | Topic_Dsc/DSC_1234.jpg | 0.8600 | 공통 주제 토큰 'Dsc' 클러스터링 | true
+사진 모음.png | Topic_사진 | Topic_사진/사진 모음.png | 0.8600 | 공통 주제 토큰 '사진' 클러스터링 | true
+invoice_2026_Q3.pdf | Topic_Invoice | Topic_Invoice/invoice_2026_Q3.pdf | 0.8600 | 공통 주제 토큰 'Invoice' 클러스터링 | true
+영수증-스타벅스.jpg | Topic_영수증 | Topic_영수증/영수증-스타벅스.jpg | 0.8600 | 공통 주제 토큰 '영수증' 클러스터링 | true
+세금계산서.xlsx | Topic_세금계산서 | Topic_세금계산서/세금계산서.xlsx | 0.8600 | 공통 주제 토큰 '세금계산서' 클러스터링 | true
+견적서 v2.docx | Topic_견적서 | Topic_견적서/견적서 v2.docx | 0.8600 | 공통 주제 토큰 '견적서' 클러스터링 | true
+계약서_최종.hwp | Topic_계약서 | Topic_계약서/계약서_최종.hwp | 0.8600 | 공통 주제 토큰 '계약서' 클러스터링 | true
+report final.pptx | Topic_Report | Topic_Report/report final.pptx | 0.8600 | 공통 주제 토큰 'Report' 클러스터링 | true
+회의록 10월.md | Topic_회의록 | Topic_회의록/회의록 10월.md | 0.8600 | 공통 주제 토큰 '회의록' 클러스터링 | true
+기획안 draft.txt | Topic_기획안 | Topic_기획안/기획안 draft.txt | 0.8600 | 공통 주제 토큰 '기획안' 클러스터링 | true
+setup_v1.2.exe | Topic_Setup | Topic_Setup/setup_v1.2.exe | 0.8600 | 공통 주제 토큰 'Setup' 클러스터링 | true
+installer.msi | Topic_Installer | Topic_Installer/installer.msi | 0.8600 | 공통 주제 토큰 'Installer' 클러스터링 | true
+patch.zip | Topic_Patch | Topic_Patch/patch.zip | 0.8600 | 공통 주제 토큰 'Patch' 클러스터링 | true
+backup-2026.tar.gz | Topic_Backup | Topic_Backup/backup-2026.tar.gz | 0.8600 | 공통 주제 토큰 'Backup' 클러스터링 | true
+db_dump.sql | Topic_Db | Topic_Db/db_dump.sql | 0.8600 | 공통 주제 토큰 'Db' 클러스터링 | true
+archive.7z | Topic_Archive | Topic_Archive/archive.7z | 0.8600 | 공통 주제 토큰 'Archive' 클러스터링 | true
+main.rs | Topic_Main | Topic_Main/main.rs | 0.8600 | 공통 주제 토큰 'Main' 클러스터링 | true
+index.html | Topic_Index | Topic_Index/index.html | 0.8600 | 공통 주제 토큰 'Index' 클러스터링 | true
+styles.css | Topic_Styles | Topic_Styles/styles.css | 0.8600 | 공통 주제 토큰 'Styles' 클러스터링 | true
+notes.txt | Topic_Notes | Topic_Notes/notes.txt | 0.8600 | 공통 주제 토큰 'Notes' 클러스터링 | true
+song.mp3 | Topic_Song | Topic_Song/song.mp3 | 0.8600 | 공통 주제 토큰 'Song' 클러스터링 | true
+movie.mkv | Topic_Movie | Topic_Movie/movie.mkv | 0.8600 | 공통 주제 토큰 'Movie' 클러스터링 | true
+paper.pdf | Topic_Paper | Topic_Paper/paper.pdf | 0.8600 | 공통 주제 토큰 'Paper' 클러스터링 | true
+data.csv | Topic_Data | Topic_Data/data.csv | 0.8600 | 공통 주제 토큰 'Data' 클러스터링 | true
+README | Topic_Readme | Topic_Readme/README | 0.8600 | 공통 주제 토큰 'Readme' 클러스터링 | true
+proj-alpha_spec.docx | Topic_Proj | Topic_Proj/proj-alpha_spec.docx | 0.8600 | 공통 주제 토큰 'Proj' 클러스터링 | true
+proj-alpha_logo.png | Topic_Proj | Topic_Proj/proj-alpha_logo.png | 0.8600 | 공통 주제 토큰 'Proj' 클러스터링 | true
+naïve café menu.pdf | Topic_Naïve | Topic_Naïve/naïve café menu.pdf | 0.8600 | 공통 주제 토큰 'Naïve' 클러스터링 | true
+UPPER CASE REPORT.PDF | Topic_Upper | Topic_Upper/UPPER CASE REPORT.PDF | 0.8600 | 공통 주제 토큰 'Upper' 클러스터링 | true
+mixed 한글 English 2026.jpeg | Topic_Mixed | Topic_Mixed/mixed 한글 English 2026.jpeg | 0.8600 | 공통 주제 토큰 'Mixed' 클러스터링 | true
+font.ttf | Topic_Font | Topic_Font/font.ttf | 0.8600 | 공통 주제 토큰 'Font' 클러스터링 | true
+tool.dll | Topic_Tool | Topic_Tool/tool.dll | 0.8600 | 공통 주제 토큰 'Tool' 클러스터링 | true
+## ByProjectPrefix 0 ko=false
+Screenshot 2026-10-01.png | Topic_Screenshot | Topic_Screenshot/Screenshot 2026-10-01.png | 0.8600 | Clustered by prefix token 'Screenshot' | true
+스크린샷_캡처.jpg | Topic_스크린샷 | Topic_스크린샷/스크린샷_캡처.jpg | 0.8600 | Clustered by prefix token '스크린샷' | true
+IMG_0001.HEIC | Topic_Img | Topic_Img/IMG_0001.HEIC | 0.8600 | Clustered by prefix token 'Img' | true
+DSC_1234.jpg | Topic_Dsc | Topic_Dsc/DSC_1234.jpg | 0.8600 | Clustered by prefix token 'Dsc' | true
+사진 모음.png | Topic_사진 | Topic_사진/사진 모음.png | 0.8600 | Clustered by prefix token '사진' | true
+invoice_2026_Q3.pdf | Topic_Invoice | Topic_Invoice/invoice_2026_Q3.pdf | 0.8600 | Clustered by prefix token 'Invoice' | true
+영수증-스타벅스.jpg | Topic_영수증 | Topic_영수증/영수증-스타벅스.jpg | 0.8600 | Clustered by prefix token '영수증' | true
+세금계산서.xlsx | Topic_세금계산서 | Topic_세금계산서/세금계산서.xlsx | 0.8600 | Clustered by prefix token '세금계산서' | true
+견적서 v2.docx | Topic_견적서 | Topic_견적서/견적서 v2.docx | 0.8600 | Clustered by prefix token '견적서' | true
+계약서_최종.hwp | Topic_계약서 | Topic_계약서/계약서_최종.hwp | 0.8600 | Clustered by prefix token '계약서' | true
+report final.pptx | Topic_Report | Topic_Report/report final.pptx | 0.8600 | Clustered by prefix token 'Report' | true
+회의록 10월.md | Topic_회의록 | Topic_회의록/회의록 10월.md | 0.8600 | Clustered by prefix token '회의록' | true
+기획안 draft.txt | Topic_기획안 | Topic_기획안/기획안 draft.txt | 0.8600 | Clustered by prefix token '기획안' | true
+setup_v1.2.exe | Topic_Setup | Topic_Setup/setup_v1.2.exe | 0.8600 | Clustered by prefix token 'Setup' | true
+installer.msi | Topic_Installer | Topic_Installer/installer.msi | 0.8600 | Clustered by prefix token 'Installer' | true
+patch.zip | Topic_Patch | Topic_Patch/patch.zip | 0.8600 | Clustered by prefix token 'Patch' | true
+backup-2026.tar.gz | Topic_Backup | Topic_Backup/backup-2026.tar.gz | 0.8600 | Clustered by prefix token 'Backup' | true
+db_dump.sql | Topic_Db | Topic_Db/db_dump.sql | 0.8600 | Clustered by prefix token 'Db' | true
+archive.7z | Topic_Archive | Topic_Archive/archive.7z | 0.8600 | Clustered by prefix token 'Archive' | true
+main.rs | Topic_Main | Topic_Main/main.rs | 0.8600 | Clustered by prefix token 'Main' | true
+index.html | Topic_Index | Topic_Index/index.html | 0.8600 | Clustered by prefix token 'Index' | true
+styles.css | Topic_Styles | Topic_Styles/styles.css | 0.8600 | Clustered by prefix token 'Styles' | true
+notes.txt | Topic_Notes | Topic_Notes/notes.txt | 0.8600 | Clustered by prefix token 'Notes' | true
+song.mp3 | Topic_Song | Topic_Song/song.mp3 | 0.8600 | Clustered by prefix token 'Song' | true
+movie.mkv | Topic_Movie | Topic_Movie/movie.mkv | 0.8600 | Clustered by prefix token 'Movie' | true
+paper.pdf | Topic_Paper | Topic_Paper/paper.pdf | 0.8600 | Clustered by prefix token 'Paper' | true
+data.csv | Topic_Data | Topic_Data/data.csv | 0.8600 | Clustered by prefix token 'Data' | true
+README | Topic_Readme | Topic_Readme/README | 0.8600 | Clustered by prefix token 'Readme' | true
+proj-alpha_spec.docx | Topic_Proj | Topic_Proj/proj-alpha_spec.docx | 0.8600 | Clustered by prefix token 'Proj' | true
+proj-alpha_logo.png | Topic_Proj | Topic_Proj/proj-alpha_logo.png | 0.8600 | Clustered by prefix token 'Proj' | true
+naïve café menu.pdf | Topic_Naïve | Topic_Naïve/naïve café menu.pdf | 0.8600 | Clustered by prefix token 'Naïve' | true
+UPPER CASE REPORT.PDF | Topic_Upper | Topic_Upper/UPPER CASE REPORT.PDF | 0.8600 | Clustered by prefix token 'Upper' | true
+mixed 한글 English 2026.jpeg | Topic_Mixed | Topic_Mixed/mixed 한글 English 2026.jpeg | 0.8600 | Clustered by prefix token 'Mixed' | true
+font.ttf | Topic_Font | Topic_Font/font.ttf | 0.8600 | Clustered by prefix token 'Font' | true
+tool.dll | Topic_Tool | Topic_Tool/tool.dll | 0.8600 | Clustered by prefix token 'Tool' | true

@@ -586,13 +586,45 @@ impl AiSettingsWindow {
             ui_kit::hint(ui, format!("({})", c.origin()));
             for f in AiFeature::ALL {
                 let mut on = c.consent_given(f);
-                if ui.checkbox(&mut on, f.label(is_ko)).changed() {
+                let what = if is_ko {
+                    format!(
+                        "보내는 정보: {} → '{}' ({})",
+                        f.sent_fields(true),
+                        c.name,
+                        c.host()
+                    )
+                } else {
+                    format!(
+                        "Sent: {} → '{}' ({})",
+                        f.sent_fields(false),
+                        c.name,
+                        c.host()
+                    )
+                };
+                if ui
+                    .checkbox(&mut on, f.label(is_ko))
+                    .on_hover_text(&what)
+                    .changed()
+                {
                     if on {
                         c.grant(f);
                     } else {
                         c.revoke(f);
                     }
                     changed = true;
+                }
+                if f == AiFeature::Classify {
+                    ui_kit::hint(ui, what);
+                }
+                if c.consent_outdated(f) {
+                    ui_kit::hint(
+                        ui,
+                        if is_ko {
+                            "보내는 정보가 바뀌어 다시 동의가 필요합니다"
+                        } else {
+                            "What is sent has changed: agree again to allow it"
+                        },
+                    );
                 }
             }
         });

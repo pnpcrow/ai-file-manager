@@ -838,6 +838,88 @@ fn a_migrated_connection_asks_once_when_it_is_or_becomes_external() {
 }
 
 #[test]
+fn classify_consent_says_what_is_sent_and_is_asked_again_when_that_changes() {
+    use ai_file_manager::ai_agent::consent_text;
+    use ai_file_manager::ai_connection::AiFeature;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let store = Arc::new(MemoryKeyStore::new());
+    let mut cfg = AppConfig::default();
+    let id = cfg.ai.add_connection(ConnectionPreset::Custom);
+    let c = cfg.ai.connection_mut(&id).unwrap();
+    c.name = "Team server".into();
+    c.base_url = "https://llm.example.com/v1".into();
+
+    // The question names the fields, what is not sent, the connection and the host.
+    let text = consent_text(c, AiFeature::Classify, true);
+    assert!(
+        text.contains("파일 이름, 크기, 수정일(폴더 경로와 파일 내용은 보내지 않음)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("'Team server'") && text.contains("llm.example.com"),
+        "{text}"
+    );
+    let text = consent_text(c, AiFeature::Classify, false);
+    assert!(
+        text.contains("no folder paths and no file contents"),
+        "{text}"
+    );
+
+    // A consent records the version of the fields it was given for.
+    assert!(cfg
+        .ai
+        .grant_consent(&id, AiFeature::Classify, "https://llm.example.com:443"));
+    assert!(cfg
+        .ai
+        .grant_consent(&id, AiFeature::Script, "https://llm.example.com:443"));
+    cfg.save_to(&path).unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let grants = saved["ai"]["connections"][0]["consent"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let classify = grants.iter().find(|g| g["feature"] == "Classify").unwrap();
+    assert_eq!(
+        classify["fields_version"],
+        AiFeature::Classify.sent_fields_version()
+    );
+    let c = load(&path, &store).ai.connection(&id).unwrap().clone();
+    assert!(c.has_consent(AiFeature::Classify) && !c.consent_outdated(AiFeature::Classify));
+
+    // A classify consent saved for other fields (or before versions existed) no
+    // longer counts: the user is asked again. Script's fields did not change.
+    for old in [serde_json::Value::Null, serde_json::json!(0)] {
+        let mut json = saved.clone();
+        for g in json["ai"]["connections"][0]["consent"]
+            .as_array_mut()
+            .unwrap()
+        {
+            match &old {
+                serde_json::Value::Null => {
+                    g.as_object_mut().unwrap().remove("fields_version");
+                }
+                v => g["fields_version"] = v.clone(),
+            }
+        }
+        fs::write(&path, json.to_string()).unwrap();
+        let mut cfg = load(&path, &store);
+        let c = cfg.ai.connection(&id).unwrap();
+        assert!(!c.has_consent(AiFeature::Classify), "{old}");
+        assert!(c.consent_outdated(AiFeature::Classify), "{old}");
+        assert!(c.has_consent(AiFeature::Script), "{old}");
+        assert!(!c.consent_outdated(AiFeature::Script), "{old}");
+        // Agreeing again records the current version.
+        assert!(cfg
+            .ai
+            .grant_consent(&id, AiFeature::Classify, "https://llm.example.com:443"));
+        let c = cfg.ai.connection(&id).unwrap();
+        assert!(c.has_consent(AiFeature::Classify) && !c.consent_outdated(AiFeature::Classify));
+    }
+}
+
+#[test]
 fn consent_entries_this_version_cannot_read_are_dropped_not_fatal() {
     use ai_file_manager::ai_connection::AiFeature;
     let dir = tempdir().unwrap();
