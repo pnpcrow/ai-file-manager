@@ -5,9 +5,21 @@
 //! the consent text says: "이미지 파일의 축소본"). An answer is never applied on its
 //! own: a description is shown, and a name is a rename proposal the user ticks.
 
-use crate::ai_connection::ChatRequest;
+use crate::ai_connection::{
+    AiEndpoint, AiError, AiFeature, ChatRequest, ConnectionHealth, ConnectionTarget,
+    OpenAiCompatClient,
+};
+use crate::ai_runtime::{LocalModel, LocalModelLine};
+use crate::config::{AiConfig, FeatureRoute};
+use crate::llm::installer::FeatureStatus;
+use crate::llm::launch::Role;
+use crate::llm::store::Layout;
+use crate::llm::supervisor::{self, RuntimeError};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use unicode_general_category::{get_general_category, GeneralCategory};
 
 /// The longest side of the copy that is sent, in pixels.
@@ -172,6 +184,418 @@ pub fn proposed_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
     crate::model_download::safe_child_path(dir, name)
 }
 
+/// How long the worker waits for the local model to load before it says "준비 중"
+/// (the model goes on loading; "다시 시도" asks again).
+pub const LOCAL_READY_WAIT: Duration = Duration::from_secs(30);
+
+/// How long one local image request may take (plan 3.5: 60 s for images).
+pub const LOCAL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The worker's limits; tests make them short.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub ready_wait: Duration,
+    pub timeout: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            ready_wait: LOCAL_READY_WAIT,
+            timeout: LOCAL_TIMEOUT,
+        }
+    }
+}
+
+/// Why nothing can be asked about an image now. Nothing is sent, and no other
+/// answer (another model, a guess) is given instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Blocked {
+    /// Image description is off in the settings; `true` when the local model can be
+    /// installed.
+    Off(bool),
+    /// The local model was chosen and cannot answer.
+    Local(LocalModelLine),
+    /// The chosen connection is gone from the settings.
+    NoConnection,
+    /// The connection (named) is external and image description was not allowed for it.
+    NoConsent(String),
+    /// The connection (named) failed too often and is left alone for a while.
+    Disconnected(String, Duration),
+    /// The connection (named) does not read images.
+    NoCapability(String),
+}
+
+impl Blocked {
+    /// The line shown instead of an answer.
+    pub fn message(&self, is_ko: bool) -> String {
+        let ko = is_ko;
+        match self {
+            Blocked::Off(_) if ko => {
+                "이미지 설명이 꺼져 있습니다. AI 설정에서 로컬 모델이나 연결을 고르세요.".into()
+            }
+            Blocked::Off(_) => {
+                "Image description is off. Choose the local model or a connection in the AI settings.".into()
+            }
+            Blocked::Local(line) => match (&line.model, ko) {
+                (LocalModel::Status(FeatureStatus::Damaged(f)), true) => {
+                    format!("로컬 이미지 이해 모델 파일({f})이 손상되었습니다.")
+                }
+                (LocalModel::Status(FeatureStatus::Damaged(f)), false) => {
+                    format!("A file of the local image model ({f}) is damaged.")
+                }
+                (LocalModel::Installing, true) => "로컬 이미지 이해 모델을 설치하는 중입니다.".into(),
+                (LocalModel::Installing, false) => "The local image model is being installed.".into(),
+                (LocalModel::Unavailable, true) => {
+                    "이 컴퓨터에서는 로컬 이미지 이해 모델을 쓸 수 없습니다.".into()
+                }
+                (LocalModel::Unavailable, false) => {
+                    "The local image model cannot run on this computer.".into()
+                }
+                (_, true) => "로컬 이미지 이해 모델(LFM3-VL-2B)이 설치되어 있지 않습니다.".into(),
+                (_, false) => "The local image model (LFM3-VL-2B) is not installed.".into(),
+            },
+            Blocked::NoConnection if ko => {
+                "이미지 설명에 고른 AI 연결이 없습니다. 설정에서 다시 고르세요.".into()
+            }
+            Blocked::NoConnection => {
+                "The AI connection chosen for image description is gone. Choose one again in the settings.".into()
+            }
+            Blocked::NoConsent(name) if ko => format!(
+                "'{name}'에 이미지 축소본을 보내는 데 동의하지 않아 아무것도 보내지 않았습니다. AI 설정에서 동의할 수 있습니다."
+            ),
+            Blocked::NoConsent(name) => format!(
+                "Sending reduced images to '{name}' was not allowed, so nothing was sent. You can allow it in the AI settings."
+            ),
+            Blocked::Disconnected(name, left) if ko => {
+                format!("'{name}' 연결이 끊겼습니다 ({}초 뒤 다시 시도).", left.as_secs())
+            }
+            Blocked::Disconnected(name, left) => {
+                format!("'{name}' is disconnected (tried again in {} s).", left.as_secs())
+            }
+            Blocked::NoCapability(name) if ko => {
+                format!("'{name}'는 이미지를 읽지 못합니다. [연결 시험]으로 다시 확인하세요.")
+            }
+            Blocked::NoCapability(name) => {
+                format!("'{name}' does not read images. Run [Test connection] to check again.")
+            }
+        }
+    }
+
+    /// Whether to offer installing the local model.
+    pub fn wants_install(&self) -> bool {
+        match self {
+            Blocked::Off(can) => *can,
+            Blocked::Local(line) => line.can_install(),
+            _ => false,
+        }
+    }
+}
+
+/// Where the requests go.
+#[derive(Debug, Clone)]
+pub enum Route {
+    /// LFM3-VL-2B on the app's llama-server ([`Role::Vision`]) under this data folder.
+    Local(Layout),
+    /// A connection that reads images.
+    External(ConnectionTarget),
+}
+
+/// Picks the route from the image description setting. Cheap: no network. `local` is
+/// the local model's state, read only when the setting is "로컬" or "끔".
+pub fn route_for(
+    cfg: &AiConfig,
+    local: impl FnOnce() -> LocalModelLine,
+    layout: Option<&Layout>,
+    health: &ConnectionHealth,
+    now: Instant,
+) -> Result<Route, Blocked> {
+    match cfg.route(AiFeature::Vision) {
+        FeatureRoute::Off => Err(Blocked::Off(local().can_install())),
+        FeatureRoute::Local => {
+            let line = local();
+            match layout {
+                Some(layout) if line.is_ready() => Ok(Route::Local(layout.clone())),
+                Some(_) => Err(Blocked::Local(line)),
+                None => Err(Blocked::Local(LocalModelLine {
+                    model: LocalModel::Unavailable,
+                    ..line
+                })),
+            }
+        }
+        FeatureRoute::External(id) => {
+            let (Some(conn), Some(target)) = (cfg.connection(id), cfg.connection_target(id)) else {
+                return Err(Blocked::NoConnection);
+            };
+            if !conn.has_consent(AiFeature::Vision) {
+                return Err(Blocked::NoConsent(conn.name.clone()));
+            }
+            if let Some(left) = health.disconnected_for(id, now) {
+                return Err(Blocked::Disconnected(conn.name.clone(), left));
+            }
+            if !target.caps.vision {
+                return Err(Blocked::NoCapability(conn.name.clone()));
+            }
+            Ok(Route::External(target))
+        }
+    }
+}
+
+/// The connection and host an external run sends to, checked against the current
+/// settings before each image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsentScope {
+    pub connection_id: String,
+    /// [`crate::ai_connection::url_origin`] of the address the run sends to.
+    pub origin: String,
+}
+
+impl ConsentScope {
+    /// The scope of `route`; `None` for the local model.
+    pub fn of(route: &Route) -> Option<Self> {
+        match route {
+            Route::External(t) => Some(ConsentScope {
+                connection_id: t.id.clone(),
+                origin: crate::ai_connection::url_origin(&t.base_url),
+            }),
+            Route::Local(_) => None,
+        }
+    }
+
+    /// Whether `cfg` still lets images go to this connection and host: the connection
+    /// exists, still points at the same origin and has the consent.
+    pub fn still_given(&self, cfg: &AiConfig) -> bool {
+        cfg.connection(&self.connection_id)
+            .is_some_and(|c| c.origin() == self.origin && c.has_consent(AiFeature::Vision))
+    }
+}
+
+/// Shared between the worker and the UI.
+#[derive(Debug, Default)]
+pub struct Progress {
+    /// Images answered (or failed) so far.
+    pub done: AtomicUsize,
+    /// Waiting for the local model to load.
+    pub preparing: AtomicBool,
+    /// Set by the UI: stop after the current request.
+    pub cancel: AtomicBool,
+    /// Set by the UI when the settings no longer allow sending to this run's
+    /// connection and host ([`ConsentScope::still_given`]): no further image is sent.
+    pub consent_revoked: AtomicBool,
+}
+
+/// The result of a run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Outcome {
+    /// One per image tried, in order: the description or the file name, or why there
+    /// is none. Images after a stop are left out.
+    pub answers: Vec<(PathBuf, Result<String, String>)>,
+    /// Why the run stopped before the last image, if it did.
+    pub note: Option<String>,
+    /// Offer installing the local model.
+    pub install_hint: bool,
+    pub cancelled: bool,
+    pub consent_revoked: bool,
+}
+
+fn local_error(e: &RuntimeError, is_ko: bool) -> String {
+    match (e, is_ko) {
+        (RuntimeError::Preparing(_), true) => {
+            "로컬 이미지 이해 모델을 준비하는 중입니다. 준비가 끝나면 다시 시도하세요.".into()
+        }
+        (RuntimeError::Preparing(_), false) => {
+            "The local image model is getting ready. Try again when it is ready.".into()
+        }
+        (e, true) => format!("로컬 AI를 쓸 수 없습니다: {}", e.message(true)),
+        (e, false) => format!("The local AI cannot be used: {}", e.message(false)),
+    }
+}
+
+/// Asks `task` about every image of `paths` on `route`, one after another. Blocks on
+/// the network and on the local model, so call it on a worker thread. A file that
+/// cannot be read fails alone; a failed request stops the run (the rest is not sent).
+pub fn run(
+    task: Task,
+    paths: &[PathBuf],
+    route: Route,
+    health: &ConnectionHealth,
+    progress: &Progress,
+    is_ko: bool,
+    limits: Limits,
+) -> Outcome {
+    let mut out = Outcome::default();
+    match route {
+        Route::Local(layout) => {
+            progress.preparing.store(true, Ordering::SeqCst);
+            let ep =
+                supervisor::for_layout(&layout).endpoint_within(Role::Vision, limits.ready_wait);
+            progress.preparing.store(false, Ordering::SeqCst);
+            match ep {
+                Err(e) => {
+                    out.install_hint =
+                        matches!(e, RuntimeError::NotInstalled(_) | RuntimeError::Broken(..));
+                    out.note = Some(local_error(&e, is_ko));
+                }
+                Ok(ep) => {
+                    let ep = ep.with_timeout(limits.timeout);
+                    each(task, paths, progress, is_ko, &mut out, false, |req| {
+                        ep.chat(req)
+                    });
+                }
+            }
+        }
+        Route::External(target) => {
+            let id = target.id.clone();
+            let client = OpenAiCompatClient::new(target);
+            let sleep = |d: Duration| std::thread::sleep(d);
+            each(task, paths, progress, is_ko, &mut out, true, |req| {
+                health.run(&id, || client.chat(req), sleep)
+            });
+        }
+    }
+    out
+}
+
+fn each(
+    task: Task,
+    paths: &[PathBuf],
+    progress: &Progress,
+    is_ko: bool,
+    out: &mut Outcome,
+    external: bool,
+    mut ask: impl FnMut(&ChatRequest) -> Result<String, AiError>,
+) {
+    for path in paths {
+        if progress.cancel.load(Ordering::SeqCst) {
+            out.cancelled = true;
+            return;
+        }
+        // Checked before every image: a consent revoked mid-run sends nothing more.
+        if progress.consent_revoked.load(Ordering::SeqCst) {
+            out.consent_revoked = true;
+            out.note = Some(if is_ko {
+                "중단됨: 이미지 설명 동의가 철회되어 남은 이미지는 보내지 않았습니다.".into()
+            } else {
+                "Stopped: the consent for image description was revoked, so the remaining images were not sent.".into()
+            });
+            return;
+        }
+        let answer = thumbnail_data_url(path, is_ko).map(|url| ask(&request(task, url, is_ko)));
+        let result = match answer {
+            Err(e) => Err(e),
+            Ok(Err(e)) => {
+                let who = match (external, is_ko) {
+                    (true, true) => "외부 AI 연결",
+                    (true, false) => "external AI connection",
+                    (false, true) => "로컬 AI",
+                    (false, false) => "local AI",
+                };
+                let e = format!("({who}) {}", e.message(is_ko));
+                out.answers.push((path.clone(), Err(e.clone())));
+                progress.done.fetch_add(1, Ordering::SeqCst);
+                out.note = Some(e);
+                return;
+            }
+            Ok(Ok(text)) => read_answer(task, &text, path, is_ko),
+        };
+        out.answers.push((path.clone(), result));
+        progress.done.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// The description or the file name in a model's answer.
+fn read_answer(task: Task, text: &str, path: &Path, is_ko: bool) -> Result<String, String> {
+    let unusable = || {
+        if is_ko {
+            "모델의 답에서 쓸 수 있는 내용을 찾지 못했습니다.".to_string()
+        } else {
+            "The model's answer had nothing usable.".to_string()
+        }
+    };
+    match task {
+        Task::Describe => Some(clean_answer(text))
+            .filter(|t| !t.is_empty())
+            .ok_or_else(unusable),
+        Task::Name => {
+            let original = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            name_hint(text, original).ok_or_else(unusable)
+        }
+    }
+}
+
+/// A run on a worker thread, as the UI holds it.
+pub struct Running {
+    pub progress: Arc<Progress>,
+    result: Arc<Mutex<Option<Outcome>>>,
+    pub total: usize,
+    consent: Option<ConsentScope>,
+}
+
+impl Running {
+    /// Starts `run` on a thread; `done` is called when it ends (a repaint request).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(
+        task: Task,
+        paths: Vec<PathBuf>,
+        route: Route,
+        health: ConnectionHealth,
+        is_ko: bool,
+        limits: Limits,
+        done: impl FnOnce() + Send + 'static,
+    ) -> Result<Self, String> {
+        let consent = ConsentScope::of(&route);
+        let progress = Arc::new(Progress::default());
+        let result = Arc::new(Mutex::new(None));
+        let (p, r, total) = (progress.clone(), result.clone(), paths.len());
+        std::thread::Builder::new()
+            .name("vision".into())
+            .spawn(move || {
+                let out = run(task, &paths, route, &health, &p, is_ko, limits);
+                if let Ok(mut slot) = r.lock() {
+                    *slot = Some(out);
+                }
+                done();
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            progress,
+            result,
+            total,
+            consent,
+        })
+    }
+
+    /// The outcome once the worker has finished (only once).
+    pub fn take(&self) -> Option<Outcome> {
+        self.result.lock().ok().and_then(|mut slot| slot.take())
+    }
+
+    /// Tells the worker to send no further image once `cfg` no longer allows its
+    /// connection and host.
+    pub fn check_consent(&self, cfg: &AiConfig) {
+        if let Some(scope) = &self.consent {
+            if !scope.still_given(cfg) {
+                self.progress.consent_revoked.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Stops after the current request.
+    pub fn cancel(&self) {
+        self.progress.cancel.store(true, Ordering::SeqCst);
+    }
+
+    /// Waiting for the local model to load.
+    pub fn preparing(&self) -> bool {
+        self.progress.preparing.load(Ordering::SeqCst)
+    }
+
+    /// Images answered so far.
+    pub fn done(&self) -> usize {
+        self.progress.done.load(Ordering::SeqCst).min(self.total)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,5 +718,290 @@ mod tests {
         for bad in ["../up.png", "a/b.png", "..", "nul.png"] {
             assert!(proposed_path(dir.path(), bad).is_err(), "{bad}");
         }
+    }
+
+    fn line(model: LocalModel) -> LocalModelLine {
+        LocalModelLine {
+            model,
+            name: Some("LFM3-VL-2B-QAD-Q4_0.gguf".into()),
+            size: 1,
+        }
+    }
+
+    fn installed() -> LocalModelLine {
+        line(LocalModel::Status(FeatureStatus::Installed))
+    }
+
+    fn not_installed() -> LocalModelLine {
+        line(LocalModel::Status(FeatureStatus::NotInstalled))
+    }
+
+    /// Settings with image description on an external connection that reads images.
+    fn external_config(consent: bool) -> (AiConfig, String) {
+        let mut cfg = crate::config::AppConfig::default().ai;
+        let id = cfg.add_connection(crate::config::ConnectionPreset::LlamaServer);
+        let conn = cfg.connection_mut(&id).unwrap();
+        conn.name = "Team server".into();
+        conn.base_url = "https://ai.example.com/v1".into();
+        conn.caps.vision = true;
+        let origin = conn.origin();
+        if consent {
+            assert!(cfg.grant_consent(&id, AiFeature::Vision, &origin));
+        }
+        cfg.set_route(AiFeature::Vision, FeatureRoute::External(id.clone()));
+        (cfg, id)
+    }
+
+    fn route(cfg: &AiConfig, local: LocalModelLine) -> Result<Route, Blocked> {
+        let layout = Layout::new("/data".into());
+        route_for(
+            cfg,
+            || local,
+            Some(&layout),
+            &ConnectionHealth::default(),
+            Instant::now(),
+        )
+    }
+
+    #[test]
+    fn off_or_a_missing_local_model_blocks_and_offers_the_install() {
+        let mut cfg = crate::config::AppConfig::default().ai;
+        assert_eq!(
+            route(&cfg, not_installed()).unwrap_err(),
+            Blocked::Off(true)
+        );
+        assert_eq!(route(&cfg, installed()).unwrap_err(), Blocked::Off(false));
+        assert!(Blocked::Off(true).wants_install());
+        assert!(!Blocked::Off(false).wants_install());
+
+        cfg.set_route(AiFeature::Vision, FeatureRoute::Local);
+        let blocked = route(&cfg, not_installed()).unwrap_err();
+        assert!(blocked.wants_install());
+        assert!(blocked.message(true).contains("설치되어 있지 않습니다"));
+        let damaged = line(LocalModel::Status(FeatureStatus::Damaged("m.gguf".into())));
+        let blocked = route(&cfg, damaged).unwrap_err();
+        assert!(blocked.wants_install());
+        assert!(blocked.message(true).contains("m.gguf"));
+        let blocked = route(&cfg, line(LocalModel::Installing)).unwrap_err();
+        assert!(!blocked.wants_install());
+        let update = line(LocalModel::Status(FeatureStatus::UpdateAvailable));
+        assert!(matches!(route(&cfg, update), Ok(Route::Local(_))));
+        assert!(matches!(route(&cfg, installed()), Ok(Route::Local(_))));
+        // No data folder: nothing local can run.
+        let none = route_for(
+            &cfg,
+            installed,
+            None,
+            &ConnectionHealth::default(),
+            Instant::now(),
+        );
+        assert!(matches!(
+            none,
+            Err(Blocked::Local(LocalModelLine {
+                model: LocalModel::Unavailable,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn an_external_connection_needs_the_consent_and_image_input() {
+        let (cfg, _) = external_config(false);
+        let blocked = route(&cfg, installed()).unwrap_err();
+        assert_eq!(blocked, Blocked::NoConsent("Team server".into()));
+        assert!(blocked.message(true).contains("아무것도 보내지 않았습니다"));
+
+        let (mut cfg, id) = external_config(true);
+        assert!(matches!(route(&cfg, installed()), Ok(Route::External(t)) if t.id == id));
+        cfg.connection_mut(&id).unwrap().caps.vision = false;
+        assert_eq!(
+            route(&cfg, installed()).unwrap_err(),
+            Blocked::NoCapability("Team server".into())
+        );
+
+        let (cfg, id) = external_config(true);
+        let health = ConnectionHealth::default();
+        for _ in 0..crate::ai_connection::FAILURES_TO_DISCONNECT {
+            let _ = health.run(
+                &id,
+                || Err::<(), _>(AiError::Connect("down".into())),
+                |_| {},
+            );
+        }
+        let blocked = route_for(&cfg, installed, None, &health, Instant::now()).unwrap_err();
+        assert!(matches!(&blocked, Blocked::Disconnected(n, _) if n == "Team server"));
+
+        let (mut cfg, _) = external_config(true);
+        cfg.connections.clear();
+        assert_eq!(route(&cfg, installed()).unwrap_err(), Blocked::NoConnection);
+    }
+
+    #[test]
+    fn the_consent_scope_follows_the_connection_and_its_host() {
+        let (mut cfg, id) = external_config(true);
+        let Ok(r) = route(&cfg, installed()) else {
+            panic!("an external route");
+        };
+        let scope = ConsentScope::of(&r).unwrap();
+        assert!(scope.still_given(&cfg));
+        cfg.connection_mut(&id).unwrap().base_url = "https://other.example.com/v1".into();
+        assert!(!scope.still_given(&cfg));
+
+        let (mut cfg, id) = external_config(true);
+        let scope = ConsentScope::of(&route(&cfg, installed()).unwrap()).unwrap();
+        cfg.revoke_consent(&id, AiFeature::Vision);
+        assert!(!scope.still_given(&cfg));
+        assert_eq!(
+            ConsentScope::of(&Route::Local(Layout::new("/x".into()))),
+            None
+        );
+    }
+
+    /// Three images in a fresh folder; the second is not an image at all.
+    fn three_images() -> (tempfile::TempDir, Vec<PathBuf>) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = ["a.png", "b.png", "c.png"]
+            .iter()
+            .map(|n| dir.path().join(n))
+            .collect();
+        image::RgbImage::new(8, 8).save(&paths[0]).unwrap();
+        std::fs::write(&paths[1], b"not a png").unwrap();
+        image::RgbImage::new(8, 8).save(&paths[2]).unwrap();
+        (dir, paths)
+    }
+
+    #[test]
+    fn an_unreadable_image_fails_alone_and_answers_are_cleaned() {
+        let (_dir, paths) = three_images();
+        let progress = Progress::default();
+        let mut out = Outcome::default();
+        let mut sent = Vec::new();
+        each(
+            Task::Name,
+            &paths,
+            &progress,
+            true,
+            &mut out,
+            false,
+            |req| {
+                sent.push(req.image_data_url.clone().unwrap());
+                Ok("<think></think>\n\"작은 검은 사각형\"".into())
+            },
+        );
+        assert_eq!(sent.len(), 2);
+        assert!(sent
+            .iter()
+            .all(|u| u.starts_with("data:image/jpeg;base64,")));
+        assert_eq!(out.answers.len(), 3);
+        assert_eq!(out.answers[0].1, Ok("작은_검은_사각형.png".into()));
+        assert!(out.answers[1]
+            .1
+            .as_ref()
+            .unwrap_err()
+            .contains("이미지를 열 수 없습니다"));
+        assert_eq!(out.answers[2].1, Ok("작은_검은_사각형.png".into()));
+        assert_eq!(progress.done.load(Ordering::SeqCst), 3);
+        assert_eq!(out.note, None);
+    }
+
+    #[test]
+    fn a_failed_request_stops_the_run_and_sends_nothing_more() {
+        let (_dir, paths) = three_images();
+        let paths = [paths[0].clone(), paths[2].clone(), paths[0].clone()];
+        let mut out = Outcome::default();
+        let mut asked = 0;
+        each(
+            Task::Describe,
+            &paths,
+            &Progress::default(),
+            true,
+            &mut out,
+            true,
+            |_| {
+                asked += 1;
+                if asked == 1 {
+                    Ok("검은 사각형입니다.".into())
+                } else {
+                    Err(AiError::Timeout("timed out".into()))
+                }
+            },
+        );
+        assert_eq!(asked, 2);
+        assert_eq!(out.answers.len(), 2);
+        assert_eq!(out.answers[0].1, Ok("검은 사각형입니다.".into()));
+        let err = out.answers[1].1.clone().unwrap_err();
+        assert!(err.starts_with("(외부 AI 연결)"), "{err}");
+        assert_eq!(out.note, Some(err));
+    }
+
+    #[test]
+    fn an_empty_answer_is_a_failure_not_a_description() {
+        let (_dir, paths) = three_images();
+        let mut out = Outcome::default();
+        each(
+            Task::Describe,
+            &paths[..1],
+            &Progress::default(),
+            true,
+            &mut out,
+            false,
+            |_| Ok("<think>hmm</think>  ".into()),
+        );
+        assert!(out.answers[0]
+            .1
+            .as_ref()
+            .unwrap_err()
+            .contains("쓸 수 있는 내용"));
+    }
+
+    #[test]
+    fn cancel_and_a_revoked_consent_stop_before_the_next_image() {
+        let (_dir, paths) = three_images();
+        for revoke in [false, true] {
+            let progress = Progress::default();
+            let mut out = Outcome::default();
+            let mut asked = 0;
+            each(Task::Name, &paths, &progress, true, &mut out, true, |_| {
+                asked += 1;
+                if revoke {
+                    progress.consent_revoked.store(true, Ordering::SeqCst);
+                } else {
+                    progress.cancel.store(true, Ordering::SeqCst);
+                }
+                Ok("name".into())
+            });
+            assert_eq!(asked, 1);
+            assert_eq!(out.answers.len(), 1);
+            assert_eq!(out.cancelled, !revoke);
+            assert_eq!(out.consent_revoked, revoke);
+            assert_eq!(out.note.is_some(), revoke);
+        }
+    }
+
+    #[test]
+    fn a_running_job_is_told_when_its_consent_goes() {
+        let (mut cfg, id) = external_config(true);
+        let r = route(&cfg, installed()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let job = Running::start(
+            Task::Name,
+            Vec::new(),
+            r,
+            ConnectionHealth::default(),
+            true,
+            Limits::default(),
+            move || tx.send(()).unwrap(),
+        )
+        .unwrap();
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(job.take(), Some(Outcome::default()));
+        assert_eq!(job.take(), None);
+        job.check_consent(&cfg);
+        assert!(!job.progress.consent_revoked.load(Ordering::SeqCst));
+        cfg.revoke_consent(&id, AiFeature::Vision);
+        job.check_consent(&cfg);
+        assert!(job.progress.consent_revoked.load(Ordering::SeqCst));
+        job.cancel();
+        assert!(job.progress.cancel.load(Ordering::SeqCst));
     }
 }
