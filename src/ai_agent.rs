@@ -1,10 +1,12 @@
 use crate::ai_connection::{
     AiEndpoint, AiError, AiFeature, ChatRequest, ConnectionHealth, OpenAiCompatClient,
 };
+use crate::ai_runtime::{LocalModelLine, ModelInstallerHub};
 use crate::config::{AiConfig, ConnectionProfile, FeatureRoute};
 use crate::fs_engine::FileEntry;
 use crate::i18n::I18n;
 use crate::llm::launch::Role;
+use crate::llm::manifest::Feature;
 use crate::llm::store::Layout;
 use crate::llm::supervisor::{self, RuntimeError};
 use eframe::egui;
@@ -125,6 +127,25 @@ impl ScriptPayload {
     /// The text of "preview what will be sent".
     pub fn preview(&self) -> String {
         format!("[system]\n{}\n\n[user]\n{}", self.system, self.user)
+    }
+}
+
+/// What the prompt area allows: typing, "생성" and "다시 시도".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PromptControls {
+    input: bool,
+    generate: bool,
+    retry: bool,
+}
+
+/// `local` is the script model's state when scripts go to the local model. Without a
+/// usable model nothing can be asked: the panel shows the install button instead.
+fn prompt_controls(local: Option<&LocalModelLine>, busy: bool, can_retry: bool) -> PromptControls {
+    let blocked = local.is_some_and(|l| !l.is_ready());
+    PromptControls {
+        input: !blocked,
+        generate: !blocked && !busy,
+        retry: !blocked && !busy && can_retry,
     }
 }
 
@@ -637,10 +658,12 @@ impl LargeAiAgent {
     }
 
     /// Renders the Large AI Agent Sidebar / Panel. Returns `true` if a script was executed so panes refresh.
+    #[allow(clippy::too_many_arguments)]
     pub fn render_panel(
         &mut self,
         ui: &mut egui::Ui,
         ai_cfg: &mut AiConfig,
+        hub: &mut ModelInstallerHub,
         active_dir: &Path,
         target_dir: &Path,
         selected_paths: &[PathBuf],
@@ -649,6 +672,7 @@ impl LargeAiAgent {
         is_ko: bool,
     ) -> bool {
         let mut executed = false;
+        self.runtime_layout = hub.layout.clone();
         self.poll(ai_cfg, is_ko);
         if self.is_busy() {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
@@ -673,6 +697,11 @@ impl LargeAiAgent {
             FeatureRoute::External(id) => ai_cfg.connection(id),
             _ => None,
         };
+        let local = (ai_cfg.routes.script == FeatureRoute::Local)
+            .then(|| hub.local_model_line(Feature::Script));
+        // Local without a usable model: no input, an install button instead.
+        let controls = prompt_controls(local.as_ref(), self.is_busy(), self.can_retry);
+        let blocked = !controls.input;
         match script_conn {
             Some(c) => {
                 let badge = if c.is_external() {
@@ -709,6 +738,34 @@ impl LargeAiAgent {
                     });
                 }
             }
+            None if local.is_some() => {
+                let line = local.as_ref().expect("checked above");
+                ui.horizontal_wrapped(|ui| {
+                    ui.small(if is_ko {
+                        "🖥 로컬 모델 (내 PC에서 실행)"
+                    } else {
+                        "🖥 Local model (runs on this PC)"
+                    });
+                    let (tone, text) = line.chip(is_ko);
+                    crate::ui_kit::chip(ui, text, tone);
+                });
+                if blocked {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.small(line.detail(is_ko));
+                        if line.can_install()
+                            && ui
+                                .button(if is_ko {
+                                    "로컬 스크립트 모델 설치…"
+                                } else {
+                                    "Install the local script model…"
+                                })
+                                .clicked()
+                        {
+                            hub.ask_install(Feature::Script);
+                        }
+                    });
+                }
+            }
             None => {
                 ui.small(if is_ko {
                     "AI 연결 없음: 규칙 템플릿 스크립트를 만듭니다."
@@ -737,7 +794,8 @@ impl LargeAiAgent {
         });
 
         // Multiline Prompt Input Box
-        ui.add(
+        ui.add_enabled(
+            !blocked,
             egui::TextEdit::multiline(&mut self.prompt_input)
                 .desired_rows(3)
                 .desired_width(f32::INFINITY)
@@ -751,11 +809,18 @@ impl LargeAiAgent {
                     .strong()
                     .color(egui::Color32::from_rgb(56, 189, 248)),
             );
-            if ui.add_enabled(!self.is_busy(), button).clicked() {
+            if ui.add_enabled(controls.generate, button).clicked() {
                 generate = true;
             }
             if self.is_busy() {
                 ui.spinner();
+            }
+            if self.is_preparing() {
+                ui.small(if is_ko {
+                    "로컬 스크립트 모델 준비 중…"
+                } else {
+                    "Getting the local script model ready…"
+                });
             }
             if script_conn.is_some() {
                 ui.toggle_value(
@@ -787,8 +852,7 @@ impl LargeAiAgent {
         if let Some(msg) = &self.status_message {
             ui.small(msg);
         }
-        if self.can_retry
-            && !self.is_busy()
+        if controls.retry
             && ui
                 .small_button(if is_ko { "다시 시도" } else { "Try again" })
                 .clicked()
@@ -1794,6 +1858,47 @@ mod tests {
             local,
             preparing: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    #[test]
+    fn without_a_usable_local_model_nothing_can_be_asked() {
+        use crate::ai_runtime::LocalModel;
+        use crate::llm::installer::FeatureStatus;
+        let line = |model| LocalModelLine {
+            model,
+            name: None,
+            size: 1,
+        };
+        let all = PromptControls {
+            input: true,
+            generate: true,
+            retry: true,
+        };
+        let none = PromptControls {
+            input: false,
+            generate: false,
+            retry: false,
+        };
+        for model in [
+            LocalModel::Status(FeatureStatus::NotInstalled),
+            LocalModel::Status(FeatureStatus::Damaged("m".into())),
+            LocalModel::Installing,
+            LocalModel::Unavailable,
+        ] {
+            let l = line(model);
+            assert_eq!(prompt_controls(Some(&l), false, true), none, "{:?}", l);
+        }
+        let ready = line(LocalModel::Status(FeatureStatus::Installed));
+        assert_eq!(prompt_controls(Some(&ready), false, true), all);
+        // Connections and the rule template need no local model.
+        assert_eq!(prompt_controls(None, false, true), all);
+        // While a request runs, only typing.
+        let running = prompt_controls(Some(&ready), true, true);
+        assert_eq!(
+            (running.input, running.generate, running.retry),
+            (true, false, false)
+        );
+        assert!(!prompt_controls(None, false, false).retry);
     }
 
     #[test]

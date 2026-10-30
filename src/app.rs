@@ -3274,6 +3274,7 @@ impl AiCommanderApp {
                             ai_executed = self.large_ai.render_panel(
                                 ui,
                                 &mut self.config.ai,
+                                &mut self.needle3.runtime,
                                 &active_dir_0,
                                 &target_dir_0,
                                 &selected_paths,
@@ -3293,6 +3294,7 @@ impl AiCommanderApp {
                             ai_executed = self.large_ai.render_panel(
                                 ui,
                                 &mut self.config.ai,
+                                &mut self.needle3.runtime,
                                 &active_dir_0,
                                 &target_dir_0,
                                 &selected_paths,
@@ -3313,6 +3315,7 @@ impl AiCommanderApp {
                             ai_executed = self.large_ai.render_panel(
                                 ui,
                                 &mut self.config.ai,
+                                &mut self.needle3.runtime,
                                 &active_dir_0,
                                 &target_dir_0,
                                 &selected_paths,
