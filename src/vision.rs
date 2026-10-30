@@ -9,10 +9,11 @@ use crate::ai_connection::{
     AiEndpoint, AiError, AiFeature, ChatRequest, ConnectionHealth, ConnectionTarget,
     OpenAiCompatClient,
 };
-use crate::ai_runtime::{LocalModel, LocalModelLine};
+use crate::ai_runtime::{LocalModel, LocalModelLine, ModelInstallerHub};
 use crate::config::{AiConfig, FeatureRoute};
 use crate::llm::installer::FeatureStatus;
 use crate::llm::launch::Role;
+use crate::llm::manifest::Feature;
 use crate::llm::store::Layout;
 use crate::llm::supervisor::{self, RuntimeError};
 use std::io::Cursor;
@@ -339,6 +340,22 @@ pub fn route_for(
             Ok(Route::External(target))
         }
     }
+}
+
+/// [`route_for`] with the app's install record and data folder, now.
+pub fn route_now(
+    cfg: &AiConfig,
+    hub: &mut ModelInstallerHub,
+    health: &ConnectionHealth,
+) -> Result<Route, Blocked> {
+    let layout = hub.layout.clone();
+    route_for(
+        cfg,
+        || hub.local_model_line(Feature::Vision),
+        layout.as_ref(),
+        health,
+        Instant::now(),
+    )
 }
 
 /// The connection and host an external run sends to, checked against the current

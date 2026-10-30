@@ -1,8 +1,13 @@
+use crate::ai_connection::ConnectionHealth;
+use crate::ai_runtime::ModelInstallerHub;
+use crate::config::AiConfig;
 use crate::fs_engine::{
     format_bytes, inspect_zip_archive, FileCategory, FileEntry, ZipEntryInfo,
 };
 use crate::i18n::I18n;
 use crate::image_editor::{render_preview_image_overlay, ImageQuickEditState};
+use crate::llm::manifest::Feature;
+use crate::vision::{self, Blocked, Limits, Route, Task};
 use eframe::egui;
 use image::GenericImageView;
 use std::fs;
@@ -74,6 +79,142 @@ pub struct QuickLookPreview {
     pub text_search_query: String,
     pub status_banner: Option<String>,
     pub pending_cursor_delta: isize,
+    pub describe: ImageDescription,
+}
+
+/// "이미지 설명" in Quick Look: one image at a time, asked only when the user clicks.
+/// The answer is shown and nothing else is done with it.
+#[derive(Default)]
+pub struct ImageDescription {
+    running: Option<(PathBuf, vision::Running)>,
+    answer: Option<(PathBuf, Result<String, String>)>,
+    install_hint: bool,
+    /// Why the image cannot be described now (this frame).
+    blocked: Option<Blocked>,
+    ask: DescribeAsk,
+}
+
+/// What the description bar asked for this frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum DescribeAsk {
+    #[default]
+    Nothing,
+    Start,
+    Install,
+}
+
+impl ImageDescription {
+    /// Drops what belongs to another file. A request still running for it is
+    /// cancelled and its answer is never shown.
+    pub fn keep_only(&mut self, path: Option<&Path>) {
+        let other = |p: &PathBuf| Some(p.as_path()) != path;
+        if self.running.as_ref().is_some_and(|(p, _)| other(p)) {
+            if let Some((_, job)) = self.running.take() {
+                job.cancel();
+            }
+        }
+        if self.answer.as_ref().is_some_and(|(p, _)| other(p)) {
+            self.answer = None;
+            self.install_hint = false;
+        }
+    }
+
+    /// Collects a finished request, and stops one whose consent was withdrawn.
+    fn poll(&mut self, cfg: &AiConfig) {
+        let Some((path, job)) = &self.running else {
+            return;
+        };
+        job.check_consent(cfg);
+        let Some(out) = job.take() else {
+            return;
+        };
+        let path = path.clone();
+        self.running = None;
+        self.install_hint = out.install_hint;
+        let answer = out.answers.into_iter().next().map(|(_, r)| r);
+        self.answer = answer.or(out.note.map(Err)).map(|r| (path, r));
+    }
+
+    fn start(
+        &mut self,
+        ctx: &egui::Context,
+        path: PathBuf,
+        route: Route,
+        health: &ConnectionHealth,
+        is_ko: bool,
+    ) {
+        let ctx = ctx.clone();
+        let job = vision::Running::start(
+            Task::Describe,
+            vec![path.clone()],
+            route,
+            health.clone(),
+            is_ko,
+            Limits::default(),
+            move || ctx.request_repaint(),
+        );
+        self.install_hint = false;
+        match job {
+            Ok(job) => {
+                self.answer = None;
+                self.running = Some((path, job));
+            }
+            Err(e) => self.answer = Some((path, Err(e))),
+        }
+    }
+
+    /// The bar above the image: the button (or why it is off), progress, the answer.
+    fn render(&mut self, ui: &mut egui::Ui, is_ko: bool) {
+        let tr = |ko: &'static str, en: &'static str| if is_ko { ko } else { en };
+        ui.horizontal_wrapped(|ui| {
+            if let Some((_, job)) = &self.running {
+                ui.spinner();
+                ui.label(if job.preparing() {
+                    tr(
+                        "로컬 이미지 이해 모델을 준비하는 중…",
+                        "Preparing the local image model…",
+                    )
+                } else {
+                    tr("이미지를 읽는 중…", "Reading the image…")
+                });
+                if ui.small_button(tr("취소", "Cancel")).clicked() {
+                    job.cancel();
+                    self.running = None;
+                }
+                return;
+            }
+            let label = if self.answer.is_some() {
+                tr("🔁 다시 설명 받기", "🔁 Describe again")
+            } else {
+                tr("🖼 이미지 설명", "🖼 Describe image")
+            };
+            let button = egui::Button::new(label).small();
+            let resp = ui.add_enabled(self.blocked.is_none(), button);
+            if resp.clicked() {
+                self.ask = DescribeAsk::Start;
+            }
+            if let Some(why) = &self.blocked {
+                ui.small(why.message(is_ko));
+            }
+            let install = self.blocked.as_ref().is_some_and(Blocked::wants_install);
+            if (install || self.install_hint)
+                && ui
+                    .small_button(tr("이미지 이해 설치…", "Install image understanding…"))
+                    .clicked()
+            {
+                self.ask = DescribeAsk::Install;
+            }
+        });
+        match self.answer.as_ref().map(|(_, a)| a) {
+            Some(Ok(text)) => {
+                ui.add(egui::Label::new(text.as_str()).selectable(true));
+            }
+            Some(Err(e)) => {
+                ui.colored_label(egui::Color32::from_rgb(248, 113, 113), format!("❌ {}", e));
+            }
+            None => {}
+        }
+    }
 }
 
 impl Default for QuickLookPreview {
@@ -92,6 +233,7 @@ impl Default for QuickLookPreview {
             text_search_query: String::new(),
             status_banner: None,
             pending_cursor_delta: 0,
+            describe: ImageDescription::default(),
         }
     }
 }
@@ -241,10 +383,25 @@ impl QuickLookPreview {
     /// Renders the Quick Look Preview in a separate native OS window (Viewport).
     /// Returns `true` if a file on disk was modified (e.g., via Quick Image Edit or inline text save)
     /// so the explorer panes can refresh.
-    pub fn render_window(&mut self, ctx: &egui::Context, i18n: &I18n, is_ko: bool) -> bool {
+    /// Draws Quick Look; `ai`, `hub` and `health` are for describing an image.
+    pub fn render_window(
+        &mut self,
+        ctx: &egui::Context,
+        i18n: &I18n,
+        is_ko: bool,
+        ai: &AiConfig,
+        hub: &mut ModelInstallerHub,
+        health: &ConnectionHealth,
+    ) -> bool {
         if !self.open {
+            self.describe.keep_only(None);
             return false;
         }
+        self.describe.keep_only(self.current_path.as_deref());
+        self.describe.poll(ai);
+        let image = self.current_path.clone().filter(|p| vision::is_image(p));
+        let route = image.as_ref().map(|_| vision::route_now(ai, hub, health));
+        self.describe.blocked = route.as_ref().and_then(|r| r.as_ref().err().cloned());
 
         let mut disk_modified = false;
         let mut win_open = self.open;
@@ -311,9 +468,19 @@ impl QuickLookPreview {
             }
         });
 
+        match std::mem::take(&mut self.describe.ask) {
+            DescribeAsk::Start => {
+                if let (Some(path), Some(Ok(route))) = (image, route) {
+                    self.describe.start(ctx, path, route, health, is_ko);
+                }
+            }
+            DescribeAsk::Install => hub.ask_install(Feature::Vision),
+            DescribeAsk::Nothing => {}
+        }
         self.open = win_open;
         if !self.open {
             self.media_playing = false;
+            self.describe.keep_only(None);
         }
         disk_modified
     }
@@ -450,6 +617,9 @@ impl QuickLookPreview {
             } => {
                 let w = *width;
                 let h = *height;
+                if vision::is_image(&entry.path) {
+                    self.describe.render(ui, is_ko);
+                }
 
                 // Full-bleed Image Canvas occupying 100% of remaining preview window area
                 egui::Frame::canvas(ui.style())
@@ -1047,5 +1217,77 @@ fn load_hex_preview(path: &Path) -> PreviewContent {
     PreviewContent::BinaryHex {
         hex_dump: out,
         head_bytes: n,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai_connection::AiFeature;
+    use crate::config::{AppConfig, ConnectionPreset, FeatureRoute};
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    /// A connection on this computer that reads images (nothing listens there).
+    fn route() -> (AiConfig, Route) {
+        let mut cfg = AppConfig::default().ai;
+        let id = cfg.add_connection(ConnectionPreset::LlamaServer);
+        let conn = cfg.connection_mut(&id).unwrap();
+        conn.base_url = "http://127.0.0.1:9/v1".into();
+        conn.caps.vision = true;
+        cfg.set_route(AiFeature::Vision, FeatureRoute::External(id));
+        let health = ConnectionHealth::default();
+        let mut hub = ModelInstallerHub::new(None);
+        let route = vision::route_now(&cfg, &mut hub, &health).unwrap();
+        (cfg, route)
+    }
+
+    fn started(path: &str) -> (ImageDescription, AiConfig) {
+        let (cfg, route) = route();
+        let mut d = ImageDescription::default();
+        let ctx = egui::Context::default();
+        let health = ConnectionHealth::default();
+        d.start(&ctx, PathBuf::from(path), route, &health, true);
+        assert!(d.running.is_some());
+        (d, cfg)
+    }
+
+    #[test]
+    fn the_answer_for_another_file_is_dropped() {
+        let mut d = ImageDescription {
+            answer: Some((PathBuf::from("/p/a.png"), Ok("A cat.".into()))),
+            install_hint: true,
+            ..Default::default()
+        };
+        d.keep_only(Some(Path::new("/p/a.png")));
+        assert!(d.answer.is_some());
+        d.keep_only(Some(Path::new("/p/b.png")));
+        assert_eq!(d.answer, None);
+        assert!(!d.install_hint);
+    }
+
+    #[test]
+    fn moving_to_another_file_cancels_the_request() {
+        let (mut d, _) = started("/missing/a.png");
+        let progress = d.running.as_ref().unwrap().1.progress.clone();
+        d.keep_only(Some(Path::new("/missing/a.png")));
+        assert!(d.running.is_some());
+        d.keep_only(None);
+        assert!(d.running.is_none());
+        assert!(progress.cancel.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_finished_request_shows_its_answer_for_that_file() {
+        let (mut d, cfg) = started("/missing/a.png");
+        let until = Instant::now() + Duration::from_secs(10);
+        while d.running.is_some() {
+            assert!(Instant::now() < until, "the request did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+            d.poll(&cfg);
+        }
+        let (path, answer) = d.answer.clone().unwrap();
+        assert_eq!(path, PathBuf::from("/missing/a.png"));
+        assert!(answer.unwrap_err().starts_with("이미지를 열 수 없습니다"));
     }
 }
