@@ -1958,14 +1958,19 @@ impl<'a> Ctx<'a> {
         if kind == ChangeKind::Move && self.is_root(&from) {
             return self.problem(line, Reason::WorkingFolder);
         }
+        // A relative link keeps pointing where it says from its new place.
+        if holds_a_link(&from) {
+            return self.problem(line, Reason::Link);
+        }
         let Some(mut to) = self.checked(line, to_raw, true) else {
             return;
         };
+        // `mkdir -p b/c` makes `b` too.
         let made_here = self
             .plan
             .changes
             .iter()
-            .any(|c| c.kind == ChangeKind::CreateDir && c.to == to);
+            .any(|c| c.kind == ChangeKind::CreateDir && c.to.starts_with(&to));
         if to.is_dir() || made_here {
             if let Some(name) = from.file_name() {
                 to = to.join(name);
@@ -2211,6 +2216,31 @@ pub(crate) fn within(p: &Path, root: &Path) -> bool {
     let a: Vec<String> = p.components().map(|c| comp(&c)).collect();
     let b: Vec<String> = root.components().map(|c| comp(&c)).collect();
     a.len() >= b.len() && a[..b.len()] == b[..]
+}
+
+/// The most entries [`holds_a_link`] looks at before it gives up and says yes.
+const LINK_SCAN_LIMIT: usize = 100_000;
+
+/// `p` is a link, or a folder with a link somewhere inside (or too big to tell).
+fn holds_a_link(p: &Path) -> bool {
+    let mut left = LINK_SCAN_LIMIT;
+    let mut todo = vec![p.to_path_buf()];
+    while let Some(p) = todo.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || left == 0 {
+            return true;
+        }
+        left -= 1;
+        if meta.is_dir() {
+            match std::fs::read_dir(&p) {
+                Ok(entries) => todo.extend(entries.flatten().map(|e| e.path())),
+                Err(_) => return true,
+            }
+        }
+    }
+    false
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -2691,6 +2721,34 @@ mod tests {
             reasons(&ps("New-Item -ItemType Junction -Path 'x'", &root)),
             vec![Reason::Link]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_not_moved_or_copied() {
+        let (_t, root) = folder();
+        // Inside where it is; outside once it moves up a level.
+        std::os::unix::fs::symlink("../a.txt", root.join("docs/up")).unwrap();
+        for script in [
+            "mv docs/up up",
+            "cp docs/up x",
+            "mv docs keep",
+            "cp -r docs keep",
+        ] {
+            assert_eq!(reasons(&sh(script, &root)), vec![Reason::Link], "{script}");
+        }
+        let p = ps("Move-Item -LiteralPath 'docs' -Destination 'keep'", &root);
+        assert_eq!(reasons(&p), vec![Reason::Link]);
+        assert!(sh("mv a.txt b.txt", &root).can_run());
+    }
+
+    #[test]
+    fn a_move_into_a_folder_made_with_its_parents_lands_inside_it() {
+        let (_t, root) = folder();
+        let p = sh("mkdir -p b/c\nmv a.txt b", &root);
+        assert_eq!(p.changes[1].to, root.join("b/a.txt"));
+        let p = sh("mkdir -p b/c\nmv a.txt b/c/d", &root);
+        assert_eq!(p.changes[1].to, root.join("b/c/d"));
     }
 
     #[test]
