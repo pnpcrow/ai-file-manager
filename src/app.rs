@@ -3362,7 +3362,14 @@ impl AiCommanderApp {
         });
 
         // macOS Finder-Style Quick Look Preview in a separate native OS Window (toggled via Space)
-        if self.preview.render_window(ctx, &i18n, is_ko) {
+        if self.preview.render_window(
+            ctx,
+            &i18n,
+            is_ko,
+            &self.config.ai,
+            &mut self.needle3.runtime,
+            &self.needle3.health,
+        ) {
             self.window_mgr.refresh_all_windows(show_hidden);
         }
         if self.preview.pending_cursor_delta != 0 {

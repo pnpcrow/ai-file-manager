@@ -780,12 +780,13 @@ fn spawn_worker(shared: &Arc<Shared>, rx: mpsc::Receiver<Cmd>) -> std::io::Resul
         .spawn(move || worker.run())
 }
 
-/// How a role's requests turn the model's thinking off. LFM3 (scripts) thinks by
-/// default; its chat template reads `enable_thinking`, and llama-server passes a
-/// request's `chat_template_kwargs` to the template (server-common.cpp, d05706b).
+/// How a role's requests turn the model's thinking off. LFM3 (scripts) and LFM3-VL
+/// (images) think by default; their chat templates read `enable_thinking`, and
+/// llama-server passes a request's `chat_template_kwargs` to the template
+/// (server-common.cpp, d05706b).
 fn thinking_off(role: Role) -> ThinkingOff {
     match role {
-        Role::Script => ThinkingOff::ChatTemplateKwargs,
+        Role::Script | Role::Vision => ThinkingOff::ChatTemplateKwargs,
         _ => ThinkingOff::None,
     }
 }
@@ -1972,7 +1973,7 @@ pub fn shutdown_all() {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn only_the_script_model_is_asked_not_to_think() {
+    fn the_script_and_image_models_are_asked_not_to_think() {
         let cfg = SupervisorConfig::new(crate::llm::store::Layout::new("/x".into()));
         let of = |role| {
             target(
@@ -1983,13 +1984,15 @@ mod tests {
                 &cfg,
             )
         };
-        assert_eq!(
-            of(Role::Script).thinking_off,
-            ThinkingOff::ChatTemplateKwargs
-        );
-        for role in [Role::Classify, Role::Vision] {
-            assert_eq!(of(role).thinking_off, ThinkingOff::None, "{:?}", role);
+        for role in [Role::Script, Role::Vision] {
+            assert_eq!(
+                of(role).thinking_off,
+                ThinkingOff::ChatTemplateKwargs,
+                "{:?}",
+                role
+            );
         }
+        assert_eq!(of(Role::Classify).thinking_off, ThinkingOff::None);
     }
 
     #[test]

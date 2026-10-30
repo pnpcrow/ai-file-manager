@@ -16,7 +16,8 @@
 //! to another AI (plan 3.7.5).
 
 use crate::ai_connection::{
-    AiEndpoint, AiError, AiFeature, ConnectionHealth, ConnectionTarget, OpenAiCompatClient,
+    AiEndpoint, AiError, AiFeature, ConnectionHealth, ConnectionTarget, Halt, OpenAiCompatClient,
+    SendGuard,
 };
 use crate::ai_runtime::{BuiltInOrganizeTemplate, LocalModel, ModelInstallerHub};
 use crate::config::{AiConfig, FeatureRoute};
@@ -629,6 +630,16 @@ pub struct Progress {
     pub consent_revoked: AtomicBool,
 }
 
+impl Progress {
+    /// What every external request of the run is checked against before it is sent.
+    pub fn guard(&self) -> SendGuard<'_> {
+        SendGuard {
+            cancel: &self.cancel,
+            consent_revoked: &self.consent_revoked,
+        }
+    }
+}
+
 /// The connection and host an external run sends to, checked against the current
 /// settings before each batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -705,9 +716,23 @@ fn batches(
             return;
         }
         let start = b * BATCH_SIZE;
-        // Checked before every batch: a consent revoked mid-run sends nothing more.
-        if failed.is_none() && progress.consent_revoked.load(Ordering::SeqCst) {
-            out.consent_revoked = true;
+        if failed.is_none() && !out.consent_revoked {
+            // An external `ask` sends through `ConnectionHealth::run_guarded`: a consent
+            // revoked mid-run sends nothing more, not even a retry or the chat fallback.
+            match ask(chunk) {
+                Ok((verdicts, source)) => {
+                    for (i, v) in verdicts.iter().enumerate().take(chunk.len()) {
+                        out.guesses[start + i] =
+                            decide(&job.rules[start + i], v, source, job.threshold, is_ko);
+                    }
+                }
+                Err(AiError::Stopped(Halt::ConsentRevoked)) => out.consent_revoked = true,
+                Err(AiError::Stopped(Halt::Cancelled)) => {
+                    out.cancelled = true;
+                    return;
+                }
+                Err(e) => failed = Some(e),
+            }
         }
         if out.consent_revoked {
             for i in start..start + chunk.len() {
@@ -720,16 +745,6 @@ fn batches(
                     },
                     ..rule.clone()
                 };
-            }
-        } else if failed.is_none() {
-            match ask(chunk) {
-                Ok((verdicts, source)) => {
-                    for (i, v) in verdicts.iter().enumerate().take(chunk.len()) {
-                        out.guesses[start + i] =
-                            decide(&job.rules[start + i], v, source, job.threshold, is_ko);
-                    }
-                }
-                Err(e) => failed = Some(e),
             }
         }
         if failed.is_some() {
@@ -843,10 +858,11 @@ fn run_external(
     let chat_ok = target.caps.chat;
     let client = OpenAiCompatClient::new(target);
     let mut unsupported = false;
+    let guard = progress.guard();
     batches(job, progress, out, true, |b| {
         if use_d1 {
             let req = systemone_request(b, folders, &job.hints);
-            match health.run(&id, || client.decide(&req), sleep) {
+            match health.run_guarded(&id, &guard, || client.decide(&req), sleep) {
                 Ok(a) => return Ok((read_systemone(&a, b.len(), folders), Source::D1External)),
                 // No decision API after all: the same connection's chat (brief PR 8).
                 Err(AiError::Unsupported { .. }) if chat_ok => {
@@ -857,7 +873,7 @@ fn run_external(
             }
         }
         let req = chat_request(b, folders);
-        let text = health.run(&id, || client.chat(&req), sleep)?;
+        let text = health.run_guarded(&id, &guard, || client.chat(&req), sleep)?;
         Ok((read_chat(&text, b.len(), folders), Source::ExternalChat))
     });
     if unsupported {

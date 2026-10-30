@@ -9,11 +9,13 @@ use crate::fs_engine::{
     compute_checksums, copy_path_recursive, format_bytes, move_path, FileCategory, FileEntry,
 };
 use crate::i18n::I18n;
+use crate::llm::manifest::Feature;
 use crate::ui_kit::{chip, Tone};
+use crate::vision::{self, Blocked, Limits, Task};
 use chrono::{DateTime, Local};
 use eframe::egui;
 use regex::Regex;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -74,6 +76,14 @@ struct OrganizeJob {
     consent: Option<classify::ConsentScope>,
 }
 
+/// What the image naming bar asked for this frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImageNamesAsk {
+    Nothing,
+    Start,
+    Install,
+}
+
 /// The files of a fresh template plan, waiting for `render_window` (it has the AI
 /// settings) to start their classification.
 struct PendingClassify {
@@ -95,6 +105,8 @@ pub enum SmartRenameMode {
     KebabCase,
     TitleCase,
     SequentialNumbered,
+    /// A name suggested by the image model from what each image shows.
+    ImageContent,
 }
 
 impl SmartRenameMode {
@@ -116,6 +128,8 @@ impl SmartRenameMode {
             (Self::TitleCase, false) => "🔤 Title Case",
             (Self::SequentialNumbered, true) => "🔢 일련번호 정렬 (prefix_001, 002...)",
             (Self::SequentialNumbered, false) => "🔢 Sequential Numbered (prefix_001...)",
+            (Self::ImageContent, true) => "🖼 이미지 내용으로 이름 추천 (AI)",
+            (Self::ImageContent, false) => "🖼 Name from image content (AI)",
         }
     }
 }
@@ -129,6 +143,8 @@ pub struct RenameProposal {
     pub confidence: f32,
     pub reason: String,
     pub selected: bool,
+    /// Skipped at apply time when the target exists then (names from an AI).
+    pub never_overwrite: bool,
 }
 
 // ============================================================================
@@ -200,6 +216,15 @@ pub struct Needle3Engine {
     pub rename_custom_replace: String,
     pub rename_proposals: Vec<RenameProposal>,
     pub rename_undo_stack: Vec<Vec<(PathBuf, PathBuf)>>,
+    /// Names the image model suggested, per image (or why it gave none).
+    image_names: HashMap<PathBuf, Result<String, String>>,
+    image_names_job: Option<vision::Running>,
+    /// One line about the last image naming run (stopped, cancelled, …).
+    pub image_names_note: Option<String>,
+    image_names_install_hint: bool,
+    /// Why images cannot be named now (this frame).
+    image_names_blocked: Option<Blocked>,
+    image_names_ask: ImageNamesAsk,
     // Conflict state
     pub active_conflict_template_idx: usize,
     pub pending_conflicts: Vec<ConflictItemAnalysis>,
@@ -229,6 +254,12 @@ impl Default for Needle3Engine {
             rename_custom_replace: String::new(),
             rename_proposals: Vec::new(),
             rename_undo_stack: Vec::new(),
+            image_names: HashMap::new(),
+            image_names_job: None,
+            image_names_note: None,
+            image_names_install_hint: false,
+            image_names_blocked: None,
+            image_names_ask: ImageNamesAsk::Nothing,
             active_conflict_template_idx: 0,
             pending_conflicts: Vec::new(),
             status_message: None,
@@ -520,6 +551,11 @@ impl Needle3Engine {
     // Feature 2: Smart Batch Rename
     // ------------------------------------------------------------------------
     pub fn generate_rename_plan(&mut self, entries: &[FileEntry], is_ko: bool) {
+        if self.rename_mode == SmartRenameMode::ImageContent {
+            self.rename_proposals =
+                image_name_plan(entries, &self.image_names, &self.rename_proposals, is_ko);
+            return;
+        }
         self.rename_proposals.clear();
         let mut used_names = HashSet::new();
 
@@ -569,8 +605,171 @@ impl Needle3Engine {
                 confidence: conf,
                 reason,
                 selected: changed,
+                never_overwrite: false,
             });
         }
+    }
+
+    /// Keeps the image model's names (or why it gave none) for the next plans.
+    pub fn add_image_names(&mut self, answers: Vec<(PathBuf, Result<String, String>)>) {
+        self.image_names.extend(answers);
+    }
+
+    /// The image naming is running.
+    pub fn naming_images(&self) -> bool {
+        self.image_names_job.is_some()
+    }
+
+    /// Stops the image naming; names already given are kept.
+    pub fn cancel_image_names(&mut self) {
+        if let Some(job) = self.image_names_job.take() {
+            job.cancel();
+        }
+    }
+
+    /// The images of `entries` to ask about: those without a name yet, or all of
+    /// them when every one has one ("모두 다시 받기").
+    fn images_to_name(&self, entries: &[FileEntry]) -> Vec<PathBuf> {
+        let images: Vec<PathBuf> = entries
+            .iter()
+            .filter(|e| !e.is_dir && vision::is_image(&e.path))
+            .map(|e| e.path.clone())
+            .collect();
+        let missing: Vec<PathBuf> = images
+            .iter()
+            .filter(|p| !matches!(self.image_names.get(*p), Some(Ok(_))))
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            images
+        } else {
+            missing
+        }
+    }
+
+    /// Sees the image naming through a frame: stops it when its consent was
+    /// withdrawn, takes its result, and starts or installs what the bar asked.
+    fn drive_image_names(
+        &mut self,
+        ctx: &egui::Context,
+        entries: &[FileEntry],
+        ai_cfg: &AiConfig,
+        is_ko: bool,
+    ) {
+        if let Some(job) = &self.image_names_job {
+            job.check_consent(ai_cfg);
+            if let Some(out) = job.take() {
+                self.image_names_job = None;
+                self.add_image_names(out.answers);
+                self.image_names_note = out.note;
+                self.image_names_install_hint = out.install_hint;
+                if self.rename_mode == SmartRenameMode::ImageContent {
+                    self.generate_rename_plan(entries, is_ko);
+                }
+            }
+        }
+        let shown = self.open_modal
+            && self.active_tab == 1
+            && self.rename_mode == SmartRenameMode::ImageContent;
+        let route = shown.then(|| vision::route_now(ai_cfg, &mut self.runtime, &self.health));
+        self.image_names_blocked = route.as_ref().and_then(|r| r.as_ref().err().cloned());
+        match std::mem::replace(&mut self.image_names_ask, ImageNamesAsk::Nothing) {
+            ImageNamesAsk::Start => {
+                let paths = self.images_to_name(entries);
+                if let (Some(Ok(route)), false) = (route, paths.is_empty()) {
+                    let ctx = ctx.clone();
+                    match vision::Running::start(
+                        Task::Name,
+                        paths,
+                        route,
+                        self.health.clone(),
+                        is_ko,
+                        Limits::default(),
+                        move || ctx.request_repaint(),
+                    ) {
+                        Ok(job) => {
+                            self.image_names_job = Some(job);
+                            self.image_names_note = None;
+                            self.image_names_install_hint = false;
+                        }
+                        Err(e) => self.image_names_note = Some(e),
+                    }
+                }
+            }
+            ImageNamesAsk::Install => self.runtime.ask_install(Feature::Vision),
+            ImageNamesAsk::Nothing => {}
+        }
+    }
+
+    /// The bar of the image content mode: ask, progress, why it is off, install.
+    fn render_image_names_bar(&mut self, ui: &mut egui::Ui, entries: &[FileEntry], is_ko: bool) {
+        let tr = |ko: &'static str, en: &'static str| if is_ko { ko } else { en };
+        ui.horizontal_wrapped(|ui| {
+            if let Some(job) = &self.image_names_job {
+                ui.spinner();
+                if job.preparing() {
+                    ui.label(tr(
+                        "로컬 이미지 이해 모델을 준비하는 중…",
+                        "Preparing the local image model…",
+                    ));
+                } else {
+                    ui.label(format!(
+                        "{} {} / {}",
+                        tr("이미지 이름 추천 중", "Naming images"),
+                        job.done(),
+                        job.total
+                    ));
+                }
+                if ui.small_button(tr("취소", "Cancel")).clicked() {
+                    self.cancel_image_names();
+                }
+                return;
+            }
+            let todo = self.images_to_name(entries);
+            let all_named = todo
+                .iter()
+                .all(|p| matches!(self.image_names.get(p), Some(Ok(_))));
+            let failed = todo
+                .iter()
+                .any(|p| matches!(self.image_names.get(p), Some(Err(_))));
+            let label = if all_named && !todo.is_empty() {
+                tr("🔁 모두 다시 받기", "🔁 Ask again for all")
+            } else if failed {
+                tr("🔁 실패한 이미지 다시 시도", "🔁 Retry the failed images")
+            } else {
+                tr("🖼 AI 이름 추천 받기", "🖼 Get AI name suggestions")
+            };
+            let enabled = self.image_names_blocked.is_none() && !todo.is_empty();
+            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                self.image_names_ask = ImageNamesAsk::Start;
+            }
+            if let Some(why) = &self.image_names_blocked {
+                ui.small(why.message(is_ko));
+            } else if todo.is_empty() {
+                ui.small(tr(
+                    "이 폴더에 이미지가 없습니다.",
+                    "No images in this folder.",
+                ));
+            }
+            let install = self
+                .image_names_blocked
+                .as_ref()
+                .is_some_and(Blocked::wants_install);
+            if (install || self.image_names_install_hint)
+                && ui
+                    .small_button(tr("이미지 이해 설치…", "Install image understanding…"))
+                    .clicked()
+            {
+                self.image_names_ask = ImageNamesAsk::Install;
+            }
+        });
+        if let Some(note) = &self.image_names_note {
+            ui.colored_label(egui::Color32::from_rgb(251, 191, 36), note);
+        }
+        ui.small(tr(
+            "AI가 지은 이름은 체크한 것만 바뀝니다. 이 모드에서는 접두어·찾기·바꾸기를 쓰지 않습니다.",
+            "Only the AI names you tick are applied. Prefix, find and replace are not used in this mode.",
+        ));
     }
 
     pub fn execute_rename_plan(&mut self, is_ko: bool) -> usize {
@@ -579,6 +778,9 @@ impl Needle3Engine {
 
         for prop in &self.rename_proposals {
             if !prop.selected || prop.original_path == prop.proposed_path {
+                continue;
+            }
+            if prop.never_overwrite && prop.proposed_path.exists() {
                 continue;
             }
             if move_path(&prop.original_path, &prop.proposed_path).is_ok() {
@@ -956,7 +1158,9 @@ impl Needle3Engine {
         if !self.open_modal {
             // Closed: a running classification is stale.
             self.cancel_organize_classify();
+            self.cancel_image_names();
         }
+        self.drive_image_names(ctx, entries, ai_cfg, is_ko);
         self.check_organize_consent(ai_cfg);
         if !self.open_modal && self.pending_conflicts.is_empty() {
             return false;
@@ -1081,7 +1285,7 @@ impl Needle3Engine {
         if open && self.organize_pending.is_some() {
             // A new plan was made this frame: start its classification next frame.
             ctx.request_repaint();
-        } else if open && self.organize_job.is_some() {
+        } else if open && (self.organize_job.is_some() || self.image_names_job.is_some()) {
             // The worker repaints when it ends; this keeps the progress moving.
             ctx.request_repaint_after(Duration::from_millis(200));
         }
@@ -1364,6 +1568,7 @@ impl Needle3Engine {
                 SmartRenameMode::KebabCase,
                 SmartRenameMode::TitleCase,
                 SmartRenameMode::SequentialNumbered,
+                SmartRenameMode::ImageContent,
             ] {
                 if ui
                     .selectable_value(&mut self.rename_mode, mode, mode.label(is_ko))
@@ -1373,6 +1578,10 @@ impl Needle3Engine {
                 }
             }
         });
+
+        if self.rename_mode == SmartRenameMode::ImageContent {
+            self.render_image_names_bar(ui, entries, is_ko);
+        }
 
         ui.horizontal_wrapped(|ui| {
             ui.label(if is_ko { "접두어:" } else { "Prefix:" });
@@ -1470,7 +1679,12 @@ impl Needle3Engine {
                             egui::Color32::from_rgb(56, 189, 248),
                             &prop.proposed_name,
                         );
-                        ui.label(format!("{:.0}%", prop.confidence * 100.0));
+                        if prop.never_overwrite {
+                            // A chat model gives no probability.
+                            ui.label("—");
+                        } else {
+                            ui.label(format!("{:.0}%", prop.confidence * 100.0));
+                        }
                         ui.small(&prop.reason);
                         ui.end_row();
                     }
@@ -1862,6 +2076,8 @@ pub fn compute_needle3_smart_name(
             .map(|w| capitalize_first(&w.to_lowercase()))
             .collect::<Vec<_>>()
             .join(" "),
+        // Named by `image_name_plan`, not here: the name stays.
+        SmartRenameMode::ImageContent => raw_stem.clone(),
         SmartRenameMode::SequentialNumbered => {
             let stem_head = base_words.first().cloned().unwrap_or_else(|| "item".to_string());
             format!("{}_{:03}", stem_head.to_lowercase(), seq_index)
@@ -2025,4 +2241,260 @@ pub fn ensure_unique_destination(dest: &Path) -> PathBuf {
         }
     }
     dest.to_path_buf()
+}
+
+/// The rename plan of [`SmartRenameMode::ImageContent`] from the names the image model
+/// gave. Every name went through [`vision::name_hint`] (no path parts, the original
+/// extension, a length limit) and is checked again with `safe_child_path`. A name
+/// taken on disk or earlier in the plan gets `_2`, `_3`, …. Nothing is ticked: the
+/// user picks, because the model can make a name up. A row ticked before keeps its
+/// tick while its proposal stays the same.
+pub fn image_name_plan(
+    entries: &[FileEntry],
+    names: &HashMap<PathBuf, Result<String, String>>,
+    previous: &[RenameProposal],
+    is_ko: bool,
+) -> Vec<RenameProposal> {
+    let tr = |ko: &str, en: &str| {
+        if is_ko {
+            ko.to_string()
+        } else {
+            en.to_string()
+        }
+    };
+    let mut taken = HashSet::new();
+    let mut plan = Vec::new();
+    for entry in entries
+        .iter()
+        .filter(|e| e.category != FileCategory::ParentDir)
+    {
+        let parent = entry.path.parent().unwrap_or_else(|| Path::new("."));
+        let mut prop = RenameProposal {
+            original_path: entry.path.clone(),
+            original_name: entry.name.clone(),
+            proposed_name: entry.name.clone(),
+            proposed_path: entry.path.clone(),
+            confidence: 0.0,
+            reason: String::new(),
+            selected: false,
+            never_overwrite: true,
+        };
+        let answer =
+            (!entry.is_dir && vision::is_image(&entry.path)).then(|| names.get(&entry.path));
+        match answer {
+            None => prop.reason = tr("이미지가 아니어서 그대로 둡니다", "Not an image; kept"),
+            Some(None) => {
+                prop.reason = tr("아직 추천을 받지 않았습니다", "No suggestion asked for yet")
+            }
+            Some(Some(Err(e))) => prop.reason = format!("❌ {}", e),
+            Some(Some(Ok(name))) if *name == entry.name => {
+                prop.reason = tr(
+                    "추천 이름이 지금 이름과 같습니다",
+                    "The suggestion is the current name",
+                )
+            }
+            Some(Some(Ok(name))) => match free_name(parent, name, &entry.path, &taken, is_ko) {
+                Ok((name, path)) => {
+                    prop.reason = tr("AI 추천 (확인 후 체크)", "AI suggestion (tick to use)");
+                    prop.proposed_name = name;
+                    prop.proposed_path = path;
+                }
+                Err(e) => prop.reason = format!("❌ {}", e),
+            },
+        }
+        taken.insert(prop.proposed_name.to_lowercase());
+        prop.selected = previous.iter().any(|p| {
+            p.selected
+                && p.original_path == prop.original_path
+                && p.proposed_path == prop.proposed_path
+        }) && prop.proposed_path != prop.original_path;
+        plan.push(prop);
+    }
+    plan
+}
+
+/// `name` in `dir`, or `stem_2.ext`, `stem_3.ext`, … when it is taken on disk (by a
+/// file other than `own`) or in `taken` (lowercase names of the plan so far).
+fn free_name(
+    dir: &Path,
+    name: &str,
+    own: &Path,
+    taken: &HashSet<String>,
+    is_ko: bool,
+) -> Result<(String, PathBuf), String> {
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    let ext = Path::new(name).extension().and_then(|e| e.to_str());
+    for n in 1..=99 {
+        let candidate = match (n, ext) {
+            (1, _) => name.to_string(),
+            (_, Some(ext)) => format!("{}_{}.{}", stem, n, ext),
+            (_, None) => format!("{}_{}", stem, n),
+        };
+        let path = vision::proposed_path(dir, &candidate)?;
+        let on_disk = path.exists() && path != own;
+        if !on_disk && !taken.contains(&candidate.to_lowercase()) {
+            return Ok((candidate, path));
+        }
+    }
+    Err(if is_ko {
+        "같은 이름의 파일이 너무 많습니다".to_string()
+    } else {
+        "Too many files with this name".to_string()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(files: &[&str]) -> (tempfile::TempDir, Vec<FileEntry>) {
+        let dir = tempfile::tempdir().unwrap();
+        for f in files {
+            fs::write(dir.path().join(f), b"x").unwrap();
+        }
+        let mut entries: Vec<FileEntry> = files
+            .iter()
+            .map(|f| FileEntry::from_path(dir.path().join(f)).unwrap())
+            .collect();
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        (dir, entries)
+    }
+
+    fn named(
+        dir: &Path,
+        pairs: &[(&str, Result<&str, &str>)],
+    ) -> HashMap<PathBuf, Result<String, String>> {
+        pairs
+            .iter()
+            .map(|(f, r)| {
+                let r = r.map(str::to_string).map_err(str::to_string);
+                (dir.join(f), r)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_images_with_a_name_get_one_and_nothing_is_ticked() {
+        let (dir, entries) = folder(&["a.JPG", "b.png", "c.png", "notes.txt"]);
+        let names = named(
+            dir.path(),
+            &[
+                ("a.JPG", Ok("Sunset_over_the_sea.JPG")),
+                ("b.png", Err("timed out")),
+            ],
+        );
+        let plan = image_name_plan(&entries, &names, &[], false);
+        let rows: Vec<(&str, &str)> = plan
+            .iter()
+            .map(|p| (p.original_name.as_str(), p.proposed_name.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("a.JPG", "Sunset_over_the_sea.JPG"),
+                ("b.png", "b.png"),
+                ("c.png", "c.png"),
+                ("notes.txt", "notes.txt"),
+            ]
+        );
+        assert!(plan.iter().all(|p| !p.selected && p.never_overwrite));
+        assert_eq!(plan[1].reason, "❌ timed out");
+        assert_eq!(plan[3].reason, "Not an image; kept");
+        let a = dunce::canonicalize(dir.path()).unwrap();
+        assert_eq!(plan[0].proposed_path, a.join("Sunset_over_the_sea.JPG"));
+    }
+
+    #[test]
+    fn a_taken_name_gets_a_number() {
+        let (dir, entries) = folder(&["a.jpg", "b.jpg", "Cat.jpg"]);
+        let names = named(
+            dir.path(),
+            &[("a.jpg", Ok("Cat.jpg")), ("b.jpg", Ok("Cat.jpg"))],
+        );
+        let plan = image_name_plan(&entries, &names, &[], true);
+        let proposed: Vec<&str> = plan.iter().map(|p| p.proposed_name.as_str()).collect();
+        assert_eq!(proposed, ["Cat.jpg", "Cat_2.jpg", "Cat_3.jpg"]);
+    }
+
+    #[test]
+    fn a_name_taken_by_a_file_outside_the_list_gets_a_number() {
+        let (dir, mut entries) = folder(&["a.jpg", "Cat.jpg"]);
+        entries.retain(|e| e.name == "a.jpg");
+        let names = named(dir.path(), &[("a.jpg", Ok("Cat.jpg"))]);
+        let plan = image_name_plan(&entries, &names, &[], true);
+        assert_eq!(plan[0].proposed_name, "Cat_2.jpg");
+    }
+
+    #[test]
+    fn a_name_that_leaves_the_folder_is_refused() {
+        let (dir, entries) = folder(&["a.jpg"]);
+        let names = named(dir.path(), &[("a.jpg", Ok("../a2.jpg"))]);
+        let plan = image_name_plan(&entries, &names, &[], true);
+        assert_eq!(plan[0].proposed_path, entries[0].path);
+        assert!(plan[0].reason.starts_with("❌"), "{}", plan[0].reason);
+    }
+
+    #[test]
+    fn a_tick_stays_while_the_proposal_stays() {
+        let (dir, entries) = folder(&["a.jpg", "b.jpg"]);
+        let names = named(
+            dir.path(),
+            &[("a.jpg", Ok("Dog.jpg")), ("b.jpg", Ok("Bus.jpg"))],
+        );
+        let mut plan = image_name_plan(&entries, &names, &[], true);
+        plan[0].selected = true;
+        plan[1].selected = true;
+        let names = named(
+            dir.path(),
+            &[("a.jpg", Ok("Dog.jpg")), ("b.jpg", Ok("Tram.jpg"))],
+        );
+        let again = image_name_plan(&entries, &names, &plan, true);
+        assert!(again[0].selected);
+        assert!(!again[1].selected);
+    }
+
+    #[test]
+    fn applying_skips_an_ai_name_taken_since_the_plan() {
+        let (dir, entries) = folder(&["a.jpg", "b.jpg"]);
+        let mut n3 = Needle3Engine {
+            rename_mode: SmartRenameMode::ImageContent,
+            ..Default::default()
+        };
+        n3.add_image_names(
+            named(
+                dir.path(),
+                &[("a.jpg", Ok("Dog.jpg")), ("b.jpg", Ok("Bus.jpg"))],
+            )
+            .into_iter()
+            .collect(),
+        );
+        n3.generate_rename_plan(&entries, true);
+        for p in &mut n3.rename_proposals {
+            p.selected = true;
+        }
+        fs::write(dir.path().join("Bus.jpg"), b"someone else's").unwrap();
+        assert_eq!(n3.execute_rename_plan(true), 1);
+        assert!(dir.path().join("Dog.jpg").exists());
+        assert!(dir.path().join("b.jpg").exists());
+        let kept = fs::read(dir.path().join("Bus.jpg")).unwrap();
+        assert_eq!(kept, b"someone else's");
+    }
+
+    #[test]
+    fn the_image_list_asks_for_the_missing_names_or_all_again() {
+        let (dir, entries) = folder(&["a.jpg", "b.jpg", "c.txt"]);
+        let mut n3 = Needle3Engine::default();
+        assert_eq!(n3.images_to_name(&entries).len(), 2);
+        n3.add_image_names(
+            named(dir.path(), &[("a.jpg", Ok("Dog.jpg")), ("b.jpg", Err("x"))])
+                .into_iter()
+                .collect(),
+        );
+        assert_eq!(n3.images_to_name(&entries), [dir.path().join("b.jpg")]);
+        n3.add_image_names(vec![(dir.path().join("b.jpg"), Ok("Bus.jpg".into()))]);
+        assert_eq!(n3.images_to_name(&entries).len(), 2);
+    }
 }

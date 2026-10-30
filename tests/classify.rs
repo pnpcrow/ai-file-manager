@@ -620,6 +620,105 @@ fn a_run_whose_consent_is_revoked_sends_nothing_more_and_says_so() {
     assert!(w.requests().is_empty());
 }
 
+/// Runs `job` on `route` while another thread revokes the consent `after` the fake
+/// server has logged its first request.
+fn run_revoking(w: &World, job: &Job, route: Route, after: Duration) -> (Outcome, Duration) {
+    let progress = Progress::default();
+    let started = Instant::now();
+    let out = std::thread::scope(|s| {
+        s.spawn(|| {
+            let until = Instant::now() + Duration::from_secs(20);
+            while w.requests().is_empty() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(after);
+            progress.consent_revoked.store(true, Ordering::SeqCst);
+        });
+        run(job, route, &ConnectionHealth::default(), &progress)
+    });
+    let took = started.elapsed();
+    assert!(out.consent_revoked && !out.cancelled);
+    assert!(out
+        .note
+        .clone()
+        .unwrap()
+        .starts_with("중단됨: 분류 동의가 철회되어"));
+    assert_eq!(progress.done.load(Ordering::SeqCst), job.files.len());
+    (out, took)
+}
+
+#[test]
+fn a_consent_revoked_during_a_429_wait_ends_the_wait_and_sends_nothing_more() {
+    let _g = serial();
+    let w = world(false);
+    let srv = external(&w, Some("busy"));
+    let (cfg, _) = external_config(&srv.base, true, true);
+    let route = route_for(
+        &cfg,
+        &LocalState::Ready,
+        &ConnectionHealth::default(),
+        Instant::now(),
+    );
+    let (out, took) = run_revoking(&w, &job(40, None), route, Duration::from_millis(100));
+    // The server asked for a 2 s wait; the revoke cut it short.
+    assert!(took < Duration::from_millis(1500), "{:?}", took);
+    rules_kept(&out, 0..40, "(동의 철회로 보내지 않음)");
+    assert_eq!(w.requests(), ["POST /v1/systemone"]);
+}
+
+#[test]
+fn a_cancel_during_a_429_wait_ends_the_run_with_nothing_more_sent() {
+    let _g = serial();
+    let w = world(false);
+    let srv = external(&w, Some("busy"));
+    let (cfg, _) = external_config(&srv.base, true, true);
+    let route = route_for(
+        &cfg,
+        &LocalState::Ready,
+        &ConnectionHealth::default(),
+        Instant::now(),
+    );
+    let progress = Progress::default();
+    let started = Instant::now();
+    let out = std::thread::scope(|s| {
+        s.spawn(|| {
+            let until = Instant::now() + Duration::from_secs(20);
+            while w.requests().is_empty() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            progress.cancel.store(true, Ordering::SeqCst);
+        });
+        run(
+            &job(40, None),
+            route,
+            &ConnectionHealth::default(),
+            &progress,
+        )
+    });
+    assert!(started.elapsed() < Duration::from_millis(1500));
+    assert!(out.cancelled && !out.consent_revoked);
+    assert_eq!(out.note, None);
+    assert_eq!(progress.done.load(Ordering::SeqCst), 0);
+    assert_eq!(w.requests(), ["POST /v1/systemone"]);
+}
+
+#[test]
+fn a_consent_revoked_before_the_chat_fallback_keeps_it_unsent() {
+    let _g = serial();
+    let w = world(false);
+    let srv = external(&w, Some("slow404:300"));
+    let (cfg, _) = external_config(&srv.base, true, true);
+    let route = route_for(
+        &cfg,
+        &LocalState::Ready,
+        &ConnectionHealth::default(),
+        Instant::now(),
+    );
+    let (out, _) = run_revoking(&w, &job(40, None), route, Duration::ZERO);
+    rules_kept(&out, 0..40, "(동의 철회로 보내지 않음)");
+    assert_eq!(w.requests(), ["POST /v1/systemone"]);
+}
+
 /// The organize window: plain files the rules put in `Misc_Files`.
 fn window_files(dir: &Path, n: usize) -> Vec<ai_file_manager::fs_engine::FileEntry> {
     (0..n)
