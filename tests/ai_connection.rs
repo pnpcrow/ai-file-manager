@@ -488,6 +488,30 @@ fn a_guarded_send_checks_consent_and_cancel_before_every_try() {
 }
 
 #[test]
+fn a_429_whose_retry_a_stop_cut_short_still_counts_as_a_failure() {
+    let (cancel, revoked) = (AtomicBool::new(false), AtomicBool::new(false));
+    let guard = SendGuard {
+        cancel: &cancel,
+        consent_revoked: &revoked,
+    };
+    let health = ConnectionHealth::default();
+    let stop_in_the_wait = || {
+        revoked.store(false, Ordering::SeqCst);
+        let out = health.run_guarded("c1", &guard, busy, |_| {
+            revoked.store(true, Ordering::SeqCst)
+        });
+        assert_eq!(out, Err(AiError::Stopped(Halt::ConsentRevoked)));
+    };
+    // The server did answer 429: like any 429 it counts toward a disconnect.
+    for _ in 0..FAILURES_TO_DISCONNECT - 1 {
+        stop_in_the_wait();
+    }
+    assert!(health.disconnected_for("c1", Instant::now()).is_none());
+    stop_in_the_wait();
+    assert!(health.disconnected_for("c1", Instant::now()).is_some());
+}
+
+#[test]
 fn a_revoke_during_a_real_429_wait_ends_it_at_once() {
     let calls = Arc::new(Mutex::new(0));
     let n = calls.clone();
