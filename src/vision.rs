@@ -63,9 +63,28 @@ pub fn thumbnail_jpeg(img: &image::DynamicImage) -> Result<Vec<u8>, String> {
     Ok(out.into_inner())
 }
 
-/// The `data:` URL of the reduced copy of the image at `path`.
+/// The image at `path` reduced to fit [`THUMB_MAX`] and turned upright by its EXIF
+/// orientation (a phone photo is often stored sideways).
+fn upright_thumbnail(path: &Path) -> image::ImageResult<image::DynamicImage> {
+    use image::ImageDecoder;
+    let mut decoder = image::ImageReader::open(path)?.into_decoder()?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let img = image::DynamicImage::from_decoder(decoder)?;
+    // Reduced first: turning the full photo would cost more than the reduction.
+    let mut small = if img.width() > THUMB_MAX || img.height() > THUMB_MAX {
+        img.thumbnail(THUMB_MAX, THUMB_MAX)
+    } else {
+        img
+    };
+    small.apply_orientation(orientation);
+    Ok(small)
+}
+
+/// The `data:` URL of the reduced, upright copy of the image at `path`.
 pub fn thumbnail_data_url(path: &Path, is_ko: bool) -> Result<String, String> {
-    let img = image::open(path).map_err(|e| {
+    let img = upright_thumbnail(path).map_err(|e| {
         if is_ko {
             format!("이미지를 열 수 없습니다: {e}")
         } else {
@@ -724,6 +743,39 @@ mod tests {
         assert!(thumbnail_data_url(&dir.path().join("missing.png"), true)
             .unwrap_err()
             .contains("이미지를 열 수 없습니다"));
+    }
+
+    #[test]
+    fn the_reduced_copy_is_turned_upright_by_the_exif_orientation() {
+        use image::ImageEncoder;
+        // A TIFF block with one entry: Orientation (0x0112) = 6, "turn 90° clockwise".
+        let exif = [
+            b"II*\0".as_slice(),
+            &[8, 0, 0, 0, 1, 0],
+            &[0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0],
+            &[0, 0, 0, 0],
+        ]
+        .concat();
+        let dir = tempfile::tempdir().unwrap();
+        for (name, wide) in [("plain.jpg", false), ("sideways.jpg", true)] {
+            let mut bytes = Vec::new();
+            let mut enc = image::codecs::jpeg::JpegEncoder::new(&mut bytes);
+            if wide {
+                enc.set_exif_metadata(exif.clone()).unwrap();
+            }
+            let img = image::RgbImage::new(1600, 800);
+            enc.write_image(&img, 1600, 800, image::ExtendedColorType::Rgb8)
+                .unwrap();
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let back = upright_thumbnail(&path).unwrap();
+            let size = if wide {
+                (THUMB_MAX / 2, THUMB_MAX)
+            } else {
+                (THUMB_MAX, THUMB_MAX / 2)
+            };
+            assert_eq!((back.width(), back.height()), size, "{name}");
+        }
     }
 
     #[test]
