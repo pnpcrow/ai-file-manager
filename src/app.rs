@@ -3134,8 +3134,13 @@ impl eframe::App for AiCommanderApp {
                 }
             }
         }
-        self.ai_settings
-            .render(ctx, &mut self.config, &self.large_ai.health, is_ko);
+        self.ai_settings.render(
+            ctx,
+            &mut self.config,
+            &self.large_ai.health,
+            &mut self.needle3.runtime,
+            is_ko,
+        );
         if let Some(notice) = self.ai_settings.notice.take() {
             self.status_text = notice;
         }

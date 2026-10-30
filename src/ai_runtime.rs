@@ -522,6 +522,90 @@ pub fn runtime_status_line(layout: Option<&Layout>, is_ko: bool) -> (Tone, Strin
     (tone, format!("{}: {}", prefix, text), passing)
 }
 
+/// Where a feature's local model stands, as the AI settings show it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalModel {
+    /// Nothing can be installed here: no data folder, no runtime for this platform, or
+    /// the install record cannot be read.
+    Unavailable,
+    Installing,
+    Status(FeatureStatus),
+}
+
+/// One feature's local model: its state, the model file's name and the model size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalModelLine {
+    pub model: LocalModel,
+    pub name: Option<String>,
+    pub size: u64,
+}
+
+impl LocalModelLine {
+    /// Whether "설치…" makes sense: not installed, an update, or damaged files.
+    pub fn can_install(&self) -> bool {
+        matches!(
+            self.model,
+            LocalModel::Status(
+                FeatureStatus::NotInstalled
+                    | FeatureStatus::UpdateAvailable
+                    | FeatureStatus::Damaged(_)
+            )
+        )
+    }
+
+    /// The chip: "설치됨", "설치 안 됨", "업데이트 있음", "손상됨", "설치 중", "설치 못 함".
+    pub fn chip(&self, is_ko: bool) -> (Tone, &'static str) {
+        match (&self.model, is_ko) {
+            (LocalModel::Status(FeatureStatus::Installed), true) => (Tone::Success, "설치됨"),
+            (LocalModel::Status(FeatureStatus::Installed), false) => (Tone::Success, "Installed"),
+            (LocalModel::Status(FeatureStatus::NotInstalled), true) => {
+                (Tone::Neutral, "설치 안 됨")
+            }
+            (LocalModel::Status(FeatureStatus::NotInstalled), false) => {
+                (Tone::Neutral, "Not installed")
+            }
+            (LocalModel::Status(FeatureStatus::UpdateAvailable), true) => {
+                (Tone::Accent, "업데이트 있음")
+            }
+            (LocalModel::Status(FeatureStatus::UpdateAvailable), false) => {
+                (Tone::Accent, "Update available")
+            }
+            (LocalModel::Status(FeatureStatus::Damaged(_)), true) => (Tone::Danger, "손상됨"),
+            (LocalModel::Status(FeatureStatus::Damaged(_)), false) => (Tone::Danger, "Damaged"),
+            (LocalModel::Installing, true) => (Tone::Accent, "설치 중"),
+            (LocalModel::Installing, false) => (Tone::Accent, "Installing"),
+            (LocalModel::Unavailable, true) => (Tone::Neutral, "설치할 수 없음"),
+            (LocalModel::Unavailable, false) => (Tone::Neutral, "Cannot install"),
+        }
+    }
+
+    /// The grey text after the chip: the model and its size once installed, the
+    /// download size before.
+    pub fn detail(&self, is_ko: bool) -> String {
+        let size = installer::gb(self.size);
+        match (&self.model, is_ko) {
+            (LocalModel::Status(FeatureStatus::Installed), _) => match &self.name {
+                Some(name) => format!("{} · {}", name, size),
+                None => size,
+            },
+            (LocalModel::Status(FeatureStatus::Damaged(file)), true) => {
+                format!("{} 파일을 다시 받아야 합니다", file)
+            }
+            (LocalModel::Status(FeatureStatus::Damaged(file)), false) => {
+                format!("{} has to be downloaded again", file)
+            }
+            (LocalModel::Unavailable, true) => {
+                "이 컴퓨터에서는 로컬 모델을 설치할 수 없습니다".to_string()
+            }
+            (LocalModel::Unavailable, false) => {
+                "Local models cannot be installed on this computer".to_string()
+            }
+            (_, true) => format!("로컬로 쓰려면 약 {}를 받습니다", size),
+            (_, false) => format!("About {} to download to use it locally", size),
+        }
+    }
+}
+
 /// One row of the consent screen's file table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsentRow {
@@ -819,6 +903,40 @@ impl ModelInstallerHub {
         self.started = true;
         self.refresh();
         false
+    }
+
+    /// Where `feature`'s local model stands, for the AI settings. Reads the install
+    /// record at most every [`STATUS_TTL`]; downloads nothing.
+    pub fn local_model_line(&mut self, feature: Feature) -> LocalModelLine {
+        let models: Vec<&manifest::Artifact> = self
+            .manifest
+            .feature(feature)
+            .map(|f| {
+                f.files
+                    .iter()
+                    .filter(|a| a.kind == ArtifactKind::Model)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let name = models.first().map(|a| a.name.clone());
+        let size = models.iter().map(|a| a.size).sum();
+        let model = if self.job.as_ref().is_some_and(|j| j.feature == feature) {
+            LocalModel::Installing
+        } else {
+            match (self.layout.clone(), self.manifest.runtime.is_some()) {
+                (Some(layout), true) => match self.state() {
+                    Ok(st) => LocalModel::Status(installer::feature_status(
+                        &layout,
+                        &self.manifest,
+                        &st,
+                        feature,
+                    )),
+                    Err(_) => LocalModel::Unavailable,
+                },
+                _ => LocalModel::Unavailable,
+            }
+        };
+        LocalModelLine { model, name, size }
     }
 
     /// Opens the consent screen for `feature`. Reads sizes and free space only.
@@ -1319,7 +1437,7 @@ impl ModelInstallerHub {
                 ui_kit::hint(ui, consent_intro(plan.feature, is_ko));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                if ui.small_button("✕").clicked() {
+                if ui.small_button("✖").clicked() {
                     self.dialog = None;
                 }
             });
@@ -1398,15 +1516,19 @@ impl ModelInstallerHub {
         });
         if let Some((take, _)) = ui_kit::install_share(plan.disk_bytes, plan.free_bytes) {
             ui.add_space(6.0);
-            ui_kit::bar(ui, 6.0, &[(take, p.accent)], p.bg_subtle);
-            ui_kit::hint(
-                ui,
-                if is_ko {
-                    "■ 이번 설치가 남은 공간에서 차지하는 몫"
-                } else {
-                    "■ The share of the free space this install takes"
-                },
-            );
+            ui_kit::bar(ui, 6.0, &[(take, p.accent)], p.border_strong);
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                ui.painter().rect_filled(dot, 2.0, p.accent);
+                ui_kit::hint(
+                    ui,
+                    if is_ko {
+                        "이번 설치가 남은 공간에서 차지하는 몫"
+                    } else {
+                        "The share of the free space this install takes"
+                    },
+                );
+            });
         }
         if let Some(layout) = &self.layout {
             ui_kit::hint(
@@ -1784,5 +1906,48 @@ mod tests {
         assert_eq!(consent_title(&p, true), "AI 분류 설치");
         p.is_update = true;
         assert_eq!(consent_title(&p, false), "Update AI classification");
+    }
+
+    #[test]
+    fn the_local_model_line_says_what_to_do_next() {
+        let installed = LocalModelLine {
+            model: LocalModel::Status(FeatureStatus::Installed),
+            name: Some("d1-2B-Q8_0.gguf".to_string()),
+            size: 1_850_000_000,
+        };
+        assert_eq!(installed.chip(true), (Tone::Success, "설치됨"));
+        assert_eq!(installed.detail(true), "d1-2B-Q8_0.gguf · 1.85 GB");
+        assert!(!installed.can_install());
+
+        let missing = LocalModelLine {
+            model: LocalModel::Status(FeatureStatus::NotInstalled),
+            ..installed.clone()
+        };
+        assert_eq!(missing.chip(true).1, "설치 안 됨");
+        assert_eq!(missing.detail(true), "로컬로 쓰려면 약 1.85 GB를 받습니다");
+        assert!(missing.can_install());
+
+        let damaged = LocalModelLine {
+            model: LocalModel::Status(FeatureStatus::Damaged("d1.gguf".to_string())),
+            ..installed.clone()
+        };
+        assert_eq!(damaged.chip(false), (Tone::Danger, "Damaged"));
+        assert!(damaged.can_install());
+
+        for model in [LocalModel::Installing, LocalModel::Unavailable] {
+            let line = LocalModelLine {
+                model,
+                ..installed.clone()
+            };
+            assert!(!line.can_install());
+        }
+    }
+
+    #[test]
+    fn a_hub_without_a_data_folder_cannot_install() {
+        let mut hub = ModelInstallerHub::new(None);
+        let line = hub.local_model_line(Feature::Classify);
+        assert_eq!(line.model, LocalModel::Unavailable);
+        assert!(line.size > 0 || hub.manifest.feature(Feature::Classify).is_none());
     }
 }

@@ -127,7 +127,10 @@ pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
         .inner_margin(egui::Margin::symmetric(14.0, 12.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            add(ui)
+            // `ui.columns` hands out justified layouts, which would stretch
+            // the text; cards always lay out top-down and left-aligned.
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), add)
+                .inner
         })
         .inner
 }
