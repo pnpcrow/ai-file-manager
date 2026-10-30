@@ -722,6 +722,18 @@ impl LargeAiAgent {
             } else {
                 "⛔ Not run: there is no app data folder for the undo log."
             })
+        } else if !plan.changes.is_empty()
+            && self
+                .runs_dir
+                .as_deref()
+                .is_some_and(|runs| overlaps(runs, &review.working_dir))
+        {
+            // The script could change its own backups and undo log.
+            Some(if is_ko {
+                "⛔ 실행하지 않았습니다: 작업 폴더가 되돌리기 기록을 두는 앱 데이터 폴더와 겹칩니다."
+            } else {
+                "⛔ Not run: the folder overlaps the app data folder that keeps the undo log."
+            })
         } else {
             None
         };
@@ -1409,6 +1421,32 @@ impl LargeAiAgent {
         });
 
         executed
+    }
+}
+
+/// Whether `a` and `b` are one folder or one holds the other, links resolved as far
+/// as the paths exist.
+fn overlaps(a: &Path, b: &Path) -> bool {
+    let (a, b) = (resolved(a), resolved(b));
+    a.starts_with(&b) || b.starts_with(&a)
+}
+
+/// `p` with its longest existing start resolved.
+fn resolved(p: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut at = p;
+    loop {
+        if let Ok(mut real) = dunce::canonicalize(at) {
+            real.extend(rest.iter().rev());
+            return real;
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                at = parent;
+            }
+            _ => return p.to_path_buf(),
+        }
     }
 }
 
@@ -2614,6 +2652,37 @@ mod tests {
         assert_eq!(cmd.get_program(), "sh");
         let args: Vec<_> = cmd.get_args().collect();
         assert_eq!(args, ["-c", "ls"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_overlapping_the_undo_log_is_not_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut agent, work) = reviewed(tmp.path(), "touch made.txt");
+        for runs in [
+            work.join("runs"),
+            work.join("docs/../.app/runs"),
+            work.clone(),
+            tmp.path().to_path_buf(),
+        ] {
+            agent.runs_dir = Some(runs.clone());
+            assert!(!run(&mut agent), "{runs:?}");
+            assert!(agent.status_message.as_ref().unwrap().contains("겹칩니다"));
+        }
+        // Through a link to the folder.
+        std::os::unix::fs::symlink(&work, tmp.path().join("link")).unwrap();
+        agent.runs_dir = Some(tmp.path().join("link/runs"));
+        assert!(!run(&mut agent));
+        assert!(!work.join("made.txt").exists());
+        assert!(agent.pending_review.is_some(), "kept for review");
+        // Read-only scripts still run; a folder beside it is fine.
+        agent.pending_review.as_mut().unwrap().script_code = "ls".into();
+        agent.re_audit_pending(false, true);
+        assert!(run(&mut agent));
+        let (mut agent, work) = reviewed(tmp.path(), "touch made.txt");
+        agent.runs_dir = Some(tmp.path().join("work-runs"));
+        assert!(run(&mut agent));
+        assert!(work.join("made.txt").exists());
     }
 
     #[cfg(unix)]
