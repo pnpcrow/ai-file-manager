@@ -278,6 +278,60 @@ pub fn install_share(install: u64, free: Option<u64>) -> Option<(f32, f32)> {
     Some((take, 1.0 - take))
 }
 
+/// What the user did to a [`modal`] this frame.
+pub struct ModalResponse<R> {
+    /// `None` only if egui skipped the body this frame.
+    pub inner: Option<R>,
+    /// The backdrop was clicked or Escape was pressed: the caller closes the modal.
+    pub dismissed: bool,
+}
+
+/// A centred, `width` wide window over a dimmed backdrop that takes the clicks meant
+/// for the screen behind it. There is no title bar; `add` draws everything inside.
+pub fn modal<R>(
+    ctx: &egui::Context,
+    id: &str,
+    width: f32,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> ModalResponse<R> {
+    let p = Palette::for_theme(ctx.style().visuals.dark_mode);
+    let screen = ctx.screen_rect();
+    let backdrop_clicked = egui::Area::new(egui::Id::new((id, "backdrop")))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, response) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter().rect_filled(rect, 0.0, p.backdrop);
+            response.clicked()
+        })
+        .inner;
+    let frame = egui::Frame::window(&ctx.style())
+        .fill(p.bg_elevated)
+        .stroke(egui::Stroke::new(1.0_f32, p.border))
+        .rounding(10.0)
+        .inner_margin(egui::Margin::same(16.0));
+    let shown = egui::Window::new(id)
+        .id(egui::Id::new((id, "modal")))
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .fixed_size(egui::vec2(width, 0.0))
+        .frame(frame)
+        .show(ctx, |ui| add(ui));
+    let inner = shown.and_then(|r| {
+        // Keep the window above its own backdrop.
+        ctx.move_to_top(r.response.layer_id);
+        r.inner
+    });
+    let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    ModalResponse {
+        inner,
+        dismissed: backdrop_clicked || escape,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

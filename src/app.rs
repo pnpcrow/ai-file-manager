@@ -3175,6 +3175,8 @@ impl eframe::App for AiCommanderApp {
         ) {
             self.window_mgr.refresh_all_windows(show_hidden);
         }
+        // The local AI's install consent and remove dialogs, over the whole window.
+        self.needle3.runtime.render_dialogs(ctx, is_ko);
 
         // Live Theme & Layout Editor Studio
         let prev_show_hidden = self.config.layout.show_hidden_files;
