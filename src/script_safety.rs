@@ -1178,23 +1178,90 @@ const SAFE_TYPES: &[&str] = &[
     "char", "convert", "bool", "byte",
 ];
 
-/// Methods of file objects that change files.
-const FILE_METHODS: &[&str] = &[
-    ".delete(",
-    ".moveto(",
-    ".copyto(",
-    ".create(",
-    ".createsubdirectory(",
-    ".createtext(",
-    ".appendtext(",
-    ".open(",
-    ".openwrite(",
-    ".encrypt(",
-    ".decrypt(",
-    ".setaccesscontrol(",
-    ".invoke(",
-    ".invokereturnasis(",
+/// Methods a script may call: they read or make values and change no file.
+/// `Replace` is left out (`FileInfo.Replace` overwrites a file; `-replace` does the
+/// string work), as are `ForEach`/`Where` (they call methods by name) and `Invoke`.
+const METHODS: &[&str] = &[
+    "tostring",
+    "tolower",
+    "toupper",
+    "tolowerinvariant",
+    "toupperinvariant",
+    "trim",
+    "trimstart",
+    "trimend",
+    "substring",
+    "split",
+    "startswith",
+    "endswith",
+    "contains",
+    "indexof",
+    "lastindexof",
+    "padleft",
+    "padright",
+    "equals",
+    "compareto",
+    "insert",
+    "normalize",
+    "adddays",
+    "addhours",
+    "addminutes",
+    "addseconds",
+    "addmonths",
+    "addyears",
+    "toshortdatestring",
+    "tolongdatestring",
+    "getfilesysteminfos",
+    "getfiles",
+    "getdirectories",
+    "gettype",
+    "containskey",
+    "getenumerator",
+    "toarray",
 ];
+
+/// The first call outside strings of a method not in [`METHODS`], or a member
+/// reached by a name the reader does not see (`.'Delete'()`, `.$m()`).
+fn odd_member(raw: &str) -> Option<String> {
+    let c: Vec<char> = raw.chars().collect();
+    let mut quote: Option<char> = None;
+    let mut i = 0;
+    while i < c.len() {
+        let ch = c[i];
+        if let Some(q) = quote {
+            if ch == '`' && q == '"' {
+                i += 1;
+            } else if ch == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+        } else if ch == '.'
+            // At 0 the word follows `(…)` or `{…}`: `(Get-Item x).Delete()`.
+            && (i == 0
+                || c[i - 1].is_alphanumeric()
+                || matches!(c[i - 1], '_' | ')' | ']' | '}' | '\'' | '"'))
+        {
+            if let Some(&next @ ('\'' | '"' | '$' | '(')) = c.get(i + 1) {
+                return Some(format!(".{next}…"));
+            }
+            let name: String = c[i + 1..]
+                .iter()
+                .take_while(|c| c.is_alphanumeric() || **c == '_')
+                .collect::<String>()
+                .to_lowercase();
+            let after = c.get(i + 1 + name.chars().count());
+            if !name.is_empty() && after == Some(&'(') && !METHODS.contains(&name.as_str()) {
+                return Some(format!(".{name}()"));
+            }
+        }
+        i += 1;
+    }
+    None
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Arg {
@@ -1695,12 +1762,13 @@ impl<'a> Ctx<'a> {
             }
             rest = &rest[at + 3..];
         }
-        if let Some(m) = FILE_METHODS.iter().find(|m| lower.contains(*m)) {
-            let m = m.trim_matches(['.', '(']);
-            return self.problem(line, Reason::Dynamic(format!(".{m}()")));
-        }
         if lower.contains("$executioncontext") {
-            self.problem(line, Reason::Dynamic("$ExecutionContext".into()));
+            return self.problem(line, Reason::Dynamic("$ExecutionContext".into()));
+        }
+        if matches!(w, Word::Expr(_) | Word::Group(_)) {
+            if let Some(m) = odd_member(text) {
+                self.problem(line, Reason::Dynamic(m));
+            }
         }
     }
 
@@ -2892,6 +2960,47 @@ mod tests {
                 [Reason::Dynamic("$ExecutionContext".into())],
                 "{script}"
             );
+        }
+    }
+
+    #[test]
+    fn only_known_methods_are_called() {
+        let (_t, root) = folder();
+        for (script, why) in [
+            ("(Get-Item 'a.txt').Delete()", ".delete()"),
+            (
+                "(Get-Item 'a.txt').Replace('docs\\b.txt', $null)",
+                ".replace()",
+            ),
+            (
+                "$f = Get-Item 'a.txt'\n$f.MoveTo('docs\\a.txt')",
+                ".moveto()",
+            ),
+            ("(Get-Item 'a.txt').'Delete'()", ".'…"),
+            ("(Get-Item 'a.txt').\"Delete\"()", ".\"…"),
+            ("$m = 'Delete'\n(Get-Item 'a.txt').$m()", ".$…"),
+            ("(Get-Item 'a.txt').('Delete')()", ".(…"),
+            ("(Get-Item 'a.txt').ForEach('Delete')", ".foreach()"),
+            ("$x = (Get-Item 'a.txt').Delete\n$x.Invoke()", ".invoke()"),
+            ("Get-ChildItem | Where-Object { $_.Delete() }", ".delete()"),
+        ] {
+            let p = ps(script, &root);
+            assert!(
+                reasons(&p).contains(&Reason::Dynamic(why.into())),
+                "{script}: {:?}",
+                p.problems
+            );
+        }
+        for script in [
+            "Write-Output ('a.txt'.ToUpper().Substring(0, 1))",
+            "Get-ChildItem | Where-Object { $_.GetFileSystemInfos().Count -eq 0 }",
+            "Write-Output (Get-Date).AddDays(-30).ToString('yyyy')",
+            "Write-Output 'x.Delete() and .$m()'",
+            "Write-Output \"$($env:USERNAME.ToLower())\"",
+            "Write-Output (1..3).Count 1.5",
+        ] {
+            let p = ps(script, &root);
+            assert!(p.can_run(), "{script}: {:?}", p.problems);
         }
     }
 
