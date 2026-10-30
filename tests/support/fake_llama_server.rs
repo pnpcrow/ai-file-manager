@@ -352,6 +352,9 @@ fn handle(stream: TcpStream, mode: &str, key: &str, alias: &str, ready: bool) {
         }
         ("POST", "/v1/chat/completions") if std::env::var(CHAT_ENV).is_ok() => {
             append(BODY_LOG_ENV, &String::from_utf8_lossy(&body));
+            if mode == "busychat" {
+                return answer(stream, 429, r#"{"error":{"message":"busy"}}"#);
+            }
             if let Some(ms) = mode.strip_prefix("slowchat:") {
                 std::thread::sleep(Duration::from_millis(ms.parse().unwrap()));
             }
@@ -377,6 +380,11 @@ fn handle(stream: TcpStream, mode: &str, key: &str, alias: &str, ready: bool) {
         }
         _ => (404, "{}".to_string()),
     };
+    answer(stream, status, &text);
+}
+
+/// Writes the reply; a 429 says to retry after 2 s.
+fn answer(stream: TcpStream, status: u16, text: &str) {
     let mut out = stream;
     let _ = write!(
         out,

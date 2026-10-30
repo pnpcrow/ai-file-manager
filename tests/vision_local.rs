@@ -289,6 +289,11 @@ impl Drop for Server {
 const KEY: &str = "sk-vision-test-0123456789";
 
 fn server(w: &World) -> Server {
+    server_in(w, "ok")
+}
+
+/// [`server`] in the fake server's `mode`.
+fn server_in(w: &World, mode: &str) -> Server {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -301,7 +306,7 @@ fn server(w: &World) -> Server {
     let child = Command::new(std::env::current_exe().unwrap())
         .args(["fake_server", "--exact", "--nocapture", "--test-threads=1"])
         .env(fake::ARGS_ENV, serde_json::to_string(&args).unwrap())
-        .env(fake::MODE_ENV, "ok")
+        .env(fake::MODE_ENV, mode)
         .env(fake::CHAT_ENV, "A red bus on a wet street.")
         .env(fake::BODY_LOG_ENV, w.bodies())
         .env_remove(fake::DECIDE_ENV)
@@ -470,4 +475,62 @@ fn a_consent_revoked_while_a_big_image_is_reduced_sends_nothing() {
     assert!(why.starts_with("Stopped: the consent"), "{why}");
     assert_eq!(progress.done.load(Ordering::SeqCst), 0);
     assert!(w.image_requests().is_empty());
+}
+
+#[test]
+fn a_consent_revoked_during_a_429_wait_sends_no_retry() {
+    use ai_file_manager::ai_connection::AiFeature;
+    use ai_file_manager::config::{AppConfig, ConnectionPreset, FeatureRoute};
+    let _g = serial();
+    let w = world(true);
+    let srv = server_in(&w, "busychat");
+    let mut cfg = AppConfig::default().ai;
+    let id = cfg.add_connection(ConnectionPreset::LlamaServer);
+    *cfg.key_mut(&id) = KEY.into();
+    let conn = cfg.connection_mut(&id).unwrap();
+    conn.base_url = srv.base.clone();
+    conn.model = "vl-model".into();
+    conn.caps.vision = true;
+    cfg.set_route(AiFeature::Vision, FeatureRoute::External(id.clone()));
+    let health = ConnectionHealth::default();
+    let route = ai_file_manager::vision::route_for(
+        &cfg,
+        || panic!("the local model is not looked at"),
+        Some(&w.layout),
+        &health,
+        std::time::Instant::now(),
+    )
+    .unwrap();
+    let progress = Progress::default();
+    let started = std::time::Instant::now();
+    let out = std::thread::scope(|s| {
+        s.spawn(|| {
+            let until = std::time::Instant::now() + Duration::from_secs(20);
+            while w.image_requests().is_empty() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            progress.consent_revoked.store(true, Ordering::SeqCst);
+        });
+        run(
+            Task::Describe,
+            &w.images,
+            route,
+            &health,
+            &progress,
+            false,
+            Limits::default(),
+        )
+    });
+    // The server asked for a 2 s wait; the revoke cut it short.
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(out.consent_revoked && !out.cancelled);
+    assert_eq!(out.answers.len(), 1);
+    let why = out.answers[0].1.clone().unwrap_err();
+    assert!(why.starts_with("Stopped: the consent"), "{why}");
+    assert_eq!(w.image_requests().len(), 1);
 }

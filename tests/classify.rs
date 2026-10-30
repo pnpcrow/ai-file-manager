@@ -667,6 +667,42 @@ fn a_consent_revoked_during_a_429_wait_ends_the_wait_and_sends_nothing_more() {
 }
 
 #[test]
+fn a_cancel_during_a_429_wait_ends_the_run_with_nothing_more_sent() {
+    let _g = serial();
+    let w = world(false);
+    let srv = external(&w, Some("busy"));
+    let (cfg, _) = external_config(&srv.base, true, true);
+    let route = route_for(
+        &cfg,
+        &LocalState::Ready,
+        &ConnectionHealth::default(),
+        Instant::now(),
+    );
+    let progress = Progress::default();
+    let started = Instant::now();
+    let out = std::thread::scope(|s| {
+        s.spawn(|| {
+            let until = Instant::now() + Duration::from_secs(20);
+            while w.requests().is_empty() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            progress.cancel.store(true, Ordering::SeqCst);
+        });
+        run(
+            &job(40, None),
+            route,
+            &ConnectionHealth::default(),
+            &progress,
+        )
+    });
+    assert!(started.elapsed() < Duration::from_millis(1500));
+    assert!(out.cancelled && !out.consent_revoked);
+    assert_eq!(out.note, None);
+    assert_eq!(progress.done.load(Ordering::SeqCst), 0);
+    assert_eq!(w.requests(), ["POST /v1/systemone"]);
+}
+
+#[test]
 fn a_consent_revoked_before_the_chat_fallback_keeps_it_unsent() {
     let _g = serial();
     let w = world(false);
