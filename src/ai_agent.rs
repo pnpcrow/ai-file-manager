@@ -9,6 +9,8 @@ use crate::llm::launch::Role;
 use crate::llm::manifest::Feature;
 use crate::llm::store::Layout;
 use crate::llm::supervisor::{self, RuntimeError};
+use crate::script_runs;
+use crate::script_safety::{self, Plan, Shell};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -81,6 +83,8 @@ pub struct PendingScriptReview {
     pub working_dir: PathBuf,
     pub audit: ScriptSecurityAudit,
     pub user_confirmed_high_risk: bool,
+    /// What the script changes ([`script_safety::plan`]); it runs only as listed.
+    pub plan: Plan,
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +95,13 @@ pub struct AgentExecutionRecord {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
+    /// The approved change list, in words.
+    pub changes: Vec<String>,
+    /// The run's folder under [`LargeAiAgent::runs_dir`], for undo.
+    pub run_dir: Option<PathBuf>,
+    /// What the app could not do (a delete it skipped, …).
+    pub notes: Vec<String>,
+    pub undone: bool,
 }
 
 /// A request held back until the user agrees to send data to a connection.
@@ -243,6 +254,9 @@ pub struct LargeAiAgent {
     pub local_timeout: Duration,
     /// How long to wait for the local model to load ([`LOCAL_SCRIPT_READY_WAIT`]).
     pub local_ready_wait: Duration,
+    /// Where each run keeps its backups, trash and log (`script-runs/` in the data
+    /// folder). `None`: scripts that change files do not run.
+    pub runs_dir: Option<PathBuf>,
     show_preview: bool,
     job: Option<ScriptJob>,
 }
@@ -262,6 +276,7 @@ impl Default for LargeAiAgent {
             runtime_layout: None,
             local_timeout: LOCAL_SCRIPT_TIMEOUT,
             local_ready_wait: LOCAL_SCRIPT_READY_WAIT,
+            runs_dir: crate::config::data_dir().map(|d| d.join("script-runs")),
             show_preview: false,
             job: None,
         }
@@ -609,6 +624,7 @@ impl LargeAiAgent {
             ai_cfg.block_outside_workspace,
             is_ko,
         );
+        let plan = script_safety::plan(&script_code, &working_dir, Shell::current());
         self.pending_review = Some(PendingScriptReview {
             prompt,
             provider_used,
@@ -617,6 +633,7 @@ impl LargeAiAgent {
             working_dir,
             audit,
             user_confirmed_high_risk: false,
+            plan,
         });
         self.status_message = Some(if is_ko {
             "🔒 보안 검토 게이트: 생성된 스크립트를 아래에서 검토한 후 [승인 및 실행]을 눌러주세요."
@@ -635,6 +652,7 @@ impl LargeAiAgent {
                 block_outside_workspace,
                 is_ko,
             );
+            rev.plan = script_safety::plan(&rev.script_code, &rev.working_dir, Shell::current());
         }
     }
 
@@ -642,37 +660,70 @@ impl LargeAiAgent {
         let Some(review) = self.pending_review.take() else {
             return false;
         };
-
-        let output_res = if cfg!(target_os = "windows") {
-            let wrapped = format!(
-                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; \
-                 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-                 $OutputEncoding = [System.Text.Encoding]::UTF8; \
-                 & {{ {} }} | Out-String -Stream -Width 160",
-                review.script_code
-            );
-            let mut cmd = Command::new("powershell");
-            cmd.args(["-NoLogo", "-NoProfile", "-Command", &wrapped])
-                .current_dir(&review.working_dir);
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-            }
-            cmd.output()
+        // The script runs only as it was listed: read it again now.
+        let plan = script_safety::plan(&review.script_code, &review.working_dir, Shell::current());
+        let refused = if !plan.can_run() || plan != review.plan {
+            Some(if is_ko {
+                "⛔ 실행하지 않았습니다: 스크립트가 검토한 변경 목록과 다르거나 안전 규칙에 맞지 않습니다."
+            } else {
+                "⛔ Not run: the script differs from the reviewed change list or breaks the safety rules."
+            })
+        } else if self.runs_dir.is_none() && !plan.changes.is_empty() {
+            Some(if is_ko {
+                "⛔ 실행하지 않았습니다: 되돌리기 기록을 둘 앱 데이터 폴더가 없습니다."
+            } else {
+                "⛔ Not run: there is no app data folder for the undo log."
+            })
         } else {
-            Command::new("sh")
-                .args(["-c", &review.script_code])
-                .current_dir(&review.working_dir)
-                .output()
+            None
         };
+        if let Some(message) = refused {
+            self.status_message = Some(message.to_string());
+            self.pending_review = Some(review);
+            return false;
+        }
+        let run = match &self.runs_dir {
+            Some(dir) => match script_runs::prepare(&plan, &review.working_dir, dir) {
+                Ok(run) => Some(run),
+                Err(e) => {
+                    self.status_message = Some(if is_ko {
+                        format!("⛔ 실행하지 않았습니다: 덮어쓸 파일을 보관하지 못했습니다 ({e})")
+                    } else {
+                        format!("⛔ Not run: could not keep the files it overwrites ({e})")
+                    });
+                    self.pending_review = Some(review);
+                    return false;
+                }
+            },
+            None => None,
+        };
+        let script = script_runs::without_deletes(&review.script_code, &plan);
+
+        let output_res = run_script(&script, &review.working_dir);
 
         let timestamp = chrono::Local::now().format("%H:%M:%S").to_string();
+        let changes = plan
+            .changes
+            .iter()
+            .map(|c| c.describe(&review.working_dir, is_ko))
+            .collect();
         match output_res {
             Ok(out) => {
-                let code = out.status.code().unwrap_or(0);
+                let code = out.status.code().unwrap_or(-1);
                 let stdout = crate::tty::decode_console_bytes(&out.stdout);
                 let stderr = crate::tty::decode_console_bytes(&out.stderr);
+                // Deletes happen only after a run without errors.
+                let ended_well = code == 0 && stderr.trim().is_empty();
+                let (run_dir, notes) = match run {
+                    Some(run) => {
+                        let dir = run.dir.clone();
+                        (
+                            Some(dir),
+                            script_runs::finish(run, &plan, ended_well, is_ko).notes,
+                        )
+                    }
+                    None => (None, Vec::new()),
+                };
                 self.status_message = Some(if code == 0 {
                     if is_ko {
                         "✅ 검토된 스크립트가 성공적으로 실행되었습니다.".to_string()
@@ -691,12 +742,53 @@ impl LargeAiAgent {
                         exit_code: code,
                         stdout,
                         stderr,
+                        changes,
+                        run_dir,
+                        notes,
+                        undone: false,
                     },
                 );
                 true
             }
             Err(e) => {
+                if let Some(run) = run {
+                    script_runs::finish(run, &plan, false, is_ko);
+                }
                 self.status_message = Some(format!("❌ Failed to execute script: {}", e));
+                false
+            }
+        }
+    }
+
+    /// Undoes the run of `execution_history[index]`.
+    pub fn undo_run(&mut self, index: usize, is_ko: bool) -> bool {
+        let Some(rec) = self.execution_history.get_mut(index) else {
+            return false;
+        };
+        let Some(dir) = rec.run_dir.clone().filter(|_| !rec.undone) else {
+            return false;
+        };
+        match script_runs::undo(&dir, is_ko) {
+            Ok(done) => {
+                rec.undone = true;
+                rec.notes.extend(done.skipped.iter().cloned());
+                self.status_message = Some(if is_ko {
+                    format!(
+                        "↩ 되돌렸습니다: {}건 (그대로 둔 것 {}건)",
+                        done.restored,
+                        done.skipped.len()
+                    )
+                } else {
+                    format!(
+                        "↩ Undone: {} step(s) ({} left alone)",
+                        done.restored,
+                        done.skipped.len()
+                    )
+                });
+                true
+            }
+            Err(e) => {
+                self.status_message = Some(format!("❌ {e}"));
                 false
             }
         }
@@ -1014,6 +1106,29 @@ impl LargeAiAgent {
                         }
 
                         ui.separator();
+                        ui.strong(if is_ko {
+                            "📋 실행하면 바뀌는 것:"
+                        } else {
+                            "📋 What running it changes:"
+                        });
+                        if review.plan.changes.is_empty() && review.plan.can_run() {
+                            ui.label(if is_ko {
+                                "• 파일을 바꾸지 않습니다 (읽기 전용)."
+                            } else {
+                                "• Changes no files (read-only)."
+                            });
+                        }
+                        for c in &review.plan.changes {
+                            ui.label(format!("• {}", c.describe(&review.working_dir, is_ko)));
+                        }
+                        for p in &review.plan.problems {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(248, 113, 113),
+                                format!("⛔ {}", p.message(is_ko)),
+                            );
+                        }
+
+                        ui.separator();
                         ui.label(if is_ko {
                             "📝 실행할 스크립트 코드 (직접 수정 가능):"
                         } else {
@@ -1047,13 +1162,14 @@ impl LargeAiAgent {
                         }
 
                         let can_execute = !review.audit.blocked_by_policy
+                            && review.plan.can_run()
                             && (!needs_high_risk_ack || review.user_confirmed_high_risk);
 
                         ui.horizontal_wrapped(|ui| {
                             ui.add_enabled_ui(can_execute, |ui| {
                                 if ui
                                     .button(
-                                        egui::RichText::new(i18n.ai_approve_execute_btn())
+                                        egui::RichText::new(approve_label(&review.plan, is_ko))
                                             .strong()
                                             .color(egui::Color32::from_rgb(52, 211, 153)),
                                     )
@@ -1099,12 +1215,30 @@ impl LargeAiAgent {
                 } else {
                     "📜 Executed Script Audit Log"
                 });
-                for rec in &self.execution_history {
+                let mut undo = None;
+                for (i, rec) in self.execution_history.iter().enumerate() {
                     egui::Frame::group(ui.style()).show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.strong(format!("[{}] Exit: {}", rec.timestamp, rec.exit_code));
                             ui.small(&rec.prompt);
+                            if rec.run_dir.is_some() && !rec.changes.is_empty() {
+                                let label = match (rec.undone, is_ko) {
+                                    (false, true) => "↩ 되돌리기",
+                                    (false, false) => "↩ Undo",
+                                    (true, true) => "되돌림",
+                                    (true, false) => "Undone",
+                                };
+                                if ui.add_enabled(!rec.undone, egui::Button::new(label)).clicked() {
+                                    undo = Some(i);
+                                }
+                            }
                         });
+                        for c in &rec.changes {
+                            ui.small(format!("• {c}"));
+                        }
+                        for n in &rec.notes {
+                            ui.colored_label(egui::Color32::from_rgb(251, 191, 36), n);
+                        }
                         if !rec.stdout.trim().is_empty() {
                             ui.monospace(rec.stdout.trim());
                         }
@@ -1116,10 +1250,53 @@ impl LargeAiAgent {
                         }
                     });
                 }
+                if let Some(i) = undo {
+                    if self.undo_run(i, is_ko) {
+                        executed = true;
+                    }
+                }
             }
         });
 
         executed
+    }
+}
+
+/// Runs `script` in `dir` with PowerShell on Windows and `sh` elsewhere.
+fn run_script(script: &str, dir: &Path) -> std::io::Result<std::process::Output> {
+    if cfg!(target_os = "windows") {
+        // On lines of their own, so a comment on the last line does not hide `}`.
+        let wrapped = format!(
+            "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; \
+             [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+             $OutputEncoding = [System.Text.Encoding]::UTF8; \
+             & {{\n{}\n}} | Out-String -Stream -Width 160",
+            script
+        );
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoLogo", "-NoProfile", "-Command", &wrapped])
+            .current_dir(dir);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        cmd.output()
+    } else {
+        Command::new("sh")
+            .args(["-c", script])
+            .current_dir(dir)
+            .output()
+    }
+}
+
+/// The approve button: how many changes the user agrees to.
+fn approve_label(plan: &Plan, is_ko: bool) -> String {
+    match (plan.changes.len(), is_ko) {
+        (0, true) => "✅ 읽기 전용 스크립트 실행".to_string(),
+        (0, false) => "✅ Run the read-only script".to_string(),
+        (n, true) => format!("✅ 변경 {n}건 승인 및 실행"),
+        (n, false) => format!("✅ Approve {n} change(s) and run"),
     }
 }
 
@@ -1905,6 +2082,115 @@ mod tests {
             consent: None,
             stop: CancelOnDrop::default(),
         }
+    }
+
+    /// An agent keeping its runs in `tmp/runs`, reviewing `script` for `tmp/work`.
+    #[cfg(unix)]
+    fn reviewed(tmp: &Path, script: &str) -> (LargeAiAgent, PathBuf) {
+        let work = tmp.join("work");
+        std::fs::create_dir_all(work.join("docs")).unwrap();
+        std::fs::write(work.join("a.txt"), "a").unwrap();
+        let mut agent = LargeAiAgent {
+            runs_dir: Some(tmp.join("runs")),
+            ..LargeAiAgent::default()
+        };
+        agent.queue_review(
+            &AiConfig::default(),
+            "p".into(),
+            work.clone(),
+            "test".into(),
+            String::new(),
+            script.into(),
+            true,
+        );
+        (agent, work)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_approved_delete_goes_to_the_trash_and_can_be_undone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let (mut agent, work) = reviewed(&tmp, "touch n.txt\nrm a.txt\necho done");
+        let review = agent.pending_review.as_ref().unwrap();
+        assert_eq!(review.plan.changes.len(), 2);
+        assert_eq!(
+            approve_label(&review.plan, true),
+            "✅ 변경 2건 승인 및 실행"
+        );
+        assert!(agent.approve_and_execute_pending(true));
+        assert!(!work.join("a.txt").exists());
+        assert!(work.join("n.txt").exists());
+        let rec = &agent.execution_history[0];
+        assert_eq!(rec.stdout.trim(), "done");
+        assert_eq!(
+            rec.changes,
+            vec![
+                "'n.txt' 파일을 만들거나 덮어씁니다. 원래 있던 파일은 먼저 앱 휴지통에 보관합니다."
+                    .to_string(),
+                "'a.txt'을(를) 앱 휴지통으로 옮깁니다 (되돌릴 수 있음).".to_string(),
+            ]
+        );
+        let run_dir = rec.run_dir.clone().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(run_dir.join("trash/1/a.txt")).unwrap(),
+            "a"
+        );
+        assert!(agent.undo_run(0, true));
+        assert_eq!(std::fs::read_to_string(work.join("a.txt")).unwrap(), "a");
+        assert!(!work.join("n.txt").exists());
+        assert!(agent.execution_history[0].undone);
+        assert!(!agent.undo_run(0, true), "once only");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_script_that_breaks_the_rules_does_not_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut agent, work) = reviewed(tmp.path(), "touch made.txt\nrm ../outside.txt");
+        assert!(!agent.pending_review.as_ref().unwrap().plan.can_run());
+        assert!(!agent.approve_and_execute_pending(true));
+        assert!(!work.join("made.txt").exists());
+        assert!(agent.pending_review.is_some(), "kept for review");
+        assert!(agent.execution_history.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_script_changed_after_its_list_was_made_does_not_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut agent, work) = reviewed(tmp.path(), "touch made.txt");
+        // Edited without the list being made again.
+        agent.pending_review.as_mut().unwrap().script_code = "touch made.txt\ntouch b.txt".into();
+        assert!(!agent.approve_and_execute_pending(true));
+        assert!(!work.join("made.txt").exists());
+        // Made again, it runs.
+        agent.re_audit_pending(false, true);
+        assert!(agent.approve_and_execute_pending(true));
+        assert!(work.join("b.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deletes_wait_for_a_run_without_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut agent, work) = reviewed(tmp.path(), "rm a.txt\nls missing-file");
+        assert!(agent.approve_and_execute_pending(true));
+        assert!(work.join("a.txt").exists());
+        assert!(agent.execution_history[0].notes[0].contains("지우지 않았습니다"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn without_a_place_for_the_undo_log_only_read_only_scripts_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut agent, work) = reviewed(tmp.path(), "touch made.txt");
+        agent.runs_dir = None;
+        assert!(!agent.approve_and_execute_pending(true));
+        assert!(!work.join("made.txt").exists());
+        agent.pending_review.as_mut().unwrap().script_code = "ls".into();
+        agent.re_audit_pending(false, true);
+        assert!(agent.approve_and_execute_pending(true));
     }
 
     #[test]
