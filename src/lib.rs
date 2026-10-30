@@ -12,6 +12,7 @@ pub mod image_editor;
 pub mod instance;
 pub mod llm;
 pub mod model_download;
+pub mod open_documents;
 pub mod preview;
 pub mod secrets;
 pub mod tabs_windows;
