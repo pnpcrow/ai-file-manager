@@ -770,7 +770,7 @@ impl LargeAiAgent {
         };
         match script_runs::undo(&dir, is_ko) {
             Ok(done) => {
-                rec.undone = true;
+                rec.undone = done.complete;
                 rec.notes.extend(done.skipped.iter().cloned());
                 self.status_message = Some(if is_ko {
                     format!(

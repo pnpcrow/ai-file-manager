@@ -26,19 +26,21 @@ pub enum Entry {
     Trashed {
         original: PathBuf,
         stored: PathBuf,
+        dir: bool,
     },
     /// A copy of what the script was about to overwrite.
     BackedUp {
         original: PathBuf,
         stored: PathBuf,
+        dir: bool,
     },
     /// A path that was not there before the script ran.
-    Created {
-        path: PathBuf,
-    },
+    Created { path: PathBuf, dir: bool },
+    /// A path that was at `from` before the script ran, and is now at `to`.
     Moved {
         from: PathBuf,
         to: PathBuf,
+        dir: bool,
     },
 }
 
@@ -48,7 +50,11 @@ pub struct RunLog {
     pub entries: Vec<Entry>,
     /// What could not be done, in the words of the run.
     pub notes: Vec<String>,
+    /// Every entry was undone.
     pub undone: bool,
+    /// The entries undone so far.
+    #[serde(default)]
+    pub done: Vec<usize>,
 }
 
 /// A run between [`prepare`] and [`finish`].
@@ -87,6 +93,7 @@ pub fn prepare(plan: &Plan, root: &Path, runs_root: &Path) -> io::Result<Run> {
             entries: Vec::new(),
             notes: Vec::new(),
             undone: false,
+            done: Vec::new(),
         },
         existed: Vec::new(),
     };
@@ -107,6 +114,7 @@ pub fn prepare(plan: &Plan, root: &Path, runs_root: &Path) -> io::Result<Run> {
             copy_tree(&c.to, &stored, &mut budget)?;
             run.log.entries.push(Entry::BackedUp {
                 original: c.to.clone(),
+                dir: is_dir(&stored),
                 stored,
             });
         }
@@ -151,26 +159,8 @@ pub fn without_deletes(script: &str, plan: &Plan) -> String {
 /// Records what the script changed and, if it ended well, moves the paths it would
 /// have deleted into the run's trash. Writes `log.json`.
 pub fn finish(mut run: Run, plan: &Plan, ended_well: bool, is_ko: bool) -> RunLog {
-    for (i, c) in plan.changes.iter().enumerate() {
-        let (to_existed, from_existed) = run.existed.get(i).copied().unwrap_or((true, true));
-        let to_now = fs::symlink_metadata(&c.to).is_ok();
-        match c.kind {
-            ChangeKind::Delete => {}
-            ChangeKind::Move => {
-                let from = c.from.clone().unwrap_or_default();
-                if from_existed && fs::symlink_metadata(&from).is_err() && to_now {
-                    run.log.entries.push(Entry::Moved {
-                        from,
-                        to: c.to.clone(),
-                    });
-                }
-            }
-            _ if !to_existed && to_now => {
-                run.log.entries.push(Entry::Created { path: c.to.clone() })
-            }
-            _ => {}
-        }
-    }
+    let moved = tracks(plan, &run.existed);
+    run.log.entries.extend(moved);
     let deletes = plan
         .changes
         .iter()
@@ -198,6 +188,7 @@ pub fn finish(mut run: Run, plan: &Plan, ended_well: bool, is_ko: bool) -> RunLo
         match trash(&c.to, &stored, &run.log.root) {
             Ok(()) => run.log.entries.push(Entry::Trashed {
                 original: c.to.clone(),
+                dir: is_dir(&stored),
                 stored,
             }),
             Err(e) => run.log.notes.push(if is_ko {
@@ -216,16 +207,114 @@ pub fn finish(mut run: Run, plan: &Plan, ended_well: bool, is_ko: bool) -> RunLo
     run.log
 }
 
-/// Moves `p` to `stored`, checking again that it is inside `root`.
-fn trash(p: &Path, stored: &Path, root: &Path) -> io::Result<()> {
-    let parent = p
-        .parent()
-        .ok_or_else(|| io::Error::other("no parent folder"))?;
-    let inside = match (dunce::canonicalize(parent), dunce::canonicalize(root)) {
+/// One path the script made or moved, through every place the plan puts it.
+struct Track {
+    /// Where it was before the script ran; `None` when the script made it.
+    origin: Option<PathBuf>,
+    /// `(path, index of the change that put it there, something was there before)`.
+    places: Vec<(PathBuf, usize, bool)>,
+}
+
+/// What the script made and moved, followed through moves of moves and moves of
+/// what it made, as entries in the order of the change that last touched each.
+fn tracks(plan: &Plan, existed: &[(bool, bool)]) -> Vec<Entry> {
+    let mut tracks: Vec<Track> = Vec::new();
+    // The track whose current place is `p`, or holds `p`. Something moved out of a
+    // moved folder goes back into that folder where it is then, before it moves back.
+    let find = |tracks: &[Track], p: &Path| -> Option<(usize, Option<PathBuf>)> {
+        tracks.iter().enumerate().rev().find_map(|(t, track)| {
+            let (now, _, _) = track.places.last()?;
+            p.starts_with(now)
+                .then(|| (t, track.origin.as_ref().map(|_| p.to_path_buf())))
+        })
+    };
+    for (i, c) in plan.changes.iter().enumerate() {
+        let (to_existed, from_existed) = existed.get(i).copied().unwrap_or((true, true));
+        match c.kind {
+            ChangeKind::Delete => {}
+            ChangeKind::Move => {
+                let from = c.from.clone().unwrap_or_default();
+                // What the script put inside a folder moves with it.
+                for track in &mut tracks {
+                    let inside = track.places.last().and_then(|(now, _, _)| {
+                        let rel = now.strip_prefix(&from).ok()?;
+                        (!rel.as_os_str().is_empty()).then(|| c.to.join(rel))
+                    });
+                    if let Some(p) = inside {
+                        track.places.push((p, i, false));
+                    }
+                }
+                let place = (c.to.clone(), i, to_existed);
+                match find(&tracks, &from) {
+                    Some((t, _)) if tracks[t].places.last().is_some_and(|l| l.0 == from) => {
+                        tracks[t].places.push(place)
+                    }
+                    Some((_, origin)) => tracks.push(Track {
+                        origin,
+                        places: vec![(from, i, true), place],
+                    }),
+                    None => tracks.push(Track {
+                        origin: from_existed.then(|| from.clone()),
+                        places: vec![(from, i, true), place],
+                    }),
+                }
+            }
+            _ if !to_existed && find(&tracks, &c.to).is_none() => tracks.push(Track {
+                origin: None,
+                places: vec![(c.to.clone(), i, false)],
+            }),
+            _ => {}
+        }
+    }
+    let mut found: Vec<((usize, usize), Entry)> = Vec::new();
+    for track in tracks {
+        // The last place it got to: what was there before is not it.
+        let Some((place, at, _)) = track
+            .places
+            .iter()
+            .rev()
+            .find(|(p, _, before)| !before && fs::symlink_metadata(p).is_ok())
+        else {
+            continue;
+        };
+        let dir = is_dir(place);
+        let entry = match track.origin {
+            None => Entry::Created {
+                path: place.clone(),
+                dir,
+            },
+            Some(from) if fs::symlink_metadata(&from).is_err() => Entry::Moved {
+                from,
+                to: place.clone(),
+                dir,
+            },
+            Some(_) => continue,
+        };
+        found.push(((*at, place.components().count()), entry));
+    }
+    // Undo goes from the end: what is inside a folder comes back before the folder.
+    found.sort_by_key(|(key, _)| *key);
+    found.into_iter().map(|(_, e)| e).collect()
+}
+
+fn is_dir(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
+}
+
+/// `p`'s folder is inside `root`, after links.
+fn parent_inside(p: &Path, root: &Path) -> bool {
+    let Some(parent) = p.parent() else {
+        return false;
+    };
+    match (dunce::canonicalize(parent), dunce::canonicalize(root)) {
         (Ok(parent), Ok(root)) => within(&parent, &root),
         _ => false,
-    };
-    if !inside {
+    }
+}
+
+/// Moves `p` to `stored`, checking again that it is inside `root`.
+fn trash(p: &Path, stored: &Path, root: &Path) -> io::Result<()> {
+    if !parent_inside(p, root) {
         return Err(io::Error::other("outside the working folder"));
     }
     move_path(p, stored)
@@ -294,6 +383,8 @@ pub struct Undone {
     pub restored: usize,
     /// Steps left alone because something else is in the way.
     pub skipped: Vec<String>,
+    /// Every step of the run is undone now.
+    pub complete: bool,
 }
 
 /// Puts back what the run in `run_dir` changed, newest first. What the run created
@@ -309,47 +400,71 @@ pub fn undo(run_dir: &Path, is_ko: bool) -> io::Result<Undone> {
         }));
     }
     let away = run_dir.join("undo");
+    let root = log.root.clone();
     let mut out = Undone::default();
-    let skip = |out: &mut Undone, p: &Path| {
-        out.skipped.push(if is_ko {
-            format!("'{}' 자리에 다른 것이 있어 그대로 두었습니다", p.display())
-        } else {
-            format!("Left '{}' alone: something else is there", p.display())
-        })
+    // Undo touches only paths inside the working folder, of the kind it left there.
+    let ours = |p: &Path, dir: bool| -> bool {
+        parent_inside(p, &root) && fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() == dir)
     };
+    let free = |p: &Path| parent_inside(p, &root) && fs::symlink_metadata(p).is_err();
     for (i, e) in log.entries.iter().enumerate().rev() {
+        if log.done.contains(&i) {
+            continue;
+        }
         let done = match e {
-            Entry::Trashed { original, stored } => {
-                fs::symlink_metadata(original).is_err() && move_path(stored, original).is_ok()
+            Entry::Trashed {
+                original,
+                stored,
+                dir,
+            } => is_dir(stored) == *dir && free(original) && move_path(stored, original).is_ok(),
+            Entry::Moved { from, to, dir } => {
+                ours(to, *dir) && free(from) && move_path(to, from).is_ok()
             }
-            Entry::Moved { from, to } => {
-                fs::symlink_metadata(from).is_err() && move_path(to, from).is_ok()
-            }
-            Entry::Created { path } => match fs::symlink_metadata(path) {
+            Entry::Created { path, dir } => match fs::symlink_metadata(path) {
                 Err(_) => true,
-                Ok(_) => move_path(path, &slot(&away, i, path)).is_ok(),
+                Ok(_) => ours(path, *dir) && move_path(path, &slot(&away, i, path)).is_ok(),
             },
-            Entry::BackedUp { original, stored } => {
-                let cleared = match fs::symlink_metadata(original) {
-                    Err(_) => true,
-                    Ok(_) => move_path(original, &slot(&away, i, original)).is_ok(),
+            Entry::BackedUp {
+                original,
+                stored,
+                dir,
+            } => {
+                let cleared = if free(original) {
+                    true
+                } else {
+                    parent_inside(original, &root)
+                        && move_path(original, &slot(&away, i, original)).is_ok()
                 };
                 let mut budget = u64::MAX;
-                cleared && copy_tree(stored, original, &mut budget).is_ok()
+                is_dir(stored) == *dir
+                    && cleared
+                    && copy_tree(stored, original, &mut budget).is_ok()
             }
         };
         let at = match e {
             Entry::Trashed { original, .. } | Entry::BackedUp { original, .. } => original,
             Entry::Moved { from, .. } => from,
-            Entry::Created { path } => path,
+            Entry::Created { path, .. } => path,
         };
         if done {
             out.restored += 1;
+            log.done.push(i);
         } else {
-            skip(&mut out, at);
+            out.skipped.push(if is_ko {
+                format!(
+                    "'{}'은(는) 되돌리지 못했습니다: 다른 것이 있거나 종류가 바뀌었거나 작업 폴더 밖입니다",
+                    at.display()
+                )
+            } else {
+                format!(
+                    "Could not undo '{}': something else is there, its kind changed, or it is outside the working folder",
+                    at.display()
+                )
+            });
         }
     }
-    log.undone = true;
+    out.complete = log.done.len() == log.entries.len();
+    log.undone = out.complete;
     write_log(&path, &log)?;
     Ok(out)
 }
@@ -423,6 +538,7 @@ mod tests {
             vec![Entry::Trashed {
                 original: f.root.join("docs"),
                 stored: dir.join("trash/0/docs"),
+                dir: true,
             }]
         );
         assert_eq!(read_log(&dir.join("log.json")).unwrap(), log);
@@ -431,7 +547,8 @@ mod tests {
             u,
             Undone {
                 restored: 1,
-                skipped: vec![]
+                skipped: vec![],
+                complete: true,
             }
         );
         assert_eq!(read(f.root.join("docs/b.txt")), "b");
@@ -465,12 +582,15 @@ mod tests {
                 Entry::BackedUp {
                     original: f.root.join("a.txt"),
                     stored: dir.join("backup/0/a.txt"),
+                    dir: false,
                 },
                 Entry::Created {
-                    path: f.root.join("c.txt")
+                    path: f.root.join("c.txt"),
+                    dir: false,
                 },
                 Entry::Created {
-                    path: f.root.join("out")
+                    path: f.root.join("out"),
+                    dir: true,
                 },
             ]
         );
@@ -493,11 +613,90 @@ mod tests {
             vec![Entry::Moved {
                 from: f.root.join("a.txt"),
                 to: f.root.join("docs/a.txt"),
+                dir: false,
             }]
         );
         undo(&dir, true).unwrap();
         assert_eq!(read(f.root.join("a.txt")), "a");
         assert!(!f.root.join("docs/a.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn moves_of_moves_and_of_what_the_script_made_are_undone() {
+        let f = folder();
+        let (_, dir, log) = run(
+            &f,
+            "mv a.txt b.txt\nmv b.txt c.txt\ntouch n.txt\nmv n.txt docs\nmv docs d2\nmv d2/b.txt top.txt",
+            true,
+        );
+        assert_eq!(
+            log.entries,
+            vec![
+                Entry::Moved {
+                    from: f.root.join("a.txt"),
+                    to: f.root.join("c.txt"),
+                    dir: false,
+                },
+                Entry::Moved {
+                    from: f.root.join("docs"),
+                    to: f.root.join("d2"),
+                    dir: true,
+                },
+                Entry::Created {
+                    path: f.root.join("d2/n.txt"),
+                    dir: false,
+                },
+                Entry::Moved {
+                    from: f.root.join("d2/b.txt"),
+                    to: f.root.join("top.txt"),
+                    dir: false,
+                },
+            ]
+        );
+        let u = undo(&dir, true).unwrap();
+        assert_eq!((u.restored, u.complete), (4, true), "{u:?}");
+        assert_eq!(read(f.root.join("a.txt")), "a");
+        assert_eq!(read(f.root.join("docs/b.txt")), "b");
+        for gone in ["c.txt", "d2", "top.txt", "docs/n.txt", "n.txt"] {
+            assert!(!f.root.join(gone).exists(), "{gone}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_refuses_a_path_whose_kind_changed_and_can_finish_later() {
+        let f = folder();
+        let (_, dir, _) = run(&f, "mv a.txt x\nmkdir out", true);
+        fs::remove_file(f.root.join("x")).unwrap();
+        fs::create_dir(f.root.join("x")).unwrap();
+        let u = undo(&dir, true).unwrap();
+        assert_eq!((u.restored, u.complete), (1, false), "{u:?}");
+        assert!(!f.root.join("a.txt").exists());
+        assert!(!read_log(&dir.join("log.json")).unwrap().undone);
+        // Put right, the rest is undone; what was undone is not done again.
+        fs::remove_dir(f.root.join("x")).unwrap();
+        fs::write(f.root.join("x"), "a").unwrap();
+        let u = undo(&dir, true).unwrap();
+        assert_eq!((u.restored, u.complete), (1, true), "{u:?}");
+        assert_eq!(read(f.root.join("a.txt")), "a");
+        assert!(undo(&dir, true).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_does_not_reach_outside_the_folder() {
+        let f = folder();
+        let (_, dir, _) = run(&f, "mv a.txt docs/x", true);
+        let away = f.runs.parent().unwrap().join("away");
+        fs::create_dir(&away).unwrap();
+        fs::write(away.join("x"), "outside").unwrap();
+        fs::rename(f.root.join("docs"), f.root.join("docs-old")).unwrap();
+        std::os::unix::fs::symlink(&away, f.root.join("docs")).unwrap();
+        let u = undo(&dir, true).unwrap();
+        assert_eq!((u.restored, u.complete), (0, false), "{u:?}");
+        assert_eq!(read(away.join("x")), "outside");
+        assert!(!f.root.join("a.txt").exists());
     }
 
     #[cfg(unix)]
