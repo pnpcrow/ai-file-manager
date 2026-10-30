@@ -539,12 +539,24 @@ mod tests {
     #[test]
     fn links_are_not_followed_into_a_backup_or_the_trash() {
         let f = folder();
-        let away = f.runs.parent().unwrap().join("away");
-        fs::create_dir(&away).unwrap();
+        let away = f.runs.parent().unwrap().join("away.txt");
+        fs::write(&away, "outside").unwrap();
         std::os::unix::fs::symlink(&away, f.root.join("docs/link")).unwrap();
         let mut budget = u64::MAX;
         let e = copy_tree(&f.root.join("docs"), &f.runs.join("x"), &mut budget).unwrap_err();
-        assert!(e.to_string().contains("link"), "{e}");
+        assert!(e.to_string().starts_with("link: "), "{e}");
+        assert!(!f.runs.join("x/link").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_goes_back_from_the_last_change() {
+        let f = folder();
+        let (_, dir, _) = run(&f, "mkdir out\nmv a.txt out", true);
+        let u = undo(&dir, true).unwrap();
+        assert_eq!(u.restored, 2, "{u:?}");
+        assert_eq!(read(f.root.join("a.txt")), "a");
+        assert!(!f.root.join("out").exists());
     }
 
     #[test]

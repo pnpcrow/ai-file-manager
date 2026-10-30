@@ -1961,7 +1961,12 @@ impl<'a> Ctx<'a> {
         let Some(mut to) = self.checked(line, to_raw, true) else {
             return;
         };
-        if to.is_dir() {
+        let made_here = self
+            .plan
+            .changes
+            .iter()
+            .any(|c| c.kind == ChangeKind::CreateDir && c.to == to);
+        if to.is_dir() || made_here {
             if let Some(name) = from.file_name() {
                 to = to.join(name);
             }
@@ -2290,12 +2295,12 @@ mod tests {
             p.changes,
             vec![
                 change(1, ChangeKind::CreateDir, None, root.join("backup")),
-                // `backup` does not exist yet, so the copy is named `backup`.
+                // `backup` is made on line 1, so the copy lands inside it.
                 change(
                     2,
                     ChangeKind::Copy,
                     Some(root.join("a.txt")),
-                    root.join("backup")
+                    root.join("backup/a.txt")
                 ),
                 change(
                     3,
@@ -2347,7 +2352,7 @@ mod tests {
         );
         assert_eq!(p.problems, vec![]);
         assert_eq!(p.changes[0].to, root.join("out"));
-        assert_eq!(p.changes[1].to, root.join("out"));
+        assert_eq!(p.changes[1].to, root.join("out/a.txt"));
         let p = sh("D=out\nmkdir -p \"$D\"", &root);
         assert_eq!(p.problems, vec![]);
         assert_eq!(p.changes[0].to, root.join("out"));
@@ -2625,6 +2630,24 @@ mod tests {
         assert_eq!(
             reasons(&p),
             vec![Reason::Network("invoke-webrequest".into())]
+        );
+    }
+
+    #[test]
+    fn a_move_into_a_folder_made_earlier_lands_inside_it() {
+        let (_t, root) = folder();
+        let p = sh("mkdir out\nmv a.txt out", &root);
+        assert_eq!(p.changes[1].to, root.join("out/a.txt"));
+    }
+
+    #[test]
+    fn system_net_types_are_network() {
+        let (_t, root) = folder();
+        let p = ps("[System.Net.Dns]::GetHostAddresses('example.com')", &root);
+        assert!(
+            matches!(reasons(&p).as_slice(), [Reason::Network(_)]),
+            "{:?}",
+            p.problems
         );
     }
 
