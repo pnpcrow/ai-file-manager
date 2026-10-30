@@ -407,9 +407,7 @@ impl Needle3Engine {
             (FeatureRoute::Local, true) => "● 로컬 AI 분류 (d1)".to_string(),
             (FeatureRoute::Local, false) => "● Local AI classification (d1)".to_string(),
             (FeatureRoute::External(id), _) => {
-                let name = ai_cfg
-                    .connection(id)
-                    .map_or(id.clone(), |c| c.name.clone());
+                let name = ai_cfg.connection(id).map_or(id.clone(), |c| c.name.clone());
                 if is_ko {
                     format!("● 외부 AI 분류: {name}")
                 } else {

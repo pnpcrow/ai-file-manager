@@ -470,7 +470,7 @@ fn a_chat_only_connection_never_asks_systemone() {
 fn a_disconnected_or_missing_connection_means_the_rules_not_another_ai() {
     let w = world(false);
     let _ext = treat_as_external_for_tests("127.0.0.1");
-    let (mut cfg, id) = external_config("http://127.0.0.1:9", true, true);
+    let (cfg, id) = external_config("http://127.0.0.1:9", true, true);
     let health = ConnectionHealth::default();
     for _ in 0..3 {
         let _ = health.run(
