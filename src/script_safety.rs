@@ -85,6 +85,11 @@ pub enum Reason {
     DeleteNotAlone,
     /// A delete of a path another change of the script also creates or writes.
     DeleteThenChange(String),
+    /// A command left running in the background (sh `&`).
+    Background,
+    /// A loop in a script that changes files: it may never end, or change more than
+    /// the list shows.
+    LoopChange,
 }
 
 impl Reason {
@@ -161,6 +166,19 @@ impl Reason {
             }
             (Self::DeleteThenChange(x), false) => {
                 format!("Another command also writes where this deletes: {x}")
+            }
+            (Self::Background, true) => {
+                "명령을 백그라운드로 실행하는 '&'는 쓸 수 없습니다".to_string()
+            }
+            (Self::Background, false) => {
+                "'&' (running a command in the background) is not allowed".to_string()
+            }
+            (Self::LoopChange, true) => {
+                "파일을 바꾸는 스크립트에는 반복문을 쓸 수 없습니다. 파일마다 한 줄씩 써 주세요"
+                    .to_string()
+            }
+            (Self::LoopChange, false) => {
+                "A script that changes files cannot use loops; write one line per file".to_string()
             }
         }
     }
@@ -453,6 +471,7 @@ impl Lexer<'_> {
                     self.i += 1;
                 }
                 '&' => {
+                    self.out.problems.push(Reason::Background);
                     self.end_statement();
                     self.i += 1;
                 }
@@ -1295,6 +1314,8 @@ struct Ctx<'a> {
     vars: HashMap<String, Option<String>>,
     /// How often each variable is set anywhere (a loop variable counts twice).
     sets: HashMap<String, usize>,
+    /// The first line with a loop.
+    loop_line: Option<usize>,
     plan: Plan,
 }
 
@@ -1307,6 +1328,7 @@ impl<'a> Ctx<'a> {
             base: Some(root.to_path_buf()),
             vars: HashMap::new(),
             sets: HashMap::new(),
+            loop_line: None,
             plan: Plan::default(),
         };
         for l in logical_lines(script, shell) {
@@ -1429,6 +1451,15 @@ impl<'a> Ctx<'a> {
     fn statement(&mut self, words: &[Word], line: usize, alone: bool) {
         for w in words {
             self.check_word(w, line);
+        }
+        if let Some(Word::Lit {
+            text,
+            quoted: false,
+        }) = words.first()
+        {
+            if LOOPS.contains(&text.to_lowercase().as_str()) {
+                self.loop_line.get_or_insert(line);
+            }
         }
         // Assignments.
         if self.shell.ps() {
@@ -2046,10 +2077,27 @@ impl<'a> Ctx<'a> {
                 self.problem(line, Reason::DeleteThenChange(shown(&del, self.root)));
             }
         }
+        if let Some(line) = self.loop_line {
+            if !self.plan.changes.is_empty() {
+                self.problem(line, Reason::LoopChange);
+            }
+        }
         self.plan.problems.sort_by_key(|p| p.line);
         self.plan
     }
 }
+
+/// Words that start a loop, in either shell.
+const LOOPS: &[&str] = &[
+    "while",
+    "until",
+    "for",
+    "foreach",
+    "do",
+    "select",
+    "foreach-object",
+    "%",
+];
 
 /// `NAME=value` (sh).
 fn sh_assignment(word: &str) -> Option<(&str, &str)> {
@@ -2749,6 +2797,51 @@ mod tests {
         assert_eq!(p.changes[1].to, root.join("b/a.txt"));
         let p = sh("mkdir -p b/c\nmv a.txt b/c/d", &root);
         assert_eq!(p.changes[1].to, root.join("b/c/d"));
+    }
+
+    #[test]
+    fn a_background_command_is_refused() {
+        let (_t, root) = folder();
+        for script in ["sleep 100 &", "touch x & ls", "ls&"] {
+            assert!(
+                reasons(&sh(script, &root)).contains(&Reason::Background),
+                "{script}"
+            );
+        }
+        for script in ["ls && pwd", "ls > l.txt 2>&1", "ls &> l.txt"] {
+            assert!(sh(script, &root).can_run(), "{script}");
+        }
+    }
+
+    #[test]
+    fn a_loop_in_a_script_that_changes_files_is_refused() {
+        let (_t, root) = folder();
+        for script in [
+            "while true; do touch x; done",
+            "while true\ndo\n  mkdir out\ndone",
+            "until false; do echo x > l.txt; done",
+        ] {
+            assert!(
+                reasons(&sh(script, &root)).contains(&Reason::LoopChange),
+                "{script}"
+            );
+        }
+        for script in [
+            "while ($true) { New-Item -ItemType File -Path 'x' }",
+            "while ($true) {\n  New-Item -ItemType File -Path 'x'\n}",
+            "do { Set-Content -LiteralPath 'x' -Value 1 } while ($true)",
+            "1..3 | % { Set-Content -LiteralPath 'x' -Value 1 }",
+            "1..3 | ForEach-Object { 'x' } | Out-File -LiteralPath 'l.txt'",
+            "for ($i = 0; $i -lt 3; $i++) { 'x' }\nNew-Item -ItemType Directory -Path 'out'",
+        ] {
+            assert!(
+                reasons(&ps(script, &root)).contains(&Reason::LoopChange),
+                "{script}"
+            );
+        }
+        // A loop that only reads is fine.
+        assert!(sh("while read l; do echo \"$l\"; done < a.txt", &root).can_run());
+        assert!(ps("Get-ChildItem | ForEach-Object { $_.Name }", &root).can_run());
     }
 
     #[test]
