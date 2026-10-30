@@ -913,3 +913,23 @@ fn moving_the_connection_to_another_host_mid_run_stops_the_remaining_batches() {
     assert_eq!(w.requests(), ["POST /v1/systemone"]);
     assert!(win.engine.organize_consent_revoked);
 }
+
+#[test]
+fn a_cancelled_window_run_sends_no_further_request() {
+    let _g = serial();
+    let w = world(false);
+    let srv = external(&w, Some(SLOW));
+    let _ext = treat_as_external_for_tests("127.0.0.1");
+    let (mut cfg, _) = external_config(&srv.base, true, true);
+    let mut win = Window::open(&w, 70);
+    frames_until_requests(&mut win, &mut cfg, &w, 1);
+    win.engine.cancel_organize_classify();
+    assert!(!win.engine.organize_classifying());
+    // Longer than the answer to the batch on the server: the worker sees the flag.
+    for _ in 0..40 {
+        win.frame(&mut cfg);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(w.requests(), ["POST /v1/systemone"]);
+    assert_eq!(win.folders(), rules_plan(70));
+}
