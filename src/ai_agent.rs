@@ -1,5 +1,5 @@
 use crate::ai_connection::{
-    AiEndpoint, AiError, AiFeature, ChatRequest, ConnectionHealth, OpenAiCompatClient,
+    AiEndpoint, AiError, AiFeature, ChatRequest, ConnectionHealth, OpenAiCompatClient, SendGuard,
 };
 use crate::ai_runtime::{LocalModelLine, ModelInstallerHub};
 use crate::config::{AiConfig, ConnectionProfile, FeatureRoute};
@@ -168,6 +168,29 @@ struct ScriptJob {
     local: bool,
     /// The worker is still waiting for the local model to load.
     preparing: Arc<AtomicBool>,
+    /// The connection and host an external request was agreed for; `None` for the
+    /// local model. [`LargeAiAgent::poll`] stops the request once the settings no
+    /// longer allow it.
+    consent: Option<(String, String)>,
+    stop: CancelOnDrop,
+}
+
+/// What the worker's [`SendGuard`] reads.
+#[derive(Debug, Default)]
+struct StopFlags {
+    cancel: AtomicBool,
+    consent_revoked: AtomicBool,
+}
+
+/// The job's [`StopFlags`]; a request nobody waits for any more (the panel went
+/// away) sends nothing more.
+#[derive(Debug, Default)]
+struct CancelOnDrop(Arc<StopFlags>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel.store(true, Ordering::SeqCst);
+    }
 }
 
 /// What the consent prompt says about sending `feature` to `conn`.
@@ -349,6 +372,12 @@ impl LargeAiAgent {
         let payload = ScriptPayload::new(&prompt, active_dir, target_dir, selected_paths);
         let label = format!("{} ({})", target.name, target.model);
         let health = self.health.clone();
+        let consent = Some((
+            id.clone(),
+            crate::ai_connection::url_origin(&target.base_url),
+        ));
+        let stop = CancelOnDrop::default();
+        let flags = stop.0.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let client = OpenAiCompatClient::new(target);
@@ -359,7 +388,11 @@ impl LargeAiAgent {
                 max_tokens: None,
             };
             let id = client.target().id.clone();
-            let result = health.run(&id, || client.chat(&req), std::thread::sleep);
+            let guard = SendGuard {
+                cancel: &flags.cancel,
+                consent_revoked: &flags.consent_revoked,
+            };
+            let result = health.run_guarded(&id, &guard, || client.chat(&req), std::thread::sleep);
             let _ = tx.send(result.map_err(ScriptError::Ai));
         });
         self.job = Some(ScriptJob {
@@ -369,6 +402,8 @@ impl LargeAiAgent {
             label,
             local: false,
             preparing: Arc::new(AtomicBool::new(false)),
+            consent,
+            stop,
         });
         self.pending_review = None;
         self.status_message = Some(if is_ko {
@@ -428,6 +463,8 @@ impl LargeAiAgent {
             label: "Local LFM3".to_string(),
             local: true,
             preparing,
+            consent: None,
+            stop: CancelOnDrop::default(),
         });
         self.pending_review = None;
         self.status_message = Some(if is_ko {
@@ -476,6 +513,14 @@ impl LargeAiAgent {
         let Some(job) = &self.job else {
             return;
         };
+        if let Some((id, origin)) = &job.consent {
+            let given = ai_cfg
+                .connection(id)
+                .is_some_and(|c| &c.origin() == origin && c.has_consent(AiFeature::Script));
+            if !given {
+                job.stop.0.consent_revoked.store(true, Ordering::SeqCst);
+            }
+        }
         let result = match job.rx.try_recv() {
             Ok(r) => r,
             Err(mpsc::TryRecvError::Empty) => return,
@@ -1857,6 +1902,8 @@ mod tests {
             label: "conn (m)".to_string(),
             local,
             preparing: Arc::new(AtomicBool::new(false)),
+            consent: None,
+            stop: CancelOnDrop::default(),
         }
     }
 
