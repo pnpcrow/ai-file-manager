@@ -541,6 +541,14 @@ pub struct LocalModelLine {
 }
 
 impl LocalModelLine {
+    /// Whether the model can answer now: installed, perhaps with an update waiting.
+    pub fn is_ready(&self) -> bool {
+        matches!(
+            self.model,
+            LocalModel::Status(FeatureStatus::Installed | FeatureStatus::UpdateAvailable)
+        )
+    }
+
     /// Whether "설치…" makes sense: not installed, an update, or damaged files.
     pub fn can_install(&self) -> bool {
         matches!(
@@ -1946,6 +1954,28 @@ mod tests {
                 ..installed.clone()
             };
             assert!(!line.can_install());
+        }
+    }
+
+    #[test]
+    fn a_model_is_ready_when_installed_even_with_an_update_waiting() {
+        let line = |model| LocalModelLine {
+            model,
+            name: None,
+            size: 1,
+        };
+        for (model, ready) in [
+            (LocalModel::Status(FeatureStatus::Installed), true),
+            (LocalModel::Status(FeatureStatus::UpdateAvailable), true),
+            (LocalModel::Status(FeatureStatus::NotInstalled), false),
+            (
+                LocalModel::Status(FeatureStatus::Damaged("m".into())),
+                false,
+            ),
+            (LocalModel::Installing, false),
+            (LocalModel::Unavailable, false),
+        ] {
+            assert_eq!(line(model.clone()).is_ready(), ready, "{:?}", model);
         }
     }
 

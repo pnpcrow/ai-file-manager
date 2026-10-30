@@ -780,6 +780,16 @@ fn spawn_worker(shared: &Arc<Shared>, rx: mpsc::Receiver<Cmd>) -> std::io::Resul
         .spawn(move || worker.run())
 }
 
+/// How a role's requests turn the model's thinking off. LFM3 (scripts) thinks by
+/// default; its chat template reads `enable_thinking`, and llama-server passes a
+/// request's `chat_template_kwargs` to the template (server-common.cpp, d05706b).
+fn thinking_off(role: Role) -> ThinkingOff {
+    match role {
+        Role::Script => ThinkingOff::ChatTemplateKwargs,
+        _ => ThinkingOff::None,
+    }
+}
+
 fn target(
     role: Role,
     port: u16,
@@ -794,7 +804,7 @@ fn target(
         model: role.alias().to_string(),
         key,
         timeout: cfg.request_timeout,
-        thinking_off: ThinkingOff::None,
+        thinking_off: thinking_off(role),
         temperature: None,
         max_tokens: None,
         caps,
@@ -827,6 +837,22 @@ impl LocalRuntimeEndpoint {
 
     pub fn base_url(&self) -> &str {
         &self.client.target().base_url
+    }
+
+    /// This server with requests limited to `timeout` instead of the supervisor's
+    /// `request_timeout`, for a feature with its own limit.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        let target = ConnectionTarget {
+            timeout,
+            ..self.client.target().clone()
+        };
+        self.client = OpenAiCompatClient::new(target);
+        self
+    }
+
+    /// How long one request may take.
+    pub fn timeout(&self) -> Duration {
+        self.client.target().timeout
     }
 
     fn watch<T>(&self, r: Result<T, AiError>) -> Result<T, AiError> {
@@ -1945,6 +1971,27 @@ pub fn shutdown_all() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_the_script_model_is_asked_not_to_think() {
+        let cfg = SupervisorConfig::new(crate::llm::store::Layout::new("/x".into()));
+        let of = |role| {
+            target(
+                role,
+                1,
+                SecretString::default(),
+                Capabilities::default(),
+                &cfg,
+            )
+        };
+        assert_eq!(
+            of(Role::Script).thinking_off,
+            ThinkingOff::ChatTemplateKwargs
+        );
+        for role in [Role::Classify, Role::Vision] {
+            assert_eq!(of(role).thinking_off, ThinkingOff::None, "{:?}", role);
+        }
+    }
+
     #[test]
     fn a_big_model_has_minutes_to_load() {
         let cfg = SupervisorConfig::new(crate::llm::store::Layout::new("/x".into()));
