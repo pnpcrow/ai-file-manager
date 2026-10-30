@@ -1709,7 +1709,7 @@ impl<'a> Ctx<'a> {
             ]
             .contains(&name.as_str())
             {
-                return self.change_dir(&args);
+                return self.change_dir(&name, &args, line);
             }
             if ["pop-location", "popd"].contains(&name.as_str()) {
                 self.base = None;
@@ -1725,7 +1725,7 @@ impl<'a> Ctx<'a> {
                 return self.sh_change(&name, &args, line, alone);
             }
             if name == "cd" {
-                return self.change_dir(&args);
+                return self.change_dir(&name, &args, line);
             }
             if name == "find" {
                 for w in &args {
@@ -1871,24 +1871,81 @@ impl<'a> Ctx<'a> {
         )
     }
 
-    fn change_dir(&mut self, args: &[Word]) {
-        let target: Vec<&Word> = args
-            .iter()
-            .filter(|w| !matches!(w, Word::Param(_)))
-            .collect();
-        let to = match target.as_slice() {
-            [w] => self.value(w),
-            _ => None,
-        };
-        self.base = to.and_then(|v| {
-            let p = Path::new(&v);
-            if p.is_absolute() {
-                Some(normalize(p))
-            } else {
-                // Relative to a known place only.
-                self.base.as_ref().map(|b| normalize(&b.join(p)))
+    /// `Set-Location`, `cd`: the new folder must be a checked folder inside the
+    /// working folder; provider drives (`Alias:`, `Temp:`) and options the reader
+    /// does not know are refused.
+    fn change_dir(&mut self, name: &str, args: &[Word], line: usize) {
+        // (name, takes a value taken as written) or a switch.
+        const PS: [(&str, Option<bool>); 4] = [
+            ("path", Some(false)),
+            ("literalpath", Some(true)),
+            ("lp", Some(true)),
+            ("passthru", None),
+        ];
+        let mut target: Option<(&Word, bool)> = None;
+        let mut i = 0;
+        while i < args.len() {
+            let w = &args[i];
+            i += 1;
+            let found = match w {
+                Word::Param(raw) if self.shell.ps() => {
+                    let p = raw.trim_end_matches(':').to_lowercase();
+                    let mut prefixed = PS.iter().filter(|(n, _)| n.starts_with(&p));
+                    let hit = match (
+                        PS.iter().find(|(n, _)| *n == p),
+                        prefixed.next(),
+                        prefixed.next(),
+                    ) {
+                        (Some(h), _, _) | (None, Some(h), None) if !p.is_empty() => h.1,
+                        _ => {
+                            return self.problem(line, Reason::Option(name.into(), format!("-{p}")))
+                        }
+                    };
+                    match hit {
+                        None => {
+                            if raw.ends_with(':') {
+                                i += 1;
+                            }
+                            continue;
+                        }
+                        Some(literal) => match args.get(i) {
+                            Some(v) => {
+                                i += 1;
+                                (v, literal)
+                            }
+                            None => {
+                                return self
+                                    .problem(line, Reason::UnknownPath(format!("{name} -{p}")))
+                            }
+                        },
+                    }
+                }
+                Word::Param(_) | Word::Op(_) => {
+                    return self.problem(line, Reason::Option(name.into(), w.text()));
+                }
+                w => (w, !self.shell.ps()),
+            };
+            if target.replace(found).is_some() {
+                return self.problem(line, Reason::Option(name.into(), found.0.text()));
             }
-        });
+        }
+        let Some((w, literal)) = target else {
+            // `cd` alone goes home (sh); later relative paths are unknown.
+            self.base = None;
+            return;
+        };
+        self.base = match self.value(w) {
+            // sh `cd -`: the folder before.
+            Some(v) if v == "-" && !self.shell.ps() => {
+                self.problem(line, Reason::Special(v));
+                None
+            }
+            Some(v) => self.checked(line, &v, literal),
+            None => {
+                self.problem(line, Reason::UnknownPath(w.text()));
+                None
+            }
+        };
     }
 
     /// `>` and `>>` targets are written.
@@ -2715,7 +2772,10 @@ mod tests {
                 &format!("Set-Location '{up}'\nRemove-Item -LiteralPath 'other.txt'"),
                 &root
             )),
-            vec![Reason::Outside("other.txt".into())]
+            vec![
+                Reason::Outside(up.clone()),
+                Reason::UnknownPath("other.txt".into())
+            ]
         );
         // Absolute paths inside are fine.
         let inside = root.join("docs/b.txt").display().to_string();
@@ -2875,10 +2935,14 @@ mod tests {
             vec![change(2, ChangeKind::Delete, None, root.join("docs/b.txt"))]
         );
         // After `cd` to an unknown place, relative paths are unknown.
+        let unknown = |p: &str| Reason::UnknownPath(p.into());
         let p = sh("cd \"$X\"\nrm b.txt", &root);
-        assert_eq!(reasons(&p), vec![Reason::UnknownPath("b.txt".into())]);
+        assert_eq!(reasons(&p), vec![unknown("$X"), unknown("b.txt")]);
         let p = sh("cd \"$X\"\ncd docs\nrm b.txt", &root);
-        assert_eq!(reasons(&p), vec![Reason::UnknownPath("b.txt".into())]);
+        assert_eq!(
+            reasons(&p),
+            vec![unknown("$X"), unknown("docs"), unknown("b.txt")]
+        );
     }
 
     #[test]
@@ -3005,6 +3069,69 @@ mod tests {
                 "{script}"
             );
         }
+    }
+
+    #[test]
+    fn the_folder_a_script_changes_to_is_checked() {
+        let (_t, root) = folder();
+        let outside = tempfile::tempdir().unwrap();
+        let out = outside.path().display().to_string();
+        for (script, want) in [
+            (
+                format!("Set-Location '{out}'"),
+                Reason::Outside(out.clone()),
+            ),
+            (
+                format!("Set-Location -LiteralPath:'{out}'"),
+                Reason::Outside(out.clone()),
+            ),
+            (
+                format!("Push-Location '{out}'"),
+                Reason::Outside(out.clone()),
+            ),
+            (
+                "Set-Location Alias:".into(),
+                Reason::Special("Alias:".into()),
+            ),
+            (
+                "Set-Location Temp:\\".into(),
+                Reason::Special("Temp:\\".into()),
+            ),
+            ("cd Variable:".into(), Reason::Special("Variable:".into())),
+            (
+                "Set-Location $nowhere".into(),
+                Reason::UnknownPath("$nowhere".into()),
+            ),
+            ("Set-Location '*'".into(), Reason::Wildcard("*".into())),
+            (
+                "Push-Location -StackName s 'docs'".into(),
+                Reason::Option("push-location".into(), "-stackname".into()),
+            ),
+            (
+                "Set-Location 'docs' 'x'".into(),
+                Reason::Option("set-location".into(), "x".into()),
+            ),
+        ] {
+            assert_eq!(reasons(&ps(&script, &root)), [want], "{script}");
+        }
+        for (script, want) in [
+            (format!("cd '{out}'"), Reason::Outside(out.clone())),
+            ("cd -".into(), Reason::Special("-".into())),
+            (
+                "cd -P docs".into(),
+                Reason::Option("cd".into(), "-P".into()),
+            ),
+        ] {
+            assert_eq!(reasons(&sh(&script, &root)), [want], "{script}");
+        }
+        let p = ps(
+            "Set-Location -LiteralPath 'docs' -PassThru\nRemove-Item 'x.txt'",
+            &root,
+        );
+        assert!(p.can_run(), "{:?}", p.problems);
+        assert_eq!(p.changes[0].to, root.join("docs").join("x.txt"));
+        let p = sh("cd docs\nrm x.txt", &root);
+        assert_eq!(p.changes[0].to, root.join("docs").join("x.txt"));
     }
 
     #[test]
