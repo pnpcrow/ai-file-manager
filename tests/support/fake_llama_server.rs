@@ -27,6 +27,10 @@
 //! file before it is answered. With `AIFM_FAKE_REQUEST_LOG` set, every other request
 //! appends `METHOD path` to that file.
 //!
+//! With `AIFM_FAKE_CHAT` set, an ordinary chat request (not classify JSON) is answered
+//! with that text instead of "OK from …", and with `AIFM_FAKE_BODY_LOG` set its body
+//! is appended to that file as one line.
+//!
 //! `POST /v1/systemone` (b11945's decision API) answers as `AIFM_FAKE_DECIDE` says;
 //! unset, it is 404 like a server without the route:
 //!
@@ -70,6 +74,8 @@ pub const MODE_ENV: &str = "AIFM_FAKE_MODE";
 pub const HEALTH_LOG_ENV: &str = "AIFM_FAKE_HEALTH_LOG";
 pub const REQUEST_LOG_ENV: &str = "AIFM_FAKE_REQUEST_LOG";
 pub const DECIDE_ENV: &str = "AIFM_FAKE_DECIDE";
+pub const CHAT_ENV: &str = "AIFM_FAKE_CHAT";
+pub const BODY_LOG_ENV: &str = "AIFM_FAKE_BODY_LOG";
 
 fn append(log_env: &str, line: &str) {
     if let Ok(log) = std::env::var(log_env) {
@@ -334,6 +340,18 @@ fn handle(stream: TcpStream, mode: &str, key: &str, alias: &str, ready: bool) {
         }
         ("POST", "/v1/chat/completions") if mode == "badchat" => {
             (500, r#"{"error":{"message":"broken"}}"#.to_string())
+        }
+        ("POST", "/v1/chat/completions") if std::env::var(CHAT_ENV).is_ok() => {
+            append(BODY_LOG_ENV, &String::from_utf8_lossy(&body));
+            if let Some(ms) = mode.strip_prefix("slowchat:") {
+                std::thread::sleep(Duration::from_millis(ms.parse().unwrap()));
+            }
+            let text = std::env::var(CHAT_ENV).unwrap();
+            (
+                200,
+                serde_json::json!({"choices":[{"message":{"role":"assistant","content":text}}]})
+                    .to_string(),
+            )
         }
         ("POST", "/v1/chat/completions") => {
             if let Some(ms) = mode.strip_prefix("slowchat:") {

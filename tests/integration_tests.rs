@@ -666,7 +666,7 @@ fn test_external_ai_failure_does_not_fall_back_to_rule_template() {
     assert!(msg.contains("failed"), "{}", msg);
     assert!(agent.can_retry, "a failure offers 'try again'");
 
-    // There is no built-in script model: Local is an error, not the rule template.
+    // Without a local runtime, Local is an error, not the rule template.
     let mut ai_cfg = AppConfig::default().ai;
     ai_cfg.set_route(
         ai_file_manager::ai_connection::AiFeature::Script,

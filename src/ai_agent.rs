@@ -4,11 +4,23 @@ use crate::ai_connection::{
 use crate::config::{AiConfig, ConnectionProfile, FeatureRoute};
 use crate::fs_engine::FileEntry;
 use crate::i18n::I18n;
+use crate::llm::launch::Role;
+use crate::llm::store::Layout;
+use crate::llm::supervisor::{self, RuntimeError};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
+
+/// How long one local script request may take (the plan's 60 s, as for external
+/// script connections).
+pub const LOCAL_SCRIPT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a script request waits for the local model to load before it says
+/// "준비 중" and offers to try again. Loading goes on in the background.
+pub const LOCAL_SCRIPT_READY_WAIT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SecurityRiskLevel {
@@ -116,12 +128,25 @@ impl ScriptPayload {
     }
 }
 
+/// Why a script request failed.
+#[derive(Debug)]
+enum ScriptError {
+    /// The request to a connection or to the local server.
+    Ai(AiError),
+    /// The local model could not be used (not installed, still loading, …).
+    Runtime(RuntimeError),
+}
+
 /// A script request running on a worker thread.
 struct ScriptJob {
-    rx: mpsc::Receiver<Result<String, AiError>>,
+    rx: mpsc::Receiver<Result<String, ScriptError>>,
     prompt: String,
     working_dir: PathBuf,
     label: String,
+    /// The built-in model, not a connection.
+    local: bool,
+    /// The worker is still waiting for the local model to load.
+    preparing: Arc<AtomicBool>,
 }
 
 /// What the consent prompt says about sending `feature` to `conn`.
@@ -167,6 +192,13 @@ pub struct LargeAiAgent {
     pub save_requested: bool,
     /// The last request failed; offer "try again".
     pub can_retry: bool,
+    /// The data folder of the built-in runtime, for the Local route (the app sets it
+    /// from the model hub). `None`: no local model on this computer.
+    pub runtime_layout: Option<Layout>,
+    /// Limit for one local request ([`LOCAL_SCRIPT_TIMEOUT`]).
+    pub local_timeout: Duration,
+    /// How long to wait for the local model to load ([`LOCAL_SCRIPT_READY_WAIT`]).
+    pub local_ready_wait: Duration,
     show_preview: bool,
     job: Option<ScriptJob>,
 }
@@ -183,6 +215,9 @@ impl Default for LargeAiAgent {
             pending_consent: None,
             save_requested: false,
             can_retry: false,
+            runtime_layout: None,
+            local_timeout: LOCAL_SCRIPT_TIMEOUT,
+            local_ready_wait: LOCAL_SCRIPT_READY_WAIT,
             show_preview: false,
             job: None,
         }
@@ -226,13 +261,9 @@ impl LargeAiAgent {
         // reported as an error and nothing is queued for review.
         let id = match &ai_cfg.routes.script {
             FeatureRoute::External(id) => id.clone(),
-            // No built-in script model yet; never substitute the rule template.
+            // The built-in model; when it cannot answer, never the rule template.
             FeatureRoute::Local => {
-                self.fail(if is_ko {
-                    "❌ 내장 로컬 스크립트 모델은 아직 없습니다. [AI 연결 설정]에서 연결이나 규칙 템플릿을 고르세요.".to_string()
-                } else {
-                    "❌ There is no built-in script model yet. Pick a connection or the rule template in [AI Connection Settings].".to_string()
-                });
+                self.start_local(prompt, active_dir, target_dir, selected_paths, is_ko);
                 return;
             }
             FeatureRoute::Off => {
@@ -308,13 +339,15 @@ impl LargeAiAgent {
             };
             let id = client.target().id.clone();
             let result = health.run(&id, || client.chat(&req), std::thread::sleep);
-            let _ = tx.send(result);
+            let _ = tx.send(result.map_err(ScriptError::Ai));
         });
         self.job = Some(ScriptJob {
             rx,
             prompt,
             working_dir: active_dir.to_path_buf(),
             label,
+            local: false,
+            preparing: Arc::new(AtomicBool::new(false)),
         });
         self.pending_review = None;
         self.status_message = Some(if is_ko {
@@ -322,6 +355,72 @@ impl LargeAiAgent {
         } else {
             "⏳ The AI is writing the script…".to_string()
         });
+    }
+
+    /// Sends the request to the built-in LFM3 model on a worker thread: it waits up to
+    /// [`Self::local_ready_wait`] for the model, then asks with thinking off and
+    /// [`Self::local_timeout`]. Nothing leaves the computer, so no consent is asked.
+    fn start_local(
+        &mut self,
+        prompt: String,
+        active_dir: &Path,
+        target_dir: &Path,
+        selected_paths: &[PathBuf],
+        is_ko: bool,
+    ) {
+        let Some(layout) = self.runtime_layout.clone() else {
+            self.fail(if is_ko {
+                "❌ 이 컴퓨터에서는 로컬 스크립트 모델을 쓸 수 없습니다. [AI 연결 설정]에서 연결이나 규칙 템플릿을 고르세요.".to_string()
+            } else {
+                "❌ The local script model cannot be used on this computer. Pick a connection or the rule template in [AI Connection Settings].".to_string()
+            });
+            return;
+        };
+        let payload = ScriptPayload::new(&prompt, active_dir, target_dir, selected_paths);
+        let (wait, timeout) = (self.local_ready_wait, self.local_timeout);
+        let preparing = Arc::new(AtomicBool::new(true));
+        let flag = preparing.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = match supervisor::for_layout(&layout).endpoint_within(Role::Script, wait) {
+                Ok(endpoint) => {
+                    flag.store(false, Ordering::SeqCst);
+                    let req = ChatRequest {
+                        system: payload.system,
+                        user: payload.user,
+                        image_data_url: None,
+                        max_tokens: None,
+                    };
+                    endpoint
+                        .with_timeout(timeout)
+                        .chat(&req)
+                        .map_err(ScriptError::Ai)
+                }
+                Err(e) => Err(ScriptError::Runtime(e)),
+            };
+            let _ = tx.send(result);
+        });
+        self.job = Some(ScriptJob {
+            rx,
+            prompt,
+            working_dir: active_dir.to_path_buf(),
+            label: "Local LFM3".to_string(),
+            local: true,
+            preparing,
+        });
+        self.pending_review = None;
+        self.status_message = Some(if is_ko {
+            "⏳ 로컬 AI가 스크립트를 만드는 중입니다…".to_string()
+        } else {
+            "⏳ The local AI is writing the script…".to_string()
+        });
+    }
+
+    /// The running request still waits for the local model to load ("모델 준비 중").
+    pub fn is_preparing(&self) -> bool {
+        self.job
+            .as_ref()
+            .is_some_and(|j| j.preparing.load(Ordering::SeqCst))
     }
 
     /// Takes the user's answer to [`Self::pending_consent`]. A yes is recorded only for
@@ -359,9 +458,9 @@ impl LargeAiAgent {
         let result = match job.rx.try_recv() {
             Ok(r) => r,
             Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                Err(AiError::BadResponse("worker stopped".to_string()))
-            }
+            Err(mpsc::TryRecvError::Disconnected) => Err(ScriptError::Ai(AiError::BadResponse(
+                "worker stopped".to_string(),
+            ))),
         };
         let job = self.job.take().expect("checked above");
         match result {
@@ -393,16 +492,20 @@ impl LargeAiAgent {
             }
             Err(err) => {
                 // `AiError` texts are already redacted.
+                let why = match &err {
+                    ScriptError::Ai(e) => e.message(is_ko),
+                    ScriptError::Runtime(e) => e.message(is_ko),
+                };
+                let source = match (job.local, is_ko) {
+                    (true, true) => "로컬 AI",
+                    (true, false) => "local AI",
+                    (false, true) => "외부 AI 연결",
+                    (false, false) => "external AI connection",
+                };
                 self.fail(if is_ko {
-                    format!(
-                        "❌ 스크립트 생성 실패 (외부 AI 연결): {}",
-                        err.message(true)
-                    )
+                    format!("❌ 스크립트 생성 실패 ({}): {}", source, why)
                 } else {
-                    format!(
-                        "❌ Script generation failed (external AI connection): {}",
-                        err.message(false)
-                    )
+                    format!("❌ Script generation failed ({}): {}", source, why)
                 });
             }
         }
@@ -1682,18 +1785,74 @@ fn escaped_json_string_end(b: &[u8], start: usize) -> Option<usize> {
 mod tests {
     use super::*;
 
+    fn job(rx: mpsc::Receiver<Result<String, ScriptError>>, local: bool) -> ScriptJob {
+        ScriptJob {
+            rx,
+            prompt: "p".to_string(),
+            working_dir: PathBuf::from("."),
+            label: "conn (m)".to_string(),
+            local,
+            preparing: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn a_failure_names_where_the_script_was_asked_for() {
+        for (local, is_ko, source) in [
+            (true, true, "(로컬 AI)"),
+            (true, false, "(local AI)"),
+            (false, true, "(외부 AI 연결)"),
+            (false, false, "(external AI connection)"),
+        ] {
+            let (tx, rx) = mpsc::channel::<Result<String, ScriptError>>();
+            tx.send(Err(ScriptError::Runtime(RuntimeError::Preparing(
+                Role::Script,
+            ))))
+            .unwrap();
+            let mut agent = LargeAiAgent {
+                job: Some(job(rx, local)),
+                ..LargeAiAgent::default()
+            };
+            agent.poll(&AiConfig::default(), is_ko);
+            let msg = agent.status_message.clone().unwrap_or_default();
+            assert!(msg.contains(source), "{}", msg);
+            assert!(
+                msg.contains(if is_ko { "준비 중" } else { "getting ready" }),
+                "{}",
+                msg
+            );
+            assert!(agent.can_retry);
+            assert!(agent.pending_review.is_none());
+        }
+    }
+
+    #[test]
+    fn the_local_route_without_a_runtime_is_an_error_not_the_rule_template() {
+        let dir = std::env::temp_dir();
+        let mut cfg = AiConfig::default();
+        cfg.set_route(AiFeature::Script, FeatureRoute::Local);
+        let mut agent = LargeAiAgent {
+            prompt_input: "Move all PDFs into a Documents folder".to_string(),
+            ..LargeAiAgent::default()
+        };
+        agent.request_script_generation(&cfg, &dir, &dir, &[], &[], true);
+        assert!(!agent.is_busy());
+        assert!(agent.pending_review.is_none());
+        assert!(agent.can_retry);
+        assert!(agent
+            .status_message
+            .clone()
+            .unwrap_or_default()
+            .contains("로컬 스크립트 모델을 쓸 수 없습니다"));
+    }
+
     #[test]
     fn a_worker_that_stops_without_answering_is_reported_as_a_failure() {
         for is_ko in [false, true] {
-            let (tx, rx) = mpsc::channel::<Result<String, AiError>>();
+            let (tx, rx) = mpsc::channel::<Result<String, ScriptError>>();
             drop(tx);
             let mut agent = LargeAiAgent {
-                job: Some(ScriptJob {
-                    rx,
-                    prompt: "p".to_string(),
-                    working_dir: PathBuf::from("."),
-                    label: "conn (m)".to_string(),
-                }),
+                job: Some(job(rx, false)),
                 ..LargeAiAgent::default()
             };
             agent.poll(&AiConfig::default(), is_ko);
@@ -1741,15 +1900,10 @@ mod tests {
             ("<think></think>\n```\n```", false),
             ("  ", false),
         ] {
-            let (tx, rx) = mpsc::channel::<Result<String, AiError>>();
+            let (tx, rx) = mpsc::channel::<Result<String, ScriptError>>();
             tx.send(Ok(answer.to_string())).unwrap();
             let mut agent = LargeAiAgent {
-                job: Some(ScriptJob {
-                    rx,
-                    prompt: "p".to_string(),
-                    working_dir: PathBuf::from("."),
-                    label: "conn (m)".to_string(),
-                }),
+                job: Some(job(rx, true)),
                 ..LargeAiAgent::default()
             };
             agent.poll(&AiConfig::default(), is_ko);
