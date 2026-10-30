@@ -6,8 +6,8 @@
 //! own: a description is shown, and a name is a rename proposal the user ticks.
 
 use crate::ai_connection::{
-    AiEndpoint, AiError, AiFeature, ChatRequest, ConnectionHealth, ConnectionTarget,
-    OpenAiCompatClient,
+    AiEndpoint, AiError, AiFeature, ChatRequest, ConnectionHealth, ConnectionTarget, Halt,
+    OpenAiCompatClient, SendGuard,
 };
 use crate::ai_runtime::{LocalModel, LocalModelLine, ModelInstallerHub};
 use crate::config::{AiConfig, FeatureRoute};
@@ -401,6 +401,16 @@ pub struct Progress {
     pub consent_revoked: AtomicBool,
 }
 
+impl Progress {
+    /// What every image is checked against right before it is sent.
+    pub fn guard(&self) -> SendGuard<'_> {
+        SendGuard {
+            cancel: &self.cancel,
+            consent_revoked: &self.consent_revoked,
+        }
+    }
+}
+
 /// The result of a run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Outcome {
@@ -465,8 +475,9 @@ pub fn run(
             let id = target.id.clone();
             let client = OpenAiCompatClient::new(target);
             let sleep = |d: Duration| std::thread::sleep(d);
+            let guard = progress.guard();
             each(task, paths, progress, is_ko, &mut out, true, |req| {
-                health.run(&id, || client.chat(req), sleep)
+                health.run_guarded(&id, &guard, || client.chat(req), sleep)
             });
         }
     }
@@ -480,26 +491,46 @@ fn each(
     is_ko: bool,
     out: &mut Outcome,
     external: bool,
+    ask: impl FnMut(&ChatRequest) -> Result<String, AiError>,
+) {
+    let thumb = |path: &Path| thumbnail_data_url(path, is_ko);
+    each_with(task, paths, progress, is_ko, out, external, thumb, ask);
+}
+
+/// [`each`] with the reduced copy made by `thumb`.
+#[allow(clippy::too_many_arguments)]
+fn each_with(
+    task: Task,
+    paths: &[PathBuf],
+    progress: &Progress,
+    is_ko: bool,
+    out: &mut Outcome,
+    external: bool,
+    mut thumb: impl FnMut(&Path) -> Result<String, String>,
     mut ask: impl FnMut(&ChatRequest) -> Result<String, AiError>,
 ) {
+    let guard = progress.guard();
     for path in paths {
-        if progress.cancel.load(Ordering::SeqCst) {
-            out.cancelled = true;
-            return;
-        }
         // Checked before every image: a consent revoked mid-run sends nothing more.
-        if progress.consent_revoked.load(Ordering::SeqCst) {
-            out.consent_revoked = true;
-            out.note = Some(if is_ko {
-                "중단됨: 이미지 설명 동의가 철회되어 남은 이미지는 보내지 않았습니다.".into()
-            } else {
-                "Stopped: the consent for image description was revoked, so the remaining images were not sent.".into()
-            });
+        if let Err(halt) = guard.check() {
+            stop(halt, is_ko, out);
             return;
         }
-        let answer = thumbnail_data_url(path, is_ko).map(|url| ask(&request(task, url, is_ko)));
+        let url = thumb(path);
+        // Checked again right before sending, with the guard every external send (and
+        // retry) goes through: a big image takes seconds to decode, and a cancel or a
+        // revoked consent meanwhile must keep it here.
+        let answer = url.map(|url| match guard.check() {
+            Ok(()) => ask(&request(task, url, is_ko)),
+            Err(halt) => Err(AiError::Stopped(halt)),
+        });
         let result = match answer {
             Err(e) => Err(e),
+            Ok(Err(AiError::Stopped(halt))) => {
+                let why = stop(halt, is_ko, out);
+                out.answers.push((path.clone(), Err(why)));
+                return;
+            }
             Ok(Err(e)) => {
                 let who = match (external, is_ko) {
                     (true, true) => "외부 AI 연결",
@@ -517,6 +548,30 @@ fn each(
         };
         out.answers.push((path.clone(), result));
         progress.done.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Records in `out` why the run stopped; returns the line for an image not sent.
+fn stop(halt: Halt, is_ko: bool, out: &mut Outcome) -> String {
+    match halt {
+        Halt::Cancelled => {
+            out.cancelled = true;
+            if is_ko {
+                "취소되어 보내지 않았습니다.".into()
+            } else {
+                "Cancelled; not sent.".into()
+            }
+        }
+        Halt::ConsentRevoked => {
+            out.consent_revoked = true;
+            let note: String = if is_ko {
+                "중단됨: 이미지 설명 동의가 철회되어 남은 이미지는 보내지 않았습니다.".into()
+            } else {
+                "Stopped: the consent for image description was revoked, so the remaining images were not sent.".into()
+            };
+            out.note = Some(note.clone());
+            note
+        }
     }
 }
 
@@ -997,6 +1052,68 @@ mod tests {
             assert_eq!(out.consent_revoked, revoke);
             assert_eq!(out.note.is_some(), revoke);
         }
+    }
+
+    #[test]
+    fn a_cancel_or_revoke_while_the_copy_is_made_sends_nothing() {
+        let (_dir, paths) = three_images();
+        for revoke in [false, true] {
+            let progress = Progress::default();
+            let mut out = Outcome::default();
+            let mut asked = 0;
+            let thumb = |_: &Path| {
+                if revoke {
+                    progress.consent_revoked.store(true, Ordering::SeqCst);
+                } else {
+                    progress.cancel.store(true, Ordering::SeqCst);
+                }
+                Ok("data:image/jpeg;base64,".to_string())
+            };
+            each_with(
+                Task::Name,
+                &paths,
+                &progress,
+                true,
+                &mut out,
+                true,
+                thumb,
+                |_| {
+                    asked += 1;
+                    Ok("name".into())
+                },
+            );
+            assert_eq!(asked, 0);
+            assert_eq!(out.answers.len(), 1);
+            assert_eq!(out.answers[0].0, paths[0]);
+            let why = out.answers[0].1.clone().unwrap_err();
+            assert_eq!(out.cancelled, !revoke);
+            assert_eq!(out.consent_revoked, revoke);
+            if revoke {
+                assert!(why.contains("동의가 철회"), "{}", why);
+            } else {
+                assert!(why.contains("취소"), "{}", why);
+            }
+            assert_eq!(progress.done.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn a_send_the_guard_stopped_is_a_stop_not_a_failure() {
+        let (_dir, paths) = three_images();
+        let progress = Progress::default();
+        let mut out = Outcome::default();
+        let mut asked = 0;
+        each(Task::Name, &paths, &progress, false, &mut out, true, |_| {
+            asked += 1;
+            Err(AiError::Stopped(Halt::ConsentRevoked))
+        });
+        assert_eq!(asked, 1);
+        assert!(out.consent_revoked && !out.cancelled);
+        assert_eq!(out.answers.len(), 1);
+        let why = out.answers[0].1.clone().unwrap_err();
+        assert!(why.starts_with("Stopped: the consent"), "{}", why);
+        assert_eq!(out.note, Some(why));
+        assert_eq!(progress.done.load(Ordering::SeqCst), 0);
     }
 
     #[test]

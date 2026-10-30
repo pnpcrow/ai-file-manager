@@ -412,3 +412,62 @@ fn the_rename_plan_offers_the_models_names_unticked_and_applies_only_ticked_ones
     assert!(!w.images[1].exists());
     assert!(dir.join("Sunset_over_the_sea.png").exists());
 }
+
+#[test]
+fn a_consent_revoked_while_a_big_image_is_reduced_sends_nothing() {
+    use ai_file_manager::ai_connection::AiFeature;
+    use ai_file_manager::config::{AppConfig, ConnectionPreset, FeatureRoute};
+    let _g = serial();
+    let w = world(true);
+    let srv = server(&w);
+    // A camera-sized photo: reducing it takes far longer than the revoke below.
+    let big = w.tmp.path().join("big.bmp");
+    image::RgbImage::from_pixel(6000, 4000, image::Rgb([200, 40, 40]))
+        .save(&big)
+        .unwrap();
+    let mut cfg = AppConfig::default().ai;
+    let id = cfg.add_connection(ConnectionPreset::LlamaServer);
+    *cfg.key_mut(&id) = KEY.into();
+    let conn = cfg.connection_mut(&id).unwrap();
+    conn.base_url = srv.base.clone();
+    conn.model = "vl-model".into();
+    conn.caps.vision = true;
+    cfg.set_route(AiFeature::Vision, FeatureRoute::External(id.clone()));
+    let health = ConnectionHealth::default();
+    let route = ai_file_manager::vision::route_for(
+        &cfg,
+        || panic!("the local model is not looked at"),
+        Some(&w.layout),
+        &health,
+        std::time::Instant::now(),
+    )
+    .unwrap();
+    let progress = Progress::default();
+    let started = std::time::Instant::now();
+    let out = std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            progress.consent_revoked.store(true, Ordering::SeqCst);
+        });
+        run(
+            Task::Describe,
+            std::slice::from_ref(&big),
+            route,
+            &health,
+            &progress,
+            false,
+            Limits::default(),
+        )
+    });
+    assert!(
+        started.elapsed() > Duration::from_millis(150),
+        "the image was reduced before the revoke: {:?}",
+        started.elapsed()
+    );
+    assert!(out.consent_revoked && !out.cancelled);
+    assert_eq!(out.answers.len(), 1);
+    let why = out.answers[0].1.clone().unwrap_err();
+    assert!(why.starts_with("Stopped: the consent"), "{why}");
+    assert_eq!(progress.done.load(Ordering::SeqCst), 0);
+    assert!(w.image_requests().is_empty());
+}
