@@ -494,11 +494,13 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn read(p: PathBuf) -> String {
         fs::read_to_string(p).unwrap()
     }
 
     /// Runs `script` (sh) the way the app does, with `ok` as its ending.
+    #[cfg(unix)]
     fn run(f: &Folder, script: &str, ok: bool) -> (Plan, PathBuf, RunLog) {
         let p = plan(script, &f.root, Shell::Sh);
         assert!(p.can_run(), "{:?}", p.problems);
