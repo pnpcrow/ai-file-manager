@@ -366,7 +366,16 @@ impl LargeAiAgent {
         let job = self.job.take().expect("checked above");
         match result {
             Ok(text) => {
-                let code = strip_code_fences(&text);
+                let code = strip_code_fences(&strip_think(&text));
+                if code.trim().is_empty() {
+                    // Only thinking, or nothing: never fill in another script.
+                    self.fail(if is_ko {
+                        "❌ 모델이 스크립트 없이 답했습니다. 다시 시도해 보세요.".to_string()
+                    } else {
+                        "❌ The model answered without a script. Try again.".to_string()
+                    });
+                    return;
+                }
                 let explanation = if is_ko {
                     format!("{}이(가) 만든 스크립트입니다.", job.label)
                 } else {
@@ -1304,6 +1313,31 @@ fn build_system_instruction(
     )
 }
 
+/// `raw` without the model's thinking: every `<think>…</think>` block (LFM3 writes an
+/// empty one even with thinking off), an unclosed `<think>` and all after it, and
+/// everything up to a `</think>` that has no opening tag (a template that opened the
+/// block itself).
+fn strip_think(raw: &str) -> String {
+    const OPEN: &str = "<think>";
+    const CLOSE: &str = "</think>";
+    let mut rest = raw;
+    if let Some(end) = rest.find(CLOSE) {
+        if !rest[..end].contains(OPEN) {
+            rest = &rest[end + CLOSE.len()..];
+        }
+    }
+    let mut out = String::with_capacity(rest.len());
+    while let Some(start) = rest.find(OPEN) {
+        out.push_str(&rest[..start]);
+        match rest[start..].find(CLOSE) {
+            Some(end) => rest = &rest[start + end + CLOSE.len()..],
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn strip_code_fences(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.starts_with("```") {
@@ -1673,6 +1707,60 @@ mod tests {
                     "스크립트 생성 실패"
                 } else {
                     "failed"
+                }),
+                "{}",
+                msg
+            );
+        }
+    }
+
+    #[test]
+    fn thinking_is_taken_out_of_the_answer() {
+        let script = "Get-ChildItem *.pdf";
+        for raw in [
+            "<think></think>\nGet-ChildItem *.pdf",
+            "<think>\nThe user wants PDFs.\n</think>\n\nGet-ChildItem *.pdf",
+            "Get-ChildItem *.pdf<think>hm</think>",
+            "<think>a</think><think>b</think>Get-ChildItem *.pdf",
+            "reasoning the template opened\n</think>\nGet-ChildItem *.pdf",
+        ] {
+            assert_eq!(strip_think(raw).trim(), script, "{:?}", raw);
+        }
+        assert_eq!(strip_think("Get-ChildItem *.pdf<think>cut off"), script);
+        assert_eq!(strip_think("<think>only thinking</think>").trim(), "");
+        assert_eq!(strip_think(script), script);
+        // Then the fence goes, as before.
+        let fenced = "<think></think>\n```powershell\nGet-ChildItem *.pdf\n```";
+        assert_eq!(strip_code_fences(&strip_think(fenced)), script);
+    }
+
+    #[test]
+    fn an_answer_with_only_thinking_is_a_failure_not_a_script() {
+        for (answer, is_ko) in [
+            ("<think>I would move the PDFs.</think>", true),
+            ("<think></think>\n```\n```", false),
+            ("  ", false),
+        ] {
+            let (tx, rx) = mpsc::channel::<Result<String, AiError>>();
+            tx.send(Ok(answer.to_string())).unwrap();
+            let mut agent = LargeAiAgent {
+                job: Some(ScriptJob {
+                    rx,
+                    prompt: "p".to_string(),
+                    working_dir: PathBuf::from("."),
+                    label: "conn (m)".to_string(),
+                }),
+                ..LargeAiAgent::default()
+            };
+            agent.poll(&AiConfig::default(), is_ko);
+            assert!(agent.pending_review.is_none(), "{:?}", answer);
+            assert!(agent.can_retry);
+            let msg = agent.status_message.clone().unwrap_or_default();
+            assert!(
+                msg.contains(if is_ko {
+                    "스크립트 없이"
+                } else {
+                    "without a script"
                 }),
                 "{}",
                 msg
