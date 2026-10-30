@@ -863,6 +863,10 @@ mod tests {
         assert!(scope.still_given(&cfg));
         cfg.connection_mut(&id).unwrap().base_url = "https://other.example.com/v1".into();
         assert!(!scope.still_given(&cfg));
+        // Pointed at this computer, the connection needs no consent, but the run was
+        // set up for the external host and still sends there.
+        cfg.connection_mut(&id).unwrap().base_url = "http://127.0.0.1:8080/v1".into();
+        assert!(!scope.still_given(&cfg));
 
         let (mut cfg, id) = external_config(true);
         let scope = ConsentScope::of(&route(&cfg, installed()).unwrap()).unwrap();

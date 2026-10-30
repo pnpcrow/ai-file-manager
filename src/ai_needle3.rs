@@ -2420,6 +2420,15 @@ mod tests {
     }
 
     #[test]
+    fn a_name_taken_by_a_file_outside_the_list_gets_a_number() {
+        let (dir, mut entries) = folder(&["a.jpg", "Cat.jpg"]);
+        entries.retain(|e| e.name == "a.jpg");
+        let names = named(dir.path(), &[("a.jpg", Ok("Cat.jpg"))]);
+        let plan = image_name_plan(&entries, &names, &[], true);
+        assert_eq!(plan[0].proposed_name, "Cat_2.jpg");
+    }
+
+    #[test]
     fn a_name_that_leaves_the_folder_is_refused() {
         let (dir, entries) = folder(&["a.jpg"]);
         let names = named(dir.path(), &[("a.jpg", Ok("../a2.jpg"))]);
