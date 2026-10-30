@@ -220,6 +220,125 @@ pub fn take() -> Batch {
     queue().take(Instant::now())
 }
 
+/// Starts listening for the system's "open documents" events. Call it on the main
+/// thread before the event loop runs. Does nothing outside macOS.
+pub fn install() {
+    #[cfg(target_os = "macos")]
+    mac::install();
+}
+
+/// The macOS part: an Apple Event handler for "open documents".
+///
+/// winit (under eframe) owns the application delegate and does not forward
+/// `application:openURLs:`, so the app does not touch the delegate. It installs its own
+/// handler with `NSAppleEventManager`, the public API AppKit itself uses for this event.
+/// AppKit puts its default handlers in place while launching, so the handler is
+/// installed (again) on `NSApplicationWillFinishLaunchingNotification`, which comes
+/// after that and before the launch's own "open documents" event.
+#[cfg(target_os = "macos")]
+mod mac {
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, NSObject, Sel};
+    use objc2::{define_class, msg_send, sel, AllocAnyThread, MainThreadMarker};
+    use objc2_foundation::{
+        NSAppleEventDescriptor, NSAppleEventManager, NSInteger, NSNotification,
+        NSNotificationCenter, NSString,
+    };
+
+    // Four-character codes from the Apple Event Manager (AppleEvents.h, AEDataModel.h).
+    const CORE_EVENT_CLASS: u32 = u32::from_be_bytes(*b"aevt");
+    const OPEN_DOCUMENTS: u32 = u32::from_be_bytes(*b"odoc");
+    const DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
+    /// The value of AppKit's `NSApplicationWillFinishLaunchingNotification` (its name),
+    /// so that the app does not need AppKit bindings for one string.
+    const WILL_FINISH_LAUNCHING: &str = "NSApplicationWillFinishLaunchingNotification";
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[name = "AiFileManagerOpenDocuments"]
+        struct Handler;
+
+        impl Handler {
+            #[unsafe(method(willFinishLaunching:))]
+            fn will_finish_launching(&self, _note: &NSNotification) {
+                install_event_handler(self);
+            }
+
+            #[unsafe(method(openDocuments:withReplyEvent:))]
+            fn open_documents(
+                &self,
+                event: &NSAppleEventDescriptor,
+                _reply: &NSAppleEventDescriptor,
+            ) {
+                super::deliver(file_urls(event));
+            }
+        }
+    );
+
+    fn install_event_handler(handler: &Handler) {
+        let manager = NSAppleEventManager::sharedAppleEventManager();
+        let selector: Sel = sel!(openDocuments:withReplyEvent:);
+        let target: &AnyObject = handler.as_ref();
+        // SAFETY: `handler` lives for the rest of the process (see `install`) and
+        // implements `selector` with the signature the manager calls.
+        unsafe {
+            let _: () = msg_send![
+                &manager,
+                setEventHandler: target,
+                andSelector: selector,
+                forEventClass: CORE_EVENT_CLASS,
+                andEventID: OPEN_DOCUMENTS
+            ];
+        }
+    }
+
+    /// The `file://` URLs in the event's direct object: a list, or a single item.
+    fn file_urls(event: &NSAppleEventDescriptor) -> Vec<String> {
+        // SAFETY: `paramDescriptorForKeyword:` takes an `AEKeyword` (a `u32`).
+        let direct: Option<Retained<NSAppleEventDescriptor>> =
+            unsafe { msg_send![event, paramDescriptorForKeyword: DIRECT_OBJECT] };
+        let Some(direct) = direct else {
+            return Vec::new();
+        };
+        let count: NSInteger = direct.numberOfItems();
+        let items: Vec<Retained<NSAppleEventDescriptor>> = if count == 0 {
+            vec![direct]
+        } else {
+            (1..=count)
+                .filter_map(|i| direct.descriptorAtIndex(i))
+                .collect()
+        };
+        items
+            .iter()
+            .filter_map(|d| d.fileURLValue())
+            .filter_map(|u| u.absoluteString())
+            .map(|s| s.to_string())
+            .collect()
+    }
+
+    pub fn install() {
+        if MainThreadMarker::new().is_none() {
+            return;
+        }
+        // SAFETY: plain `init` of an `NSObject` subclass without fields.
+        let handler: Retained<Handler> = unsafe { msg_send![Handler::alloc(), init] };
+        install_event_handler(&handler);
+        let name = NSString::from_str(WILL_FINISH_LAUNCHING);
+        // SAFETY: the observer is kept alive below and implements the selector.
+        unsafe {
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                handler.as_ref(),
+                sel!(willFinishLaunching:),
+                Some(&name),
+                None,
+            );
+        }
+        // The event manager and the notification center do not keep their target
+        // alive; the handler is needed until the process ends.
+        std::mem::forget(handler);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
