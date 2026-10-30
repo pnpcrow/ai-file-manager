@@ -5,7 +5,7 @@ use crate::ai_connection::{
     test_connection, AiFeature, ConnectionHealth, OpenAiCompatClient, StepOutcome, TestReport,
     ThinkingOff,
 };
-use crate::ai_runtime::ModelInstallerHub;
+use crate::ai_runtime::{LocalModelLine, ModelInstallerHub};
 use crate::config::{AppConfig, ConnectionPreset, FeatureRoute, KeyStatus};
 use crate::llm::installer;
 use crate::llm::manifest::Feature;
@@ -282,6 +282,9 @@ impl AiSettingsWindow {
                 {
                     hub.ask_install(*f);
                 }
+                if let Some(hint) = local_first_hint(feature, &current, line, is_ko) {
+                    ui_kit::hint(ui, hint);
+                }
             }
             (_, None) => {
                 ui_kit::hint(
@@ -296,10 +299,7 @@ impl AiSettingsWindow {
         });
         let note = match current {
             FeatureRoute::Off => off_note(feature, is_ko),
-            FeatureRoute::Local if is_ko => Some("모델이 없거나 준비 중이면 규칙으로 분류합니다"),
-            FeatureRoute::Local => {
-                Some("Rules classify while the model is missing or getting ready")
-            }
+            FeatureRoute::Local => local_note(feature, is_ko),
             FeatureRoute::External(_) => None,
         };
         if let Some(note) = note {
@@ -751,9 +751,9 @@ pub fn local_feature(feature: AiFeature) -> Option<Feature> {
     }
 }
 
-/// "끔 | 로컬 | 외부 연결" for `feature`, each with why it cannot be picked. Only
-/// classification runs on the built-in model for now; semantic search is not in the
-/// app yet. Built right to left, so "외부 연결" comes first.
+/// "끔 | 로컬 | 외부 연결" for `feature`, each with why it cannot be picked.
+/// Classification and scripts run on the built-in model; image understanding does not
+/// yet, and semantic search is not in the app yet. Built right to left, so "외부 연결" comes first.
 pub fn route_segments(
     feature: AiFeature,
     no_connections: bool,
@@ -762,7 +762,7 @@ pub fn route_segments(
 ) -> Vec<Segment<'static, RouteKind>> {
     let planned = |ko: &str, en: &str| Some(if is_ko { ko } else { en }.to_string());
     let local_why = match feature {
-        AiFeature::Classify => None,
+        AiFeature::Classify | AiFeature::Script => None,
         AiFeature::Embed => planned("아직 앱에 없는 기능입니다", "Not in the app yet"),
         _ => planned(
             "로컬 모델로 쓰는 것은 다음 버전에서 됩니다",
@@ -804,6 +804,41 @@ pub fn route_segments(
 }
 
 /// What a feature does when it is off.
+/// What the Local route does while its model cannot answer.
+fn local_note(feature: AiFeature, is_ko: bool) -> Option<&'static str> {
+    match (feature, is_ko) {
+        (AiFeature::Classify, true) => Some("모델이 없거나 준비 중이면 규칙으로 분류합니다"),
+        (AiFeature::Classify, false) => {
+            Some("Rules classify while the model is missing or getting ready")
+        }
+        (AiFeature::Script, true) => Some(
+            "모델이 없거나 준비 중이면 스크립트를 만들지 않고 알려 줍니다 (규칙 템플릿으로 바꾸지 않음)",
+        ),
+        (AiFeature::Script, false) => Some(
+            "While the model is missing or getting ready, no script is made and you are told (no rule template instead)",
+        ),
+        _ => None,
+    }
+}
+
+/// For a script feature that is off and whose local model is not installed: the
+/// local install is recommended first. A route already set is left alone.
+fn local_first_hint(
+    feature: AiFeature,
+    route: &FeatureRoute,
+    line: &LocalModelLine,
+    is_ko: bool,
+) -> Option<&'static str> {
+    if feature != AiFeature::Script || *route != FeatureRoute::Off || !line.can_install() {
+        return None;
+    }
+    Some(if is_ko {
+        "권장: 로컬 설치. 스크립트를 내 PC에서 만들고 요청을 밖으로 보내지 않습니다."
+    } else {
+        "Recommended: install locally. Scripts are made on this PC and the request stays here."
+    })
+}
+
 fn off_note(feature: AiFeature, is_ko: bool) -> Option<&'static str> {
     match (feature, is_ko) {
         (AiFeature::Classify, true) => Some("모델을 쓰지 않을 때는 규칙으로 분류합니다"),
@@ -1084,14 +1119,14 @@ mod tests {
     }
 
     #[test]
-    fn only_classification_can_use_the_local_model_for_now() {
+    fn classification_and_scripts_can_use_the_local_model() {
         for feature in AiFeature::ALL {
             let segments = route_segments(feature, false, false, true);
             assert_eq!(segments.len(), 3);
             assert_eq!(why(&segments, RouteKind::Off), None);
             assert_eq!(
                 why(&segments, RouteKind::Local).is_none(),
-                feature == AiFeature::Classify,
+                matches!(feature, AiFeature::Classify | AiFeature::Script),
                 "{:?}",
                 feature
             );
@@ -1100,6 +1135,58 @@ mod tests {
         assert!(why(&vision, RouteKind::Local)
             .unwrap()
             .contains("다음 버전"));
+    }
+
+    #[test]
+    fn the_local_note_says_what_each_feature_does_without_its_model() {
+        assert!(local_note(AiFeature::Classify, true)
+            .unwrap()
+            .contains("규칙으로 분류"));
+        let script = local_note(AiFeature::Script, true).unwrap();
+        assert!(script.contains("규칙 템플릿으로 바꾸지 않음"), "{}", script);
+        assert!(!script.contains("분류"), "{}", script);
+        assert!(local_note(AiFeature::Script, false)
+            .unwrap()
+            .contains("no rule template"));
+        assert_eq!(local_note(AiFeature::Vision, true), None);
+    }
+
+    #[test]
+    fn local_install_is_recommended_only_for_scripts_that_are_off_and_not_installed() {
+        use crate::ai_runtime::LocalModel;
+        use crate::llm::installer::FeatureStatus;
+        let line = |status| LocalModelLine {
+            model: LocalModel::Status(status),
+            name: None,
+            size: 1,
+        };
+        let missing = line(FeatureStatus::NotInstalled);
+        let off = FeatureRoute::Off;
+        let hint = local_first_hint(AiFeature::Script, &off, &missing, true).unwrap();
+        assert!(hint.contains("로컬 설치"), "{}", hint);
+        assert!(local_first_hint(AiFeature::Script, &off, &missing, false)
+            .unwrap()
+            .contains("install locally"));
+        // A choice already made is not second-guessed.
+        for route in [FeatureRoute::Local, FeatureRoute::External("c".into())] {
+            assert_eq!(
+                local_first_hint(AiFeature::Script, &route, &missing, true),
+                None
+            );
+        }
+        assert_eq!(
+            local_first_hint(
+                AiFeature::Script,
+                &off,
+                &line(FeatureStatus::Installed),
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            local_first_hint(AiFeature::Classify, &off, &missing, true),
+            None
+        );
     }
 
     #[test]
