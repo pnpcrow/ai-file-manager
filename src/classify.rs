@@ -660,7 +660,6 @@ pub fn run(job: &Job, route: Route, health: &ConnectionHealth, progress: &Progre
         Route::Rules(why) => {
             out.note = why.message(is_ko);
             out.install_hint = why.wants_install();
-            progress.done.store(n, Ordering::SeqCst);
         }
         Route::Local => {
             let Some(layout) = &job.layout else {
@@ -687,6 +686,9 @@ pub fn run(job: &Job, route: Route, health: &ConnectionHealth, progress: &Progre
         Route::D1External(target) | Route::Chat(target) => {
             run_external(job, target, health, progress, &mut out, sleep);
         }
+    }
+    if !out.cancelled {
+        progress.done.store(n, Ordering::SeqCst);
     }
     out
 }
