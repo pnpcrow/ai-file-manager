@@ -7,7 +7,7 @@
 use ai_file_manager::ai_connection::{
     treat_as_external_for_tests, AiError, AiFeature, ConnectionHealth,
 };
-use ai_file_manager::ai_needle3::Needle3Engine;
+use ai_file_manager::ai_needle3::{Needle3Engine, OrganizeStrategy};
 use ai_file_manager::ai_runtime::{builtin_organize_templates, ModelInstallerHub};
 use ai_file_manager::classify::{
     candidate_folders, folder_hints, route_for, run, FileFacts, Guess, Job, LocalState, Outcome,
@@ -490,9 +490,63 @@ fn a_disconnected_or_missing_connection_means_the_rules_not_another_ai() {
     assert!(out.note.clone().unwrap().contains("연결이 끊겨"));
     rules_kept(&out, 0..2, "");
 
+    // Neither systemone nor chat: nothing to ask.
+    let (mut cfg, id) = external_config("http://127.0.0.1:9", true, true);
+    let caps = &mut cfg.connection_mut(&id).unwrap().caps;
+    (caps.systemone, caps.chat) = (false, false);
+    let route = route_for(
+        &cfg,
+        &LocalState::Ready,
+        &ConnectionHealth::default(),
+        Instant::now(),
+    );
+    assert!(matches!(&route, Route::Rules(RulesWhy::NoCapability(n)) if n == "Team server"));
+
     cfg.connections.clear();
     let route = route_for(&cfg, &LocalState::Ready, &health, Instant::now());
     assert!(matches!(route, Route::Rules(RulesWhy::NoConnection)));
+}
+
+#[test]
+fn a_failed_request_ends_the_model_part_and_sends_nothing_more() {
+    let _g = serial();
+    let w = world(false);
+    let srv = external(&w, Some("garbage"));
+    let (cfg, _) = external_config(&srv.base, true, true);
+    let route = route_for(
+        &cfg,
+        &LocalState::Ready,
+        &ConnectionHealth::default(),
+        Instant::now(),
+    );
+    let out = go(&job(40, None), route);
+    rules_kept(&out, 0..40, "(AI 요청 실패)");
+    assert!(out
+        .note
+        .clone()
+        .unwrap()
+        .starts_with("일부 규칙으로 처리됨(외부 서버 오류)"));
+    assert_eq!(w.requests(), ["POST /v1/systemone"]);
+}
+
+#[test]
+fn a_missing_systemone_without_chat_is_a_failure_not_a_chat() {
+    let _g = serial();
+    let w = world(false);
+    let srv = external(&w, None);
+    let (mut cfg, id) = external_config(&srv.base, true, true);
+    cfg.connection_mut(&id).unwrap().caps.chat = false;
+    let route = route_for(
+        &cfg,
+        &LocalState::Ready,
+        &ConnectionHealth::default(),
+        Instant::now(),
+    );
+    assert!(matches!(route, Route::D1External(_)));
+    let out = go(&job(3, None), route);
+    rules_kept(&out, 0..3, "(AI 요청 실패)");
+    assert_eq!(out.systemone_unsupported, None);
+    assert_eq!(w.requests(), ["POST /v1/systemone"]);
 }
 
 #[test]
@@ -674,6 +728,21 @@ fn a_new_plan_or_closing_the_window_drops_the_running_classification() {
     win.engine.generate_organize_plan(&dir, &files, true);
     assert!(!win.engine.organize_classifying());
     assert_eq!(win.folders(), rules_plan(3));
+}
+
+#[test]
+fn only_template_plans_are_sent_to_the_ai() {
+    let _g = serial();
+    let w = world(false);
+    let _ext = treat_as_external_for_tests("127.0.0.1");
+    let (mut cfg, _) = external_config("http://127.0.0.1:9", true, true);
+    let mut win = Window::open(&w, 3);
+    win.engine.organize_strategy = OrganizeStrategy::ByFileCategory;
+    let (dir, files) = (win.dir.clone(), win.files.clone());
+    win.engine.generate_organize_plan(&dir, &files, true);
+    win.frame(&mut cfg);
+    assert!(!win.engine.organize_classifying());
+    assert_eq!(win.engine.organize_note, None);
 }
 
 #[test]

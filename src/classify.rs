@@ -811,13 +811,16 @@ mod tests {
             "f1": {"type": "choice", "choice": "Elsewhere", "confidence": 0.99},
             "f3": {"type": "choice", "choice": "Media/사진", "probabilities": {"Media/사진": 0.7}},
             "f4": {"type": "choice"},
+            "f5": {"type": "choice", "choice": "Code"},
         }});
-        let v = read_systemone(&a, 5, &folders());
+        let v = read_systemone(&a, 6, &folders());
         assert_eq!(v[0], Verdict::Answer("Code".into(), Some(0.9)));
         assert_eq!(v[1], Verdict::NotInList("Elsewhere".into()));
         assert_eq!(v[2], Verdict::Missing);
         assert_eq!(v[3], Verdict::Answer("Media/사진".into(), Some(0.7)));
         assert_eq!(v[4], Verdict::Missing);
+        // No confidence and no probabilities: an answer without a confidence.
+        assert_eq!(v[5], Verdict::Answer("Code".into(), None));
         assert_eq!(
             read_systemone(&json!("nonsense"), 2, &folders()),
             [Verdict::Missing, Verdict::Missing]
