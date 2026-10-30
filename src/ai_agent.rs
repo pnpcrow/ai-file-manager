@@ -12,11 +12,12 @@ use crate::llm::supervisor::{self, RuntimeError};
 use crate::script_runs;
 use crate::script_safety::{self, Plan, Shell};
 use eframe::egui;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long one local script request may take (the plan's 60 s, as for external
 /// script connections).
@@ -186,6 +187,37 @@ struct ScriptJob {
     stop: CancelOnDrop,
 }
 
+/// An approved script running on a worker thread.
+struct ExecJob {
+    rx: mpsc::Receiver<std::io::Result<ScriptOutput>>,
+    review: PendingScriptReview,
+    /// The list it was approved with.
+    plan: Plan,
+    run: Option<script_runs::Run>,
+    started: Instant,
+    stop: CancelOnDrop,
+}
+
+/// What a finished script left.
+#[derive(Debug, Default)]
+struct ScriptOutput {
+    /// `None`: it was ended, or ended by a signal.
+    code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stopped: Option<Stopped>,
+}
+
+/// Why the app ended a script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stopped {
+    TimedOut,
+    Cancelled,
+}
+
+/// How long an approved script may run ([`LargeAiAgent::script_timeout`]).
+pub const SCRIPT_RUN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
 /// What the worker's [`SendGuard`] reads.
 #[derive(Debug, Default)]
 struct StopFlags {
@@ -257,8 +289,12 @@ pub struct LargeAiAgent {
     /// Where each run keeps its backups, trash and log (`script-runs/` in the data
     /// folder). `None`: scripts that change files do not run.
     pub runs_dir: Option<PathBuf>,
+    /// Limit for one approved script ([`SCRIPT_RUN_TIMEOUT`]); then it is ended and
+    /// nothing is deleted.
+    pub script_timeout: Duration,
     show_preview: bool,
     job: Option<ScriptJob>,
+    execution: Option<ExecJob>,
 }
 
 impl Default for LargeAiAgent {
@@ -277,8 +313,10 @@ impl Default for LargeAiAgent {
             local_timeout: LOCAL_SCRIPT_TIMEOUT,
             local_ready_wait: LOCAL_SCRIPT_READY_WAIT,
             runs_dir: crate::config::data_dir().map(|d| d.join("script-runs")),
+            script_timeout: SCRIPT_RUN_TIMEOUT,
             show_preview: false,
             job: None,
+            execution: None,
         }
     }
 }
@@ -656,7 +694,17 @@ impl LargeAiAgent {
         }
     }
 
+    /// Starts the reviewed script on a worker thread; [`Self::poll_execution`] takes
+    /// its result. Returns whether it started.
     pub fn approve_and_execute_pending(&mut self, is_ko: bool) -> bool {
+        if self.execution.is_some() {
+            self.status_message = Some(if is_ko {
+                "⛔ 다른 스크립트가 아직 실행 중입니다.".to_string()
+            } else {
+                "⛔ Another script is still running.".to_string()
+            });
+            return false;
+        }
         let Some(review) = self.pending_review.take() else {
             return false;
         };
@@ -698,9 +746,58 @@ impl LargeAiAgent {
             None => None,
         };
         let script = script_runs::without_deletes(&review.script_code, &plan);
+        let cmd = script_command(&script, &review.working_dir, Shell::current());
+        let stop = CancelOnDrop::default();
+        let flags = Arc::clone(&stop.0);
+        let limit = self.script_timeout;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(run_limited(cmd, limit, &flags.cancel));
+        });
+        self.execution = Some(ExecJob {
+            rx,
+            review,
+            plan,
+            run,
+            started: Instant::now(),
+            stop,
+        });
+        self.status_message = Some(if is_ko {
+            "⏳ 승인한 스크립트를 실행하는 중입니다…".to_string()
+        } else {
+            "⏳ Running the approved script…".to_string()
+        });
+        true
+    }
 
-        let output_res = run_script(&script, &review.working_dir);
+    /// Whether an approved script is running.
+    pub fn is_running(&self) -> bool {
+        self.execution.is_some()
+    }
 
+    /// Ends the running script and what it started; nothing is deleted.
+    pub fn cancel_execution(&mut self) {
+        if let Some(job) = &self.execution {
+            job.stop.0.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Takes the result of the running script once it has ended. Returns whether it
+    /// did (the panes show the changes).
+    pub fn poll_execution(&mut self, is_ko: bool) -> bool {
+        let Some(job) = &self.execution else {
+            return false;
+        };
+        let output_res = match job.rx.try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(std::io::Error::other("the worker stopped"))
+            }
+        };
+        let ExecJob {
+            review, plan, run, ..
+        } = self.execution.take().expect("checked above");
         let timestamp = chrono::Local::now().format("%H:%M:%S").to_string();
         let changes = plan
             .changes
@@ -709,12 +806,12 @@ impl LargeAiAgent {
             .collect();
         match output_res {
             Ok(out) => {
-                let code = out.status.code().unwrap_or(-1);
+                let code = out.code.unwrap_or(-1);
                 let stdout = crate::tty::decode_console_bytes(&out.stdout);
                 let stderr = crate::tty::decode_console_bytes(&out.stderr);
                 // Deletes happen only after a run without errors.
-                let ended_well = code == 0 && stderr.trim().is_empty();
-                let (run_dir, notes) = match run {
+                let ended_well = out.stopped.is_none() && code == 0 && stderr.trim().is_empty();
+                let (run_dir, mut notes) = match run {
                     Some(run) => {
                         let dir = run.dir.clone();
                         (
@@ -724,15 +821,33 @@ impl LargeAiAgent {
                     }
                     None => (None, Vec::new()),
                 };
-                self.status_message = Some(if code == 0 {
-                    if is_ko {
+                let message = match (out.stopped, is_ko) {
+                    (Some(Stopped::TimedOut), true) => format!(
+                        "⏱ 시간 제한({}초)을 넘어 스크립트를 멈췄습니다. 삭제는 하지 않았습니다.",
+                        self.script_timeout.as_secs()
+                    ),
+                    (Some(Stopped::TimedOut), false) => format!(
+                        "⏱ The script ran over its time limit ({} s) and was stopped. Nothing was deleted.",
+                        self.script_timeout.as_secs()
+                    ),
+                    (Some(Stopped::Cancelled), true) => {
+                        "⏹ 스크립트를 멈췄습니다. 삭제는 하지 않았습니다.".to_string()
+                    }
+                    (Some(Stopped::Cancelled), false) => {
+                        "⏹ The script was stopped. Nothing was deleted.".to_string()
+                    }
+                    (None, true) if code == 0 => {
                         "✅ 검토된 스크립트가 성공적으로 실행되었습니다.".to_string()
-                    } else {
+                    }
+                    (None, false) if code == 0 => {
                         "✅ Approved script executed successfully.".to_string()
                     }
-                } else {
-                    format!("⚠ Script exited with code {}", code)
-                });
+                    (None, _) => format!("⚠ Script exited with code {}", code),
+                };
+                if out.stopped.is_some() {
+                    notes.insert(0, message.clone());
+                }
+                self.status_message = Some(message);
                 self.execution_history.insert(
                     0,
                     AgentExecutionRecord {
@@ -760,8 +875,24 @@ impl LargeAiAgent {
         }
     }
 
+    /// Waits up to `limit` for the running script (tests and scripts without a UI).
+    /// Returns whether it ended within it.
+    pub fn wait_execution(&mut self, is_ko: bool, limit: Duration) -> bool {
+        let end = Instant::now() + limit;
+        while self.execution.is_some() && Instant::now() < end {
+            if self.poll_execution(is_ko) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
     /// Undoes the run of `execution_history[index]`.
     pub fn undo_run(&mut self, index: usize, is_ko: bool) -> bool {
+        if self.execution.is_some() {
+            return false;
+        }
         let Some(rec) = self.execution_history.get_mut(index) else {
             return false;
         };
@@ -811,7 +942,10 @@ impl LargeAiAgent {
         let mut executed = false;
         self.runtime_layout = hub.layout.clone();
         self.poll(ai_cfg, is_ko);
-        if self.is_busy() {
+        if self.poll_execution(is_ko) {
+            executed = true;
+        }
+        if self.is_busy() || self.is_running() {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
 
@@ -1201,8 +1335,26 @@ impl LargeAiAgent {
                     "✖ Script rejected and discarded.".to_string()
                 });
             }
-            if trigger_execute && self.approve_and_execute_pending(is_ko) {
-                executed = true;
+            if trigger_execute {
+                self.approve_and_execute_pending(is_ko);
+            }
+            if let Some(job) = &self.execution {
+                let secs = job.started.elapsed().as_secs();
+                let mut stop = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    ui.label(if is_ko {
+                        format!("스크립트 실행 중… {secs}초")
+                    } else {
+                        format!("Running the script… {secs} s")
+                    });
+                    stop = ui
+                        .button(if is_ko { "⏹ 중지" } else { "⏹ Stop" })
+                        .clicked();
+                });
+                if stop {
+                    self.cancel_execution();
+                }
             }
 
             // Execution History Log
@@ -1260,33 +1412,137 @@ impl LargeAiAgent {
     }
 }
 
-/// Runs `script` in `dir` with PowerShell on Windows and `sh` elsewhere.
-fn run_script(script: &str, dir: &Path) -> std::io::Result<std::process::Output> {
-    if cfg!(target_os = "windows") {
-        // On lines of their own, so a comment on the last line does not hide `}`.
-        let wrapped = format!(
-            "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; \
-             [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-             $OutputEncoding = [System.Text.Encoding]::UTF8; \
-             & {{\n{}\n}} | Out-String -Stream -Width 160",
-            script
-        );
-        let mut cmd = Command::new("powershell");
-        cmd.args(["-NoLogo", "-NoProfile", "-Command", &wrapped])
-            .current_dir(dir);
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+/// The command that runs `script` in `dir` with `shell` (PowerShell on Windows, `sh`
+/// elsewhere: [`Shell::current`]).
+fn script_command(script: &str, dir: &Path, shell: Shell) -> Command {
+    match shell {
+        Shell::PowerShell => {
+            // On lines of their own, so a comment on the last line does not hide `}`.
+            let wrapped = format!(
+                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; \
+                 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+                 $OutputEncoding = [System.Text.Encoding]::UTF8; \
+                 & {{\n{}\n}} | Out-String -Stream -Width 160",
+                script
+            );
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoLogo", "-NoProfile", "-Command", &wrapped])
+                .current_dir(dir);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+            }
+            cmd
         }
-        cmd.output()
-    } else {
-        Command::new("sh")
-            .args(["-c", script])
-            .current_dir(dir)
-            .output()
+        Shell::Sh => {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script]).current_dir(dir);
+            cmd
+        }
     }
 }
+
+/// Runs `cmd` until it ends, `limit` passes or `cancel` is set; then it and what it
+/// started are ended.
+fn run_limited(
+    mut cmd: Command,
+    limit: Duration,
+    cancel: &AtomicBool,
+) -> std::io::Result<ScriptOutput> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Its own process group, so ending it ends what it started.
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn()?;
+    let stdout = read_all(child.stdout.take());
+    let stderr = read_all(child.stderr.take());
+    let end = Instant::now() + limit;
+    let (code, stopped) = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break (status.code(), None),
+            Ok(None) => {}
+            Err(e) => {
+                end_tree(&mut child);
+                return Err(e);
+            }
+        }
+        let stopped = if cancel.load(Ordering::SeqCst) {
+            Some(Stopped::Cancelled)
+        } else if Instant::now() >= end {
+            Some(Stopped::TimedOut)
+        } else {
+            None
+        };
+        if stopped.is_some() {
+            end_tree(&mut child);
+            break (None, stopped);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    end_group(child.id());
+    // Something it started may still hold the pipes open.
+    let wait = Duration::from_secs(2);
+    Ok(ScriptOutput {
+        code,
+        stdout: stdout.recv_timeout(wait).unwrap_or_default(),
+        stderr: stderr.recv_timeout(wait).unwrap_or_default(),
+        stopped,
+    })
+}
+
+fn read_all(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        let _ = tx.send(buf);
+    });
+    rx
+}
+
+/// Ends `child` and everything it started, and waits for it.
+fn end_tree(child: &mut Child) {
+    end_group(child.id());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let taskkill = std::env::var_os("SystemRoot")
+            .map(|r| PathBuf::from(r).join("System32").join("taskkill.exe"))
+            .unwrap_or_else(|| PathBuf::from("taskkill"));
+        let _ = Command::new(taskkill)
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Ends what is left of the process group `pid` leads ([`run_limited`]). The id is
+/// not given to another process while the group has members.
+#[cfg(unix)]
+fn end_group(pid: u32) {
+    if let Ok(pid) = libc::pid_t::try_from(pid) {
+        // SAFETY: plain kill(2) of the group the script was started in.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn end_group(_pid: u32) {}
 
 impl PendingScriptReview {
     /// The approve button is enabled: the policy allows it, the change list has no
@@ -2129,8 +2385,13 @@ mod tests {
         }
     }
 
+    /// Approves the pending script and waits for it; whether it ran.
+    fn run(agent: &mut LargeAiAgent) -> bool {
+        agent.approve_and_execute_pending(true)
+            && agent.wait_execution(true, Duration::from_secs(60))
+    }
+
     /// An agent keeping its runs in `tmp/runs`, reviewing `script` for `tmp/work`.
-    #[cfg(unix)]
     fn reviewed(tmp: &Path, script: &str) -> (LargeAiAgent, PathBuf) {
         let work = tmp.join("work");
         std::fs::create_dir_all(work.join("docs")).unwrap();
@@ -2163,7 +2424,7 @@ mod tests {
             approve_label(&review.plan, true),
             "✅ 변경 2건 승인 및 실행"
         );
-        assert!(agent.approve_and_execute_pending(true));
+        assert!(run(&mut agent));
         assert!(!work.join("a.txt").exists());
         assert!(work.join("n.txt").exists());
         let rec = &agent.execution_history[0];
@@ -2210,7 +2471,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (mut agent, work) = reviewed(tmp.path(), "touch made.txt\nrm ../outside.txt");
         assert!(!agent.pending_review.as_ref().unwrap().plan.can_run());
-        assert!(!agent.approve_and_execute_pending(true));
+        assert!(!run(&mut agent));
         assert!(!work.join("made.txt").exists());
         assert!(agent.pending_review.is_some(), "kept for review");
         assert!(agent.execution_history.is_empty());
@@ -2223,11 +2484,11 @@ mod tests {
         let (mut agent, work) = reviewed(tmp.path(), "touch made.txt");
         // Edited without the list being made again.
         agent.pending_review.as_mut().unwrap().script_code = "touch made.txt\ntouch b.txt".into();
-        assert!(!agent.approve_and_execute_pending(true));
+        assert!(!run(&mut agent));
         assert!(!work.join("made.txt").exists());
         // Made again, it runs.
         agent.re_audit_pending(false, true);
-        assert!(agent.approve_and_execute_pending(true));
+        assert!(run(&mut agent));
         assert!(work.join("b.txt").exists());
     }
 
@@ -2236,9 +2497,123 @@ mod tests {
     fn deletes_wait_for_a_run_without_errors() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut agent, work) = reviewed(tmp.path(), "rm a.txt\nls missing-file");
-        assert!(agent.approve_and_execute_pending(true));
+        assert!(run(&mut agent));
         assert!(work.join("a.txt").exists());
         assert!(agent.execution_history[0].notes[0].contains("지우지 않았습니다"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deletes_wait_for_a_run_without_error_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut agent, work) = reviewed(tmp.path(), "rm a.txt\nls missing-file || true");
+        assert!(agent.pending_review.as_ref().unwrap().plan.can_run());
+        assert!(run(&mut agent));
+        let rec = &agent.execution_history[0];
+        assert_eq!(rec.exit_code, 0);
+        assert!(!rec.stderr.trim().is_empty());
+        assert!(work.join("a.txt").exists(), "an error was written");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_script_over_its_time_limit_is_ended_and_deletes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut agent, work) = reviewed(tmp.path(), "rm a.txt\nsleep 30\ntouch after.txt");
+        agent.script_timeout = Duration::from_millis(300);
+        let start = Instant::now();
+        assert!(agent.approve_and_execute_pending(true));
+        assert!(agent.is_running(), "the panel does not wait for it");
+        assert!(!agent.poll_execution(true));
+        assert!(agent.wait_execution(true, Duration::from_secs(20)));
+        assert!(start.elapsed() < Duration::from_secs(15));
+        assert!(work.join("a.txt").exists());
+        assert!(!work.join("after.txt").exists());
+        let rec = &agent.execution_history[0];
+        assert!(rec.notes[0].contains("시간 제한"), "{:?}", rec.notes);
+        assert!(agent.status_message.as_ref().unwrap().contains("시간 제한"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_running_script_can_be_stopped_with_what_it_started() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut agent, work) = reviewed(
+            tmp.path(),
+            "rm a.txt\necho started\nsleep 30\ntouch after.txt",
+        );
+        assert!(agent.approve_and_execute_pending(true));
+        // One run at a time, and no undo meanwhile.
+        agent.pending_review = reviewed(tmp.path(), "ls").0.pending_review;
+        assert!(!agent.approve_and_execute_pending(true));
+        let busy = agent.status_message.clone().unwrap();
+        assert!(busy.contains("아직 실행 중"), "{busy}");
+        assert!(!agent.undo_run(0, true));
+        std::thread::sleep(Duration::from_millis(500));
+        agent.cancel_execution();
+        assert!(agent.wait_execution(true, Duration::from_secs(20)));
+        let rec = &agent.execution_history[0];
+        assert!(rec.notes[0].contains("멈췄습니다"), "{:?}", rec.notes);
+        // `sleep` was ended too: it no longer held the output open.
+        assert_eq!(rec.stdout.trim(), "started");
+        assert!(work.join("a.txt").exists());
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!work.join("after.txt").exists());
+        assert!(run(&mut agent), "the next one runs");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_approved_powershell_script_runs_and_deletes_after_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let (mut agent, work) = reviewed(
+            &tmp,
+            "New-Item -ItemType File -Path 'n.txt'\nRemove-Item -LiteralPath 'a.txt'",
+        );
+        assert!(agent.pending_review.as_ref().unwrap().plan.can_run());
+        assert!(run(&mut agent));
+        assert!(work.join("n.txt").exists());
+        assert!(!work.join("a.txt").exists());
+        assert!(agent.undo_run(0, true));
+        assert!(work.join("a.txt").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_powershell_script_over_its_time_limit_is_ended_and_deletes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let (mut agent, work) = reviewed(
+            &tmp,
+            "Remove-Item -LiteralPath 'a.txt'\nStart-Sleep -Seconds 60\nNew-Item -ItemType File -Path 'after.txt'",
+        );
+        agent.script_timeout = Duration::from_secs(5);
+        assert!(agent.approve_and_execute_pending(true));
+        assert!(agent.wait_execution(true, Duration::from_secs(40)));
+        assert!(work.join("a.txt").exists());
+        assert!(!work.join("after.txt").exists());
+        assert!(agent.execution_history[0].notes[0].contains("시간 제한"));
+    }
+
+    #[test]
+    fn scripts_run_with_the_shell_they_were_written_for() {
+        let dir = Path::new("w");
+        let cmd = script_command("Get-ChildItem # last", dir, Shell::PowerShell);
+        assert_eq!(cmd.get_program(), "powershell");
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+        assert_eq!(&args[..3], ["-NoLogo", "-NoProfile", "-Command"]);
+        assert!(
+            args[3].contains("& {\nGet-ChildItem # last\n} | Out-String"),
+            "{}",
+            args[3]
+        );
+        assert!(args[3].starts_with("[Console]::InputEncoding"));
+        assert_eq!(cmd.get_current_dir(), Some(dir));
+        let cmd = script_command("ls", dir, Shell::Sh);
+        assert_eq!(cmd.get_program(), "sh");
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["-c", "ls"]);
     }
 
     #[cfg(unix)]
@@ -2247,11 +2622,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (mut agent, work) = reviewed(tmp.path(), "touch made.txt");
         agent.runs_dir = None;
-        assert!(!agent.approve_and_execute_pending(true));
+        assert!(!run(&mut agent));
         assert!(!work.join("made.txt").exists());
         agent.pending_review.as_mut().unwrap().script_code = "ls".into();
         agent.re_audit_pending(false, true);
-        assert!(agent.approve_and_execute_pending(true));
+        assert!(run(&mut agent));
     }
 
     #[test]
