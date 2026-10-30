@@ -7,12 +7,14 @@
 use ai_file_manager::ai_connection::{
     treat_as_external_for_tests, AiError, AiFeature, ConnectionHealth,
 };
-use ai_file_manager::ai_runtime::builtin_organize_templates;
+use ai_file_manager::ai_needle3::Needle3Engine;
+use ai_file_manager::ai_runtime::{builtin_organize_templates, ModelInstallerHub};
 use ai_file_manager::classify::{
     candidate_folders, folder_hints, route_for, run, FileFacts, Guess, Job, LocalState, Outcome,
     Progress, Route, RulesWhy, Source,
 };
-use ai_file_manager::config::{AiConfig, AppConfig, ConnectionPreset, FeatureRoute};
+use ai_file_manager::config::{AiConfig, AppConfig, ConnectionPreset, FeatureRoute, Language};
+use ai_file_manager::i18n::I18n;
 use ai_file_manager::llm::manifest::Feature;
 use ai_file_manager::llm::store::{BlobRef, FileSet, InstalledState, Layout, RuntimeRecord};
 use ai_file_manager::llm::supervisor::{self, Launcher, SupervisorConfig};
@@ -529,4 +531,173 @@ fn a_cancelled_run_stops_before_the_next_batch() {
     );
     assert!(out.cancelled);
     assert!(w.requests().is_empty());
+}
+
+/// The organize window: plain files the rules put in `Misc_Files`.
+fn window_files(dir: &Path, n: usize) -> Vec<ai_file_manager::fs_engine::FileEntry> {
+    (0..n)
+        .map(|i| {
+            let path = dir.join(format!("blob{}.qqq", i));
+            ai_file_manager::fs_engine::FileEntry {
+                name: format!("blob{}.qqq", i),
+                extension: "qqq".into(),
+                category: ai_file_manager::fs_engine::FileCategory::from_path(&path, false),
+                path,
+                is_dir: false,
+                is_hidden: false,
+                is_readonly: false,
+                size: 10,
+                modified: None,
+                modified_str: "2026-10-30 12:00".into(),
+            }
+        })
+        .collect()
+}
+
+struct Window {
+    engine: Needle3Engine,
+    ctx: eframe::egui::Context,
+    i18n: I18n,
+    dir: PathBuf,
+    files: Vec<ai_file_manager::fs_engine::FileEntry>,
+}
+
+impl Window {
+    fn open(w: &World, n: usize) -> Window {
+        let dir = w.tmp.path().join("inbox");
+        let mut engine = Needle3Engine::default();
+        engine.runtime = ModelInstallerHub::new(Some(w.layout.clone()));
+        engine.open_modal = true;
+        let files = window_files(&dir, n);
+        engine.generate_organize_plan(&dir, &files, true);
+        Window {
+            engine,
+            ctx: eframe::egui::Context::default(),
+            i18n: I18n::new(Language::Korean),
+            dir,
+            files,
+        }
+    }
+
+    /// One frame; returns how long it took.
+    fn frame(&mut self, cfg: &mut AiConfig) -> Duration {
+        let start = Instant::now();
+        let Window {
+            engine,
+            ctx,
+            i18n,
+            dir,
+            files,
+        } = self;
+        let _ = ctx.run(Default::default(), |ctx| {
+            engine.render_window(ctx, dir, files, cfg, i18n, true);
+        });
+        start.elapsed()
+    }
+
+    fn folders(&self) -> Vec<(String, Source)> {
+        self.engine
+            .organize_proposals
+            .iter()
+            .map(|p| (p.target_subfolder.clone(), p.source))
+            .collect()
+    }
+}
+
+fn rules_plan(n: usize) -> Vec<(String, Source)> {
+    vec![("Misc_Files".to_string(), Source::Rules); n]
+}
+
+#[test]
+fn the_window_classifies_on_a_worker_and_keeps_what_the_user_ticked() {
+    let _g = serial();
+    let w = world(false);
+    let srv = external(&w, Some(&format!("pick:{}", SCREENSHOTS)));
+    let _ext = treat_as_external_for_tests("127.0.0.1");
+    let (mut cfg, _) = external_config(&srv.base, true, true);
+    let mut win = Window::open(&w, 3);
+    assert_eq!(win.folders(), rules_plan(3));
+    win.engine.organize_proposals[1].selected = false;
+
+    // The first frame starts the job and returns with the rule plan still shown.
+    win.frame(&mut cfg);
+    assert!(win.engine.organize_classifying());
+    assert_eq!(win.folders(), rules_plan(3));
+
+    let until = Instant::now() + Duration::from_secs(20);
+    while win.engine.organize_classifying() {
+        assert!(Instant::now() < until, "the classification did not end");
+        assert!(win.frame(&mut cfg) < Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        win.folders(),
+        vec![(SCREENSHOTS.to_string(), Source::D1External); 3]
+    );
+    let p = &win.engine.organize_proposals;
+    assert_eq!(
+        p.iter().map(|p| p.selected).collect::<Vec<_>>(),
+        [true, false, true]
+    );
+    assert_eq!(
+        p[0].target_path,
+        win.dir.join(SCREENSHOTS).join("blob0.qqq")
+    );
+    assert_eq!(win.engine.organize_note, None);
+    assert_eq!(w.requests(), ["POST /v1/systemone"]);
+}
+
+#[test]
+fn a_new_plan_or_closing_the_window_drops_the_running_classification() {
+    let _g = serial();
+    let w = world(false);
+    let srv = external(&w, Some(&format!("pick:{}", SCREENSHOTS)));
+    let _ext = treat_as_external_for_tests("127.0.0.1");
+    let (mut cfg, _) = external_config(&srv.base, true, true);
+
+    // Closed right after the start: nothing is applied, even when the answer comes.
+    let mut win = Window::open(&w, 3);
+    win.frame(&mut cfg);
+    assert!(win.engine.organize_classifying());
+    win.engine.open_modal = false;
+    win.frame(&mut cfg);
+    assert!(!win.engine.organize_classifying());
+    std::thread::sleep(Duration::from_millis(300));
+    win.engine.open_modal = true;
+    win.frame(&mut cfg);
+    assert_eq!(win.folders(), rules_plan(3));
+
+    // A new plan while running: the old job is cancelled, the new one starts.
+    let mut win = Window::open(&w, 3);
+    win.frame(&mut cfg);
+    let (dir, files) = (win.dir.clone(), win.files.clone());
+    win.engine.generate_organize_plan(&dir, &files, true);
+    assert!(!win.engine.organize_classifying());
+    assert_eq!(win.folders(), rules_plan(3));
+}
+
+#[test]
+fn the_window_with_classification_off_starts_nothing() {
+    let _g = serial();
+    let w = world(false);
+    let mut cfg = AppConfig::default().ai;
+    let mut win = Window::open(&w, 3);
+    win.frame(&mut cfg);
+    assert!(!win.engine.organize_classifying());
+    assert_eq!(win.engine.organize_note, None);
+    assert_eq!(win.folders(), rules_plan(3));
+}
+
+#[test]
+fn the_window_says_why_the_rules_were_used_when_the_local_model_is_missing() {
+    let _g = serial();
+    let w = world(false);
+    let mut cfg = AppConfig::default().ai;
+    cfg.set_route(AiFeature::Classify, FeatureRoute::Local);
+    let mut win = Window::open(&w, 3);
+    win.frame(&mut cfg);
+    assert!(!win.engine.organize_classifying());
+    let note = win.engine.organize_note.clone().unwrap_or_default();
+    assert!(note.contains("규칙"), "{}", note);
+    assert_eq!(win.folders(), rules_plan(3));
 }
