@@ -21,3 +21,4 @@ pub mod theme;
 pub mod tty;
 pub mod ui_icons;
 pub mod ui_kit;
+pub mod vision;

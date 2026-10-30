@@ -1484,7 +1484,7 @@ fn build_system_instruction(
 /// empty one even with thinking off), an unclosed `<think>` and all after it, and
 /// everything up to a `</think>` that has no opening tag (a template that opened the
 /// block itself).
-fn strip_think(raw: &str) -> String {
+pub(crate) fn strip_think(raw: &str) -> String {
     const OPEN: &str = "<think>";
     const CLOSE: &str = "</think>";
     let mut rest = raw;
@@ -1505,7 +1505,7 @@ fn strip_think(raw: &str) -> String {
     out
 }
 
-fn strip_code_fences(raw: &str) -> String {
+pub(crate) fn strip_code_fences(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.starts_with("```") {
         let mut lines: Vec<&str> = trimmed.lines().collect();

@@ -442,12 +442,12 @@ impl ConnectionTarget {
     }
 }
 
-/// A chat request: one system and one user message, optionally with a PNG image.
+/// A chat request: one system and one user message, optionally with an image.
 #[derive(Debug, Clone, Default)]
 pub struct ChatRequest {
     pub system: String,
     pub user: String,
-    /// A `data:image/png;base64,…` URL.
+    /// A `data:image/png;base64,…` or `data:image/jpeg;base64,…` URL.
     pub image_data_url: Option<String>,
     pub max_tokens: Option<u32>,
 }
