@@ -106,6 +106,8 @@ pub struct AiCommanderApp {
     pub emergency: Option<String>,
     /// The window (by id) to bring to the front on its next frame.
     focus_window: Option<usize>,
+    /// Restore that window too if it is minimized (after a click on the Dock icon).
+    restore_window: bool,
     /// The index of the window used last; new windows open on its folder.
     last_active: usize,
 }
@@ -153,6 +155,7 @@ impl AiCommanderApp {
             instance: None,
             emergency: None,
             focus_window: None,
+            restore_window: false,
             last_active: 0,
         }
     }
@@ -208,7 +211,41 @@ impl AiCommanderApp {
         if let Some(notice) = batch.notice(is_ko) {
             self.status_text = notice;
         }
+        if batch.reopen {
+            self.reopen();
+        }
         self.open_asked(batch.commands());
+    }
+
+    /// A click on the Dock icon while the app runs (macOS "reopen"): the window used
+    /// last comes to the front, restored if it is minimized. With no window open, a
+    /// new one opens.
+    fn reopen(&mut self) {
+        let windows = &self.window_mgr.windows;
+        let shown = windows
+            .get(self.last_active)
+            .filter(|w| w.open)
+            .or_else(|| windows.iter().find(|w| w.open))
+            .map(|w| w.window_id);
+        match shown {
+            Some(id) => {
+                self.focus_window = Some(id);
+                self.restore_window = true;
+            }
+            None => {
+                self.open_window(0, None);
+            }
+        }
+    }
+
+    /// Brings the window `ctx` draws to the front (restoring it first after a Dock
+    /// click) and clears the request.
+    fn bring_forward(&mut self, ctx: &egui::Context) {
+        if std::mem::take(&mut self.restore_window) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        self.focus_window = None;
     }
 
     fn open_asked(&mut self, asked: Vec<crate::instance::Command>) {
@@ -2938,8 +2975,7 @@ impl AiCommanderApp {
             let focus = self.focus_window == Some(self.window_mgr.windows[win_idx].window_id);
             ctx.show_viewport_immediate(vp_id, builder, |ctx, _class| {
                 if focus {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    self.focus_window = None;
+                    self.bring_forward(ctx);
                 }
                 if ctx.input(|i| i.viewport().focused == Some(true)) {
                     self.last_active = win_idx;
@@ -3001,6 +3037,9 @@ impl AiCommanderApp {
         self.tty_mgr.poll_all(ctx);
         self.poll_instance();
         self.poll_open_documents();
+        if self.focus_window == Some(self.window_mgr.windows[0].window_id) {
+            self.bring_forward(ctx);
+        }
         if ctx.input(|i| i.viewport().focused == Some(true)) {
             self.last_active = 0;
         }
@@ -3305,6 +3344,7 @@ mod instance_tests {
     use crate::config::AppConfig;
     use crate::instance::{self, Command, Start};
     use crate::llm::store::Layout;
+    use eframe::egui::{self, ViewportCommand};
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
@@ -3402,6 +3442,97 @@ mod instance_tests {
         app.open_documents(queue.take(Instant::now()));
         assert_eq!(shown(&app), vec![tmp.path().to_path_buf(), photos]);
         assert!(app.status_text.contains(&note.display().to_string()));
+    }
+
+    fn dock_click() -> crate::open_documents::Batch {
+        let mut queue = crate::open_documents::OpenQueue::default();
+        queue.ask_reopen();
+        queue.take(Instant::now())
+    }
+
+    /// The viewport commands of one frame, for every window.
+    fn commands_of_a_frame(app: &mut AiCommanderApp, ctx: &egui::Context) -> Vec<ViewportCommand> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 1000.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| app.frame(ctx));
+        out.viewport_output
+            .into_values()
+            .flat_map(|v| v.commands)
+            .collect()
+    }
+
+    /// A click on the Dock icon brings the window used last forward; if that one was
+    /// closed, the first open one. No window is added.
+    #[test]
+    fn a_dock_click_brings_the_window_used_last_forward() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = AiCommanderApp::with_config(tmp.path().to_path_buf(), AppConfig::default());
+        app.open_window(0, None);
+        app.open_window(0, None);
+        app.focus_window = None;
+        app.last_active = 1;
+        app.open_documents(dock_click());
+        assert_eq!(shown(&app).len(), 3);
+        assert_eq!(app.focus_window, Some(app.window_mgr.windows[1].window_id));
+        assert!(app.restore_window);
+
+        app.window_mgr.close_window(1);
+        app.focus_window = None;
+        app.open_documents(dock_click());
+        assert_eq!(shown(&app).len(), 2);
+        assert_eq!(app.focus_window, Some(app.window_mgr.windows[0].window_id));
+    }
+
+    /// With no window open, a click on the Dock icon opens one.
+    #[test]
+    fn a_dock_click_with_no_window_open_opens_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = AiCommanderApp::with_config(tmp.path().to_path_buf(), AppConfig::default());
+        for w in app.window_mgr.windows.iter_mut() {
+            w.open = false;
+        }
+        app.open_documents(dock_click());
+        assert_eq!(app.window_mgr.windows.len(), 2);
+        assert_eq!(shown(&app).len(), 1);
+        assert_eq!(app.focus_window, Some(app.window_mgr.windows[1].window_id));
+        assert!(!app.restore_window, "a new window is not minimized");
+    }
+
+    /// The window comes forward on the next frame, restored first if minimized, and
+    /// only once. A new window (Ctrl/Cmd+N) is focused without the restore.
+    #[test]
+    fn the_window_is_restored_and_focused_on_the_next_frame() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = AiCommanderApp::with_config(tmp.path().to_path_buf(), AppConfig::default());
+        let ctx = egui::Context::default();
+        commands_of_a_frame(&mut app, &ctx);
+        let restore = ViewportCommand::Minimized(false);
+        for last in [0, 1] {
+            if last == 1 {
+                app.open_window(0, None);
+                let cmds = commands_of_a_frame(&mut app, &ctx);
+                assert!(cmds.contains(&ViewportCommand::Focus), "{cmds:?}");
+                assert!(!cmds.contains(&restore), "{cmds:?}");
+            }
+            app.last_active = last;
+            app.open_documents(dock_click());
+            let cmds = commands_of_a_frame(&mut app, &ctx);
+            let at = |c: &ViewportCommand| cmds.iter().position(|x| x == c);
+            assert!(
+                at(&restore) < at(&ViewportCommand::Focus),
+                "{last}: {cmds:?}"
+            );
+            assert!(at(&restore).is_some(), "{last}: {cmds:?}");
+            assert_eq!(app.focus_window, None);
+            let cmds = commands_of_a_frame(&mut app, &ctx);
+            assert!(!cmds.contains(&ViewportCommand::Focus), "{last}: {cmds:?}");
+            assert!(!cmds.contains(&restore), "{last}: {cmds:?}");
+        }
     }
 
     /// While other windows stay open, closing the main one is not the app's end.
