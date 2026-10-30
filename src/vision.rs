@@ -71,6 +71,12 @@ fn upright_thumbnail(path: &Path) -> image::ImageResult<image::DynamicImage> {
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
+    // What `ImageReader::decode` does before decoding: refuse a picture whose pixels
+    // would not fit the crate's default memory limit (512 MiB), so a file that only
+    // claims huge dimensions is never allocated.
+    let mut limits = image::Limits::default();
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
     let img = image::DynamicImage::from_decoder(decoder)?;
     // Reduced first: turning the full photo would cost more than the reduction.
     let mut small = if img.width() > THUMB_MAX || img.height() > THUMB_MAX {
@@ -776,6 +782,55 @@ mod tests {
             };
             assert_eq!((back.width(), back.height()), size, "{name}");
         }
+    }
+
+    /// A PNG with no pixel data whose header claims `width` x `height` RGB pixels.
+    fn png_header(width: u32, height: u32) -> Vec<u8> {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc = !0u32;
+            for &b in bytes {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if crc & 1 == 1 {
+                        (crc >> 1) ^ 0xedb8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+        let mut ihdr = b"IHDR".to_vec();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB, no interlace
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        // The decoder reads up to the first IDAT before it reports the size.
+        for chunk in [ihdr, b"IDAT".to_vec(), b"IEND".to_vec()] {
+            png.extend_from_slice(&(chunk.len() as u32 - 4).to_be_bytes());
+            png.extend_from_slice(&chunk);
+            png.extend_from_slice(&crc32(&chunk).to_be_bytes());
+        }
+        png
+    }
+
+    #[test]
+    fn a_file_claiming_huge_dimensions_is_refused_before_any_allocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge.png");
+        // 40000 x 40000 RGB is 4.8 GB, far over the 512 MiB limit.
+        std::fs::write(&path, png_header(40_000, 40_000)).unwrap();
+        let err = upright_thumbnail(&path).unwrap_err();
+        assert!(matches!(err, image::ImageError::Limits(_)), "{err:?}");
+        assert!(thumbnail_data_url(&path, false)
+            .unwrap_err()
+            .starts_with("Cannot open the image"));
+
+        // A real picture under the limit still opens.
+        let ok = dir.path().join("ok.png");
+        image::RgbImage::new(64, 32).save(&ok).unwrap();
+        let back = upright_thumbnail(&ok).unwrap();
+        assert_eq!((back.width(), back.height()), (64, 32));
     }
 
     #[test]
