@@ -911,7 +911,7 @@ mod tests {
         let low = Verdict::Answer("Docs/Finance".into(), Some(0.5));
         for src in [Source::D1Local, Source::D1External, Source::ExternalChat] {
             // 0.9 is already trusted: the bound is inclusive.
-            for conf in [RULE_TRUST_THRESHOLD, 0.98] {
+            for conf in [0.9, 0.98] {
                 let r = confident_rule(conf);
                 let g = decide(&r, &other, src, 0.65, true);
                 assert_eq!((g.folder.as_str(), g.source), ("Code", Source::Rules));
