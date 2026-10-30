@@ -8,6 +8,7 @@ use crate::llm::lock;
 use crate::llm::manifest::{self, ArtifactKind, Feature, Manifest};
 use crate::llm::store::{InstalledState, Layout};
 use crate::llm::supervisor::{self, RuntimeState};
+use crate::ui_kit::{self, Tone};
 use eframe::egui;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -449,6 +450,313 @@ pub fn emergency_message(why: &str, is_ko: bool) -> String {
     }
 }
 
+/// How the local runtime's state is named, in the status bar and the local AI panel.
+/// `Starting` is the "모델 준비 중" state of PR 7d: the model is loading and requests
+/// get [`supervisor::RuntimeError::Preparing`] instead of waiting.
+pub fn runtime_badge(state: &RuntimeState, is_ko: bool) -> (Tone, String) {
+    match state {
+        RuntimeState::Stopped => (
+            Tone::Neutral,
+            if is_ko { "꺼짐" } else { "Off" }.to_string(),
+        ),
+        RuntimeState::Starting(r) => (
+            Tone::Accent,
+            if is_ko {
+                format!("{} 모델 준비 중…", r.label(true))
+            } else {
+                format!("Getting the {} model ready…", r.label(false))
+            },
+        ),
+        RuntimeState::Ready(r) => (
+            Tone::Success,
+            if is_ko {
+                format!("{} 서버 실행 중", r.label(true))
+            } else {
+                format!("{} server running", r.label(false))
+            },
+        ),
+        RuntimeState::Stopping(r) => (
+            Tone::Neutral,
+            if is_ko {
+                format!("{} 모델 내리는 중…", r.label(true))
+            } else {
+                format!("Unloading the {} model…", r.label(false))
+            },
+        ),
+        RuntimeState::Restarting(r) => (
+            Tone::Warning,
+            if is_ko {
+                format!("{} 서버가 멈춰 다시 시작하는 중…", r.label(true))
+            } else {
+                format!("The {} server stopped; starting it again…", r.label(false))
+            },
+        ),
+        RuntimeState::Failed(r) => (
+            Tone::Danger,
+            if is_ko {
+                format!("{} 서버가 계속 실패해 멈춤", r.label(true))
+            } else {
+                format!("The {} server kept failing and was stopped", r.label(false))
+            },
+        ),
+    }
+}
+
+/// The status bar's "로컬 런타임" item for the server under `layout` ("off" when none
+/// was started in this run), and whether the state is passing, so the caller keeps
+/// repainting until it settles.
+pub fn runtime_status_line(layout: Option<&Layout>, is_ko: bool) -> (Tone, String, bool) {
+    let state = layout
+        .and_then(|l| supervisor::existing(&l.root))
+        .map_or(RuntimeState::Stopped, |s| s.status().state);
+    let passing = matches!(
+        state,
+        RuntimeState::Starting(_) | RuntimeState::Stopping(_) | RuntimeState::Restarting(_)
+    );
+    let (tone, text) = runtime_badge(&state, is_ko);
+    let prefix = if is_ko {
+        "로컬 런타임"
+    } else {
+        "Local runtime"
+    };
+    (tone, format!("{}: {}", prefix, text), passing)
+}
+
+/// Where a feature's local model stands, as the AI settings show it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalModel {
+    /// Nothing can be installed here: no data folder, no runtime for this platform, or
+    /// the install record cannot be read.
+    Unavailable,
+    Installing,
+    Status(FeatureStatus),
+}
+
+/// One feature's local model: its state, the model file's name and the model size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalModelLine {
+    pub model: LocalModel,
+    pub name: Option<String>,
+    pub size: u64,
+}
+
+impl LocalModelLine {
+    /// Whether "설치…" makes sense: not installed, an update, or damaged files.
+    pub fn can_install(&self) -> bool {
+        matches!(
+            self.model,
+            LocalModel::Status(
+                FeatureStatus::NotInstalled
+                    | FeatureStatus::UpdateAvailable
+                    | FeatureStatus::Damaged(_)
+            )
+        )
+    }
+
+    /// The chip: "설치됨", "설치 안 됨", "업데이트 있음", "손상됨", "설치 중", "설치 못 함".
+    pub fn chip(&self, is_ko: bool) -> (Tone, &'static str) {
+        match (&self.model, is_ko) {
+            (LocalModel::Status(FeatureStatus::Installed), true) => (Tone::Success, "설치됨"),
+            (LocalModel::Status(FeatureStatus::Installed), false) => (Tone::Success, "Installed"),
+            (LocalModel::Status(FeatureStatus::NotInstalled), true) => {
+                (Tone::Neutral, "설치 안 됨")
+            }
+            (LocalModel::Status(FeatureStatus::NotInstalled), false) => {
+                (Tone::Neutral, "Not installed")
+            }
+            (LocalModel::Status(FeatureStatus::UpdateAvailable), true) => {
+                (Tone::Accent, "업데이트 있음")
+            }
+            (LocalModel::Status(FeatureStatus::UpdateAvailable), false) => {
+                (Tone::Accent, "Update available")
+            }
+            (LocalModel::Status(FeatureStatus::Damaged(_)), true) => (Tone::Danger, "손상됨"),
+            (LocalModel::Status(FeatureStatus::Damaged(_)), false) => (Tone::Danger, "Damaged"),
+            (LocalModel::Installing, true) => (Tone::Accent, "설치 중"),
+            (LocalModel::Installing, false) => (Tone::Accent, "Installing"),
+            (LocalModel::Unavailable, true) => (Tone::Neutral, "설치할 수 없음"),
+            (LocalModel::Unavailable, false) => (Tone::Neutral, "Cannot install"),
+        }
+    }
+
+    /// The grey text after the chip: the model and its size once installed, the
+    /// download size before.
+    pub fn detail(&self, is_ko: bool) -> String {
+        let size = installer::gb(self.size);
+        match (&self.model, is_ko) {
+            (LocalModel::Status(FeatureStatus::Installed), _) => match &self.name {
+                Some(name) => format!("{} · {}", name, size),
+                None => size,
+            },
+            (LocalModel::Status(FeatureStatus::Damaged(file)), true) => {
+                format!("{} 파일을 다시 받아야 합니다", file)
+            }
+            (LocalModel::Status(FeatureStatus::Damaged(file)), false) => {
+                format!("{} has to be downloaded again", file)
+            }
+            (LocalModel::Unavailable, true) => {
+                "이 컴퓨터에서는 로컬 모델을 설치할 수 없습니다".to_string()
+            }
+            (LocalModel::Unavailable, false) => {
+                "Local models cannot be installed on this computer".to_string()
+            }
+            (_, true) => format!("로컬로 쓰려면 약 {}를 받습니다", size),
+            (_, false) => format!("About {} to download to use it locally", size),
+        }
+    }
+}
+
+/// One row of the consent screen's file table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsentRow {
+    pub name: String,
+    pub purpose: String,
+    pub size: String,
+}
+
+/// One of the three summary boxes under the file table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsentBox {
+    pub title: String,
+    pub value: String,
+    pub sub: String,
+}
+
+fn consent_title(plan: &InstallPlan, is_ko: bool) -> String {
+    let label = plan.feature.label(is_ko);
+    match (plan.is_update, is_ko) {
+        (true, true) => format!("{} 업데이트", label),
+        (true, false) => format!("Update {}", label),
+        (false, true) => format!("{} 설치", label),
+        (false, false) => format!("Install {}", label),
+    }
+}
+
+fn consent_intro(feature: Feature, is_ko: bool) -> &'static str {
+    match (feature, is_ko) {
+        (Feature::Classify, true) => "파일 이름·종류·날짜를 보고 알맞은 폴더를 고르는 로컬 모델(d1)을 받습니다. 받은 모델은 이 컴퓨터 안에서만 실행됩니다.",
+        (Feature::Classify, false) => "Downloads a local model (d1) that picks a folder from a file's name, type and date. It runs only on this computer.",
+        (Feature::ClassifyImages, true) => "분류할 때 이미지 내용도 볼 수 있게 d1의 이미지 부품을 받습니다. 받은 모델은 이 컴퓨터 안에서만 실행됩니다.",
+        (Feature::ClassifyImages, false) => "Downloads d1's image part, so classification can also look at images. It runs only on this computer.",
+        (Feature::Vision, true) => "이미지 내용을 이해하는 로컬 모델을 받습니다. 받은 모델은 이 컴퓨터 안에서만 실행됩니다.",
+        (Feature::Vision, false) => "Downloads a local model that understands images. It runs only on this computer.",
+        (Feature::Script, true) => "작업 스크립트를 쓰는 로컬 모델을 받습니다. 받은 모델은 이 컴퓨터 안에서만 실행됩니다.",
+        (Feature::Script, false) => "Downloads a local model that writes task scripts. It runs only on this computer.",
+    }
+}
+
+/// The consent screen's file table: the runtime archive first (when it is still
+/// needed), then the feature's files, each with what it is for and what is left to get.
+pub fn consent_rows(plan: &InstallPlan, is_ko: bool) -> Vec<ConsentRow> {
+    plan.runtime
+        .iter()
+        .chain(plan.files.iter())
+        .map(|f| {
+            let purpose = match (f.artifact.kind, is_ko) {
+                (ArtifactKind::RuntimeArchive, true) => "공통 런타임 · 한 번만 받음".to_string(),
+                (ArtifactKind::RuntimeArchive, false) => {
+                    "Shared runtime · downloaded once".to_string()
+                }
+                (ArtifactKind::License, true) => "라이선스 전문".to_string(),
+                (ArtifactKind::License, false) => "License text".to_string(),
+                (ArtifactKind::Model, true) => format!("{} 모델", plan.feature.label(true)),
+                (ArtifactKind::Model, false) => format!("{} model", plan.feature.label(false)),
+            };
+            let size = installer::gb(f.artifact.size);
+            let size = if f.present {
+                if is_ko {
+                    format!("{} · 이미 있음", size)
+                } else {
+                    format!("{} · already here", size)
+                }
+            } else if f.partial > 0 {
+                if is_ko {
+                    format!("{} · {} 받아 둠", size, installer::gb(f.partial))
+                } else {
+                    format!("{} · {} downloaded", size, installer::gb(f.partial))
+                }
+            } else {
+                size
+            };
+            ConsentRow {
+                name: f.artifact.name.clone(),
+                purpose,
+                size,
+            }
+        })
+        .collect()
+}
+
+/// The download, the disk use after install, and the free space.
+pub fn consent_summary(plan: &InstallPlan, is_ko: bool) -> [ConsentBox; 3] {
+    let partial: u64 = plan
+        .files
+        .iter()
+        .chain(plan.runtime.as_ref())
+        .map(|f| f.partial)
+        .sum();
+    let download = ConsentBox {
+        title: if is_ko {
+            "받을 다운로드"
+        } else {
+            "To download"
+        }
+        .to_string(),
+        value: installer::gb(plan.download_bytes),
+        sub: match (partial > 0, is_ko) {
+            (true, true) => format!("받아 둔 {}는 다시 받지 않음", installer::gb(partial)),
+            (true, false) => format!("{} already downloaded is kept", installer::gb(partial)),
+            (false, true) => "받다 만 파일 없음".to_string(),
+            (false, false) => "No unfinished downloads".to_string(),
+        },
+    };
+    let disk = ConsentBox {
+        title: if is_ko {
+            "설치 후 사용량"
+        } else {
+            "Disk use"
+        }
+        .to_string(),
+        value: if is_ko {
+            format!("약 {}", installer::gb(plan.disk_bytes))
+        } else {
+            format!("About {}", installer::gb(plan.disk_bytes))
+        },
+        sub: match (plan.runtime_unpacked > 0, is_ko) {
+            (true, true) => format!(
+                "런타임 압축 해제 {} 포함 (어림값)",
+                installer::gb(plan.runtime_unpacked)
+            ),
+            (true, false) => format!(
+                "Includes {} for the unpacked runtime (estimate)",
+                installer::gb(plan.runtime_unpacked)
+            ),
+            (false, true) => "런타임은 이미 있음".to_string(),
+            (false, false) => "The runtime is already here".to_string(),
+        },
+    };
+    let free = ConsentBox {
+        title: if is_ko { "남은 공간" } else { "Free space" }.to_string(),
+        value: plan
+            .free_bytes
+            .map(installer::gb)
+            .unwrap_or_else(|| if is_ko { "알 수 없음" } else { "Unknown" }.to_string()),
+        sub: match (plan.free_bytes, is_ko) {
+            (Some(f), true) => format!(
+                "설치 후 약 {}",
+                installer::gb(f.saturating_sub(plan.disk_bytes))
+            ),
+            (Some(f), false) => format!(
+                "About {} after the install",
+                installer::gb(f.saturating_sub(plan.disk_bytes))
+            ),
+            (None, true) => "남은 공간을 읽지 못했습니다".to_string(),
+            (None, false) => "The free space could not be read".to_string(),
+        },
+    };
+    [download, disk, free]
+}
+
 /// What the user is being asked right now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HubDialog {
@@ -595,6 +903,40 @@ impl ModelInstallerHub {
         self.started = true;
         self.refresh();
         false
+    }
+
+    /// Where `feature`'s local model stands, for the AI settings. Reads the install
+    /// record at most every [`STATUS_TTL`]; downloads nothing.
+    pub fn local_model_line(&mut self, feature: Feature) -> LocalModelLine {
+        let models: Vec<&manifest::Artifact> = self
+            .manifest
+            .feature(feature)
+            .map(|f| {
+                f.files
+                    .iter()
+                    .filter(|a| a.kind == ArtifactKind::Model)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let name = models.first().map(|a| a.name.clone());
+        let size = models.iter().map(|a| a.size).sum();
+        let model = if self.job.as_ref().is_some_and(|j| j.feature == feature) {
+            LocalModel::Installing
+        } else {
+            match (self.layout.clone(), self.manifest.runtime.is_some()) {
+                (Some(layout), true) => match self.state() {
+                    Ok(st) => LocalModel::Status(installer::feature_status(
+                        &layout,
+                        &self.manifest,
+                        &st,
+                        feature,
+                    )),
+                    Err(_) => LocalModel::Unavailable,
+                },
+                _ => LocalModel::Unavailable,
+            }
+        };
+        LocalModelLine { model, name, size }
     }
 
     /// Opens the consent screen for `feature`. Reads sizes and free space only.
@@ -762,16 +1104,6 @@ impl ModelInstallerHub {
         self.render_job(ui, ctx, is_ko);
         self.render_runtime(ui, ctx, &layout, is_ko);
 
-        if let Some(dialog) = self.dialog.clone() {
-            egui::Frame::group(ui.style()).show(ui, |ui| match dialog {
-                HubDialog::Consent(plan) => self.render_consent(ui, ctx, &plan, is_ko),
-                HubDialog::Remove { feature, freed } => {
-                    self.render_remove(ui, &layout, feature, freed, is_ko)
-                }
-            });
-            ui.add_space(4.0);
-        }
-
         egui::ScrollArea::vertical()
             .max_height(320.0)
             .auto_shrink([false, false])
@@ -818,6 +1150,34 @@ impl ModelInstallerHub {
                     }
                 });
             }
+        }
+    }
+
+    /// Collects finished work and draws the open dialog as a modal over the whole
+    /// window. Called every frame, so an install asked for from any screen (the AI
+    /// settings or this tab) gets its consent screen.
+    pub fn render_dialogs(&mut self, ctx: &egui::Context, is_ko: bool) {
+        self.poll_job(is_ko);
+        self.poll_change(is_ko);
+        let Some(dialog) = self.dialog.clone() else {
+            return;
+        };
+        let shown = match dialog {
+            HubDialog::Consent(plan) => ui_kit::modal(ctx, "ai_install_consent", 640.0, |ui| {
+                self.render_consent(ui, ctx, &plan, is_ko)
+            }),
+            HubDialog::Remove { feature, freed } => {
+                let Some(layout) = self.layout.clone() else {
+                    self.dialog = None;
+                    return;
+                };
+                ui_kit::modal(ctx, "ai_remove_files", 460.0, |ui| {
+                    self.render_remove(ui, &layout, feature, freed, is_ko)
+                })
+            }
+        };
+        if shown.dismissed {
+            self.dialog = None;
         }
     }
 
@@ -894,53 +1254,8 @@ impl ModelInstallerHub {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(if is_ko { "로컬 AI 서버" } else { "Local AI server" });
                 let state = status.as_ref().map_or(RuntimeState::Stopped, |s| s.state.clone());
-                let (color, text) = match &state {
-                    RuntimeState::Stopped => (
-                        egui::Color32::GRAY,
-                        if is_ko { "꺼짐".to_string() } else { "Off".to_string() },
-                    ),
-                    RuntimeState::Starting(r) => (
-                        egui::Color32::from_rgb(250, 204, 21),
-                        if is_ko {
-                            format!("{} 모델 준비 중…", r.label(true))
-                        } else {
-                            format!("Getting the {} model ready…", r.label(false))
-                        },
-                    ),
-                    RuntimeState::Ready(r) => (
-                        egui::Color32::from_rgb(52, 211, 153),
-                        if is_ko {
-                            format!("● {} 모델 실행 중", r.label(true))
-                        } else {
-                            format!("● {} model running", r.label(false))
-                        },
-                    ),
-                    RuntimeState::Stopping(r) => (
-                        egui::Color32::from_rgb(250, 204, 21),
-                        if is_ko {
-                            format!("{} 모델 내리는 중…", r.label(true))
-                        } else {
-                            format!("Unloading the {} model…", r.label(false))
-                        },
-                    ),
-                    RuntimeState::Restarting(r) => (
-                        egui::Color32::from_rgb(250, 204, 21),
-                        if is_ko {
-                            format!("{} 서버가 멈춰 다시 시작하는 중…", r.label(true))
-                        } else {
-                            format!("The {} server stopped; starting it again…", r.label(false))
-                        },
-                    ),
-                    RuntimeState::Failed(r) => (
-                        egui::Color32::from_rgb(248, 113, 113),
-                        if is_ko {
-                            format!("⚠ {} 서버가 계속 실패해 멈춤", r.label(true))
-                        } else {
-                            format!("⚠ The {} server kept failing and was stopped", r.label(false))
-                        },
-                    ),
-                };
-                ui.colored_label(color, text);
+                let (tone, text) = runtime_badge(&state, is_ko);
+                ui_kit::chip(ui, text, tone);
                 if let Some(s) = &status {
                     if let (Some(pid), Some(port)) = (s.pid, s.port) {
                         ui.small(format!("pid {} · 127.0.0.1:{}", pid, port));
@@ -1115,92 +1430,169 @@ impl ModelInstallerHub {
         plan: &InstallPlan,
         is_ko: bool,
     ) {
-        let label = plan.feature.label(is_ko);
-        ui.strong(match (plan.is_update, is_ko) {
-            (true, true) => format!("{} 업데이트: 아래 파일을 받습니다", label),
-            (true, false) => format!("Update {}: these files will be downloaded", label),
-            (false, true) => format!("{} 설치: 아래 파일을 받습니다", label),
-            (false, false) => format!("Install {}: these files will be downloaded", label),
+        let p = ui_kit::Palette::of(ui);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui_kit::title(ui, &consent_title(plan, is_ko), None);
+                ui_kit::hint(ui, consent_intro(plan.feature, is_ko));
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                if ui.small_button("✖").clicked() {
+                    self.dialog = None;
+                }
+            });
         });
-        for f in plan.files.iter().chain(plan.runtime.as_ref()) {
-            let note = if f.present {
-                if is_ko {
-                    " (이미 있음)"
-                } else {
-                    " (already here)"
+        ui.add_space(10.0);
+
+        // The files, as a table.
+        egui::Frame::none()
+            .stroke(egui::Stroke::new(1.0_f32, p.border))
+            .rounding(8.0)
+            .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::Grid::new("ai_consent_files")
+                    .num_columns(3)
+                    .spacing([16.0, 6.0])
+                    .striped(false)
+                    .show(ui, |ui| {
+                        let head = |ui: &mut egui::Ui, t: &str| {
+                            ui.label(egui::RichText::new(t).small().color(p.text_3));
+                        };
+                        head(ui, if is_ko { "받을 파일" } else { "File" });
+                        head(ui, if is_ko { "용도" } else { "Purpose" });
+                        head(ui, if is_ko { "크기" } else { "Size" });
+                        ui.end_row();
+                        for row in consent_rows(plan, is_ko) {
+                            ui.label(egui::RichText::new(row.name).monospace().color(p.text));
+                            ui_kit::hint(ui, row.purpose);
+                            ui.label(egui::RichText::new(row.size).small().color(p.text));
+                            ui.end_row();
+                        }
+                    });
+                if plan.feature == Feature::Classify
+                    && self.manifest.feature(Feature::ClassifyImages).is_some()
+                {
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(Feature::ClassifyImages.label(is_ko)).small());
+                        ui_kit::hint(
+                            ui,
+                            if is_ko {
+                                "선택 · 따로 동의"
+                            } else {
+                                "optional · asked separately"
+                            },
+                        );
+                        if ui
+                            .small_button(if is_ko {
+                                "그것도 설치…"
+                            } else {
+                                "Install that…"
+                            })
+                            .clicked()
+                        {
+                            self.ask_install(Feature::ClassifyImages);
+                        }
+                    });
                 }
-                .to_string()
-            } else if f.partial > 0 {
-                if is_ko {
-                    format!(" ({} 받아 둠)", installer::gb(f.partial))
-                } else {
-                    format!(" ({} already downloaded)", installer::gb(f.partial))
-                }
-            } else {
-                String::new()
-            };
-            ui.small(format!(
-                "• {} — {}{}",
-                f.artifact.name,
-                installer::gb(f.artifact.size),
-                note
-            ));
+            });
+        ui.add_space(10.0);
+
+        // Download, disk use and free space.
+        ui.columns(3, |cols| {
+            for (col, b) in cols.iter_mut().zip(consent_summary(plan, is_ko)) {
+                ui_kit::card(col, |ui| {
+                    ui.label(egui::RichText::new(b.title).small().color(p.text_3));
+                    ui.label(
+                        egui::RichText::new(b.value)
+                            .size(16.0)
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui_kit::hint(ui, b.sub);
+                });
+            }
+        });
+        if let Some((take, _)) = ui_kit::install_share(plan.disk_bytes, plan.free_bytes) {
+            ui.add_space(6.0);
+            ui_kit::bar(ui, 6.0, &[(take, p.accent)], p.border_strong);
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                ui.painter().rect_filled(dot, 2.0, p.accent);
+                ui_kit::hint(
+                    ui,
+                    if is_ko {
+                        "이번 설치가 남은 공간에서 차지하는 몫"
+                    } else {
+                        "The share of the free space this install takes"
+                    },
+                );
+            });
         }
-        let free = plan
-            .free_bytes
-            .map(installer::gb)
-            .unwrap_or_else(|| if is_ko { "알 수 없음" } else { "unknown" }.to_string());
-        ui.label(if is_ko {
-            format!(
-                "받을 양 {} · 설치 후 디스크 사용 {} (런타임 압축 해제 {} 포함) · 남은 공간 {}",
-                installer::gb(plan.download_bytes),
-                installer::gb(plan.disk_bytes),
-                installer::gb(plan.runtime_unpacked),
-                free
-            )
-        } else {
-            format!(
-                "Download {} · disk use after install {} (including {} for the unpacked runtime) · free space {}",
-                installer::gb(plan.download_bytes),
-                installer::gb(plan.disk_bytes),
-                installer::gb(plan.runtime_unpacked),
-                free
-            )
-        });
-        ui.small(manifest::license_summary(is_ko));
-        if let Some(license) = self
-            .manifest
-            .feature(plan.feature)
-            .and_then(|f| f.files.iter().find(|a| a.kind == ArtifactKind::License))
-        {
-            ui.hyperlink_to(
-                if is_ko {
-                    "라이선스 전문 보기"
-                } else {
-                    "Read the full license"
-                },
-                &license.url,
+        if let Some(layout) = &self.layout {
+            ui_kit::hint(
+                ui,
+                format!(
+                    "{} {}",
+                    if is_ko { "저장 위치" } else { "Saved in" },
+                    layout.root.display()
+                ),
             );
         }
+        ui.add_space(8.0);
+
+        // License.
+        ui_kit::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("LFM Open License v1.0");
+                if let Some(license) = self
+                    .manifest
+                    .feature(plan.feature)
+                    .and_then(|f| f.files.iter().find(|a| a.kind == ArtifactKind::License))
+                {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.hyperlink_to(
+                            if is_ko { "전문 보기" } else { "Full text" },
+                            &license.url,
+                        );
+                    });
+                }
+            });
+            ui_kit::hint(ui, manifest::license_summary(is_ko));
+        });
         if let Some(b) = plan.blocked {
-            ui.colored_label(egui::Color32::from_rgb(248, 113, 113), b.message(is_ko));
+            ui.add_space(6.0);
+            ui_kit::toned(ui, b.message(is_ko), Tone::Danger);
         }
+        ui.add_space(10.0);
+        ui.separator();
         ui.horizontal(|ui| {
-            let can = plan.blocked.is_none() && !self.busy();
-            if ui
-                .add_enabled(
-                    can,
-                    egui::Button::new(if is_ko {
-                        "동의하고 받기"
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(if is_ko {
+                        "설치를 누르기 전에는 아무것도 받지 않습니다. 받은 파일은 크기와 SHA-256이 맞을 때만 설치합니다."
                     } else {
-                        "Agree and download"
-                    }),
+                        "Nothing is downloaded before you press Install. Files are installed only if their size and SHA-256 match."
+                    })
+                    .small()
+                    .color(p.text_2),
                 )
-                .clicked()
-            {
+                .wrap(),
+            );
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let can = plan.blocked.is_none() && !self.busy();
+            let install = match (plan.is_update, is_ko) {
+                (true, true) => "업데이트",
+                (true, false) => "Update",
+                (false, true) => "설치",
+                (false, false) => "Install",
+            };
+            if ui_kit::primary_button(ui, can, install).clicked() {
                 self.start_install(plan.feature, ctx);
             }
-            if ui.button(if is_ko { "닫기" } else { "Close" }).clicked() {
+            if ui.button(if is_ko { "취소" } else { "Cancel" }).clicked() {
                 self.dialog = None;
             }
         });
@@ -1356,5 +1748,206 @@ impl ModelInstallerHub {
                 });
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn all(role: Role) -> Vec<RuntimeState> {
+        vec![
+            RuntimeState::Stopped,
+            RuntimeState::Starting(role),
+            RuntimeState::Ready(role),
+            RuntimeState::Stopping(role),
+            RuntimeState::Restarting(role),
+            RuntimeState::Failed(role),
+        ]
+    }
+
+    #[test]
+    fn preparing_is_named_and_tinted_apart_from_running() {
+        let (tone, ko) = runtime_badge(&RuntimeState::Starting(Role::Classify), true);
+        assert_eq!(tone, Tone::Accent);
+        assert!(ko.contains("준비 중"), "{}", ko);
+        let (tone, en) = runtime_badge(&RuntimeState::Starting(Role::Classify), false);
+        assert_eq!(tone, Tone::Accent);
+        assert!(en.contains("ready"), "{}", en);
+        let (tone, ko) = runtime_badge(&RuntimeState::Ready(Role::Classify), true);
+        assert_eq!(tone, Tone::Success);
+        assert!(ko.contains("실행 중") && !ko.contains("준비"), "{}", ko);
+    }
+
+    #[test]
+    fn every_state_has_its_own_text_in_both_languages() {
+        for is_ko in [true, false] {
+            let texts: Vec<String> = all(Role::Classify)
+                .iter()
+                .map(|s| runtime_badge(s, is_ko).1)
+                .collect();
+            for (i, a) in texts.iter().enumerate() {
+                assert!(!a.is_empty());
+                for b in &texts[i + 1..] {
+                    assert_ne!(a, b);
+                }
+            }
+        }
+        assert_eq!(runtime_badge(&RuntimeState::Stopped, true).1, "꺼짐");
+        assert_eq!(
+            runtime_badge(&RuntimeState::Failed(Role::Classify), true).0,
+            Tone::Danger
+        );
+        assert_eq!(
+            runtime_badge(&RuntimeState::Restarting(Role::Classify), true).0,
+            Tone::Warning
+        );
+    }
+
+    #[test]
+    fn the_status_line_is_off_without_a_server() {
+        let layout = Layout::new(std::env::temp_dir().join("aifm-u1-no-supervisor-here"));
+        let (tone, text, passing) = runtime_status_line(Some(&layout), true);
+        assert_eq!((tone, passing), (Tone::Neutral, false));
+        assert_eq!(text, "로컬 런타임: 꺼짐");
+        let (_, text, _) = runtime_status_line(None, false);
+        assert_eq!(text, "Local runtime: Off");
+    }
+
+    fn file(
+        name: &str,
+        size: u64,
+        kind: ArtifactKind,
+        present: bool,
+        partial: u64,
+    ) -> installer::PlanFile {
+        installer::PlanFile {
+            artifact: manifest::Artifact {
+                name: name.to_string(),
+                url: String::new(),
+                size,
+                sha256: String::new(),
+                hf: None,
+                kind,
+            },
+            present,
+            partial,
+        }
+    }
+
+    fn plan() -> InstallPlan {
+        InstallPlan {
+            feature: Feature::Classify,
+            files: vec![
+                file(
+                    "d1.gguf",
+                    1_850_000_000,
+                    ArtifactKind::Model,
+                    false,
+                    250_000_000,
+                ),
+                file("LICENSE", 10_300, ArtifactKind::License, true, 0),
+            ],
+            runtime: Some(file(
+                "llama.zip",
+                37_200_000,
+                ArtifactKind::RuntimeArchive,
+                false,
+                0,
+            )),
+            runtime_unpacked: 60_000_000,
+            download_bytes: 1_637_200_000,
+            disk_bytes: 1_950_000_000,
+            free_bytes: Some(212_400_000_000),
+            blocked: None,
+            is_update: false,
+        }
+    }
+
+    #[test]
+    fn the_consent_table_lists_the_runtime_first_with_what_is_left_to_get() {
+        let rows = consent_rows(&plan(), true);
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["llama.zip", "d1.gguf", "LICENSE"]);
+        assert_eq!(rows[0].purpose, "공통 런타임 · 한 번만 받음");
+        assert_eq!(rows[1].purpose, "AI 분류 모델");
+        assert_eq!(rows[1].size, "1.85 GB · 0.25 GB 받아 둠");
+        assert_eq!(rows[2].size, "0.00 GB · 이미 있음");
+        assert_eq!(consent_rows(&plan(), false)[2].purpose, "License text");
+    }
+
+    #[test]
+    fn the_consent_summary_shows_download_disk_and_free_space() {
+        let [download, disk, free] = consent_summary(&plan(), true);
+        assert_eq!(download.value, "1.64 GB");
+        assert!(download.sub.contains("0.25 GB"), "{}", download.sub);
+        assert_eq!(disk.value, "약 1.95 GB");
+        assert!(disk.sub.contains("0.06 GB"), "{}", disk.sub);
+        assert_eq!(free.value, "212.40 GB");
+        assert_eq!(free.sub, "설치 후 약 210.45 GB");
+
+        let mut unknown = plan();
+        unknown.free_bytes = None;
+        unknown.runtime = None;
+        unknown.runtime_unpacked = 0;
+        unknown.files[0].partial = 0;
+        let [download, disk, free] = consent_summary(&unknown, false);
+        assert_eq!(download.sub, "No unfinished downloads");
+        assert_eq!(disk.sub, "The runtime is already here");
+        assert_eq!(
+            (free.value.as_str(), free.sub.as_str()),
+            ("Unknown", "The free space could not be read")
+        );
+    }
+
+    #[test]
+    fn an_update_is_titled_as_one() {
+        let mut p = plan();
+        assert_eq!(consent_title(&p, true), "AI 분류 설치");
+        p.is_update = true;
+        assert_eq!(consent_title(&p, false), "Update AI classification");
+    }
+
+    #[test]
+    fn the_local_model_line_says_what_to_do_next() {
+        let installed = LocalModelLine {
+            model: LocalModel::Status(FeatureStatus::Installed),
+            name: Some("d1-2B-Q8_0.gguf".to_string()),
+            size: 1_850_000_000,
+        };
+        assert_eq!(installed.chip(true), (Tone::Success, "설치됨"));
+        assert_eq!(installed.detail(true), "d1-2B-Q8_0.gguf · 1.85 GB");
+        assert!(!installed.can_install());
+
+        let missing = LocalModelLine {
+            model: LocalModel::Status(FeatureStatus::NotInstalled),
+            ..installed.clone()
+        };
+        assert_eq!(missing.chip(true).1, "설치 안 됨");
+        assert_eq!(missing.detail(true), "로컬로 쓰려면 약 1.85 GB를 받습니다");
+        assert!(missing.can_install());
+
+        let damaged = LocalModelLine {
+            model: LocalModel::Status(FeatureStatus::Damaged("d1.gguf".to_string())),
+            ..installed.clone()
+        };
+        assert_eq!(damaged.chip(false), (Tone::Danger, "Damaged"));
+        assert!(damaged.can_install());
+
+        for model in [LocalModel::Installing, LocalModel::Unavailable] {
+            let line = LocalModelLine {
+                model,
+                ..installed.clone()
+            };
+            assert!(!line.can_install());
+        }
+    }
+
+    #[test]
+    fn a_hub_without_a_data_folder_cannot_install() {
+        let mut hub = ModelInstallerHub::new(None);
+        let line = hub.local_model_line(Feature::Classify);
+        assert_eq!(line.model, LocalModel::Unavailable);
+        assert!(line.size > 0 || hub.manifest.feature(Feature::Classify).is_none());
     }
 }

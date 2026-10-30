@@ -1488,6 +1488,14 @@ impl AiCommanderApp {
             ui.separator();
             ui.horizontal(|ui| {
                 ui.small(&self.status_text);
+                let is_ko = self.config.language == Language::Korean;
+                let (tone, runtime, passing) = crate::ai_runtime::runtime_status_line(
+                    self.needle3.runtime.layout.as_ref(),
+                    is_ko,
+                );
+                if passing {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(500));
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.small(format!(
                         "Windows: {} | Language: {} | Theme: {}",
@@ -1495,6 +1503,8 @@ impl AiCommanderApp {
                         self.config.language.code().to_uppercase(),
                         self.config.theme.name
                     ));
+                    ui.separator();
+                    crate::ui_kit::toned(ui, runtime, tone);
                 });
             });
         }
@@ -3124,8 +3134,13 @@ impl eframe::App for AiCommanderApp {
                 }
             }
         }
-        self.ai_settings
-            .render(ctx, &mut self.config, &self.large_ai.health, is_ko);
+        self.ai_settings.render(
+            ctx,
+            &mut self.config,
+            &self.large_ai.health,
+            &mut self.needle3.runtime,
+            is_ko,
+        );
         if let Some(notice) = self.ai_settings.notice.take() {
             self.status_text = notice;
         }
@@ -3165,6 +3180,8 @@ impl eframe::App for AiCommanderApp {
         ) {
             self.window_mgr.refresh_all_windows(show_hidden);
         }
+        // The local AI's install consent and remove dialogs, over the whole window.
+        self.needle3.runtime.render_dialogs(ctx, is_ko);
 
         // Live Theme & Layout Editor Studio
         let prev_show_hidden = self.config.layout.show_hidden_files;
