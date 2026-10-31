@@ -2582,14 +2582,18 @@ impl<'a> Ctx<'a> {
         for w in words {
             self.check_word(w, line);
         }
-        if let Some(Word::Lit {
-            text,
-            quoted: false,
-        }) = words.first()
-        {
-            if LOOPS.contains(&text.to_lowercase().as_str()) {
-                self.loop_line.get_or_insert(line);
-            }
+        let keyword = match words.first() {
+            Some(Word::Lit {
+                text,
+                quoted: false,
+            }) => Some(text.as_str()),
+            // `while($true){…}`, `foreach($f in …)`: the keyword and its
+            // parentheses are one word.
+            Some(Word::Expr(t)) if self.shell.ps() => t.split_once('(').map(|(k, _)| k),
+            _ => None,
+        };
+        if keyword.is_some_and(|k| LOOPS.contains(&k.to_lowercase().as_str())) {
+            self.loop_line.get_or_insert(line);
         }
         // Assignments.
         if self.shell.ps() {
@@ -5016,6 +5020,13 @@ mod tests {
             "1..3 | % { Set-Content -LiteralPath 'x' -Value 1 }",
             "1..3 | ForEach-Object { 'x' } | Out-File -LiteralPath 'l.txt'",
             "for ($i = 0; $i -lt 3; $i++) { 'x' }\nNew-Item -ItemType Directory -Path 'out'",
+            // No space before the parentheses.
+            "while($true){ New-Item -ItemType File -Path 'x' }",
+            "while($true){}\nNew-Item -ItemType File -Path 'x'",
+            "WHILE(1){}\nNew-Item -ItemType File -Path 'x'",
+            "foreach($i in 1..3){ New-Item -ItemType File -Path 'x' }",
+            "for($i = 0; $i -lt 3; $i++){ 'x' }\nNew-Item -ItemType Directory -Path 'out'",
+            "do{ Set-Content -LiteralPath 'x' -Value 1 }while($true)",
         ] {
             assert!(
                 reasons(&ps(script, &root)).contains(&Reason::LoopChange),
@@ -5025,6 +5036,12 @@ mod tests {
         // A loop that only reads is fine.
         assert!(sh("while read l; do echo \"$l\"; done < a.txt", &root).can_run());
         assert!(ps("Get-ChildItem | ForEach-Object { $_.Name }", &root).can_run());
+        assert!(ps("foreach($i in 1..3){ $i }", &root).can_run());
+        assert!(ps(
+            "Write-Output('x')\nNew-Item -ItemType File -Path 'x'",
+            &root
+        )
+        .can_run());
     }
 
     #[test]
