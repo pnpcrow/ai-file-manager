@@ -1648,8 +1648,16 @@ fn read_all(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>>
         if let Some(pipe) = pipe {
             let mut pipe = pipe.take(OUTPUT_KEPT as u64);
             let _ = pipe.read_to_end(&mut buf);
-            let cut = std::io::copy(&mut pipe.into_inner(), &mut std::io::sink()).unwrap_or(0);
+            let mut cut = std::io::copy(&mut pipe.into_inner(), &mut std::io::sink()).unwrap_or(0);
             if cut > 0 {
+                // Cut UTF-8 between characters: a split one at the end would make
+                // `tty::decode_console_bytes` read all of it as EUC-KR.
+                if let Err(e) = std::str::from_utf8(&buf) {
+                    if e.error_len().is_none() {
+                        cut += (buf.len() - e.valid_up_to()) as u64;
+                        buf.truncate(e.valid_up_to());
+                    }
+                }
                 buf.extend_from_slice(format!("\n… ({cut} bytes more not kept)\n").as_bytes());
             }
         }
@@ -2818,6 +2826,22 @@ mod tests {
         let cut = |n: usize| format!("\n… ({} bytes more not kept)\n", n - OUTPUT_KEPT);
         assert_eq!(more(&out.stdout), cut(3_000_004));
         assert_eq!(more(&out.stderr), cut(2_000_000));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_long_utf8_output_is_cut_between_characters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let text = "가".repeat(400_000);
+        std::fs::write(tmp.path().join("ko.txt"), &text).unwrap();
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("cat ko.txt").current_dir(tmp.path());
+        let out = run_limited(cmd, Duration::from_secs(20), &AtomicBool::new(false)).unwrap();
+        // 1 MiB is a third of the way into a character.
+        let kept = OUTPUT_KEPT / 3 * 3;
+        let shown = crate::tty::decode_console_bytes(&out.stdout);
+        let notice = format!("\n… ({} bytes more not kept)", text.len() - kept);
+        assert_eq!(shown, format!("{}{notice}", &text[..kept]));
     }
 
     #[cfg(target_os = "linux")]
