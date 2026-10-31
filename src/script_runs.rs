@@ -371,6 +371,8 @@ pub fn explain(e: &io::Error, is_ko: bool) -> String {
         (K::PermissionDenied, false) => "permission denied",
         (K::DirectoryNotEmpty, true) => "폴더가 비어 있지 않습니다",
         (K::DirectoryNotEmpty, false) => "the folder is not empty",
+        (K::ResourceBusy, true) => "다른 프로그램이 사용 중입니다",
+        (K::ResourceBusy, false) => "it is in use by another program",
         (K::StorageFull, true) => "저장 공간이 부족합니다",
         (K::StorageFull, false) => "the disk is full",
         (K::Interrupted, true) => "멈춤",
@@ -969,6 +971,10 @@ mod tests {
         assert_eq!(
             explain(&io::Error::from(io::ErrorKind::Interrupted), true),
             "멈춤"
+        );
+        assert_eq!(
+            explain(&io::Error::from(io::ErrorKind::ResourceBusy), true),
+            "다른 프로그램이 사용 중입니다"
         );
         // Others keep the system's words, without the number.
         let other = explain(&io::Error::from_raw_os_error(5), false);
