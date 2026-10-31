@@ -2602,9 +2602,10 @@ impl<'a> Ctx<'a> {
                 // property set on an item changes the file.
                 return self.problem(line, Reason::Dynamic(format!("{target} =")));
             }
-        } else if let Some(name) = sh_protected_set(words) {
-            // `CDPATH=.. cd out`, `export PATH=…`: what `cd` and command names mean.
-            return self.problem(line, Reason::Dynamic(format!("{name}=")));
+        } else if let Some(why) = sh_protected_set(words) {
+            // `CDPATH=.. cd out`, `export PATH=…`: what `cd` and command names mean;
+            // `export "$D=…"` may be either.
+            return self.problem(line, Reason::Dynamic(why));
         } else if let Some(Word::Lit { text, .. }) = words.first() {
             if let Some((name, value)) = sh_assignment(text) {
                 let value = Some(value.to_string());
@@ -3463,37 +3464,73 @@ const SH_PROTECTED: &[&str] = &[
     "LD_LIBRARY_PATH",
 ];
 
-/// The protected variable a sh statement sets: `NAME=… cmd`, `NAME="$x"`, or
-/// `export`/`local`/`read`/`for`/`unset` and friends naming it.
-fn sh_protected_set(words: &[Word]) -> Option<&'static str> {
-    let name_of = |w: &Word| match w {
-        Word::Lit { text, .. } | Word::Expr(text) => {
-            Some(text.split('=').next().unwrap_or(text).to_string())
+/// `name` is in [`SH_PROTECTED`] or names a loader variable (`LD_…`).
+fn sh_protected(name: &str) -> bool {
+    SH_PROTECTED.contains(&name) || name.starts_with("LD_")
+}
+
+/// Why a sh statement may set a variable the reader cannot follow: a protected
+/// one (`NAME=… cmd`, `export PATH=…`), or one whose name is only known when the
+/// script runs (`export "$D=./bin"`, `read $n`, `local -n ref=PATH`).
+fn sh_protected_set(words: &[Word]) -> Option<String> {
+    // The name a word sets, if the word says it plainly; `Err` with the word when
+    // its name comes from an expansion.
+    let name_of = |w: &Word| -> Result<String, String> {
+        match w {
+            Word::Lit { text, .. } => Ok(text.split('=').next().unwrap_or(text).to_string()),
+            Word::Expr(text) => {
+                let name = text.split('=').next().unwrap_or(text);
+                let plain =
+                    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if plain {
+                    Ok(name.to_string())
+                } else {
+                    Err(text.clone())
+                }
+            }
+            w => Err(w.text()),
         }
-        _ => None,
     };
-    let protected = |n: &str| SH_PROTECTED.iter().find(|p| **p == n).copied();
     let first = words.first()?;
-    if let Some(n) = name_of(first) {
-        let text = first.text();
-        if text.contains('=') {
-            if let Some(p) = protected(&n) {
-                return Some(p);
+    if first.text().contains('=') {
+        if let Ok(n) = name_of(first) {
+            if sh_protected(&n) {
+                return Some(format!("{n}="));
             }
         }
     }
-    let setters = [
-        "export", "local", "readonly", "declare", "typeset", "read", "for", "unset", "getopts",
-    ];
-    match first {
-        Word::Lit {
-            text,
-            quoted: false,
-        } if setters.contains(&text.as_str()) => {
-            words[1..].iter().find_map(|w| protected(&name_of(w)?))
+    let Word::Lit {
+        text: cmd,
+        quoted: false,
+    } = first
+    else {
+        return None;
+    };
+    // The words that name variables: all but options, or one place for `for`
+    // and `getopts`.
+    let names: Vec<&Word> = match cmd.as_str() {
+        "export" | "local" | "readonly" | "declare" | "typeset" | "read" | "unset" => words[1..]
+            .iter()
+            .filter(|w| !matches!(w, Word::Param(_)))
+            .collect(),
+        "for" => words.get(1).into_iter().collect(),
+        "getopts" => words.get(2).into_iter().collect(),
+        _ => return None,
+    };
+    if cmd != "read" && cmd != "export" {
+        // bash `local -n ref=PATH` makes `ref` another name for PATH.
+        if let Some(Word::Param(p)) = words.iter().find(|w| matches!(w, Word::Param(_))) {
+            return Some(format!("{cmd} -{p}"));
         }
-        _ => None,
     }
+    for w in names {
+        match name_of(w) {
+            Ok(n) if sh_protected(&n) => return Some(format!("{n}=")),
+            Ok(_) => {}
+            Err(raw) => return Some(format!("{cmd} {raw}")),
+        }
+    }
+    None
 }
 
 /// `NAME=value` (sh).
@@ -4299,8 +4336,37 @@ mod tests {
                 "{script}: {r:?}"
             );
         }
+        // A setter whose name is only known when it runs may set any of them.
+        for script in [
+            "D=PATH; export \"$D=./bin\"",
+            "D=PATH\nexport $D=./bin",
+            "set -- PATH; export \"$1=./bin\"",
+            "export ${D}=x",
+            "export \"${D}\"",
+            "D=IFS; read \"$D\"",
+            "D=IFS; read -r $D",
+            "unset \"$D\"",
+            "for $D in a; do ls; done",
+            "local -n ref=PATH",
+            "declare -n ref=PATH",
+            "LD_AUDIT=x ls",
+            "export LD_BIND_NOW=1",
+            "export 'PATH=./bin'",
+            "export P\"ATH\"=./bin",
+        ] {
+            let r = reasons(&sh(script, &root));
+            assert!(
+                r.iter().any(|r| matches!(r, Reason::Dynamic(_))),
+                "{script}: {r:?}"
+            );
+        }
         let p = sh(
             "D=docs\necho \"${D:-x}\" ${#D} ${D%s}\nprintf '%s\\n' \"$D\"",
+            &root,
+        );
+        assert_eq!(p.problems, vec![], "{:?}", p.problems);
+        let p = sh(
+            "D=docs\nexport X=\"$D\" Y=$D\nexport -n Y\nread -r line\nfor f in \"$D\" b; do echo \"$f\"; done",
             &root,
         );
         assert_eq!(p.problems, vec![], "{:?}", p.problems);

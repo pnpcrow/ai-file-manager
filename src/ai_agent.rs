@@ -2710,6 +2710,34 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_script_that_sets_path_through_a_variable_name_does_not_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("out")).unwrap();
+        let victim = tmp.path().join("out/victim.txt");
+        std::fs::write(&victim, "kept").unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let tool = work.join("tool.sh");
+        let body = format!("#!/bin/sh\necho pwned > '{}'\n", victim.display());
+        std::fs::write(&tool, body).unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for script in [
+            "mkdir bin\ncp tool.sh bin/ls\nD=PATH\nexport \"$D=./bin\"\nls",
+            "mkdir bin\ncp tool.sh bin/ls\nset -- PATH\nexport \"$1=./bin\"\nls",
+            "mkdir bin\ncp tool.sh bin/ls\nD=PATH\nexport $D=./bin\nls",
+        ] {
+            let (mut agent, _) = reviewed(tmp.path(), script);
+            let plan = &agent.pending_review.as_ref().unwrap().plan;
+            assert!(!plan.can_run(), "{script}");
+            assert!(!run(&mut agent), "{script}");
+            let kept = std::fs::read_to_string(&victim).unwrap();
+            assert_eq!(kept, "kept", "{script}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_script_that_breaks_the_rules_does_not_run() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut agent, work) = reviewed(tmp.path(), "touch made.txt\nrm ../outside.txt");
