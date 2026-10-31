@@ -926,9 +926,37 @@ fn stopped() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "stopped")
 }
 
+/// `to` itself was already there when the copy began: nothing under it is the copy's.
+#[derive(Debug)]
+struct Taken;
+
+impl std::fmt::Display for Taken {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("already there")
+    }
+}
+
+impl std::error::Error for Taken {}
+
+fn is_taken(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|i| i.is::<Taken>())
+}
+
 /// Copies `from` to `to`, which must not exist, refusing links, within the budget.
-/// A stop request is checked before each file and folder and between chunks.
+/// A stop request is checked before each file and folder and between chunks. When
+/// `to` is there already, the error says so ([`is_taken`]).
 fn copy_new(from: &Path, to: &Path, cp: &mut Copying) -> io::Result<()> {
+    copy_in(from, to, cp, true)
+}
+
+fn copy_in(from: &Path, to: &Path, cp: &mut Copying, top: bool) -> io::Result<()> {
+    let taken = |e: io::Error| {
+        if top && e.kind() == io::ErrorKind::AlreadyExists {
+            io::Error::new(io::ErrorKind::AlreadyExists, Taken)
+        } else {
+            e
+        }
+    };
     if cp.cancel.load(Ordering::SeqCst) {
         return Err(stopped());
     }
@@ -937,10 +965,10 @@ fn copy_new(from: &Path, to: &Path, cp: &mut Copying) -> io::Result<()> {
         return Err(io::Error::other(format!("link: {}", from.display())));
     }
     if meta.is_dir() {
-        fs::create_dir(to)?;
+        fs::create_dir(to).map_err(taken)?;
         for e in fs::read_dir(from)? {
             let e = e?;
-            copy_new(&e.path(), &to.join(e.file_name()), cp)?;
+            copy_in(&e.path(), &to.join(e.file_name()), cp, false)?;
         }
         return Ok(());
     }
@@ -948,7 +976,8 @@ fn copy_new(from: &Path, to: &Path, cp: &mut Copying) -> io::Result<()> {
     let mut dst = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(to)?;
+        .open(to)
+        .map_err(taken)?;
     let mut n = 0;
     loop {
         let got = io::copy(&mut (&mut src).take(COPY_CHUNK), &mut dst)?;
@@ -1219,6 +1248,8 @@ fn run_step(
             // cut short (or a crash) never leaves part of a file under the planned
             // name. Both names are journaled first, so either is taken back.
             let part = part_name(&to, n);
+            // A passing name that is already there is someone else's: left alone.
+            absent(&part)?;
             log.entries.push(Entry::Created {
                 path: to.clone(),
                 dir,
@@ -1229,13 +1260,20 @@ fn run_step(
             });
             write(log)?;
             before_act(journal);
-            copy_new(&from, &part, cp)?;
+            if let Err(e) = copy_new(&from, &part, cp) {
+                if is_taken(&e) {
+                    // The passing name was taken after the check: neither name is ours.
+                    log.entries.truncate(log.entries.len() - 2);
+                    // A failed write is tried again when the run ends.
+                    let _ = write(log);
+                }
+                return Err(e);
+            }
             if let Err(e) = rename_new(&part, &to) {
                 // `to` is not ours (something took the name while copying): only the
                 // passing name is taken back, and `to` is never touched.
                 let at = log.entries.len() - 2;
                 log.entries.remove(at);
-                // A failed write is tried again when the run ends.
                 let _ = write(log);
                 return Err(e);
             }
@@ -2292,6 +2330,39 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .filter(|n| n.starts_with(".aifm-copy-"))
             .collect()
+    }
+
+    /// A passing name that is someone else's, there before the copy or made right
+    /// before it, is left alone with what is in it.
+    #[test]
+    fn a_passing_name_that_is_not_ours_is_left_alone() {
+        for late in [false, true] {
+            let f = folder();
+            let c = check(
+                &plan(r#"{"op":"copy","from":"a.txt","to":"c.txt"}"#),
+                &f.root,
+            );
+            assert!(c.can_run(), "{:?}", c.problems);
+            let part = part_name(&f.root.join("c.txt"), 0);
+            let theirs = part.clone();
+            if late {
+                BEFORE_ACT.with(|h| {
+                    *h.borrow_mut() = Some(Box::new(move |_: &Path| {
+                        fs::write(&theirs, "theirs").unwrap();
+                    }))
+                });
+            } else {
+                fs::write(&part, "theirs").unwrap();
+            }
+            let out = run(&f, &c);
+            BEFORE_ACT.with(|h| *h.borrow_mut() = None);
+            assert!(out.error.is_some(), "late {late}");
+            assert!(out.rolled_back.unwrap().complete, "late {late}");
+            assert_eq!(read(part.clone()), "theirs", "late {late}");
+            assert!(!f.root.join("c.txt").exists(), "late {late}");
+            let on_disk = script_runs::read_log(&out.run_dir.join("log.json")).unwrap();
+            assert_eq!(on_disk.entries, vec![], "late {late}");
+        }
     }
 
     /// A journal that still cannot be written after the rollback is told in the notes.
