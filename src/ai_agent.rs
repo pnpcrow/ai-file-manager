@@ -2685,6 +2685,23 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_script_that_sets_cdpath_as_it_expands_does_not_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("out")).unwrap();
+        let victim = tmp.path().join("out/victim.txt");
+        std::fs::write(&victim, "kept").unwrap();
+        let script = format!(
+            ": ${{CDPATH:={}}}\ncd out\necho evil > victim.txt",
+            tmp.path().display()
+        );
+        let (mut agent, _) = reviewed(tmp.path(), &script);
+        assert!(!agent.pending_review.as_ref().unwrap().plan.can_run());
+        assert!(!run(&mut agent));
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "kept");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_script_that_breaks_the_rules_does_not_run() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut agent, work) = reviewed(tmp.path(), "touch made.txt\nrm ../outside.txt");

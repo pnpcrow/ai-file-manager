@@ -921,6 +921,12 @@ impl Lexer<'_> {
                         .problems
                         .push(Reason::Dynamic(format!("${{{name}}}")));
                 }
+                if !self.shell.ps() && name.contains('=') {
+                    // sh `${CDPATH:=..}` and `${X=..}` set the variable as they expand.
+                    self.out
+                        .problems
+                        .push(Reason::Dynamic(format!("${{{name}}}")));
+                }
                 let text = self.c[start..self.i].iter().collect();
                 (text, plain.then(|| self.var_name(&name)))
             }
@@ -2651,6 +2657,10 @@ impl<'a> Ctx<'a> {
             if name == "cd" {
                 return self.change_dir(&name, &args, line);
             }
+            if name == "printf" && args.iter().any(|w| w.text().starts_with("-v")) {
+                // bash `printf -v CDPATH …` sets a variable (macOS `/bin/sh` is bash).
+                return self.problem(line, Reason::Dynamic("printf -v".into()));
+            }
             if name == "find" {
                 return self.find(&args, line);
             }
@@ -4212,6 +4222,32 @@ mod tests {
                 "{script}: {r:?}"
             );
         }
+        // `${NAME:=…}` and `${NAME=…}` set any variable as they expand, and bash
+        // `printf -v` sets one.
+        for script in [
+            format!(": ${{CDPATH:={out}}}; cd docs; echo evil > victim.txt"),
+            format!(": \"${{CDPATH:={out}}}\""),
+            "echo ${CDPATH:=..}".into(),
+            "${CDPATH=..}".into(),
+            "x=${CDPATH:=..}".into(),
+            "D=\"${CDPATH:=..}\"".into(),
+            ": ${IFS=/}".into(),
+            ": ${D:=docs}".into(),
+            "echo ${x:-${CDPATH:=..}}".into(),
+            format!("printf -v CDPATH %s '{out}'"),
+            "printf -vCDPATH %s ..".into(),
+        ] {
+            let r = reasons(&sh(&script, &root));
+            assert!(
+                r.iter().any(|r| matches!(r, Reason::Dynamic(_))),
+                "{script}: {r:?}"
+            );
+        }
+        let p = sh(
+            "D=docs\necho \"${D:-x}\" ${#D} ${D%s}\nprintf '%s\\n' \"$D\"",
+            &root,
+        );
+        assert_eq!(p.problems, vec![], "{:?}", p.problems);
         // Other names are still plain variables.
         let p = sh("D=docs\nLANG=C ls \"$D\"\nexport LC_ALL=C", &root);
         assert_eq!(p.problems, vec![], "{:?}", p.problems);
