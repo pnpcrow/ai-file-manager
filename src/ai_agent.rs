@@ -2969,12 +2969,14 @@ mod tests {
         let work = tmp.join("work");
         std::fs::create_dir_all(work.join("kit/sub")).unwrap();
         std::fs::create_dir_all(work.join("plain")).unwrap();
+        std::fs::create_dir_all(work.join("linked")).unwrap();
         for (name, mode) in [
             ("tool", 0o755),
             ("notes", 0o644),
             ("kit/sub/run", 0o700),
             ("kit/readme", 0o644),
             ("plain/a", 0o644),
+            ("linked/a", 0o644),
         ] {
             std::fs::write(work.join(name), "x").unwrap();
             let perms = std::fs::Permissions::from_mode(mode);
@@ -3016,6 +3018,29 @@ mod tests {
         high("echo x > made\ncp made docs/made", CopiesProgram);
         high("cp a.txt b\nmv b docs/b", CopiesProgram);
         high("echo x >> plain/a\ncp -r plain docs/p", CopiesProgram);
+        high("cp -r plain made\ncp made/a docs/r", CopiesProgram);
+        // A link, a folder holding one, or a folder too big to look through.
+        std::os::unix::fs::symlink(work.join("tool"), work.join("lnk")).unwrap();
+        std::os::unix::fs::symlink(work.join("tool"), work.join("linked/l")).unwrap();
+        std::fs::create_dir_all(work.join("big")).unwrap();
+        for i in 0..10_001 {
+            std::fs::write(work.join(format!("big/{i}")), "").unwrap();
+        }
+        // The plan refuses links on its own; the mark does not rely on that.
+        for from in ["lnk", "linked", "missing"] {
+            let copy = script_safety::Change {
+                line: 1,
+                kind: script_safety::ChangeKind::Copy,
+                from: Some(work.join(from)),
+                to: work.join("docs/l"),
+            };
+            assert_eq!(
+                exec_risk(&copy, &[], "", &work),
+                Some(CopiesProgram),
+                "{from}"
+            );
+        }
+        high("cp -r big docs/b", CopiesProgram);
         // The control: a plain copy onto a file that does not run.
         assert_eq!(risk_of("cp a.txt notes"), (true, vec![]));
         assert_eq!(risk_of("cp a.txt docs/binder.txt"), (true, vec![]));
