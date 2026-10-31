@@ -1,5 +1,7 @@
+use crate::action_plan::{self, Checked};
 use crate::ai_connection::{
-    AiEndpoint, AiError, AiFeature, ChatRequest, ConnectionHealth, OpenAiCompatClient, SendGuard,
+    AiEndpoint, AiError, AiFeature, ChatRequest, ConnectionHealth, ConnectionTarget,
+    OpenAiCompatClient, SendGuard,
 };
 use crate::ai_runtime::{LocalModelLine, ModelInstallerHub};
 use crate::config::{AiConfig, ConnectionProfile, FeatureRoute};
@@ -10,7 +12,7 @@ use crate::llm::manifest::Feature;
 use crate::llm::store::Layout;
 use crate::llm::supervisor::{self, RuntimeError};
 use crate::script_runs;
-use crate::script_safety::{self, Plan, Shell};
+use crate::script_safety::{self, ChangeKind, Plan, Shell};
 use eframe::egui;
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -116,6 +118,37 @@ impl Shown {
     }
 }
 
+/// A JSON action plan ([`action_plan`]) waiting for the user. It is read only: the
+/// app runs exactly the change list shown, bound to [`Checked::hash`] and the folder.
+#[derive(Debug, Clone)]
+pub struct PendingPlanReview {
+    pub prompt: String,
+    pub provider_used: String,
+    pub explanation: String,
+    /// The model's answer: the plan as it was written.
+    pub answer: String,
+    pub working_dir: PathBuf,
+    /// What the check found when the user was shown it.
+    pub checked: Checked,
+    /// The user saw that the plan moves files to the app trash and agreed.
+    pub user_confirmed_trash: bool,
+}
+
+impl PendingPlanReview {
+    /// The plan moves something to the app trash.
+    pub fn has_trash(&self) -> bool {
+        self.checked
+            .steps
+            .iter()
+            .any(|s| s.kind == ChangeKind::Delete)
+    }
+
+    /// Whether the approve button may be pressed.
+    pub fn can_approve(&self) -> bool {
+        self.checked.can_run() && (!self.has_trash() || self.user_confirmed_trash)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AgentExecutionRecord {
     pub timestamp: String,
@@ -153,18 +186,22 @@ pub struct ScriptPayload {
 
 impl ScriptPayload {
     pub fn new(
+        ask: Ask,
         prompt: &str,
         active_dir: &Path,
         target_dir: &Path,
         selected_paths: &[PathBuf],
     ) -> Self {
         Self {
-            system: build_system_instruction(
-                active_dir,
-                target_dir,
-                selected_paths,
-                Shell::current(),
-            ),
+            system: match ask {
+                Ask::Plan => build_plan_instruction(active_dir, target_dir, selected_paths),
+                Ask::Script => build_system_instruction(
+                    active_dir,
+                    target_dir,
+                    selected_paths,
+                    Shell::current(),
+                ),
+            },
             user: prompt.to_string(),
         }
     }
@@ -203,9 +240,103 @@ enum ScriptError {
     Runtime(RuntimeError),
 }
 
+/// What the model is asked to write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ask {
+    /// A JSON action plan the app runs itself ([`action_plan`]): the default.
+    Plan,
+    /// A script for this computer's shell (the experimental setting).
+    Script,
+}
+
+impl Ask {
+    /// Scripts while their experimental setting is on, plans otherwise.
+    pub fn of(ai_cfg: &AiConfig) -> Self {
+        if ai_cfg.script_execution_experimental {
+            Self::Script
+        } else {
+            Self::Plan
+        }
+    }
+}
+
+/// Where a request goes, kept so that an answer the app refuses can be sent back to
+/// the model once ([`LargeAiAgent::ask_again`]).
+#[derive(Clone)]
+enum Asker {
+    External {
+        target: ConnectionTarget,
+        health: ConnectionHealth,
+    },
+    Local {
+        layout: Layout,
+        wait: Duration,
+        timeout: Duration,
+    },
+}
+
+impl Asker {
+    /// Sends `system` and `user` on a worker thread. A local request first waits for
+    /// the model to load, with `preparing` set meanwhile.
+    fn send(
+        self,
+        system: String,
+        user: String,
+        flags: Arc<StopFlags>,
+        preparing: Arc<AtomicBool>,
+    ) -> mpsc::Receiver<Result<String, ScriptError>> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let req = ChatRequest {
+                system,
+                user,
+                image_data_url: None,
+                max_tokens: None,
+            };
+            let result = match self {
+                Asker::External { target, health } => {
+                    let client = OpenAiCompatClient::new(target);
+                    let id = client.target().id.clone();
+                    let guard = SendGuard {
+                        cancel: &flags.cancel,
+                        consent_revoked: &flags.consent_revoked,
+                    };
+                    health
+                        .run_guarded(&id, &guard, || client.chat(&req), std::thread::sleep)
+                        .map_err(ScriptError::Ai)
+                }
+                Asker::Local {
+                    layout,
+                    wait,
+                    timeout,
+                } => match supervisor::for_layout(&layout).endpoint_within(Role::Script, wait) {
+                    Ok(endpoint) => {
+                        preparing.store(false, Ordering::SeqCst);
+                        endpoint
+                            .with_timeout(timeout)
+                            .chat(&req)
+                            .map_err(ScriptError::Ai)
+                    }
+                    Err(e) => Err(ScriptError::Runtime(e)),
+                },
+            };
+            let _ = tx.send(result);
+        });
+        rx
+    }
+}
+
 /// A script request running on a worker thread.
 struct ScriptJob {
     rx: mpsc::Receiver<Result<String, ScriptError>>,
+    /// A plan or a script.
+    ask: Ask,
+    /// Where it went, to ask again once; `None`: never asked again.
+    asker: Option<Asker>,
+    /// The system message it was sent with.
+    system: String,
+    /// It was already sent back once with the reasons its answer was refused.
+    retried: bool,
     prompt: String,
     working_dir: PathBuf,
     label: String,
@@ -217,6 +348,14 @@ struct ScriptJob {
     /// local model. [`LargeAiAgent::poll`] stops the request once the settings no
     /// longer allow it.
     consent: Option<(String, String)>,
+    stop: CancelOnDrop,
+}
+
+/// An approved plan running on a worker thread.
+struct PlanJob {
+    rx: mpsc::Receiver<std::io::Result<action_plan::Outcome>>,
+    review: PendingPlanReview,
+    started: Instant,
     stop: CancelOnDrop,
 }
 
@@ -303,6 +442,8 @@ pub struct LargeAiAgent {
     /// Set by the panel's settings button; the app opens the settings window.
     pub show_settings_panel: bool,
     pub pending_review: Option<PendingScriptReview>,
+    /// A JSON action plan waiting for the user (the default instead of a script).
+    pub plan_review: Option<PendingPlanReview>,
     pub execution_history: Vec<AgentExecutionRecord>,
     pub status_message: Option<String>,
     /// Failure counts per connection, shared with the settings window.
@@ -331,6 +472,7 @@ pub struct LargeAiAgent {
     show_preview: bool,
     job: Option<ScriptJob>,
     execution: Option<ExecJob>,
+    plan_execution: Option<PlanJob>,
 }
 
 impl Default for LargeAiAgent {
@@ -339,6 +481,7 @@ impl Default for LargeAiAgent {
             prompt_input: String::new(),
             show_settings_panel: false,
             pending_review: None,
+            plan_review: None,
             execution_history: Vec::new(),
             status_message: None,
             health: ConnectionHealth::default(),
@@ -354,6 +497,7 @@ impl Default for LargeAiAgent {
             show_preview: false,
             job: None,
             execution: None,
+            plan_execution: None,
         }
     }
 }
@@ -397,7 +541,8 @@ impl LargeAiAgent {
             FeatureRoute::External(id) => id.clone(),
             // The built-in model; when it cannot answer, never the rule template.
             FeatureRoute::Local => {
-                self.start_local(prompt, active_dir, target_dir, selected_paths, is_ko);
+                let ask = Ask::of(ai_cfg);
+                self.start_local(ask, prompt, active_dir, target_dir, selected_paths, is_ko);
                 return;
             }
             FeatureRoute::Off => {
@@ -460,48 +605,42 @@ impl LargeAiAgent {
             return;
         }
 
-        let payload = ScriptPayload::new(&prompt, active_dir, target_dir, selected_paths);
+        let ask = Ask::of(ai_cfg);
+        let payload = ScriptPayload::new(ask, &prompt, active_dir, target_dir, selected_paths);
         let label = format!("{} ({})", target.name, target.model);
-        let health = self.health.clone();
         let consent = Some((
             id.clone(),
             crate::ai_connection::url_origin(&target.base_url),
         ));
+        let asker = Asker::External {
+            target,
+            health: self.health.clone(),
+        };
         let stop = CancelOnDrop::default();
-        let flags = stop.0.clone();
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let client = OpenAiCompatClient::new(target);
-            let req = ChatRequest {
-                system: payload.system,
-                user: payload.user,
-                image_data_url: None,
-                max_tokens: None,
-            };
-            let id = client.target().id.clone();
-            let guard = SendGuard {
-                cancel: &flags.cancel,
-                consent_revoked: &flags.consent_revoked,
-            };
-            let result = health.run_guarded(&id, &guard, || client.chat(&req), std::thread::sleep);
-            let _ = tx.send(result.map_err(ScriptError::Ai));
-        });
+        let preparing = Arc::new(AtomicBool::new(false));
+        let rx = asker.clone().send(
+            payload.system.clone(),
+            payload.user,
+            stop.0.clone(),
+            preparing.clone(),
+        );
         self.job = Some(ScriptJob {
             rx,
+            ask,
+            asker: Some(asker),
+            system: payload.system,
+            retried: false,
             prompt,
             working_dir: active_dir.to_path_buf(),
             label,
             local: false,
-            preparing: Arc::new(AtomicBool::new(false)),
+            preparing,
             consent,
             stop,
         });
         self.pending_review = None;
-        self.status_message = Some(if is_ko {
-            "⏳ AI가 스크립트를 만드는 중입니다…".to_string()
-        } else {
-            "⏳ The AI is writing the script…".to_string()
-        });
+        self.plan_review = None;
+        self.status_message = Some(writing(ask, false, is_ko).to_string());
     }
 
     /// Sends the request to the built-in LFM3 model on a worker thread: it waits up to
@@ -509,6 +648,7 @@ impl LargeAiAgent {
     /// [`Self::local_timeout`]. Nothing leaves the computer, so no consent is asked.
     fn start_local(
         &mut self,
+        ask: Ask,
         prompt: String,
         active_dir: &Path,
         target_dir: &Path,
@@ -523,46 +663,37 @@ impl LargeAiAgent {
             });
             return;
         };
-        let payload = ScriptPayload::new(&prompt, active_dir, target_dir, selected_paths);
-        let (wait, timeout) = (self.local_ready_wait, self.local_timeout);
+        let payload = ScriptPayload::new(ask, &prompt, active_dir, target_dir, selected_paths);
+        let asker = Asker::Local {
+            layout,
+            wait: self.local_ready_wait,
+            timeout: self.local_timeout,
+        };
         let preparing = Arc::new(AtomicBool::new(true));
-        let flag = preparing.clone();
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let result = match supervisor::for_layout(&layout).endpoint_within(Role::Script, wait) {
-                Ok(endpoint) => {
-                    flag.store(false, Ordering::SeqCst);
-                    let req = ChatRequest {
-                        system: payload.system,
-                        user: payload.user,
-                        image_data_url: None,
-                        max_tokens: None,
-                    };
-                    endpoint
-                        .with_timeout(timeout)
-                        .chat(&req)
-                        .map_err(ScriptError::Ai)
-                }
-                Err(e) => Err(ScriptError::Runtime(e)),
-            };
-            let _ = tx.send(result);
-        });
+        let stop = CancelOnDrop::default();
+        let rx = asker.clone().send(
+            payload.system.clone(),
+            payload.user,
+            stop.0.clone(),
+            preparing.clone(),
+        );
         self.job = Some(ScriptJob {
             rx,
+            ask,
+            asker: Some(asker),
+            system: payload.system,
+            retried: false,
             prompt,
             working_dir: active_dir.to_path_buf(),
             label: "Local LFM3".to_string(),
             local: true,
             preparing,
             consent: None,
-            stop: CancelOnDrop::default(),
+            stop,
         });
         self.pending_review = None;
-        self.status_message = Some(if is_ko {
-            "⏳ 로컬 AI가 스크립트를 만드는 중입니다…".to_string()
-        } else {
-            "⏳ The local AI is writing the script…".to_string()
-        });
+        self.plan_review = None;
+        self.status_message = Some(writing(ask, true, is_ko).to_string());
     }
 
     /// The running request still waits for the local model to load ("모델 준비 중").
@@ -604,12 +735,15 @@ impl LargeAiAgent {
         let Some(job) = &self.job else {
             return;
         };
+        // What was agreed to still holds (always for the local model).
+        let mut agreed = true;
         if let Some((id, origin)) = &job.consent {
             let given = ai_cfg
                 .connection(id)
                 .is_some_and(|c| &c.origin() == origin && c.has_consent(AiFeature::Script));
             if !given {
                 job.stop.0.consent_revoked.store(true, Ordering::SeqCst);
+                agreed = false;
             }
         }
         let result = match job.rx.try_recv() {
@@ -621,6 +755,31 @@ impl LargeAiAgent {
         };
         let job = self.job.take().expect("checked above");
         match result {
+            Ok(text) if job.ask == Ask::Plan => {
+                let answer = strip_think(&text).trim().to_string();
+                if answer.is_empty() {
+                    self.fail(if is_ko {
+                        "❌ 모델이 작업 계획 없이 답했습니다. 다시 시도해 보세요.".to_string()
+                    } else {
+                        "❌ The model answered without a plan. Try again.".to_string()
+                    });
+                    return;
+                }
+                let checked = action_plan::check(&answer, &job.working_dir);
+                // A plan the model itself says cannot be made is shown, not asked again.
+                let declined = checked.plan.as_ref().is_some_and(|p| p.actions.is_empty());
+                if !checked.problems.is_empty() && !declined {
+                    let why: Vec<String> =
+                        checked.problems.iter().map(|p| p.message(false)).collect();
+                    let job = match self.ask_again(job, &answer, &why, agreed, is_ko) {
+                        Ok(()) => return,
+                        Err(job) => *job,
+                    };
+                    self.queue_plan_review(job.prompt, job.working_dir, job.label, answer, is_ko);
+                    return;
+                }
+                self.queue_plan_review(job.prompt, job.working_dir, job.label, answer, is_ko);
+            }
             Ok(text) => {
                 let code = strip_code_fences(&strip_think(&text));
                 if code.trim().is_empty() {
@@ -660,10 +819,15 @@ impl LargeAiAgent {
                     (false, true) => "외부 AI 연결",
                     (false, false) => "external AI connection",
                 };
-                self.fail(if is_ko {
-                    format!("❌ 스크립트 생성 실패 ({}): {}", source, why)
-                } else {
-                    format!("❌ Script generation failed ({}): {}", source, why)
+                self.fail(match (job.ask, is_ko) {
+                    (Ask::Script, true) => format!("❌ 스크립트 생성 실패 ({}): {}", source, why),
+                    (Ask::Script, false) => {
+                        format!("❌ Script generation failed ({}): {}", source, why)
+                    }
+                    (Ask::Plan, true) => format!("❌ 작업 계획 생성 실패 ({}): {}", source, why),
+                    (Ask::Plan, false) => {
+                        format!("❌ Plan generation failed ({}): {}", source, why)
+                    }
                 });
             }
         }
@@ -678,8 +842,254 @@ impl LargeAiAgent {
         }
     }
 
+    /// Sends the request back to the model once, with the reasons the app refused
+    /// `answer` (in English, for the model). `Err(job)` when it may not: it was asked
+    /// again already, it cannot be resent, or what was agreed to no longer holds.
+    fn ask_again(
+        &mut self,
+        job: ScriptJob,
+        answer: &str,
+        why: &[String],
+        agreed: bool,
+        is_ko: bool,
+    ) -> Result<(), Box<ScriptJob>> {
+        if job.retried || !agreed || job.stop.0.cancel.load(Ordering::SeqCst) {
+            return Err(Box::new(job));
+        }
+        let Some(asker) = job.asker.clone() else {
+            return Err(Box::new(job));
+        };
+        let user = refused_feedback(&job.prompt, answer, why);
+        let preparing = Arc::new(AtomicBool::new(job.local));
+        let rx = asker.send(
+            job.system.clone(),
+            user,
+            job.stop.0.clone(),
+            preparing.clone(),
+        );
+        let ask = job.ask;
+        self.job = Some(ScriptJob {
+            rx,
+            retried: true,
+            preparing,
+            ..job
+        });
+        self.status_message = Some(
+            match (ask, is_ko) {
+                (Ask::Plan, true) => {
+                    "⏳ 작업 계획에 문제가 있어 모델에게 한 번 더 고쳐 달라고 하는 중입니다…"
+                }
+                (Ask::Plan, false) => {
+                    "⏳ The plan had problems; asking the model once more to fix it…"
+                }
+                (Ask::Script, true) => {
+                    "⏳ 스크립트에 문제가 있어 모델에게 한 번 더 고쳐 달라고 하는 중입니다…"
+                }
+                (Ask::Script, false) => {
+                    "⏳ The script had problems; asking the model once more to fix it…"
+                }
+            }
+            .to_string(),
+        );
+        Ok(())
+    }
+
+    /// Lists a plan for the user to approve; [`Self::approve_plan`] runs it.
+    fn queue_plan_review(
+        &mut self,
+        prompt: String,
+        working_dir: PathBuf,
+        provider_used: String,
+        answer: String,
+        is_ko: bool,
+    ) {
+        let checked = action_plan::check(&answer, &working_dir);
+        let summary = checked
+            .plan
+            .as_ref()
+            .map(|p| p.summary.trim().to_string())
+            .unwrap_or_default();
+        let by = if is_ko {
+            format!("{provider_used}이(가) 만든 작업 계획입니다.")
+        } else {
+            format!("A plan by {provider_used}.")
+        };
+        let explanation = if summary.is_empty() {
+            by
+        } else {
+            format!("{by} {summary}")
+        };
+        self.pending_review = None;
+        self.plan_review = Some(PendingPlanReview {
+            prompt,
+            provider_used,
+            explanation,
+            answer,
+            working_dir,
+            checked,
+            user_confirmed_trash: false,
+        });
+        self.status_message = Some(if is_ko {
+            "🔒 아래 변경 목록을 확인한 뒤 [승인 및 실행]을 눌러 주세요. 목록에 있는 것만 바뀝니다."
+        } else {
+            "🔒 Check the change list below, then approve. Only what it lists changes."
+        }.to_string());
+    }
+
+    /// Runs the reviewed plan on a worker thread; [`Self::poll_execution`] takes its
+    /// result. The plan is checked again first: it runs only when its change list,
+    /// hash and folder are still what the user was shown. Returns whether it started.
+    pub fn approve_plan(&mut self, is_ko: bool) -> bool {
+        if self.is_running() {
+            self.status_message = Some(
+                if is_ko {
+                    "⛔ 다른 작업이 아직 실행 중입니다."
+                } else {
+                    "⛔ Something else is still running."
+                }
+                .to_string(),
+            );
+            return false;
+        }
+        let Some(mut review) = self.plan_review.take() else {
+            return false;
+        };
+        let now = action_plan::check(&review.answer, &review.working_dir);
+        let shown = &review.checked;
+        if now.hash != shown.hash
+            || now.root != shown.root
+            || now.steps != shown.steps
+            || now.problems != shown.problems
+        {
+            self.status_message = Some(if is_ko {
+                "⛔ 실행하지 않았습니다: 검토한 뒤 폴더 상태가 바뀌어 변경 목록이 달라졌습니다. 바뀐 목록을 확인하고 다시 승인해 주세요."
+            } else {
+                "⛔ Not run: the folder changed after the review, so the change list did. Check the new list and approve again."
+            }.to_string());
+            // Show what it is now; the next approval is for that.
+            review.checked = now;
+            review.user_confirmed_trash = false;
+            self.plan_review = Some(review);
+            return false;
+        }
+        let refused = if !review.can_approve() {
+            Some(if is_ko {
+                "⛔ 실행하지 않았습니다: 작업 계획이 안전 규칙에 맞지 않거나 휴지통 이동을 확인하지 않았습니다."
+            } else {
+                "⛔ Not run: the plan breaks the safety rules or the move to the trash was not confirmed."
+            })
+        } else if self.runs_dir.is_none() {
+            Some(if is_ko {
+                "⛔ 실행하지 않았습니다: 되돌리기 기록을 둘 앱 데이터 폴더가 없습니다."
+            } else {
+                "⛔ Not run: there is no app data folder for the undo log."
+            })
+        } else if self
+            .runs_dir
+            .as_deref()
+            .is_some_and(|runs| overlaps(runs, &review.working_dir))
+        {
+            Some(if is_ko {
+                "⛔ 실행하지 않았습니다: 작업 폴더가 되돌리기 기록을 두는 앱 데이터 폴더와 겹칩니다."
+            } else {
+                "⛔ Not run: the folder overlaps the app data folder that keeps the undo log."
+            })
+        } else {
+            None
+        };
+        if let Some(message) = refused {
+            self.status_message = Some(message.to_string());
+            self.plan_review = Some(review);
+            return false;
+        }
+        let runs = self.runs_dir.clone().expect("checked above");
+        let checked = now;
+        let stop = CancelOnDrop::default();
+        let flags = Arc::clone(&stop.0);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(action_plan::execute(&checked, &runs, &flags.cancel, is_ko));
+        });
+        self.plan_execution = Some(PlanJob {
+            rx,
+            review,
+            started: Instant::now(),
+            stop,
+        });
+        self.status_message = Some(
+            if is_ko {
+                "⏳ 승인한 작업 계획을 실행하는 중입니다…"
+            } else {
+                "⏳ Running the approved plan…"
+            }
+            .to_string(),
+        );
+        true
+    }
+
+    /// Takes the result of the running plan once it has ended.
+    fn poll_plan_execution(&mut self, is_ko: bool) -> bool {
+        let Some(job) = &self.plan_execution else {
+            return false;
+        };
+        let result = match job.rx.try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(std::io::Error::other("the worker stopped"))
+            }
+        };
+        let PlanJob { review, .. } = self.plan_execution.take().expect("checked above");
+        let out = match result {
+            Ok(out) => out,
+            Err(e) => {
+                self.status_message = Some(if is_ko {
+                    format!("❌ 작업 계획을 실행하지 못했습니다: {e}")
+                } else {
+                    format!("❌ Could not run the plan: {e}")
+                });
+                return false;
+            }
+        };
+        let changes = review
+            .checked
+            .changes()
+            .iter()
+            .map(|c| c.describe(&review.working_dir, is_ko))
+            .collect();
+        let mut notes = out.log.notes.clone();
+        if let Some(undone) = &out.rolled_back {
+            notes.extend(undone.skipped.iter().cloned());
+        }
+        let message = match (&out.error, is_ko) {
+            (None, true) => format!("✅ 승인한 작업 계획을 마쳤습니다 ({}단계).", out.done),
+            (None, false) => format!("✅ The approved plan is done ({} step(s)).", out.done),
+            (Some(e), true) => format!("⚠ 작업 계획을 멈추고 한 일을 되돌렸습니다: {e}"),
+            (Some(e), false) => format!("⚠ The plan stopped and what it did was rolled back: {e}"),
+        };
+        self.status_message = Some(message);
+        self.execution_history.insert(
+            0,
+            AgentExecutionRecord {
+                timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
+                prompt: review.prompt,
+                script_code: review.answer,
+                exit_code: i32::from(out.error.is_some()),
+                stdout: String::new(),
+                stderr: out.error.clone().unwrap_or_default(),
+                changes,
+                run_dir: Some(out.run_dir),
+                notes,
+                // Rolled back already.
+                undone: out.error.is_some(),
+            },
+        );
+        true
+    }
+
     fn fail(&mut self, message: String) {
         self.pending_review = None;
+        self.plan_review = None;
         self.can_retry = true;
         self.status_message = Some(message);
     }
@@ -705,6 +1115,7 @@ impl LargeAiAgent {
         let mut audit = audit;
         add_exec_risks(&mut audit, &script_code, &plan, &working_dir, is_ko);
         let shown = Shown::of(&script_code, &plan, &working_dir, shell);
+        self.plan_review = None;
         self.pending_review = Some(PendingScriptReview {
             prompt,
             provider_used,
@@ -760,7 +1171,7 @@ impl LargeAiAgent {
             self.status_message = Some(format!("⛔ {}", experimental_note(is_ko)));
             return false;
         }
-        if self.execution.is_some() {
+        if self.is_running() {
             self.status_message = Some(if is_ko {
                 "⛔ 다른 스크립트가 아직 실행 중입니다.".to_string()
             } else {
@@ -866,21 +1277,28 @@ impl LargeAiAgent {
         true
     }
 
-    /// Whether an approved script is running.
+    /// Whether an approved script or plan is running.
     pub fn is_running(&self) -> bool {
-        self.execution.is_some()
+        self.execution.is_some() || self.plan_execution.is_some()
     }
 
-    /// Ends the running script and what it started; nothing is deleted.
+    /// Ends the running script and what it started; nothing is deleted. A running
+    /// plan stops before its next step and rolls back.
     pub fn cancel_execution(&mut self) {
         if let Some(job) = &self.execution {
             job.stop.0.cancel.store(true, Ordering::SeqCst);
         }
+        if let Some(job) = &self.plan_execution {
+            job.stop.0.cancel.store(true, Ordering::SeqCst);
+        }
     }
 
-    /// Takes the result of the running script once it has ended. Returns whether it
-    /// did (the panes show the changes).
+    /// Takes the result of the running script or plan once it has ended. Returns
+    /// whether it did (the panes show the changes).
     pub fn poll_execution(&mut self, is_ko: bool) -> bool {
+        if self.poll_plan_execution(is_ko) {
+            return true;
+        }
         let Some(job) = &self.execution else {
             return false;
         };
@@ -976,7 +1394,7 @@ impl LargeAiAgent {
     /// Returns whether it ended within it.
     pub fn wait_execution(&mut self, is_ko: bool, limit: Duration) -> bool {
         let end = Instant::now() + limit;
-        while self.execution.is_some() && Instant::now() < end {
+        while self.is_running() && Instant::now() < end {
             if self.poll_execution(is_ko) {
                 return true;
             }
@@ -987,7 +1405,7 @@ impl LargeAiAgent {
 
     /// Undoes the run of `execution_history[index]`.
     pub fn undo_run(&mut self, index: usize, is_ko: bool) -> bool {
-        if self.execution.is_some() {
+        if self.is_running() {
             return false;
         }
         let Some(rec) = self.execution_history.get_mut(index) else {
@@ -1204,6 +1622,7 @@ impl LargeAiAgent {
         });
         if self.show_preview && script_conn.is_some() {
             let preview = ScriptPayload::new(
+                Ask::of(ai_cfg),
                 self.prompt_input.trim(),
                 active_dir,
                 target_dir,
@@ -1243,6 +1662,7 @@ impl LargeAiAgent {
                     .show(ui, |ui| {
                         ui.monospace(
                             ScriptPayload::new(
+                                Ask::of(ai_cfg),
                                 self.prompt_input.trim(),
                                 active_dir,
                                 target_dir,
@@ -1436,6 +1856,123 @@ impl LargeAiAgent {
                             }
                         });
                     });
+            }
+
+            let mut approve_plan = false;
+            let mut reject_plan = false;
+            if let Some(review) = &mut self.plan_review {
+                let ok = review.checked.can_run();
+                let tone = if ok {
+                    SecurityRiskLevel::LowSafe
+                } else {
+                    SecurityRiskLevel::CriticalDanger
+                };
+                egui::Frame::group(ui.style())
+                    .stroke(egui::Stroke::new(1.5_f32, tone.color()))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(if is_ko {
+                                "🛡 작업 계획 검토 (실행 전 필수)"
+                            } else {
+                                "🛡 Plan review (required before it runs)"
+                            });
+                            ui.small(format!("[{}]", review.provider_used));
+                        });
+                        ui.label(&review.explanation);
+                        ui.separator();
+                        ui.strong(if is_ko {
+                            "📋 실행하면 바뀌는 것 (이 목록 그대로만 실행):"
+                        } else {
+                            "📋 What running it changes (exactly this list):"
+                        });
+                        for c in review.checked.changes() {
+                            ui.label(format!("• {}", c.describe(&review.working_dir, is_ko)));
+                        }
+                        for p in &review.checked.problems {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(248, 113, 113),
+                                format!("⛔ {}", p.message(is_ko)),
+                            );
+                        }
+                        egui::CollapsingHeader::new(if is_ko {
+                            "모델이 쓴 계획 (JSON, 읽기 전용)"
+                        } else {
+                            "The plan as written (JSON, read only)"
+                        })
+                        .id_salt("ai_plan_json")
+                        .show(ui, |ui| {
+                            ui.monospace(&review.answer);
+                        });
+                        if review.has_trash() {
+                            ui.checkbox(
+                                &mut review.user_confirmed_trash,
+                                if is_ko {
+                                    "목록의 파일을 앱 휴지통으로 옮기는 것을 확인했습니다 (되돌리기로 복구 가능)."
+                                } else {
+                                    "I checked the files it moves to the app trash (undo brings them back)."
+                                },
+                            );
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            let n = review.checked.steps.len();
+                            let label = if is_ko {
+                                format!("✅ 변경 {n}건 승인 및 실행")
+                            } else {
+                                format!("✅ Approve {n} change(s) and run")
+                            };
+                            if ui
+                                .add_enabled(
+                                    review.can_approve(),
+                                    egui::Button::new(
+                                        egui::RichText::new(label)
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(52, 211, 153)),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                approve_plan = true;
+                            }
+                            if ui
+                                .button(
+                                    egui::RichText::new(i18n.ai_reject_btn())
+                                        .color(egui::Color32::from_rgb(248, 113, 113)),
+                                )
+                                .clicked()
+                            {
+                                reject_plan = true;
+                            }
+                        });
+                    });
+            }
+            if reject_plan {
+                self.plan_review = None;
+                self.status_message = Some(if is_ko {
+                    "✖ 작업 계획을 버렸습니다.".to_string()
+                } else {
+                    "✖ Plan rejected and discarded.".to_string()
+                });
+            }
+            if approve_plan {
+                self.approve_plan(is_ko);
+            }
+            if let Some(job) = &self.plan_execution {
+                let secs = job.started.elapsed().as_secs();
+                let mut stop = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    ui.label(if is_ko {
+                        format!("작업 계획 실행 중… {secs}초")
+                    } else {
+                        format!("Running the plan… {secs} s")
+                    });
+                    stop = ui
+                        .button(if is_ko { "⏹ 중지" } else { "⏹ Stop" })
+                        .clicked();
+                });
+                if stop {
+                    self.cancel_execution();
+                }
             }
 
             if script_edited {
@@ -2489,6 +3026,78 @@ fn synthesize_local_agent_script(
     (exp, code)
 }
 
+/// The status line while a request runs.
+fn writing(ask: Ask, local: bool, is_ko: bool) -> &'static str {
+    match (ask, local, is_ko) {
+        (Ask::Plan, false, true) => "⏳ AI가 작업 계획을 만드는 중입니다…",
+        (Ask::Plan, false, false) => "⏳ The AI is writing the plan…",
+        (Ask::Plan, true, true) => "⏳ 로컬 AI가 작업 계획을 만드는 중입니다…",
+        (Ask::Plan, true, false) => "⏳ The local AI is writing the plan…",
+        (Ask::Script, false, true) => "⏳ AI가 스크립트를 만드는 중입니다…",
+        (Ask::Script, false, false) => "⏳ The AI is writing the script…",
+        (Ask::Script, true, true) => "⏳ 로컬 AI가 스크립트를 만드는 중입니다…",
+        (Ask::Script, true, false) => "⏳ The local AI is writing the script…",
+    }
+}
+
+/// The longest part of a refused answer sent back to the model.
+const REFUSED_ANSWER_CHARS: usize = 8000;
+
+/// The user message that sends a refused answer back to the model once: the request,
+/// why the app refused the answer, and the answer itself.
+fn refused_feedback(prompt: &str, answer: &str, why: &[String]) -> String {
+    let answer: String = answer.chars().take(REFUSED_ANSWER_CHARS).collect();
+    let why: Vec<String> = why.iter().take(20).map(|w| format!("- {w}")).collect();
+    format!(
+        "{prompt}\n\n\
+         The app refused your previous answer and ran nothing:\n{}\n\n\
+         Your previous answer:\n{answer}\n\n\
+         Write the whole answer again with these problems fixed, following every rule.",
+        why.join("\n")
+    )
+}
+
+/// The system message asking for a JSON action plan ([`action_plan`]).
+fn build_plan_instruction(
+    active_dir: &Path,
+    target_dir: &Path,
+    selected_paths: &[PathBuf],
+) -> String {
+    let sel_names: Vec<String> = selected_paths
+        .iter()
+        .take(30)
+        .filter_map(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_string())
+        })
+        .collect();
+    format!(
+        "You are an AI File Manager Agent. Respond ONLY with one JSON object, without markdown fences or other text:\n\
+         {{\"summary\": \"<one sentence>\", \"actions\": [ ... ]}}\n\
+         Each action is one of:\n\
+         {{\"op\": \"mkdir\", \"path\": \"<folder>\"}} makes the folder and missing folders above it\n\
+         {{\"op\": \"move\", \"from\": \"<path>\", \"to\": \"<new full path>\"}}\n\
+         {{\"op\": \"rename\", \"path\": \"<path>\", \"name\": \"<new name only>\"}}\n\
+         {{\"op\": \"copy\", \"from\": \"<path>\", \"to\": \"<new full path>\"}}\n\
+         {{\"op\": \"trash\", \"path\": \"<path>\"}} moves it to the app trash; nothing is deleted for good\n\
+         Rules:\n\
+         - Every path is relative to the working folder, with '/' between folders: no absolute paths, drive letters, '..', '.', '~' or wildcards. Name each file.\n\
+         - 'to' is the full new path, not the folder it goes into.\n\
+         - Nothing is overwritten: a destination must not exist yet. Names that differ only in upper and lower case count as the same name.\n\
+         - Actions run in order; each sees what the earlier ones did.\n\
+         - No other operations: files cannot be read, written or run. At most {} actions.\n\
+         - If the request cannot be done with these operations, answer {{\"summary\": \"<why>\", \"actions\": []}}.\n\
+         Working folder: {}\n\
+         Opposite pane folder (reachable only if it is inside the working folder): {}\n\
+         Selected files: {:?}",
+        action_plan::MAX_ACTIONS,
+        active_dir.display(),
+        target_dir.display(),
+        sel_names
+    )
+}
+
 fn build_system_instruction(
     active_dir: &Path,
     target_dir: &Path,
@@ -2915,6 +3524,10 @@ mod tests {
     fn job(rx: mpsc::Receiver<Result<String, ScriptError>>, local: bool) -> ScriptJob {
         ScriptJob {
             rx,
+            ask: Ask::Script,
+            asker: None,
+            system: String::new(),
+            retried: false,
             prompt: "p".to_string(),
             working_dir: PathBuf::from("."),
             label: "conn (m)".to_string(),
@@ -3619,7 +4232,8 @@ mod tests {
             }
         }
         // The model is asked for the shell the app runs.
-        let asked = ScriptPayload::new("p", Path::new("w"), Path::new("t"), &[]).system;
+        let asked =
+            ScriptPayload::new(Ask::Script, "p", Path::new("w"), Path::new("t"), &[]).system;
         let here = shell_name(Shell::current()).replace("sh", "POSIX sh");
         let lang = format!("Respond ONLY with a {here} script");
         assert!(asked.contains(&lang), "{asked}");
@@ -3921,6 +4535,323 @@ mod tests {
                 msg
             );
         }
+    }
+
+    /// A plan request for `work` whose answer is `answer`, sent back to `asker` once.
+    fn plan_job(work: &Path, answer: &str, asker: Option<Asker>) -> ScriptJob {
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(answer.to_string())).unwrap();
+        ScriptJob {
+            ask: Ask::Plan,
+            asker,
+            working_dir: work.to_path_buf(),
+            ..job(rx, false)
+        }
+    }
+
+    /// An agent keeping its runs in `tmp/runs`, with `answer` for `tmp/work` taken in.
+    fn planned(tmp: &Path, answer: &str) -> (LargeAiAgent, PathBuf) {
+        let work = tmp.join("work");
+        std::fs::create_dir_all(work.join("docs")).unwrap();
+        std::fs::write(work.join("a.txt"), "a").unwrap();
+        let mut agent = LargeAiAgent {
+            runs_dir: Some(tmp.join("runs")),
+            job: Some(plan_job(&work, answer, None)),
+            ..LargeAiAgent::default()
+        };
+        agent.poll(&AiConfig::default(), true);
+        (agent, work)
+    }
+
+    fn approve(agent: &mut LargeAiAgent) -> bool {
+        agent.approve_plan(true) && agent.wait_execution(true, Duration::from_secs(60))
+    }
+
+    const MOVE_PLAN: &str = "<think>sort</think>\n```json\n{\"summary\": \"Files into folders\", \"actions\": [{\"op\": \"mkdir\", \"path\": \"keep\"}, {\"op\": \"move\", \"from\": \"a.txt\", \"to\": \"keep/a.txt\"}]}\n```";
+
+    #[test]
+    fn plans_are_asked_for_unless_scripts_are_turned_on() {
+        let mut cfg = AiConfig::default();
+        assert_eq!(Ask::of(&cfg), Ask::Plan);
+        cfg.script_execution_experimental = true;
+        assert_eq!(Ask::of(&cfg), Ask::Script);
+        let s = ScriptPayload::new(Ask::Plan, "p", Path::new("w"), Path::new("t"), &[]).system;
+        for rule in [
+            "Respond ONLY with one JSON object",
+            "\"op\": \"mkdir\"",
+            "\"op\": \"move\"",
+            "\"op\": \"rename\"",
+            "\"op\": \"copy\"",
+            "\"op\": \"trash\"",
+            "relative to the working folder",
+            "'..'",
+            "Nothing is overwritten",
+            "upper and lower case",
+            "At most 200 actions",
+            "Working folder: w",
+        ] {
+            assert!(s.contains(rule), "{rule}: {s}");
+        }
+        assert!(!s.contains("PowerShell"));
+    }
+
+    #[test]
+    fn an_approved_plan_runs_as_listed_and_can_be_undone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let (mut agent, work) = planned(&tmp, MOVE_PLAN);
+        assert!(agent.pending_review.is_none());
+        let review = agent.plan_review.as_ref().expect("a plan to review");
+        assert!(review.explanation.contains("Files into folders"));
+        assert!(!review.answer.contains("think"));
+        assert_eq!(review.checked.steps.len(), 2);
+        assert!(review.can_approve() && !review.has_trash());
+        // Plans run without the experimental script setting.
+        assert!(!agent.execution_enabled);
+        assert!(approve(&mut agent));
+        assert!(agent.plan_review.is_none());
+        assert_eq!(
+            std::fs::read_to_string(work.join("keep/a.txt")).unwrap(),
+            "a"
+        );
+        let rec = &agent.execution_history[0];
+        assert_eq!((rec.exit_code, rec.undone), (0, false));
+        assert_eq!(rec.changes.len(), 2);
+        assert!(rec.run_dir.as_ref().unwrap().starts_with(tmp.join("runs")));
+        assert!(agent.undo_run(0, true));
+        assert!(agent.execution_history[0].undone);
+        assert!(work.join("a.txt").exists() && !work.join("keep").exists());
+    }
+
+    #[test]
+    fn moving_to_the_trash_needs_a_confirmation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let (mut agent, work) = planned(&tmp, r#"{"actions": [{"op": "trash", "path": "a.txt"}]}"#);
+        let review = agent.plan_review.as_ref().unwrap();
+        assert!(review.has_trash() && !review.can_approve());
+        assert!(!agent.approve_plan(true));
+        assert!(work.join("a.txt").exists());
+        agent.plan_review.as_mut().unwrap().user_confirmed_trash = true;
+        assert!(approve(&mut agent));
+        assert!(!work.join("a.txt").exists());
+        let trash = agent.execution_history[0]
+            .run_dir
+            .clone()
+            .unwrap()
+            .join("trash");
+        assert!(trash.exists());
+        assert!(agent.undo_run(0, true));
+        assert!(work.join("a.txt").exists());
+    }
+
+    #[test]
+    fn a_plan_whose_folder_changed_after_the_review_does_not_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let (mut agent, work) = planned(&tmp, MOVE_PLAN);
+        // Something appears where the plan puts a file.
+        std::fs::create_dir(work.join("keep")).unwrap();
+        std::fs::write(work.join("keep/a.txt"), "mine").unwrap();
+        assert!(!agent.approve_plan(true));
+        let said = agent.status_message.clone().unwrap();
+        assert!(said.contains("바뀌어"), "{said}");
+        // The new list is shown, and it cannot run.
+        let review = agent.plan_review.as_ref().unwrap();
+        assert!(!review.can_approve());
+        assert!(!agent.approve_plan(true));
+        assert_eq!(
+            std::fs::read_to_string(work.join("keep/a.txt")).unwrap(),
+            "mine"
+        );
+        assert!(work.join("a.txt").exists());
+        assert!(agent.execution_history.is_empty());
+    }
+
+    #[test]
+    fn a_plan_runs_only_with_a_separate_place_for_its_journal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let (mut agent, work) = planned(&tmp, MOVE_PLAN);
+        agent.runs_dir = None;
+        assert!(!agent.approve_plan(true));
+        agent.runs_dir = Some(work.join("docs/runs"));
+        assert!(!agent.approve_plan(true));
+        assert!(agent.status_message.clone().unwrap().contains("겹칩니다"));
+        assert!(work.join("a.txt").exists() && !work.join("keep").exists());
+        assert!(agent.plan_review.is_some());
+    }
+
+    #[test]
+    fn a_bad_plan_is_listed_with_its_problems_and_cannot_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        for answer in [
+            r#"{"actions": [{"op": "move", "from": "a.txt", "to": "/etc/a.txt"}]}"#,
+            r#"{"actions": [{"op": "delete", "path": "a.txt"}]}"#,
+            r#"{"actions": [{"op": "copy", "from": "a.txt", "to": "docs"}]}"#,
+            "rm -rf docs",
+        ] {
+            let (mut agent, work) = planned(&tmp, answer);
+            let review = agent.plan_review.as_ref().expect(answer);
+            assert!(!review.checked.problems.is_empty(), "{answer}");
+            assert!(!review.can_approve());
+            assert!(!agent.approve_plan(true));
+            assert!(work.join("a.txt").exists() && work.join("docs").exists());
+        }
+    }
+
+    #[test]
+    fn a_plan_the_model_declines_is_shown_and_not_asked_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let work = tmp.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let asker = Asker::Local {
+            layout: Layout::new(tmp.join("data")),
+            wait: Duration::ZERO,
+            timeout: Duration::from_secs(1),
+        };
+        let answer = r#"{"summary": "Editing text is not possible", "actions": []}"#;
+        let mut agent = LargeAiAgent {
+            job: Some(plan_job(&work, answer, Some(asker))),
+            ..LargeAiAgent::default()
+        };
+        agent.poll(&AiConfig::default(), true);
+        assert!(!agent.is_busy());
+        let review = agent.plan_review.as_ref().unwrap();
+        assert!(review.explanation.contains("not possible"));
+        assert!(!review.can_approve());
+    }
+
+    #[test]
+    fn a_refused_plan_is_sent_back_to_the_model_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let work = tmp.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        // A model that cannot be reached: the second answer is an error.
+        let asker = Asker::Local {
+            layout: Layout::new(tmp.join("data")),
+            wait: Duration::ZERO,
+            timeout: Duration::from_secs(1),
+        };
+        let bad = r#"{"actions": [{"op": "mkdir", "path": "../out"}]}"#;
+        let mut agent = LargeAiAgent {
+            job: Some(plan_job(&work, bad, Some(asker.clone()))),
+            ..LargeAiAgent::default()
+        };
+        agent.poll(&AiConfig::default(), true);
+        assert!(agent.is_busy(), "asked again");
+        assert!(agent.plan_review.is_none());
+        let job = agent.job.as_ref().unwrap();
+        assert!(job.retried);
+        assert!(agent.status_message.clone().unwrap().contains("한 번 더"));
+        agent.wait(&AiConfig::default(), true, Duration::from_secs(10));
+        assert!(!agent.is_busy());
+        assert!(agent.can_retry);
+        assert!(agent
+            .status_message
+            .clone()
+            .unwrap()
+            .contains("작업 계획 생성 실패"));
+        // Asked again already: the second refused answer is listed, not resent.
+        let mut agent = LargeAiAgent {
+            job: Some(ScriptJob {
+                retried: true,
+                ..plan_job(&work, bad, Some(asker.clone()))
+            }),
+            ..LargeAiAgent::default()
+        };
+        agent.poll(&AiConfig::default(), true);
+        assert!(!agent.is_busy());
+        assert!(!agent.plan_review.as_ref().unwrap().can_approve());
+        // A connection whose consent is gone is not asked again.
+        let mut agent = LargeAiAgent {
+            job: Some(ScriptJob {
+                consent: Some(("gone".into(), "http://example.com".into())),
+                ..plan_job(&work, bad, Some(asker))
+            }),
+            ..LargeAiAgent::default()
+        };
+        agent.poll(&AiConfig::default(), true);
+        assert!(!agent.is_busy());
+        assert!(agent.plan_review.is_some());
+    }
+
+    #[test]
+    fn a_refused_answer_goes_back_with_its_reasons() {
+        let long = "x".repeat(REFUSED_ANSWER_CHARS + 50);
+        let text = refused_feedback("Sort my files", &long, &["Action 1: bad".to_string()]);
+        assert!(text.starts_with("Sort my files\n\n"));
+        assert!(text.contains("refused your previous answer and ran nothing"));
+        assert!(text.contains("- Action 1: bad"));
+        assert!(text.contains(&"x".repeat(REFUSED_ANSWER_CHARS)));
+        assert!(!text.contains(&"x".repeat(REFUSED_ANSWER_CHARS + 1)));
+    }
+
+    #[test]
+    fn a_running_plan_holds_back_other_runs_and_undo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let (mut agent, _work) = planned(&tmp, MOVE_PLAN);
+        assert!(agent.approve_plan(true));
+        assert!(agent.is_running());
+        agent.execution_history.push(AgentExecutionRecord {
+            timestamp: String::new(),
+            prompt: String::new(),
+            script_code: String::new(),
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            changes: vec!["c".into()],
+            run_dir: Some(tmp.join("runs/x")),
+            notes: Vec::new(),
+            undone: false,
+        });
+        assert!(!agent.undo_run(0, true));
+        agent.execution_enabled = true;
+        agent.queue_review(
+            &AiConfig::default(),
+            "p".into(),
+            tmp.join("work"),
+            "t".into(),
+            String::new(),
+            ("mkdir made".into(), Shell::current()),
+            true,
+        );
+        assert!(!agent.approve_and_execute_pending(true));
+        assert!(agent.wait_execution(true, Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn a_stopped_plan_is_rolled_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let (mut agent, work) = planned(&tmp, MOVE_PLAN);
+        let review = agent.plan_review.take().unwrap();
+        // Stopped before its first step.
+        let stop = CancelOnDrop::default();
+        stop.0.cancel.store(true, Ordering::SeqCst);
+        let out =
+            action_plan::execute(&review.checked, &tmp.join("runs"), &stop.0.cancel, true).unwrap();
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(out)).unwrap();
+        agent.plan_execution = Some(PlanJob {
+            rx,
+            review,
+            started: Instant::now(),
+            stop,
+        });
+        assert!(agent.poll_execution(true));
+        let rec = &agent.execution_history[0];
+        assert!(rec.undone && rec.exit_code == 1);
+        assert!(agent
+            .status_message
+            .clone()
+            .unwrap()
+            .contains("되돌렸습니다"));
+        assert!(work.join("a.txt").exists() && !work.join("keep").exists());
     }
 
     #[test]

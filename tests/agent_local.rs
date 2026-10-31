@@ -113,6 +113,18 @@ fn world(installed: bool) -> World {
 /// A supervisor for `w` whose server answers every chat with `ANSWER` and behaves
 /// as `mode` says, counting the starts.
 fn local_supervisor(w: &World, mode: &str) -> (Arc<RuntimeSupervisor>, Arc<AtomicUsize>) {
+    answering_supervisor(w, mode, ANSWER, None)
+}
+
+/// As [`local_supervisor`], answering `answer`, and `again` to a chat that sends a
+/// refused answer back.
+fn answering_supervisor(
+    w: &World,
+    mode: &str,
+    answer: &str,
+    again: Option<&str>,
+) -> (Arc<RuntimeSupervisor>, Arc<AtomicUsize>) {
+    let (answer, again) = (answer.to_string(), again.map(str::to_string));
     let starts = Arc::new(AtomicUsize::new(0));
     let seen = starts.clone();
     let (mode, bodies) = (mode.to_string(), w.bodies());
@@ -122,9 +134,13 @@ fn local_supervisor(w: &World, mode: &str) -> (Arc<RuntimeSupervisor>, Arc<Atomi
         cmd.args(["fake_server", "--exact", "--nocapture", "--test-threads=1"])
             .env(fake::ARGS_ENV, serde_json::to_string(args).unwrap())
             .env(fake::MODE_ENV, &mode)
-            .env(fake::CHAT_ENV, ANSWER)
+            .env(fake::CHAT_ENV, &answer)
             .env(fake::BODY_LOG_ENV, &bodies)
             .env_remove(fake::DECIDE_ENV);
+        match &again {
+            Some(a) => cmd.env(fake::CHAT_AGAIN_ENV, a),
+            None => cmd.env_remove(fake::CHAT_AGAIN_ENV),
+        };
         cmd
     });
     let mut c = SupervisorConfig::new(w.layout.clone());
@@ -138,7 +154,15 @@ fn local_supervisor(w: &World, mode: &str) -> (Arc<RuntimeSupervisor>, Arc<Atomi
     (supervisor::register(c), starts)
 }
 
+/// Scripts from the local model (the experimental setting on).
 fn local_config() -> AiConfig {
+    let mut cfg = plan_config();
+    cfg.script_execution_experimental = true;
+    cfg
+}
+
+/// JSON action plans from the local model (the default).
+fn plan_config() -> AiConfig {
     let mut cfg = AppConfig::default().ai;
     cfg.set_route(AiFeature::Script, FeatureRoute::Local);
     cfg
@@ -187,6 +211,93 @@ fn the_local_model_writes_the_script_without_thinking_or_fences() {
         serde_json::json!({ "enable_thinking": false })
     );
     assert_eq!(sent[0]["model"], "script");
+}
+
+const BAD_PLAN: &str = r#"{"actions": [{"op": "move", "from": "a.pdf", "to": "/tmp/a.pdf"}]}"#;
+const GOOD_PLAN: &str = "```json\n{\"summary\": \"PDFs into Documents\", \"actions\": [{\"op\": \"mkdir\", \"path\": \"Documents\"}, {\"op\": \"move\", \"from\": \"a.pdf\", \"to\": \"Documents/a.pdf\"}]}\n```";
+
+/// The chats that sent a refused answer back.
+fn retries(w: &World) -> Vec<serde_json::Value> {
+    fs::read_to_string(w.bodies())
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|b| {
+            b["messages"][1]["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("refused your previous answer"))
+        })
+        .collect()
+}
+
+#[test]
+fn the_local_model_writes_a_plan_that_the_app_runs() {
+    let _g = serial();
+    let w = world(true);
+    let (sup, _) = answering_supervisor(&w, "ok", GOOD_PLAN, None);
+    let cfg = plan_config();
+    let mut agent = agent(&w);
+    let work = w.tmp.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    fs::write(work.join("a.pdf"), "pdf").unwrap();
+    agent.runs_dir = Some(w.tmp.path().join("runs"));
+    agent.request_script_generation(&cfg, &work, &work, &[], &[], true);
+    agent.wait(&cfg, true, Duration::from_secs(40));
+    sup.shutdown();
+    assert!(agent.pending_review.is_none(), "no script");
+    let review = agent.plan_review.as_ref().expect("a plan to review");
+    assert!(review.can_approve(), "{:?}", review.checked.problems);
+    let sent = w.script_requests();
+    assert_eq!(sent.len(), 1);
+    let system = sent[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        system.contains("Respond ONLY with one JSON object"),
+        "{system}"
+    );
+    assert!(retries(&w).is_empty());
+    assert!(agent.approve_plan(true));
+    assert!(agent.wait_execution(true, Duration::from_secs(20)));
+    assert_eq!(
+        fs::read_to_string(work.join("Documents/a.pdf")).unwrap(),
+        "pdf"
+    );
+    assert!(!work.join("a.pdf").exists());
+}
+
+#[test]
+fn a_refused_plan_goes_back_to_the_model_once_with_its_reasons() {
+    let _g = serial();
+    let w = world(true);
+    let (sup, _) = answering_supervisor(&w, "ok", BAD_PLAN, Some(GOOD_PLAN));
+    let cfg = plan_config();
+    let mut asker = agent(&w);
+    let work = w.tmp.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    fs::write(work.join("a.pdf"), "pdf").unwrap();
+    asker.request_script_generation(&cfg, &work, &work, &[], &[], true);
+    asker.wait(&cfg, true, Duration::from_secs(40));
+    let review = asker.plan_review.clone().expect("the fixed plan");
+    assert!(review.can_approve(), "{:?}", review.checked.problems);
+    let again = retries(&w);
+    assert_eq!(again.len(), 1);
+    let user = again[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(user.starts_with(PROMPT), "{user}");
+    assert!(user.contains("Absolute paths are not allowed"), "{user}");
+    assert!(user.contains("/tmp/a.pdf"), "{user}");
+    // A model that keeps answering wrong is asked again only once.
+    sup.shutdown();
+    let w = world(true);
+    let (sup, _) = answering_supervisor(&w, "ok", BAD_PLAN, Some(BAD_PLAN));
+    let mut stubborn = agent(&w);
+    fs::create_dir_all(w.tmp.path().join("work")).unwrap();
+    let work = w.tmp.path().join("work");
+    stubborn.request_script_generation(&cfg, &work, &work, &[], &[], true);
+    stubborn.wait(&cfg, true, Duration::from_secs(40));
+    sup.shutdown();
+    assert_eq!(retries(&w).len(), 1);
+    assert_eq!(w.script_requests().len(), 1);
+    let review = stubborn.plan_review.expect("the refused plan, listed");
+    assert!(!review.can_approve());
 }
 
 #[test]
@@ -334,6 +445,7 @@ fn busy_server(w: &World) -> Server {
 fn connection_config(srv: &Server) -> (AiConfig, String) {
     use ai_file_manager::config::ConnectionPreset;
     let mut cfg = AppConfig::default().ai;
+    cfg.script_execution_experimental = true;
     let id = cfg.add_connection(ConnectionPreset::LlamaServer);
     *cfg.key_mut(&id) = KEY.into();
     let conn = cfg.connection_mut(&id).unwrap();
