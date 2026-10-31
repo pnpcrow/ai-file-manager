@@ -1077,11 +1077,52 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// Paths this long (in UTF-16 units) go to `MoveFileExW` in the long form.
+#[cfg(windows)]
+const LONG_PATH: usize = 248;
+
+/// `p` in the long form Windows takes past MAX_PATH: `\\?\C:\…` or
+/// `\\?\UNC\server\share\…`. That form turns off Windows' clean-up of `/`, `.`, `..`,
+/// empty parts and trailing dots or spaces, so only a path that needs none of it is
+/// changed (plan names are already held to that); any other path is left as it is.
+#[cfg(any(windows, test))]
+fn verbatim(p: &str) -> Option<String> {
+    if p.contains('/') {
+        return None;
+    }
+    let (long, parts) = if let Some(unc) = p.strip_prefix(r"\\") {
+        // `\\?\` and `\\.\` are long or device paths already.
+        if unc.starts_with(['?', '.']) {
+            return None;
+        }
+        (format!(r"\\?\UNC\{unc}"), unc)
+    } else {
+        let b = p.as_bytes();
+        if !(b.len() > 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\') {
+            return None;
+        }
+        (format!(r"\\?\{p}"), &p[3..])
+    };
+    let plain =
+        |part: &str| !part.is_empty() && part != "." && part != ".." && !part.ends_with(['.', ' ']);
+    parts.split('\\').all(plain).then_some(long)
+}
+
 #[cfg(windows)]
 fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-    let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
+    let wide = |p: &Path| -> Vec<u16> {
+        let short: Vec<u16> = p.as_os_str().encode_wide().collect();
+        let long = (short.len() >= LONG_PATH)
+            .then(|| p.to_str().and_then(verbatim))
+            .flatten();
+        match long {
+            Some(l) => OsStr::new(&l).encode_wide().chain([0]).collect(),
+            None => short.into_iter().chain([0]).collect(),
+        }
+    };
     let (f, t) = (wide(from), wide(to));
     // SAFETY: two NUL-terminated wide paths that live across the call. No
     // MOVEFILE_REPLACE_EXISTING: an existing `to` makes it fail.
@@ -2400,6 +2441,34 @@ mod tests {
         let c = check_in(&here, Path::new("/"), Some(runs.path()));
         assert!(c.can_run(), "{:?}", c.problems);
         assert!(!c.new_items_stay);
+    }
+
+    /// Long Windows paths get the `\\?\` form only when it means the same path.
+    #[test]
+    fn long_windows_paths_are_put_in_the_long_form_only_when_safe() {
+        assert_eq!(
+            verbatim(r"C:\work\a.txt").as_deref(),
+            Some(r"\\?\C:\work\a.txt")
+        );
+        assert_eq!(
+            verbatim(r"\\server\share\a.txt").as_deref(),
+            Some(r"\\?\UNC\server\share\a.txt")
+        );
+        for left in [
+            r"\\?\C:\work\a.txt",
+            r"\\.\pipe\x",
+            r"C:\work/a.txt",
+            r"C:\work\..\a.txt",
+            r"C:\work\.\a.txt",
+            r"C:\work\\a.txt",
+            r"C:\work\a.",
+            r"C:\work\a ",
+            r"C:\",
+            r"C:a.txt",
+            r"work\a.txt",
+        ] {
+            assert_eq!(verbatim(left), None, "{left}");
+        }
     }
 
     /// A journal that still cannot be written after the rollback is told in the notes.
