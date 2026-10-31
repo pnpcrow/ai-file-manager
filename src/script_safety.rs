@@ -4055,6 +4055,16 @@ mod tests {
                 format!("'a.txt', '{out}' | Get-Content"),
                 piped("get-content"),
             ),
+            // Passing on what came in does not make it known.
+            (
+                format!("'{out}' | Select-Object -First 1 | Get-Content"),
+                piped("get-content"),
+            ),
+            // An item's property is not traced, so neither is what it lists.
+            (
+                "$f = Get-Item 'a.txt'\nGet-Item $f.FullName | Get-Content".into(),
+                piped("get-content"),
+            ),
         ] {
             assert_eq!(reasons(&ps(&script, &root)), [want], "{script}");
         }
@@ -4087,6 +4097,7 @@ mod tests {
             ("find . -follow", opt("find", "-follow")),
             (&*format!("find '{out}' -name x"), o(&out)),
             ("cat \"$X\"", Reason::UnknownPath("$X".into())),
+            ("cat /etc/*.conf", o("/etc/*.conf")),
         ] {
             assert_eq!(reasons(&sh(script, &root)), [want], "{script}");
         }
@@ -4323,6 +4334,9 @@ mod tests {
             ("$alias:ls = 'Remove-Item'", "$alias:ls"),
             ("$function:f = { Remove-Item 'a.txt' }", "$function:f"),
             ("Write-Output ${env:Path}", "${env:Path}"),
+            // Read, not only set.
+            ("Write-Output $C:x", "$C:x"),
+            ("Write-Output $function:f", "$function:f"),
         ] {
             assert!(
                 reasons(&ps(script, &root)).contains(&Reason::Dynamic(why.into())),

@@ -703,6 +703,26 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn undo_puts_nothing_outside_the_folder_whatever_the_log_says() {
+        let f = folder();
+        let (_, dir, _) = run(&f, "mv a.txt docs/x", true);
+        let away = f.runs.parent().unwrap().join("away");
+        fs::create_dir(&away).unwrap();
+        let path = dir.join("log.json");
+        let mut log = read_log(&path).unwrap();
+        let Entry::Moved { from, .. } = &mut log.entries[0] else {
+            panic!("{:?}", log.entries)
+        };
+        *from = away.join("x");
+        write_log(&path, &log).unwrap();
+        let u = undo(&dir, true).unwrap();
+        assert_eq!((u.restored, u.complete), (0, false), "{u:?}");
+        assert!(!away.join("x").exists());
+        assert_eq!(read(f.root.join("docs/x")), "a");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn undo_leaves_alone_what_is_in_the_way() {
         let f = folder();
         let (_, dir, _) = run(&f, "rm a.txt", true);
