@@ -2700,7 +2700,12 @@ impl<'a> Ctx<'a> {
         if let Some(m) = odd_type_use(&lower).filter(|_| !text_only) {
             return self.problem(line, Reason::Dynamic(m));
         }
-        if lower.contains("$executioncontext") {
+        // `${ExecutionContext}`, `$global:ExecutionContext` name the same variable.
+        let mut named = lower.replace("${", "$");
+        for scope in ["global", "script", "local", "private", "using"] {
+            named = named.replace(&format!("${scope}:"), "$");
+        }
+        if named.contains("$executioncontext") {
             return self.problem(line, Reason::Dynamic("$ExecutionContext".into()));
         }
         if matches!(w, Word::Expr(_) | Word::Group(_)) {
@@ -4250,6 +4255,10 @@ mod tests {
             "$ExecutionContext.InvokeCommand.InvokeScript('ls')",
             "Write-Output \"$($executioncontext.SessionState)\"",
             "Get-ChildItem | Select-Object @{n='x';e={$ExecutionContext.SessionState}}",
+            "Write-Output ${ExecutionContext}",
+            "${ExecutionContext}.InvokeCommand.InvokeScript('ls')",
+            "Write-Output $global:ExecutionContext",
+            "Write-Output $Script:executionContext",
         ] {
             assert_eq!(
                 reasons(&ps(script, &root)),
