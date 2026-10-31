@@ -36,14 +36,16 @@ pub enum Entry {
     },
     /// A path that was not there before the script ran.
     Created { path: PathBuf, dir: bool },
-    /// A copy about to be written under the passing name `part` and renamed to `to`.
-    /// Only `part` is the run's: `to` is the run's once a `Created` entry says so.
-    /// `src_hash` (SHA-256 of the source) is a clue for finding a copy a crash left
-    /// at `to`, not a claim to it.
+    /// A new folder about to be made at `to`, or a copy about to be written under the
+    /// passing name `part` and renamed to `to`. Only `part` is the run's: `to` is the
+    /// run's once a `Created` entry says so. `src_hash` (SHA-256 of a copy's source)
+    /// is a clue for finding a copy a crash left at `to`, not a claim to it.
     Intent {
-        part: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        part: Option<PathBuf>,
         to: PathBuf,
-        src_hash: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        src_hash: Option<String>,
         dir: bool,
     },
     /// A path that was at `from` before the script ran, and is now at `to`.
@@ -557,9 +559,10 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
                 false
             }
         };
-        // An intent whose passing name is gone (renamed, or never made) is not a step
-        // of its own to count.
-        let quiet = matches!(e, Entry::Intent { part, .. } if fs::symlink_metadata(part).is_err());
+        // An intent with no passing name there (a folder's, or a copy's renamed or
+        // never made) is not a step of its own to count.
+        let quiet = matches!(e, Entry::Intent { part, .. }
+            if part.as_ref().is_none_or(|p| fs::symlink_metadata(p).is_err()));
         let done = match e {
             Entry::Trashed {
                 original,
@@ -576,11 +579,15 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
             }
             Entry::Created { path, dir }
             | Entry::Intent {
-                part: path, dir, ..
+                part: Some(path),
+                dir,
+                ..
             } => match fs::symlink_metadata(path) {
                 Err(_) => true,
                 Ok(_) => ours(path, *dir) && mv(path, &slot(&away, i, path)),
             },
+            // Whatever is at `to` is not the run's without a `Created` entry.
+            Entry::Intent { part: None, .. } => true,
             Entry::BackedUp {
                 original,
                 stored,
@@ -600,7 +607,11 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
         let at = match e {
             Entry::Trashed { original, .. } | Entry::BackedUp { original, .. } => original,
             Entry::Moved { from, .. } => from,
-            Entry::Created { path, .. } | Entry::Intent { part: path, .. } => path,
+            Entry::Created { path, .. }
+            | Entry::Intent {
+                part: Some(path), ..
+            } => path,
+            Entry::Intent { to, .. } => to,
         };
         if done {
             out.restored += usize::from(!quiet);

@@ -1312,9 +1312,14 @@ fn run_step(
     let write = |log: &RunLog| script_runs::write_log(journal, log);
     match s.kind {
         ChangeKind::CreateDir => {
-            // Journaled first: undo skips a folder that was never made.
-            log.entries.push(Entry::Created {
-                path: to.clone(),
+            // Like a copy: the intent first, and the folder is the run's only once
+            // `create_dir` has made it. A folder someone else made meanwhile (even
+            // after a crash right after the intent) is never taken back; a crash
+            // between `create_dir` and its record leaves an empty folder behind.
+            log.entries.push(Entry::Intent {
+                part: None,
+                to: to.clone(),
+                src_hash: None,
                 dir: true,
             });
             write(log)?;
@@ -1323,6 +1328,11 @@ fn run_step(
                 log.entries.pop();
                 return Err(e);
             }
+            log.entries.push(Entry::Created {
+                path: to,
+                dir: true,
+            });
+            write(log)?;
         }
         ChangeKind::Copy => {
             let (from, dir) = from.expect("a copy has a source");
@@ -1337,9 +1347,9 @@ fn run_step(
             let part = part_name(&to, run_dir, n);
             let src_hash = tree_hash(&from, cp)?;
             log.entries.push(Entry::Intent {
-                part: part.clone(),
+                part: Some(part.clone()),
                 to: to.clone(),
-                src_hash,
+                src_hash: Some(src_hash),
                 dir,
             });
             write(log)?;
@@ -1995,8 +2005,8 @@ mod tests {
         );
         assert_eq!(read(out.run_dir.join("trash/5/docs/c.txt")), "b");
         let journal = script_runs::read_log(&out.run_dir.join("log.json")).unwrap();
-        // Six steps, and the copy's intent.
-        assert_eq!(journal.entries.len(), 7);
+        // Six steps, and the intents of the copy and the two new folders.
+        assert_eq!(journal.entries.len(), 9);
         let undone = script_runs::undo(&out.run_dir, true).unwrap();
         assert!(undone.complete, "{:?}", undone.skipped);
         assert_eq!(undone.restored, 6);
@@ -2537,6 +2547,45 @@ mod tests {
         assert!(kills >= 8, "{kills}");
     }
 
+    /// A crash right before a new folder is made, with someone else's folder made at
+    /// that name: undo from the journal on disk leaves it (and what is in it) alone.
+    #[test]
+    fn an_undo_after_a_crash_before_mkdir_leaves_their_folder_alone() {
+        for text in [
+            r#"{"op":"mkdir","path":"n"}"#,
+            r#"{"op":"move","from":"a.txt","to":"a2.txt"},{"op":"mkdir","path":"n"}"#,
+        ] {
+            let f = folder();
+            let c = check(&plan(text), &f.root);
+            assert!(c.can_run(), "{:?}", c.problems);
+            let n = f.root.join("n");
+            let theirs = n.clone();
+            BEFORE_ACT.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |journal: &Path| {
+                    let log = script_runs::read_log(journal).unwrap();
+                    if matches!(log.entries.last(), Some(Entry::Intent { .. })) {
+                        fs::create_dir(&theirs).unwrap();
+                        fs::write(theirs.join("x"), "theirs").unwrap();
+                        panic!("crash");
+                    }
+                }))
+            });
+            let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&f, &c)));
+            BEFORE_ACT.with(|h| *h.borrow_mut() = None);
+            assert!(crashed.is_err(), "{text}");
+            let run_dir = fs::read_dir(&f.runs)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let u = script_runs::undo(&run_dir, true).unwrap();
+            assert!(u.complete, "{u:?}");
+            assert_eq!(read(n.join("x")), "theirs", "{text}");
+            assert_eq!(read(f.root.join("a.txt")), "a", "{text}");
+        }
+    }
+
     /// The names under `dir` that look like a copy's passing name.
     fn parts(dir: &Path) -> Vec<String> {
         fs::read_dir(dir)
@@ -2819,7 +2868,10 @@ mod tests {
                 // What the newest entry names is not changed yet.
                 let state = match log.entries.last().unwrap() {
                     Entry::Created { path, .. } => ("created", path.exists()),
-                    Entry::Intent { part, to, .. } => ("intent", part.exists() || to.exists()),
+                    Entry::Intent { part, to, .. } => (
+                        "intent",
+                        part.as_ref().is_some_and(|p| p.exists()) || to.exists(),
+                    ),
                     Entry::Moved { to, .. } => ("moved", to.exists()),
                     Entry::Trashed { original, .. } => ("trashed", !original.exists()),
                     Entry::BackedUp { .. } => ("backup", true),
@@ -2833,11 +2885,12 @@ mod tests {
         assert_eq!(
             *seen.borrow(),
             vec![
-                (1, ("created", false)),
-                // The copy's intent; its name is journaled once the copy is there.
-                (2, ("intent", false)),
-                (4, ("moved", false)),
-                (5, ("trashed", false)),
+                // The folder's and the copy's intents; their names are journaled
+                // once they are there.
+                (1, ("intent", false)),
+                (3, ("intent", false)),
+                (5, ("moved", false)),
+                (6, ("trashed", false)),
             ]
         );
     }
@@ -2875,7 +2928,10 @@ mod tests {
         // Only the intent: the planned name is never the run's until the copy is there.
         let part = match &on_disk.entries[..] {
             [Entry::Intent {
-                part, to, src_hash, ..
+                part: Some(part),
+                to,
+                src_hash: Some(src_hash),
+                ..
             }] => {
                 assert_eq!(to, &f.root.join("c.txt"));
                 assert_eq!(src_hash, &hex::encode(Sha256::digest(b"a")));
