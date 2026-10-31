@@ -381,8 +381,9 @@ pub fn explain(e: &io::Error, is_ko: bool) -> String {
         (K::PermissionDenied, false) => "permission denied",
         (K::DirectoryNotEmpty, true) => "폴더가 비어 있지 않습니다",
         (K::DirectoryNotEmpty, false) => "the folder is not empty",
-        (K::ResourceBusy, true) => "다른 프로그램이 사용 중입니다",
-        (K::ResourceBusy, false) => "it is in use by another program",
+        // Also what renaming a folder another drive is mounted on gives (EBUSY).
+        (K::ResourceBusy, true) => "사용 중이거나 다른 드라이브가 연결된 폴더입니다",
+        (K::ResourceBusy, false) => "it is in use, or another drive is mounted on that folder",
         (K::StorageFull, true) => "저장 공간이 부족합니다",
         (K::StorageFull, false) => "the disk is full",
         (K::Interrupted, true) => "멈춤",
@@ -1051,7 +1052,7 @@ mod tests {
         );
         assert_eq!(
             explain(&io::Error::from(io::ErrorKind::ResourceBusy), true),
-            "다른 프로그램이 사용 중입니다"
+            "사용 중이거나 다른 드라이브가 연결된 폴더입니다"
         );
         // Others keep the system's words, without the number.
         let other = explain(&io::Error::from_raw_os_error(5), false);
