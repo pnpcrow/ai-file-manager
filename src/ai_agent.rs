@@ -12,6 +12,7 @@ use crate::llm::supervisor::{self, RuntimeError};
 use crate::script_runs;
 use crate::script_safety::{self, Plan, Shell};
 use eframe::egui;
+use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -88,6 +89,31 @@ pub struct PendingScriptReview {
     pub plan: Plan,
     /// The language it was written in; it runs only where that is the shell.
     pub shell: Shell,
+    /// What the user was last shown; an approval holds only for exactly that.
+    shown: Shown,
+    /// The audit rule it was last checked with.
+    block_outside_workspace: bool,
+}
+
+/// What the user is asked to approve: the script, its change list, the folder it
+/// runs in and the shell it runs with. If any of them changes, the user is asked again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Shown {
+    script_sha256: [u8; 32],
+    plan: Plan,
+    working_dir: PathBuf,
+    shell: Shell,
+}
+
+impl Shown {
+    fn of(script: &str, plan: &Plan, working_dir: &Path, shell: Shell) -> Self {
+        Self {
+            script_sha256: Sha256::digest(script.as_bytes()).into(),
+            plan: plan.clone(),
+            working_dir: working_dir.to_path_buf(),
+            shell,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -672,6 +698,7 @@ impl LargeAiAgent {
             is_ko,
         );
         let plan = script_safety::plan(&script_code, &working_dir, shell);
+        let shown = Shown::of(&script_code, &plan, &working_dir, shell);
         self.pending_review = Some(PendingScriptReview {
             prompt,
             provider_used,
@@ -682,6 +709,8 @@ impl LargeAiAgent {
             user_confirmed_high_risk: false,
             plan,
             shell,
+            shown,
+            block_outside_workspace: ai_cfg.block_outside_workspace,
         });
         self.status_message = Some(if is_ko {
             "🔒 보안 검토 게이트: 생성된 스크립트를 아래에서 검토한 후 [승인 및 실행]을 눌러주세요."
@@ -701,6 +730,13 @@ impl LargeAiAgent {
                 is_ko,
             );
             rev.plan = script_safety::plan(&rev.script_code, &rev.working_dir, rev.shell);
+            rev.block_outside_workspace = block_outside_workspace;
+            let shown = Shown::of(&rev.script_code, &rev.plan, &rev.working_dir, rev.shell);
+            if shown != rev.shown {
+                // Something else is shown now: a high-risk confirmation was for the old one.
+                rev.user_confirmed_high_risk = false;
+                rev.shown = shown;
+            }
         }
     }
 
@@ -725,6 +761,20 @@ impl LargeAiAgent {
         }
         // The script runs only as it was listed: read it again now.
         let plan = script_safety::plan(&review.script_code, &review.working_dir, Shell::current());
+        let here = Shell::current();
+        let now = Shown::of(&review.script_code, &plan, &review.working_dir, here);
+        if now != review.shown {
+            self.status_message = Some(if is_ko {
+                "⛔ 실행하지 않았습니다: 검토한 뒤 스크립트, 변경 목록, 작업 폴더 또는 셸이 바뀌었습니다. 바뀐 내용을 확인하고 다시 승인해 주세요."
+            } else {
+                "⛔ Not run: the script, its change list, the folder or the shell changed after the review. Check what changed and approve again."
+            }.to_string());
+            let rule = review.block_outside_workspace;
+            self.pending_review = Some(review);
+            // Show what it is now; the next approval is for that.
+            self.re_audit_pending(rule, is_ko);
+            return false;
+        }
         let refused = if !plan.can_run() || plan != review.plan {
             Some(if is_ko {
                 "⛔ 실행하지 않았습니다: 스크립트가 검토한 변경 목록과 다르거나 안전 규칙에 맞지 않습니다."
@@ -2823,6 +2873,58 @@ mod tests {
         let here = shell_name(Shell::current()).replace("sh", "POSIX sh");
         let lang = format!("Respond ONLY with a {here} script");
         assert!(asked.contains(&lang), "{asked}");
+    }
+
+    #[test]
+    fn an_approval_holds_only_for_what_was_shown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        // The script changes, but not what it changes.
+        let (mut agent, work) = reviewed(&tmp, "mkdir made");
+        let review = agent.pending_review.as_mut().unwrap();
+        review.user_confirmed_high_risk = true;
+        review.script_code.push_str("\n# note");
+        let plan = review.plan.clone();
+        assert!(!agent.approve_and_execute_pending(true));
+        let said = agent.status_message.clone().unwrap();
+        assert!(said.contains("다시 승인"), "{said}");
+        assert!(!work.join("made").exists());
+        // It is shown as it is now, the old confirmation is gone, and the user is asked again.
+        let review = agent.pending_review.as_ref().unwrap();
+        assert!(review.script_code.ends_with("# note"));
+        assert_eq!(review.plan, plan);
+        assert!(!review.user_confirmed_high_risk);
+        if cfg!(unix) {
+            assert!(run(&mut agent), "{:?}", agent.status_message);
+            assert!(work.join("made").is_dir());
+        }
+
+        // Another folder.
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let (mut agent, work) = reviewed(&tmp, "mkdir made");
+        agent.pending_review.as_mut().unwrap().working_dir = work.join("docs");
+        assert!(!agent.approve_and_execute_pending(true));
+        let said = agent.status_message.clone().unwrap();
+        assert!(said.contains("다시 승인"), "{said}");
+        assert!(!work.join("docs/made").exists());
+        let review = agent.pending_review.as_ref().unwrap();
+        assert_eq!(review.plan.changes.len(), 1);
+
+        // Another change list for the same script.
+        let (mut agent, _) = reviewed(&tmp, "mkdir other");
+        agent.pending_review.as_mut().unwrap().shown.plan = Plan::default();
+        assert!(!agent.approve_and_execute_pending(false));
+        let said = agent.status_message.clone().unwrap();
+        assert!(said.contains("approve again"), "{said}");
+
+        // Re-checking what is shown keeps a confirmation.
+        let (mut agent, _) = reviewed(&tmp, "mkdir third");
+        let review = agent.pending_review.as_mut().unwrap();
+        review.user_confirmed_high_risk = true;
+        agent.re_audit_pending(true, true);
+        let review = agent.pending_review.as_ref().unwrap();
+        assert!(review.user_confirmed_high_risk);
     }
 
     #[test]
