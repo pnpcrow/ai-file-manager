@@ -522,35 +522,57 @@ impl Sim<'_> {
         Ok(())
     }
 
-    /// Adds what a copy of `p` writes to `bytes` and `entries`, refusing links.
+    /// Adds what a copy of `p` writes to `bytes` and `entries`, refusing links: what
+    /// is in it at this point of the plan, on disk and put there by earlier actions.
     fn copy_size(&mut self, p: &[String], bytes: &mut u64, entries: &mut usize) -> Result<(), Why> {
-        let dir = match self.place(p, self.events.len()) {
-            Place::Disk(r) => join(self.root, &r),
-            _ => {
-                *entries += 1;
-                return Ok(());
-            }
-        };
-        let mut todo = vec![dir];
+        let unreadable = |e: io::Error| Why::Unreadable(shown(p), e.to_string());
+        let mut todo = vec![p.to_vec()];
         while let Some(at) = todo.pop() {
-            let meta =
-                fs::symlink_metadata(&at).map_err(|e| Why::Unreadable(shown(p), e.to_string()))?;
             *entries += 1;
             if *entries > self.limits.copy_entries {
                 return Err(Why::CopyTooMany);
             }
-            if meta.file_type().is_symlink() {
-                return Err(Why::Link(at.display().to_string()));
-            }
-            if meta.is_dir() {
-                for e in fs::read_dir(&at).map_err(|e| Why::Unreadable(shown(p), e.to_string()))? {
-                    let e = e.map_err(|e| Why::Unreadable(shown(p), e.to_string()))?;
-                    todo.push(e.path());
+            let mut names = std::collections::BTreeSet::new();
+            match self.place(&at, self.events.len()) {
+                Place::Absent => return Err(Why::Missing(shown(&at))),
+                Place::NewDir => {}
+                Place::Disk(r) => {
+                    let disk = join(self.root, &r);
+                    let meta = fs::symlink_metadata(&disk).map_err(unreadable)?;
+                    if meta.file_type().is_symlink() {
+                        return Err(Why::Link(disk.display().to_string()));
+                    }
+                    if !meta.is_dir() {
+                        *bytes += meta.len();
+                        if *bytes > self.limits.copy_bytes {
+                            return Err(Why::CopyTooBig);
+                        }
+                        continue;
+                    }
+                    for e in fs::read_dir(&disk).map_err(unreadable)? {
+                        let e = e.map_err(unreadable)?;
+                        names.insert(e.file_name().to_string_lossy().into_owned());
+                    }
                 }
-            } else {
-                *bytes += meta.len();
-                if *bytes > self.limits.copy_bytes {
-                    return Err(Why::CopyTooBig);
+            }
+            // What earlier actions put inside it.
+            for ev in &self.events {
+                if let Event::Dir(q) | Event::From(q, _) = ev {
+                    if q.len() > at.len() && q.starts_with(&at) {
+                        names.insert(q[at.len()].clone());
+                    }
+                }
+            }
+            for name in names {
+                let mut child = at.clone();
+                child.push(name);
+                let there = match self.place(&child, self.events.len()) {
+                    Place::Absent => false,
+                    Place::NewDir => true,
+                    Place::Disk(r) => fs::symlink_metadata(join(self.root, &r)).is_ok(),
+                };
+                if there {
+                    todo.push(child);
                 }
             }
         }
@@ -2004,5 +2026,52 @@ mod tests {
         let e = copy_new(&f.root.join("a.txt"), &f.root.join("a2.txt"), &mut cp).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::Interrupted);
         assert!(!f.root.join("a2.txt").exists());
+    }
+
+    /// Hinata C01: a folder the plan made, or filled, is counted with what is in it
+    /// at that point, so copies of it cannot pass the caps.
+    #[test]
+    fn copies_count_what_the_plan_put_in_a_folder() {
+        let f = folder();
+        let big = Limits {
+            copy_entries: 100,
+            ..LIMITS
+        };
+        // docs (2) into n, then n with docs in it (3).
+        let nested = plan(
+            r#"{"op":"mkdir","path":"n"},{"op":"copy","from":"docs","to":"n/d"},{"op":"copy","from":"n","to":"m"}"#,
+        );
+        let c = check_with(&nested, &f.root, big);
+        assert!(c.can_run(), "{:?}", c.problems);
+        assert_eq!(c.copy_bytes, 2);
+        let four = Limits {
+            copy_entries: 4,
+            ..LIMITS
+        };
+        assert_eq!(
+            whys(&check_with(&nested, &f.root, four)),
+            vec![Why::CopyTooMany]
+        );
+        assert!(check_with(
+            &plan(r#"{"op":"mkdir","path":"n"},{"op":"copy","from":"docs","to":"n/d"}"#),
+            &f.root,
+            four
+        )
+        .can_run());
+        // A file moved into a folder on disk is copied with it; one moved out is not.
+        let c = check(
+            &plan(
+                r#"{"op":"move","from":"a.txt","to":"docs/a.txt"},{"op":"copy","from":"docs","to":"d2"}"#,
+            ),
+            &f.root,
+        );
+        assert_eq!(c.copy_bytes, 2, "{:?}", c.problems);
+        let c = check(
+            &plan(
+                r#"{"op":"move","from":"docs/b.txt","to":"b.txt"},{"op":"copy","from":"docs","to":"d2"}"#,
+            ),
+            &f.root,
+        );
+        assert_eq!(c.copy_bytes, 0, "{:?}", c.problems);
     }
 }
