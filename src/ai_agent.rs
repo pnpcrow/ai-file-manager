@@ -3830,6 +3830,15 @@ mod tests {
         }
         // In sh a quoted first word is still the command that runs.
         assert!(high("cp tool.sh b\n\"docs/x\"", Shell::Sh));
+        // Writes the plan cannot list still count: `>`, `tee`; and a command in
+        // backticks is a command.
+        for script in [
+            "echo x > \"$Y\"\n./docs/x",
+            "echo x | tee \"$Y\"\n./docs/x",
+            "cp tool.sh b\necho `docs/x`",
+        ] {
+            assert!(high(script, Shell::Sh), "{script}");
+        }
         for script in [
             // It runs nothing from the folder.
             "cp tool.sh b.sh\nls docs\ncat docs/a.txt",
