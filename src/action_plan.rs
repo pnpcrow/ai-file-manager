@@ -269,9 +269,9 @@ impl Checked {
     pub fn notes(&self, is_ko: bool) -> Vec<String> {
         let stay = self.new_items_stay.then(|| {
             if is_ko {
-                "⚠ 앱 데이터가 다른 드라이브에 있어 새로 만든 항목(폴더·복사본)은 되돌릴 수 없습니다. 되돌리기에서 건너뛰며, 필요하면 직접 지워야 합니다.".to_string()
+                "⚠ 새로 만든 항목(폴더·복사본)이 앱 데이터와 다른 드라이브(또는 마운트된 폴더)에 생겨 되돌릴 수 없습니다. 되돌리기에서 건너뛰며, 필요하면 직접 지워야 합니다.".to_string()
             } else {
-                "⚠ The app data folder is on another drive, so new items (folders, copies) cannot be undone. Undo skips them; remove them yourself if needed.".to_string()
+                "⚠ New items (folders, copies) land on another drive (or a mounted folder) than the app data folder, so they cannot be undone. Undo skips them; remove them yourself if needed.".to_string()
             }
         });
         stay.into_iter()
@@ -695,11 +695,13 @@ pub fn check_in(text: &str, root: &Path, runs_root: Option<&Path>) -> Checked {
     let Some(runs) = runs_root else {
         return c;
     };
+    // Where each new item goes, not only the working folder: a folder mounted inside
+    // it is another drive too.
+    c.new_items_stay = c.steps.iter().any(|s| {
+        matches!(s.kind, ChangeKind::CreateDir | ChangeKind::Copy)
+            && !script_runs::same_volume(&join(&c.root, &s.to), runs)
+    });
     if !script_runs::same_volume(&c.root, runs) {
-        c.new_items_stay = c
-            .steps
-            .iter()
-            .any(|s| matches!(s.kind, ChangeKind::CreateDir | ChangeKind::Copy));
         let refused = c.steps.iter().filter(|s| s.kind == ChangeKind::Delete);
         let refused: Vec<Problem> = refused
             .map(|s| Problem {
@@ -2198,7 +2200,9 @@ mod tests {
         let c2 = check_in(&plan(r#"{"op":"mkdir","path":"n"}"#), &f.root, Some(&runs));
         assert!(c2.can_run(), "{:?}", c2.problems);
         assert!(c2.new_items_stay);
-        assert!(c2.notes(true)[0].contains("앱 데이터가 다른 드라이브에 있어 새로 만든 항목"));
+        assert!(
+            c2.notes(true)[0].contains("새로 만든 항목(폴더·복사본)이 앱 데이터와 다른 드라이브")
+        );
         let copy = plan(r#"{"op":"copy","from":"a.txt","to":"c.txt"}"#);
         assert!(check_in(&copy, &f.root, Some(&runs)).new_items_stay);
         let moves = plan(r#"{"op":"move","from":"a.txt","to":"c.txt"}"#);
@@ -2363,6 +2367,39 @@ mod tests {
             let on_disk = script_runs::read_log(&out.run_dir.join("log.json")).unwrap();
             assert_eq!(on_disk.entries, vec![], "late {late}");
         }
+    }
+
+    /// A folder mounted inside the working folder is another drive too: making
+    /// something there is told in the review.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_item_in_a_mounted_folder_is_told() {
+        use std::os::unix::fs::MetadataExt;
+        let dev = |p: &str| fs::metadata(p).map(|m| m.dev()).ok();
+        // `/` holds the temp folder and has `/dev/shm` mounted inside it.
+        let runs = tempfile::tempdir().unwrap();
+        if dev("/dev/shm").is_none()
+            || dev("/dev/shm") == dev("/")
+            || dev("/") != dev(runs.path().to_str().unwrap())
+        {
+            eprintln!("no mount inside /; skipped");
+            return;
+        }
+        let name = format!("dev/shm/aifm-v13-{}", std::process::id());
+        let mkdir = plan(&format!(r#"{{"op":"mkdir","path":"{name}"}}"#));
+        let c = check_in(&mkdir, Path::new("/"), Some(runs.path()));
+        assert!(c.can_run(), "{:?}", c.problems);
+        assert!(c.new_items_stay);
+        assert!(
+            c.notes(true)[0].contains("마운트된 폴더"),
+            "{:?}",
+            c.notes(true)
+        );
+        // On the working folder's own drive, nothing to tell.
+        let here = plan(r#"{"op":"mkdir","path":"tmp/aifm-v13-here"}"#);
+        let c = check_in(&here, Path::new("/"), Some(runs.path()));
+        assert!(c.can_run(), "{:?}", c.problems);
+        assert!(!c.new_items_stay);
     }
 
     /// A journal that still cannot be written after the rollback is told in the notes.
