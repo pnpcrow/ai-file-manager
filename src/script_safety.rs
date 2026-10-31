@@ -376,7 +376,12 @@ fn is_look_alike(c: char) -> bool {
     matches!(
         c,
         '\u{2018}'..='\u{201E}'
-            | '\u{2013}'..='\u{2015}'
+            // Hyphens and dashes, minus, small and fullwidth hyphen-minus.
+            | '\u{2010}'..='\u{2015}'
+            | '\u{2212}'
+            | '\u{FE58}'
+            | '\u{FE63}'
+            | '\u{FF0D}'
             | '\u{00A0}'
             | '\u{0085}'
             | '\u{2000}'..='\u{200B}'
@@ -4798,6 +4803,17 @@ mod tests {
                 matches!(reasons(&p).first(), Some(Reason::LookAlike(_))),
                 "{script}: {:?}",
                 p.problems
+            );
+        }
+        for dash in [
+            '\u{2010}', '\u{2011}', '\u{2012}', '\u{2013}', '\u{2014}', '\u{2015}', '\u{2212}',
+            '\u{FE58}', '\u{FE63}', '\u{FF0D}',
+        ] {
+            let p = ps(&format!("Remove-Item 'a.txt' {dash}Recurse"), &root);
+            assert_eq!(
+                reasons(&p).first(),
+                Some(&Reason::LookAlike(dash)),
+                "{dash:?}"
             );
         }
         // In a comment, and in sh, they are only text.
