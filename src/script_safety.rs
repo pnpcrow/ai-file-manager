@@ -1176,6 +1176,60 @@ fn odd_member(raw: &str) -> Option<String> {
     None
 }
 
+/// Types a value may not be cast to: they make a type, and so a static call, from
+/// a string (`[type]'System.IO.File'`).
+const TYPE_MAKERS: &[&str] = &["type", "runtimetype", "activator", "appdomain", "delegate"];
+
+/// The first `::` outside single-quoted strings that does not follow a type in
+/// [`SAFE_TYPES`] written as `[name]`, or the first cast to a type in
+/// [`TYPE_MAKERS`] or `System.Reflection` (`lower` is lower case). `([IO.File])::`,
+/// `$t::` and `.GetType('…')::` all call a type the reader cannot name.
+fn odd_type_use(lower: &str) -> Option<String> {
+    let c: Vec<char> = lower.chars().collect();
+    let mut quote = false;
+    let mut i = 0;
+    while i < c.len() {
+        let ch = c[i];
+        if quote {
+            quote = ch != '\'';
+            i += 1;
+            continue;
+        }
+        if ch == '\'' {
+            quote = true;
+        } else if ch == '[' {
+            // A type literal `[name]` (or an index, which names no such type).
+            let end = c[i..].iter().position(|&x| x == ']').map(|e| i + e);
+            if let Some(end) = end {
+                let name: String = c[i + 1..end].iter().collect();
+                let ty = name.trim().trim_start_matches("system.");
+                if TYPE_MAKERS.contains(&ty.trim_end_matches("[]")) || ty.starts_with("reflection.")
+                {
+                    return Some(format!("[{name}]"));
+                }
+            }
+        } else if ch == ':' && c.get(i + 1) == Some(&':') {
+            let ty = (i > 0 && c[i - 1] == ']')
+                .then(|| {
+                    let open = c[..i - 1].iter().rposition(|&x| x == '[')?;
+                    let type_literal = open == 0
+                        || !(c[open - 1].is_alphanumeric() || "_$)]}\'\"".contains(c[open - 1]));
+                    type_literal.then(|| c[open + 1..i - 1].iter().collect::<String>())
+                })
+                .flatten();
+            match ty {
+                Some(ty) if SAFE_TYPES.contains(&ty.trim_start_matches("system.")) => {}
+                Some(ty) => return Some(format!("[{ty}]::")),
+                None => return Some("::".into()),
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Arg {
     /// A script block `{ … }` and nothing else.
@@ -2579,6 +2633,10 @@ impl<'a> Ctx<'a> {
                 var = format!("${name}");
                 &var
             }
+            // `'System.IO.File' -as [type]` turns a string into a type.
+            Word::Param(p) if self.shell.ps() && p.eq_ignore_ascii_case("as") => {
+                return self.problem(line, Reason::Dynamic("-as".into()));
+            }
             _ => return,
         };
         let lower = text.to_lowercase();
@@ -2596,14 +2654,10 @@ impl<'a> Ctx<'a> {
         if !self.shell.ps() {
             return;
         }
-        let mut rest = lower.as_str();
-        while let Some(at) = rest.find("]::") {
-            let open = rest[..at].rfind('[').map(|o| o + 1).unwrap_or(0);
-            let ty = rest[open..at].trim_start_matches("system.");
-            if !SAFE_TYPES.contains(&ty) {
-                return self.problem(line, Reason::Dynamic(format!("[{}]::", &rest[open..at])));
-            }
-            rest = &rest[at + 3..];
+        // A quoted literal is text, not code.
+        let text_only = matches!(w, Word::Lit { quoted: true, .. });
+        if let Some(m) = odd_type_use(&lower).filter(|_| !text_only) {
+            return self.problem(line, Reason::Dynamic(m));
         }
         if lower.contains("$executioncontext") {
             return self.problem(line, Reason::Dynamic("$ExecutionContext".into()));
@@ -3984,6 +4038,53 @@ mod tests {
         assert_eq!(p.changes[1].to, root.join("b/a.txt"));
         let p = sh("mkdir -p b/c\nmv a.txt b/c/d", &root);
         assert_eq!(p.changes[1].to, root.join("b/c/d"));
+    }
+
+    #[test]
+    fn a_static_call_on_a_type_the_reader_cannot_name_is_refused() {
+        let (_t, root) = folder();
+        for script in [
+            "([IO.File])::Delete('../victim.txt')",
+            "('System.IO.File' -as [type])::Delete('../victim.txt')",
+            "([type]'System.IO.File')::Delete('../victim.txt')",
+            "(Get-Item 'a.txt').GetType().Assembly.GetType('System.IO.File')::Delete('../victim.txt')",
+            "$t = [IO.File]; $t::Delete('../victim.txt')",
+            "$a = @([math]); $a[0]::Round(1)",
+            "$h = @{}; $h[math]::Round(1)",
+            "Write-Output \"$(([IO.File])::Delete('x'))\"",
+        ] {
+            let r = reasons(&ps(script, &root));
+            assert!(
+                r.iter().any(|r| matches!(r, Reason::Dynamic(_))),
+                "{script}: {r:?}"
+            );
+        }
+        // Each way in on its own.
+        assert_eq!(
+            reasons(&ps("Write-Output ('System.IO.File' -as 'x')", &root)),
+            [Reason::Dynamic("-as".into())]
+        );
+        assert_eq!(
+            reasons(&ps("$t = [type]'System.IO.File'", &root)),
+            [Reason::Dynamic("[type]".into())]
+        );
+        assert_eq!(
+            reasons(&ps("$t = [System.Reflection.Assembly]", &root)),
+            [Reason::Dynamic("[system.reflection.assembly]".into())]
+        );
+        assert_eq!(
+            reasons(&ps("Write-Output ((Get-Item 'a.txt'))::Exists", &root)),
+            [Reason::Dynamic("::".into())]
+        );
+        // Calls on the safe types, and `::` as text, still pass.
+        for script in [
+            "Write-Output ([math]::Round(1.5) + [System.Math]::Max(1, 2))",
+            "Write-Output ([string]::Join(',', @('a', 'b')))",
+            "Write-Output 'a::b' \"c::d\"",
+            "Write-Output ([int]'5')",
+        ] {
+            assert_eq!(reasons(&ps(script, &root)), [], "{script}");
+        }
     }
 
     #[test]
