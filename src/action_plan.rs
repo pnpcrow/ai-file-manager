@@ -1643,16 +1643,23 @@ mod tests {
             &f.root,
         );
         assert_eq!(whys(&c), vec![Why::CaseClash("ς".into(), "σ".into())]);
-        // Lower-casing: the Kelvin sign is `k` on macOS.
+        // Lower-casing: capital sharp s is `ß` on macOS, though NTFS keeps them apart.
         let c = check(
-            &plan("{\"op\":\"mkdir\",\"path\":\"\u{212A}\"},{\"op\":\"mkdir\",\"path\":\"k/x\"}"),
+            &plan(r#"{"op":"mkdir","path":"ẞ"},{"op":"mkdir","path":"ß/x"}"#),
+            &f.root,
+        );
+        assert_eq!(whys(&c), vec![Why::CaseClash("ẞ".into(), "ß".into())]);
+        assert!(same_name("ß", "ß") && !same_name("ß", "ss") && !same_name("ß", "s"));
+        // And against the disk.
+        fs::write(f.root.join("ß.txt"), "s").unwrap();
+        let c = check(
+            &plan(r#"{"op":"copy","from":"docs/b.txt","to":"ẞ.txt"}"#),
             &f.root,
         );
         assert_eq!(
             whys(&c),
-            vec![Why::CaseClash("\u{212A}".into(), "k".into())]
+            vec![Why::CaseClash("ẞ.txt".into(), "ß.txt".into())]
         );
-        assert!(same_name("ß", "ß") && !same_name("ß", "ss"));
     }
 
     #[cfg(unix)]
@@ -2198,6 +2205,26 @@ mod tests {
         assert!(c.exec_dropped.is_empty() && c.notes(true).is_empty());
     }
 
+    /// A trash step whose move fails leaves nothing to undo: the rollback is complete
+    /// and the file is where it was.
+    #[cfg(unix)]
+    #[test]
+    fn a_trash_that_cannot_move_is_not_left_in_the_journal() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = folder();
+        let locked = f.root.join("docs");
+        let c = check(&plan(r#"{"op":"trash","path":"docs/b.txt"}"#), &f.root);
+        assert!(c.can_run(), "{:?}", c.problems);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let out = run(&f, &c);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(out.done, 0);
+        assert!(out.error.is_some());
+        let undone = out.rolled_back.unwrap();
+        assert!(undone.complete && undone.skipped.is_empty(), "{undone:?}");
+        assert_eq!(read(f.root.join("docs/b.txt")), "b");
+    }
+
     /// A stop request is seen inside a copy, not only between steps.
     #[test]
     fn a_copy_stops_when_asked() {
@@ -2246,6 +2273,17 @@ mod tests {
             four
         )
         .can_run());
+        // Folders the plan made inside a new folder count too.
+        let one = Limits {
+            copy_entries: 1,
+            ..LIMITS
+        };
+        let c = check_with(
+            &plan(r#"{"op":"mkdir","path":"n/sub"},{"op":"copy","from":"n","to":"m"}"#),
+            &f.root,
+            one,
+        );
+        assert_eq!(whys(&c), vec![Why::CopyTooMany]);
         // A file moved into a folder on disk is copied with it; one moved out is not.
         let c = check(
             &plan(

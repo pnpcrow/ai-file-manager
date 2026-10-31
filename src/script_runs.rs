@@ -540,7 +540,10 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
 pub(crate) fn other_volume_dir() -> Option<tempfile::TempDir> {
     let shm = Path::new("/dev/shm");
     let tmp = tempfile::tempdir_in(shm).ok()?;
-    (!same_volume(tmp.path(), &std::env::temp_dir())).then_some(tmp)
+    // Not by `same_volume`, which the tests that use this check.
+    use std::os::unix::fs::MetadataExt;
+    let dev = |p: &Path| fs::metadata(p).map(|m| m.dev()).ok();
+    (dev(tmp.path())? != dev(&std::env::temp_dir())?).then_some(tmp)
 }
 
 #[cfg(test)]
@@ -867,6 +870,43 @@ mod tests {
         if let Some(other) = other_volume_dir() {
             assert!(!same_volume(&f.root, other.path()));
             assert!(!same_volume(&f.root, &other.path().join("not/yet")));
+        }
+    }
+
+    /// A step journaled before it ran counts as undone only when the original is
+    /// still there as it was; if both places are empty, something is missing.
+    #[test]
+    fn a_journaled_step_with_nothing_on_either_side_is_not_undone() {
+        let f = folder();
+        let dir = f.runs.join("r");
+        fs::create_dir_all(&dir).unwrap();
+        for entry in [
+            Entry::Moved {
+                from: f.root.join("gone.txt"),
+                to: f.root.join("z.txt"),
+                dir: false,
+            },
+            Entry::Trashed {
+                original: f.root.join("gone.txt"),
+                stored: dir.join("trash/gone.txt"),
+                dir: false,
+            },
+            // The same name is there, but a folder where a file was.
+            Entry::Moved {
+                from: f.root.join("docs"),
+                to: f.root.join("z.txt"),
+                dir: false,
+            },
+        ] {
+            let mut log = RunLog {
+                root: f.root.clone(),
+                entries: vec![entry],
+                notes: Vec::new(),
+                undone: false,
+                done: Vec::new(),
+            };
+            let out = undo_in(&dir, &mut log, false);
+            assert!(!out.complete && out.skipped.len() == 1, "{:?}", log.entries);
         }
     }
 
