@@ -1176,6 +1176,39 @@ fn odd_member(raw: &str) -> Option<String> {
     None
 }
 
+/// The target of a PowerShell `=` when it is more than a variable: a member, an
+/// item of `(…)`, a scoped name (`$env:x`). `[int]$n`, `$a[0]`, `$a, $b` and
+/// `$n +=` are variables.
+fn odd_assignment_target(words: &[Word]) -> Option<String> {
+    let eq = words
+        .iter()
+        .position(|w| matches!(w, Word::Op(op) if op == "="))?;
+    let target = &words[..eq];
+    let plain = |w: &Word| match w {
+        Word::Var(_) => true,
+        Word::Op(op) => op == ",",
+        Word::Expr(t) => {
+            let mut v = t.as_str();
+            while v.starts_with('[') {
+                match v.find(']') {
+                    Some(end) => v = &v[end + 1..],
+                    None => return false,
+                }
+            }
+            v.starts_with('$') && !v.contains(['.', ':', '(', '{'])
+        }
+        _ => false,
+    };
+    let (last, rest) = target.split_last()?;
+    let compound = matches!(last, Word::Lit { text, quoted: false }
+        if ["+", "-", "*", "/", "%", "??"].contains(&text.as_str()));
+    let vars = if compound { rest } else { target };
+    if !vars.is_empty() && vars.iter().all(plain) {
+        return None;
+    }
+    Some(target.iter().map(Word::text).collect::<Vec<_>>().join(" "))
+}
+
 /// Types a value may not be cast to: they make a type, and so a static call, from
 /// a string (`[type]'System.IO.File'`).
 const TYPE_MAKERS: &[&str] = &["type", "runtimetype", "activator", "appdomain", "delegate"];
@@ -2509,6 +2542,11 @@ impl<'a> Ctx<'a> {
                     return;
                 }
                 _ => {}
+            }
+            if let Some(target) = odd_assignment_target(words) {
+                // `(Get-Item x).IsReadOnly = $true`, `$f.LastWriteTime += …`: a
+                // property set on an item changes the file.
+                return self.problem(line, Reason::Dynamic(format!("{target} =")));
             }
         } else if let Some(name) = sh_protected_set(words) {
             // `CDPATH=.. cd out`, `export PATH=…`: what `cd` and command names mean.
@@ -4172,6 +4210,36 @@ mod tests {
         // Other names are still plain variables.
         let p = sh("D=docs\nLANG=C ls \"$D\"\nexport LC_ALL=C", &root);
         assert_eq!(p.problems, vec![], "{:?}", p.problems);
+    }
+
+    #[test]
+    fn setting_a_property_of_an_item_is_refused() {
+        let (_t, root) = folder();
+        for script in [
+            "(Get-Item 'a.txt').Directory.Parent.GetDirectories('out')[0].GetFiles('victim.txt')[0].IsReadOnly = $true",
+            "(Get-Item 'a.txt').LastWriteTime = Get-Date",
+            "(Get-Item 'a.txt').IsReadOnly = $true",
+            "(Get-ChildItem)[0].Attributes = 'Hidden'",
+            "$f = Get-Item 'a.txt'; $f.LastWriteTime.Year += 1",
+            "$f = Get-Item 'a.txt'; $f.IsReadOnly += 1",
+            "Get-ChildItem | ForEach-Object { $_.IsReadOnly = $true }",
+            "[IO.File]::x = 1",
+            "$env:Path += ';x'",
+        ] {
+            let r = reasons(&ps(script, &root));
+            assert!(
+                r.iter().any(|r| matches!(r, Reason::Dynamic(_))),
+                "{script}: {r:?}"
+            );
+        }
+        // Variables are still set.
+        for script in [
+            "$n = 1; $n += 2; [int]$m = 3; $a, $b = 1, 2",
+            "$list = @(1, 2); $list[0] = 5",
+            "for ($i = 0; $i -lt 2; $i++) { Write-Output $i }",
+        ] {
+            assert_eq!(ps(script, &root).problems, vec![], "{script}");
+        }
     }
 
     #[test]
