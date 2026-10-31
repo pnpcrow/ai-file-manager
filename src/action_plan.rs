@@ -1230,7 +1230,15 @@ fn run_step(
             write(log)?;
             before_act(journal);
             copy_new(&from, &part, cp)?;
-            rename_new(&part, &to)?;
+            if let Err(e) = rename_new(&part, &to) {
+                // `to` is not ours (something took the name while copying): only the
+                // passing name is taken back, and `to` is never touched.
+                let at = log.entries.len() - 2;
+                log.entries.remove(at);
+                // A failed write is tried again when the run ends.
+                let _ = write(log);
+                return Err(e);
+            }
             sync_parent(&to);
             // Gone under that name now.
             log.entries.pop();
@@ -2237,6 +2245,53 @@ mod tests {
         assert!(out.log.entries.is_empty(), "{:?}", out.log.entries);
         assert!(out.rolled_back.unwrap().complete);
         assert_eq!(read(f.root.join("n/theirs.txt")), "t");
+    }
+
+    /// Something that takes the planned name while the copy is written is not the
+    /// run's: the copy fails, only the passing name is taken back, and the journal on
+    /// disk does not name the other one, so no later undo moves it either.
+    #[test]
+    fn a_name_taken_while_copying_is_left_alone() {
+        let f = folder();
+        let c = check(
+            &plan(r#"{"op":"copy","from":"a.txt","to":"c.txt"}"#),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        let to = f.root.join("c.txt");
+        let theirs = to.clone();
+        BEFORE_ACT.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |_: &Path| {
+                fs::write(&theirs, "theirs").unwrap();
+            }))
+        });
+        let out = run(&f, &c);
+        BEFORE_ACT.with(|h| *h.borrow_mut() = None);
+        let e = out.error.clone().unwrap();
+        assert!(e.contains("같은 이름이 이미 있습니다"), "{e}");
+        assert!(out.rolled_back.unwrap().complete);
+        assert_eq!(read(to.clone()), "theirs");
+        assert_eq!(parts(&f.root), Vec::<String>::new());
+        let on_disk = script_runs::read_log(&out.run_dir.join("log.json")).unwrap();
+        assert!(
+            !on_disk
+                .entries
+                .iter()
+                .any(|e| matches!(e, Entry::Created { path, .. } if *path == to)),
+            "{:?}",
+            on_disk.entries
+        );
+        let _ = script_runs::undo(&out.run_dir, true);
+        assert_eq!(read(to), "theirs");
+    }
+
+    /// The names under `dir` that look like a copy's passing name.
+    fn parts(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".aifm-copy-"))
+            .collect()
     }
 
     /// A journal that still cannot be written after the rollback is told in the notes.
