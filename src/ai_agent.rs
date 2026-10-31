@@ -5290,6 +5290,55 @@ mod tests {
         assert!(work.join("made").is_file());
     }
 
+    /// The undo button does not ask to try again for what is on another drive.
+    #[cfg(unix)]
+    #[test]
+    fn an_undo_left_on_another_drive_does_not_say_try_again() {
+        let Some(other) = crate::script_runs::other_volume_dir() else {
+            eprintln!("no second volume; skipped");
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let work = tmp.join("work");
+        std::fs::create_dir_all(work.join("made")).unwrap();
+        let run_dir = other.path().join("runs/r");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let log = script_runs::RunLog {
+            root: work.clone(),
+            entries: vec![script_runs::Entry::Created {
+                path: work.join("made"),
+                dir: true,
+            }],
+            notes: Vec::new(),
+            undone: false,
+            done: Vec::new(),
+        };
+        script_runs::write_log(&run_dir.join("log.json"), &log).unwrap();
+        let mut agent = LargeAiAgent::default();
+        agent.execution_history.push(AgentExecutionRecord {
+            timestamp: String::new(),
+            prompt: String::new(),
+            script_code: String::new(),
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            changes: Vec::new(),
+            run_dir: Some(run_dir),
+            notes: Vec::new(),
+            undone: false,
+        });
+        assert!(agent.undo_run(0, true));
+        assert!(!agent.execution_history[0].undone);
+        let msg = agent.status_message.clone().unwrap();
+        assert!(msg.contains("모두 되돌리지는 못했습니다"), "{msg}");
+        assert!(
+            !msg.contains("다시 시도해 주세요") && msg.contains("직접 정리"),
+            "{msg}"
+        );
+        assert!(work.join("made").is_dir());
+    }
+
     #[test]
     fn the_rule_template_script_is_labelled_in_the_users_language() {
         let dir = std::env::temp_dir();

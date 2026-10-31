@@ -2219,6 +2219,23 @@ mod tests {
         assert!(out.log.undone);
     }
 
+    /// A folder that turned up under the planned name after the review is not the
+    /// run's: the step fails and the rollback leaves that folder alone.
+    #[test]
+    fn a_folder_made_by_someone_else_is_not_taken_back() {
+        let f = folder();
+        let c = check(&plan(r#"{"op":"mkdir","path":"n"}"#), &f.root);
+        assert!(c.can_run(), "{:?}", c.problems);
+        fs::create_dir(f.root.join("n")).unwrap();
+        fs::write(f.root.join("n/theirs.txt"), "t").unwrap();
+        let out = run(&f, &c);
+        assert_eq!(out.done, 0);
+        assert!(out.error.is_some());
+        assert!(out.log.entries.is_empty(), "{:?}", out.log.entries);
+        assert!(out.rolled_back.unwrap().complete);
+        assert_eq!(read(f.root.join("n/theirs.txt")), "t");
+    }
+
     /// A journal that still cannot be written after the rollback is told in the notes.
     #[test]
     fn a_journal_left_unwritable_is_told() {
