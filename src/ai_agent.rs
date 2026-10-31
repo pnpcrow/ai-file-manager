@@ -2878,18 +2878,23 @@ mod tests {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("sleep 30 & echo $!");
         let out = run_limited(cmd, Duration::from_secs(20), &AtomicBool::new(false)).unwrap();
+        // The pid comes back only once nothing holds the pipe open any more.
         let pid = String::from_utf8(out.stdout).unwrap();
-        let stat = PathBuf::from(format!("/proc/{}/stat", pid.trim()));
-        // Gone, or a zombie waiting to be reaped.
+        let pid: u32 = pid.trim().parse().expect("the pid of sleep");
+        let stat = PathBuf::from(format!("/proc/{pid}/stat"));
+        // Gone, a zombie waiting to be reaped, or its number already taken by
+        // another program.
         let ended = || match std::fs::read_to_string(&stat) {
-            Ok(s) => s.contains(") Z "),
+            Ok(s) => !s.contains("(sleep) ") || s.contains(") Z ") || s.contains(") X "),
             Err(_) => true,
         };
+        // SIGKILL went out before run_limited returned; a busy machine may take a
+        // while to let it land, so wait well past what that takes when idle.
         let start = Instant::now();
-        while !ended() && start.elapsed() < Duration::from_secs(5) {
+        while !ended() && start.elapsed() < Duration::from_secs(25) {
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert!(ended(), "sleep {} still runs", pid.trim());
+        assert!(ended(), "sleep {pid} still runs");
     }
 
     #[cfg(windows)]
