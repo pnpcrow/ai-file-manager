@@ -1277,11 +1277,14 @@ fn run_step(
     write(log)
 }
 
+/// What a test runs with the journal right before a step acts.
+#[cfg(test)]
+type Hook = Box<dyn FnMut(&Path)>;
+
 #[cfg(test)]
 thread_local! {
     /// Called with the journal right before a step acts on the disk.
-    static BEFORE_ACT: std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>> =
-        const { std::cell::RefCell::new(None) };
+    static BEFORE_ACT: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
 }
 
 /// A test hook: the journal as it is when a step is about to act.
