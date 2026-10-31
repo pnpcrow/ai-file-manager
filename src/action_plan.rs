@@ -957,17 +957,24 @@ pub fn execute(
     }
     let mut rolled_back = None;
     if let Some(e) = &error {
-        log.notes.push(if is_ko {
-            format!("{}단계에서 멈추고 한 일을 되돌렸습니다: {e}", done + 1)
-        } else {
-            format!(
-                "Stopped at step {} and rolled back what was done: {e}",
-                done + 1
-            )
-        });
         script_runs::write_log(&journal, &log)?;
         let undone = script_runs::undo(&run_dir, is_ko)?;
         log = script_runs::read_log(&journal)?;
+        // Said to be rolled back only when undo found every step undone.
+        let at = done + 1;
+        log.notes.push(match (undone.complete, is_ko) {
+            (true, true) => format!("{at}단계에서 멈추고 한 일을 모두 되돌렸습니다: {e}"),
+            (true, false) => format!("Stopped at step {at} and rolled back what was done: {e}"),
+            (false, true) => format!(
+                "{at}단계에서 멈췄지만 한 일을 모두 되돌리지는 못했습니다 ({}건 남음): {e}",
+                undone.skipped.len()
+            ),
+            (false, false) => format!(
+                "Stopped at step {at}, but not everything it did could be rolled back ({} left): {e}",
+                undone.skipped.len()
+            ),
+        });
+        let _ = script_runs::write_log(&journal, &log);
         rolled_back = Some(undone);
     }
     Ok(Outcome {
@@ -1832,5 +1839,35 @@ mod tests {
         // On one drive the same plan runs.
         let c = check_in(&text, &f.root, Some(&f.runs));
         assert!(c.can_run(), "{:?}", c.problems);
+    }
+
+    /// A rollback that cannot put everything back says so: here the folder it made
+    /// cannot leave for the run's folder on another drive.
+    #[cfg(unix)]
+    #[test]
+    fn a_rollback_left_unfinished_is_not_called_rolled_back() {
+        let Some(other) = script_runs::other_volume_dir() else {
+            eprintln!("no second volume; skipped");
+            return;
+        };
+        let f = folder();
+        let runs = other.path().join("runs");
+        let c = check_in(
+            &plan(r#"{"op":"mkdir","path":"n"},{"op":"move","from":"a.txt","to":"n/a.txt"}"#),
+            &f.root,
+            Some(&runs),
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        // Gone after the review: step 2 fails.
+        fs::remove_file(f.root.join("a.txt")).unwrap();
+        let out = execute(&c, &runs, &AtomicBool::new(false), true).unwrap();
+        assert_eq!(out.done, 1);
+        let u = out.rolled_back.unwrap();
+        assert!(!u.complete && u.skipped.len() == 1, "{u:?}");
+        assert!(!out.log.undone);
+        let note = out.log.notes.last().unwrap();
+        assert!(note.contains("모두 되돌리지는 못했습니다"), "{note}");
+        assert!(!note.contains("되돌렸습니다"), "{note}");
+        assert!(f.root.join("n").is_dir());
     }
 }

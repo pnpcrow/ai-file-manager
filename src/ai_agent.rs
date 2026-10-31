@@ -1083,11 +1083,22 @@ impl LargeAiAgent {
         if let Some(undone) = &out.rolled_back {
             notes.extend(undone.skipped.iter().cloned());
         }
-        let message = match (&out.error, is_ko) {
-            (None, true) => format!("✅ 승인한 작업 계획을 마쳤습니다 ({}단계).", out.done),
-            (None, false) => format!("✅ The approved plan is done ({} step(s)).", out.done),
-            (Some(e), true) => format!("⚠ 작업 계획을 멈추고 한 일을 되돌렸습니다: {e}"),
-            (Some(e), false) => format!("⚠ The plan stopped and what it did was rolled back: {e}"),
+        // Rolled back only when undo found every step undone; otherwise the record
+        // can be undone again.
+        let rolled_back = out.rolled_back.as_ref().is_some_and(|u| u.complete);
+        let message = match (&out.error, rolled_back, is_ko) {
+            (None, _, true) => format!("✅ 승인한 작업 계획을 마쳤습니다 ({}단계).", out.done),
+            (None, _, false) => format!("✅ The approved plan is done ({} step(s)).", out.done),
+            (Some(e), true, true) => format!("⚠ 작업 계획을 멈추고 한 일을 되돌렸습니다: {e}"),
+            (Some(e), true, false) => {
+                format!("⚠ The plan stopped and what it did was rolled back: {e}")
+            }
+            (Some(e), false, true) => format!(
+                "❌ 작업 계획이 멈췄고, 한 일을 모두 되돌리지는 못했습니다: {e}. 기록에서 남은 항목을 확인하고 [되돌리기]를 다시 눌러 주세요."
+            ),
+            (Some(e), false, false) => format!(
+                "❌ The plan stopped, and not everything it did could be rolled back: {e}. Check what is left in the record and press Undo again."
+            ),
         };
         self.status_message = Some(message);
         self.execution_history.insert(
@@ -1102,8 +1113,7 @@ impl LargeAiAgent {
                 changes,
                 run_dir: Some(out.run_dir),
                 notes,
-                // Rolled back already.
-                undone: out.error.is_some(),
+                undone: rolled_back,
             },
         );
         true
@@ -1446,18 +1456,17 @@ impl LargeAiAgent {
             Ok(done) => {
                 rec.undone = done.complete;
                 rec.notes.extend(done.skipped.iter().cloned());
-                self.status_message = Some(if is_ko {
-                    format!(
-                        "↩ 되돌렸습니다: {}건 (그대로 둔 것 {}건)",
-                        done.restored,
-                        done.skipped.len()
-                    )
-                } else {
-                    format!(
-                        "↩ Undone: {} step(s) ({} left alone)",
-                        done.restored,
-                        done.skipped.len()
-                    )
+                let (n, left) = (done.restored, done.skipped.len());
+                // "Undone" only when every step is.
+                self.status_message = Some(match (done.complete, is_ko) {
+                    (true, true) => format!("↩ 되돌렸습니다: {n}건"),
+                    (true, false) => format!("↩ Undone: {n} step(s)"),
+                    (false, true) => format!(
+                        "⚠ 모두 되돌리지는 못했습니다: {n}건은 되돌렸고 {left}건은 그대로입니다. 기록을 확인하고 다시 시도해 주세요."
+                    ),
+                    (false, false) => format!(
+                        "⚠ Not everything was undone: {n} step(s) undone, {left} left as they are. Check the record and try again."
+                    ),
                 });
                 true
             }
@@ -5029,6 +5038,100 @@ mod tests {
         assert!(!agent.approve_plan(true));
         assert!(work.join("a.txt").exists());
         assert!(!other.path().join("runs").exists());
+    }
+
+    /// "Rolled back" only when the rollback is complete; otherwise the record says it
+    /// failed and can be undone again.
+    #[test]
+    fn an_unfinished_rollback_is_reported_as_a_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let (mut agent, _work) = planned(&tmp, MOVE_PLAN);
+        let review = agent.plan_review.take().unwrap();
+        let run_dir = tmp.join("runs/r");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let log = script_runs::RunLog {
+            root: review.checked.root.clone(),
+            entries: vec![script_runs::Entry::Created {
+                path: review.checked.root.join("keep"),
+                dir: true,
+            }],
+            notes: Vec::new(),
+            undone: false,
+            done: Vec::new(),
+        };
+        script_runs::write_log(&run_dir.join("log.json"), &log).unwrap();
+        let out = action_plan::Outcome {
+            run_dir: run_dir.clone(),
+            done: 1,
+            error: Some("x".into()),
+            rolled_back: Some(script_runs::Undone {
+                restored: 0,
+                skipped: vec!["left".into()],
+                complete: false,
+            }),
+            log,
+        };
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(out)).unwrap();
+        agent.plan_execution = Some(PlanJob {
+            rx,
+            review,
+            started: Instant::now(),
+            stop: CancelOnDrop::default(),
+        });
+        assert!(agent.poll_execution(true));
+        let rec = &agent.execution_history[0];
+        assert!(!rec.undone && rec.exit_code == 1);
+        assert!(rec.notes.contains(&"left".to_string()));
+        let msg = agent.status_message.clone().unwrap();
+        assert!(msg.contains("모두 되돌리지는 못했습니다"), "{msg}");
+        assert!(!msg.contains("되돌렸습니다"), "{msg}");
+        // Undo can be pressed again, and says what it did.
+        assert!(agent.undo_run(0, true));
+        assert!(agent.execution_history[0].undone);
+        assert_eq!(agent.status_message.clone().unwrap(), "↩ 되돌렸습니다: 1건");
+    }
+
+    #[test]
+    fn an_undo_that_leaves_steps_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let work = tmp.join("work");
+        std::fs::create_dir_all(work.join("keep")).unwrap();
+        let run_dir = tmp.join("runs/r");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        // The folder the run made is a file now: undo leaves it.
+        std::fs::write(work.join("made"), "x").unwrap();
+        let log = script_runs::RunLog {
+            root: work.clone(),
+            entries: vec![script_runs::Entry::Created {
+                path: work.join("made"),
+                dir: true,
+            }],
+            notes: Vec::new(),
+            undone: false,
+            done: Vec::new(),
+        };
+        script_runs::write_log(&run_dir.join("log.json"), &log).unwrap();
+        let mut agent = LargeAiAgent::default();
+        agent.execution_history.push(AgentExecutionRecord {
+            timestamp: String::new(),
+            prompt: String::new(),
+            script_code: String::new(),
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: String::new(),
+            changes: Vec::new(),
+            run_dir: Some(run_dir),
+            notes: Vec::new(),
+            undone: false,
+        });
+        assert!(agent.undo_run(0, true));
+        assert!(!agent.execution_history[0].undone);
+        let msg = agent.status_message.clone().unwrap();
+        assert!(msg.contains("모두 되돌리지는 못했습니다"), "{msg}");
+        assert!(work.join("made").is_file());
     }
 
     #[test]
