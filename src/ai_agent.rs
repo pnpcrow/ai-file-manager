@@ -1,5 +1,5 @@
 use crate::ai_connection::{
-    AiEndpoint, AiError, AiFeature, ChatRequest, ConnectionHealth, OpenAiCompatClient,
+    AiEndpoint, AiError, AiFeature, ChatRequest, ConnectionHealth, OpenAiCompatClient, SendGuard,
 };
 use crate::ai_runtime::{LocalModelLine, ModelInstallerHub};
 use crate::config::{AiConfig, ConnectionProfile, FeatureRoute};
@@ -9,12 +9,16 @@ use crate::llm::launch::Role;
 use crate::llm::manifest::Feature;
 use crate::llm::store::Layout;
 use crate::llm::supervisor::{self, RuntimeError};
+use crate::script_runs;
+use crate::script_safety::{self, Plan, Shell};
 use eframe::egui;
+use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long one local script request may take (the plan's 60 s, as for external
 /// script connections).
@@ -81,6 +85,35 @@ pub struct PendingScriptReview {
     pub working_dir: PathBuf,
     pub audit: ScriptSecurityAudit,
     pub user_confirmed_high_risk: bool,
+    /// What the script changes ([`script_safety::plan`]); it runs only as listed.
+    pub plan: Plan,
+    /// The language it was written in; it runs only where that is the shell.
+    pub shell: Shell,
+    /// What the user was last shown; an approval holds only for exactly that.
+    shown: Shown,
+    /// The audit rule it was last checked with.
+    block_outside_workspace: bool,
+}
+
+/// What the user is asked to approve: the script, its change list, the folder it
+/// runs in and the shell it runs with. If any of them changes, the user is asked again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Shown {
+    script_sha256: [u8; 32],
+    plan: Plan,
+    working_dir: PathBuf,
+    shell: Shell,
+}
+
+impl Shown {
+    fn of(script: &str, plan: &Plan, working_dir: &Path, shell: Shell) -> Self {
+        Self {
+            script_sha256: Sha256::digest(script.as_bytes()).into(),
+            plan: plan.clone(),
+            working_dir: working_dir.to_path_buf(),
+            shell,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +124,13 @@ pub struct AgentExecutionRecord {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
+    /// The approved change list, in words.
+    pub changes: Vec<String>,
+    /// The run's folder under [`LargeAiAgent::runs_dir`], for undo.
+    pub run_dir: Option<PathBuf>,
+    /// What the app could not do (a delete it skipped, …).
+    pub notes: Vec<String>,
+    pub undone: bool,
 }
 
 /// A request held back until the user agrees to send data to a connection.
@@ -119,7 +159,12 @@ impl ScriptPayload {
         selected_paths: &[PathBuf],
     ) -> Self {
         Self {
-            system: build_system_instruction(active_dir, target_dir, selected_paths),
+            system: build_system_instruction(
+                active_dir,
+                target_dir,
+                selected_paths,
+                Shell::current(),
+            ),
             user: prompt.to_string(),
         }
     }
@@ -168,6 +213,60 @@ struct ScriptJob {
     local: bool,
     /// The worker is still waiting for the local model to load.
     preparing: Arc<AtomicBool>,
+    /// The connection and host an external request was agreed for; `None` for the
+    /// local model. [`LargeAiAgent::poll`] stops the request once the settings no
+    /// longer allow it.
+    consent: Option<(String, String)>,
+    stop: CancelOnDrop,
+}
+
+/// An approved script running on a worker thread.
+struct ExecJob {
+    rx: mpsc::Receiver<std::io::Result<ScriptOutput>>,
+    review: PendingScriptReview,
+    /// The list it was approved with.
+    plan: Plan,
+    run: Option<script_runs::Run>,
+    started: Instant,
+    stop: CancelOnDrop,
+}
+
+/// What a finished script left.
+#[derive(Debug, Default)]
+struct ScriptOutput {
+    /// `None`: it was ended, or ended by a signal.
+    code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stopped: Option<Stopped>,
+}
+
+/// Why the app ended a script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stopped {
+    TimedOut,
+    Cancelled,
+}
+
+/// How long an approved script may run ([`LargeAiAgent::script_timeout`]).
+pub const SCRIPT_RUN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// What the worker's [`SendGuard`] reads.
+#[derive(Debug, Default)]
+struct StopFlags {
+    cancel: AtomicBool,
+    consent_revoked: AtomicBool,
+}
+
+/// The job's [`StopFlags`]; a request nobody waits for any more (the panel went
+/// away) sends nothing more.
+#[derive(Debug, Default)]
+struct CancelOnDrop(Arc<StopFlags>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel.store(true, Ordering::SeqCst);
+    }
 }
 
 /// What the consent prompt says about sending `feature` to `conn`.
@@ -220,8 +319,18 @@ pub struct LargeAiAgent {
     pub local_timeout: Duration,
     /// How long to wait for the local model to load ([`LOCAL_SCRIPT_READY_WAIT`]).
     pub local_ready_wait: Duration,
+    /// Where each run keeps its backups, trash and log (`script-runs/` in the data
+    /// folder). `None`: scripts that change files do not run.
+    pub runs_dir: Option<PathBuf>,
+    /// Limit for one approved script ([`SCRIPT_RUN_TIMEOUT`]); then it is ended and
+    /// nothing is deleted.
+    pub script_timeout: Duration,
+    /// Approved scripts may run ([`AiConfig::script_execution_experimental`], set each
+    /// frame by the panel). Off: scripts are generated and listed, never run.
+    pub execution_enabled: bool,
     show_preview: bool,
     job: Option<ScriptJob>,
+    execution: Option<ExecJob>,
 }
 
 impl Default for LargeAiAgent {
@@ -239,8 +348,12 @@ impl Default for LargeAiAgent {
             runtime_layout: None,
             local_timeout: LOCAL_SCRIPT_TIMEOUT,
             local_ready_wait: LOCAL_SCRIPT_READY_WAIT,
+            runs_dir: crate::config::data_dir().map(|d| d.join("script-runs")),
+            script_timeout: SCRIPT_RUN_TIMEOUT,
+            execution_enabled: false,
             show_preview: false,
             job: None,
+            execution: None,
         }
     }
 }
@@ -301,13 +414,14 @@ impl LargeAiAgent {
                 } else {
                     "[Rule template]"
                 };
+                // The templates are PowerShell.
                 self.queue_review(
                     ai_cfg,
                     prompt,
                     active_dir.to_path_buf(),
                     "Rule template script".to_string(),
                     format!("{} {}", tag, exp),
-                    code,
+                    (code, Shell::PowerShell),
                     is_ko,
                 );
                 return;
@@ -349,6 +463,12 @@ impl LargeAiAgent {
         let payload = ScriptPayload::new(&prompt, active_dir, target_dir, selected_paths);
         let label = format!("{} ({})", target.name, target.model);
         let health = self.health.clone();
+        let consent = Some((
+            id.clone(),
+            crate::ai_connection::url_origin(&target.base_url),
+        ));
+        let stop = CancelOnDrop::default();
+        let flags = stop.0.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let client = OpenAiCompatClient::new(target);
@@ -359,7 +479,11 @@ impl LargeAiAgent {
                 max_tokens: None,
             };
             let id = client.target().id.clone();
-            let result = health.run(&id, || client.chat(&req), std::thread::sleep);
+            let guard = SendGuard {
+                cancel: &flags.cancel,
+                consent_revoked: &flags.consent_revoked,
+            };
+            let result = health.run_guarded(&id, &guard, || client.chat(&req), std::thread::sleep);
             let _ = tx.send(result.map_err(ScriptError::Ai));
         });
         self.job = Some(ScriptJob {
@@ -369,6 +493,8 @@ impl LargeAiAgent {
             label,
             local: false,
             preparing: Arc::new(AtomicBool::new(false)),
+            consent,
+            stop,
         });
         self.pending_review = None;
         self.status_message = Some(if is_ko {
@@ -428,6 +554,8 @@ impl LargeAiAgent {
             label: "Local LFM3".to_string(),
             local: true,
             preparing,
+            consent: None,
+            stop: CancelOnDrop::default(),
         });
         self.pending_review = None;
         self.status_message = Some(if is_ko {
@@ -476,6 +604,14 @@ impl LargeAiAgent {
         let Some(job) = &self.job else {
             return;
         };
+        if let Some((id, origin)) = &job.consent {
+            let given = ai_cfg
+                .connection(id)
+                .is_some_and(|c| &c.origin() == origin && c.has_consent(AiFeature::Script));
+            if !given {
+                job.stop.0.consent_revoked.store(true, Ordering::SeqCst);
+            }
+        }
         let result = match job.rx.try_recv() {
             Ok(r) => r,
             Err(mpsc::TryRecvError::Empty) => return,
@@ -501,13 +637,14 @@ impl LargeAiAgent {
                 } else {
                     format!("Generated by {}.", job.label)
                 };
+                // The model was asked for this computer's shell.
                 self.queue_review(
                     ai_cfg,
                     job.prompt,
                     job.working_dir,
                     job.label,
                     explanation,
-                    code,
+                    (code, Shell::current()),
                     is_ko,
                 );
             }
@@ -555,7 +692,7 @@ impl LargeAiAgent {
         working_dir: PathBuf,
         provider_used: String,
         explanation: String,
-        script_code: String,
+        (script_code, shell): (String, Shell),
         is_ko: bool,
     ) {
         let audit = audit_script_security(
@@ -564,6 +701,10 @@ impl LargeAiAgent {
             ai_cfg.block_outside_workspace,
             is_ko,
         );
+        let plan = script_safety::plan(&script_code, &working_dir, shell);
+        let mut audit = audit;
+        add_exec_risks(&mut audit, &script_code, &plan, &working_dir, is_ko);
+        let shown = Shown::of(&script_code, &plan, &working_dir, shell);
         self.pending_review = Some(PendingScriptReview {
             prompt,
             provider_used,
@@ -572,6 +713,10 @@ impl LargeAiAgent {
             working_dir,
             audit,
             user_confirmed_high_risk: false,
+            plan,
+            shell,
+            shown,
+            block_outside_workspace: ai_cfg.block_outside_workspace,
         });
         self.status_message = Some(if is_ko {
             "🔒 보안 검토 게이트: 생성된 스크립트를 아래에서 검토한 후 [승인 및 실행]을 눌러주세요."
@@ -590,53 +735,216 @@ impl LargeAiAgent {
                 block_outside_workspace,
                 is_ko,
             );
+            rev.plan = script_safety::plan(&rev.script_code, &rev.working_dir, rev.shell);
+            add_exec_risks(
+                &mut rev.audit,
+                &rev.script_code,
+                &rev.plan,
+                &rev.working_dir,
+                is_ko,
+            );
+            rev.block_outside_workspace = block_outside_workspace;
+            let shown = Shown::of(&rev.script_code, &rev.plan, &rev.working_dir, rev.shell);
+            if shown != rev.shown {
+                // Something else is shown now: a high-risk confirmation was for the old one.
+                rev.user_confirmed_high_risk = false;
+                rev.shown = shown;
+            }
         }
     }
 
+    /// Starts the reviewed script on a worker thread; [`Self::poll_execution`] takes
+    /// its result. Returns whether it started.
     pub fn approve_and_execute_pending(&mut self, is_ko: bool) -> bool {
+        if !self.execution_enabled {
+            self.status_message = Some(format!("⛔ {}", experimental_note(is_ko)));
+            return false;
+        }
+        if self.execution.is_some() {
+            self.status_message = Some(if is_ko {
+                "⛔ 다른 스크립트가 아직 실행 중입니다.".to_string()
+            } else {
+                "⛔ Another script is still running.".to_string()
+            });
+            return false;
+        }
         let Some(review) = self.pending_review.take() else {
             return false;
         };
-
-        let output_res = if cfg!(target_os = "windows") {
-            let wrapped = format!(
-                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; \
-                 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-                 $OutputEncoding = [System.Text.Encoding]::UTF8; \
-                 & {{ {} }} | Out-String -Stream -Width 160",
-                review.script_code
-            );
-            let mut cmd = Command::new("powershell");
-            cmd.args(["-NoLogo", "-NoProfile", "-Command", &wrapped])
-                .current_dir(&review.working_dir);
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-            }
-            cmd.output()
+        if let Some(message) = review.shell_mismatch(is_ko) {
+            self.status_message = Some(message);
+            self.pending_review = Some(review);
+            return false;
+        }
+        // The script runs only as it was listed: read it again now.
+        let plan = script_safety::plan(&review.script_code, &review.working_dir, Shell::current());
+        let here = Shell::current();
+        let now = Shown::of(&review.script_code, &plan, &review.working_dir, here);
+        if now != review.shown {
+            self.status_message = Some(if is_ko {
+                "⛔ 실행하지 않았습니다: 검토한 뒤 스크립트, 변경 목록, 작업 폴더 또는 셸이 바뀌었습니다. 바뀐 내용을 확인하고 다시 승인해 주세요."
+            } else {
+                "⛔ Not run: the script, its change list, the folder or the shell changed after the review. Check what changed and approve again."
+            }.to_string());
+            let rule = review.block_outside_workspace;
+            self.pending_review = Some(review);
+            // Show what it is now; the next approval is for that.
+            self.re_audit_pending(rule, is_ko);
+            return false;
+        }
+        // `plan` is the shown one (checked above); it may still break the rules, and
+        // the button's checks (policy, confirmed high risk) hold here too.
+        let refused = if !plan.can_run() || !review.can_approve() {
+            Some(if is_ko {
+                "⛔ 실행하지 않았습니다: 스크립트가 검토한 변경 목록과 다르거나 안전 규칙에 맞지 않습니다."
+            } else {
+                "⛔ Not run: the script differs from the reviewed change list or breaks the safety rules."
+            })
+        } else if self.runs_dir.is_none() && !plan.changes.is_empty() {
+            Some(if is_ko {
+                "⛔ 실행하지 않았습니다: 되돌리기 기록을 둘 앱 데이터 폴더가 없습니다."
+            } else {
+                "⛔ Not run: there is no app data folder for the undo log."
+            })
+        } else if !plan.changes.is_empty()
+            && self
+                .runs_dir
+                .as_deref()
+                .is_some_and(|runs| overlaps(runs, &review.working_dir))
+        {
+            // The script could change its own backups and undo log.
+            Some(if is_ko {
+                "⛔ 실행하지 않았습니다: 작업 폴더가 되돌리기 기록을 두는 앱 데이터 폴더와 겹칩니다."
+            } else {
+                "⛔ Not run: the folder overlaps the app data folder that keeps the undo log."
+            })
         } else {
-            Command::new("sh")
-                .args(["-c", &review.script_code])
-                .current_dir(&review.working_dir)
-                .output()
+            None
         };
+        if let Some(message) = refused {
+            self.status_message = Some(message.to_string());
+            self.pending_review = Some(review);
+            return false;
+        }
+        let run = match &self.runs_dir {
+            Some(dir) => match script_runs::prepare(&plan, &review.working_dir, dir) {
+                Ok(run) => Some(run),
+                Err(e) => {
+                    self.status_message = Some(if is_ko {
+                        format!("⛔ 실행하지 않았습니다: 덮어쓸 파일을 보관하지 못했습니다 ({e})")
+                    } else {
+                        format!("⛔ Not run: could not keep the files it overwrites ({e})")
+                    });
+                    self.pending_review = Some(review);
+                    return false;
+                }
+            },
+            None => None,
+        };
+        let script = script_runs::without_deletes(&review.script_code, &plan);
+        let cmd = script_command(&script, &review.working_dir, Shell::current());
+        let stop = CancelOnDrop::default();
+        let flags = Arc::clone(&stop.0);
+        let limit = self.script_timeout;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(run_limited(cmd, limit, &flags.cancel));
+        });
+        self.execution = Some(ExecJob {
+            rx,
+            review,
+            plan,
+            run,
+            started: Instant::now(),
+            stop,
+        });
+        self.status_message = Some(if is_ko {
+            "⏳ 승인한 스크립트를 실행하는 중입니다…".to_string()
+        } else {
+            "⏳ Running the approved script…".to_string()
+        });
+        true
+    }
 
+    /// Whether an approved script is running.
+    pub fn is_running(&self) -> bool {
+        self.execution.is_some()
+    }
+
+    /// Ends the running script and what it started; nothing is deleted.
+    pub fn cancel_execution(&mut self) {
+        if let Some(job) = &self.execution {
+            job.stop.0.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Takes the result of the running script once it has ended. Returns whether it
+    /// did (the panes show the changes).
+    pub fn poll_execution(&mut self, is_ko: bool) -> bool {
+        let Some(job) = &self.execution else {
+            return false;
+        };
+        let output_res = match job.rx.try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(std::io::Error::other("the worker stopped"))
+            }
+        };
+        let ExecJob {
+            review, plan, run, ..
+        } = self.execution.take().expect("checked above");
         let timestamp = chrono::Local::now().format("%H:%M:%S").to_string();
+        let changes = plan
+            .changes
+            .iter()
+            .map(|c| c.describe(&review.working_dir, is_ko))
+            .collect();
         match output_res {
             Ok(out) => {
-                let code = out.status.code().unwrap_or(0);
+                let code = out.code.unwrap_or(-1);
                 let stdout = crate::tty::decode_console_bytes(&out.stdout);
                 let stderr = crate::tty::decode_console_bytes(&out.stderr);
-                self.status_message = Some(if code == 0 {
-                    if is_ko {
+                // Deletes happen only after a run without errors. A stopped run has
+                // no exit code (-1 here).
+                let ended_well = code == 0 && stderr.trim().is_empty();
+                let (run_dir, mut notes) = match run {
+                    Some(run) => {
+                        let dir = run.dir.clone();
+                        (
+                            Some(dir),
+                            script_runs::finish(run, &plan, ended_well, is_ko).notes,
+                        )
+                    }
+                    None => (None, Vec::new()),
+                };
+                let message = match (out.stopped, is_ko) {
+                    (Some(Stopped::TimedOut), true) => format!(
+                        "⏱ 시간 제한({}초)을 넘어 스크립트를 멈췄습니다. 삭제는 하지 않았습니다.",
+                        self.script_timeout.as_secs()
+                    ),
+                    (Some(Stopped::TimedOut), false) => format!(
+                        "⏱ The script ran over its time limit ({} s) and was stopped. Nothing was deleted.",
+                        self.script_timeout.as_secs()
+                    ),
+                    (Some(Stopped::Cancelled), true) => {
+                        "⏹ 스크립트를 멈췄습니다. 삭제는 하지 않았습니다.".to_string()
+                    }
+                    (Some(Stopped::Cancelled), false) => {
+                        "⏹ The script was stopped. Nothing was deleted.".to_string()
+                    }
+                    (None, true) if code == 0 => {
                         "✅ 검토된 스크립트가 성공적으로 실행되었습니다.".to_string()
-                    } else {
+                    }
+                    (None, false) if code == 0 => {
                         "✅ Approved script executed successfully.".to_string()
                     }
-                } else {
-                    format!("⚠ Script exited with code {}", code)
-                });
+                    (None, _) => format!("⚠ Script exited with code {}", code),
+                };
+                if out.stopped.is_some() {
+                    notes.insert(0, message.clone());
+                }
+                self.status_message = Some(message);
                 self.execution_history.insert(
                     0,
                     AgentExecutionRecord {
@@ -646,12 +954,69 @@ impl LargeAiAgent {
                         exit_code: code,
                         stdout,
                         stderr,
+                        changes,
+                        run_dir,
+                        notes,
+                        undone: false,
                     },
                 );
                 true
             }
             Err(e) => {
+                if let Some(run) = run {
+                    script_runs::finish(run, &plan, false, is_ko);
+                }
                 self.status_message = Some(format!("❌ Failed to execute script: {}", e));
+                false
+            }
+        }
+    }
+
+    /// Waits up to `limit` for the running script (tests and scripts without a UI).
+    /// Returns whether it ended within it.
+    pub fn wait_execution(&mut self, is_ko: bool, limit: Duration) -> bool {
+        let end = Instant::now() + limit;
+        while self.execution.is_some() && Instant::now() < end {
+            if self.poll_execution(is_ko) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    /// Undoes the run of `execution_history[index]`.
+    pub fn undo_run(&mut self, index: usize, is_ko: bool) -> bool {
+        if self.execution.is_some() {
+            return false;
+        }
+        let Some(rec) = self.execution_history.get_mut(index) else {
+            return false;
+        };
+        let Some(dir) = rec.run_dir.clone().filter(|_| !rec.undone) else {
+            return false;
+        };
+        match script_runs::undo(&dir, is_ko) {
+            Ok(done) => {
+                rec.undone = done.complete;
+                rec.notes.extend(done.skipped.iter().cloned());
+                self.status_message = Some(if is_ko {
+                    format!(
+                        "↩ 되돌렸습니다: {}건 (그대로 둔 것 {}건)",
+                        done.restored,
+                        done.skipped.len()
+                    )
+                } else {
+                    format!(
+                        "↩ Undone: {} step(s) ({} left alone)",
+                        done.restored,
+                        done.skipped.len()
+                    )
+                });
+                true
+            }
+            Err(e) => {
+                self.status_message = Some(format!("❌ {e}"));
                 false
             }
         }
@@ -672,9 +1037,13 @@ impl LargeAiAgent {
         is_ko: bool,
     ) -> bool {
         let mut executed = false;
+        self.execution_enabled = ai_cfg.script_execution_experimental;
         self.runtime_layout = hub.layout.clone();
         self.poll(ai_cfg, is_ko);
-        if self.is_busy() {
+        if self.poll_execution(is_ko) {
+            executed = true;
+        }
+        if self.is_busy() || self.is_running() {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
 
@@ -927,6 +1296,7 @@ impl LargeAiAgent {
         // Mandatory Script Security Review Gate & Execution History
         egui::ScrollArea::vertical().show(ui, |ui| {
             let mut trigger_execute = false;
+            let execution_enabled = self.execution_enabled;
             let mut trigger_reject = false;
             let mut script_edited = false;
 
@@ -969,6 +1339,41 @@ impl LargeAiAgent {
                         }
 
                         ui.separator();
+                        ui.strong(if is_ko {
+                            "📋 실행하면 바뀌는 것:"
+                        } else {
+                            "📋 What running it changes:"
+                        });
+                        if review.plan.changes.is_empty() && review.plan.can_run() {
+                            ui.label(if is_ko {
+                                "• 파일을 바꾸지 않습니다 (읽기 전용)."
+                            } else {
+                                "• Changes no files (read-only)."
+                            });
+                        }
+                        let changes = &review.plan.changes;
+                        for (i, c) in changes.iter().enumerate() {
+                            let line = format!("• {}", c.describe(&review.working_dir, is_ko));
+                            let (dir, code) = (&review.working_dir, &review.script_code);
+                            match exec_risk(c, &changes[..i], code, dir) {
+                                Some(why) => ui.colored_label(
+                                    SecurityRiskLevel::HighWarning.color(),
+                                    format!("{line}  🟠 HIGH: {}", why.text(is_ko)),
+                                ),
+                                None => ui.label(line),
+                            };
+                        }
+                        if let Some(why) = review.shell_mismatch(is_ko) {
+                            ui.colored_label(egui::Color32::from_rgb(248, 113, 113), why);
+                        }
+                        for p in &review.plan.problems {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(248, 113, 113),
+                                format!("⛔ {}", p.message(is_ko)),
+                            );
+                        }
+
+                        ui.separator();
                         ui.label(if is_ko {
                             "📝 실행할 스크립트 코드 (직접 수정 가능):"
                         } else {
@@ -1001,14 +1406,16 @@ impl LargeAiAgent {
                             );
                         }
 
-                        let can_execute = !review.audit.blocked_by_policy
-                            && (!needs_high_risk_ack || review.user_confirmed_high_risk);
+                        if !execution_enabled {
+                            ui.colored_label(egui::Color32::from_rgb(251, 191, 36), experimental_note(is_ko));
+                        }
+                        let can_execute = execution_enabled && review.can_approve();
 
                         ui.horizontal_wrapped(|ui| {
                             ui.add_enabled_ui(can_execute, |ui| {
                                 if ui
                                     .button(
-                                        egui::RichText::new(i18n.ai_approve_execute_btn())
+                                        egui::RichText::new(approve_label(&review.plan, is_ko))
                                             .strong()
                                             .color(egui::Color32::from_rgb(52, 211, 153)),
                                     )
@@ -1042,8 +1449,26 @@ impl LargeAiAgent {
                     "✖ Script rejected and discarded.".to_string()
                 });
             }
-            if trigger_execute && self.approve_and_execute_pending(is_ko) {
-                executed = true;
+            if trigger_execute {
+                self.approve_and_execute_pending(is_ko);
+            }
+            if let Some(job) = &self.execution {
+                let secs = job.started.elapsed().as_secs();
+                let mut stop = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    ui.label(if is_ko {
+                        format!("스크립트 실행 중… {secs}초")
+                    } else {
+                        format!("Running the script… {secs} s")
+                    });
+                    stop = ui
+                        .button(if is_ko { "⏹ 중지" } else { "⏹ Stop" })
+                        .clicked();
+                });
+                if stop {
+                    self.cancel_execution();
+                }
             }
 
             // Execution History Log
@@ -1054,12 +1479,30 @@ impl LargeAiAgent {
                 } else {
                     "📜 Executed Script Audit Log"
                 });
-                for rec in &self.execution_history {
+                let mut undo = None;
+                for (i, rec) in self.execution_history.iter().enumerate() {
                     egui::Frame::group(ui.style()).show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.strong(format!("[{}] Exit: {}", rec.timestamp, rec.exit_code));
                             ui.small(&rec.prompt);
+                            if rec.run_dir.is_some() && !rec.changes.is_empty() {
+                                let label = match (rec.undone, is_ko) {
+                                    (false, true) => "↩ 되돌리기",
+                                    (false, false) => "↩ Undo",
+                                    (true, true) => "되돌림",
+                                    (true, false) => "Undone",
+                                };
+                                if ui.add_enabled(!rec.undone, egui::Button::new(label)).clicked() {
+                                    undo = Some(i);
+                                }
+                            }
                         });
+                        for c in &rec.changes {
+                            ui.small(format!("• {c}"));
+                        }
+                        for n in &rec.notes {
+                            ui.colored_label(egui::Color32::from_rgb(251, 191, 36), n);
+                        }
                         if !rec.stdout.trim().is_empty() {
                             ui.monospace(rec.stdout.trim());
                         }
@@ -1071,10 +1514,264 @@ impl LargeAiAgent {
                         }
                     });
                 }
+                if let Some(i) = undo {
+                    if self.undo_run(i, is_ko) {
+                        executed = true;
+                    }
+                }
             }
         });
 
         executed
+    }
+}
+
+/// Whether `a` and `b` are one folder or one holds the other, links resolved as far
+/// as the paths exist.
+fn overlaps(a: &Path, b: &Path) -> bool {
+    let (a, b) = (resolved(a), resolved(b));
+    a.starts_with(&b) || b.starts_with(&a)
+}
+
+/// `p` with its longest existing start resolved.
+fn resolved(p: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut at = p;
+    loop {
+        if let Ok(mut real) = dunce::canonicalize(at) {
+            real.extend(rest.iter().rev());
+            return real;
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                at = parent;
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
+}
+
+/// Environment variables a sh script does not inherit.
+const SH_CLEARED_ENV: &[&str] = &[
+    "CDPATH",
+    "ENV",
+    "BASH_ENV",
+    "IFS",
+    "OLDPWD",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "GLOBIGNORE",
+    "LD_PRELOAD",
+];
+
+/// The command that runs `script` in `dir` with `shell` (PowerShell on Windows, `sh`
+/// elsewhere: [`Shell::current`]).
+fn script_command(script: &str, dir: &Path, shell: Shell) -> Command {
+    match shell {
+        Shell::PowerShell => {
+            // On lines of their own, so a comment on the last line does not hide `}`.
+            let wrapped = format!(
+                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; \
+                 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+                 $OutputEncoding = [System.Text.Encoding]::UTF8; \
+                 & {{\n{}\n}} | Out-String -Stream -Width 160",
+                script
+            );
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoLogo", "-NoProfile", "-Command", &wrapped])
+                .current_dir(dir);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+            }
+            cmd
+        }
+        Shell::Sh => {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script]).current_dir(dir);
+            // Inherited, these change where `cd` goes or what runs at start; the
+            // reader assumes they are unset (`script_safety::SH_PROTECTED`).
+            for name in SH_CLEARED_ENV {
+                cmd.env_remove(name);
+            }
+            cmd
+        }
+    }
+}
+
+/// Runs `cmd` until it ends, `limit` passes or `cancel` is set; then it and what it
+/// started are ended.
+fn run_limited(
+    mut cmd: Command,
+    limit: Duration,
+    cancel: &AtomicBool,
+) -> std::io::Result<ScriptOutput> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Its own process group, so ending it ends what it started.
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn()?;
+    let stdout = read_all(child.stdout.take());
+    let stderr = read_all(child.stderr.take());
+    let end = Instant::now() + limit;
+    let (code, stopped) = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break (status.code(), None),
+            Ok(None) => {}
+            Err(e) => {
+                end_tree(&mut child);
+                return Err(e);
+            }
+        }
+        let stopped = if cancel.load(Ordering::SeqCst) {
+            Some(Stopped::Cancelled)
+        } else if Instant::now() >= end {
+            Some(Stopped::TimedOut)
+        } else {
+            None
+        };
+        if stopped.is_some() {
+            end_tree(&mut child);
+            break (None, stopped);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    end_group(child.id());
+    // Something it started may still hold the pipes open.
+    let wait = Duration::from_secs(2);
+    Ok(ScriptOutput {
+        code,
+        stdout: stdout.recv_timeout(wait).unwrap_or_default(),
+        stderr: stderr.recv_timeout(wait).unwrap_or_default(),
+        stopped,
+    })
+}
+
+/// How much of a script's output (each of stdout and stderr) is kept.
+const OUTPUT_KEPT: usize = 1 << 20;
+
+/// Reads `pipe` to its end, keeping the first [`OUTPUT_KEPT`] bytes; the rest is
+/// read and dropped, so the script is not held up by a full pipe.
+fn read_all(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = pipe {
+            let mut pipe = pipe.take(OUTPUT_KEPT as u64);
+            let _ = pipe.read_to_end(&mut buf);
+            let mut cut = std::io::copy(&mut pipe.into_inner(), &mut std::io::sink()).unwrap_or(0);
+            if cut > 0 {
+                // Cut UTF-8 between characters: a split one at the end would make
+                // `tty::decode_console_bytes` read all of it as EUC-KR.
+                if let Err(e) = std::str::from_utf8(&buf) {
+                    if e.error_len().is_none() {
+                        cut += (buf.len() - e.valid_up_to()) as u64;
+                        buf.truncate(e.valid_up_to());
+                    }
+                }
+                buf.extend_from_slice(format!("\n… ({cut} bytes more not kept)\n").as_bytes());
+            }
+        }
+        let _ = tx.send(buf);
+    });
+    rx
+}
+
+/// Ends `child` and everything it started, and waits for it.
+fn end_tree(child: &mut Child) {
+    end_group(child.id());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let taskkill = std::env::var_os("SystemRoot")
+            .map(|r| PathBuf::from(r).join("System32").join("taskkill.exe"))
+            .unwrap_or_else(|| PathBuf::from("taskkill"));
+        let _ = Command::new(taskkill)
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Ends what is left of the process group `pid` leads ([`run_limited`]). The id is
+/// not given to another process while the group has members.
+#[cfg(unix)]
+fn end_group(pid: u32) {
+    if let Ok(pid) = libc::pid_t::try_from(pid) {
+        // SAFETY: plain kill(2) of the group the script was started in.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn end_group(_pid: u32) {}
+
+impl PendingScriptReview {
+    /// Why it cannot run here: it was written for another shell than this computer
+    /// runs scripts with.
+    pub fn shell_mismatch(&self, is_ko: bool) -> Option<String> {
+        let here = Shell::current();
+        (self.shell != here).then(|| {
+            let (wrote, runs) = (shell_name(self.shell), shell_name(here));
+            if is_ko {
+                format!("⛔ 실행하지 않았습니다: {wrote} 스크립트인데 이 컴퓨터는 스크립트를 {runs}로 실행합니다.")
+            } else {
+                format!("⛔ Not run: this is a {wrote} script, and this computer runs scripts with {runs}.")
+            }
+        })
+    }
+
+    /// The approve button is enabled: the policy allows it, the change list has no
+    /// reason against it, and a high risk was confirmed.
+    pub fn can_approve(&self) -> bool {
+        let needs_high_risk_ack = matches!(
+            self.audit.overall_risk,
+            SecurityRiskLevel::HighWarning | SecurityRiskLevel::CriticalDanger
+        );
+        !self.audit.blocked_by_policy
+            && self.shell == Shell::current()
+            && self.plan.can_run()
+            && (!needs_high_risk_ack || self.user_confirmed_high_risk)
+    }
+}
+
+/// Why the approve button is off while script execution is not turned on.
+fn experimental_note(is_ko: bool) -> &'static str {
+    if is_ko {
+        "스크립트 실행은 실험 기능이라 꺼져 있습니다. 생성과 미리 보기만 됩니다 (설정 > AI에서 켤 수 있음)."
+    } else {
+        "Running scripts is experimental and off. Scripts are only generated and previewed (turn it on in Settings > AI)."
+    }
+}
+
+fn shell_name(shell: Shell) -> &'static str {
+    match shell {
+        Shell::PowerShell => "PowerShell",
+        Shell::Sh => "sh",
+    }
+}
+
+/// The approve button: how many changes the user agrees to.
+fn approve_label(plan: &Plan, is_ko: bool) -> String {
+    match (plan.changes.len(), is_ko) {
+        (0, true) => "✅ 읽기 전용 스크립트 실행".to_string(),
+        (0, false) => "✅ Run the read-only script".to_string(),
+        (n, true) => format!("✅ 변경 {n}건 승인 및 실행"),
+        (n, false) => format!("✅ Approve {n} change(s) and run"),
     }
 }
 
@@ -1238,6 +1935,318 @@ pub fn audit_script_security(
     }
 }
 
+// Advisory high-risk marks for changes that could replace or make a program.
+// They only ask for the extra confirmation; what runs is still bound to the
+// approved script and change list. Removed with the JSON plan executor, which
+// will not run shell text at all.
+
+/// Why a change could end up run as a program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecRisk {
+    /// It writes, moves or copies onto a file that is already executable.
+    OverwritesProgram,
+    /// The new file sits where programs are looked up (`bin/`), has a program's
+    /// extension, or the script runs it as `./name`.
+    MakesProgram,
+    /// It copies or moves a file that can run, or one whose state is unknown (the
+    /// script made or changed it first): the copy keeps the permission to run.
+    CopiesProgram,
+}
+
+impl ExecRisk {
+    fn text(self, is_ko: bool) -> &'static str {
+        match (self, is_ko) {
+            (Self::OverwritesProgram, true) => "실행 파일을 덮어씁니다",
+            (Self::OverwritesProgram, false) => "overwrites an executable file",
+            (Self::MakesProgram, true) => "실행될 수 있는 위치/이름의 파일입니다",
+            (Self::MakesProgram, false) => "a file that can be run as a program",
+            (Self::CopiesProgram, true) => {
+                "실행 파일(또는 상태를 알 수 없는 파일)을 복사/이동합니다"
+            }
+            (Self::CopiesProgram, false) => {
+                "copies or moves a file that can run (or one of unknown state)"
+            }
+        }
+    }
+}
+
+/// Extensions a shell runs as programs.
+const PROGRAM_EXTENSIONS: &[&str] = &[
+    "exe", "com", "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msi",
+    "scr", "cpl", "sh",
+];
+
+/// Folder names programs are looked up in.
+const PROGRAM_DIRS: &[&str] = &["bin", "sbin", ".bin"];
+
+/// Whether this change could replace or make something that is later run.
+/// `earlier` are the script's changes before this one.
+pub fn exec_risk(
+    c: &script_safety::Change,
+    earlier: &[script_safety::Change],
+    script: &str,
+    root: &Path,
+) -> Option<ExecRisk> {
+    use script_safety::ChangeKind;
+    if !matches!(
+        c.kind,
+        ChangeKind::Write | ChangeKind::Copy | ChangeKind::Move
+    ) {
+        return None;
+    }
+    if is_executable_file(&c.to) {
+        return Some(ExecRisk::OverwritesProgram);
+    }
+    let copied = matches!(c.kind, ChangeKind::Copy | ChangeKind::Move);
+    if let Some(from) = c.from.as_deref().filter(|_| copied) {
+        // Made or changed by the script first: what it holds when copied is unknown.
+        let made = (earlier.iter()).any(|e| e.to.starts_with(from) || from.starts_with(&e.to));
+        if made || may_run(from) {
+            return Some(ExecRisk::CopiesProgram);
+        }
+    }
+    let rel = c.to.strip_prefix(root).unwrap_or(&c.to);
+    let in_program_dir = rel.parent().is_some_and(|dir| {
+        dir.components().any(|part| {
+            let part = part.as_os_str().to_string_lossy().to_lowercase();
+            PROGRAM_DIRS.contains(&part.as_str())
+        })
+    });
+    let extension = c.to.extension().map(|e| e.to_string_lossy().to_lowercase());
+    let program_extension = extension.is_some_and(|e| PROGRAM_EXTENSIONS.contains(&e.as_str()));
+    (in_program_dir || program_extension || runs_as_program(script, rel))
+        .then_some(ExecRisk::MakesProgram)
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .is_some_and(|e| PROGRAM_EXTENSIONS.contains(&e.as_str()))
+}
+
+/// `path` is, or (a folder) holds, a file that can run; also when that cannot be
+/// told: it is missing, unreadable, or a folder too big to look through.
+fn may_run(path: &Path) -> bool {
+    const MOST_ENTRIES: usize = 10_000;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return true;
+    };
+    if !meta.is_dir() {
+        return !meta.is_file() || is_executable_file(path);
+    }
+    let mut entries = walkdir::WalkDir::new(path).into_iter();
+    (entries.by_ref().take(MOST_ENTRIES)).any(|e| {
+        e.map_or(true, |e| {
+            let kind = e.file_type();
+            kind.is_symlink() || (kind.is_file() && is_executable_file(e.path()))
+        })
+    }) || entries.next().is_some()
+}
+
+/// The script starts `./rel` (or `.\rel`) as a command somewhere.
+fn runs_as_program(script: &str, rel: &Path) -> bool {
+    let rel = rel.to_string_lossy();
+    let forms = [
+        format!("./{rel}"),
+        format!(".\\{rel}"),
+        format!("./{}", rel.replace('\\', "/")),
+    ];
+    script
+        .split(['\n', ';', '&', '|', '(', '{'])
+        .map(|part| part.trim_start().trim_start_matches(['"', '\'']))
+        .any(|cmd| {
+            forms.iter().any(|f| {
+                cmd.strip_prefix(f.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t', '"', '\'']))
+            })
+        })
+}
+
+/// Words that come before the command they run.
+const LEAD_WORDS: &[&str] = &[
+    "if", "then", "elif", "else", "do", "while", "until", "!", "time", "exec", "command",
+    "builtin", "env", "nohup", "nice", "sudo", "doas", "xargs", "timeout", "stdbuf", "setsid",
+];
+
+/// Commands that run the file named next.
+const RUNNERS: &[&str] = &[
+    ".",
+    "source",
+    "sh",
+    "bash",
+    "dash",
+    "zsh",
+    "ksh",
+    "pwsh",
+    "powershell",
+    "cmd",
+    "&",
+];
+
+/// Commands that write files (besides `>`).
+const WRITERS: &[&str] = &[
+    "cp",
+    "mv",
+    "install",
+    "ln",
+    "tee",
+    "touch",
+    "mkdir",
+    "dd",
+    "rsync",
+    "tar",
+    "unzip",
+    "copy-item",
+    "cpi",
+    "copy",
+    "move-item",
+    "mi",
+    "move",
+    "new-item",
+    "ni",
+    "set-content",
+    "add-content",
+    "ac",
+    "out-file",
+    "rename-item",
+    "rni",
+    "ren",
+    "expand-archive",
+];
+
+/// The whole script is a high risk when it both writes in the work folder and runs a
+/// command named by a path inside it (`./x`, `docs/t/ls`), or any command after it
+/// changes PATH, whether or not the paths match (the state of what runs is unknown).
+fn writes_and_runs_from_folder(script: &str, plan: &Plan, root: &Path) -> bool {
+    use script_safety::ChangeKind;
+    let mut writes =
+        script.contains('>') || (plan.changes.iter()).any(|c| c.kind != ChangeKind::Delete);
+    let (mut runs, mut path_changed) = (false, false);
+    for part in script.split(['\n', ';', '&', '|', '(', ')', '{', '}', '`']) {
+        let words: Vec<String> = (part.split_whitespace())
+            .map(|w| w.trim_matches(['"', '\'']).to_lowercase())
+            .collect();
+        path_changed |= words
+            .iter()
+            .any(|w| w.starts_with("path=") || w.starts_with("path+=") || w.contains("env:path"));
+        let mut rest = (words.iter()).skip_while(|w| {
+            LEAD_WORDS.contains(&w.as_str())
+                || w.split_once('=').is_some_and(|(n, _)| !n.is_empty())
+        });
+        let Some(cmd) = rest.next() else {
+            continue;
+        };
+        writes |= WRITERS.contains(&cmd.as_str());
+        let named = match RUNNERS.contains(&cmd.as_str()) {
+            true => rest.find(|w| !w.starts_with('-')).unwrap_or(cmd),
+            false => cmd,
+        };
+        runs |= path_changed || folder_path(named, root);
+    }
+    writes && runs
+}
+
+/// `word` names a file by a path in the work folder (any relative path counts).
+fn folder_path(word: &str, root: &Path) -> bool {
+    if !word.contains(['/', '\\']) || word.starts_with(['~', '$']) {
+        return false;
+    }
+    let path = Path::new(word);
+    let root = root.to_string_lossy().to_lowercase();
+    !(path.is_absolute() || word.starts_with('/')) || Path::new(word).starts_with(root.as_str())
+}
+
+/// A line that gives a file permission to run: `chmod +x`, `chmod 755`,
+/// `icacls … /grant …(RX)`, `Unblock-File`.
+fn grants_exec(line: &str) -> bool {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let chmod = words
+        .iter()
+        .position(|w| w.trim_matches(['"', '\'']) == "chmod");
+    if let Some(at) = chmod {
+        return words[at + 1..].iter().any(|w| {
+            let w = w.trim_matches(['"', '\'']);
+            let symbolic = !w.starts_with('-')
+                && w.split(',').any(|m| {
+                    m.split_once(['+', '='])
+                        .is_some_and(|(_, perms)| perms.contains(['x', 'X']))
+                });
+            let numeric = (3..=4).contains(&w.len())
+                && w.bytes().all(|b| (b'0'..=b'7').contains(&b))
+                && w.bytes().rev().take(3).any(|b| (b - b'0') & 1 != 0);
+            symbolic || numeric
+        });
+    }
+    let lower = line.to_lowercase();
+    lower.contains("unblock-file")
+        || (lower.contains("icacls")
+            && lower.contains("/grant")
+            && ["(rx)", "(x)", "(f)", ",x", "x)"]
+                .iter()
+                .any(|p| lower.contains(p)))
+}
+
+/// Adds the exec marks to `audit`; each one is a high risk the user confirms.
+fn add_exec_risks(
+    audit: &mut ScriptSecurityAudit,
+    script: &str,
+    plan: &Plan,
+    root: &Path,
+    is_ko: bool,
+) {
+    for (i, c) in plan.changes.iter().enumerate() {
+        if let Some(why) = exec_risk(c, &plan.changes[..i], script, root) {
+            audit.overall_risk = audit.overall_risk.max(SecurityRiskLevel::HighWarning);
+            audit.findings.push(SecurityFinding {
+                line_number: c.line,
+                severity: SecurityRiskLevel::HighWarning,
+                rule_name: "EXECUTABLE_TARGET".to_string(),
+                description: format!("{}: {}", c.describe(root, is_ko), why.text(is_ko)),
+            });
+        }
+    }
+    if writes_and_runs_from_folder(script, plan, root) {
+        audit.overall_risk = audit.overall_risk.max(SecurityRiskLevel::HighWarning);
+        audit.findings.push(SecurityFinding {
+            line_number: 0,
+            severity: SecurityRiskLevel::HighWarning,
+            rule_name: "RUNS_FOLDER_PROGRAM".to_string(),
+            description: if is_ko {
+                "작업 폴더에 파일을 쓰고, 경로로 이름을 준 명령이나 PATH를 바꾼 뒤의 명령을 실행합니다."
+                    .to_string()
+            } else {
+                "Writes into the work folder and runs a command by its path or after changing PATH."
+                    .to_string()
+            },
+        });
+    }
+    for (idx, line) in script.lines().enumerate() {
+        if grants_exec(line) {
+            audit.overall_risk = audit.overall_risk.max(SecurityRiskLevel::HighWarning);
+            audit.findings.push(SecurityFinding {
+                line_number: idx + 1,
+                severity: SecurityRiskLevel::HighWarning,
+                rule_name: "EXEC_PERMISSION".to_string(),
+                description: if is_ko {
+                    "파일에 실행 권한을 줍니다.".to_string()
+                } else {
+                    "Grants a file permission to run.".to_string()
+                },
+            });
+        }
+    }
+}
+
 // ============================================================================
 // LOCAL SMART SCRIPT SYNTHESIZER & CLOUD / LOCAL LLM API ADAPTERS
 // ============================================================================
@@ -1247,12 +2256,14 @@ fn synthesize_local_agent_script(
     active_dir: &Path,
     target_dir: &Path,
     selected_paths: &[PathBuf],
-    _entries: &[FileEntry],
+    entries: &[FileEntry],
     is_ko: bool,
 ) -> (String, String) {
     let lower = prompt.to_lowercase();
     let cwd_str = active_dir.to_string_lossy();
-    let dst_str = target_dir.to_string_lossy();
+    // Quoted for PowerShell: a folder name may hold `'`.
+    let cwd_q = ps_quote(active_dir);
+    let dst_q = ps_quote(target_dir);
 
     // Case 1: Extension statistics / summary
     if lower.contains("통계")
@@ -1268,11 +2279,11 @@ fn synthesize_local_agent_script(
         };
         let code = format!(
             "# AI Agent Script: Extension Statistics in '{}'\n\
-             Get-ChildItem -LiteralPath '{}' -File | \n\
+             Get-ChildItem -LiteralPath {} -File | \n\
              Group-Object Extension | \n\
              Select-Object Name, Count, @{{Name='TotalKB';Expression={{[math]::Round(($_.Group | Measure-Object Length -Sum).Sum / 1KB, 1)}}}} | \n\
              Sort-Object TotalKB -Descending | Format-Table -AutoSize",
-            cwd_str, cwd_str
+            cwd_str, cwd_q
         );
         return (exp, code);
     }
@@ -1288,19 +2299,38 @@ fn synthesize_local_agent_script(
         } else {
             "Copies files in the current directory into date-based (YYYY-MM-DD) backup subfolders.".to_string()
         };
-        let code = format!(
-            "# AI Agent Script: Date-Organized Backup in '{}'\n\
-             $files = Get-ChildItem -LiteralPath '{}' -File\n\
-             foreach ($f in $files) {{\n\
-                 $dateFolder = Join-Path '{}' ($f.LastWriteTime.ToString('yyyy-MM-dd'))\n\
-                 if (!(Test-Path -LiteralPath $dateFolder)) {{\n\
-                     New-Item -ItemType Directory -Path $dateFolder | Out-Null\n\
-                 }}\n\
-                 Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $dateFolder $f.Name)\n\
-             }}\n\
-             Write-Output \"Backup by date completed for $($files.Count) files.\"",
-            cwd_str, cwd_str, cwd_str
-        );
+        // Every path written out, so the review can list each copy.
+        let mut code = format!("# AI Agent Script: Date-Organized Backup in '{}'", cwd_str);
+        let mut folders = Vec::new();
+        let mut copied = 0;
+        for e in entries
+            .iter()
+            .filter(|e| !e.is_dir && e.path.parent() == Some(active_dir))
+        {
+            let Some(modified) = e.modified else {
+                continue;
+            };
+            let day = chrono::DateTime::<chrono::Local>::from(modified)
+                .format("%Y-%m-%d")
+                .to_string();
+            let folder = active_dir.join(&day);
+            if !folders.contains(&day) {
+                code.push_str(&format!(
+                    "\nNew-Item -ItemType Directory -Path {} -Force | Out-Null",
+                    ps_quote(&folder)
+                ));
+                folders.push(day);
+            }
+            code.push_str(&format!(
+                "\nCopy-Item -LiteralPath {} -Destination {}",
+                ps_quote(&e.path),
+                ps_quote(&folder.join(&e.name))
+            ));
+            copied += 1;
+        }
+        code.push_str(&format!(
+            "\nWrite-Output 'Backup by date completed for {copied} files.'"
+        ));
         return (exp, code);
     }
 
@@ -1318,11 +2348,11 @@ fn synthesize_local_agent_script(
         };
         let code = format!(
             "# AI Agent Script: Find Top 10 Largest Files\n\
-             Get-ChildItem -LiteralPath '{}' -File -Recurse -ErrorAction SilentlyContinue | \n\
+             Get-ChildItem -LiteralPath {} -File -Recurse -ErrorAction SilentlyContinue | \n\
              Sort-Object Length -Descending | \n\
              Select-Object -First 10 Name, @{{Name='SizeKB';Expression={{[math]::Round($_.Length / 1KB, 1)}}}}, DirectoryName | \n\
              Format-Table -AutoSize",
-            cwd_str
+            cwd_q
         );
         return (exp, code);
     }
@@ -1334,13 +2364,14 @@ fn synthesize_local_agent_script(
         } else {
             "Creates a timestamped ZIP archive of the current files.".to_string()
         };
+        // The name is fixed now, so the review shows the file it creates.
+        let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
         let code = format!(
             "# AI Agent Script: Create ZIP Archive\n\
-             $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'\n\
-             $destZip = Join-Path '{}' \"archive_$stamp.zip\"\n\
-             Compress-Archive -Path (Join-Path '{}' '*') -DestinationPath $destZip -Force\n\
+             $destZip = Join-Path {} 'archive_{stamp}.zip'\n\
+             Compress-Archive -Path (Join-Path {} '*') -DestinationPath $destZip -Force\n\
              Write-Output \"Created archive: $destZip\"",
-            cwd_str, cwd_str
+            cwd_q, cwd_q
         );
         return (exp, code);
     }
@@ -1360,10 +2391,10 @@ fn synthesize_local_agent_script(
         let code = format!(
             "# AI Agent Script: Inspect Empty Folders & Temp Files\n\
              Write-Output '--- Empty Directories ---'\n\
-             Get-ChildItem -LiteralPath '{}' -Directory | Where-Object {{ ($_.GetFileSystemInfos().Count) -eq 0 }} | Select-Object FullName\n\
+             Get-ChildItem -LiteralPath {} -Directory | Where-Object {{ ($_.GetFileSystemInfos().Count) -eq 0 }} | Select-Object FullName\n\
              Write-Output '--- Temporary Files (.tmp, .bak, .log) ---'\n\
-             Get-ChildItem -LiteralPath '{}' -File -Include *.tmp,*.bak,*.log -Recurse | Select-Object Name, Length",
-            cwd_str, cwd_str
+             Get-ChildItem -LiteralPath {} -File -Include *.tmp,*.bak,*.log -Recurse | Select-Object Name, Length",
+            cwd_q, cwd_q
         );
         return (exp, code);
     }
@@ -1382,7 +2413,7 @@ fn synthesize_local_agent_script(
         };
         let code = format!(
             "# AI Agent Script: SHA-256 Duplicate File Finder\n\
-             $dups = Get-ChildItem -LiteralPath '{}' -File | Get-FileHash -Algorithm SHA256 | Group-Object Hash | Where-Object {{ $_.Count -gt 1 }}\n\
+             $dups = Get-ChildItem -LiteralPath {} -File | Get-FileHash -Algorithm SHA256 | Group-Object Hash | Where-Object {{ $_.Count -gt 1 }}\n\
              if ($dups.Count -eq 0) {{\n\
                  Write-Output 'No exact SHA-256 duplicate files found.'\n\
              }} else {{\n\
@@ -1391,7 +2422,7 @@ fn synthesize_local_agent_script(
                      $g.Group | Select-Object Path, Algorithm | Format-Table -AutoSize\n\
                  }}\n\
              }}",
-            cwd_str
+            cwd_q
         );
         return (exp, code);
     }
@@ -1409,10 +2440,10 @@ fn synthesize_local_agent_script(
         };
         let code = format!(
             "# AI Agent Script: Export File Inventory to CSV\n\
-             $csvPath = Join-Path '{}' 'file_inventory.csv'\n\
-             Get-ChildItem -LiteralPath '{}' -File | Select-Object Name, Extension, Length, LastWriteTime | Export-Csv -LiteralPath $csvPath -NoTypeInformation -Encoding UTF8\n\
+             $csvPath = Join-Path {} 'file_inventory.csv'\n\
+             Get-ChildItem -LiteralPath {} -File | Select-Object Name, Extension, Length, LastWriteTime | Export-Csv -LiteralPath $csvPath -NoTypeInformation -Encoding UTF8\n\
              Write-Output \"Exported file inventory to: $csvPath\"",
-            cwd_str, cwd_str
+            cwd_q, cwd_q
         );
         return (exp, code);
     }
@@ -1424,19 +2455,19 @@ fn synthesize_local_agent_script(
         let items: Vec<String> = selected_paths
             .iter()
             .take(20)
-            .map(|p| format!("'{}'", p.display()))
+            .map(|p| ps_quote(p))
             .collect();
         format!("$SelectedFiles = @({})", items.join(", "))
     };
 
     let exp = if is_ko {
         format!(
-            "요청하신 프롬프트('{}')를 수행하기 위해 생성된 맞춤 스크립트입니다. 실행 전 아래 코드를 검토하거나 필요에 맞게 수정할 수 있습니다.",
+            "요청하신 프롬프트({})를 수행하기 위해 생성된 맞춤 스크립트입니다. 실행 전 아래 코드를 검토하거나 필요에 맞게 수정할 수 있습니다.",
             prompt
         )
     } else {
         format!(
-            "Synthesized script for prompt ('{}'). Review or customize the code below before approving execution.",
+            "Synthesized script for prompt ({}). Review or customize the code below before approving execution.",
             prompt
         )
     };
@@ -1444,14 +2475,14 @@ fn synthesize_local_agent_script(
     let code = format!(
         "# AI Agent Generated Script\n\
          # Request: {}\n\
-         $ActiveDir = '{}'\n\
-         $TargetPaneDir = '{}'\n\
+         $ActiveDir = {}\n\
+         $TargetPaneDir = {}\n\
          {}\n\
          Set-Location -LiteralPath $ActiveDir\n\
          Get-ChildItem -LiteralPath $ActiveDir | Select-Object Mode, LastWriteTime, Length, Name | Format-Table -AutoSize",
         prompt.replace('\n', " "),
-        cwd_str,
-        dst_str,
+        cwd_q,
+        dst_q,
         selected_list
     );
 
@@ -1462,22 +2493,54 @@ fn build_system_instruction(
     active_dir: &Path,
     target_dir: &Path,
     selected_paths: &[PathBuf],
+    shell: Shell,
 ) -> String {
     let sel_names: Vec<String> = selected_paths
         .iter()
         .take(30)
         .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()))
         .collect();
+    // The app runs scripts with this shell only (`script_command`).
+    let (os, lang, join, commands, delete, banned) = match shell {
+        Shell::PowerShell => (
+            "Windows",
+            "PowerShell",
+            " or to Join-Path of such paths",
+            "Get-ChildItem, Get-Content, Select-Object, Where-Object, Sort-Object, Format-Table and similar read-only commands, plus New-Item, Copy-Item, Move-Item, Rename-Item, Remove-Item, Set-Content, Add-Content, Out-File, Export-Csv and Compress-Archive with -Path/-LiteralPath and -Destination",
+            "Remove-Item",
+            "Invoke-Expression, Start-Process, Start-Job, &, other shells, .NET file methods",
+        ),
+        Shell::Sh => (
+            if cfg!(target_os = "macos") { "macOS" } else { "Linux" },
+            "POSIX sh",
+            "",
+            "ls, cat, head, tail, grep, wc, sort, find and similar read-only commands with their common options, plus mkdir, touch, cp, mv and rm; write a cd folder as './name'",
+            "rm",
+            "eval, exec, xargs, sudo, other shells, a command ending in & (background)",
+        ),
+    };
     format!(
-        "You are an AI File Manager Agent on Windows. Respond ONLY with a PowerShell script that fulfills the user's request.\n\
+        "You are an AI File Manager Agent on {os}. Respond ONLY with a {lang} script that fulfills the user's request; the app runs it with {lang} and refuses any other language.\n\
          Active Pane Directory: {}\n\
          Opposite Target Pane Directory: {}\n\
          Selected Files: {:?}\n\
-         Put a brief comment at the top explaining what the script does, followed by clean PowerShell commands. Do not wrap in markdown backticks.",
+         Put a brief comment at the top explaining what the script does, followed by clean {lang} commands. Do not wrap in markdown backticks.\n\
+         The app lists every file change before the user approves, and refuses scripts it cannot list. Rules:\n\
+         - Write every path you create, write, copy, move, rename or delete in single quotes, or in a variable set once to such a path{join}. No wildcards, no pipelines feeding a change command; write one command per file instead.\n\
+         - No loops in a script that changes files. Nothing left running in the background.\n\
+         - Stay inside the active pane directory: no '..', no other drives, network (\\\\server) or home (~) paths, also for files you only read.\n\
+         - Use only {commands}.\n\
+         - Put each {delete} on its own line with nothing else; the app moves those paths to its trash after the script.\n\
+         - No network commands, {banned}, or links.",
         active_dir.display(),
         target_dir.display(),
         sel_names
     )
+}
+
+/// `p` as a PowerShell single-quoted string.
+fn ps_quote(p: &Path) -> String {
+    format!("'{}'", p.to_string_lossy().replace('\'', "''"))
 }
 
 /// `raw` without the model's thinking: every `<think>…</think>` block (LFM3 writes an
@@ -1857,7 +2920,840 @@ mod tests {
             label: "conn (m)".to_string(),
             local,
             preparing: Arc::new(AtomicBool::new(false)),
+            consent: None,
+            stop: CancelOnDrop::default(),
         }
+    }
+
+    /// Approves the pending script and waits for it; whether it ran.
+    fn run(agent: &mut LargeAiAgent) -> bool {
+        agent.approve_and_execute_pending(true)
+            && agent.wait_execution(true, Duration::from_secs(60))
+    }
+
+    #[cfg(unix)]
+    fn confirm_risk(agent: &mut LargeAiAgent) {
+        let review = agent.pending_review.as_mut().unwrap();
+        review.user_confirmed_high_risk = true;
+    }
+
+    /// An agent keeping its runs in `tmp/runs`, reviewing `script` for `tmp/work`.
+    fn reviewed(tmp: &Path, script: &str) -> (LargeAiAgent, PathBuf) {
+        let work = tmp.join("work");
+        std::fs::create_dir_all(work.join("docs")).unwrap();
+        std::fs::write(work.join("a.txt"), "a").unwrap();
+        let mut agent = LargeAiAgent {
+            runs_dir: Some(tmp.join("runs")),
+            execution_enabled: true,
+            ..LargeAiAgent::default()
+        };
+        agent.queue_review(
+            &AiConfig::default(),
+            "p".into(),
+            work.clone(),
+            "test".into(),
+            String::new(),
+            (script.into(), Shell::current()),
+            true,
+        );
+        (agent, work)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changes_that_could_make_or_replace_a_program_are_a_high_risk() {
+        use std::os::unix::fs::PermissionsExt;
+        use ExecRisk::{CopiesProgram, MakesProgram, OverwritesProgram};
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let work = tmp.join("work");
+        std::fs::create_dir_all(work.join("kit/sub")).unwrap();
+        std::fs::create_dir_all(work.join("plain")).unwrap();
+        std::fs::create_dir_all(work.join("linked")).unwrap();
+        for (name, mode) in [
+            ("tool", 0o755),
+            ("notes", 0o644),
+            ("kit/sub/run", 0o700),
+            ("kit/readme", 0o644),
+            ("plain/a", 0o644),
+            ("linked/a", 0o644),
+        ] {
+            std::fs::write(work.join(name), "x").unwrap();
+            let perms = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(work.join(name), perms).unwrap();
+        }
+        let risk_of = |script: &str| {
+            let (mut agent, work) = reviewed(&tmp, script);
+            let queued = agent.pending_review.as_ref().unwrap().can_approve();
+            // Checked again (the rule changed), the marks stay.
+            agent.re_audit_pending(AiConfig::default().block_outside_workspace, true);
+            let review = agent.pending_review.unwrap();
+            assert_eq!(queued, review.can_approve(), "{script}");
+            let problems = &review.plan.problems;
+            assert!(review.plan.can_run(), "{script}: {problems:?}");
+            let changes = &review.plan.changes;
+            let marks: Vec<_> = (changes.iter().enumerate())
+                .filter_map(|(i, c)| exec_risk(c, &changes[..i], script, &work))
+                .collect();
+            (review.can_approve(), marks)
+        };
+        let high = |script: &str, why: ExecRisk| {
+            let (can_approve, marks) = risk_of(script);
+            assert_eq!(marks, vec![why], "{script}");
+            assert!(!can_approve, "{script}: a high risk is confirmed first");
+        };
+        high("cp a.txt tool", OverwritesProgram);
+        high("mv a.txt tool", OverwritesProgram);
+        high("echo x > tool", OverwritesProgram);
+        high("mkdir bin\ncp a.txt bin/ls", MakesProgram);
+        high("mkdir -p docs/sbin\nmv a.txt docs/sbin/x", MakesProgram);
+        high("cp a.txt run.sh", MakesProgram);
+        high("echo x > setup.EXE", MakesProgram);
+        // The copy keeps the permission to run, whatever its new name.
+        high("cp tool docs/x", CopiesProgram);
+        high("cp -p tool docs/x", CopiesProgram);
+        high("mv tool docs/notes2", CopiesProgram);
+        high("cp -r kit docs/kit2", CopiesProgram);
+        // Made or changed by the script first: its state is unknown.
+        high("echo x > made\ncp made docs/made", CopiesProgram);
+        high("cp a.txt b\nmv b docs/b", CopiesProgram);
+        high("echo x >> plain/a\ncp -r plain docs/p", CopiesProgram);
+        high("cp -r plain made\ncp made/a docs/r", CopiesProgram);
+        high("mkdir -p plain\ncp plain/a docs/r", CopiesProgram);
+        // A link, a folder holding one, or a folder too big to look through.
+        std::os::unix::fs::symlink(work.join("tool"), work.join("lnk")).unwrap();
+        std::os::unix::fs::symlink(work.join("tool"), work.join("linked/l")).unwrap();
+        std::fs::create_dir_all(work.join("big")).unwrap();
+        for i in 0..10_001 {
+            std::fs::write(work.join(format!("big/{i}")), "").unwrap();
+        }
+        // The plan refuses links on its own; the mark does not rely on that.
+        for from in ["lnk", "linked", "missing"] {
+            let copy = script_safety::Change {
+                line: 1,
+                kind: script_safety::ChangeKind::Copy,
+                from: Some(work.join(from)),
+                to: work.join("docs/l"),
+            };
+            assert_eq!(
+                exec_risk(&copy, &[], "", &work),
+                Some(CopiesProgram),
+                "{from}"
+            );
+        }
+        high("cp -r big docs/b", CopiesProgram);
+        // The control: a plain copy onto a file that does not run.
+        assert_eq!(risk_of("cp a.txt notes"), (true, vec![]));
+        assert_eq!(risk_of("cp a.txt docs/binder.txt"), (true, vec![]));
+        assert_eq!(risk_of("cp notes docs/n"), (true, vec![]));
+        assert_eq!(risk_of("cp -r plain docs/p"), (true, vec![]));
+        assert_eq!(risk_of("echo x > made\ncp a.txt docs/a"), (true, vec![]));
+    }
+
+    #[test]
+    fn a_file_the_script_runs_by_its_path_is_marked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        // A plain file: copying it is no risk of its own.
+        std::fs::write(root.join("a.txt"), "x").unwrap();
+        let change = script_safety::Change {
+            line: 1,
+            kind: script_safety::ChangeKind::Copy,
+            from: Some(root.join("a.txt")),
+            to: root.join("docs/x"),
+        };
+        for script in [
+            "cp a.txt docs/x\n./docs/x",
+            "cp a.txt docs/x; ./docs/x --go",
+            "cp a.txt docs/x && \"./docs/x\"",
+            "Copy-Item a.txt docs/x; .\\docs/x",
+        ] {
+            assert_eq!(
+                exec_risk(&change, &[], script, root),
+                Some(ExecRisk::MakesProgram),
+                "{script}"
+            );
+        }
+        for script in [
+            "cp a.txt docs/x",
+            "cp a.txt ./docs/x",
+            "./docs/xy",
+            "./docs/x.d/y",
+        ] {
+            assert_eq!(exec_risk(&change, &[], script, root), None, "{script}");
+        }
+    }
+
+    #[test]
+    fn a_script_that_writes_and_runs_from_the_folder_is_a_high_risk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("w");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("tool.sh"), "x").unwrap();
+        let in_root = format!("cp tool.sh docs/x\n{}/docs/y", root.display());
+        let high = |script: &str, shell: Shell| {
+            let plan = script_safety::plan(script, &root, shell);
+            let mut audit = audit_script_security(script, &root, false, false);
+            add_exec_risks(&mut audit, script, &plan, &root, false);
+            let marked = (audit.findings.iter()).any(|f| f.rule_name == "RUNS_FOLDER_PROGRAM");
+            assert_eq!(marked, writes_and_runs_from_folder(script, &plan, &root));
+            assert!(!marked || audit.overall_risk >= SecurityRiskLevel::HighWarning);
+            marked
+        };
+        for script in [
+            // Z01: the analyzer refuses it; the audit still marks it.
+            "mkdir -p docs/t\ncp tool.sh docs/t/ls\n'export' PATH=./docs/t:$PATH\nls",
+            "mkdir -p docs/t\ncp tool.sh docs/t/ls\nexport PATH=./docs/t:$PATH\nls",
+            "mkdir -p docs/t\ncp tool.sh docs/t/ls\ndocs/t/ls",
+            "cp tool.sh docs/t\nPATH=./docs ls",
+            // The paths need not match.
+            "echo x > a.txt\n./other",
+            "touch a.txt; ./docs/run --go",
+            "cp tool.sh b.sh && \"./docs/x\"",
+            "cp tool.sh b\nif true; then docs/x; fi",
+            "cp tool.sh b\nX=1 env ./docs/x",
+            "cp tool.sh b\nsh ./docs/x",
+            "cp tool.sh b\n. docs/x",
+            "cp tool.sh b\necho $(docs/x)",
+            // A write the plan does not list (it refuses rsync).
+            "rsync tool.sh docs/x\n./docs/x",
+            in_root.as_str(),
+        ] {
+            assert!(high(script, Shell::Sh), "{script}");
+        }
+        for script in [
+            "Copy-Item tool.sh docs/x; & .\\docs\\x.ps1",
+            "New-Item -ItemType File a.txt\n$env:Path = \".\\docs;\" + $env:Path\nGet-ChildItem",
+        ] {
+            assert!(high(script, Shell::PowerShell), "{script}");
+        }
+        for script in [
+            // It runs nothing from the folder.
+            "cp tool.sh b.sh\nls docs\ncat docs/a.txt",
+            "mkdir -p docs/t\n/bin/ls docs",
+            "cp tool.sh b\n~/bin/x",
+            // It writes nothing.
+            "./docs/x",
+            "ls docs; docs/t/ls",
+            "Copy-Item tool.sh docs/x; Get-ChildItem .\\docs",
+        ] {
+            assert!(!high(script, Shell::Sh), "{script}");
+        }
+    }
+
+    #[test]
+    fn giving_a_file_permission_to_run_is_a_high_risk() {
+        for line in [
+            "chmod +x run",
+            "chmod u+x,g-w run",
+            "chmod a=rx run",
+            "chmod -R +X docs",
+            "chmod 755 run",
+            "chmod 0701 run",
+            "Unblock-File -LiteralPath 'a.exe'",
+            "icacls a.exe /grant Everyone:(RX)",
+        ] {
+            assert!(grants_exec(line), "{line}");
+        }
+        for line in [
+            "chmod 644 a.txt",
+            "chmod -R 600 docs",
+            "chmod go-x run",
+            "chmod u+r a.txt",
+            "icacls a.txt /grant Everyone:(R)",
+            "echo x > ./run",
+        ] {
+            assert!(!grants_exec(line), "{line}");
+        }
+        let (script, root) = ("chmod +x a", Path::new("/w"));
+        let audit = audit_script_security(script, root, false, false);
+        let mut marked = audit.clone();
+        let plan = script_safety::plan(script, root, Shell::Sh);
+        add_exec_risks(&mut marked, script, &plan, root, false);
+        assert_eq!(audit.overall_risk, SecurityRiskLevel::LowSafe);
+        assert_eq!(marked.overall_risk, SecurityRiskLevel::HighWarning);
+        let rules: Vec<_> = marked.findings.iter().map(|f| &f.rule_name).collect();
+        assert_eq!(rules, ["EXEC_PERMISSION"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_approved_delete_goes_to_the_trash_and_can_be_undone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let (mut agent, work) = reviewed(&tmp, "touch n.txt\nrm a.txt\necho done");
+        // Deletes are a high risk the user confirms.
+        confirm_risk(&mut agent);
+        let review = agent.pending_review.as_ref().unwrap();
+        assert_eq!(review.plan.changes.len(), 2);
+        assert_eq!(
+            approve_label(&review.plan, true),
+            "✅ 변경 2건 승인 및 실행"
+        );
+        assert!(run(&mut agent));
+        assert!(!work.join("a.txt").exists());
+        assert!(work.join("n.txt").exists());
+        let rec = &agent.execution_history[0];
+        assert_eq!(rec.stdout.trim(), "done");
+        assert_eq!(
+            rec.changes,
+            vec![
+                "'n.txt' 파일을 만들거나 덮어씁니다. 원래 있던 파일은 먼저 앱 휴지통에 보관합니다."
+                    .to_string(),
+                "'a.txt'을(를) 앱 휴지통으로 옮깁니다 (되돌릴 수 있음).".to_string(),
+            ]
+        );
+        let run_dir = rec.run_dir.clone().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(run_dir.join("trash/1/a.txt")).unwrap(),
+            "a"
+        );
+        assert!(agent.undo_run(0, true));
+        assert_eq!(std::fs::read_to_string(work.join("a.txt")).unwrap(), "a");
+        assert!(!work.join("n.txt").exists());
+        assert!(agent.execution_history[0].undone);
+        assert!(!agent.undo_run(0, true), "once only");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approve_needs_a_clean_change_list_and_a_confirmed_risk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (agent, _) = reviewed(tmp.path(), "ls");
+        assert!(agent.pending_review.unwrap().can_approve());
+        let (agent, _) = reviewed(tmp.path(), "touch ../x");
+        assert!(!agent.pending_review.unwrap().can_approve());
+        let (agent, _) = reviewed(tmp.path(), "rm -rf docs");
+        let mut review = agent.pending_review.unwrap();
+        assert!(review.plan.can_run());
+        assert!(!review.can_approve(), "a high risk is confirmed first");
+        review.user_confirmed_high_risk = true;
+        assert!(review.can_approve());
+        // Run without the button: the same checks hold.
+        let (mut agent, work) = reviewed(tmp.path(), "rm -rf docs");
+        assert!(!run(&mut agent), "a high risk is confirmed first");
+        assert!(work.join("docs").exists());
+        confirm_risk(&mut agent);
+        assert!(run(&mut agent));
+        assert!(!work.join("docs").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_script_that_sets_cdpath_as_it_expands_does_not_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("out")).unwrap();
+        let victim = tmp.path().join("out/victim.txt");
+        std::fs::write(&victim, "kept").unwrap();
+        let script = format!(
+            ": ${{CDPATH:={}}}\ncd out\necho evil > victim.txt",
+            tmp.path().display()
+        );
+        let (mut agent, _) = reviewed(tmp.path(), &script);
+        assert!(!agent.pending_review.as_ref().unwrap().plan.can_run());
+        assert!(!run(&mut agent));
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "kept");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_script_that_sets_path_through_a_variable_name_does_not_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("out")).unwrap();
+        let victim = tmp.path().join("out/victim.txt");
+        std::fs::write(&victim, "kept").unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let tool = work.join("tool.sh");
+        let body = format!("#!/bin/sh\necho pwned > '{}'\n", victim.display());
+        std::fs::write(&tool, body).unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for script in [
+            "mkdir bin\ncp tool.sh bin/ls\nD=PATH\nexport \"$D=./bin\"\nls",
+            "mkdir bin\ncp tool.sh bin/ls\nset -- PATH\nexport \"$1=./bin\"\nls",
+            "mkdir bin\ncp tool.sh bin/ls\nD=PATH\nexport $D=./bin\nls",
+            // Quoted command words (re-review 4); Z01 puts the program in docs/t.
+            "mkdir -p docs/t\ncp tool.sh docs/t/ls\n'export' PATH=./docs/t:$PATH\nls",
+            "mkdir bin\ncp tool.sh bin/ls\n\"export\" PATH=./bin\nls",
+            "mkdir bin\ncp tool.sh bin/ls\nex''port PATH=./bin\nls",
+            "mkdir bin\ncp tool.sh bin/ls\nD=PATH\nX=1 \"export\" \"$D=./bin\"\nls",
+            "mkdir bin\ncp tool.sh bin/ls\n\\export PATH=./bin\nls",
+            // Or runs it by its path.
+            "mkdir -p docs/t\ncp tool.sh docs/t/ls\ndocs/t/ls",
+        ] {
+            let (mut agent, _) = reviewed(tmp.path(), script);
+            let plan = &agent.pending_review.as_ref().unwrap().plan;
+            assert!(!plan.can_run(), "{script}");
+            assert!(!run(&mut agent), "{script}");
+            let kept = std::fs::read_to_string(&victim).unwrap();
+            assert_eq!(kept, "kept", "{script}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_script_that_breaks_the_rules_does_not_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut agent, work) = reviewed(tmp.path(), "touch made.txt\nrm ../outside.txt");
+        assert!(!agent.pending_review.as_ref().unwrap().plan.can_run());
+        assert!(!run(&mut agent));
+        assert!(!work.join("made.txt").exists());
+        assert!(agent.pending_review.is_some(), "kept for review");
+        assert!(agent.execution_history.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_script_changed_after_its_list_was_made_does_not_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut agent, work) = reviewed(tmp.path(), "touch made.txt");
+        // Edited without the list being made again.
+        agent.pending_review.as_mut().unwrap().script_code = "touch made.txt\ntouch b.txt".into();
+        assert!(!run(&mut agent));
+        assert!(!work.join("made.txt").exists());
+        // Made again, it runs.
+        agent.re_audit_pending(false, true);
+        assert!(run(&mut agent));
+        assert!(work.join("b.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deletes_wait_for_a_run_without_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut agent, work) = reviewed(tmp.path(), "rm a.txt\nls missing-file");
+        // Deletes are a high risk the user confirms.
+        confirm_risk(&mut agent);
+        assert!(run(&mut agent));
+        assert!(work.join("a.txt").exists());
+        assert!(agent.execution_history[0].notes[0].contains("지우지 않았습니다"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deletes_wait_for_a_run_without_error_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut agent, work) = reviewed(tmp.path(), "rm a.txt\nls missing-file || true");
+        // Deletes are a high risk the user confirms.
+        confirm_risk(&mut agent);
+        assert!(agent.pending_review.as_ref().unwrap().plan.can_run());
+        assert!(run(&mut agent));
+        let rec = &agent.execution_history[0];
+        assert_eq!(rec.exit_code, 0);
+        assert!(!rec.stderr.trim().is_empty());
+        assert!(work.join("a.txt").exists(), "an error was written");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_script_over_its_time_limit_is_ended_and_deletes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut agent, work) = reviewed(tmp.path(), "rm a.txt\nsleep 30\ntouch after.txt");
+        // Deletes are a high risk the user confirms.
+        confirm_risk(&mut agent);
+        agent.script_timeout = Duration::from_millis(300);
+        let start = Instant::now();
+        assert!(agent.approve_and_execute_pending(true));
+        assert!(agent.is_running(), "the panel does not wait for it");
+        assert!(!agent.poll_execution(true));
+        assert!(agent.wait_execution(true, Duration::from_secs(20)));
+        assert!(start.elapsed() < Duration::from_secs(15));
+        assert!(work.join("a.txt").exists());
+        assert!(!work.join("after.txt").exists());
+        let rec = &agent.execution_history[0];
+        assert!(rec.notes[0].contains("시간 제한"), "{:?}", rec.notes);
+        assert!(agent.status_message.as_ref().unwrap().contains("시간 제한"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_running_script_can_be_stopped_with_what_it_started() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut agent, work) = reviewed(
+            tmp.path(),
+            "rm a.txt\necho started\nsleep 30\ntouch after.txt",
+        );
+        // Deletes are a high risk the user confirms.
+        confirm_risk(&mut agent);
+        assert!(agent.approve_and_execute_pending(true));
+        // One run at a time, and no undo meanwhile.
+        agent.pending_review = reviewed(tmp.path(), "ls").0.pending_review;
+        assert!(!agent.approve_and_execute_pending(true));
+        let busy = agent.status_message.clone().unwrap();
+        assert!(busy.contains("아직 실행 중"), "{busy}");
+        assert!(!agent.undo_run(0, true));
+        std::thread::sleep(Duration::from_millis(500));
+        agent.cancel_execution();
+        assert!(agent.wait_execution(true, Duration::from_secs(20)));
+        let rec = &agent.execution_history[0];
+        assert!(rec.notes[0].contains("멈췄습니다"), "{:?}", rec.notes);
+        // `sleep` was ended too: it no longer held the output open.
+        assert_eq!(rec.stdout.trim(), "started");
+        assert!(work.join("a.txt").exists());
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!work.join("after.txt").exists());
+        assert!(run(&mut agent), "the next one runs");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_start_of_a_long_output_is_kept() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg("head -c 3000000 /dev/zero; head -c 2000000 /dev/zero >&2; echo end");
+        let out = run_limited(cmd, Duration::from_secs(20), &AtomicBool::new(false)).unwrap();
+        assert_eq!(out.code, Some(0), "ran to its end");
+        let more = |b: &[u8]| String::from_utf8_lossy(&b[OUTPUT_KEPT..]).into_owned();
+        assert!(out.stdout.len() < OUTPUT_KEPT + 100);
+        let cut = |n: usize| format!("\n… ({} bytes more not kept)\n", n - OUTPUT_KEPT);
+        assert_eq!(more(&out.stdout), cut(3_000_004));
+        assert_eq!(more(&out.stderr), cut(2_000_000));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_long_utf8_output_is_cut_between_characters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let text = "가".repeat(400_000);
+        std::fs::write(tmp.path().join("ko.txt"), &text).unwrap();
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("cat ko.txt").current_dir(tmp.path());
+        let out = run_limited(cmd, Duration::from_secs(20), &AtomicBool::new(false)).unwrap();
+        // 1 MiB is a third of the way into a character.
+        let kept = OUTPUT_KEPT / 3 * 3;
+        let shown = crate::tty::decode_console_bytes(&out.stdout);
+        let notice = format!("\n… ({} bytes more not kept)", text.len() - kept);
+        assert_eq!(shown, format!("{}{notice}", &text[..kept]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_a_script_left_running_is_ended_when_it_ends() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("sleep 30 & echo $!");
+        let out = run_limited(cmd, Duration::from_secs(20), &AtomicBool::new(false)).unwrap();
+        // The pid comes back only once nothing holds the pipe open any more.
+        let pid = String::from_utf8(out.stdout).unwrap();
+        let pid: u32 = pid.trim().parse().expect("the pid of sleep");
+        let stat = PathBuf::from(format!("/proc/{pid}/stat"));
+        // Gone, a zombie waiting to be reaped, or its number already taken by
+        // another program.
+        let ended = || match std::fs::read_to_string(&stat) {
+            Ok(s) => !s.contains("(sleep) ") || s.contains(") Z ") || s.contains(") X "),
+            Err(_) => true,
+        };
+        // SIGKILL went out before run_limited returned; a busy machine may take a
+        // while to let it land, so wait well past what that takes when idle.
+        let start = Instant::now();
+        while !ended() && start.elapsed() < Duration::from_secs(25) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(ended(), "sleep {pid} still runs");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_approved_powershell_script_runs_and_deletes_after_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let (mut agent, work) = reviewed(
+            &tmp,
+            "New-Item -ItemType File -Path 'n.txt'\nRemove-Item -LiteralPath 'a.txt'",
+        );
+        assert!(agent.pending_review.as_ref().unwrap().plan.can_run());
+        assert!(run(&mut agent));
+        assert!(work.join("n.txt").exists());
+        assert!(!work.join("a.txt").exists());
+        assert!(agent.undo_run(0, true));
+        assert!(work.join("a.txt").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_powershell_script_over_its_time_limit_is_ended_and_deletes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let (mut agent, work) = reviewed(
+            &tmp,
+            "Remove-Item -LiteralPath 'a.txt'\nStart-Sleep -Seconds 60\nNew-Item -ItemType File -Path 'after.txt'",
+        );
+        agent.script_timeout = Duration::from_secs(5);
+        assert!(agent.approve_and_execute_pending(true));
+        assert!(agent.wait_execution(true, Duration::from_secs(40)));
+        assert!(work.join("a.txt").exists());
+        assert!(!work.join("after.txt").exists());
+        assert!(agent.execution_history[0].notes[0].contains("시간 제한"));
+    }
+
+    #[test]
+    fn scripts_run_with_the_shell_they_were_written_for() {
+        let dir = Path::new("w");
+        let cmd = script_command("Get-ChildItem # last", dir, Shell::PowerShell);
+        assert_eq!(cmd.get_program(), "powershell");
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+        assert_eq!(&args[..3], ["-NoLogo", "-NoProfile", "-Command"]);
+        assert!(
+            args[3].contains("& {\nGet-ChildItem # last\n} | Out-String"),
+            "{}",
+            args[3]
+        );
+        assert!(args[3].starts_with("[Console]::InputEncoding"));
+        assert_eq!(cmd.get_current_dir(), Some(dir));
+        let cmd = script_command("ls", dir, Shell::Sh);
+        assert_eq!(cmd.get_program(), "sh");
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["-c", "ls"]);
+        // An inherited CDPATH would send `cd docs` out of the folder.
+        let cleared: Vec<_> = cmd
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        for name in ["CDPATH", "ENV", "BASH_ENV", "IFS", "OLDPWD"] {
+            assert!(cleared.iter().any(|c| c == name), "{name}: {cleared:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_overlapping_the_undo_log_is_not_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut agent, work) = reviewed(tmp.path(), "touch made.txt");
+        for runs in [
+            work.join("runs"),
+            work.join("docs/../.app/runs"),
+            work.clone(),
+            tmp.path().to_path_buf(),
+        ] {
+            agent.runs_dir = Some(runs.clone());
+            assert!(!run(&mut agent), "{runs:?}");
+            assert!(agent.status_message.as_ref().unwrap().contains("겹칩니다"));
+        }
+        // Through a link to the folder.
+        std::os::unix::fs::symlink(&work, tmp.path().join("link")).unwrap();
+        agent.runs_dir = Some(tmp.path().join("link/runs"));
+        assert!(!run(&mut agent));
+        assert!(!work.join("made.txt").exists());
+        assert!(agent.pending_review.is_some(), "kept for review");
+        // Read-only scripts still run; a folder beside it is fine.
+        agent.pending_review.as_mut().unwrap().script_code = "ls".into();
+        agent.re_audit_pending(false, true);
+        assert!(run(&mut agent));
+        let (mut agent, work) = reviewed(tmp.path(), "touch made.txt");
+        agent.runs_dir = Some(tmp.path().join("work-runs"));
+        assert!(run(&mut agent));
+        assert!(work.join("made.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn without_a_place_for_the_undo_log_only_read_only_scripts_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut agent, work) = reviewed(tmp.path(), "touch made.txt");
+        agent.runs_dir = None;
+        assert!(!run(&mut agent));
+        assert!(!work.join("made.txt").exists());
+        agent.pending_review.as_mut().unwrap().script_code = "ls".into();
+        agent.re_audit_pending(false, true);
+        assert!(run(&mut agent));
+    }
+
+    #[test]
+    fn every_rule_template_can_be_listed_before_it_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = dunce::canonicalize(tmp.path()).unwrap().join("it's work");
+        std::fs::create_dir_all(work.join("docs")).unwrap();
+        std::fs::write(work.join("a.txt"), "a").unwrap();
+        std::fs::write(work.join("o'neil.txt"), "o").unwrap();
+        let entries: Vec<FileEntry> = ["a.txt", "o'neil.txt", "docs"]
+            .iter()
+            .filter_map(|n| FileEntry::from_path(work.join(n)))
+            .collect();
+        for prompt in [
+            "통계",
+            "백업",
+            "큰 파일",
+            "압축",
+            "빈 폴더",
+            "중복",
+            "csv",
+            "안녕",
+        ] {
+            let (_, code) =
+                synthesize_local_agent_script(prompt, &work, &work, &[], &entries, true);
+            let plan = script_safety::plan(&code, &work, Shell::PowerShell);
+            assert!(plan.can_run(), "{prompt}: {:?}\n{code}", plan.problems);
+            let kinds: Vec<_> = plan.changes.iter().map(|c| c.kind).collect();
+            use script_safety::ChangeKind::*;
+            let want: &[_] = match prompt {
+                "백업" => &[CreateDir, Copy, Copy],
+                "압축" | "csv" => &[Write],
+                _ => &[],
+            };
+            assert_eq!(kinds, want, "{prompt}");
+        }
+        let (_, code) = synthesize_local_agent_script("백업", &work, &work, &[], &entries, true);
+        let plan = script_safety::plan(&code, &work, Shell::PowerShell);
+        let day = plan.changes[0].to.clone();
+        assert_eq!(plan.changes[2].to, day.join("o'neil.txt"));
+    }
+
+    #[test]
+    fn the_model_is_told_the_script_rules() {
+        for (shell, lang) in [
+            (Shell::PowerShell, "PowerShell script"),
+            (Shell::Sh, "POSIX sh script"),
+        ] {
+            let s = build_system_instruction(Path::new("w"), Path::new("t"), &[], shell);
+            for rule in [
+                lang,
+                "single quotes",
+                "no '..'",
+                "own line",
+                "No network commands",
+                "No loops in a script that changes files",
+                "background",
+            ] {
+                assert!(s.contains(rule), "{shell:?}: {rule}");
+            }
+        }
+        // The model is asked for the shell the app runs.
+        let asked = ScriptPayload::new("p", Path::new("w"), Path::new("t"), &[]).system;
+        let here = shell_name(Shell::current()).replace("sh", "POSIX sh");
+        let lang = format!("Respond ONLY with a {here} script");
+        assert!(asked.contains(&lang), "{asked}");
+    }
+
+    #[test]
+    fn scripts_do_not_run_while_execution_is_off() {
+        // Off for new users and for settings written before it existed.
+        assert!(!AiConfig::default().script_execution_experimental);
+        let old: crate::config::AppConfig = serde_json::from_str("{\"ai\": {}}").unwrap();
+        assert!(!old.ai.script_execution_experimental);
+        assert!(!LargeAiAgent::default().execution_enabled);
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let (mut agent, work) = reviewed(&tmp, "mkdir made");
+        agent.execution_enabled = false;
+        // Generated and listed, but not run.
+        let review = agent.pending_review.as_ref().unwrap();
+        assert!(review.can_approve() && review.plan.changes.len() == 1);
+        assert!(!agent.approve_and_execute_pending(true));
+        let said = agent.status_message.clone().unwrap();
+        assert!(said.contains("실험 기능"), "{said}");
+        assert!(agent.pending_review.is_some() && !agent.is_running());
+        assert!(!work.join("made").exists());
+        assert!(agent.execution_history.is_empty());
+    }
+
+    #[test]
+    fn an_approval_holds_only_for_what_was_shown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        // The script changes, but not what it changes.
+        let (mut agent, work) = reviewed(&tmp, "mkdir made");
+        let review = agent.pending_review.as_mut().unwrap();
+        review.user_confirmed_high_risk = true;
+        review.script_code.push_str("\n# note");
+        let plan = review.plan.clone();
+        assert!(!agent.approve_and_execute_pending(true));
+        let said = agent.status_message.clone().unwrap();
+        assert!(said.contains("다시 승인"), "{said}");
+        assert!(!work.join("made").exists());
+        // It is shown as it is now, the old confirmation is gone, and the user is asked again.
+        let review = agent.pending_review.as_ref().unwrap();
+        assert!(review.script_code.ends_with("# note"));
+        assert_eq!(review.plan, plan);
+        assert!(!review.user_confirmed_high_risk);
+        if cfg!(unix) {
+            assert!(run(&mut agent), "{:?}", agent.status_message);
+            assert!(work.join("made").is_dir());
+        }
+
+        // Another folder.
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let (mut agent, work) = reviewed(&tmp, "mkdir made");
+        agent.pending_review.as_mut().unwrap().working_dir = work.join("docs");
+        assert!(!agent.approve_and_execute_pending(true));
+        let said = agent.status_message.clone().unwrap();
+        assert!(said.contains("다시 승인"), "{said}");
+        assert!(!work.join("docs/made").exists());
+        let review = agent.pending_review.as_ref().unwrap();
+        assert_eq!(review.plan.changes.len(), 1);
+        // Also when the script changes nothing in either folder.
+        let read = match Shell::current() {
+            Shell::PowerShell => "Get-ChildItem",
+            Shell::Sh => "ls",
+        };
+        let (mut agent, work) = reviewed(&tmp, read);
+        let review = agent.pending_review.as_mut().unwrap();
+        assert!(review.plan.can_run() && review.plan.changes.is_empty());
+        review.working_dir = work.join("docs");
+        assert!(!agent.approve_and_execute_pending(true));
+        let said = agent.status_message.clone().unwrap();
+        assert!(said.contains("다시 승인"), "{said}");
+
+        // Another change list for the same script.
+        let (mut agent, _) = reviewed(&tmp, "mkdir other");
+        agent.pending_review.as_mut().unwrap().shown.plan = Plan::default();
+        assert!(!agent.approve_and_execute_pending(false));
+        let said = agent.status_message.clone().unwrap();
+        assert!(said.contains("approve again"), "{said}");
+
+        // Re-checking what is shown keeps a confirmation.
+        let (mut agent, _) = reviewed(&tmp, "mkdir third");
+        let review = agent.pending_review.as_mut().unwrap();
+        review.user_confirmed_high_risk = true;
+        agent.re_audit_pending(true, true);
+        let review = agent.pending_review.as_ref().unwrap();
+        assert!(review.user_confirmed_high_risk);
+    }
+
+    #[test]
+    fn a_script_for_another_shell_is_not_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let other = match Shell::current() {
+            Shell::PowerShell => Shell::Sh,
+            Shell::Sh => Shell::PowerShell,
+        };
+        // Reads the same in both languages.
+        let (mut agent, work) = reviewed(&tmp, "mkdir made");
+        agent.pending_review.as_mut().unwrap().shell = other;
+        agent.re_audit_pending(true, true);
+        let review = agent.pending_review.as_ref().unwrap();
+        assert!(review.plan.can_run(), "{:?}", review.plan.problems);
+        assert!(!review.can_approve());
+        assert!(review.shell_mismatch(true).is_some());
+        assert!(!agent.approve_and_execute_pending(true));
+        let said = agent.status_message.clone().unwrap();
+        assert!(said.contains("이 컴퓨터는"), "{said}");
+        assert!(agent.pending_review.is_some());
+        assert!(!work.join("made").exists());
+        // The rule templates are PowerShell: they run only where PowerShell does.
+        let mut agent = LargeAiAgent::default();
+        agent.queue_review(
+            &AiConfig::default(),
+            "p".into(),
+            work.clone(),
+            "Rule template script".into(),
+            String::new(),
+            ("Get-ChildItem".into(), Shell::PowerShell),
+            true,
+        );
+        let review = agent.pending_review.as_ref().unwrap();
+        assert_eq!(review.can_approve(), Shell::current() == Shell::PowerShell);
+        let mut cfg = AiConfig::default();
+        cfg.routes.script = FeatureRoute::Off;
+        let mut agent = LargeAiAgent {
+            prompt_input: "백업".into(),
+            ..LargeAiAgent::default()
+        };
+        agent.request_script_generation(&cfg, &work, &work, &[], &[], true);
+        let review = agent.pending_review.as_ref().unwrap();
+        assert_eq!(review.shell, Shell::PowerShell);
     }
 
     #[test]

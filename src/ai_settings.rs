@@ -202,6 +202,27 @@ impl AiSettingsWindow {
                     },
                 )
                 .changed();
+            changed |= ui
+                .checkbox(
+                    &mut cfg.ai.script_execution_experimental,
+                    if is_ko {
+                        "🧪 승인한 스크립트 실행 (실험 기능)"
+                    } else {
+                        "🧪 Run approved scripts (experimental)"
+                    },
+                )
+                .changed();
+            // Until runs are put in a Windows job object, `taskkill /T` can miss
+            // processes a script started detached.
+            ui.label(
+                egui::RichText::new(if is_ko {
+                    "Windows에서는 중지하거나 시간 제한에 걸린 뒤에도 스크립트가 시작한 하위 프로세스가 남을 수 있습니다."
+                } else {
+                    "On Windows, processes a script started may keep running after it is stopped or times out."
+                })
+                .small()
+                .weak(),
+            );
         });
         changed
     }

@@ -279,3 +279,140 @@ fn the_panel_hands_the_hubs_data_folder_to_the_local_request() {
     });
     assert_eq!(agent.runtime_layout, Some(w.layout.clone()));
 }
+
+/// A fake server run as a connection on this computer would be, on a free port.
+struct Server {
+    child: std::process::Child,
+    base: String,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+const KEY: &str = "sk-script-test-0123456789";
+
+/// A server that answers every chat with 429 "retry after 2 s".
+fn busy_server(w: &World) -> Server {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let args: Vec<String> = ["--port", &port.to_string(), "--alias", "script-model"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["fake_server", "--exact", "--nocapture", "--test-threads=1"])
+        .env(fake::ARGS_ENV, serde_json::to_string(&args).unwrap())
+        .env(fake::MODE_ENV, "busychat")
+        .env(fake::CHAT_ENV, ANSWER)
+        .env(fake::BODY_LOG_ENV, w.bodies())
+        .env_remove(fake::DECIDE_ENV)
+        .env("LLAMA_API_KEY", KEY)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let base = format!("http://127.0.0.1:{}", port);
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    while ureq::get(&format!("{}/health", base)).call().is_err() {
+        assert!(
+            std::time::Instant::now() < until,
+            "the fake server did not start"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Server { child, base }
+}
+
+/// Scripts go to `srv` as a connection; returns its id.
+fn connection_config(srv: &Server) -> (AiConfig, String) {
+    use ai_file_manager::config::ConnectionPreset;
+    let mut cfg = AppConfig::default().ai;
+    let id = cfg.add_connection(ConnectionPreset::LlamaServer);
+    *cfg.key_mut(&id) = KEY.into();
+    let conn = cfg.connection_mut(&id).unwrap();
+    conn.base_url = srv.base.clone();
+    conn.model = "script-model".into();
+    cfg.set_route(AiFeature::Script, FeatureRoute::External(id.clone()));
+    (cfg, id)
+}
+
+/// Starts a request to the connection of `cfg` and waits until the server has seen it.
+fn ask_until_sent(agent: &mut LargeAiAgent, cfg: &AiConfig, w: &World) {
+    let dir = w.tmp.path();
+    agent.request_script_generation(cfg, dir, dir, &[], &[], true);
+    assert!(agent.is_busy(), "{}", message(agent));
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    while w.script_requests().is_empty() {
+        assert!(std::time::Instant::now() < until, "nothing was sent");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_connection_whose_consent_goes_during_a_429_wait_gets_no_retry() {
+    let _g = serial();
+    let w = world(false);
+    let srv = busy_server(&w);
+    let (mut cfg, id) = connection_config(&srv);
+    let mut agent = agent(&w);
+    ask_until_sent(&mut agent, &cfg, &w);
+    let started = std::time::Instant::now();
+    // The address moved: what was agreed to no longer holds.
+    cfg.connection_mut(&id).unwrap().base_url = "http://127.0.0.1:9".into();
+    agent.wait(&cfg, true, Duration::from_secs(10));
+    assert!(!agent.is_busy());
+    // The server asked for a 2 s wait; the revoke cut it short.
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        message(&agent).contains("동의가 철회"),
+        "{}",
+        message(&agent)
+    );
+    assert!(agent.pending_review.is_none());
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(w.script_requests().len(), 1);
+}
+
+#[test]
+fn a_request_left_behind_during_a_429_wait_sends_no_retry() {
+    let _g = serial();
+    let w = world(false);
+    let srv = busy_server(&w);
+    let (cfg, _) = connection_config(&srv);
+    let mut agent = agent(&w);
+    ask_until_sent(&mut agent, &cfg, &w);
+    // The panel went away with the request still waiting to retry.
+    drop(agent);
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(w.script_requests().len(), 1);
+}
+
+#[test]
+fn a_connection_that_stays_agreed_retries_after_the_429_wait() {
+    let _g = serial();
+    let w = world(false);
+    let srv = busy_server(&w);
+    let (cfg, _) = connection_config(&srv);
+    let mut agent = agent(&w);
+    ask_until_sent(&mut agent, &cfg, &w);
+    agent.wait(&cfg, true, Duration::from_secs(10));
+    assert!(!agent.is_busy());
+    // Both tries were sent; the second 429 is the failure shown.
+    assert_eq!(w.script_requests().len(), 2);
+    assert!(
+        message(&agent).contains("스크립트 생성 실패"),
+        "{}",
+        message(&agent)
+    );
+}

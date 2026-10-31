@@ -15,6 +15,8 @@ pub mod llm;
 pub mod model_download;
 pub mod open_documents;
 pub mod preview;
+pub mod script_runs;
+pub mod script_safety;
 pub mod secrets;
 pub mod tabs_windows;
 pub mod theme;
