@@ -1268,6 +1268,12 @@ fn odd_assignment_target(words: &[Word]) -> Option<String> {
 /// A PowerShell `++` or `--` whose operand is more than a variable:
 /// `$f.Attributes++`, `++$f.Attributes`, `(…).Attributes--`. Like `=`, it sets a
 /// property of the item. `$i++` and `--$i` are variables.
+/// `for(…)`, `while(…)`: a loop keyword with its parentheses, no space between.
+fn loop_head(t: &str) -> bool {
+    t.split_once('(')
+        .is_some_and(|(k, rest)| LOOPS.contains(&k.to_lowercase().as_str()) && rest.ends_with(')'))
+}
+
 fn odd_step(words: &[Word]) -> Option<String> {
     let plain = |t: &str| {
         let t = t
@@ -1294,6 +1300,11 @@ fn odd_step(words: &[Word]) -> Option<String> {
             _ => return None,
         };
         if !contains_unquoted(t, "++") && !contains_unquoted(t, "--") {
+            return None;
+        }
+        if i == 0 && loop_head(t) {
+            // `for($i=0;$i -lt 3;$i++)`: the keyword and its parentheses are one word;
+            // the code inside is read on its own (`nested`).
             return None;
         }
         if t == "++" || t == "--" {
@@ -5175,6 +5186,28 @@ mod tests {
         assert!(sh("while read l; do echo \"$l\"; done < a.txt", &root).can_run());
         assert!(ps("Get-ChildItem | ForEach-Object { $_.Name }", &root).can_run());
         assert!(ps("foreach($i in 1..3){ $i }", &root).can_run());
+        // C-style `for(…)` without spaces, read only: as with spaces.
+        for script in [
+            "for($i=0;$i -lt 3;$i++){ 'x' }",
+            "FOR($i=3;$i -gt 0;$i--){ $i }",
+            "for ($i=0; $i -lt 3; $i++) { 'x' }",
+        ] {
+            let p = ps(script, &root);
+            assert!(p.can_run(), "{script}: {:?}", p.problems);
+        }
+        // What is inside is still read: a step on a property changes the file.
+        for script in [
+            "for($i=0;$i -lt 3;(Get-Item 'a.txt').Attributes++){ 'x' }",
+            "for($f=(Get-Item 'a.txt');$i -lt 1;$f.Attributes++){ 'x' }",
+            "x($i++)",
+            "while($f).Attributes++",
+        ] {
+            let r = reasons(&ps(script, &root));
+            assert!(
+                r.iter().any(|r| matches!(r, Reason::Dynamic(_))),
+                "{script}: {r:?}"
+            );
+        }
         assert!(ps(
             "Write-Output('x')\nNew-Item -ItemType File -Path 'x'",
             &root
