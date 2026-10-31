@@ -1533,6 +1533,19 @@ fn resolved(p: &Path) -> PathBuf {
     }
 }
 
+/// Environment variables a sh script does not inherit.
+const SH_CLEARED_ENV: &[&str] = &[
+    "CDPATH",
+    "ENV",
+    "BASH_ENV",
+    "IFS",
+    "OLDPWD",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "GLOBIGNORE",
+    "LD_PRELOAD",
+];
+
 /// The command that runs `script` in `dir` with `shell` (PowerShell on Windows, `sh`
 /// elsewhere: [`Shell::current`]).
 fn script_command(script: &str, dir: &Path, shell: Shell) -> Command {
@@ -1559,6 +1572,11 @@ fn script_command(script: &str, dir: &Path, shell: Shell) -> Command {
         Shell::Sh => {
             let mut cmd = Command::new("sh");
             cmd.args(["-c", script]).current_dir(dir);
+            // Inherited, these change where `cd` goes or what runs at start; the
+            // reader assumes they are unset (`script_safety::SH_PROTECTED`).
+            for name in SH_CLEARED_ENV {
+                cmd.env_remove(name);
+            }
             cmd
         }
     }
@@ -2808,6 +2826,15 @@ mod tests {
         assert_eq!(cmd.get_program(), "sh");
         let args: Vec<_> = cmd.get_args().collect();
         assert_eq!(args, ["-c", "ls"]);
+        // An inherited CDPATH would send `cd docs` out of the folder.
+        let cleared: Vec<_> = cmd
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        for name in ["CDPATH", "ENV", "BASH_ENV", "IFS", "OLDPWD"] {
+            assert!(cleared.iter().any(|c| c == name), "{name}: {cleared:?}");
+        }
     }
 
     #[cfg(unix)]

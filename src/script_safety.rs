@@ -2510,6 +2510,9 @@ impl<'a> Ctx<'a> {
                 }
                 _ => {}
             }
+        } else if let Some(name) = sh_protected_set(words) {
+            // `CDPATH=.. cd out`, `export PATH=…`: what `cd` and command names mean.
+            return self.problem(line, Reason::Dynamic(format!("{name}=")));
         } else if let Some(Word::Lit { text, .. }) = words.first() {
             if let Some((name, value)) = sh_assignment(text) {
                 let value = Some(value.to_string());
@@ -3333,6 +3336,58 @@ const LOOPS: &[&str] = &[
     "%",
 ];
 
+/// sh variables that change where `cd` goes, what a command name runs or how words
+/// split; a script may not set them. The runner also clears them
+/// (`ai_agent::script_command`).
+const SH_PROTECTED: &[&str] = &[
+    "CDPATH",
+    "PATH",
+    "IFS",
+    "HOME",
+    "PWD",
+    "OLDPWD",
+    "ENV",
+    "BASH_ENV",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "GLOBIGNORE",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+];
+
+/// The protected variable a sh statement sets: `NAME=… cmd`, `NAME="$x"`, or
+/// `export`/`local`/`read`/`for`/`unset` and friends naming it.
+fn sh_protected_set(words: &[Word]) -> Option<&'static str> {
+    let name_of = |w: &Word| match w {
+        Word::Lit { text, .. } | Word::Expr(text) => {
+            Some(text.split('=').next().unwrap_or(text).to_string())
+        }
+        _ => None,
+    };
+    let protected = |n: &str| SH_PROTECTED.iter().find(|p| **p == n).copied();
+    let first = words.first()?;
+    if let Some(n) = name_of(first) {
+        let text = first.text();
+        if text.contains('=') {
+            if let Some(p) = protected(&n) {
+                return Some(p);
+            }
+        }
+    }
+    let setters = [
+        "export", "local", "readonly", "declare", "typeset", "read", "for", "unset", "getopts",
+    ];
+    match first {
+        Word::Lit {
+            text,
+            quoted: false,
+        } if setters.contains(&text.as_str()) => {
+            words[1..].iter().find_map(|w| protected(&name_of(w)?))
+        }
+        _ => None,
+    }
+}
+
 /// `NAME=value` (sh).
 fn sh_assignment(word: &str) -> Option<(&str, &str)> {
     let (name, value) = word.split_once('=')?;
@@ -4085,6 +4140,38 @@ mod tests {
         ] {
             assert_eq!(reasons(&ps(script, &root)), [], "{script}");
         }
+    }
+
+    #[test]
+    fn sh_scripts_may_not_set_what_cd_and_command_names_mean() {
+        let (_t, root) = folder();
+        let outside = tempfile::tempdir().unwrap();
+        let out = outside.path().display().to_string();
+        for (script, name) in [
+            (format!("CDPATH={out}\ncd docs\ntouch x"), "CDPATH"),
+            (format!("CDPATH={out} cd docs"), "CDPATH"),
+            (format!("CDPATH=\"{out}\"; cd docs"), "CDPATH"),
+            (format!("export CDPATH={out}"), "CDPATH"),
+            ("PATH=. ls".into(), "PATH"),
+            ("PATH=\"$x\" ls".into(), "PATH"),
+            ("IFS=/ ls".into(), "IFS"),
+            ("HOME=docs; ls".into(), "HOME"),
+            ("OLDPWD=docs".into(), "OLDPWD"),
+            ("ENV=docs/x sh".into(), "ENV"),
+            ("BASH_ENV=docs/x".into(), "BASH_ENV"),
+            ("local PATH".into(), "PATH"),
+            ("read CDPATH".into(), "CDPATH"),
+            ("for IFS in a b; do ls; done".into(), "IFS"),
+        ] {
+            let r = reasons(&sh(&script, &root));
+            assert!(
+                r.contains(&Reason::Dynamic(format!("{name}="))),
+                "{script}: {r:?}"
+            );
+        }
+        // Other names are still plain variables.
+        let p = sh("D=docs\nLANG=C ls \"$D\"\nexport LC_ALL=C", &root);
+        assert_eq!(p.problems, vec![], "{:?}", p.problems);
     }
 
     #[test]
