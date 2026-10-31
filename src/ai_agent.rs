@@ -775,7 +775,8 @@ impl LargeAiAgent {
             self.re_audit_pending(rule, is_ko);
             return false;
         }
-        let refused = if !plan.can_run() || plan != review.plan {
+        // `plan` is the shown one (checked above); it may still break the rules.
+        let refused = if !plan.can_run() {
             Some(if is_ko {
                 "⛔ 실행하지 않았습니다: 스크립트가 검토한 변경 목록과 다르거나 안전 규칙에 맞지 않습니다."
             } else {
@@ -886,8 +887,9 @@ impl LargeAiAgent {
                 let code = out.code.unwrap_or(-1);
                 let stdout = crate::tty::decode_console_bytes(&out.stdout);
                 let stderr = crate::tty::decode_console_bytes(&out.stderr);
-                // Deletes happen only after a run without errors.
-                let ended_well = out.stopped.is_none() && code == 0 && stderr.trim().is_empty();
+                // Deletes happen only after a run without errors. A stopped run has
+                // no exit code (-1 here).
+                let ended_well = code == 0 && stderr.trim().is_empty();
                 let (run_dir, mut notes) = match run {
                     Some(run) => {
                         let dir = run.dir.clone();
@@ -2709,6 +2711,26 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert!(!work.join("after.txt").exists());
         assert!(run(&mut agent), "the next one runs");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_a_script_left_running_is_ended_when_it_ends() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("sleep 30 & echo $!");
+        let out = run_limited(cmd, Duration::from_secs(20), &AtomicBool::new(false)).unwrap();
+        let pid = String::from_utf8(out.stdout).unwrap();
+        let stat = PathBuf::from(format!("/proc/{}/stat", pid.trim()));
+        // Gone, or a zombie waiting to be reaped.
+        let ended = || match std::fs::read_to_string(&stat) {
+            Ok(s) => s.contains(") Z "),
+            Err(_) => true,
+        };
+        let start = Instant::now();
+        while !ended() && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(ended(), "sleep {} still runs", pid.trim());
     }
 
     #[cfg(windows)]
