@@ -1050,7 +1050,13 @@ fn tree_hash(p: &Path, cp: &Copying) -> io::Result<String> {
                 h.update(b"f");
                 h.update(meta.len().to_le_bytes());
             }
-            io::copy(&mut fs::File::open(p)?, h)?;
+            // In chunks, like a copy, so a stop is seen inside a large file too.
+            let mut f = fs::File::open(p)?;
+            while io::copy(&mut (&mut f).take(COPY_CHUNK), h)? > 0 {
+                if cp.cancel.load(Ordering::SeqCst) {
+                    return Err(stopped());
+                }
+            }
         }
         Ok(())
     }
