@@ -927,6 +927,30 @@ mod tests {
         }
     }
 
+    /// Found whenever `/dev/shm` is another volume than the temp folder, so the
+    /// cross-drive tests do not pass by quietly skipping.
+    #[cfg(unix)]
+    #[test]
+    fn other_volume_dir_is_found_when_there_is_one() {
+        use std::os::unix::fs::MetadataExt;
+        let dev = |p: &Path| fs::metadata(p).map(|m| m.dev()).ok();
+        let tmp = std::env::temp_dir();
+        let shm = Path::new("/dev/shm");
+        let differs = dev(shm).is_some_and(|d| Some(d) != dev(&tmp));
+        let got = other_volume_dir();
+        assert_eq!(
+            got.is_some(),
+            differs,
+            "/dev/shm: {:?}, temp: {:?}",
+            dev(shm),
+            dev(&tmp)
+        );
+        if let Some(d) = got {
+            assert_ne!(dev(d.path()), dev(&tmp));
+            assert!(!same_volume(d.path(), &tmp));
+        }
+    }
+
     #[test]
     fn errors_are_put_in_words() {
         let cross = io::Error::from(io::ErrorKind::CrossesDevices);

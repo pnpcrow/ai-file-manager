@@ -1956,6 +1956,45 @@ mod tests {
         assert!(!f.root.join("d").exists());
     }
 
+    /// A link that turns up deep inside a folder being copied stops the copy: it is
+    /// not followed, and nothing of the copy is left under any name.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_refuses_a_link_inside_a_subfolder() {
+        let f = folder();
+        let outside = f.root.parent().unwrap().join("outside.txt");
+        fs::write(&outside, "secret").unwrap();
+        fs::create_dir(f.root.join("docs/sub")).unwrap();
+        fs::write(f.root.join("docs/sub/c.txt"), "c").unwrap();
+        let c = check(&plan(r#"{"op":"copy","from":"docs","to":"d"}"#), &f.root);
+        assert!(c.can_run(), "{:?}", c.problems);
+        // Put there after the review.
+        let link = f.root.join("docs/sub/ln");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let out = run(&f, &c);
+        let e = out.error.clone().unwrap();
+        assert!(e.contains("link:") && e.contains("ln"), "{e}");
+        assert_eq!(out.done, 0);
+        assert!(out.rolled_back.unwrap().complete);
+        assert!(!f.root.join("d").exists());
+        let names: Vec<_> = fs::read_dir(&f.root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.to_string_lossy().contains(".aifm-copy")),
+            "{names:?}"
+        );
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(read(outside.clone()), "secret");
+        assert_eq!(read(f.root.join("docs/sub/c.txt")), "c");
+    }
+
     #[test]
     fn run_time_paths_stay_under_the_resolved_folder() {
         let f = folder();
@@ -2178,6 +2217,41 @@ mod tests {
         assert!(out.rolled_back.unwrap().complete);
         assert!(runs.is_dir() && !f.root.join("r2").exists());
         assert!(out.log.undone);
+    }
+
+    /// A journal that still cannot be written after the rollback is told in the notes.
+    #[test]
+    fn a_journal_left_unwritable_is_told() {
+        let f = folder();
+        let c = check(
+            &plan(
+                r#"{"op":"move","from":"a.txt","to":"x.txt"},{"op":"move","from":"docs/b.txt","to":"b.txt"}"#,
+            ),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        BEFORE_ACT.with(|h| {
+            *h.borrow_mut() = Some(Box::new(|journal: &Path| {
+                // From step 1 on, nothing can be written under that name.
+                if journal.is_file() {
+                    fs::remove_file(journal).unwrap();
+                    fs::create_dir_all(journal.join("in-the-way")).unwrap();
+                }
+            }))
+        });
+        let out = run(&f, &c);
+        BEFORE_ACT.with(|h| *h.borrow_mut() = None);
+        // Step 1 moved, then could not record it as done.
+        assert_eq!(out.done, 0, "{:?}", out.error);
+        assert!(out.rolled_back.unwrap().complete);
+        assert!(!f.root.join("x.txt").exists());
+        assert_eq!(read(f.root.join("a.txt")), "a");
+        assert_eq!(read(f.root.join("docs/b.txt")), "b");
+        assert!(
+            out.log.notes.iter().any(|n| n.starts_with("log.json: ")),
+            "{:?}",
+            out.log.notes
+        );
     }
 
     /// A move is journaled before it runs. One that fails leaves no step to take back,
