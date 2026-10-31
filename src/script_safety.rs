@@ -4425,6 +4425,8 @@ mod tests {
             ("BASH_ENV=docs/x".into(), "BASH_ENV"),
             ("local PATH".into(), "PATH"),
             ("read CDPATH".into(), "CDPATH"),
+            ("getopts o PATH".into(), "PATH"),
+            ("getopts ab: IFS \"$@\"".into(), "IFS"),
             ("for IFS in a b; do ls; done".into(), "IFS"),
         ] {
             let r = reasons(&sh(&script, &root));
