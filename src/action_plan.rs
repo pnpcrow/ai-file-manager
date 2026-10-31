@@ -1173,11 +1173,17 @@ fn run_step(
     let write = |log: &RunLog| script_runs::write_log(journal, log);
     match s.kind {
         ChangeKind::CreateDir => {
-            fs::create_dir(&to)?;
+            // Journaled first: undo skips a folder that was never made.
             log.entries.push(Entry::Created {
-                path: to,
+                path: to.clone(),
                 dir: true,
             });
+            write(log)?;
+            before_act(journal);
+            if let Err(e) = fs::create_dir(&to) {
+                log.entries.pop();
+                return Err(e);
+            }
         }
         ChangeKind::Copy => {
             let (from, dir) = from.expect("a copy has a source");
@@ -1188,6 +1194,7 @@ fn run_step(
                 dir,
             });
             write(log)?;
+            before_act(journal);
             copy_new(&from, &to, cp)?;
         }
         ChangeKind::Move => {
@@ -1199,6 +1206,7 @@ fn run_step(
                 dir,
             });
             write(log)?;
+            before_act(journal);
             if let Err(e) = rename_new(&from, &to) {
                 // Known not to have moved: nothing to take back.
                 log.entries.pop();
@@ -1220,6 +1228,7 @@ fn run_step(
                 dir: m.is_dir(),
             });
             write(log)?;
+            before_act(journal);
             if let Err(e) = script_runs::move_path(&to, &stored) {
                 log.entries.pop();
                 return Err(e);
@@ -1228,6 +1237,23 @@ fn run_step(
         ChangeKind::Write => return Err(io::Error::other("plans do not write files")),
     }
     write(log)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Called with the journal right before a step acts on the disk.
+    static BEFORE_ACT: std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A test hook: the journal as it is when a step is about to act.
+fn before_act(_journal: &Path) {
+    #[cfg(test)]
+    BEFORE_ACT.with(|h| {
+        if let Some(f) = h.borrow_mut().as_mut() {
+            f(_journal)
+        }
+    });
 }
 
 #[cfg(test)]
@@ -2223,6 +2249,48 @@ mod tests {
         let undone = out.rolled_back.unwrap();
         assert!(undone.complete && undone.skipped.is_empty(), "{undone:?}");
         assert_eq!(read(f.root.join("docs/b.txt")), "b");
+    }
+
+    /// N20/N21/N21b: every step is in the journal on disk before it acts, so a crash
+    /// at any point leaves a record that undo can follow.
+    #[test]
+    fn every_step_is_on_disk_in_the_journal_before_it_acts() {
+        use std::{cell::RefCell, rc::Rc};
+        let f = folder();
+        let c = check(
+            &plan(
+                r#"{"op":"mkdir","path":"n"},{"op":"copy","from":"a.txt","to":"n/c.txt"},{"op":"move","from":"docs/b.txt","to":"n/b.txt"},{"op":"trash","path":"a.txt"}"#,
+            ),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let s2 = seen.clone();
+        BEFORE_ACT.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |journal: &Path| {
+                let log = script_runs::read_log(journal).unwrap();
+                // What the newest entry names is not changed yet.
+                let state = match log.entries.last().unwrap() {
+                    Entry::Created { path, .. } => ("created", path.exists()),
+                    Entry::Moved { to, .. } => ("moved", to.exists()),
+                    Entry::Trashed { original, .. } => ("trashed", !original.exists()),
+                    Entry::BackedUp { .. } => ("backup", true),
+                };
+                s2.borrow_mut().push((log.entries.len(), state));
+            }));
+        });
+        let out = run(&f, &c);
+        BEFORE_ACT.with(|h| *h.borrow_mut() = None);
+        assert_eq!(out.done, 4, "{:?}", out.error);
+        assert_eq!(
+            *seen.borrow(),
+            vec![
+                (1, ("created", false)),
+                (2, ("created", false)),
+                (3, ("moved", false)),
+                (4, ("trashed", false)),
+            ]
+        );
     }
 
     /// A stop request is seen inside a copy, not only between steps.
