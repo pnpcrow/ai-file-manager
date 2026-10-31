@@ -1351,9 +1351,11 @@ impl LargeAiAgent {
                                 "• Changes no files (read-only)."
                             });
                         }
-                        for c in &review.plan.changes {
+                        let changes = &review.plan.changes;
+                        for (i, c) in changes.iter().enumerate() {
                             let line = format!("• {}", c.describe(&review.working_dir, is_ko));
-                            match exec_risk(c, &review.script_code, &review.working_dir) {
+                            let (dir, code) = (&review.working_dir, &review.script_code);
+                            match exec_risk(c, &changes[..i], code, dir) {
                                 Some(why) => ui.colored_label(
                                     SecurityRiskLevel::HighWarning.color(),
                                     format!("{line}  🟠 HIGH: {}", why.text(is_ko)),
@@ -1946,6 +1948,9 @@ pub enum ExecRisk {
     /// The new file sits where programs are looked up (`bin/`), has a program's
     /// extension, or the script runs it as `./name`.
     MakesProgram,
+    /// It copies or moves a file that can run, or one whose state is unknown (the
+    /// script made or changed it first): the copy keeps the permission to run.
+    CopiesProgram,
 }
 
 impl ExecRisk {
@@ -1955,6 +1960,12 @@ impl ExecRisk {
             (Self::OverwritesProgram, false) => "overwrites an executable file",
             (Self::MakesProgram, true) => "실행될 수 있는 위치/이름의 파일입니다",
             (Self::MakesProgram, false) => "a file that can be run as a program",
+            (Self::CopiesProgram, true) => {
+                "실행 파일(또는 상태를 알 수 없는 파일)을 복사/이동합니다"
+            }
+            (Self::CopiesProgram, false) => {
+                "copies or moves a file that can run (or one of unknown state)"
+            }
         }
     }
 }
@@ -1969,7 +1980,13 @@ const PROGRAM_EXTENSIONS: &[&str] = &[
 const PROGRAM_DIRS: &[&str] = &["bin", "sbin", ".bin"];
 
 /// Whether this change could replace or make something that is later run.
-pub fn exec_risk(c: &script_safety::Change, script: &str, root: &Path) -> Option<ExecRisk> {
+/// `earlier` are the script's changes before this one.
+pub fn exec_risk(
+    c: &script_safety::Change,
+    earlier: &[script_safety::Change],
+    script: &str,
+    root: &Path,
+) -> Option<ExecRisk> {
     use script_safety::ChangeKind;
     if !matches!(
         c.kind,
@@ -1979,6 +1996,14 @@ pub fn exec_risk(c: &script_safety::Change, script: &str, root: &Path) -> Option
     }
     if is_executable_file(&c.to) {
         return Some(ExecRisk::OverwritesProgram);
+    }
+    let copied = matches!(c.kind, ChangeKind::Copy | ChangeKind::Move);
+    if let Some(from) = c.from.as_deref().filter(|_| copied) {
+        // Made or changed by the script first: what it holds when copied is unknown.
+        let made = (earlier.iter()).any(|e| e.to.starts_with(from) || from.starts_with(&e.to));
+        if made || may_run(from) {
+            return Some(ExecRisk::CopiesProgram);
+        }
     }
     let rel = c.to.strip_prefix(root).unwrap_or(&c.to);
     let in_program_dir = rel.parent().is_some_and(|dir| {
@@ -2009,6 +2034,25 @@ fn is_executable_file(path: &Path) -> bool {
             .is_some_and(|e| PROGRAM_EXTENSIONS.contains(&e.as_str()))
 }
 
+/// `path` is, or (a folder) holds, a file that can run; also when that cannot be
+/// told: it is missing, unreadable, or a folder too big to look through.
+fn may_run(path: &Path) -> bool {
+    const MOST_ENTRIES: usize = 10_000;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return true;
+    };
+    if !meta.is_dir() {
+        return !meta.is_file() || is_executable_file(path);
+    }
+    let mut entries = walkdir::WalkDir::new(path).into_iter();
+    (entries.by_ref().take(MOST_ENTRIES)).any(|e| {
+        e.map_or(true, |e| {
+            let kind = e.file_type();
+            kind.is_symlink() || (kind.is_file() && is_executable_file(e.path()))
+        })
+    }) || entries.next().is_some()
+}
+
 /// The script starts `./rel` (or `.\rel`) as a command somewhere.
 fn runs_as_program(script: &str, rel: &Path) -> bool {
     let rel = rel.to_string_lossy();
@@ -2026,6 +2070,100 @@ fn runs_as_program(script: &str, rel: &Path) -> bool {
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t', '"', '\'']))
             })
         })
+}
+
+/// Words that come before the command they run.
+const LEAD_WORDS: &[&str] = &[
+    "if", "then", "elif", "else", "do", "while", "until", "!", "time", "exec", "command",
+    "builtin", "env", "nohup", "nice", "sudo", "doas", "xargs", "timeout", "stdbuf", "setsid",
+];
+
+/// Commands that run the file named next.
+const RUNNERS: &[&str] = &[
+    ".",
+    "source",
+    "sh",
+    "bash",
+    "dash",
+    "zsh",
+    "ksh",
+    "pwsh",
+    "powershell",
+    "cmd",
+    "&",
+];
+
+/// Commands that write files (besides `>`).
+const WRITERS: &[&str] = &[
+    "cp",
+    "mv",
+    "install",
+    "ln",
+    "tee",
+    "touch",
+    "mkdir",
+    "dd",
+    "rsync",
+    "tar",
+    "unzip",
+    "copy-item",
+    "cpi",
+    "copy",
+    "move-item",
+    "mi",
+    "move",
+    "new-item",
+    "ni",
+    "set-content",
+    "add-content",
+    "ac",
+    "out-file",
+    "rename-item",
+    "rni",
+    "ren",
+    "expand-archive",
+];
+
+/// The whole script is a high risk when it both writes in the work folder and runs a
+/// command named by a path inside it (`./x`, `docs/t/ls`), or any command after it
+/// changes PATH, whether or not the paths match (the state of what runs is unknown).
+fn writes_and_runs_from_folder(script: &str, plan: &Plan, root: &Path) -> bool {
+    use script_safety::ChangeKind;
+    let mut writes =
+        script.contains('>') || (plan.changes.iter()).any(|c| c.kind != ChangeKind::Delete);
+    let (mut runs, mut path_changed) = (false, false);
+    for part in script.split(['\n', ';', '&', '|', '(', ')', '{', '}', '`']) {
+        let words: Vec<String> = (part.split_whitespace())
+            .map(|w| w.trim_matches(['"', '\'']).to_lowercase())
+            .collect();
+        path_changed |= words
+            .iter()
+            .any(|w| w.starts_with("path=") || w.starts_with("path+=") || w.contains("env:path"));
+        let mut rest = (words.iter()).skip_while(|w| {
+            LEAD_WORDS.contains(&w.as_str())
+                || w.split_once('=').is_some_and(|(n, _)| !n.is_empty())
+        });
+        let Some(cmd) = rest.next() else {
+            continue;
+        };
+        writes |= WRITERS.contains(&cmd.as_str());
+        let named = match RUNNERS.contains(&cmd.as_str()) {
+            true => rest.find(|w| !w.starts_with('-')).unwrap_or(cmd),
+            false => cmd,
+        };
+        runs |= path_changed || folder_path(named, root);
+    }
+    writes && runs
+}
+
+/// `word` names a file by a path in the work folder (any relative path counts).
+fn folder_path(word: &str, root: &Path) -> bool {
+    if !word.contains(['/', '\\']) || word.starts_with(['~', '$']) {
+        return false;
+    }
+    let path = Path::new(word);
+    let root = root.to_string_lossy().to_lowercase();
+    !(path.is_absolute() || word.starts_with('/')) || Path::new(word).starts_with(root.as_str())
 }
 
 /// A line that gives a file permission to run: `chmod +x`, `chmod 755`,
@@ -2066,8 +2204,8 @@ fn add_exec_risks(
     root: &Path,
     is_ko: bool,
 ) {
-    for c in &plan.changes {
-        if let Some(why) = exec_risk(c, script, root) {
+    for (i, c) in plan.changes.iter().enumerate() {
+        if let Some(why) = exec_risk(c, &plan.changes[..i], script, root) {
             audit.overall_risk = audit.overall_risk.max(SecurityRiskLevel::HighWarning);
             audit.findings.push(SecurityFinding {
                 line_number: c.line,
@@ -2076,6 +2214,21 @@ fn add_exec_risks(
                 description: format!("{}: {}", c.describe(root, is_ko), why.text(is_ko)),
             });
         }
+    }
+    if writes_and_runs_from_folder(script, plan, root) {
+        audit.overall_risk = audit.overall_risk.max(SecurityRiskLevel::HighWarning);
+        audit.findings.push(SecurityFinding {
+            line_number: 0,
+            severity: SecurityRiskLevel::HighWarning,
+            rule_name: "RUNS_FOLDER_PROGRAM".to_string(),
+            description: if is_ko {
+                "작업 폴더에 파일을 쓰고, 경로로 이름을 준 명령이나 PATH를 바꾼 뒤의 명령을 실행합니다."
+                    .to_string()
+            } else {
+                "Writes into the work folder and runs a command by its path or after changing PATH."
+                    .to_string()
+            },
+        });
     }
     for (idx, line) in script.lines().enumerate() {
         if grants_exec(line) {
@@ -2810,12 +2963,19 @@ mod tests {
     #[test]
     fn changes_that_could_make_or_replace_a_program_are_a_high_risk() {
         use std::os::unix::fs::PermissionsExt;
-        use ExecRisk::{MakesProgram, OverwritesProgram};
+        use ExecRisk::{CopiesProgram, MakesProgram, OverwritesProgram};
         let tmp = tempfile::tempdir().unwrap();
         let tmp = dunce::canonicalize(tmp.path()).unwrap();
         let work = tmp.join("work");
-        std::fs::create_dir_all(&work).unwrap();
-        for (name, mode) in [("tool", 0o755), ("notes", 0o644)] {
+        std::fs::create_dir_all(work.join("kit/sub")).unwrap();
+        std::fs::create_dir_all(work.join("plain")).unwrap();
+        for (name, mode) in [
+            ("tool", 0o755),
+            ("notes", 0o644),
+            ("kit/sub/run", 0o700),
+            ("kit/readme", 0o644),
+            ("plain/a", 0o644),
+        ] {
             std::fs::write(work.join(name), "x").unwrap();
             let perms = std::fs::Permissions::from_mode(mode);
             std::fs::set_permissions(work.join(name), perms).unwrap();
@@ -2829,8 +2989,9 @@ mod tests {
             assert_eq!(queued, review.can_approve(), "{script}");
             let problems = &review.plan.problems;
             assert!(review.plan.can_run(), "{script}: {problems:?}");
-            let marks: Vec<_> = (review.plan.changes.iter())
-                .filter_map(|c| exec_risk(c, script, &work))
+            let changes = &review.plan.changes;
+            let marks: Vec<_> = (changes.iter().enumerate())
+                .filter_map(|(i, c)| exec_risk(c, &changes[..i], script, &work))
                 .collect();
             (review.can_approve(), marks)
         };
@@ -2846,14 +3007,29 @@ mod tests {
         high("mkdir -p docs/sbin\nmv a.txt docs/sbin/x", MakesProgram);
         high("cp a.txt run.sh", MakesProgram);
         high("echo x > setup.EXE", MakesProgram);
+        // The copy keeps the permission to run, whatever its new name.
+        high("cp tool docs/x", CopiesProgram);
+        high("cp -p tool docs/x", CopiesProgram);
+        high("mv tool docs/notes2", CopiesProgram);
+        high("cp -r kit docs/kit2", CopiesProgram);
+        // Made or changed by the script first: its state is unknown.
+        high("echo x > made\ncp made docs/made", CopiesProgram);
+        high("cp a.txt b\nmv b docs/b", CopiesProgram);
+        high("echo x >> plain/a\ncp -r plain docs/p", CopiesProgram);
         // The control: a plain copy onto a file that does not run.
         assert_eq!(risk_of("cp a.txt notes"), (true, vec![]));
         assert_eq!(risk_of("cp a.txt docs/binder.txt"), (true, vec![]));
+        assert_eq!(risk_of("cp notes docs/n"), (true, vec![]));
+        assert_eq!(risk_of("cp -r plain docs/p"), (true, vec![]));
+        assert_eq!(risk_of("echo x > made\ncp a.txt docs/a"), (true, vec![]));
     }
 
     #[test]
     fn a_file_the_script_runs_by_its_path_is_marked() {
-        let root = Path::new("/w");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        // A plain file: copying it is no risk of its own.
+        std::fs::write(root.join("a.txt"), "x").unwrap();
         let change = script_safety::Change {
             line: 1,
             kind: script_safety::ChangeKind::Copy,
@@ -2867,7 +3043,7 @@ mod tests {
             "Copy-Item a.txt docs/x; .\\docs/x",
         ] {
             assert_eq!(
-                exec_risk(&change, script, root),
+                exec_risk(&change, &[], script, root),
                 Some(ExecRisk::MakesProgram),
                 "{script}"
             );
@@ -2878,7 +3054,62 @@ mod tests {
             "./docs/xy",
             "./docs/x.d/y",
         ] {
-            assert_eq!(exec_risk(&change, script, root), None, "{script}");
+            assert_eq!(exec_risk(&change, &[], script, root), None, "{script}");
+        }
+    }
+
+    #[test]
+    fn a_script_that_writes_and_runs_from_the_folder_is_a_high_risk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("w");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("tool.sh"), "x").unwrap();
+        let in_root = format!("cp tool.sh docs/x\n{}/docs/y", root.display());
+        let high = |script: &str, shell: Shell| {
+            let plan = script_safety::plan(script, &root, shell);
+            let mut audit = audit_script_security(script, &root, false, false);
+            add_exec_risks(&mut audit, script, &plan, &root, false);
+            let marked = (audit.findings.iter()).any(|f| f.rule_name == "RUNS_FOLDER_PROGRAM");
+            assert_eq!(marked, writes_and_runs_from_folder(script, &plan, &root));
+            assert!(!marked || audit.overall_risk >= SecurityRiskLevel::HighWarning);
+            marked
+        };
+        for script in [
+            // Z01: the analyzer refuses it; the audit still marks it.
+            "mkdir -p docs/t\ncp tool.sh docs/t/ls\n'export' PATH=./docs/t:$PATH\nls",
+            "mkdir -p docs/t\ncp tool.sh docs/t/ls\nexport PATH=./docs/t:$PATH\nls",
+            "mkdir -p docs/t\ncp tool.sh docs/t/ls\ndocs/t/ls",
+            "cp tool.sh docs/t\nPATH=./docs ls",
+            // The paths need not match.
+            "echo x > a.txt\n./other",
+            "touch a.txt; ./docs/run --go",
+            "cp tool.sh b.sh && \"./docs/x\"",
+            "cp tool.sh b\nif true; then docs/x; fi",
+            "cp tool.sh b\nX=1 env ./docs/x",
+            "cp tool.sh b\nsh ./docs/x",
+            "cp tool.sh b\n. docs/x",
+            "cp tool.sh b\necho $(docs/x)",
+            in_root.as_str(),
+        ] {
+            assert!(high(script, Shell::Sh), "{script}");
+        }
+        for script in [
+            "Copy-Item tool.sh docs/x; & .\\docs\\x.ps1",
+            "New-Item -ItemType File a.txt\n$env:Path = \".\\docs;\" + $env:Path\nGet-ChildItem",
+        ] {
+            assert!(high(script, Shell::PowerShell), "{script}");
+        }
+        for script in [
+            // It runs nothing from the folder.
+            "cp tool.sh b.sh\nls docs\ncat docs/a.txt",
+            "mkdir -p docs/t\n/bin/ls docs",
+            "cp tool.sh b\n~/bin/x",
+            // It writes nothing.
+            "./docs/x",
+            "ls docs; docs/t/ls",
+            "Copy-Item tool.sh docs/x; Get-ChildItem .\\docs",
+        ] {
+            assert!(!high(script, Shell::Sh), "{script}");
         }
     }
 
