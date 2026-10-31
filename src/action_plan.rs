@@ -919,6 +919,8 @@ fn absent(p: &Path) -> io::Result<()> {
 struct Copying<'a> {
     budget: u64,
     cancel: &'a AtomicBool,
+    /// The run's random nonce, in its passing names.
+    nonce: &'a str,
 }
 
 /// How much of a file is copied between checks of the stop request.
@@ -1016,10 +1018,19 @@ fn copy_in(from: &Path, to: &Path, cp: &mut Copying, top: bool) -> io::Result<()
 
 /// The name a copy to `to` is written under until it is whole: in the same folder,
 /// so the rename to `to` stays on one drive. It carries the run's id (its folder
-/// name), so one left behind is known to be the run's.
-fn part_name(to: &Path, run_dir: &Path, step: usize) -> PathBuf {
+/// name) and the run's random `nonce`, so one left behind is known to be the run's
+/// and no one else's name is guessed.
+fn part_name(to: &Path, run_dir: &Path, step: usize, nonce: &str) -> PathBuf {
     let run = run_dir.file_name().unwrap_or_default().to_string_lossy();
-    to.with_file_name(format!(".aifm-copy-{run}-{step}.part"))
+    to.with_file_name(format!(".aifm-copy-{run}-{step}-{nonce}.part"))
+}
+
+/// A random nonce for a run's passing names: 64 bits, from the system.
+fn run_nonce() -> io::Result<String> {
+    let mut b = [0u8; script_runs::NONCE_HEX / 2];
+    getrandom::getrandom(&mut b)
+        .map_err(|e| io::Error::other(format!("no random numbers: {e}")))?;
+    Ok(hex::encode(b))
 }
 
 /// SHA-256 of a file's contents, or of a folder's names, kinds and contents in name
@@ -1221,9 +1232,11 @@ pub fn execute(
     };
     let journal = run_dir.join("log.json");
     script_runs::write_log(&journal, &log)?;
+    let nonce = run_nonce()?;
     let mut cp = Copying {
         budget: COPY_LIMIT,
         cancel,
+        nonce: &nonce,
     };
     let mut done = 0;
     let mut error = None;
@@ -1326,6 +1339,8 @@ fn run_step(
                 part: None,
                 to: to.clone(),
                 src_hash: None,
+                src_len: None,
+                nonce: None,
                 dir: true,
             });
             write(log)?;
@@ -1347,12 +1362,18 @@ fn run_step(
             // taken meanwhile leaves whatever is at `to` alone. A crash between the
             // rename and that record leaves the copy behind; the intent (with the
             // source's hash) is the clue for finding it, not a claim to it.
-            let part = part_name(&to, run_dir, n);
+            // The passing name carries the run's random nonce and is made only if
+            // free (`create_new`, `create_dir`); undo takes it back only by that
+            // exact name and while it is no larger than the source.
+            let part = part_name(&to, run_dir, n, cp.nonce);
             let src_hash = tree_hash(&from, cp)?;
+            let src_len = script_runs::tree_len(&from)?;
             log.entries.push(Entry::Intent {
                 part: Some(part.clone()),
                 to: to.clone(),
                 src_hash: Some(src_hash),
+                src_len: Some(src_len),
+                nonce: Some(cp.nonce.to_string()),
                 dir,
             });
             write(log)?;
@@ -2170,6 +2191,7 @@ mod tests {
         let mut cp = Copying {
             budget: 0,
             cancel: &go,
+            nonce: "",
         };
         let r = copy_new(&f.root.join("docs"), &f.root.join("d3"), &mut cp);
         assert!(r.is_err());
@@ -2196,6 +2218,7 @@ mod tests {
         let mut cp = Copying {
             budget: 10,
             cancel: &go,
+            nonce: "",
         };
         copy_new(&f.root.join("docs"), &f.root.join("d2"), &mut cp).unwrap();
         assert_eq!(cp.budget, 9);
@@ -2653,6 +2676,51 @@ mod tests {
         assert!(!n.exists());
     }
 
+    /// Each run picks its own random nonce (64 bits) and writes a copy under a
+    /// passing name that carries it, as the intent says.
+    #[test]
+    fn each_run_names_its_passing_names_with_its_own_nonce() {
+        let f = folder();
+        let c = check(
+            &plan(r#"{"op":"copy","from":"a.txt","to":"c.txt"}"#),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let s2 = seen.clone();
+        BEFORE_ACT.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |journal: &Path| {
+                let log = script_runs::read_log(journal).unwrap();
+                if let Some(Entry::Intent {
+                    part: Some(part),
+                    nonce: Some(nonce),
+                    ..
+                }) = log.entries.last()
+                {
+                    let run = journal.parent().unwrap().file_name().unwrap();
+                    let want = format!(".aifm-copy-{}-0-{nonce}.part", run.to_string_lossy());
+                    assert_eq!(part.file_name().unwrap().to_string_lossy(), want);
+                    s2.borrow_mut().push(nonce.clone());
+                }
+            }))
+        });
+        for _ in 0..2 {
+            let out = run(&f, &c);
+            assert!(out.error.is_none(), "{:?}", out.error);
+            script_runs::undo(&out.run_dir, true).unwrap();
+        }
+        BEFORE_ACT.with(|h| *h.borrow_mut() = None);
+        let seen = seen.borrow();
+        assert_eq!(seen.len(), 2);
+        assert_ne!(seen[0], seen[1]);
+        for n in seen.iter() {
+            assert!(
+                n.len() >= 16 && n.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{n}"
+            );
+        }
+    }
+
     /// The names under `dir` that look like a copy's passing name.
     fn parts(dir: &Path) -> Vec<String> {
         fs::read_dir(dir)
@@ -2672,14 +2740,19 @@ mod tests {
             &f.root,
         );
         assert!(c.can_run(), "{:?}", c.problems);
-        let to = f.root.join("c.txt");
         let theirs = Rc::new(RefCell::new(PathBuf::new()));
         let t2 = theirs.clone();
         BEFORE_ACT.with(|h| {
             *h.borrow_mut() = Some(Box::new(move |journal: &Path| {
-                let part = part_name(&to, journal.parent().unwrap(), 0);
-                fs::write(&part, "theirs").unwrap();
-                *t2.borrow_mut() = part;
+                let log = script_runs::read_log(journal).unwrap();
+                let Some(Entry::Intent {
+                    part: Some(part), ..
+                }) = log.entries.last()
+                else {
+                    panic!("{log:?}")
+                };
+                fs::write(part, "theirs").unwrap();
+                *t2.borrow_mut() = part.clone();
             }))
         });
         let out = run(&f, &c);
@@ -2989,9 +3062,11 @@ mod tests {
         };
         let stop = AtomicBool::new(false);
         // One byte over a budget of none: it fails after writing.
+        let nonce = "0123456789abcdef";
         let mut cp = Copying {
             budget: 0,
             cancel: &stop,
+            nonce,
         };
         let e = run_step(&c, &c.steps[0], 0, &run_dir, &journal, &mut log, &mut cp);
         assert!(e.is_err());
@@ -3003,15 +3078,18 @@ mod tests {
                 part: Some(part),
                 to,
                 src_hash: Some(src_hash),
+                src_len: Some(1),
+                nonce: Some(n),
                 ..
             }] => {
                 assert_eq!(to, &f.root.join("c.txt"));
                 assert_eq!(src_hash, &hex::encode(Sha256::digest(b"a")));
+                assert_eq!(n, nonce);
                 part.clone()
             }
             other => panic!("{other:?}"),
         };
-        assert_eq!(part, f.root.join(".aifm-copy-r-0.part"));
+        assert_eq!(part, f.root.join(format!(".aifm-copy-r-0-{nonce}.part")));
         assert!(part.exists());
         let mut log = on_disk;
         assert!(script_runs::undo_in(&run_dir, &mut log, true).complete);
@@ -3038,6 +3116,7 @@ mod tests {
         let mut cp = Copying {
             budget: COPY_LIMIT,
             cancel: &stop,
+            nonce: "",
         };
         let e = copy_new(&f.root.join("docs"), &f.root.join("d2"), &mut cp).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::Interrupted);

@@ -41,15 +41,21 @@ pub enum Entry {
     /// folder is removed only once it is empty. Anything else in it keeps it.
     MadeDir { path: PathBuf },
     /// A new folder about to be made at `to`, or a copy about to be written under the
-    /// passing name `part` and renamed to `to`. Only `part` is the run's: `to` is the
-    /// run's once a `Created` entry says so. `src_hash` (SHA-256 of a copy's source)
-    /// is a clue for finding a copy a crash left at `to`, not a claim to it.
+    /// passing name `part` and renamed to `to`. Only `part` is the run's, and only
+    /// while its name carries the run's random `nonce` and it is no larger than the
+    /// source was (`src_len` bytes): `to` is the run's once a `Created` entry says
+    /// so. `src_hash` (SHA-256 of a copy's source) is a clue for finding a copy a
+    /// crash left at `to`, not a claim to it.
     Intent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         part: Option<PathBuf>,
         to: PathBuf,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         src_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        src_len: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nonce: Option<String>,
         dir: bool,
     },
     /// A path that was at `from` before the script ran, and is now at `to`.
@@ -592,14 +598,23 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
                 let never = fs::symlink_metadata(to).is_err() && kind_is(from, *dir);
                 never || (ours(to, *dir) && free(from) && mv(to, from))
             }
-            Entry::Created { path, dir }
-            | Entry::Intent {
+            Entry::Created { path, dir } => match fs::symlink_metadata(path) {
+                Err(_) => true,
+                Ok(_) => ours(path, *dir) && mv(path, &slot(&away, i, path)),
+            },
+            Entry::Intent {
                 part: Some(path),
                 dir,
+                src_len,
+                nonce,
                 ..
             } => match fs::symlink_metadata(path) {
                 Err(_) => true,
-                Ok(_) => ours(path, *dir) && mv(path, &slot(&away, i, path)),
+                Ok(_) => {
+                    part_is_ours(run_dir, path, nonce.as_deref(), *src_len)
+                        && ours(path, *dir)
+                        && mv(path, &slot(&away, i, path))
+                }
             },
             // Whatever is at `to` is not the run's without a `Created` entry.
             Entry::Intent { part: None, .. } => true,
@@ -690,6 +705,41 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
     out
 }
 
+/// Bytes in the files under `p` (or of the file `p`), links not followed.
+pub(crate) fn tree_len(p: &Path) -> io::Result<u64> {
+    let meta = fs::symlink_metadata(p)?;
+    if !meta.is_dir() {
+        return Ok(meta.len());
+    }
+    let mut n = 0u64;
+    for e in fs::read_dir(p)? {
+        n = n.saturating_add(tree_len(&e?.path())?);
+    }
+    Ok(n)
+}
+
+/// The shortest random nonce a passing name is taken back with: 64 bits in hex.
+pub(crate) const NONCE_HEX: usize = 16;
+
+/// A copy's passing name is taken back only when its name is the run's exactly
+/// (`.aifm-copy-<run>-<step>-<nonce>.part`, with the journaled random nonce) and it
+/// is no larger than the source was: anything else there is not the copy the run
+/// started, and is left.
+fn part_is_ours(run_dir: &Path, part: &Path, nonce: Option<&str>, src_len: Option<u64>) -> bool {
+    let (Some(nonce), Some(src_len)) = (nonce, src_len) else {
+        return false;
+    };
+    let run = run_dir.file_name().unwrap_or_default().to_string_lossy();
+    let name = part.file_name().unwrap_or_default().to_string_lossy();
+    let step = name
+        .strip_prefix(&format!(".aifm-copy-{run}-"))
+        .and_then(|r| r.strip_suffix(&format!("-{nonce}.part")));
+    nonce.len() >= NONCE_HEX
+        && nonce.bytes().all(|b| b.is_ascii_hexdigit())
+        && step.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        && tree_len(part).is_ok_and(|n| n <= src_len)
+}
+
 /// The names left in a folder, a few of them and how many more.
 fn left_in(dir: &Path) -> Vec<String> {
     const SHOWN: usize = 10;
@@ -724,6 +774,55 @@ pub(crate) fn other_volume_dir() -> Option<tempfile::TempDir> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A copy's passing name is taken back only by its exact name (the run's id and
+    /// the journaled nonce) and while no larger than the source: any other is left.
+    #[test]
+    fn a_passing_name_is_taken_back_only_by_its_nonce_and_size() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("work");
+        let run_dir = tmp.path().join("runs/r1");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+        let n = "0123456789abcdef";
+        let intent = |name: &str, body: &str, len: u64, nonce: Option<&str>| {
+            let part = root.join(name);
+            fs::write(&part, body).unwrap();
+            Entry::Intent {
+                part: Some(part),
+                to: root.join("c.txt"),
+                src_hash: None,
+                src_len: Some(len),
+                nonce: nonce.map(str::to_string),
+                dir: false,
+            }
+        };
+        let entries = vec![
+            intent(&format!(".aifm-copy-r1-0-{n}.part"), "abc", 3, Some(n)),
+            intent(".aifm-copy-r1-1-fedcba9876543210.part", "abc", 3, Some(n)),
+            intent(&format!(".aifm-copy-r1-2-{n}.part"), "abcd", 3, Some(n)),
+            intent(&format!(".aifm-copy-r1-3-{n}.part"), "ab", 2, None),
+            intent(&format!(".aifm-copy-r2-4-{n}.part"), "ab", 2, Some(n)),
+            intent(".aifm-copy-r1-5-abcd.part", "ab", 2, Some("abcd")),
+            intent(&format!(".aifm-copy-r1-x-{n}.part"), "ab", 2, Some(n)),
+        ];
+        let mut log = RunLog {
+            root: root.clone(),
+            entries,
+            notes: Vec::new(),
+            undone: false,
+            done: Vec::new(),
+        };
+        let u = undo_in(&run_dir, &mut log, true);
+        assert_eq!((u.restored, u.skipped.len()), (1, 6), "{u:?}");
+        assert!(!root.join(format!(".aifm-copy-r1-0-{n}.part")).exists());
+        let mut left: Vec<String> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left.len(), 6, "{left:?}");
+    }
 
     /// A journal write that fails leaves the old journal whole, and a `.tmp` left
     /// behind is not what is read.
