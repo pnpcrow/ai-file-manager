@@ -812,8 +812,25 @@ fn absent(p: &Path) -> io::Result<()> {
     }
 }
 
-/// Copies `from` to `to`, which must not exist, refusing links, within `budget`.
-fn copy_new(from: &Path, to: &Path, budget: &mut u64) -> io::Result<()> {
+/// What the copies of one run may still write, and the stop request they check.
+struct Copying<'a> {
+    budget: u64,
+    cancel: &'a AtomicBool,
+}
+
+/// How much of a file is copied between checks of the stop request.
+const COPY_CHUNK: u64 = 8 << 20;
+
+fn stopped() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "stopped")
+}
+
+/// Copies `from` to `to`, which must not exist, refusing links, within the budget.
+/// A stop request is checked before each file and folder and between chunks.
+fn copy_new(from: &Path, to: &Path, cp: &mut Copying) -> io::Result<()> {
+    if cp.cancel.load(Ordering::SeqCst) {
+        return Err(stopped());
+    }
     let meta = fs::symlink_metadata(from)?;
     if meta.file_type().is_symlink() {
         return Err(io::Error::other(format!("link: {}", from.display())));
@@ -822,20 +839,30 @@ fn copy_new(from: &Path, to: &Path, budget: &mut u64) -> io::Result<()> {
         fs::create_dir(to)?;
         for e in fs::read_dir(from)? {
             let e = e?;
-            copy_new(&e.path(), &to.join(e.file_name()), budget)?;
+            copy_new(&e.path(), &to.join(e.file_name()), cp)?;
         }
         return Ok(());
     }
-    let src = fs::File::open(from)?;
+    let mut src = fs::File::open(from)?.take(cp.budget + 1);
     let mut dst = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(to)?;
-    let n = io::copy(&mut src.take(*budget + 1), &mut dst)?;
-    if n > *budget {
+    let mut n = 0;
+    loop {
+        let got = io::copy(&mut (&mut src).take(COPY_CHUNK), &mut dst)?;
+        if got == 0 {
+            break;
+        }
+        n += got;
+        if cp.cancel.load(Ordering::SeqCst) {
+            return Err(stopped());
+        }
+    }
+    if n > cp.budget {
         return Err(io::Error::other("the copies are larger than 1 GiB"));
     }
-    *budget -= n;
+    cp.budget -= n;
     dst.set_permissions(meta.permissions())
 }
 
@@ -940,7 +967,10 @@ pub fn execute(
     };
     let journal = run_dir.join("log.json");
     script_runs::write_log(&journal, &log)?;
-    let mut budget = COPY_LIMIT;
+    let mut cp = Copying {
+        budget: COPY_LIMIT,
+        cancel,
+    };
     let mut done = 0;
     let mut error = None;
     for (n, s) in c.steps.iter().enumerate() {
@@ -948,9 +978,17 @@ pub fn execute(
             error = Some(if is_ko { "멈춤" } else { "stopped" }.to_string());
             break;
         }
-        let r = run_step(c, s, n, &run_dir, &journal, &mut log, &mut budget);
+        let r = run_step(c, s, n, &run_dir, &journal, &mut log, &mut cp);
         if let Err(e) = r {
-            error = Some(format!("{} ({})", step_name(s), e));
+            error = Some(if e.kind() == io::ErrorKind::Interrupted {
+                format!(
+                    "{} ({})",
+                    step_name(s),
+                    if is_ko { "멈춤" } else { "stopped" }
+                )
+            } else {
+                format!("{} ({})", step_name(s), e)
+            });
             break;
         }
         done += 1;
@@ -1007,7 +1045,7 @@ fn run_step(
     run_dir: &Path,
     journal: &Path,
     log: &mut RunLog,
-    budget: &mut u64,
+    cp: &mut Copying,
 ) -> io::Result<()> {
     let to = fresh(&c.root, &s.to)?;
     let from = match &s.from {
@@ -1039,7 +1077,7 @@ fn run_step(
                 dir,
             });
             write(log)?;
-            copy_new(&from, &to, budget)?;
+            copy_new(&from, &to, cp)?;
         }
         ChangeKind::Move => {
             let (from, dir) = from.expect("a move has a source");
@@ -1728,8 +1766,12 @@ mod tests {
         assert!(c.can_run());
         // The source loses a file after the check: the copy fails half way.
         fs::create_dir(f.root.join("docs/sub")).unwrap();
-        let mut budget = 0;
-        let r = copy_new(&f.root.join("docs"), &f.root.join("d3"), &mut budget);
+        let go = AtomicBool::new(false);
+        let mut cp = Copying {
+            budget: 0,
+            cancel: &go,
+        };
+        let r = copy_new(&f.root.join("docs"), &f.root.join("d3"), &mut cp);
         assert!(r.is_err());
         assert!(f.root.join("d3").exists());
         fs::remove_dir_all(f.root.join("d3")).unwrap();
@@ -1750,11 +1792,15 @@ mod tests {
     #[test]
     fn copies_keep_contents_and_do_not_overwrite() {
         let f = folder();
-        let mut budget = 10;
-        copy_new(&f.root.join("docs"), &f.root.join("d2"), &mut budget).unwrap();
-        assert_eq!(budget, 9);
+        let go = AtomicBool::new(false);
+        let mut cp = Copying {
+            budget: 10,
+            cancel: &go,
+        };
+        copy_new(&f.root.join("docs"), &f.root.join("d2"), &mut cp).unwrap();
+        assert_eq!(cp.budget, 9);
         assert_eq!(read(f.root.join("d2/b.txt")), "b");
-        let e = copy_new(&f.root.join("a.txt"), &f.root.join("d2/b.txt"), &mut budget);
+        let e = copy_new(&f.root.join("a.txt"), &f.root.join("d2/b.txt"), &mut cp);
         assert_eq!(e.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(read(f.root.join("d2/b.txt")), "b");
     }
@@ -1940,5 +1986,23 @@ mod tests {
         script_runs::write_log(&dir.join("log.json"), &log).unwrap();
         assert!(script_runs::undo(&dir, true).unwrap().complete);
         assert_eq!(read(f.root.join("a.txt")), "a");
+    }
+
+    /// A stop request is seen inside a copy, not only between steps.
+    #[test]
+    fn a_copy_stops_when_asked() {
+        let f = folder();
+        let stop = AtomicBool::new(true);
+        let mut cp = Copying {
+            budget: COPY_LIMIT,
+            cancel: &stop,
+        };
+        let e = copy_new(&f.root.join("docs"), &f.root.join("d2"), &mut cp).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Interrupted);
+        assert!(!f.root.join("d2").exists());
+        // A single file too.
+        let e = copy_new(&f.root.join("a.txt"), &f.root.join("a2.txt"), &mut cp).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Interrupted);
+        assert!(!f.root.join("a2.txt").exists());
     }
 }
