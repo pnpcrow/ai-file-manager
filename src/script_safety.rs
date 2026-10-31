@@ -432,6 +432,9 @@ enum Word {
     Param(String),
     /// `(…)`, with its inner code.
     Group(String),
+    /// sh: a statement that is a `{ …; }` group or a `( … )` subshell, with its
+    /// inner code (read where it stands, not with the line's other nested code).
+    Block { inner: String, subshell: bool },
     /// Anything else: strings with expansion, member access, script blocks, globs.
     Expr(String),
     /// `,`, `=` and redirections.
@@ -445,6 +448,8 @@ impl Word {
             Word::Var(n) => format!("${n}"),
             Word::Param(p) => format!("-{p}"),
             Word::Group(g) => format!("({g})"),
+            Word::Block { inner, subshell } if *subshell => format!("({inner})"),
+            Word::Block { inner, .. } => format!("{{{inner}}}"),
         }
     }
 }
@@ -571,6 +576,18 @@ impl Lexer<'_> {
                 '{' => match self.matching(self.i) {
                     Some(end) => {
                         let inner: String = self.c[self.i + 1..end].iter().collect();
+                        // `{ ls; }`: a group needs the space and the `;` (else `{a,b}`
+                        // is a word).
+                        let group =
+                            inner.starts_with([' ', '\t']) && inner.trim_end().ends_with(';');
+                        if !self.shell.ps() && self.stmt.is_empty() && group {
+                            self.stmt.push(Word::Block {
+                                inner,
+                                subshell: false,
+                            });
+                            self.i = end + 1;
+                            continue;
+                        }
                         self.out.nested.push((inner.clone(), false));
                         self.stmt.push(Word::Expr(format!("{{{inner}}}")));
                         self.i = end + 1;
@@ -587,6 +604,14 @@ impl Lexer<'_> {
                 '(' => match self.matching(self.i) {
                     Some(end) => {
                         let inner: String = self.c[self.i + 1..end].iter().collect();
+                        if !self.shell.ps() && self.stmt.is_empty() {
+                            self.stmt.push(Word::Block {
+                                inner,
+                                subshell: true,
+                            });
+                            self.i = end + 1;
+                            continue;
+                        }
                         self.out.nested.push((inner.clone(), false));
                         self.stmt.push(Word::Group(inner));
                         self.i = end + 1;
@@ -2537,10 +2562,15 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
-        for (inner, hashtable) in lexed.nested {
-            if !hashtable {
-                self.count_sets(&inner);
-            }
+        let blocks = lexed.statements.iter().flatten().filter_map(|w| match w {
+            Word::Block { inner, .. } => Some(inner.clone()),
+            _ => None,
+        });
+        let inner: Vec<String> = blocks
+            .chain(lexed.nested.into_iter().filter(|n| !n.1).map(|n| n.0))
+            .collect();
+        for text in inner {
+            self.count_sets(&text);
         }
     }
 
@@ -2555,6 +2585,26 @@ impl<'a> Ctx<'a> {
         for (inner, hashtable) in &lexed.nested {
             self.nested(inner, *hashtable, line);
         }
+    }
+
+    /// `{ …; }` runs its statements here; `( … )` too, but what it sets and where it
+    /// `cd`s to end with it.
+    fn block(&mut self, words: &[Word], inner: &str, subshell: bool, line: usize) {
+        if self.pipe_in.is_some() || !strip_redirect_targets(words).is_empty() {
+            // `ls | ( … )`, `( … ) x`: what comes in, or a group taken for a name.
+            return self.problem(
+                line,
+                Reason::Dynamic(format!("command name {}", words[0].text())),
+            );
+        }
+        let kept = subshell.then(|| (self.vars.clone(), self.base.clone()));
+        self.nested(inner, false, line);
+        if let Some((vars, base)) = kept {
+            self.vars = vars;
+            self.base = base;
+        }
+        self.pipe_in = None;
+        self.pipe_out = false;
     }
 
     fn nested(&mut self, text: &str, hashtable: bool, line: usize) {
@@ -2667,6 +2717,9 @@ impl<'a> Ctx<'a> {
         let Some(first) = words.first() else {
             return;
         };
+        if let Word::Block { inner, subshell } = first {
+            return self.block(words, inner, *subshell, line);
+        }
         if let Some(why) = odd_command_word(first, self.shell) {
             // `"export" PATH=…`, `ex''port`, `\export`, `$cmd`, `docs/t/ls`: the reader
             // could take it for another command than the one that runs.
@@ -4337,6 +4390,72 @@ mod tests {
         ] {
             assert_eq!(reasons(&ps(script, &root)), [], "{script}");
         }
+    }
+
+    #[test]
+    fn sh_groups_and_subshells_are_read_inside() {
+        let (_t, root) = folder();
+        for script in [
+            "{ ls; }",
+            "( ls )",
+            "(ls docs)",
+            "( ( ls ) )",
+            "{ ls; } > out.txt",
+        ] {
+            let p = sh(script, &root);
+            assert!(p.can_run(), "{script}: {:?}", p.problems);
+        }
+        let p = sh("{ touch b.txt; mv a.txt docs/a.txt; }", &root);
+        assert!(p.can_run(), "{:?}", p.problems);
+        assert_eq!(
+            p.changes,
+            [
+                change(1, ChangeKind::Write, None, root.join("b.txt")),
+                change(
+                    1,
+                    ChangeKind::Move,
+                    Some(root.join("a.txt")),
+                    root.join("docs/a.txt")
+                ),
+            ]
+        );
+        let p = sh("(mv a.txt docs/)", &root);
+        assert!(p.can_run(), "{:?}", p.problems);
+        assert_eq!(p.changes[0].to, root.join("docs/a.txt"));
+        // Each rule still holds inside.
+        assert!(!sh("( rm -rf / )", &root).can_run());
+        assert_eq!(
+            reasons(&sh("{ rm a.txt; }", &root)),
+            [Reason::DeleteNotAlone]
+        );
+        assert!(!sh("( curl http://x )", &root).can_run());
+        // What a subshell sets ends with it; a group's goes on.
+        let p = sh("(X=docs/b.txt); cp a.txt \"$X\"", &root);
+        assert_eq!(reasons(&p), [Reason::UnknownPath("$X".into())]);
+        let p = sh("{ X=docs/b.txt; }; cp a.txt \"$X\"", &root);
+        assert!(p.can_run(), "{:?}", p.problems);
+        assert_eq!(p.changes[0].to, root.join("docs/b.txt"));
+        let p = sh("X=a.txt; (X=docs/b.txt); cp \"$X\" c.txt", &root);
+        assert!(!p.can_run(), "set twice: unknown");
+        let p = sh("( cd docs ); touch q", &root);
+        assert!(
+            p.changes.iter().any(|c| c.to == root.join("q")),
+            "{:?}",
+            p.changes
+        );
+        // Not a group: a word, piped input, more words, or after a keyword.
+        for script in [
+            "{ls}",
+            "{rm,a.txt}",
+            "ls | ( cat )",
+            "( ls ) x",
+            "X=1 ( ls )",
+            "if true; then ( ls ); fi",
+        ] {
+            assert!(!sh(script, &root).can_run(), "{script}");
+        }
+        // PowerShell is unchanged: `( … )` is a value, `{ … }` a script block.
+        assert!(ps("(Get-ChildItem docs)", &root).can_run());
     }
 
     #[test]
