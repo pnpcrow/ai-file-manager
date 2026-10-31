@@ -236,6 +236,9 @@ pub struct Step {
     pub kind: ChangeKind,
     pub from: Option<Rel>,
     pub to: Rel,
+    /// It makes, moves, copies or trashes a folder (not a file). Part of what the user
+    /// approves: if a file became a folder since, the list differs and is asked again.
+    pub dir: bool,
 }
 
 /// What [`check`] found.
@@ -755,12 +758,13 @@ fn step(
     bytes: &mut u64,
     entries: &mut usize,
 ) -> Result<Vec<Step>, Why> {
-    let one = |kind, from| {
+    let one = |kind, from, k: Kind| {
         vec![Step {
             action: i,
             kind,
             from,
             to: to.clone(),
+            dir: k == Kind::Dir,
         }]
     };
     match a {
@@ -781,18 +785,19 @@ fn step(
                     kind: ChangeKind::CreateDir,
                     from: None,
                     to: p.to_vec(),
+                    dir: true,
                 });
             }
             Ok(steps)
         }
         Action::Trash { .. } => {
-            sim.source(&to)?;
+            let k = sim.source(&to)?;
             sim.events.push(Event::Gone(to.clone()));
-            Ok(one(ChangeKind::Delete, None))
+            Ok(one(ChangeKind::Delete, None, k))
         }
         Action::Move { .. } | Action::Rename { .. } | Action::Copy { .. } => {
             let from = from.expect("these name a source");
-            sim.source(&from)?;
+            let source = sim.source(&from)?;
             if to.starts_with(&from) {
                 return Err(Why::IntoItself(shown(&from)));
             }
@@ -810,7 +815,7 @@ fn step(
             } else {
                 ChangeKind::Move
             };
-            Ok(one(k, Some(from)))
+            Ok(one(k, Some(from), source))
         }
     }
 }
@@ -1113,6 +1118,16 @@ fn run_step(
         }
         None => None,
     };
+    let kind_changed = || {
+        io::Error::other(if s.dir {
+            "no longer a folder"
+        } else {
+            "now a folder"
+        })
+    };
+    if from.as_ref().is_some_and(|(_, dir)| *dir != s.dir) {
+        return Err(kind_changed());
+    }
     let write = |log: &RunLog| script_runs::write_log(journal, log);
     match s.kind {
         ChangeKind::CreateDir => {
@@ -1152,6 +1167,9 @@ fn run_step(
             let m = fs::symlink_metadata(&to)?;
             if m.file_type().is_symlink() {
                 return Err(io::Error::other("link"));
+            }
+            if m.is_dir() != s.dir {
+                return Err(kind_changed());
             }
             let stored = script_runs::slot(&run_dir.join("trash"), n, &to);
             log.entries.push(Entry::Trashed {
@@ -2075,6 +2093,33 @@ mod tests {
         script_runs::write_log(&dir.join("log.json"), &log).unwrap();
         assert!(script_runs::undo(&dir, true).unwrap().complete);
         assert_eq!(read(f.root.join("a.txt")), "a");
+    }
+
+    /// A step runs only on the kind of thing it was approved for.
+    #[test]
+    fn a_file_that_became_a_folder_is_not_touched() {
+        for op in [
+            r#"{"op":"trash","path":"a.txt"}"#,
+            r#"{"op":"move","from":"a.txt","to":"z.txt"}"#,
+            r#"{"op":"copy","from":"a.txt","to":"z.txt"}"#,
+        ] {
+            let f = folder();
+            let c = check(&plan(op), &f.root);
+            assert!(c.can_run() && !c.steps[0].dir, "{:?}", c.problems);
+            fs::remove_file(f.root.join("a.txt")).unwrap();
+            fs::create_dir(f.root.join("a.txt")).unwrap();
+            fs::write(f.root.join("a.txt/in.txt"), "in").unwrap();
+            // A new check sees a different list, so the review asks again.
+            assert_ne!(check(&plan(op), &f.root).steps, c.steps);
+            let out = run(&f, &c);
+            assert_eq!(out.done, 0, "{op}");
+            assert!(out.error.is_some(), "{op}");
+            assert_eq!(read(f.root.join("a.txt/in.txt")), "in");
+            assert!(!f.root.join("z.txt").exists());
+        }
+        let f = folder();
+        let c = check(&plan(r#"{"op":"mkdir","path":"n"}"#), &f.root);
+        assert!(c.steps[0].dir);
     }
 
     /// A stop request is seen inside a copy, not only between steps.

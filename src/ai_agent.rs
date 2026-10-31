@@ -4813,6 +4813,24 @@ mod tests {
         assert!(!work.join("a.txt").exists() && work.join("keep/sub").is_dir());
     }
 
+    #[test]
+    fn a_file_replaced_by_a_folder_needs_a_new_approval() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let plan = r#"{"actions": [{"op": "trash", "path": "a.txt"}]}"#;
+        let (mut agent, work) = planned(&tmp, plan);
+        agent.plan_review.as_mut().unwrap().user_confirmed_trash = true;
+        // The same name, now a folder with things in it.
+        std::fs::remove_file(work.join("a.txt")).unwrap();
+        std::fs::create_dir(work.join("a.txt")).unwrap();
+        std::fs::write(work.join("a.txt/in.txt"), "in").unwrap();
+        assert!(!agent.approve_plan(true));
+        assert!(agent.status_message.clone().unwrap().contains("바뀌어"));
+        let review = agent.plan_review.as_ref().unwrap();
+        assert!(review.checked.steps[0].dir && !review.can_approve());
+        assert!(work.join("a.txt/in.txt").exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_plan_whose_folder_now_leads_elsewhere_does_not_run() {
