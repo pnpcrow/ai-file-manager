@@ -930,11 +930,11 @@ fn stopped() -> io::Error {
 
 /// `to` itself was already there when the copy began: nothing under it is the copy's.
 #[derive(Debug)]
-struct Taken;
+struct Taken(String);
 
 impl std::fmt::Display for Taken {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("already there")
+        write!(f, "'{}' is already there", self.0)
     }
 }
 
@@ -942,6 +942,20 @@ impl std::error::Error for Taken {}
 
 fn is_taken(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|i| i.is::<Taken>())
+}
+
+/// A step's error in words. The hidden passing name being someone else's is told
+/// apart from the planned name being taken.
+fn in_words(e: &io::Error, is_ko: bool) -> String {
+    match e.get_ref().and_then(|i| i.downcast_ref::<Taken>()) {
+        Some(Taken(name)) if is_ko => format!(
+            "복사할 때 잠시 쓰는 숨은 이름 '{name}'이(가) 이미 있습니다. 다른 것이라 건드리지 않았습니다"
+        ),
+        Some(Taken(name)) => format!(
+            "the hidden name '{name}' the copy is written under first is already there; it is not the run's and was left alone"
+        ),
+        None => script_runs::explain(e, is_ko),
+    }
 }
 
 /// Copies `from` to `to`, which must not exist, refusing links, within the budget.
@@ -954,7 +968,8 @@ fn copy_new(from: &Path, to: &Path, cp: &mut Copying) -> io::Result<()> {
 fn copy_in(from: &Path, to: &Path, cp: &mut Copying, top: bool) -> io::Result<()> {
     let taken = |e: io::Error| {
         if top && e.kind() == io::ErrorKind::AlreadyExists {
-            io::Error::new(io::ErrorKind::AlreadyExists, Taken)
+            let name = to.file_name().unwrap_or_default().to_string_lossy();
+            io::Error::new(io::ErrorKind::AlreadyExists, Taken(name.into_owned()))
         } else {
             e
         }
@@ -1213,11 +1228,7 @@ pub fn execute(
         }
         let r = run_step(c, s, n, &run_dir, &journal, &mut log, &mut cp);
         if let Err(e) = r {
-            error = Some(format!(
-                "{} ({})",
-                step_name(s),
-                script_runs::explain(&e, is_ko)
-            ));
+            error = Some(format!("{} ({})", step_name(s), in_words(&e, is_ko)));
             break;
         }
         done += 1;
@@ -2376,7 +2387,10 @@ mod tests {
         let out = run(&f, &c);
         BEFORE_ACT.with(|h| *h.borrow_mut() = None);
         let e = out.error.clone().unwrap();
-        assert!(e.contains("같은 이름이 이미 있습니다"), "{e}");
+        assert!(
+            e.contains("같은 이름이 이미 있습니다") && !e.contains("숨은"),
+            "{e}"
+        );
         assert!(out.rolled_back.unwrap().complete);
         assert_eq!(read(to.clone()), "theirs");
         assert_eq!(parts(&f.root), Vec::<String>::new());
@@ -2554,7 +2568,8 @@ mod tests {
         });
         let out = run(&f, &c);
         BEFORE_ACT.with(|h| *h.borrow_mut() = None);
-        assert!(out.error.is_some());
+        let e = out.error.unwrap();
+        assert!(e.contains("숨은 이름 '.aifm-copy-"), "{e}");
         assert!(out.rolled_back.unwrap().complete);
         assert_eq!(read(theirs.borrow().clone()), "theirs");
         assert!(!f.root.join("c.txt").exists());
