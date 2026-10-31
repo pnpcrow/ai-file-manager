@@ -435,6 +435,8 @@ pub struct Undone {
     pub skipped: Vec<String>,
     /// Every step of the run is undone now.
     pub complete: bool,
+    /// Of `skipped`, those that would have to cross drives: trying again does not help.
+    pub other_drive: usize,
 }
 
 /// Puts back what the run in `run_dir` changed, newest first. What the run created
@@ -469,6 +471,15 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
         if log.done.contains(&i) {
             continue;
         }
+        // A rename that fails because it would cross drives is told apart.
+        let mut crossed = false;
+        let mut mv = |from: &Path, to: &Path| match move_path(from, to) {
+            Ok(()) => true,
+            Err(e) => {
+                crossed |= e.kind() == io::ErrorKind::CrossesDevices;
+                false
+            }
+        };
         let done = match e {
             Entry::Trashed {
                 original,
@@ -477,18 +488,15 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
             } => {
                 // Journaled before the move: if it never happened, nothing is to undo.
                 let never = fs::symlink_metadata(stored).is_err() && kind_is(original, *dir);
-                never
-                    || (is_dir(stored) == *dir
-                        && free(original)
-                        && move_path(stored, original).is_ok())
+                never || (is_dir(stored) == *dir && free(original) && mv(stored, original))
             }
             Entry::Moved { from, to, dir } => {
                 let never = fs::symlink_metadata(to).is_err() && kind_is(from, *dir);
-                never || (ours(to, *dir) && free(from) && move_path(to, from).is_ok())
+                never || (ours(to, *dir) && free(from) && mv(to, from))
             }
             Entry::Created { path, dir } => match fs::symlink_metadata(path) {
                 Err(_) => true,
-                Ok(_) => ours(path, *dir) && move_path(path, &slot(&away, i, path)).is_ok(),
+                Ok(_) => ours(path, *dir) && mv(path, &slot(&away, i, path)),
             },
             Entry::BackedUp {
                 original,
@@ -498,8 +506,7 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
                 let cleared = if free(original) {
                     true
                 } else {
-                    parent_inside(original, &root)
-                        && move_path(original, &slot(&away, i, original)).is_ok()
+                    parent_inside(original, &root) && mv(original, &slot(&away, i, original))
                 };
                 let mut budget = BACKUP_LIMIT;
                 is_dir(stored) == *dir
@@ -515,6 +522,19 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
         if done {
             out.restored += 1;
             log.done.push(i);
+        } else if crossed {
+            out.other_drive += 1;
+            out.skipped.push(if is_ko {
+                format!(
+                    "'{}'은(는) 되돌리기 보관 폴더와 다른 드라이브에 있어 옮길 수 없습니다. 다시 시도해도 같으니, 필요하면 직접 정리해 주세요",
+                    at.display()
+                )
+            } else {
+                format!(
+                    "'{}' is on another drive than the undo folder and cannot be moved there. Trying again will not help; tidy it up yourself if needed",
+                    at.display()
+                )
+            });
         } else {
             out.skipped.push(if is_ko {
                 format!(
@@ -628,6 +648,7 @@ mod tests {
                 restored: 1,
                 skipped: vec![],
                 complete: true,
+                other_drive: 0,
             }
         );
         assert_eq!(read(f.root.join("docs/b.txt")), "b");

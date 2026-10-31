@@ -2158,6 +2158,9 @@ mod tests {
         assert_eq!(out.done, 1);
         let u = out.rolled_back.unwrap();
         assert!(!u.complete && u.skipped.len() == 1, "{u:?}");
+        // Told apart: it is on another drive, and trying again will not help.
+        assert_eq!(u.other_drive, 1);
+        assert!(u.skipped[0].contains("다른 드라이브"), "{u:?}");
         assert!(!out.log.undone);
         let note = out.log.notes.last().unwrap();
         assert!(note.contains("모두 되돌리지는 못했습니다"), "{note}");

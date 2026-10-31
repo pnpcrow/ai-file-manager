@@ -1094,6 +1094,17 @@ impl LargeAiAgent {
         // Rolled back only when undo found every step undone; otherwise the record
         // can be undone again.
         let rolled_back = out.rolled_back.as_ref().is_some_and(|u| u.complete);
+        // Undo again only helps with what is not on another drive.
+        let retry = out
+            .rolled_back
+            .as_ref()
+            .is_some_and(|u| u.skipped.len() > u.other_drive);
+        let next = match (retry, is_ko) {
+            (true, true) => "기록에서 남은 항목을 확인하고 [되돌리기]를 다시 눌러 주세요.",
+            (true, false) => "Check what is left in the record and press Undo again.",
+            (false, true) => "다른 드라이브에 있어 되돌리지 못한 항목은 다시 시도해도 같으니, 기록을 보고 직접 정리해 주세요.",
+            (false, false) => "What is on another drive cannot be undone by trying again; check the record and tidy it up yourself.",
+        };
         let message = match (&out.error, rolled_back, is_ko) {
             (None, _, true) => format!("✅ 승인한 작업 계획을 마쳤습니다 ({}단계).", out.done),
             (None, _, false) => format!("✅ The approved plan is done ({} step(s)).", out.done),
@@ -1101,11 +1112,11 @@ impl LargeAiAgent {
             (Some(e), true, false) => {
                 format!("⚠ The plan stopped and what it did was rolled back: {e}")
             }
-            (Some(e), false, true) => format!(
-                "❌ 작업 계획이 멈췄고, 한 일을 모두 되돌리지는 못했습니다: {e}. 기록에서 남은 항목을 확인하고 [되돌리기]를 다시 눌러 주세요."
-            ),
+            (Some(e), false, true) => {
+                format!("❌ 작업 계획이 멈췄고, 한 일을 모두 되돌리지는 못했습니다: {e}. {next}")
+            }
             (Some(e), false, false) => format!(
-                "❌ The plan stopped, and not everything it did could be rolled back: {e}. Check what is left in the record and press Undo again."
+                "❌ The plan stopped, and not everything it did could be rolled back: {e}. {next}"
             ),
         };
         self.status_message = Some(message);
@@ -1470,10 +1481,20 @@ impl LargeAiAgent {
                     (true, true) => format!("↩ 되돌렸습니다: {n}건"),
                     (true, false) => format!("↩ Undone: {n} step(s)"),
                     (false, true) => format!(
-                        "⚠ 모두 되돌리지는 못했습니다: {n}건은 되돌렸고 {left}건은 그대로입니다. 기록을 확인하고 다시 시도해 주세요."
+                        "⚠ 모두 되돌리지는 못했습니다: {n}건은 되돌렸고 {left}건은 그대로입니다. {}",
+                        if left > done.other_drive {
+                            "기록을 확인하고 다시 시도해 주세요."
+                        } else {
+                            "다른 드라이브에 있어 다시 시도해도 같으니, 기록을 보고 직접 정리해 주세요."
+                        }
                     ),
                     (false, false) => format!(
-                        "⚠ Not everything was undone: {n} step(s) undone, {left} left as they are. Check the record and try again."
+                        "⚠ Not everything was undone: {n} step(s) undone, {left} left as they are. {}",
+                        if left > done.other_drive {
+                            "Check the record and try again."
+                        } else {
+                            "They are on another drive, so trying again will not help; tidy them up yourself."
+                        }
                     ),
                 });
                 true
@@ -5149,6 +5170,7 @@ mod tests {
                 restored: 0,
                 skipped: vec!["left".into()],
                 complete: false,
+                other_drive: 0,
             }),
             log,
         };
@@ -5167,10 +5189,64 @@ mod tests {
         let msg = agent.status_message.clone().unwrap();
         assert!(msg.contains("모두 되돌리지는 못했습니다"), "{msg}");
         assert!(!msg.contains("되돌렸습니다"), "{msg}");
+        assert!(msg.contains("[되돌리기]를 다시 눌러"), "{msg}");
         // Undo can be pressed again, and says what it did.
         assert!(agent.undo_run(0, true));
         assert!(agent.execution_history[0].undone);
         assert_eq!(agent.status_message.clone().unwrap(), "↩ 되돌렸습니다: 1건");
+    }
+
+    /// What failed only because it is on another drive is not worth trying again.
+    #[test]
+    fn a_rollback_left_on_another_drive_does_not_say_try_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let (mut agent, _work) = planned(&tmp, MOVE_PLAN);
+        let review = agent.plan_review.take().unwrap();
+        let run_dir = tmp.join("runs/r");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let log = script_runs::RunLog {
+            root: review.checked.root.clone(),
+            entries: vec![script_runs::Entry::Created {
+                path: review.checked.root.join("keep"),
+                dir: true,
+            }],
+            notes: Vec::new(),
+            undone: false,
+            done: Vec::new(),
+        };
+        script_runs::write_log(&run_dir.join("log.json"), &log).unwrap();
+        let out = action_plan::Outcome {
+            run_dir: run_dir.clone(),
+            done: 1,
+            error: Some("x".into()),
+            rolled_back: Some(script_runs::Undone {
+                restored: 0,
+                skipped: vec!["left".into()],
+                complete: false,
+                other_drive: 1,
+            }),
+            log,
+        };
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(out)).unwrap();
+        agent.plan_execution = Some(PlanJob {
+            rx,
+            review,
+            started: Instant::now(),
+            stop: CancelOnDrop::default(),
+        });
+        assert!(agent.poll_execution(true));
+        let rec = &agent.execution_history[0];
+        assert!(!rec.undone && rec.exit_code == 1);
+        assert!(rec.notes.contains(&"left".to_string()));
+        let msg = agent.status_message.clone().unwrap();
+        assert!(msg.contains("모두 되돌리지는 못했습니다"), "{msg}");
+        assert!(!msg.contains("되돌렸습니다"), "{msg}");
+        assert!(
+            !msg.contains("다시 눌러") && msg.contains("직접 정리"),
+            "{msg}"
+        );
     }
 
     #[test]
