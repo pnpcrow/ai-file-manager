@@ -2869,6 +2869,13 @@ impl<'a> Ctx<'a> {
                 self.problem(line, Reason::Special(v));
                 None
             }
+            // sh looks a relative `cd docs` up in CDPATH first; `./docs` it does not.
+            Some(v)
+                if !self.shell.ps() && !(v == "." || v.starts_with("./") || v.starts_with('/')) =>
+            {
+                self.problem(line, Reason::Option(name.into(), v));
+                None
+            }
             Some(v) => self.checked(line, &v, literal),
             None => {
                 self.problem(line, Reason::UnknownPath(w.text()));
@@ -4032,10 +4039,10 @@ mod tests {
         let unknown = |p: &str| Reason::UnknownPath(p.into());
         let p = sh("cd \"$X\"\nrm b.txt", &root);
         assert_eq!(reasons(&p), vec![unknown("$X"), unknown("b.txt")]);
-        let p = sh("cd \"$X\"\ncd docs\nrm b.txt", &root);
+        let p = sh("cd \"$X\"\ncd ./docs\nrm b.txt", &root);
         assert_eq!(
             reasons(&p),
-            vec![unknown("$X"), unknown("docs"), unknown("b.txt")]
+            vec![unknown("$X"), unknown("./docs"), unknown("b.txt")]
         );
     }
 
@@ -4475,8 +4482,24 @@ mod tests {
         );
         assert!(p.can_run(), "{:?}", p.problems);
         assert_eq!(p.changes[0].to, root.join("docs").join("x.txt"));
-        let p = sh("cd docs\nrm x.txt", &root);
+        let p = sh("cd ./docs\nrm x.txt", &root);
         assert_eq!(p.changes[0].to, root.join("docs").join("x.txt"));
+        let docs = root.join("docs").display().to_string();
+        let p = sh(&format!("cd '{docs}'\ncd .\nrm x.txt"), &root);
+        assert_eq!(p.changes[0].to, root.join("docs").join("x.txt"));
+        // A relative `cd` that does not start with `./` goes through CDPATH.
+        for (script, arg) in [
+            ("cd docs", "docs"),
+            ("D=docs\ncd \"$D\"", "docs"),
+            ("cd ..", ".."),
+            ("cd docs/../docs", "docs/../docs"),
+        ] {
+            assert_eq!(
+                reasons(&sh(script, &root)),
+                [Reason::Option("cd".into(), arg.into())],
+                "{script}"
+            );
+        }
     }
 
     #[test]

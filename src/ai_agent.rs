@@ -2176,7 +2176,7 @@ fn build_system_instruction(
             if cfg!(target_os = "macos") { "macOS" } else { "Linux" },
             "POSIX sh",
             "",
-            "ls, cat, head, tail, grep, wc, sort, find and similar read-only commands with their common options, plus mkdir, touch, cp, mv and rm",
+            "ls, cat, head, tail, grep, wc, sort, find and similar read-only commands with their common options, plus mkdir, touch, cp, mv and rm; write a cd folder as './name'",
             "rm",
             "eval, exec, xargs, sudo, other shells, a command ending in & (background)",
         ),
