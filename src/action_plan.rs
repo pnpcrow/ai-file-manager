@@ -1143,6 +1143,8 @@ mod tests {
             ("C:\\x", Why::Drive("C:\\x".into())),
             ("c:x", Why::Drive("c:x".into())),
             ("a:stream", Why::Drive("a:stream".into())),
+            ("ab:stream", Why::Drive("ab:stream".into())),
+            ("docs/a.txt:x", Why::Drive("docs/a.txt:x".into())),
             ("../x", Why::DotPart("../x".into())),
             ("a/../../x", Why::DotPart("a/../../x".into())),
             ("a\\..\\x", Why::DotPart("a\\..\\x".into())),
@@ -1180,6 +1182,10 @@ mod tests {
             rel_path(&"n/".repeat(600)),
             Err(Why::PathTooLong(_))
         ));
+        // Shallow, short parts, but too many bytes in all.
+        let wide = vec!["n".repeat(250); 5].join("/");
+        assert!(matches!(rel_path(&wide), Err(Why::PathTooLong(_))));
+        assert!(rel_path(&vec!["n".repeat(250); 4].join("/")).is_ok());
         for ok in [
             "a.txt",
             "docs/b.txt",
