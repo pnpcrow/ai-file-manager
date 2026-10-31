@@ -950,7 +950,24 @@ fn copy_new(from: &Path, to: &Path, cp: &mut Copying) -> io::Result<()> {
         return Err(io::Error::other("the copies are larger than 1 GiB"));
     }
     cp.budget -= n;
-    dst.set_permissions(kept(meta.permissions()))
+    dst.set_permissions(kept(meta.permissions()))?;
+    dst.sync_all()
+}
+
+/// The name a copy to `to` is written under until it is whole: in the same folder,
+/// so the rename to `to` stays on one drive.
+fn part_name(to: &Path, step: usize) -> PathBuf {
+    to.with_file_name(format!(".aifm-copy-{step}-{}.part", std::process::id()))
+}
+
+/// Makes a rename in `p`'s folder last through a crash, where the system allows it.
+fn sync_parent(p: &Path) {
+    #[cfg(unix)]
+    if let Some(dir) = p.parent() {
+        let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+    }
+    #[cfg(not(unix))]
+    let _ = p;
 }
 
 /// What a copy keeps of a file's permissions: reading and writing, never running it
@@ -1188,14 +1205,25 @@ fn run_step(
         ChangeKind::Copy => {
             let (from, dir) = from.expect("a copy has a source");
             absent(&to)?;
-            // Journaled first: a copy cut short is still taken back.
+            // Written under a passing name beside `to`, synced, then renamed: a copy
+            // cut short (or a crash) never leaves part of a file under the planned
+            // name. Both names are journaled first, so either is taken back.
+            let part = part_name(&to, n);
             log.entries.push(Entry::Created {
                 path: to.clone(),
                 dir,
             });
+            log.entries.push(Entry::Created {
+                path: part.clone(),
+                dir,
+            });
             write(log)?;
             before_act(journal);
-            copy_new(&from, &to, cp)?;
+            copy_new(&from, &part, cp)?;
+            rename_new(&part, &to)?;
+            sync_parent(&to);
+            // Gone under that name now.
+            log.entries.pop();
         }
         ChangeKind::Move => {
             let (from, dir) = from.expect("a move has a source");
@@ -2286,10 +2314,67 @@ mod tests {
             *seen.borrow(),
             vec![
                 (1, ("created", false)),
-                (2, ("created", false)),
+                // The copy's own name and the name it is written under.
+                (3, ("created", false)),
                 (3, ("moved", false)),
                 (4, ("trashed", false)),
             ]
+        );
+    }
+
+    /// K1: a copy cut short leaves nothing under the planned name, and what it wrote
+    /// is in the journal to be taken back.
+    #[test]
+    fn a_copy_cut_short_never_has_the_planned_name() {
+        let f = folder();
+        let c = check(
+            &plan(r#"{"op":"copy","from":"a.txt","to":"c.txt"}"#),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        let run_dir = f.runs.join("r");
+        fs::create_dir_all(&run_dir).unwrap();
+        let journal = run_dir.join("log.json");
+        let mut log = RunLog {
+            root: c.root.clone(),
+            entries: Vec::new(),
+            notes: Vec::new(),
+            undone: false,
+            done: Vec::new(),
+        };
+        let stop = AtomicBool::new(false);
+        // One byte over a budget of none: it fails after writing.
+        let mut cp = Copying {
+            budget: 0,
+            cancel: &stop,
+        };
+        let e = run_step(&c, &c.steps[0], 0, &run_dir, &journal, &mut log, &mut cp);
+        assert!(e.is_err());
+        assert!(!f.root.join("c.txt").exists());
+        let on_disk = script_runs::read_log(&journal).unwrap();
+        let part = match &on_disk.entries[..] {
+            [Entry::Created { path: a, .. }, Entry::Created { path: b, .. }] => {
+                assert_eq!(a, &f.root.join("c.txt"));
+                b.clone()
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(part.parent(), Some(f.root.as_path()));
+        assert!(part.exists());
+        let mut log = on_disk;
+        assert!(script_runs::undo_in(&run_dir, &mut log, true).complete);
+        assert!(!part.exists() && !f.root.join("c.txt").exists());
+        // A whole copy keeps only its own name.
+        let out = run(&f, &c);
+        assert_eq!(out.done, 1, "{:?}", out.error);
+        assert_eq!(read(f.root.join("c.txt")), "a");
+        let names: Vec<_> = fs::read_dir(&f.root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(
+            !names.iter().any(|n| n.to_string_lossy().ends_with(".part")),
+            "{names:?}"
         );
     }
 
