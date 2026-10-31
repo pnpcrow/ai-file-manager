@@ -1081,6 +1081,15 @@ const DYNAMIC: &[&str] = &[
     "sv",
     "new-variable",
     "nv",
+    "remove-variable",
+    "rv",
+    "clear-variable",
+    "clv",
+    // `Set-Item env:PATH …`, `Set-Item "variable:$n" …`, `Set-Item function:ls …`.
+    "set-item",
+    "si",
+    "clear-item",
+    "cli",
     "import-module",
     "ipmo",
     "wsl",
@@ -4418,6 +4427,50 @@ mod tests {
         ] {
             assert_eq!(ps(script, &root).problems, vec![], "{script}");
         }
+    }
+
+    #[test]
+    fn powershell_may_not_change_variables_or_the_environment_by_name() {
+        let (_t, root) = folder();
+        for script in [
+            "Set-Item env:PATH 'x'",
+            "Set-Item -LiteralPath Env:\\PATH 'x'",
+            "$k = 'PATH'; Set-Item \"env:$k\" 'x'",
+            "$e = 'env:'; Set-Item ($e + 'PATH') 'x'",
+            "si env:PATH 'x'",
+            "Clear-Item env:PATH",
+            "New-Item env:X -Value 'x'",
+            "New-Item -Path env: -Name X -Value 'x'",
+            "$k = 'X'; New-Item \"env:$k\" -Value 'x'",
+            "Set-Content env:PATH 'x'",
+            "$k = 'env:PATH'; Set-Content $k 'x'",
+            "Add-Content env:PATH 'x'",
+            "Remove-Item env:PATH",
+            "Copy-Item 'a.txt' env:X",
+            "$env:PATH = 'x'",
+            "${env:PATH} = 'x'",
+            "[Environment]::SetEnvironmentVariable('PATH', 'x')",
+            "[System.Environment]::SetEnvironmentVariable($k, 'x')",
+            "Set-Variable -Name $n -Value 1",
+            "Set-Variable x 1",
+            "New-Variable -Name $n -Value 1",
+            "Remove-Variable $n",
+            "Clear-Variable -Name $n",
+            "Set-Item \"variable:$n\" 1",
+            "Set-Item function:ls { 'x' }",
+        ] {
+            let p = ps(script, &root);
+            assert!(!p.can_run(), "{script}");
+            assert!(
+                !reasons(&p)
+                    .iter()
+                    .any(|r| matches!(r, Reason::UnknownCommand(_))),
+                "{script}: refused as code, not as an unknown command: {:?}",
+                reasons(&p)
+            );
+        }
+        // Reading the environment is still fine.
+        assert!(ps("Write-Output $env:PATH", &root).can_run());
     }
 
     #[test]
