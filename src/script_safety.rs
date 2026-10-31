@@ -1215,6 +1215,50 @@ fn odd_assignment_target(words: &[Word]) -> Option<String> {
     Some(target.iter().map(Word::text).collect::<Vec<_>>().join(" "))
 }
 
+/// A PowerShell `++` or `--` whose operand is more than a variable:
+/// `$f.Attributes++`, `++$f.Attributes`, `(…).Attributes--`. Like `=`, it sets a
+/// property of the item. `$i++` and `--$i` are variables.
+fn odd_step(words: &[Word]) -> Option<String> {
+    let plain = |t: &str| {
+        let t = t
+            .strip_prefix("++")
+            .or_else(|| t.strip_prefix("--"))
+            .unwrap_or(t);
+        let t = t
+            .strip_suffix("++")
+            .or_else(|| t.strip_suffix("--"))
+            .unwrap_or(t);
+        t.strip_prefix('$')
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_'))
+    };
+    words.iter().enumerate().find_map(|(i, w)| {
+        let dashes = "--".to_string();
+        let t = match w {
+            Word::Lit {
+                text,
+                quoted: false,
+            }
+            | Word::Expr(text) => text,
+            // `-- $f.Attributes` is read as an option named `-`.
+            Word::Param(p) if p == "-" => &dashes,
+            _ => return None,
+        };
+        if !contains_unquoted(t, "++") && !contains_unquoted(t, "--") {
+            return None;
+        }
+        if t == "++" || t == "--" {
+            // `$i ++`, `-- $i`.
+            let var = |j: Option<usize>| matches!(j.and_then(|j| words.get(j)), Some(Word::Var(_)));
+            if var(i.checked_sub(1)) || var(Some(i + 1)) {
+                return None;
+            }
+        } else if plain(t) {
+            return None;
+        }
+        Some(t.clone())
+    })
+}
+
 /// Types a value may not be cast to: they make a type, and so a static call, from
 /// a string (`[type]'System.IO.File'`).
 const TYPE_MAKERS: &[&str] = &["type", "runtimetype", "activator", "appdomain", "delegate"];
@@ -2533,6 +2577,10 @@ impl<'a> Ctx<'a> {
         }
         // Assignments.
         if self.shell.ps() {
+            if let Some(step) = odd_step(words) {
+                // `$f.Attributes++` sets the property, like `=`.
+                return self.problem(line, Reason::Dynamic(step));
+            }
             match words {
                 [Word::Var(n), Word::Op(eq), rest @ ..] if eq == "=" => {
                     let value = self.value_of(rest);
@@ -4273,6 +4321,18 @@ mod tests {
             "Get-ChildItem | ForEach-Object { $_.IsReadOnly = $true }",
             "[IO.File]::x = 1",
             "$env:Path += ';x'",
+            // `++` and `--` set the property too, before or after it.
+            "(Get-Item 'a.txt').Directory.Parent.GetDirectories('out')[0].GetFiles('victim.txt')[0].Attributes++",
+            "$f = Get-Item 'a.txt'; $f.Attributes++",
+            "$f = Get-Item 'a.txt'; ++$f.Attributes",
+            "$f = Get-Item 'a.txt'; $f.Attributes--",
+            "$f = Get-Item 'a.txt'; --$f.Attributes",
+            "$f = Get-Item 'a.txt'; $f.Attributes ++",
+            "$f = Get-Item 'a.txt'; -- $f.Attributes",
+            "++(Get-Item 'a.txt').Attributes",
+            "[void](Get-Item 'a.txt').Attributes++",
+            "Write-Output ((Get-Item 'a.txt').Attributes++)",
+            "$x = $f.Attributes++",
         ] {
             let r = reasons(&ps(script, &root));
             assert!(
@@ -4285,6 +4345,8 @@ mod tests {
             "$n = 1; $n += 2; [int]$m = 3; $a, $b = 1, 2",
             "$list = @(1, 2); $list[0] = 5",
             "for ($i = 0; $i -lt 2; $i++) { Write-Output $i }",
+            "$i = 0; $i++; ++$i; $i--; --$i; $i ++; -- $i",
+            "Write-Output 'a--b' \"c++\"",
         ] {
             assert_eq!(ps(script, &root).problems, vec![], "{script}");
         }
