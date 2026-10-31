@@ -1000,9 +1000,48 @@ fn copy_in(from: &Path, to: &Path, cp: &mut Copying, top: bool) -> io::Result<()
 }
 
 /// The name a copy to `to` is written under until it is whole: in the same folder,
-/// so the rename to `to` stays on one drive.
-fn part_name(to: &Path, step: usize) -> PathBuf {
-    to.with_file_name(format!(".aifm-copy-{step}-{}.part", std::process::id()))
+/// so the rename to `to` stays on one drive. It carries the run's id (its folder
+/// name), so one left behind is known to be the run's.
+fn part_name(to: &Path, run_dir: &Path, step: usize) -> PathBuf {
+    let run = run_dir.file_name().unwrap_or_default().to_string_lossy();
+    to.with_file_name(format!(".aifm-copy-{run}-{step}.part"))
+}
+
+/// SHA-256 of a file's contents, or of a folder's names, kinds and contents in name
+/// order: a clue for finding a copy left by a crash, not a proof of anything.
+fn tree_hash(p: &Path, cp: &Copying) -> io::Result<String> {
+    fn feed(p: &Path, h: &mut Sha256, cp: &Copying, top: bool) -> io::Result<()> {
+        if cp.cancel.load(Ordering::SeqCst) {
+            return Err(stopped());
+        }
+        let meta = fs::symlink_metadata(p)?;
+        if meta.file_type().is_symlink() {
+            h.update(b"l");
+        } else if meta.is_dir() {
+            h.update(b"d");
+            let mut names: Vec<_> = fs::read_dir(p)?
+                .map(|e| e.map(|e| e.file_name()))
+                .collect::<io::Result<_>>()?;
+            names.sort();
+            for name in names {
+                let bytes = name.as_encoded_bytes();
+                h.update((bytes.len() as u64).to_le_bytes());
+                h.update(bytes);
+                feed(&p.join(&name), h, cp, false)?;
+            }
+            h.update(b"e");
+        } else {
+            if !top {
+                h.update(b"f");
+                h.update(meta.len().to_le_bytes());
+            }
+            io::copy(&mut fs::File::open(p)?, h)?;
+        }
+        Ok(())
+    }
+    let mut h = Sha256::new();
+    feed(p, &mut h, cp, true)?;
+    Ok(hex::encode(h.finalize()))
 }
 
 /// Makes a rename in `p`'s folder last through a crash, where the system allows it.
@@ -1289,39 +1328,33 @@ fn run_step(
             absent(&to)?;
             // Written under a passing name beside `to`, synced, then renamed: a copy
             // cut short (or a crash) never leaves part of a file under the planned
-            // name. Both names are journaled first, so either is taken back.
-            let part = part_name(&to, n);
-            log.entries.push(Entry::Created {
-                path: to.clone(),
-                dir,
-            });
-            log.entries.push(Entry::Created {
-                path: part.clone(),
+            // name. Only what the journal names is the run's: `to` is journaled once
+            // the rename has made it, never before, so a stop, a failure or a name
+            // taken meanwhile leaves whatever is at `to` alone. A crash between the
+            // rename and that record leaves the copy behind; the intent (with the
+            // source's hash) is the clue for finding it, not a claim to it.
+            let part = part_name(&to, run_dir, n);
+            let src_hash = tree_hash(&from, cp)?;
+            log.entries.push(Entry::Intent {
+                part: part.clone(),
+                to: to.clone(),
+                src_hash,
                 dir,
             });
             write(log)?;
             before_act(journal);
-            if let Err(e) = copy_new(&from, &part, cp) {
+            if let Err(e) = copy_new(&from, &part, cp).and_then(|()| rename_new(&part, &to)) {
                 if is_taken(&e) {
-                    // The passing name is someone else's (there before, or made since
-                    // the journal was written): neither name is ours, so both are left.
-                    log.entries.truncate(log.entries.len() - 2);
+                    // The passing name is someone else's: nothing here is ours.
+                    log.entries.pop();
                     // A failed write is tried again when the run ends.
                     let _ = write(log);
                 }
                 return Err(e);
             }
-            if let Err(e) = rename_new(&part, &to) {
-                // `to` is not ours (something took the name while copying): only the
-                // passing name is taken back, and `to` is never touched.
-                let at = log.entries.len() - 2;
-                log.entries.remove(at);
-                let _ = write(log);
-                return Err(e);
-            }
             sync_parent(&to);
-            // Gone under that name now.
-            log.entries.pop();
+            log.entries.push(Entry::Created { path: to, dir });
+            write(log)?;
         }
         ChangeKind::Move => {
             let (from, dir) = from.expect("a move has a source");
@@ -1388,6 +1421,7 @@ fn before_act(_journal: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{cell::RefCell, rc::Rc};
 
     struct Folder {
         _tmp: tempfile::TempDir,
@@ -1960,9 +1994,11 @@ mod tests {
         );
         assert_eq!(read(out.run_dir.join("trash/5/docs/c.txt")), "b");
         let journal = script_runs::read_log(&out.run_dir.join("log.json")).unwrap();
-        assert_eq!(journal.entries.len(), 6);
+        // Six steps, and the copy's intent.
+        assert_eq!(journal.entries.len(), 7);
         let undone = script_runs::undo(&out.run_dir, true).unwrap();
         assert!(undone.complete, "{:?}", undone.skipped);
+        assert_eq!(undone.restored, 6);
         assert_eq!(tree(&f.root), before);
         assert_eq!(read(f.root.join("docs/b.txt")), "b");
     }
@@ -2367,6 +2403,75 @@ mod tests {
         assert_eq!(read(to), "theirs");
     }
 
+    /// A copy stopped before it reached its name leaves what someone else put under
+    /// that name meanwhile, a file or a folder, through the rollback and an undo.
+    #[test]
+    fn a_name_taken_before_a_stopped_copy_is_left_alone() {
+        for (from, to) in [("a.txt", "c.txt"), ("docs", "d2")] {
+            let f = folder();
+            let c = check(
+                &plan(&format!(r#"{{"op":"copy","from":"{from}","to":"{to}"}}"#)),
+                &f.root,
+            );
+            assert!(c.can_run(), "{:?}", c.problems);
+            let to = f.root.join(to);
+            let theirs = to.clone();
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let asked = stop.clone();
+            BEFORE_ACT.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |_: &Path| {
+                    fs::create_dir(&theirs).unwrap();
+                    fs::write(theirs.join("mine"), "theirs").unwrap();
+                    asked.store(true, Ordering::SeqCst);
+                }))
+            });
+            let out = execute(&c, &f.runs, &stop, true).unwrap();
+            BEFORE_ACT.with(|h| *h.borrow_mut() = None);
+            assert!(out.error.unwrap().contains("멈춤"));
+            assert!(out.rolled_back.unwrap().complete);
+            assert_eq!(read(to.join("mine")), "theirs");
+            assert_eq!(parts(&f.root), Vec::<String>::new());
+            let _ = script_runs::undo(&out.run_dir, true);
+            assert_eq!(read(to.join("mine")), "theirs");
+        }
+    }
+
+    /// A crash right before a copy acts, with someone else's file made at the planned
+    /// name: undo from the journal on disk takes back nothing of theirs.
+    #[test]
+    fn an_undo_after_a_crash_in_a_copy_leaves_their_name_alone() {
+        for (from, to) in [("a.txt", "c.txt"), ("docs", "d2")] {
+            let f = folder();
+            let c = check(
+                &plan(&format!(r#"{{"op":"copy","from":"{from}","to":"{to}"}}"#)),
+                &f.root,
+            );
+            assert!(c.can_run(), "{:?}", c.problems);
+            let to = f.root.join(to);
+            let theirs = to.clone();
+            BEFORE_ACT.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |_: &Path| {
+                    fs::write(&theirs, "theirs").unwrap();
+                    panic!("crash");
+                }))
+            });
+            let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&f, &c)));
+            BEFORE_ACT.with(|h| *h.borrow_mut() = None);
+            assert!(crashed.is_err());
+            let run_dir = fs::read_dir(&f.runs)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let u = script_runs::undo(&run_dir, true).unwrap();
+            assert!(u.complete, "{u:?}");
+            assert_eq!(read(to), "theirs");
+            assert_eq!(read(f.root.join("a.txt")), "a");
+            assert_eq!(parts(&f.root), Vec::<String>::new());
+        }
+    }
+
     /// The names under `dir` that look like a copy's passing name.
     fn parts(dir: &Path) -> Vec<String> {
         fs::read_dir(dir)
@@ -2376,37 +2481,34 @@ mod tests {
             .collect()
     }
 
-    /// A passing name that is someone else's, there before the copy or made right
-    /// before it, is left alone with what is in it.
+    /// A passing name that is someone else's (made right before the copy: the name
+    /// carries the run's id) is left alone with what is in it.
     #[test]
     fn a_passing_name_that_is_not_ours_is_left_alone() {
-        for late in [false, true] {
-            let f = folder();
-            let c = check(
-                &plan(r#"{"op":"copy","from":"a.txt","to":"c.txt"}"#),
-                &f.root,
-            );
-            assert!(c.can_run(), "{:?}", c.problems);
-            let part = part_name(&f.root.join("c.txt"), 0);
-            let theirs = part.clone();
-            if late {
-                BEFORE_ACT.with(|h| {
-                    *h.borrow_mut() = Some(Box::new(move |_: &Path| {
-                        fs::write(&theirs, "theirs").unwrap();
-                    }))
-                });
-            } else {
+        let f = folder();
+        let c = check(
+            &plan(r#"{"op":"copy","from":"a.txt","to":"c.txt"}"#),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        let to = f.root.join("c.txt");
+        let theirs = Rc::new(RefCell::new(PathBuf::new()));
+        let t2 = theirs.clone();
+        BEFORE_ACT.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |journal: &Path| {
+                let part = part_name(&to, journal.parent().unwrap(), 0);
                 fs::write(&part, "theirs").unwrap();
-            }
-            let out = run(&f, &c);
-            BEFORE_ACT.with(|h| *h.borrow_mut() = None);
-            assert!(out.error.is_some(), "late {late}");
-            assert!(out.rolled_back.unwrap().complete, "late {late}");
-            assert_eq!(read(part.clone()), "theirs", "late {late}");
-            assert!(!f.root.join("c.txt").exists(), "late {late}");
-            let on_disk = script_runs::read_log(&out.run_dir.join("log.json")).unwrap();
-            assert_eq!(on_disk.entries, vec![], "late {late}");
-        }
+                *t2.borrow_mut() = part;
+            }))
+        });
+        let out = run(&f, &c);
+        BEFORE_ACT.with(|h| *h.borrow_mut() = None);
+        assert!(out.error.is_some());
+        assert!(out.rolled_back.unwrap().complete);
+        assert_eq!(read(theirs.borrow().clone()), "theirs");
+        assert!(!f.root.join("c.txt").exists());
+        let on_disk = script_runs::read_log(&out.run_dir.join("log.json")).unwrap();
+        assert_eq!(on_disk.entries, vec![]);
     }
 
     /// A folder mounted inside the working folder is another drive too: making
@@ -2635,7 +2737,6 @@ mod tests {
     /// at any point leaves a record that undo can follow.
     #[test]
     fn every_step_is_on_disk_in_the_journal_before_it_acts() {
-        use std::{cell::RefCell, rc::Rc};
         let f = folder();
         let c = check(
             &plan(
@@ -2652,6 +2753,7 @@ mod tests {
                 // What the newest entry names is not changed yet.
                 let state = match log.entries.last().unwrap() {
                     Entry::Created { path, .. } => ("created", path.exists()),
+                    Entry::Intent { part, to, .. } => ("intent", part.exists() || to.exists()),
                     Entry::Moved { to, .. } => ("moved", to.exists()),
                     Entry::Trashed { original, .. } => ("trashed", !original.exists()),
                     Entry::BackedUp { .. } => ("backup", true),
@@ -2666,10 +2768,10 @@ mod tests {
             *seen.borrow(),
             vec![
                 (1, ("created", false)),
-                // The copy's own name and the name it is written under.
-                (3, ("created", false)),
-                (3, ("moved", false)),
-                (4, ("trashed", false)),
+                // The copy's intent; its name is journaled once the copy is there.
+                (2, ("intent", false)),
+                (4, ("moved", false)),
+                (5, ("trashed", false)),
             ]
         );
     }
@@ -2704,14 +2806,18 @@ mod tests {
         assert!(e.is_err());
         assert!(!f.root.join("c.txt").exists());
         let on_disk = script_runs::read_log(&journal).unwrap();
+        // Only the intent: the planned name is never the run's until the copy is there.
         let part = match &on_disk.entries[..] {
-            [Entry::Created { path: a, .. }, Entry::Created { path: b, .. }] => {
-                assert_eq!(a, &f.root.join("c.txt"));
-                b.clone()
+            [Entry::Intent {
+                part, to, src_hash, ..
+            }] => {
+                assert_eq!(to, &f.root.join("c.txt"));
+                assert_eq!(src_hash, &hex::encode(Sha256::digest(b"a")));
+                part.clone()
             }
             other => panic!("{other:?}"),
         };
-        assert_eq!(part.parent(), Some(f.root.as_path()));
+        assert_eq!(part, f.root.join(".aifm-copy-r-0.part"));
         assert!(part.exists());
         let mut log = on_disk;
         assert!(script_runs::undo_in(&run_dir, &mut log, true).complete);

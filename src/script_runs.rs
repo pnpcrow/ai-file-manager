@@ -36,6 +36,16 @@ pub enum Entry {
     },
     /// A path that was not there before the script ran.
     Created { path: PathBuf, dir: bool },
+    /// A copy about to be written under the passing name `part` and renamed to `to`.
+    /// Only `part` is the run's: `to` is the run's once a `Created` entry says so.
+    /// `src_hash` (SHA-256 of the source) is a clue for finding a copy a crash left
+    /// at `to`, not a claim to it.
+    Intent {
+        part: PathBuf,
+        to: PathBuf,
+        src_hash: String,
+        dir: bool,
+    },
     /// A path that was at `from` before the script ran, and is now at `to`.
     Moved {
         from: PathBuf,
@@ -514,6 +524,9 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
                 false
             }
         };
+        // An intent whose passing name is gone (renamed, or never made) is not a step
+        // of its own to count.
+        let quiet = matches!(e, Entry::Intent { part, .. } if fs::symlink_metadata(part).is_err());
         let done = match e {
             Entry::Trashed {
                 original,
@@ -528,7 +541,10 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
                 let never = fs::symlink_metadata(to).is_err() && kind_is(from, *dir);
                 never || (ours(to, *dir) && free(from) && mv(to, from))
             }
-            Entry::Created { path, dir } => match fs::symlink_metadata(path) {
+            Entry::Created { path, dir }
+            | Entry::Intent {
+                part: path, dir, ..
+            } => match fs::symlink_metadata(path) {
                 Err(_) => true,
                 Ok(_) => ours(path, *dir) && mv(path, &slot(&away, i, path)),
             },
@@ -551,10 +567,10 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
         let at = match e {
             Entry::Trashed { original, .. } | Entry::BackedUp { original, .. } => original,
             Entry::Moved { from, .. } => from,
-            Entry::Created { path, .. } => path,
+            Entry::Created { path, .. } | Entry::Intent { part: path, .. } => path,
         };
         if done {
-            out.restored += 1;
+            out.restored += usize::from(!quiet);
             log.done.push(i);
         } else if crossed {
             out.other_drive += 1;
