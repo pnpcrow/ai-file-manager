@@ -783,8 +783,9 @@ impl LargeAiAgent {
             self.re_audit_pending(rule, is_ko);
             return false;
         }
-        // `plan` is the shown one (checked above); it may still break the rules.
-        let refused = if !plan.can_run() {
+        // `plan` is the shown one (checked above); it may still break the rules, and
+        // the button's checks (policy, confirmed high risk) hold here too.
+        let refused = if !plan.can_run() || !review.can_approve() {
             Some(if is_ko {
                 "⛔ 실행하지 않았습니다: 스크립트가 검토한 변경 목록과 다르거나 안전 규칙에 맞지 않습니다."
             } else {
@@ -2582,6 +2583,12 @@ mod tests {
             && agent.wait_execution(true, Duration::from_secs(60))
     }
 
+    #[cfg(unix)]
+    fn confirm_risk(agent: &mut LargeAiAgent) {
+        let review = agent.pending_review.as_mut().unwrap();
+        review.user_confirmed_high_risk = true;
+    }
+
     /// An agent keeping its runs in `tmp/runs`, reviewing `script` for `tmp/work`.
     fn reviewed(tmp: &Path, script: &str) -> (LargeAiAgent, PathBuf) {
         let work = tmp.join("work");
@@ -2610,6 +2617,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let tmp = dunce::canonicalize(tmp.path()).unwrap();
         let (mut agent, work) = reviewed(&tmp, "touch n.txt\nrm a.txt\necho done");
+        // Deletes are a high risk the user confirms.
+        confirm_risk(&mut agent);
         let review = agent.pending_review.as_ref().unwrap();
         assert_eq!(review.plan.changes.len(), 2);
         assert_eq!(
@@ -2655,6 +2664,13 @@ mod tests {
         assert!(!review.can_approve(), "a high risk is confirmed first");
         review.user_confirmed_high_risk = true;
         assert!(review.can_approve());
+        // Run without the button: the same checks hold.
+        let (mut agent, work) = reviewed(tmp.path(), "rm -rf docs");
+        assert!(!run(&mut agent), "a high risk is confirmed first");
+        assert!(work.join("docs").exists());
+        confirm_risk(&mut agent);
+        assert!(run(&mut agent));
+        assert!(!work.join("docs").exists());
     }
 
     #[cfg(unix)]
@@ -2689,6 +2705,8 @@ mod tests {
     fn deletes_wait_for_a_run_without_errors() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut agent, work) = reviewed(tmp.path(), "rm a.txt\nls missing-file");
+        // Deletes are a high risk the user confirms.
+        confirm_risk(&mut agent);
         assert!(run(&mut agent));
         assert!(work.join("a.txt").exists());
         assert!(agent.execution_history[0].notes[0].contains("지우지 않았습니다"));
@@ -2699,6 +2717,8 @@ mod tests {
     fn deletes_wait_for_a_run_without_error_output() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut agent, work) = reviewed(tmp.path(), "rm a.txt\nls missing-file || true");
+        // Deletes are a high risk the user confirms.
+        confirm_risk(&mut agent);
         assert!(agent.pending_review.as_ref().unwrap().plan.can_run());
         assert!(run(&mut agent));
         let rec = &agent.execution_history[0];
@@ -2712,6 +2732,8 @@ mod tests {
     fn a_script_over_its_time_limit_is_ended_and_deletes_nothing() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut agent, work) = reviewed(tmp.path(), "rm a.txt\nsleep 30\ntouch after.txt");
+        // Deletes are a high risk the user confirms.
+        confirm_risk(&mut agent);
         agent.script_timeout = Duration::from_millis(300);
         let start = Instant::now();
         assert!(agent.approve_and_execute_pending(true));
@@ -2734,6 +2756,8 @@ mod tests {
             tmp.path(),
             "rm a.txt\necho started\nsleep 30\ntouch after.txt",
         );
+        // Deletes are a high risk the user confirms.
+        confirm_risk(&mut agent);
         assert!(agent.approve_and_execute_pending(true));
         // One run at a time, and no undo meanwhile.
         agent.pending_review = reviewed(tmp.path(), "ls").0.pending_review;
