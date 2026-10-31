@@ -1334,10 +1334,7 @@ fn run_step(
                 log.entries.pop();
                 return Err(e);
             }
-            log.entries.push(Entry::Created {
-                path: to,
-                dir: true,
-            });
+            log.entries.push(Entry::MadeDir { path: to });
             write(log)?;
         }
         ChangeKind::Copy => {
@@ -2316,7 +2313,7 @@ mod tests {
         assert!(c.can_run(), "{:?}", c.problems);
     }
 
-    /// A rollback that cannot put everything back says so: here the folder it made
+    /// A rollback that cannot put everything back says so: here the copy it made
     /// cannot leave for the run's folder on another drive.
     #[cfg(unix)]
     #[test]
@@ -2328,13 +2325,15 @@ mod tests {
         let f = folder();
         let runs = other.path().join("runs");
         let c = check_in(
-            &plan(r#"{"op":"mkdir","path":"n"},{"op":"move","from":"a.txt","to":"n/a.txt"}"#),
+            &plan(
+                r#"{"op":"copy","from":"a.txt","to":"c.txt"},{"op":"move","from":"docs/b.txt","to":"b2.txt"}"#,
+            ),
             &f.root,
             Some(&runs),
         );
         assert!(c.can_run(), "{:?}", c.problems);
         // Gone after the review: step 2 fails.
-        fs::remove_file(f.root.join("a.txt")).unwrap();
+        fs::remove_file(f.root.join("docs/b.txt")).unwrap();
         let out = execute(&c, &runs, &AtomicBool::new(false), true).unwrap();
         assert_eq!(out.done, 1);
         let u = out.rolled_back.unwrap();
@@ -2346,7 +2345,7 @@ mod tests {
         let note = out.log.notes.last().unwrap();
         assert!(note.contains("모두 되돌리지는 못했습니다"), "{note}");
         assert!(!note.contains("되돌렸습니다"), "{note}");
-        assert!(f.root.join("n").is_dir());
+        assert_eq!(read(f.root.join("c.txt")), read(f.root.join("a.txt")));
     }
 
     /// A journal that can no longer be written still lets the run be taken back, from
@@ -2609,6 +2608,49 @@ mod tests {
             assert_eq!(read(n.join("x")), "theirs", "{text}");
             assert_eq!(read(f.root.join("a.txt")), "a", "{text}");
         }
+    }
+
+    /// An undo takes back only what the journal names inside the folders the run
+    /// made, deepest first, and removes a made folder only once it is empty. A folder
+    /// with something else in it stays, with the folders above it, and the undo says
+    /// it is not complete and what was kept.
+    #[test]
+    fn an_undo_keeps_a_made_folder_with_their_things_in_it() {
+        let f = folder();
+        let c = check(
+            &plan(
+                r#"{"op":"mkdir","path":"n"},{"op":"mkdir","path":"n/sub"},{"op":"mkdir","path":"n/empty"},
+                {"op":"move","from":"a.txt","to":"n/sub/a.txt"},{"op":"copy","from":"docs/b.txt","to":"n/c.txt"}"#,
+            ),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        let out = run(&f, &c);
+        assert!(out.error.is_none(), "{:?}", out.error);
+        let n = f.root.join("n");
+        fs::write(n.join("sub/theirs.txt"), "theirs").unwrap();
+        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        assert!(!u.complete, "{u:?}");
+        assert_eq!(read(n.join("sub/theirs.txt")), "theirs");
+        assert_eq!(read(f.root.join("a.txt")), "a");
+        assert!(!n.join("c.txt").exists() && !n.join("empty").exists());
+        assert_eq!(tree(&n), vec!["sub/", "sub/theirs.txt"]);
+        let kept = |p: &str| {
+            u.skipped
+                .iter()
+                .any(|s| s.contains(&format!("{p}' 폴더는")))
+        };
+        assert!(kept("n/sub") && kept("n") && u.skipped.len() == 2, "{u:?}");
+        assert!(
+            u.skipped.iter().any(|s| s.ends_with(": theirs.txt")),
+            "{u:?}"
+        );
+        assert!(u.skipped.iter().any(|s| s.ends_with(": sub")), "{u:?}");
+        // Once theirs is gone, trying again finishes the undo.
+        fs::remove_file(n.join("sub/theirs.txt")).unwrap();
+        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        assert!(u.complete, "{u:?}");
+        assert!(!n.exists());
     }
 
     /// The names under `dir` that look like a copy's passing name.
@@ -2897,6 +2939,7 @@ mod tests {
                 // What the newest entry names is not changed yet.
                 let state = match log.entries.last().unwrap() {
                     Entry::Created { path, .. } => ("created", path.exists()),
+                    Entry::MadeDir { path } => ("made", path.exists()),
                     Entry::Intent { part, to, .. } => (
                         "intent",
                         part.as_ref().is_some_and(|p| p.exists()) || to.exists(),

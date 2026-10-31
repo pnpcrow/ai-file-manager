@@ -36,6 +36,10 @@ pub enum Entry {
     },
     /// A path that was not there before the script ran.
     Created { path: PathBuf, dir: bool },
+    /// A folder the run made empty. Only what the journal names inside it is the
+    /// run's: its own entries, later in the journal, are taken back first, and the
+    /// folder is removed only once it is empty. Anything else in it keeps it.
+    MadeDir { path: PathBuf },
     /// A new folder about to be made at `to`, or a copy about to be written under the
     /// passing name `part` and renamed to `to`. Only `part` is the run's: `to` is the
     /// run's once a `Created` entry says so. `src_hash` (SHA-256 of a copy's source)
@@ -561,6 +565,8 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
         }
         // A rename that fails because it would cross drives is told apart.
         let mut crossed = false;
+        // A made folder kept for what is left in it, and those names.
+        let mut kept: Option<Vec<String>> = None;
         let mut mv = |from: &Path, to: &Path| match move_path(from, to) {
             Ok(()) => true,
             Err(e) => {
@@ -597,6 +603,18 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
             },
             // Whatever is at `to` is not the run's without a `Created` entry.
             Entry::Intent { part: None, .. } => true,
+            // Removed only when empty: what is left in it is not the run's.
+            Entry::MadeDir { path } => match fs::symlink_metadata(path) {
+                Err(_) => true,
+                Ok(_) if !ours(path, true) => false,
+                Ok(_) => match fs::remove_dir(path) {
+                    Ok(()) => true,
+                    Err(_) => {
+                        kept = Some(left_in(path));
+                        false
+                    }
+                },
+            },
             Entry::BackedUp {
                 original,
                 stored,
@@ -617,6 +635,7 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
             Entry::Trashed { original, .. } | Entry::BackedUp { original, .. } => original,
             Entry::Moved { from, .. } => from,
             Entry::Created { path, .. }
+            | Entry::MadeDir { path }
             | Entry::Intent {
                 part: Some(path), ..
             } => path,
@@ -625,6 +644,20 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
         if done {
             out.restored += usize::from(!quiet);
             log.done.push(i);
+        } else if let Some(names) = kept {
+            out.skipped.push(if is_ko {
+                format!(
+                    "'{}' 폴더는 이번 작업이 기록하지 않은 항목이 들어 있어 그 위 폴더와 함께 남겨 두었습니다: {}",
+                    at.display(),
+                    names.join(", ")
+                )
+            } else {
+                format!(
+                    "Kept the folder '{}' and the folders above it: it holds what the run did not record: {}",
+                    at.display(),
+                    names.join(", ")
+                )
+            });
         } else if crossed {
             out.other_drive += 1;
             out.skipped.push(if is_ko {
@@ -655,6 +688,25 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
     out.complete = log.done.len() == log.entries.len();
     log.undone = out.complete;
     out
+}
+
+/// The names left in a folder, a few of them and how many more.
+fn left_in(dir: &Path) -> Vec<String> {
+    const SHOWN: usize = 10;
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .map(|r| {
+            r.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    let more = names.len().saturating_sub(SHOWN);
+    names.truncate(SHOWN);
+    if more > 0 {
+        names.push(format!("+{more}"));
+    }
+    names
 }
 
 /// A folder on another volume than the system temp folder (`/dev/shm`), when there is
