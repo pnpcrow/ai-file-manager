@@ -325,7 +325,9 @@ fn trash(p: &Path, stored: &Path, root: &Path) -> io::Result<()> {
     move_path(p, stored)
 }
 
-/// A rename, or a copy and remove across drives (links are not followed).
+/// A rename, and nothing else: links are not followed. Across volumes it fails and
+/// leaves `from` as it was. A copy and remove there could stop halfway, after part of
+/// `from` is gone and before the log holds where it went.
 pub(crate) fn move_path(from: &Path, to: &Path) -> io::Result<()> {
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent)?;
@@ -336,15 +338,53 @@ pub(crate) fn move_path(from: &Path, to: &Path) -> io::Result<()> {
             "already there",
         ));
     }
-    if fs::rename(from, to).is_ok() {
-        return Ok(());
+    fs::rename(from, to).map_err(|e| {
+        if e.kind() == io::ErrorKind::CrossesDevices {
+            io::Error::new(
+                e.kind(),
+                "on another drive than the app data folder; only a move within one drive is allowed",
+            )
+        } else {
+            e
+        }
+    })
+}
+
+/// The deepest part of `p` that is there, resolved.
+fn existing(p: &Path) -> io::Result<PathBuf> {
+    let mut cur = p;
+    loop {
+        match dunce::canonicalize(cur) {
+            Ok(c) => return Ok(c),
+            Err(e) => cur = cur.parent().ok_or(e)?,
+        }
     }
-    let mut budget = u64::MAX;
-    copy_tree(from, to, &mut budget)?;
-    if fs::symlink_metadata(from)?.is_dir() {
-        fs::remove_dir_all(from)
-    } else {
-        fs::remove_file(from)
+}
+
+/// `a` and `b` (or the deepest parts of them that are there) are on one volume, so a
+/// rename moves between them. When it cannot tell, it says no.
+pub fn same_volume(a: &Path, b: &Path) -> bool {
+    let (Ok(a), Ok(b)) = (existing(a), existing(b)) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (fs::metadata(&a), fs::metadata(&b)) {
+            (Ok(x), Ok(y)) => x.dev() == y.dev(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // The drive or share: `C:`, `\\server\share`. A folder mounted inside a
+        // drive is missed here; the rename then fails and nothing moves.
+        let prefix = |p: &Path| {
+            p.components()
+                .next()
+                .map(|c| c.as_os_str().to_string_lossy().to_uppercase())
+        };
+        prefix(&a).is_some() && prefix(&a) == prefix(&b)
     }
 }
 
@@ -440,7 +480,7 @@ pub fn undo(run_dir: &Path, is_ko: bool) -> io::Result<Undone> {
                     parent_inside(original, &root)
                         && move_path(original, &slot(&away, i, original)).is_ok()
                 };
-                let mut budget = u64::MAX;
+                let mut budget = BACKUP_LIMIT;
                 is_dir(stored) == *dir
                     && cleared
                     && copy_tree(stored, original, &mut budget).is_ok()
@@ -472,6 +512,15 @@ pub fn undo(run_dir: &Path, is_ko: bool) -> io::Result<Undone> {
     log.undone = out.complete;
     write_log(&path, &log)?;
     Ok(out)
+}
+
+/// A folder on another volume than the system temp folder (`/dev/shm`), when there is
+/// one: for tests of what happens across drives.
+#[cfg(all(test, unix))]
+pub(crate) fn other_volume_dir() -> Option<tempfile::TempDir> {
+    let shm = Path::new("/dev/shm");
+    let tmp = tempfile::tempdir_in(shm).ok()?;
+    (!same_volume(tmp.path(), &std::env::temp_dir())).then_some(tmp)
 }
 
 #[cfg(test)]
@@ -759,6 +808,46 @@ mod tests {
             log.notes
         );
         assert_eq!(read(away.join("b.txt")), "outside");
+    }
+
+    /// Hinata R06/R08/R09: the app data folder is on another drive and a folder inside
+    /// what is deleted cannot be emptied. The trash refuses, and nothing is lost.
+    #[cfg(unix)]
+    #[test]
+    fn the_trash_does_not_cross_drives_and_leaves_the_original_whole() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(other) = other_volume_dir() else {
+            eprintln!("no second volume; skipped");
+            return;
+        };
+        let f = folder();
+        let runs = other.path().join("runs");
+        let locked = f.root.join("docs/locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("c.txt"), "c").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(!same_volume(&f.root, &runs));
+        let p = plan("rm -r docs", &f.root, Shell::Sh);
+        let r = prepare(&p, &f.root, &runs).unwrap();
+        let dir = r.dir.clone();
+        let log = finish(r, &p, true, false);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(log.entries, vec![]);
+        assert!(log.notes[0].contains("another drive"), "{:?}", log.notes);
+        assert_eq!(read(f.root.join("docs/b.txt")), "b");
+        assert_eq!(read(f.root.join("docs/locked/c.txt")), "c");
+        assert!(!dir.join("trash/0/docs").exists());
+    }
+
+    #[test]
+    fn same_volume_sees_drives_and_paths_not_made_yet() {
+        let f = folder();
+        assert!(same_volume(&f.root, &f.runs.join("not/yet")));
+        #[cfg(unix)]
+        if let Some(other) = other_volume_dir() {
+            assert!(!same_volume(&f.root, other.path()));
+            assert!(!same_volume(&f.root, &other.path().join("not/yet")));
+        }
     }
 
     #[cfg(unix)]
