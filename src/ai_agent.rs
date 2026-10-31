@@ -4768,6 +4768,46 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_whose_list_changed_without_a_problem_needs_a_new_approval() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let plan = r#"{"actions": [{"op": "mkdir", "path": "keep/sub"}, {"op": "trash", "path": "a.txt"}]}"#;
+        let (mut agent, work) = planned(&tmp, plan);
+        assert_eq!(agent.plan_review.as_ref().unwrap().checked.steps.len(), 3);
+        agent.plan_review.as_mut().unwrap().user_confirmed_trash = true;
+        // `keep` now exists: one folder fewer is made, and nothing is wrong.
+        std::fs::create_dir(work.join("keep")).unwrap();
+        assert!(!agent.approve_plan(true));
+        assert!(agent.status_message.clone().unwrap().contains("바뀌어"));
+        let review = agent.plan_review.as_ref().unwrap();
+        assert_eq!(review.checked.steps.len(), 2);
+        assert!(review.checked.can_run());
+        // The trash is confirmed again for the new list.
+        assert!(!review.user_confirmed_trash && !review.can_approve());
+        assert!(!agent.approve_plan(true));
+        assert!(work.join("a.txt").exists() && !work.join("keep/sub").exists());
+        agent.plan_review.as_mut().unwrap().user_confirmed_trash = true;
+        assert!(approve(&mut agent));
+        assert!(!work.join("a.txt").exists() && work.join("keep/sub").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plan_whose_folder_now_leads_elsewhere_does_not_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let (mut agent, work) = planned(&tmp, MOVE_PLAN);
+        // The same files, but the folder is now a link to another place.
+        let moved = tmp.join("elsewhere");
+        std::fs::rename(&work, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &work).unwrap();
+        assert!(!agent.approve_plan(true));
+        assert!(agent.status_message.clone().unwrap().contains("바뀌어"));
+        assert!(moved.join("a.txt").exists() && !moved.join("keep").exists());
+        assert_eq!(agent.plan_review.as_ref().unwrap().checked.root, moved);
+    }
+
+    #[test]
     fn a_plan_runs_only_with_a_separate_place_for_its_journal() {
         let tmp = tempfile::tempdir().unwrap();
         let tmp = dunce::canonicalize(tmp.path()).unwrap();
