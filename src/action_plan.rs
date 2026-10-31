@@ -254,6 +254,9 @@ pub struct Checked {
     pub copy_bytes: u64,
     /// Files copied without their permission to run: a copy keeps read and write only.
     pub exec_dropped: Vec<String>,
+    /// The plan makes folders or copies while the run's folder is on another drive:
+    /// undo cannot take those back, since it only renames within one drive.
+    pub new_items_stay: bool,
 }
 
 impl Checked {
@@ -264,9 +267,15 @@ impl Checked {
 
     /// Information for the review that is not a reason against running it.
     pub fn notes(&self, is_ko: bool) -> Vec<String> {
-        self.exec_dropped
-            .iter()
-            .map(|p| {
+        let stay = self.new_items_stay.then(|| {
+            if is_ko {
+                "⚠ 앱 데이터가 다른 드라이브에 있어 새로 만든 항목(폴더·복사본)은 되돌릴 수 없습니다. 되돌리기에서 건너뛰며, 필요하면 직접 지워야 합니다.".to_string()
+            } else {
+                "⚠ The app data folder is on another drive, so new items (folders, copies) cannot be undone. Undo skips them; remove them yourself if needed.".to_string()
+            }
+        });
+        stay.into_iter()
+            .chain(self.exec_dropped.iter().map(|p| {
                 if is_ko {
                     format!("ℹ 실행 권한 제거됨: {p} (복사본은 읽기·쓰기 권한만 유지)")
                 } else {
@@ -274,7 +283,7 @@ impl Checked {
                         "ℹ Execute permission removed: {p} (the copy keeps read and write only)"
                     )
                 }
-            })
+            }))
             .collect()
     }
 
@@ -687,6 +696,10 @@ pub fn check_in(text: &str, root: &Path, runs_root: Option<&Path>) -> Checked {
         return c;
     };
     if !script_runs::same_volume(&c.root, runs) {
+        c.new_items_stay = c
+            .steps
+            .iter()
+            .any(|s| matches!(s.kind, ChangeKind::CreateDir | ChangeKind::Copy));
         let refused = c.steps.iter().filter(|s| s.kind == ChangeKind::Delete);
         let refused: Vec<Problem> = refused
             .map(|s| Problem {
@@ -708,6 +721,7 @@ pub fn check_with(text: &str, root: &Path, limits: Limits) -> Checked {
         hash: [0; 32],
         copy_bytes: 0,
         exec_dropped: Vec::new(),
+        new_items_stay: false,
     };
     let whole = |why| Problem { action: None, why };
     match dunce::canonicalize(root) {
@@ -2096,9 +2110,17 @@ mod tests {
             }]
         );
         assert!(!c.can_run());
-        // Without the trash, the same drives are fine.
+        // Without the trash, the same drives are fine, but what it makes stays.
         let c2 = check_in(&plan(r#"{"op":"mkdir","path":"n"}"#), &f.root, Some(&runs));
         assert!(c2.can_run(), "{:?}", c2.problems);
+        assert!(c2.new_items_stay);
+        assert!(c2.notes(true)[0].contains("앱 데이터가 다른 드라이브에 있어 새로 만든 항목"));
+        let copy = plan(r#"{"op":"copy","from":"a.txt","to":"c.txt"}"#);
+        assert!(check_in(&copy, &f.root, Some(&runs)).new_items_stay);
+        let moves = plan(r#"{"op":"move","from":"a.txt","to":"c.txt"}"#);
+        let c3 = check_in(&moves, &f.root, Some(&runs));
+        assert!(!c3.new_items_stay && c3.notes(true).is_empty());
+        assert!(!check_in(&copy, &f.root, Some(&f.runs)).new_items_stay);
         // Checked without the run's folder, then run there: refused all the same.
         let c = check(&text, &f.root);
         assert!(c.can_run());

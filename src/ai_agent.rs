@@ -5093,6 +5093,33 @@ mod tests {
         assert!(!other.path().join("runs").exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_review_warns_that_new_items_stay_when_app_data_is_on_another_drive() {
+        let Some(other) = crate::script_runs::other_volume_dir() else {
+            eprintln!("no second volume; skipped");
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let work = tmp.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let mkdir = "{\"actions\": [{\"op\": \"mkdir\", \"path\": \"n\"}]}";
+        let mut agent = LargeAiAgent {
+            runs_dir: Some(other.path().join("runs")),
+            job: Some(plan_job(&work, mkdir, None)),
+            ..LargeAiAgent::default()
+        };
+        agent.poll(&AiConfig::default(), true);
+        let review = agent.plan_review.as_ref().unwrap();
+        assert!(review.can_approve(), "{:?}", review.checked.problems);
+        let notes = review.checked.notes(true);
+        assert!(
+            notes[0].contains("새로 만든 항목") && notes[0].contains("되돌릴 수 없습니다"),
+            "{notes:?}"
+        );
+    }
+
     /// "Rolled back" only when the rollback is complete; otherwise the record says it
     /// failed and can be undone again.
     #[test]
