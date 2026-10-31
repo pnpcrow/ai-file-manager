@@ -325,6 +325,9 @@ pub struct LargeAiAgent {
     /// Limit for one approved script ([`SCRIPT_RUN_TIMEOUT`]); then it is ended and
     /// nothing is deleted.
     pub script_timeout: Duration,
+    /// Approved scripts may run ([`AiConfig::script_execution_experimental`], set each
+    /// frame by the panel). Off: scripts are generated and listed, never run.
+    pub execution_enabled: bool,
     show_preview: bool,
     job: Option<ScriptJob>,
     execution: Option<ExecJob>,
@@ -347,6 +350,7 @@ impl Default for LargeAiAgent {
             local_ready_wait: LOCAL_SCRIPT_READY_WAIT,
             runs_dir: crate::config::data_dir().map(|d| d.join("script-runs")),
             script_timeout: SCRIPT_RUN_TIMEOUT,
+            execution_enabled: false,
             show_preview: false,
             job: None,
             execution: None,
@@ -743,6 +747,10 @@ impl LargeAiAgent {
     /// Starts the reviewed script on a worker thread; [`Self::poll_execution`] takes
     /// its result. Returns whether it started.
     pub fn approve_and_execute_pending(&mut self, is_ko: bool) -> bool {
+        if !self.execution_enabled {
+            self.status_message = Some(format!("⛔ {}", experimental_note(is_ko)));
+            return false;
+        }
         if self.execution.is_some() {
             self.status_message = Some(if is_ko {
                 "⛔ 다른 스크립트가 아직 실행 중입니다.".to_string()
@@ -1019,6 +1027,7 @@ impl LargeAiAgent {
         is_ko: bool,
     ) -> bool {
         let mut executed = false;
+        self.execution_enabled = ai_cfg.script_execution_experimental;
         self.runtime_layout = hub.layout.clone();
         self.poll(ai_cfg, is_ko);
         if self.poll_execution(is_ko) {
@@ -1277,6 +1286,7 @@ impl LargeAiAgent {
         // Mandatory Script Security Review Gate & Execution History
         egui::ScrollArea::vertical().show(ui, |ui| {
             let mut trigger_execute = false;
+            let execution_enabled = self.execution_enabled;
             let mut trigger_reject = false;
             let mut script_edited = false;
 
@@ -1377,7 +1387,10 @@ impl LargeAiAgent {
                             );
                         }
 
-                        let can_execute = review.can_approve();
+                        if !execution_enabled {
+                            ui.colored_label(egui::Color32::from_rgb(251, 191, 36), experimental_note(is_ko));
+                        }
+                        let can_execute = execution_enabled && review.can_approve();
 
                         ui.horizontal_wrapped(|ui| {
                             ui.add_enabled_ui(can_execute, |ui| {
@@ -1678,6 +1691,15 @@ impl PendingScriptReview {
             && self.shell == Shell::current()
             && self.plan.can_run()
             && (!needs_high_risk_ack || self.user_confirmed_high_risk)
+    }
+}
+
+/// Why the approve button is off while script execution is not turned on.
+fn experimental_note(is_ko: bool) -> &'static str {
+    if is_ko {
+        "스크립트 실행은 실험 기능이라 꺼져 있습니다. 생성과 미리 보기만 됩니다 (설정 > AI에서 켤 수 있음)."
+    } else {
+        "Running scripts is experimental and off. Scripts are only generated and previewed (turn it on in Settings > AI)."
     }
 }
 
@@ -2549,6 +2571,7 @@ mod tests {
         std::fs::write(work.join("a.txt"), "a").unwrap();
         let mut agent = LargeAiAgent {
             runs_dir: Some(tmp.join("runs")),
+            execution_enabled: true,
             ..LargeAiAgent::default()
         };
         agent.queue_review(
@@ -2895,6 +2918,28 @@ mod tests {
         let here = shell_name(Shell::current()).replace("sh", "POSIX sh");
         let lang = format!("Respond ONLY with a {here} script");
         assert!(asked.contains(&lang), "{asked}");
+    }
+
+    #[test]
+    fn scripts_do_not_run_while_execution_is_off() {
+        // Off for new users and for settings written before it existed.
+        assert!(!AiConfig::default().script_execution_experimental);
+        let old: crate::config::AppConfig = serde_json::from_str("{\"ai\": {}}").unwrap();
+        assert!(!old.ai.script_execution_experimental);
+        assert!(!LargeAiAgent::default().execution_enabled);
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let (mut agent, work) = reviewed(&tmp, "mkdir made");
+        agent.execution_enabled = false;
+        // Generated and listed, but not run.
+        let review = agent.pending_review.as_ref().unwrap();
+        assert!(review.can_approve() && review.plan.changes.len() == 1);
+        assert!(!agent.approve_and_execute_pending(true));
+        let said = agent.status_message.clone().unwrap();
+        assert!(said.contains("실험 기능"), "{said}");
+        assert!(agent.pending_review.is_some() && !agent.is_running());
+        assert!(!work.join("made").exists());
+        assert!(agent.execution_history.is_empty());
     }
 
     #[test]

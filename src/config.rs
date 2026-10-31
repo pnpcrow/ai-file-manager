@@ -1204,6 +1204,9 @@ pub struct AiConfig {
     pub model_name: String,
     pub require_script_review: bool,
     pub block_outside_workspace: bool,
+    /// Approved scripts may run (experimental). Off unless the user turns it on, also
+    /// for files written before it existed.
+    pub script_execution_experimental: bool,
     pub temperature: f32,
 
     pub config_version: u32,
@@ -1279,6 +1282,7 @@ struct AiConfigWire {
     model_name: String,
     require_script_review: bool,
     block_outside_workspace: bool,
+    script_execution_experimental: bool,
     temperature: f32,
 
     /// Missing in version 0 files, so it defaults to 0 there.
@@ -1306,6 +1310,7 @@ impl Default for AiConfigWire {
             model_name: d.model_name.clone(),
             require_script_review: d.require_script_review,
             block_outside_workspace: d.block_outside_workspace,
+            script_execution_experimental: false,
             temperature: d.temperature,
             config_version: 0,
             connections: Vec::new(),
@@ -1340,6 +1345,7 @@ impl From<AiConfigWire> for AiConfig {
             model_name: w.model_name,
             require_script_review: w.require_script_review,
             block_outside_workspace: w.block_outside_workspace,
+            script_execution_experimental: w.script_execution_experimental,
             temperature: w.temperature,
             config_version: w.config_version,
             connections: w.connections,
@@ -1365,6 +1371,7 @@ impl Default for AiConfig {
             model_name: "qwen2.5-coder:7b".to_string(),
             require_script_review: true,
             block_outside_workspace: true,
+            script_execution_experimental: false,
             temperature: 0.2,
             config_version: AI_CONFIG_VERSION,
             connections: Vec::new(),

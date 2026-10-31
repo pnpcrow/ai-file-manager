@@ -202,6 +202,16 @@ impl AiSettingsWindow {
                     },
                 )
                 .changed();
+            changed |= ui
+                .checkbox(
+                    &mut cfg.ai.script_execution_experimental,
+                    if is_ko {
+                        "🧪 승인한 스크립트 실행 (실험 기능)"
+                    } else {
+                        "🧪 Run approved scripts (experimental)"
+                    },
+                )
+                .changed();
         });
         changed
     }
