@@ -252,12 +252,30 @@ pub struct Checked {
     /// sha256 of the plan and the folder: what an approval is for.
     pub hash: [u8; 32],
     pub copy_bytes: u64,
+    /// Files copied without their permission to run: a copy keeps read and write only.
+    pub exec_dropped: Vec<String>,
 }
 
 impl Checked {
     /// No reason stands against running it.
     pub fn can_run(&self) -> bool {
         self.problems.is_empty() && !self.steps.is_empty()
+    }
+
+    /// Information for the review that is not a reason against running it.
+    pub fn notes(&self, is_ko: bool) -> Vec<String> {
+        self.exec_dropped
+            .iter()
+            .map(|p| {
+                if is_ko {
+                    format!("ℹ 실행 권한 제거됨: {p} (복사본은 읽기·쓰기 권한만 유지)")
+                } else {
+                    format!(
+                        "ℹ Execute permission removed: {p} (the copy keeps read and write only)"
+                    )
+                }
+            })
+            .collect()
     }
 
     /// The steps as the change list the user approves.
@@ -444,6 +462,8 @@ struct Sim<'a> {
     limits: Limits,
     events: Vec<Event>,
     names: HashMap<PathBuf, Result<Vec<String>, String>>,
+    /// Files a copy reads that may run (see [`Checked::exec_dropped`]).
+    exec: Vec<String>,
 }
 
 impl Sim<'_> {
@@ -575,6 +595,11 @@ impl Sim<'_> {
                         return Err(Why::Link(disk.display().to_string()));
                     }
                     if !meta.is_dir() {
+                        #[cfg(unix)]
+                        if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0
+                        {
+                            self.exec.push(shown(&at));
+                        }
                         *bytes += meta.len();
                         if *bytes > self.limits.copy_bytes {
                             return Err(Why::CopyTooBig);
@@ -682,6 +707,7 @@ pub fn check_with(text: &str, root: &Path, limits: Limits) -> Checked {
         problems: Vec::new(),
         hash: [0; 32],
         copy_bytes: 0,
+        exec_dropped: Vec::new(),
     };
     let whole = |why| Problem { action: None, why };
     match dunce::canonicalize(root) {
@@ -715,6 +741,7 @@ pub fn check_with(text: &str, root: &Path, limits: Limits) -> Checked {
         events: Vec::new(),
         names: HashMap::new(),
         limits,
+        exec: Vec::new(),
     };
     // Every folder and name the plan writes, by each of its folded forms.
     let mut spelled: [HashMap<Vec<String>, Rel>; 2] = [HashMap::new(), HashMap::new()];
@@ -744,6 +771,7 @@ pub fn check_with(text: &str, root: &Path, limits: Limits) -> Checked {
         }
     }
     out.copy_bytes = bytes;
+    out.exec_dropped = sim.exec;
     out.plan = Some(plan);
     out
 }
@@ -922,7 +950,21 @@ fn copy_new(from: &Path, to: &Path, cp: &mut Copying) -> io::Result<()> {
         return Err(io::Error::other("the copies are larger than 1 GiB"));
     }
     cp.budget -= n;
-    dst.set_permissions(meta.permissions())
+    dst.set_permissions(kept(meta.permissions()))
+}
+
+/// What a copy keeps of a file's permissions: reading and writing, never running it
+/// (nor setuid, setgid or sticky), so a copy cannot make something new to run.
+fn kept(p: fs::Permissions) -> fs::Permissions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::Permissions::from_mode(p.mode() & 0o666)
+    }
+    #[cfg(not(unix))]
+    {
+        p
+    }
 }
 
 /// A rename that fails when something is at `to`, without a gap between the check
@@ -2120,6 +2162,40 @@ mod tests {
         let f = folder();
         let c = check(&plan(r#"{"op":"mkdir","path":"n"}"#), &f.root);
         assert!(c.steps[0].dir);
+    }
+
+    /// A copy may read and write, never run, and the review says so.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_does_not_keep_the_permission_to_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = folder();
+        let mode = |p: PathBuf| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        fs::write(f.root.join("run.sh"), "#!/bin/sh").unwrap();
+        fs::set_permissions(f.root.join("run.sh"), fs::Permissions::from_mode(0o6755)).unwrap();
+        fs::set_permissions(f.root.join("a.txt"), fs::Permissions::from_mode(0o640)).unwrap();
+        let c = check(
+            &plan(
+                r#"{"op":"copy","from":"run.sh","to":"r2.sh"},{"op":"copy","from":"a.txt","to":"a2.txt"}"#,
+            ),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        assert_eq!(c.exec_dropped, vec!["run.sh".to_string()]);
+        assert_eq!(c.notes(true).len(), 1);
+        assert!(c.notes(true)[0].contains("실행 권한 제거됨"));
+        assert!(c.notes(false)[0].contains("Execute permission removed"));
+        let out = run(&f, &c);
+        assert_eq!(out.done, 2, "{:?}", out.error);
+        assert_eq!(mode(f.root.join("r2.sh")), 0o644);
+        assert_eq!(mode(f.root.join("a2.txt")), 0o640);
+        assert_eq!(mode(f.root.join("run.sh")), 0o6755);
+        // A plain move keeps the file as it is and says nothing.
+        let c = check(
+            &plan(r#"{"op":"move","from":"run.sh","to":"m.sh"}"#),
+            &f.root,
+        );
+        assert!(c.exec_dropped.is_empty() && c.notes(true).is_empty());
     }
 
     /// A stop request is seen inside a copy, not only between steps.

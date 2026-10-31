@@ -1939,6 +1939,9 @@ impl LargeAiAgent {
                                 format!("⛔ {}", p.message(is_ko)),
                             );
                         }
+                        for note in review.checked.notes(is_ko) {
+                            ui.weak(note);
+                        }
                         egui::CollapsingHeader::new(if is_ko {
                             "모델이 쓴 계획 (JSON, 읽기 전용)"
                         } else {
@@ -4811,6 +4814,30 @@ mod tests {
         agent.plan_review.as_mut().unwrap().user_confirmed_trash = true;
         assert!(approve(&mut agent));
         assert!(!work.join("a.txt").exists() && work.join("keep/sub").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_permission_to_run_is_shown_but_does_not_block() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let work = tmp.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("run.sh"), "#!/bin/sh").unwrap();
+        std::fs::set_permissions(work.join("run.sh"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let plan = r#"{"actions": [{"op": "copy", "from": "run.sh", "to": "docs/run.sh"}]}"#;
+        let (mut agent, work) = planned(&tmp, plan);
+        let review = agent.plan_review.as_ref().unwrap();
+        assert!(review.checked.problems.is_empty() && review.can_approve());
+        assert!(review.checked.notes(true)[0].contains("실행 권한 제거됨"));
+        assert!(approve(&mut agent));
+        let mode = std::fs::metadata(work.join("docs/run.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o644);
     }
 
     #[test]
