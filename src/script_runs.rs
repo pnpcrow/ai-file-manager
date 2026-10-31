@@ -461,9 +461,30 @@ fn copy_tree(from: &Path, to: &Path, budget: &mut u64) -> io::Result<()> {
     fs::copy(from, to).map(|_| ())
 }
 
+/// Writes the journal whole or not at all: under `log.json.tmp`, synced, then renamed
+/// over the old one and the folder synced. A write that fails or is cut short leaves
+/// the old journal as it was; a `.tmp` left behind is never read.
 pub(crate) fn write_log(path: &Path, log: &RunLog) -> io::Result<()> {
+    use io::Write;
     let json = serde_json::to_string_pretty(log).map_err(io::Error::other)?;
-    fs::write(path, json)
+    let tmp = path.with_extension("json.tmp");
+    let mut f = fs::File::create(&tmp)?;
+    f.write_all(json.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp, path)?;
+    sync_parent(path);
+    Ok(())
+}
+
+/// Makes a rename in `p`'s folder last through a crash, where the system allows it.
+pub(crate) fn sync_parent(p: &Path) {
+    #[cfg(unix)]
+    if let Some(dir) = p.parent() {
+        let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+    }
+    #[cfg(not(unix))]
+    let _ = p;
 }
 
 pub fn read_log(path: &Path) -> io::Result<RunLog> {
@@ -619,6 +640,35 @@ pub(crate) fn other_volume_dir() -> Option<tempfile::TempDir> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A journal write that fails leaves the old journal whole, and a `.tmp` left
+    /// behind is not what is read.
+    #[test]
+    fn a_failed_journal_write_leaves_the_old_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("log.json");
+        let mut log = RunLog {
+            root: tmp.path().to_path_buf(),
+            entries: Vec::new(),
+            notes: vec!["old".into()],
+            undone: false,
+            done: Vec::new(),
+        };
+        write_log(&path, &log).unwrap();
+        // Something in the way of the passing name: the write fails.
+        let stale = tmp.path().join("log.json.tmp");
+        fs::create_dir(&stale).unwrap();
+        log.notes = vec!["new".into()];
+        assert!(write_log(&path, &log).is_err());
+        assert_eq!(read_log(&path).unwrap().notes, vec!["old".to_string()]);
+        // A half-written one left behind is never read, and the next write replaces it.
+        fs::remove_dir(&stale).unwrap();
+        fs::write(&stale, "{\"cut").unwrap();
+        assert_eq!(read_log(&path).unwrap().notes, vec!["old".to_string()]);
+        write_log(&path, &log).unwrap();
+        assert_eq!(read_log(&path).unwrap().notes, vec!["new".to_string()]);
+        assert!(!stale.exists());
+    }
     use crate::script_safety::{plan, Shell};
 
     struct Folder {

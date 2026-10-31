@@ -1044,16 +1044,6 @@ fn tree_hash(p: &Path, cp: &Copying) -> io::Result<String> {
     Ok(hex::encode(h.finalize()))
 }
 
-/// Makes a rename in `p`'s folder last through a crash, where the system allows it.
-fn sync_parent(p: &Path) {
-    #[cfg(unix)]
-    if let Some(dir) = p.parent() {
-        let _ = fs::File::open(dir).and_then(|d| d.sync_all());
-    }
-    #[cfg(not(unix))]
-    let _ = p;
-}
-
 /// What a copy keeps of a file's permissions: reading and writing, never running it
 /// (nor setuid, setgid or sticky), so a copy cannot make something new to run.
 fn kept(p: fs::Permissions) -> fs::Permissions {
@@ -1352,7 +1342,7 @@ fn run_step(
                 }
                 return Err(e);
             }
-            sync_parent(&to);
+            script_runs::sync_parent(&to);
             log.entries.push(Entry::Created { path: to, dir });
             write(log)?;
         }
