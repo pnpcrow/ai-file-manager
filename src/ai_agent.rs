@@ -1130,7 +1130,13 @@ impl LargeAiAgent {
         );
         let plan = script_safety::plan(&script_code, &working_dir, shell);
         let mut audit = audit;
-        add_exec_risks(&mut audit, &script_code, &plan, &working_dir, is_ko);
+        add_exec_risks(
+            &mut audit,
+            (&script_code, shell),
+            &plan,
+            &working_dir,
+            is_ko,
+        );
         let shown = Shown::of(&script_code, &plan, &working_dir, shell);
         self.plan_review = None;
         self.pending_review = Some(PendingScriptReview {
@@ -1166,7 +1172,7 @@ impl LargeAiAgent {
             rev.plan = script_safety::plan(&rev.script_code, &rev.working_dir, rev.shell);
             add_exec_risks(
                 &mut rev.audit,
-                &rev.script_code,
+                (&rev.script_code, rev.shell),
                 &rev.plan,
                 &rev.working_dir,
                 is_ko,
@@ -2681,33 +2687,81 @@ const WRITERS: &[&str] = &[
 /// The whole script is a high risk when it both writes in the work folder and runs a
 /// command named by a path inside it (`./x`, `docs/t/ls`), or any command after it
 /// changes PATH, whether or not the paths match (the state of what runs is unknown).
-fn writes_and_runs_from_folder(script: &str, plan: &Plan, root: &Path) -> bool {
+/// Only words where a command stands count: not comments (`#!/bin/sh`), and not a
+/// PowerShell string that is a value (`'docs/x' | Out-File`).
+fn writes_and_runs_from_folder(script: &str, plan: &Plan, root: &Path, shell: Shell) -> bool {
     use script_safety::ChangeKind;
+    let code = without_comments(script, shell);
     let mut writes =
-        script.contains('>') || (plan.changes.iter()).any(|c| c.kind != ChangeKind::Delete);
+        code.contains('>') || (plan.changes.iter()).any(|c| c.kind != ChangeKind::Delete);
     let (mut runs, mut path_changed) = (false, false);
-    for part in script.split(['\n', ';', '&', '|', '(', ')', '{', '}', '`']) {
-        let words: Vec<String> = (part.split_whitespace())
+    // Each part with the character before it.
+    let mut parts = Vec::new();
+    let mut before = '\n';
+    for piece in code.split_inclusive(['\n', ';', '&', '|', '(', ')', '{', '}', '`']) {
+        let (text, sep) = match piece.chars().last() {
+            Some(c) if "\n;&|(){}`".contains(c) => (&piece[..piece.len() - c.len_utf8()], c),
+            _ => (piece, '\n'),
+        };
+        parts.push((before, text));
+        before = sep;
+    }
+    for (before, part) in parts {
+        let raw: Vec<&str> = part.split_whitespace().collect();
+        let words: Vec<String> = (raw.iter())
             .map(|w| w.trim_matches(['"', '\'']).to_lowercase())
             .collect();
         path_changed |= words
             .iter()
             .any(|w| w.starts_with("path=") || w.starts_with("path+=") || w.contains("env:path"));
-        let mut rest = (words.iter()).skip_while(|w| {
-            LEAD_WORDS.contains(&w.as_str())
-                || w.split_once('=').is_some_and(|(n, _)| !n.is_empty())
-        });
-        let Some(cmd) = rest.next() else {
+        let lead = (words.iter())
+            .take_while(|w| {
+                LEAD_WORDS.contains(&w.as_str())
+                    || w.split_once('=').is_some_and(|(n, _)| !n.is_empty())
+            })
+            .count();
+        let Some(cmd) = words.get(lead) else {
             continue;
         };
         writes |= WRITERS.contains(&cmd.as_str());
+        // In PowerShell a quoted first word is a value, unless `&` calls it.
+        let value =
+            shell == Shell::PowerShell && before != '&' && raw[lead].starts_with(['"', '\'']);
         let named = match RUNNERS.contains(&cmd.as_str()) {
-            true => rest.find(|w| !w.starts_with('-')).unwrap_or(cmd),
+            true => (words[lead + 1..].iter())
+                .find(|w| !w.starts_with('-'))
+                .unwrap_or(cmd),
             false => cmd,
         };
-        runs |= path_changed || folder_path(named, root);
+        runs |= path_changed || (!value && folder_path(named, root));
     }
     writes && runs
+}
+
+/// `script` without its whole-line comments (and PowerShell `<# … #>` blocks).
+fn without_comments(script: &str, shell: Shell) -> String {
+    let mut out = String::new();
+    let mut block = false;
+    for line in script.lines() {
+        let t = line.trim_start();
+        if shell == Shell::PowerShell && (block || t.starts_with("<#")) {
+            // Code after `#>` on its line is kept.
+            match line.split_once("#>") {
+                Some((_, rest)) => {
+                    block = false;
+                    out.push_str(rest);
+                }
+                None => block = true,
+            }
+            out.push('\n');
+            continue;
+        }
+        if !t.starts_with('#') {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
 }
 
 /// `word` names a file by a path in the work folder (any relative path counts).
@@ -2753,7 +2807,7 @@ fn grants_exec(line: &str) -> bool {
 /// Adds the exec marks to `audit`; each one is a high risk the user confirms.
 fn add_exec_risks(
     audit: &mut ScriptSecurityAudit,
-    script: &str,
+    (script, shell): (&str, Shell),
     plan: &Plan,
     root: &Path,
     is_ko: bool,
@@ -2769,7 +2823,7 @@ fn add_exec_risks(
             });
         }
     }
-    if writes_and_runs_from_folder(script, plan, root) {
+    if writes_and_runs_from_folder(script, plan, root, shell) {
         audit.overall_risk = audit.overall_risk.max(SecurityRiskLevel::HighWarning);
         audit.findings.push(SecurityFinding {
             line_number: 0,
@@ -3724,9 +3778,12 @@ mod tests {
         let high = |script: &str, shell: Shell| {
             let plan = script_safety::plan(script, &root, shell);
             let mut audit = audit_script_security(script, &root, false, false);
-            add_exec_risks(&mut audit, script, &plan, &root, false);
+            add_exec_risks(&mut audit, (script, shell), &plan, &root, false);
             let marked = (audit.findings.iter()).any(|f| f.rule_name == "RUNS_FOLDER_PROGRAM");
-            assert_eq!(marked, writes_and_runs_from_folder(script, &plan, &root));
+            assert_eq!(
+                marked,
+                writes_and_runs_from_folder(script, &plan, &root, shell)
+            );
             assert!(!marked || audit.overall_risk >= SecurityRiskLevel::HighWarning);
             marked
         };
@@ -3754,9 +3811,25 @@ mod tests {
         for script in [
             "Copy-Item tool.sh docs/x; & .\\docs\\x.ps1",
             "New-Item -ItemType File a.txt\n$env:Path = \".\\docs;\" + $env:Path\nGet-ChildItem",
+            // `&` calls a quoted path; the comment and the value are not what counts.
+            "# docs/x\nCopy-Item tool.sh docs/x; & 'docs/x'",
+            "Copy-Item tool.sh docs/x\n<# docs/y #> .\\docs\\x",
         ] {
             assert!(high(script, Shell::PowerShell), "{script}");
         }
+        // Not a command: a comment or shebang line, or a PowerShell value.
+        for (script, shell) in [
+            ("#!/bin/sh\ncp tool.sh b\nls", Shell::Sh),
+            ("# run docs/x later\ncp tool.sh b", Shell::Sh),
+            ("'docs/x' | Out-File list.txt", Shell::PowerShell),
+            ("\"docs\\x\" | Set-Content list.txt", Shell::PowerShell),
+            ("# docs/x\nCopy-Item tool.sh b", Shell::PowerShell),
+            ("<#\ndocs/x\n#>\nCopy-Item tool.sh b", Shell::PowerShell),
+        ] {
+            assert!(!high(script, shell), "{script}");
+        }
+        // In sh a quoted first word is still the command that runs.
+        assert!(high("cp tool.sh b\n\"docs/x\"", Shell::Sh));
         for script in [
             // It runs nothing from the folder.
             "cp tool.sh b.sh\nls docs\ncat docs/a.txt",
@@ -3799,7 +3872,7 @@ mod tests {
         let audit = audit_script_security(script, root, false, false);
         let mut marked = audit.clone();
         let plan = script_safety::plan(script, root, Shell::Sh);
-        add_exec_risks(&mut marked, script, &plan, root, false);
+        add_exec_risks(&mut marked, (script, Shell::Sh), &plan, root, false);
         assert_eq!(audit.overall_risk, SecurityRiskLevel::LowSafe);
         assert_eq!(marked.overall_risk, SecurityRiskLevel::HighWarning);
         let rules: Vec<_> = marked.findings.iter().map(|f| &f.rule_name).collect();
