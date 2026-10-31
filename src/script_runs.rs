@@ -444,6 +444,14 @@ pub fn undo(run_dir: &Path, is_ko: bool) -> io::Result<Undone> {
             "Already undone"
         }));
     }
+    let out = undo_in(run_dir, &mut log, is_ko);
+    write_log(&path, &log)?;
+    Ok(out)
+}
+
+/// [`undo`] of a log held in memory. The caller writes it back: a log that cannot be
+/// written does not keep what it did from being undone.
+pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
     let away = run_dir.join("undo");
     let root = log.root.clone();
     let mut out = Undone::default();
@@ -510,8 +518,7 @@ pub fn undo(run_dir: &Path, is_ko: bool) -> io::Result<Undone> {
     }
     out.complete = log.done.len() == log.entries.len();
     log.undone = out.complete;
-    write_log(&path, &log)?;
-    Ok(out)
+    out
 }
 
 /// A folder on another volume than the system temp folder (`/dev/shm`), when there is

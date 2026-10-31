@@ -957,9 +957,9 @@ pub fn execute(
     }
     let mut rolled_back = None;
     if let Some(e) = &error {
-        script_runs::write_log(&journal, &log)?;
-        let undone = script_runs::undo(&run_dir, is_ko)?;
-        log = script_runs::read_log(&journal)?;
+        // From the log in memory: a journal that cannot be written now does not keep
+        // what was done from being taken back.
+        let undone = script_runs::undo_in(&run_dir, &mut log, is_ko);
         // Said to be rolled back only when undo found every step undone.
         let at = done + 1;
         log.notes.push(match (undone.complete, is_ko) {
@@ -974,7 +974,9 @@ pub fn execute(
                 undone.skipped.len()
             ),
         });
-        let _ = script_runs::write_log(&journal, &log);
+        if let Err(w) = script_runs::write_log(&journal, &log) {
+            log.notes.push(format!("log.json: {w}"));
+        }
         rolled_back = Some(undone);
     }
     Ok(Outcome {
@@ -1869,5 +1871,21 @@ mod tests {
         assert!(note.contains("모두 되돌리지는 못했습니다"), "{note}");
         assert!(!note.contains("되돌렸습니다"), "{note}");
         assert!(f.root.join("n").is_dir());
+    }
+
+    /// A journal that can no longer be written still lets the run be taken back, from
+    /// the log in memory. Here the step moves the folder the journal is in.
+    #[test]
+    fn a_journal_that_cannot_be_written_does_not_stop_the_rollback() {
+        let f = folder();
+        let runs = f.root.join("runs");
+        fs::create_dir(&runs).unwrap();
+        let c = check(&plan(r#"{"op":"move","from":"runs","to":"r2"}"#), &f.root);
+        assert!(c.can_run(), "{:?}", c.problems);
+        let out = execute(&c, &runs, &AtomicBool::new(false), false).unwrap();
+        assert!(out.error.is_some());
+        assert!(out.rolled_back.unwrap().complete);
+        assert!(runs.is_dir() && !f.root.join("r2").exists());
+        assert!(out.log.undone);
     }
 }
