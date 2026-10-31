@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use unicode_general_category::{get_general_category, GeneralCategory};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::script_runs::{self, Entry, RunLog};
@@ -140,11 +141,11 @@ impl Why {
                 format!("A name ends in a dot or space, or starts with a space: {p}")
             }
             (Self::BadChar(p), true) => {
-                format!("파일 이름에 쓸 수 없는 문자(< > \" | ? * 제어 문자 등)가 있습니다: {p}")
+                format!("파일 이름에 쓸 수 없는 문자(< > \" | ? *, 제어 문자, 보이지 않는 문자, 일반 공백이 아닌 공백 등)가 있습니다: {p}")
             }
             (Self::BadChar(p), false) => {
                 format!(
-                    "A character file names cannot have (< > \" | ? *, control characters, …): {p}"
+                    "A character file names cannot have (< > \" | ? *, control characters, invisible characters, spaces other than the plain one, …): {p}"
                 )
             }
             (Self::PathTooLong(p), true) => format!("경로가 너무 길거나 깊습니다: {p}"),
@@ -320,9 +321,18 @@ fn is_reserved(part: &str) -> bool {
         && (tail[0].is_ascii_digit() || matches!(tail[0], '¹' | '²' | '³'))
 }
 
-/// Characters that make a name show as something else (bidi controls).
-fn is_bidi_control(c: char) -> bool {
-    matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+/// Characters that make a name show as something else or as nothing: format
+/// characters (bidi controls, zero-width spaces and joiners, ...) and every space
+/// but the plain one (no-break, ideographic, line and paragraph separators, ...).
+fn is_hidden(c: char) -> bool {
+    c != ' '
+        && matches!(
+            get_general_category(c),
+            GeneralCategory::Format
+                | GeneralCategory::SpaceSeparator
+                | GeneralCategory::LineSeparator
+                | GeneralCategory::ParagraphSeparator
+        )
 }
 
 /// `raw` as the parts of a path inside the working folder.
@@ -346,7 +356,7 @@ pub fn rel_path(raw: &str) -> Result<Rel, Why> {
     }
     if raw
         .chars()
-        .any(|c| c.is_control() || is_bidi_control(c) || "<>\"|?*".contains(c))
+        .any(|c| c.is_control() || is_hidden(c) || "<>\"|?*".contains(c))
     {
         return Err(Why::BadChar(p()));
     }
@@ -1283,6 +1293,14 @@ mod tests {
             ("a<b>", Why::BadChar("a<b>".into())),
             ("a\nb", Why::BadChar("a\nb".into())),
             ("a\u{202E}txt.exe", Why::BadChar("a\u{202E}txt.exe".into())),
+            ("a\u{200B}b", Why::BadChar("a\u{200B}b".into())),
+            ("a\u{00A0}b", Why::BadChar("a\u{00A0}b".into())),
+            ("a\u{FEFF}", Why::BadChar("a\u{FEFF}".into())),
+            ("a\u{3000}b", Why::BadChar("a\u{3000}b".into())),
+            ("a\u{2028}b", Why::BadChar("a\u{2028}b".into())),
+            ("a\u{2029}b", Why::BadChar("a\u{2029}b".into())),
+            ("a\u{200D}b", Why::BadChar("a\u{200D}b".into())),
+            ("a\u{2066}b", Why::BadChar("a\u{2066}b".into())),
         ];
         for (raw, why) in bad {
             assert_eq!(rel_path(raw), Err(why), "{raw:?}");
@@ -1295,6 +1313,8 @@ mod tests {
             Err(Why::PathTooLong(_))
         ));
         assert!(rel_path(&"n".repeat(255)).is_ok());
+        // A plain space and letters of any script stay fine.
+        assert!(rel_path("my file/한글 문서 ✓.txt").is_ok());
         assert!(matches!(
             rel_path(&"n/".repeat(600)),
             Err(Why::PathTooLong(_))
