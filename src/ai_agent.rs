@@ -3019,6 +3019,7 @@ mod tests {
         high("cp a.txt b\nmv b docs/b", CopiesProgram);
         high("echo x >> plain/a\ncp -r plain docs/p", CopiesProgram);
         high("cp -r plain made\ncp made/a docs/r", CopiesProgram);
+        high("mkdir -p plain\ncp plain/a docs/r", CopiesProgram);
         // A link, a folder holding one, or a folder too big to look through.
         std::os::unix::fs::symlink(work.join("tool"), work.join("lnk")).unwrap();
         std::os::unix::fs::symlink(work.join("tool"), work.join("linked/l")).unwrap();
@@ -3114,6 +3115,8 @@ mod tests {
             "cp tool.sh b\nsh ./docs/x",
             "cp tool.sh b\n. docs/x",
             "cp tool.sh b\necho $(docs/x)",
+            // A write the plan does not list (it refuses rsync).
+            "rsync tool.sh docs/x\n./docs/x",
             in_root.as_str(),
         ] {
             assert!(high(script, Shell::Sh), "{script}");
