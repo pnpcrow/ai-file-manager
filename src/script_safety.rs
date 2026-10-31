@@ -783,6 +783,8 @@ impl Lexer<'_> {
                     if let Some(c) = self.peek(1) {
                         text.push(c);
                     }
+                    // An escape quotes what follows: `\export` is not read as a name.
+                    quoted = true;
                     self.i += 2;
                 }
                 '[' if self.shell.ps() && parts == 1 => {
@@ -2652,6 +2654,11 @@ impl<'a> Ctx<'a> {
         let Some(first) = words.first() else {
             return;
         };
+        if let Some(why) = odd_command_word(first, self.shell) {
+            // `"export" PATH=…`, `ex''port`, `\export`, `$cmd`, `docs/t/ls`: the reader
+            // could take it for another command than the one that runs.
+            return self.problem(line, Reason::Dynamic(why));
+        }
         let name = match first {
             // `0, 16` in `.Substring(0, 16)`: a number starts an expression.
             Word::Lit { text, .. }
@@ -3513,11 +3520,9 @@ fn sh_protected_set(words: &[Word]) -> Option<String> {
             }
         }
     }
-    let Word::Lit {
-        text: cmd,
-        quoted: false,
-    } = first
-    else {
+    // Quoted command words are refused on their own; the name is compared on its
+    // unquoted text either way.
+    let Word::Lit { text: cmd, .. } = first else {
         return None;
     };
     // The words that name variables: all but options, or one place for `for`
@@ -3545,6 +3550,30 @@ fn sh_protected_set(words: &[Word]) -> Option<String> {
         }
     }
     None
+}
+
+/// Why a statement's first word may run another command than the reader sees.
+/// In sh every first word is a command: it must be a plain unquoted name, with no
+/// quotes, escapes or expansions, and not a path (`./x`, `docs/t/ls`, `/bin/ls`).
+/// In PowerShell a quoted or computed first word is a value, so only a path is
+/// checked (`.\docs\ls.ps1` runs that file, not `ls`).
+fn odd_command_word(first: &Word, shell: Shell) -> Option<String> {
+    match first {
+        Word::Lit { text, quoted } if !quoted || !shell.ps() => {
+            if text.contains(['/', '\\']) {
+                Some(format!("command path {text}"))
+            } else if *quoted {
+                Some(format!("quoted command name {text}"))
+            } else {
+                None
+            }
+        }
+        Word::Op(_) => None,
+        // `[ -f x ]`: read as a glob character, it is the test command.
+        Word::Expr(t) if t == "[" || t == "[[" => None,
+        w if !shell.ps() => Some(format!("command name {}", w.text())),
+        _ => None,
+    }
 }
 
 /// `NAME=value` (sh).
@@ -4300,6 +4329,81 @@ mod tests {
         ] {
             assert_eq!(reasons(&ps(script, &root)), [], "{script}");
         }
+    }
+
+    #[test]
+    fn a_command_word_is_a_plain_name() {
+        let (_t, root) = folder();
+        for script in [
+            "\"export\" PATH=./bin",
+            "'export' PATH=./bin",
+            "ex''port PATH=./bin",
+            "ex\"\"port PATH=./bin",
+            "\"exp\"ort PATH=./bin",
+            "X=1 \"export\" PATH=./bin",
+            "X=1 'export'",
+            "D=PATH; X=1 \"export\" \"$D=./bin\"",
+            "\"read\" PATH < a.txt",
+            "\\export PATH=./bin",
+            "e\\xport PATH=./bin",
+            "$'export' PATH=./bin",
+            "$\"export\" PATH=./bin",
+            "\"ls\" docs",
+            "$C a.txt",
+            "${C} a.txt",
+            "$(echo ls) a.txt",
+            "`echo ls` a.txt",
+            "\"$C\" a.txt",
+            "docs/t/ls",
+            "./docs/ls",
+            "/bin/ls docs",
+            "if true; then \"export\" PATH=./bin; fi",
+            // Wrappers run the next word as a command; none is allowed.
+            "command ls",
+            "builtin export PATH=./bin",
+            "env PATH=./bin ls",
+            "env ls",
+            "exec ls",
+            "nohup ls",
+            "time ls",
+            "nice ls",
+            "timeout 5 ls",
+            "xargs ls",
+            "sudo ls",
+            "doas ls",
+            "stdbuf -o0 ls",
+            "setsid ls",
+            "\"env\" PATH=./bin ls",
+        ] {
+            let p = sh(script, &root);
+            assert!(!p.can_run(), "{script}");
+        }
+        for script in [
+            "\"export\" X=1",
+            "X=1 'export'",
+            "\\export x=1",
+            "$C a.txt",
+            "docs/t/ls",
+            "/bin/ls docs",
+        ] {
+            let r = reasons(&sh(script, &root));
+            assert!(
+                r.iter()
+                    .any(|r| matches!(r, Reason::Dynamic(w) if w.contains("command"))),
+                "{script}: {r:?}"
+            );
+        }
+        for script in [
+            ".\\docs\\ls.ps1",
+            "./docs/ls.ps1 -x",
+            "docs\\Get-ChildItem.ps1",
+            "C:\\Windows\\System32\\cmd.exe /c x",
+        ] {
+            assert!(!ps(script, &root).can_run(), "{script}");
+        }
+        // Plain names still run; in PowerShell a quoted word is a value.
+        assert!(sh("ls docs\n[ -f a.txt ] && echo y\nexport X=1", &root).can_run());
+        assert!(ps("'export'\nGet-ChildItem docs", &root).can_run());
     }
 
     #[test]

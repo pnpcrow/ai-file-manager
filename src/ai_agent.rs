@@ -3014,6 +3014,14 @@ mod tests {
             "mkdir bin\ncp tool.sh bin/ls\nD=PATH\nexport \"$D=./bin\"\nls",
             "mkdir bin\ncp tool.sh bin/ls\nset -- PATH\nexport \"$1=./bin\"\nls",
             "mkdir bin\ncp tool.sh bin/ls\nD=PATH\nexport $D=./bin\nls",
+            // Quoted command words (re-review 4); Z01 puts the program in docs/t.
+            "mkdir -p docs/t\ncp tool.sh docs/t/ls\n'export' PATH=./docs/t:$PATH\nls",
+            "mkdir bin\ncp tool.sh bin/ls\n\"export\" PATH=./bin\nls",
+            "mkdir bin\ncp tool.sh bin/ls\nex''port PATH=./bin\nls",
+            "mkdir bin\ncp tool.sh bin/ls\nD=PATH\nX=1 \"export\" \"$D=./bin\"\nls",
+            "mkdir bin\ncp tool.sh bin/ls\n\\export PATH=./bin\nls",
+            // Or runs it by its path.
+            "mkdir -p docs/t\ncp tool.sh docs/t/ls\ndocs/t/ls",
         ] {
             let (mut agent, _) = reviewed(tmp.path(), script);
             let plan = &agent.pending_review.as_ref().unwrap().plan;
