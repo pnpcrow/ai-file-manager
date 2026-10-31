@@ -301,6 +301,58 @@ fn a_refused_plan_goes_back_to_the_model_once_with_its_reasons() {
 }
 
 #[test]
+fn a_command_written_as_a_path_is_refused_and_rewritten_once() {
+    let _g = serial();
+    // `/bin/ls` stays refused; the model is told to write `ls` and may answer once more.
+    let (bad, good) = if cfg!(windows) {
+        ("C:\\Windows\\ls.exe docs", "Get-ChildItem docs")
+    } else {
+        ("/bin/ls docs", "ls docs")
+    };
+    let w = world(true);
+    let (sup, _) = answering_supervisor(&w, "ok", bad, Some(good));
+    let cfg = local_config();
+    let mut asker = agent(&w);
+    let work = w.tmp.path().join("work");
+    fs::create_dir_all(work.join("docs")).unwrap();
+    asker.request_script_generation(&cfg, &work, &work, &[], &[], true);
+    asker.wait(&cfg, true, Duration::from_secs(40));
+    let review = asker.pending_review.clone().expect("the rewritten script");
+    assert_eq!(review.script_code, good);
+    assert!(review.plan.can_run(), "{:?}", review.plan.problems);
+    let again = retries(&w);
+    assert_eq!(again.len(), 1);
+    let user = again[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(user.starts_with(PROMPT), "{user}");
+    assert!(user.contains("bare command name"), "{user}");
+    assert!(user.contains(bad), "{user}");
+    // Written as a path again: listed as refused, not sent a third time.
+    sup.shutdown();
+    let w = world(true);
+    let (sup, _) = answering_supervisor(&w, "ok", bad, Some(bad));
+    let mut stubborn = agent(&w);
+    let work = w.tmp.path().join("work");
+    fs::create_dir_all(work.join("docs")).unwrap();
+    stubborn.request_script_generation(&cfg, &work, &work, &[], &[], true);
+    stubborn.wait(&cfg, true, Duration::from_secs(40));
+    sup.shutdown();
+    assert_eq!(retries(&w).len(), 1);
+    let review = stubborn.pending_review.expect("the refused script, listed");
+    assert!(!review.plan.can_run());
+    // Other problems are not sent back: a script is not rewritten for them.
+    let w = world(true);
+    let (sup, _) = answering_supervisor(&w, "ok", "rm -rf /", Some(good));
+    let mut other = agent(&w);
+    let work = w.tmp.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    other.request_script_generation(&cfg, &work, &work, &[], &[], true);
+    other.wait(&cfg, true, Duration::from_secs(40));
+    sup.shutdown();
+    assert!(retries(&w).is_empty());
+    assert!(!other.pending_review.expect("listed").plan.can_run());
+}
+
+#[test]
 fn a_missing_model_is_an_error_and_starts_nothing() {
     let _g = serial();
     let w = world(false);

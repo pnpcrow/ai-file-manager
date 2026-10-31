@@ -93,6 +93,9 @@ pub enum Reason {
     /// A character PowerShell reads as a quote, dash or space although it does not
     /// look like one (`’`, `–`, a no-break space).
     LookAlike(char),
+    /// A command written as a path (`/bin/ls`, `./x`) or quoted or escaped (`\ls`,
+    /// `"ls"`): the reader could take it for another command than the one that runs.
+    CommandPath(String),
 }
 
 impl Reason {
@@ -191,6 +194,12 @@ impl Reason {
             (Self::LoopChange, false) => {
                 "A script that changes files cannot use loops; write one line per file".to_string()
             }
+            (Self::CommandPath(x), true) => format!(
+                "경로나 따옴표·이스케이프로 적은 명령은 실행하지 않습니다: {x}. 명령 이름만 적어 주세요 (예: /bin/ls나 \\ls가 아니라 ls)"
+            ),
+            (Self::CommandPath(x), false) => format!(
+                "A command written as a path, or with quotes or escapes, is not run: {x}. Write the bare command name instead (for example `ls`, not `/bin/ls` or `\\ls`)"
+            ),
         }
     }
 }
@@ -2661,7 +2670,7 @@ impl<'a> Ctx<'a> {
         if let Some(why) = odd_command_word(first, self.shell) {
             // `"export" PATH=…`, `ex''port`, `\export`, `$cmd`, `docs/t/ls`: the reader
             // could take it for another command than the one that runs.
-            return self.problem(line, Reason::Dynamic(why));
+            return self.problem(line, why);
         }
         let name = match first {
             // `0, 16` in `.Substring(0, 16)`: a number starts an expression.
@@ -3561,21 +3570,16 @@ fn sh_protected_set(words: &[Word]) -> Option<String> {
 /// quotes, escapes or expansions, and not a path (`./x`, `docs/t/ls`, `/bin/ls`).
 /// In PowerShell a quoted or computed first word is a value, so only a path is
 /// checked (`.\docs\ls.ps1` runs that file, not `ls`).
-fn odd_command_word(first: &Word, shell: Shell) -> Option<String> {
+fn odd_command_word(first: &Word, shell: Shell) -> Option<Reason> {
     match first {
+        // Rewritten by the model as a bare name, it can be read (and is asked for once).
         Word::Lit { text, quoted } if !quoted || !shell.ps() => {
-            if text.contains(['/', '\\']) {
-                Some(format!("command path {text}"))
-            } else if *quoted {
-                Some(format!("quoted command name {text}"))
-            } else {
-                None
-            }
+            (*quoted || text.contains(['/', '\\'])).then(|| Reason::CommandPath(text.clone()))
         }
         Word::Op(_) => None,
         // `[ -f x ]`: read as a glob character, it is the test command.
         Word::Expr(t) if t == "[" || t == "[[" => None,
-        w if !shell.ps() => Some(format!("command name {}", w.text())),
+        w if !shell.ps() => Some(Reason::Dynamic(format!("command name {}", w.text()))),
         _ => None,
     }
 }
@@ -4382,21 +4386,36 @@ mod tests {
             let p = sh(script, &root);
             assert!(!p.can_run(), "{script}");
         }
-        for script in [
-            "\"export\" X=1",
-            "X=1 'export'",
-            "\\export x=1",
-            "$C a.txt",
-            "docs/t/ls",
-            "/bin/ls docs",
+        // Written as a path, quoted or escaped: refused, with the bare name to use.
+        for (script, word) in [
+            ("\"export\" X=1", "export"),
+            ("X=1 'export'", "export"),
+            ("\\export x=1", "export"),
+            ("\\ls docs", "ls"),
+            ("docs/t/ls", "docs/t/ls"),
+            ("/bin/ls docs", "/bin/ls"),
         ] {
             let r = reasons(&sh(script, &root));
+            assert_eq!(r, [Reason::CommandPath(word.into())], "{script}");
+        }
+        for script in [".\\docs\\ls.ps1", "C:\\Windows\\System32\\cmd.exe /c x"] {
+            let r = reasons(&ps(script, &root));
             assert!(
-                r.iter()
-                    .any(|r| matches!(r, Reason::Dynamic(w) if w.contains("command"))),
+                r.iter().any(|r| matches!(r, Reason::CommandPath(_))),
                 "{script}: {r:?}"
             );
         }
+        let why = Reason::CommandPath("/bin/ls".into());
+        assert!(why.message(false).contains("bare command name"));
+        assert!(why.message(false).contains("`ls`"));
+        assert!(why.message(true).contains("명령 이름만"));
+        // A computed name is not a spelling the model can fix by writing `ls`.
+        let r = reasons(&sh("$C a.txt", &root));
+        assert!(
+            r.iter()
+                .any(|r| matches!(r, Reason::Dynamic(w) if w.contains("command name"))),
+            "{r:?}"
+        );
         for script in [
             ".\\docs\\ls.ps1",
             "./docs/ls.ps1 -x",
