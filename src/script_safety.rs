@@ -4245,6 +4245,7 @@ mod tests {
             "Write-Output ([string]::Join(',', @('a', 'b')))",
             "Write-Output 'a::b' \"c::d\"",
             "Write-Output ([int]'5')",
+            "Write-Output ('a::b' + 'c')",
         ] {
             assert_eq!(reasons(&ps(script, &root)), [], "{script}");
         }
@@ -4346,6 +4347,7 @@ mod tests {
             "$list = @(1, 2); $list[0] = 5",
             "for ($i = 0; $i -lt 2; $i++) { Write-Output $i }",
             "$i = 0; $i++; ++$i; $i--; --$i; $i ++; -- $i",
+            "$n = 5; $n -= 1; $n *= 2; $n /= 2; $n %= 3",
             "Write-Output 'a--b' \"c++\"",
         ] {
             assert_eq!(ps(script, &root).problems, vec![], "{script}");
