@@ -1,0 +1,1750 @@
+//! File changes the model asks for as a JSON action plan, checked and run by the app.
+//!
+//! The model answers with `{"summary": "…", "actions": [ … ]}`, each action one of
+//! `mkdir`, `move`, `rename`, `copy` and `trash`, every path relative to the working
+//! folder. [`check`] reads the plan without touching anything: each path is refused
+//! when it is absolute, has a drive letter, `.` or `..`, a reserved Windows name
+//! (`CON`, `NUL`, …), a name ending in a dot or space, or a character Windows does not
+//! allow. The whole plan is then played on a model of the folder, in order: a source
+//! has to be there and not be a link, a destination must not be (nothing is
+//! overwritten), names that differ only in case are refused, and the number of actions
+//! and the bytes copied are capped. Any problem refuses the whole plan. The user
+//! approves the change list, bound to [`Checked::hash`] and the folder; [`execute`]
+//! then checks every path again right before each step and keeps a journal, so a
+//! failure rolls back what was done. Nothing is deleted: `trash` moves into the run's
+//! folder, and file contents are never edited.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use unicode_normalization::UnicodeNormalization;
+
+use crate::script_runs::{self, Entry, RunLog};
+use crate::script_safety::{within, Change, ChangeKind};
+
+/// The most actions one plan may have.
+pub const MAX_ACTIONS: usize = 200;
+/// The most bytes the copies of one plan may write.
+pub const COPY_LIMIT: u64 = 1 << 30;
+/// The most files and folders the copies of one plan may make.
+pub const COPY_ENTRY_LIMIT: usize = 10_000;
+/// The longest answer read as a plan.
+pub const MAX_TEXT: usize = 256 * 1024;
+/// The most parts a path may have.
+pub const MAX_DEPTH: usize = 32;
+/// The longest path, in bytes.
+pub const MAX_PATH_BYTES: usize = 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionPlan {
+    /// What the plan does, in the model's words (shown, never run).
+    #[serde(default)]
+    pub summary: String,
+    pub actions: Vec<Action>,
+}
+
+/// One file operation. Paths are relative to the working folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+pub enum Action {
+    /// Makes a folder, and the folders above it that are missing.
+    Mkdir { path: String },
+    /// Moves a file or folder to the path `to` (not into the folder `to`).
+    Move { from: String, to: String },
+    /// Gives a file or folder the new name `name` in the same folder.
+    Rename { path: String, name: String },
+    /// Copies a file or folder to the path `to`.
+    Copy { from: String, to: String },
+    /// Moves a file or folder to the app trash (undo brings it back).
+    Trash { path: String },
+}
+
+/// Why a plan may not run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Why {
+    NotJson(String),
+    TooLong,
+    NoActions,
+    TooManyActions(usize),
+    Empty,
+    Absolute(String),
+    Drive(String),
+    DotPart(String),
+    Reserved(String),
+    EndsInDotOrSpace(String),
+    BadChar(String),
+    PathTooLong(String),
+    /// A new name with a folder in it.
+    BadName(String),
+    Missing(String),
+    Link(String),
+    /// Something is already at the destination: nothing is overwritten.
+    Exists(String),
+    /// Two names that differ only in case (or Unicode form).
+    CaseClash(String, String),
+    NotAFolder(String),
+    IntoItself(String),
+    SameName(String),
+    CopyTooBig,
+    CopyTooMany,
+    Unreadable(String, String),
+    /// The working folder cannot be resolved.
+    NoFolder(String),
+}
+
+impl Why {
+    pub fn message(&self, is_ko: bool) -> String {
+        match (self, is_ko) {
+            (Self::NotJson(e), true) => format!("JSON 작업 계획으로 읽을 수 없습니다: {e}"),
+            (Self::NotJson(e), false) => format!("Not a JSON action plan: {e}"),
+            (Self::TooLong, true) => "답이 너무 깁니다".into(),
+            (Self::TooLong, false) => "The answer is too long".into(),
+            (Self::NoActions, true) => "할 작업이 없습니다".into(),
+            (Self::NoActions, false) => "The plan has no actions".into(),
+            (Self::TooManyActions(n), true) => {
+                format!("작업이 {n}개로 너무 많습니다 (최대 {MAX_ACTIONS}개)")
+            }
+            (Self::TooManyActions(n), false) => {
+                format!("{n} actions are too many (at most {MAX_ACTIONS})")
+            }
+            (Self::Empty, true) => "경로가 비어 있습니다".into(),
+            (Self::Empty, false) => "A path is empty".into(),
+            (Self::Absolute(p), true) => {
+                format!("절대 경로는 쓸 수 없습니다. 작업 폴더 기준 경로를 써 주세요: {p}")
+            }
+            (Self::Absolute(p), false) => {
+                format!("Absolute paths are not allowed; use a path relative to the working folder: {p}")
+            }
+            (Self::Drive(p), true) => format!("드라이브 문자나 ':'는 쓸 수 없습니다: {p}"),
+            (Self::Drive(p), false) => format!("Drive letters and ':' are not allowed: {p}"),
+            (Self::DotPart(p), true) => format!("'.'이나 '..' 경로는 쓸 수 없습니다: {p}"),
+            (Self::DotPart(p), false) => format!("'.' and '..' parts are not allowed: {p}"),
+            (Self::Reserved(p), true) => {
+                format!("Windows 예약 이름(CON, NUL, COM1 등)은 쓸 수 없습니다: {p}")
+            }
+            (Self::Reserved(p), false) => {
+                format!("Reserved Windows names (CON, NUL, COM1, …) are not allowed: {p}")
+            }
+            (Self::EndsInDotOrSpace(p), true) => {
+                format!("이름이 점이나 공백으로 끝나거나 공백으로 시작합니다: {p}")
+            }
+            (Self::EndsInDotOrSpace(p), false) => {
+                format!("A name ends in a dot or space, or starts with a space: {p}")
+            }
+            (Self::BadChar(p), true) => {
+                format!("파일 이름에 쓸 수 없는 문자(< > \" | ? * 제어 문자 등)가 있습니다: {p}")
+            }
+            (Self::BadChar(p), false) => {
+                format!(
+                    "A character file names cannot have (< > \" | ? *, control characters, …): {p}"
+                )
+            }
+            (Self::PathTooLong(p), true) => format!("경로가 너무 길거나 깊습니다: {p}"),
+            (Self::PathTooLong(p), false) => format!("The path is too long or too deep: {p}"),
+            (Self::BadName(n), true) => {
+                format!("새 이름에는 폴더를 넣을 수 없습니다 (옮기려면 move): {n}")
+            }
+            (Self::BadName(n), false) => {
+                format!("A new name cannot hold a folder (use move to move it): {n}")
+            }
+            (Self::Missing(p), true) => format!("그 단계에 없는 파일이나 폴더입니다: {p}"),
+            (Self::Missing(p), false) => format!("Not there at that step: {p}"),
+            (Self::Link(p), true) => {
+                format!("링크(심볼릭 링크·정션)는 따라가지도, 바꾸지도 않습니다: {p}")
+            }
+            (Self::Link(p), false) => {
+                format!("Links (symlinks, junctions) are neither followed nor changed: {p}")
+            }
+            (Self::Exists(p), true) => {
+                format!("이미 있는 곳에는 덮어쓰지 않습니다. 계획 전체를 실행하지 않습니다: {p}")
+            }
+            (Self::Exists(p), false) => {
+                format!("Something is already there and is not overwritten; the whole plan does not run: {p}")
+            }
+            (Self::CaseClash(a, b), true) => {
+                format!("대소문자만 다른 이름은 같은 파일일 수 있어 쓸 수 없습니다: {a}, {b}")
+            }
+            (Self::CaseClash(a, b), false) => {
+                format!(
+                    "Names that differ only in case may be one file, so they are refused: {a}, {b}"
+                )
+            }
+            (Self::NotAFolder(p), true) => format!("그 단계에 폴더가 아닙니다: {p}"),
+            (Self::NotAFolder(p), false) => format!("Not a folder at that step: {p}"),
+            (Self::IntoItself(p), true) => {
+                format!("폴더를 그 안으로 옮기거나 복사할 수 없습니다: {p}")
+            }
+            (Self::IntoItself(p), false) => format!("A folder cannot go into itself: {p}"),
+            (Self::SameName(p), true) => format!("이름이 그대로입니다: {p}"),
+            (Self::SameName(p), false) => format!("The name does not change: {p}"),
+            (Self::CopyTooBig, true) => "복사할 크기가 1 GiB를 넘습니다".into(),
+            (Self::CopyTooBig, false) => "The copies are larger than 1 GiB".into(),
+            (Self::CopyTooMany, true) => {
+                format!("복사할 파일과 폴더가 {COPY_ENTRY_LIMIT}개를 넘습니다")
+            }
+            (Self::CopyTooMany, false) => {
+                format!("The copies hold more than {COPY_ENTRY_LIMIT} files and folders")
+            }
+            (Self::Unreadable(p, e), true) => format!("읽을 수 없습니다: {p} ({e})"),
+            (Self::Unreadable(p, e), false) => format!("Cannot be read: {p} ({e})"),
+            (Self::NoFolder(e), true) => format!("작업 폴더를 찾을 수 없습니다: {e}"),
+            (Self::NoFolder(e), false) => format!("The working folder cannot be found: {e}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    /// 1-based action, if one action is at fault.
+    pub action: Option<usize>,
+    pub why: Why,
+}
+
+impl Problem {
+    pub fn message(&self, is_ko: bool) -> String {
+        match (self.action, is_ko) {
+            (Some(n), true) => format!("{n}번째 작업: {}", self.why.message(true)),
+            (Some(n), false) => format!("Action {n}: {}", self.why.message(false)),
+            (None, _) => self.why.message(is_ko),
+        }
+    }
+}
+
+/// A path relative to the working folder, one name per part.
+pub type Rel = Vec<String>;
+
+/// One step the app takes. A `mkdir` of a deep path is one step per new folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    /// 0-based action it comes from.
+    pub action: usize,
+    pub kind: ChangeKind,
+    pub from: Option<Rel>,
+    pub to: Rel,
+}
+
+/// What [`check`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checked {
+    pub plan: Option<ActionPlan>,
+    /// The working folder, resolved.
+    pub root: PathBuf,
+    pub steps: Vec<Step>,
+    pub problems: Vec<Problem>,
+    /// sha256 of the plan and the folder: what an approval is for.
+    pub hash: [u8; 32],
+    pub copy_bytes: u64,
+}
+
+impl Checked {
+    /// No reason stands against running it.
+    pub fn can_run(&self) -> bool {
+        self.problems.is_empty() && !self.steps.is_empty()
+    }
+
+    /// The steps as the change list the user approves.
+    pub fn changes(&self) -> Vec<Change> {
+        self.steps
+            .iter()
+            .map(|s| Change {
+                line: s.action + 1,
+                kind: s.kind,
+                from: s.from.as_ref().map(|f| join(&self.root, f)),
+                to: join(&self.root, &s.to),
+            })
+            .collect()
+    }
+}
+
+fn join(root: &Path, rel: &[String]) -> PathBuf {
+    let mut p = root.to_path_buf();
+    p.extend(rel);
+    p
+}
+
+fn shown(rel: &[String]) -> String {
+    rel.join("/")
+}
+
+/// The JSON object in a model answer: the text itself, or from its first `{` to its
+/// last `}` (a model may still wrap it in words or fences).
+fn json_part(text: &str) -> &str {
+    let t = text.trim();
+    match (t.find('{'), t.rfind('}')) {
+        (Some(a), Some(b)) if a < b => &t[a..=b],
+        _ => t,
+    }
+}
+
+/// Reads `text` as an action plan.
+pub fn parse(text: &str) -> Result<ActionPlan, Why> {
+    if text.len() > MAX_TEXT {
+        return Err(Why::TooLong);
+    }
+    serde_json::from_str(json_part(text)).map_err(|e| Why::NotJson(e.to_string()))
+}
+
+/// Windows device names, with or without an extension (`NUL.txt` too).
+fn is_reserved(part: &str) -> bool {
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or(part)
+        .trim_end()
+        .to_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let mut chars = stem.chars();
+    let head: String = chars.by_ref().take(3).collect();
+    let tail: Vec<char> = chars.collect();
+    (head == "COM" || head == "LPT")
+        && tail.len() == 1
+        && (tail[0].is_ascii_digit() || matches!(tail[0], '¹' | '²' | '³'))
+}
+
+/// Characters that make a name show as something else (bidi controls).
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// `raw` as the parts of a path inside the working folder.
+pub fn rel_path(raw: &str) -> Result<Rel, Why> {
+    let p = || raw.to_string();
+    if raw.is_empty() {
+        return Err(Why::Empty);
+    }
+    if raw.len() > MAX_PATH_BYTES {
+        return Err(Why::PathTooLong(p()));
+    }
+    let b = raw.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return Err(Why::Drive(p()));
+    }
+    if raw.starts_with(['/', '\\']) {
+        return Err(Why::Absolute(p()));
+    }
+    if raw.contains(':') {
+        return Err(Why::Drive(p()));
+    }
+    if raw
+        .chars()
+        .any(|c| c.is_control() || is_bidi_control(c) || "<>\"|?*".contains(c))
+    {
+        return Err(Why::BadChar(p()));
+    }
+    let body = raw
+        .strip_suffix('/')
+        .or_else(|| raw.strip_suffix('\\'))
+        .unwrap_or(raw);
+    let parts: Vec<&str> = body.split(['/', '\\']).collect();
+    if parts.len() > MAX_DEPTH {
+        return Err(Why::PathTooLong(p()));
+    }
+    for part in &parts {
+        if part.is_empty() {
+            return Err(Why::Empty);
+        }
+        if *part == "." || *part == ".." {
+            return Err(Why::DotPart(p()));
+        }
+        if part.ends_with(['.', ' ']) || part.starts_with(' ') {
+            return Err(Why::EndsInDotOrSpace(p()));
+        }
+        if part.len() > 255 {
+            return Err(Why::PathTooLong(p()));
+        }
+        if is_reserved(part) {
+            return Err(Why::Reserved(p()));
+        }
+    }
+    Ok(parts.iter().map(|s| s.to_string()).collect())
+}
+
+/// A name as a case-insensitive file system may see it.
+fn fold(name: &str) -> String {
+    name.nfc().collect::<String>().to_lowercase()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    File,
+    Dir,
+    Link,
+}
+
+/// What the plan did so far, in order.
+enum Event {
+    /// The path and what is inside it went away (moved or trashed).
+    Gone(Rel),
+    /// A new, empty folder.
+    Dir(Rel),
+    /// What was at the second path (just before this event) is now at the first.
+    From(Rel, Rel),
+}
+
+/// Where a path's content comes from at some point of the plan.
+enum Place {
+    Disk(Rel),
+    NewDir,
+    Absent,
+}
+
+struct Sim<'a> {
+    root: &'a Path,
+    limits: Limits,
+    events: Vec<Event>,
+    names: HashMap<PathBuf, Result<Vec<String>, String>>,
+}
+
+impl Sim<'_> {
+    fn place(&self, p: &[String], upto: usize) -> Place {
+        for i in (0..upto).rev() {
+            match &self.events[i] {
+                Event::Gone(q) if p.starts_with(q) => return Place::Absent,
+                Event::Dir(q) if p == q.as_slice() => return Place::NewDir,
+                Event::Dir(q) if p.starts_with(q) => return Place::Absent,
+                Event::From(q, src) if p.starts_with(q) => {
+                    let mut s = src.clone();
+                    s.extend_from_slice(&p[q.len()..]);
+                    return self.place(&s, i);
+                }
+                _ => {}
+            }
+        }
+        Place::Disk(p.to_vec())
+    }
+
+    /// The names in `dir` on disk.
+    fn names(&mut self, dir: &Path) -> Result<&Vec<String>, String> {
+        let entry = self.names.entry(dir.to_path_buf()).or_insert_with(|| {
+            fs::read_dir(dir)
+                .and_then(|it| {
+                    it.map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+                        .collect()
+                })
+                .map_err(|e| e.to_string())
+        });
+        entry.as_ref().map_err(|e| e.clone())
+    }
+
+    /// What is at `rel` on disk now. A name is there only when written exactly so: on
+    /// a case-insensitive disk `A.txt` does not find `a.txt`.
+    fn disk(&mut self, rel: &[String]) -> Result<Option<Kind>, Why> {
+        let mut cur = self.root.to_path_buf();
+        for (i, part) in rel.iter().enumerate() {
+            let listed = self
+                .names(&cur)
+                .map_err(|e| Why::Unreadable(shown(&rel[..i]), e))?
+                .contains(part);
+            if !listed {
+                return Ok(None);
+            }
+            cur.push(part);
+            let meta = match fs::symlink_metadata(&cur) {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(Why::Unreadable(shown(&rel[..=i]), e.to_string())),
+            };
+            if meta.file_type().is_symlink() {
+                return Ok(Some(Kind::Link));
+            }
+            if i + 1 < rel.len() && !meta.is_dir() {
+                return Ok(None);
+            }
+            if i + 1 == rel.len() {
+                return Ok(Some(if meta.is_dir() { Kind::Dir } else { Kind::File }));
+            }
+        }
+        Ok(Some(Kind::Dir))
+    }
+
+    /// What is at `p` after the events so far.
+    fn kind(&mut self, p: &[String]) -> Result<Option<Kind>, Why> {
+        match self.place(p, self.events.len()) {
+            Place::Absent => Ok(None),
+            Place::NewDir => Ok(Some(Kind::Dir)),
+            Place::Disk(r) => self.disk(&r),
+        }
+    }
+
+    /// `p` names a file or folder that is there now.
+    fn source(&mut self, p: &[String]) -> Result<Kind, Why> {
+        match self.kind(p)? {
+            None => Err(Why::Missing(shown(p))),
+            Some(Kind::Link) => Err(Why::Link(shown(p))),
+            Some(k) => Ok(k),
+        }
+    }
+
+    /// Nothing is at `p` and its folder is there: something may be put at `p`.
+    fn free(&mut self, p: &[String]) -> Result<(), Why> {
+        let parent = &p[..p.len() - 1];
+        match self.kind(parent)? {
+            Some(Kind::Dir) => {}
+            Some(Kind::Link) => return Err(Why::Link(shown(parent))),
+            _ => return Err(Why::NotAFolder(shown(parent))),
+        }
+        match self.kind(p)? {
+            None => {}
+            Some(Kind::Link) => return Err(Why::Link(shown(p))),
+            Some(_) => return Err(Why::Exists(shown(p))),
+        }
+        // A name on disk that differs only in case is the same file on Windows and
+        // macOS: refused everywhere.
+        if let Place::Disk(dir) = self.place(parent, self.events.len()) {
+            let last = &p[p.len() - 1];
+            let at = join(self.root, &dir);
+            let names = self
+                .names(&at)
+                .map_err(|e| Why::Unreadable(shown(parent), e))?;
+            if let Some(n) = names.iter().find(|n| *n != last && fold(n) == fold(last)) {
+                return Err(Why::CaseClash(shown(p), n.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds what a copy of `p` writes to `bytes` and `entries`, refusing links.
+    fn copy_size(&mut self, p: &[String], bytes: &mut u64, entries: &mut usize) -> Result<(), Why> {
+        let dir = match self.place(p, self.events.len()) {
+            Place::Disk(r) => join(self.root, &r),
+            _ => {
+                *entries += 1;
+                return Ok(());
+            }
+        };
+        let mut todo = vec![dir];
+        while let Some(at) = todo.pop() {
+            let meta =
+                fs::symlink_metadata(&at).map_err(|e| Why::Unreadable(shown(p), e.to_string()))?;
+            *entries += 1;
+            if *entries > self.limits.copy_entries {
+                return Err(Why::CopyTooMany);
+            }
+            if meta.file_type().is_symlink() {
+                return Err(Why::Link(at.display().to_string()));
+            }
+            if meta.is_dir() {
+                for e in fs::read_dir(&at).map_err(|e| Why::Unreadable(shown(p), e.to_string()))? {
+                    let e = e.map_err(|e| Why::Unreadable(shown(p), e.to_string()))?;
+                    todo.push(e.path());
+                }
+            } else {
+                *bytes += meta.len();
+                if *bytes > self.limits.copy_bytes {
+                    return Err(Why::CopyTooBig);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The paths an action names, checked one by one.
+fn paths_of(a: &Action) -> Result<(Option<Rel>, Rel), Why> {
+    Ok(match a {
+        Action::Mkdir { path } | Action::Trash { path } => (None, rel_path(path)?),
+        Action::Move { from, to } | Action::Copy { from, to } => {
+            (Some(rel_path(from)?), rel_path(to)?)
+        }
+        Action::Rename { path, name } => {
+            let from = rel_path(path)?;
+            let new = rel_path(name)?;
+            if new.len() != 1 {
+                return Err(Why::BadName(name.clone()));
+            }
+            let mut to = from.clone();
+            *to.last_mut().expect("a path has a part") = new[0].clone();
+            if to == from {
+                return Err(Why::SameName(path.clone()));
+            }
+            (Some(from), to)
+        }
+    })
+}
+
+/// The caps [`check`] holds a plan to.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub actions: usize,
+    pub copy_bytes: u64,
+    pub copy_entries: usize,
+}
+
+pub const LIMITS: Limits = Limits {
+    actions: MAX_ACTIONS,
+    copy_bytes: COPY_LIMIT,
+    copy_entries: COPY_ENTRY_LIMIT,
+};
+
+/// Plays `text`'s plan on a model of `root` and lists its steps and problems.
+pub fn check(text: &str, root: &Path) -> Checked {
+    check_with(text, root, LIMITS)
+}
+
+pub fn check_with(text: &str, root: &Path, limits: Limits) -> Checked {
+    let mut out = Checked {
+        plan: None,
+        root: root.to_path_buf(),
+        steps: Vec::new(),
+        problems: Vec::new(),
+        hash: [0; 32],
+        copy_bytes: 0,
+    };
+    let whole = |why| Problem { action: None, why };
+    match dunce::canonicalize(root) {
+        Ok(r) => out.root = r,
+        Err(e) => out.problems.push(whole(Why::NoFolder(e.to_string()))),
+    }
+    let plan = match parse(text) {
+        Ok(p) => p,
+        Err(why) => {
+            out.problems.push(whole(why));
+            return out;
+        }
+    };
+    let mut h = Sha256::new();
+    h.update(serde_json::to_vec(&plan).unwrap_or_default());
+    h.update([0]);
+    h.update(out.root.to_string_lossy().as_bytes());
+    out.hash = h.finalize().into();
+    if plan.actions.is_empty() {
+        out.problems.push(whole(Why::NoActions));
+    }
+    if plan.actions.len() > limits.actions {
+        out.problems
+            .push(whole(Why::TooManyActions(plan.actions.len())));
+        out.plan = Some(plan);
+        return out;
+    }
+    let root = out.root.clone();
+    let mut sim = Sim {
+        root: &root,
+        events: Vec::new(),
+        names: HashMap::new(),
+        limits,
+    };
+    // Every folder and name the plan writes, by its folded form.
+    let mut spelled: HashMap<Vec<String>, Rel> = HashMap::new();
+    let (mut bytes, mut entries) = (0u64, 0usize);
+    for (i, a) in plan.actions.iter().enumerate() {
+        let r = paths_of(a).and_then(|(from, to)| {
+            for p in from.iter().chain([&to]) {
+                for n in 1..=p.len() {
+                    let key: Vec<String> = p[..n].iter().map(|s| fold(s)).collect();
+                    let had = spelled.entry(key).or_insert_with(|| p[..n].to_vec());
+                    if *had != p[..n] {
+                        return Err(Why::CaseClash(shown(had), shown(&p[..n])));
+                    }
+                }
+            }
+            step(&mut sim, a, i, from, to, &mut bytes, &mut entries)
+        });
+        match r {
+            Ok(steps) => out.steps.extend(steps),
+            Err(why) => out.problems.push(Problem {
+                action: Some(i + 1),
+                why,
+            }),
+        }
+    }
+    out.copy_bytes = bytes;
+    out.plan = Some(plan);
+    out
+}
+
+/// Plays one action; its steps.
+fn step(
+    sim: &mut Sim,
+    a: &Action,
+    i: usize,
+    from: Option<Rel>,
+    to: Rel,
+    bytes: &mut u64,
+    entries: &mut usize,
+) -> Result<Vec<Step>, Why> {
+    let one = |kind, from| {
+        vec![Step {
+            action: i,
+            kind,
+            from,
+            to: to.clone(),
+        }]
+    };
+    match a {
+        Action::Mkdir { .. } => {
+            let mut steps = Vec::new();
+            for n in 1..=to.len() {
+                let p = &to[..n];
+                match sim.kind(p)? {
+                    Some(Kind::Dir) => continue,
+                    Some(Kind::Link) => return Err(Why::Link(shown(p))),
+                    Some(Kind::File) => return Err(Why::Exists(shown(p))),
+                    None => {}
+                }
+                sim.free(p)?;
+                sim.events.push(Event::Dir(p.to_vec()));
+                steps.push(Step {
+                    action: i,
+                    kind: ChangeKind::CreateDir,
+                    from: None,
+                    to: p.to_vec(),
+                });
+            }
+            Ok(steps)
+        }
+        Action::Trash { .. } => {
+            sim.source(&to)?;
+            sim.events.push(Event::Gone(to.clone()));
+            Ok(one(ChangeKind::Delete, None))
+        }
+        Action::Move { .. } | Action::Rename { .. } | Action::Copy { .. } => {
+            let from = from.expect("these name a source");
+            sim.source(&from)?;
+            if to.starts_with(&from) {
+                return Err(Why::IntoItself(shown(&from)));
+            }
+            sim.free(&to)?;
+            let copy = matches!(a, Action::Copy { .. });
+            if copy {
+                sim.copy_size(&from, bytes, entries)?;
+            }
+            sim.events.push(Event::From(to.clone(), from.clone()));
+            if !copy {
+                sim.events.push(Event::Gone(from.clone()));
+            }
+            let k = if copy {
+                ChangeKind::Copy
+            } else {
+                ChangeKind::Move
+            };
+            Ok(one(k, Some(from)))
+        }
+    }
+}
+
+/// What [`execute`] did.
+#[derive(Debug)]
+pub struct Outcome {
+    /// The run's folder: journal (`log.json`) and trash, for undo.
+    pub run_dir: PathBuf,
+    /// Steps done (and kept, when there was no error).
+    pub done: usize,
+    /// Why it stopped early; what it did was then rolled back.
+    pub error: Option<String>,
+    /// The rollback after an error.
+    pub rolled_back: Option<script_runs::Undone>,
+    pub log: RunLog,
+}
+
+/// `root/rel`, checked again right now: no part is a link, and its deepest existing
+/// folder resolves inside `root`.
+fn fresh(root: &Path, rel: &[String]) -> io::Result<PathBuf> {
+    let mut cur = root.to_path_buf();
+    let mut deepest = root.to_path_buf();
+    for part in rel {
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(io::Error::other(format!("link: {}", cur.display())))
+            }
+            Ok(_) => deepest = cur.clone(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e),
+        }
+    }
+    let canon = dunce::canonicalize(&deepest)?;
+    if !within(&canon, root) {
+        return Err(io::Error::other(format!(
+            "outside the working folder: {}",
+            cur.display()
+        )));
+    }
+    Ok(join(root, rel))
+}
+
+fn absent(p: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(p) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("already there: {}", p.display()),
+        )),
+    }
+}
+
+/// Copies `from` to `to`, which must not exist, refusing links, within `budget`.
+fn copy_new(from: &Path, to: &Path, budget: &mut u64) -> io::Result<()> {
+    let meta = fs::symlink_metadata(from)?;
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::other(format!("link: {}", from.display())));
+    }
+    if meta.is_dir() {
+        fs::create_dir(to)?;
+        for e in fs::read_dir(from)? {
+            let e = e?;
+            copy_new(&e.path(), &to.join(e.file_name()), budget)?;
+        }
+        return Ok(());
+    }
+    let src = fs::File::open(from)?;
+    let mut dst = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    let n = io::copy(&mut src.take(*budget + 1), &mut dst)?;
+    if n > *budget {
+        return Err(io::Error::other("the copies are larger than 1 GiB"));
+    }
+    *budget -= n;
+    dst.set_permissions(meta.permissions())
+}
+
+/// A rename that fails when something is at `to`, without a gap between the check
+/// and the rename where the platform allows.
+#[cfg(target_os = "linux")]
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let f = CString::new(from.as_os_str().as_bytes())?;
+    let t = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: two NUL-terminated paths that live across the call.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            f.as_ptr(),
+            libc::AT_FDCWD,
+            t.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if r == 0 {
+        return Ok(());
+    }
+    let e = io::Error::last_os_error();
+    match e.raw_os_error() {
+        // The file system or kernel does not know the flag.
+        Some(libc::EINVAL) | Some(libc::ENOSYS) => checked_rename(from, to),
+        _ => Err(e),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let f = CString::new(from.as_os_str().as_bytes())?;
+    let t = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: two NUL-terminated paths that live across the call.
+    let r = unsafe { libc::renamex_np(f.as_ptr(), t.as_ptr(), libc::RENAME_EXCL) };
+    if r == 0 {
+        return Ok(());
+    }
+    let e = io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::ENOTSUP) | Some(libc::EINVAL) => checked_rename(from, to),
+        _ => Err(e),
+    }
+}
+
+#[cfg(windows)]
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
+    let (f, t) = (wide(from), wide(to));
+    // SAFETY: two NUL-terminated wide paths that live across the call. No
+    // MOVEFILE_REPLACE_EXISTING: an existing `to` makes it fail.
+    if unsafe { MoveFileExW(f.as_ptr(), t.as_ptr(), 0) } != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    checked_rename(from, to)
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn checked_rename(from: &Path, to: &Path) -> io::Result<()> {
+    absent(to)?;
+    fs::rename(from, to)
+}
+
+/// Runs a plan [`check`] passed. Every step is checked again right before it runs and
+/// written to the journal; on any failure (or `cancel`) what was done is rolled back.
+pub fn execute(
+    c: &Checked,
+    runs_root: &Path,
+    cancel: &AtomicBool,
+    is_ko: bool,
+) -> io::Result<Outcome> {
+    if !c.can_run() {
+        return Err(io::Error::other("the plan did not pass its checks"));
+    }
+    let run_dir = script_runs::new_run_dir(runs_root)?;
+    let mut log = RunLog {
+        root: c.root.clone(),
+        entries: Vec::new(),
+        notes: Vec::new(),
+        undone: false,
+        done: Vec::new(),
+    };
+    let journal = run_dir.join("log.json");
+    script_runs::write_log(&journal, &log)?;
+    let mut budget = COPY_LIMIT;
+    let mut done = 0;
+    let mut error = None;
+    for (n, s) in c.steps.iter().enumerate() {
+        if cancel.load(Ordering::SeqCst) {
+            error = Some(if is_ko { "멈춤" } else { "stopped" }.to_string());
+            break;
+        }
+        let r = run_step(c, s, n, &run_dir, &journal, &mut log, &mut budget);
+        if let Err(e) = r {
+            error = Some(format!("{} ({})", step_name(s), e));
+            break;
+        }
+        done += 1;
+    }
+    let mut rolled_back = None;
+    if let Some(e) = &error {
+        log.notes.push(if is_ko {
+            format!("{}단계에서 멈추고 한 일을 되돌렸습니다: {e}", done + 1)
+        } else {
+            format!(
+                "Stopped at step {} and rolled back what was done: {e}",
+                done + 1
+            )
+        });
+        script_runs::write_log(&journal, &log)?;
+        let undone = script_runs::undo(&run_dir, is_ko)?;
+        log = script_runs::read_log(&journal)?;
+        rolled_back = Some(undone);
+    }
+    Ok(Outcome {
+        run_dir,
+        done,
+        error,
+        rolled_back,
+        log,
+    })
+}
+
+fn step_name(s: &Step) -> String {
+    let to = shown(&s.to);
+    match &s.from {
+        Some(f) => format!("{} → {to}", shown(f)),
+        None => to,
+    }
+    .chars()
+    .take(300)
+    .collect()
+}
+
+/// One step: checked again, done, and journaled.
+fn run_step(
+    c: &Checked,
+    s: &Step,
+    n: usize,
+    run_dir: &Path,
+    journal: &Path,
+    log: &mut RunLog,
+    budget: &mut u64,
+) -> io::Result<()> {
+    let to = fresh(&c.root, &s.to)?;
+    let from = match &s.from {
+        Some(f) => {
+            let p = fresh(&c.root, f)?;
+            let m = fs::symlink_metadata(&p)?;
+            if m.file_type().is_symlink() {
+                return Err(io::Error::other("link"));
+            }
+            Some((p, m.is_dir()))
+        }
+        None => None,
+    };
+    let write = |log: &RunLog| script_runs::write_log(journal, log);
+    match s.kind {
+        ChangeKind::CreateDir => {
+            fs::create_dir(&to)?;
+            log.entries.push(Entry::Created {
+                path: to,
+                dir: true,
+            });
+        }
+        ChangeKind::Copy => {
+            let (from, dir) = from.expect("a copy has a source");
+            absent(&to)?;
+            // Journaled first: a copy cut short is still taken back.
+            log.entries.push(Entry::Created {
+                path: to.clone(),
+                dir,
+            });
+            write(log)?;
+            copy_new(&from, &to, budget)?;
+        }
+        ChangeKind::Move => {
+            let (from, dir) = from.expect("a move has a source");
+            rename_new(&from, &to)?;
+            log.entries.push(Entry::Moved { from, to, dir });
+        }
+        ChangeKind::Delete => {
+            let m = fs::symlink_metadata(&to)?;
+            if m.file_type().is_symlink() {
+                return Err(io::Error::other("link"));
+            }
+            let stored = script_runs::slot(&run_dir.join("trash"), n, &to);
+            script_runs::move_path(&to, &stored)?;
+            log.entries.push(Entry::Trashed {
+                original: to,
+                stored,
+                dir: m.is_dir(),
+            });
+        }
+        ChangeKind::Write => return Err(io::Error::other("plans do not write files")),
+    }
+    write(log)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Folder {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+        runs: PathBuf,
+    }
+
+    /// `work/` with `a.txt`, `docs/b.txt`; runs kept beside it.
+    fn folder() -> Folder {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        let root = base.join("work");
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join("a.txt"), "a").unwrap();
+        fs::write(root.join("docs/b.txt"), "b").unwrap();
+        Folder {
+            _tmp: tmp,
+            root,
+            runs: base.join("runs"),
+        }
+    }
+
+    fn plan(actions: &str) -> String {
+        format!(r#"{{"summary": "s", "actions": [{actions}]}}"#)
+    }
+
+    fn whys(c: &Checked) -> Vec<Why> {
+        c.problems.iter().map(|p| p.why.clone()).collect()
+    }
+
+    fn run(f: &Folder, c: &Checked) -> Outcome {
+        execute(c, &f.runs, &AtomicBool::new(false), true).unwrap()
+    }
+
+    fn read(p: PathBuf) -> String {
+        fs::read_to_string(p).unwrap()
+    }
+
+    /// Every file and folder under `root`, relative, sorted.
+    fn tree(root: &Path) -> Vec<String> {
+        let mut out: Vec<String> = walkdir::WalkDir::new(root)
+            .min_depth(1)
+            .into_iter()
+            .map(|e| {
+                let e = e.unwrap();
+                let rel = e.path().strip_prefix(root).unwrap().to_string_lossy();
+                let rel = rel.replace('\\', "/");
+                if e.file_type().is_dir() {
+                    format!("{rel}/")
+                } else {
+                    rel
+                }
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_plan_reads_its_five_operations() {
+        let p = parse(&plan(
+            r#"{"op":"mkdir","path":"x"},{"op":"move","from":"a","to":"b"},{"op":"rename","path":"c","name":"d"},{"op":"copy","from":"e","to":"f"},{"op":"trash","path":"g"}"#,
+        ))
+        .unwrap();
+        assert_eq!(
+            p.actions,
+            vec![
+                Action::Mkdir { path: "x".into() },
+                Action::Move {
+                    from: "a".into(),
+                    to: "b".into()
+                },
+                Action::Rename {
+                    path: "c".into(),
+                    name: "d".into()
+                },
+                Action::Copy {
+                    from: "e".into(),
+                    to: "f".into()
+                },
+                Action::Trash { path: "g".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_fields_and_operations_are_refused() {
+        for text in [
+            plan(r#"{"op":"move","from":"a","to":"b","force":true}"#),
+            plan(r#"{"op":"delete","path":"a"}"#),
+            plan(r#"{"op":"write","path":"a","content":"x"}"#),
+            r#"{"actions":[],"run":"rm -rf /"}"#.to_string(),
+            plan(r#"{"from":"a","to":"b"}"#),
+            "not json".to_string(),
+            format!("{} trailing {{}}", plan("")),
+        ] {
+            assert!(matches!(parse(&text), Err(Why::NotJson(_))), "{text}");
+        }
+        assert_eq!(parse(&" ".repeat(MAX_TEXT + 1)), Err(Why::TooLong));
+    }
+
+    #[test]
+    fn a_plan_wrapped_in_words_or_fences_is_read() {
+        let text = format!(
+            "Here it is:\n```json\n{}\n```",
+            plan(r#"{"op":"mkdir","path":"x"}"#)
+        );
+        assert_eq!(parse(&text).unwrap().actions.len(), 1);
+    }
+
+    #[test]
+    fn paths_must_stay_plain_and_relative() {
+        let bad = [
+            ("", Why::Empty),
+            ("/etc/passwd", Why::Absolute("/etc/passwd".into())),
+            ("\\Windows", Why::Absolute("\\Windows".into())),
+            ("C:\\x", Why::Drive("C:\\x".into())),
+            ("c:x", Why::Drive("c:x".into())),
+            ("a:stream", Why::Drive("a:stream".into())),
+            ("../x", Why::DotPart("../x".into())),
+            ("a/../../x", Why::DotPart("a/../../x".into())),
+            ("a\\..\\x", Why::DotPart("a\\..\\x".into())),
+            ("./a", Why::DotPart("./a".into())),
+            ("a//b", Why::Empty),
+            ("CON", Why::Reserved("CON".into())),
+            ("docs/nul.txt", Why::Reserved("docs/nul.txt".into())),
+            ("Com1", Why::Reserved("Com1".into())),
+            ("LPT9.log", Why::Reserved("LPT9.log".into())),
+            ("COM¹", Why::Reserved("COM¹".into())),
+            ("conout$", Why::Reserved("conout$".into())),
+            ("a.", Why::EndsInDotOrSpace("a.".into())),
+            ("a /b", Why::EndsInDotOrSpace("a /b".into())),
+            (" a", Why::EndsInDotOrSpace(" a".into())),
+            ("a*", Why::BadChar("a*".into())),
+            ("a?b", Why::BadChar("a?b".into())),
+            ("a|b", Why::BadChar("a|b".into())),
+            ("a\"b", Why::BadChar("a\"b".into())),
+            ("a<b>", Why::BadChar("a<b>".into())),
+            ("a\nb", Why::BadChar("a\nb".into())),
+            ("a\u{202E}txt.exe", Why::BadChar("a\u{202E}txt.exe".into())),
+        ];
+        for (raw, why) in bad {
+            assert_eq!(rel_path(raw), Err(why), "{raw:?}");
+        }
+        let deep = vec!["d"; MAX_DEPTH + 1].join("/");
+        assert!(matches!(rel_path(&deep), Err(Why::PathTooLong(_))));
+        assert!(rel_path(&vec!["d"; MAX_DEPTH].join("/")).is_ok());
+        assert!(matches!(
+            rel_path(&"n".repeat(256)),
+            Err(Why::PathTooLong(_))
+        ));
+        assert!(rel_path(&"n".repeat(255)).is_ok());
+        assert!(matches!(
+            rel_path(&"n/".repeat(600)),
+            Err(Why::PathTooLong(_))
+        ));
+        for ok in [
+            "a.txt",
+            "docs/b.txt",
+            "docs\\b.txt",
+            "Docs/",
+            "보관/사진 1.jpg",
+            "console.txt",
+            "com10",
+            "nul-ish",
+            ".hidden",
+            "~$doc.docx",
+        ] {
+            assert!(rel_path(ok).is_ok(), "{ok}");
+        }
+        assert_eq!(rel_path("docs\\b.txt").unwrap(), vec!["docs", "b.txt"]);
+    }
+
+    #[test]
+    fn a_good_plan_lists_its_steps_in_order() {
+        let f = folder();
+        let c = check(
+            &plan(
+                r#"{"op":"mkdir","path":"keep/old"},{"op":"move","from":"a.txt","to":"keep/old/a.txt"},{"op":"rename","path":"docs/b.txt","name":"c.txt"},{"op":"copy","from":"docs","to":"keep/docs"},{"op":"trash","path":"keep/old/a.txt"}"#,
+            ),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        let steps: Vec<(ChangeKind, Option<String>, String)> = c
+            .steps
+            .iter()
+            .map(|s| (s.kind, s.from.as_deref().map(shown), shown(&s.to)))
+            .collect();
+        use ChangeKind::*;
+        assert_eq!(
+            steps,
+            vec![
+                (CreateDir, None, "keep".into()),
+                (CreateDir, None, "keep/old".into()),
+                (Move, Some("a.txt".into()), "keep/old/a.txt".into()),
+                (Move, Some("docs/b.txt".into()), "docs/c.txt".into()),
+                (Copy, Some("docs".into()), "keep/docs".into()),
+                (Delete, None, "keep/old/a.txt".into()),
+            ]
+        );
+        assert_eq!(c.copy_bytes, 1);
+        let changes = c.changes();
+        assert_eq!(changes[2].line, 2);
+        assert_eq!(
+            changes[2].from.as_deref(),
+            Some(f.root.join("a.txt").as_path())
+        );
+        assert_eq!(
+            changes[3].describe(&c.root, true),
+            "'docs/b.txt'의 이름을 'c.txt'(으)로 바꿉니다."
+        );
+    }
+
+    #[test]
+    fn mkdir_of_a_folder_that_is_there_does_nothing() {
+        let f = folder();
+        let c = check(
+            &plan(r#"{"op":"mkdir","path":"docs"},{"op":"mkdir","path":"docs/n"}"#),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        assert_eq!(c.steps.len(), 1);
+        let c = check(&plan(r#"{"op":"mkdir","path":"a.txt/x"}"#), &f.root);
+        assert_eq!(whys(&c), vec![Why::Exists("a.txt".into())]);
+    }
+
+    #[test]
+    fn nothing_is_overwritten_and_a_conflict_refuses_the_whole_plan() {
+        let f = folder();
+        let text =
+            plan(r#"{"op":"mkdir","path":"n"},{"op":"copy","from":"a.txt","to":"docs/b.txt"}"#);
+        let c = check(&text, &f.root);
+        assert_eq!(c.problems.len(), 1);
+        assert_eq!(c.problems[0].action, Some(2));
+        assert_eq!(c.problems[0].why, Why::Exists("docs/b.txt".into()));
+        assert!(!c.can_run());
+        assert!(execute(&c, &f.runs, &AtomicBool::new(false), true).is_err());
+        assert!(!f.root.join("n").exists());
+        // A conflict made by an earlier action counts too.
+        let c = check(
+            &plan(
+                r#"{"op":"copy","from":"a.txt","to":"x"},{"op":"move","from":"docs/b.txt","to":"x"}"#,
+            ),
+            &f.root,
+        );
+        assert_eq!(whys(&c), vec![Why::Exists("x".into())]);
+        // What an earlier action moved away leaves room.
+        let c = check(
+            &plan(
+                r#"{"op":"move","from":"a.txt","to":"z"},{"op":"move","from":"docs/b.txt","to":"a.txt"}"#,
+            ),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+    }
+
+    #[test]
+    fn sources_must_be_there_at_their_step() {
+        let f = folder();
+        let c = check(
+            &plan(
+                r#"{"op":"move","from":"docs","to":"d2"},{"op":"copy","from":"docs/b.txt","to":"b2"},{"op":"copy","from":"d2/b.txt","to":"b3"},{"op":"trash","path":"nope"},{"op":"move","from":"d2","to":"nope2/d"}"#,
+            ),
+            &f.root,
+        );
+        assert_eq!(
+            c.problems,
+            vec![
+                Problem {
+                    action: Some(2),
+                    why: Why::Missing("docs/b.txt".into())
+                },
+                Problem {
+                    action: Some(4),
+                    why: Why::Missing("nope".into())
+                },
+                Problem {
+                    action: Some(5),
+                    why: Why::NotAFolder("nope2".into())
+                },
+            ]
+        );
+        // A trashed folder takes what is inside with it; a new folder is empty.
+        let c = check(
+            &plan(
+                r#"{"op":"trash","path":"docs"},{"op":"mkdir","path":"docs"},{"op":"copy","from":"docs/b.txt","to":"b"}"#,
+            ),
+            &f.root,
+        );
+        assert_eq!(whys(&c), vec![Why::Missing("docs/b.txt".into())]);
+        // A copy of a copy reads what the first copy held.
+        let c = check(
+            &plan(
+                r#"{"op":"copy","from":"docs","to":"c1"},{"op":"copy","from":"c1/b.txt","to":"c2"}"#,
+            ),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+    }
+
+    #[test]
+    fn a_folder_cannot_go_into_itself() {
+        let f = folder();
+        for a in [
+            r#"{"op":"move","from":"docs","to":"docs/in"}"#,
+            r#"{"op":"copy","from":"docs","to":"docs/in"}"#,
+        ] {
+            let c = check(&plan(a), &f.root);
+            assert_eq!(whys(&c), vec![Why::IntoItself("docs".into())], "{a}");
+        }
+    }
+
+    #[test]
+    fn renames_take_a_bare_new_name() {
+        let f = folder();
+        let c = check(
+            &plan(r#"{"op":"rename","path":"a.txt","name":"docs/x"}"#),
+            &f.root,
+        );
+        assert_eq!(whys(&c), vec![Why::BadName("docs/x".into())]);
+        let c = check(
+            &plan(r#"{"op":"rename","path":"a.txt","name":"a.txt"}"#),
+            &f.root,
+        );
+        assert_eq!(whys(&c), vec![Why::SameName("a.txt".into())]);
+        let c = check(
+            &plan(r#"{"op":"rename","path":"a.txt","name":".."}"#),
+            &f.root,
+        );
+        assert_eq!(whys(&c), vec![Why::DotPart("..".into())]);
+    }
+
+    #[test]
+    fn names_that_differ_only_in_case_are_refused() {
+        let f = folder();
+        // Against the disk: `A.TXT` may be `a.txt` on Windows and macOS.
+        let c = check(
+            &plan(r#"{"op":"copy","from":"docs/b.txt","to":"A.TXT"}"#),
+            &f.root,
+        );
+        assert_eq!(
+            whys(&c),
+            vec![Why::CaseClash("A.TXT".into(), "a.txt".into())]
+        );
+        let c = check(
+            &plan(r#"{"op":"rename","path":"a.txt","name":"A.txt"}"#),
+            &f.root,
+        );
+        assert_eq!(
+            whys(&c),
+            vec![Why::CaseClash("a.txt".into(), "A.txt".into())]
+        );
+        // Within the plan.
+        let c = check(
+            &plan(r#"{"op":"mkdir","path":"New"},{"op":"mkdir","path":"new/x"}"#),
+            &f.root,
+        );
+        assert_eq!(whys(&c), vec![Why::CaseClash("New".into(), "new".into())]);
+        // A source must be named as it is written on disk.
+        let c = check(&plan(r#"{"op":"trash","path":"DOCS/b.txt"}"#), &f.root);
+        assert_eq!(c.problems.len(), 1);
+        assert!(
+            matches!(&c.problems[0].why, Why::CaseClash(..) | Why::Missing(_)),
+            "{:?}",
+            c.problems
+        );
+        // Unicode forms: NFD and NFC Korean are one name on macOS.
+        let nfc = "한글.txt";
+        let nfd: String = nfc.nfd().collect();
+        fs::write(f.root.join(nfc), "k").unwrap();
+        let c = check(
+            &plan(&format!(r#"{{"op":"copy","from":"a.txt","to":"{nfd}"}}"#)),
+            &f.root,
+        );
+        assert!(
+            matches!(whys(&c)[..], [Why::CaseClash(..)]),
+            "{:?}",
+            c.problems
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_not_followed_or_changed() {
+        let f = folder();
+        let outside = f.root.parent().unwrap().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("v.txt"), "v").unwrap();
+        std::os::unix::fs::symlink(&outside, f.root.join("out")).unwrap();
+        std::os::unix::fs::symlink(f.root.join("a.txt"), f.root.join("l.txt")).unwrap();
+        for (a, why) in [
+            (
+                r#"{"op":"move","from":"out/v.txt","to":"v.txt"}"#,
+                Why::Link("out/v.txt".into()),
+            ),
+            (
+                r#"{"op":"copy","from":"a.txt","to":"out/n.txt"}"#,
+                Why::Link("out".into()),
+            ),
+            (r#"{"op":"mkdir","path":"out/n"}"#, Why::Link("out".into())),
+            (
+                r#"{"op":"trash","path":"l.txt"}"#,
+                Why::Link("l.txt".into()),
+            ),
+            (r#"{"op":"trash","path":"out"}"#, Why::Link("out".into())),
+            (
+                r#"{"op":"move","from":"a.txt","to":"out"}"#,
+                Why::Link("out".into()),
+            ),
+        ] {
+            assert_eq!(whys(&check(&plan(a), &f.root)), vec![why], "{a}");
+        }
+        // A folder holding a link is not copied.
+        fs::create_dir(f.root.join("holder")).unwrap();
+        std::os::unix::fs::symlink(&outside, f.root.join("holder/o")).unwrap();
+        let c = check(&plan(r#"{"op":"copy","from":"holder","to":"h2"}"#), &f.root);
+        assert!(matches!(whys(&c)[..], [Why::Link(_)]), "{:?}", c.problems);
+        assert!(outside.join("v.txt").exists());
+    }
+
+    #[test]
+    fn plans_and_copies_are_capped() {
+        let f = folder();
+        let limits = Limits {
+            actions: 2,
+            copy_bytes: 3,
+            copy_entries: 3,
+        };
+        let three = plan(&[r#"{"op":"mkdir","path":"x"}"#; 3].join(","));
+        let c = check_with(&three, &f.root, limits);
+        assert_eq!(whys(&c), vec![Why::TooManyActions(3)]);
+        let two = plan(&[r#"{"op":"mkdir","path":"x"}"#; 2].join(","));
+        assert!(check_with(&two, &f.root, limits).can_run());
+        assert_eq!(
+            whys(&check(&three, &f.root)),
+            Vec::<Why>::new(),
+            "within the real cap"
+        );
+        assert_eq!(whys(&check(&plan(""), &f.root)), vec![Why::NoActions]);
+        let many = plan(&vec![r#"{"op":"mkdir","path":"x"}"#; MAX_ACTIONS + 1].join(","));
+        assert_eq!(
+            whys(&check(&many, &f.root)),
+            vec![Why::TooManyActions(MAX_ACTIONS + 1)]
+        );
+        // Bytes: 1 + 1 + 1 fits, a fourth does not.
+        let copies = |n: usize| {
+            plan(
+                &(0..n)
+                    .map(|i| format!(r#"{{"op":"copy","from":"a.txt","to":"c{i}"}}"#))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )
+        };
+        let big = Limits {
+            actions: 10,
+            copy_entries: 100,
+            ..limits
+        };
+        assert!(check_with(&copies(3), &f.root, big).can_run());
+        assert_eq!(
+            whys(&check_with(&copies(4), &f.root, big)),
+            vec![Why::CopyTooBig]
+        );
+        // Entries: `docs` is two (the folder and b.txt).
+        let wide = Limits {
+            actions: 10,
+            copy_bytes: 100,
+            copy_entries: 3,
+        };
+        let c = check_with(
+            &plan(
+                r#"{"op":"copy","from":"docs","to":"d1"},{"op":"copy","from":"a.txt","to":"d2"}"#,
+            ),
+            &f.root,
+            wide,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        let c = check_with(
+            &plan(r#"{"op":"copy","from":"docs","to":"d1"},{"op":"copy","from":"docs","to":"d2"}"#),
+            &f.root,
+            wide,
+        );
+        assert_eq!(whys(&c), vec![Why::CopyTooMany]);
+    }
+
+    #[test]
+    fn the_hash_binds_the_plan_and_the_folder() {
+        let f = folder();
+        let other = f.root.join("docs");
+        let a = plan(r#"{"op":"mkdir","path":"x"}"#);
+        let b = plan(r#"{"op":"mkdir","path":"y"}"#);
+        let spaced = a.replace(", ", ",   ");
+        assert_eq!(check(&a, &f.root).hash, check(&spaced, &f.root).hash);
+        assert_ne!(check(&a, &f.root).hash, check(&b, &f.root).hash);
+        assert_ne!(check(&a, &f.root).hash, check(&a, &other).hash);
+        assert_ne!(check(&a, &f.root).hash, [0; 32]);
+    }
+
+    #[test]
+    fn a_plan_runs_and_undo_puts_everything_back() {
+        let f = folder();
+        let before = tree(&f.root);
+        let c = check(
+            &plan(
+                r#"{"op":"mkdir","path":"keep/old"},{"op":"move","from":"a.txt","to":"keep/old/a.txt"},{"op":"rename","path":"docs/b.txt","name":"c.txt"},{"op":"copy","from":"docs","to":"keep/docs"},{"op":"trash","path":"docs"}"#,
+            ),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        let out = run(&f, &c);
+        assert_eq!(out.error, None);
+        assert_eq!(out.done, 6);
+        assert_eq!(
+            tree(&f.root),
+            vec![
+                "keep/",
+                "keep/docs/",
+                "keep/docs/c.txt",
+                "keep/old/",
+                "keep/old/a.txt"
+            ]
+        );
+        assert_eq!(read(out.run_dir.join("trash/5/docs/c.txt")), "b");
+        let journal = script_runs::read_log(&out.run_dir.join("log.json")).unwrap();
+        assert_eq!(journal.entries.len(), 6);
+        let undone = script_runs::undo(&out.run_dir, true).unwrap();
+        assert!(undone.complete, "{:?}", undone.skipped);
+        assert_eq!(tree(&f.root), before);
+        assert_eq!(read(f.root.join("docs/b.txt")), "b");
+    }
+
+    #[test]
+    fn a_step_that_fails_rolls_back_what_was_done() {
+        let f = folder();
+        let before = tree(&f.root);
+        let c = check(
+            &plan(
+                r#"{"op":"mkdir","path":"n"},{"op":"move","from":"a.txt","to":"n/a.txt"},{"op":"copy","from":"docs","to":"d2"}"#,
+            ),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        // Something appears at a destination after the check: it is not overwritten.
+        fs::write(f.root.join("d2"), "mine").unwrap();
+        let out = run(&f, &c);
+        assert!(out.error.is_some());
+        assert_eq!(out.done, 2);
+        assert!(out.rolled_back.as_ref().unwrap().complete);
+        assert_eq!(read(f.root.join("d2")), "mine");
+        fs::remove_file(f.root.join("d2")).unwrap();
+        assert_eq!(tree(&f.root), before);
+        assert!(out.log.notes[0].contains("3단계"), "{:?}", out.log.notes);
+    }
+
+    #[test]
+    fn a_move_onto_something_that_appeared_fails_without_overwriting() {
+        let f = folder();
+        let c = check(
+            &plan(r#"{"op":"move","from":"a.txt","to":"z.txt"}"#),
+            &f.root,
+        );
+        fs::write(f.root.join("z.txt"), "mine").unwrap();
+        let out = run(&f, &c);
+        assert!(out.error.is_some());
+        assert_eq!(read(f.root.join("z.txt")), "mine");
+        assert_eq!(read(f.root.join("a.txt")), "a");
+        // The same for a folder that appeared.
+        let c = check(&plan(r#"{"op":"move","from":"docs","to":"d"}"#), &f.root);
+        fs::create_dir(f.root.join("d")).unwrap();
+        let out = run(&f, &c);
+        assert!(out.error.is_some());
+        assert!(f.root.join("docs/b.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_appears_after_the_check_is_not_followed() {
+        let f = folder();
+        let outside = f.root.parent().unwrap().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let text = plan(r#"{"op":"move","from":"a.txt","to":"docs/a.txt"}"#);
+        let c = check(&text, &f.root);
+        assert!(c.can_run());
+        // `docs` is swapped for a link between the check and the run.
+        fs::rename(f.root.join("docs"), f.root.join("docs-real")).unwrap();
+        std::os::unix::fs::symlink(&outside, f.root.join("docs")).unwrap();
+        let out = run(&f, &c);
+        assert!(
+            out.error.as_deref().unwrap().contains("link"),
+            "{:?}",
+            out.error
+        );
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        assert_eq!(read(f.root.join("a.txt")), "a");
+        // A source swapped for a link is not moved either.
+        let c = check(
+            &plan(r#"{"op":"move","from":"docs-real","to":"d"}"#),
+            &f.root,
+        );
+        assert!(c.can_run());
+        fs::rename(f.root.join("docs-real"), f.root.join("kept")).unwrap();
+        std::os::unix::fs::symlink(&outside, f.root.join("docs-real")).unwrap();
+        let out = run(&f, &c);
+        assert!(
+            out.error.as_deref().unwrap().contains("link"),
+            "{:?}",
+            out.error
+        );
+        assert!(!f.root.join("d").exists());
+    }
+
+    #[test]
+    fn run_time_paths_stay_under_the_resolved_folder() {
+        let f = folder();
+        assert_eq!(
+            fresh(&f.root, &["docs".into(), "new".into()]).unwrap(),
+            f.root.join("docs/new")
+        );
+        assert!(fresh(&f.root.join("docs"), &["b.txt".into()]).is_ok());
+        // A root not written the way it resolves holds nothing.
+        assert!(fresh(&f.root.join("docs/.."), &["a.txt".into()]).is_err());
+    }
+
+    #[test]
+    fn a_stopped_run_rolls_back() {
+        let f = folder();
+        let before = tree(&f.root);
+        let c = check(&plan(r#"{"op":"mkdir","path":"n"}"#), &f.root);
+        let out = execute(&c, &f.runs, &AtomicBool::new(true), false).unwrap();
+        assert_eq!(out.done, 0);
+        assert_eq!(out.error.as_deref(), Some("stopped"));
+        assert_eq!(tree(&f.root), before);
+    }
+
+    #[test]
+    fn a_copy_cut_short_is_taken_back() {
+        let f = folder();
+        let c = check(&plan(r#"{"op":"copy","from":"docs","to":"d2"}"#), &f.root);
+        assert!(c.can_run());
+        // The source loses a file after the check: the copy fails half way.
+        fs::create_dir(f.root.join("docs/sub")).unwrap();
+        let mut budget = 0;
+        let r = copy_new(&f.root.join("docs"), &f.root.join("d3"), &mut budget);
+        assert!(r.is_err());
+        assert!(f.root.join("d3").exists());
+        fs::remove_dir_all(f.root.join("d3")).unwrap();
+        // Through execute, the journal takes it back.
+        fs::write(f.root.join("docs/sub/x"), "x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc", f.root.join("docs/sub/zz")).unwrap();
+        let out = run(&f, &c);
+        #[cfg(unix)]
+        {
+            assert!(out.error.is_some());
+            assert!(!f.root.join("d2").exists());
+        }
+        #[cfg(not(unix))]
+        assert!(out.error.is_none());
+    }
+
+    #[test]
+    fn copies_keep_contents_and_do_not_overwrite() {
+        let f = folder();
+        let mut budget = 10;
+        copy_new(&f.root.join("docs"), &f.root.join("d2"), &mut budget).unwrap();
+        assert_eq!(budget, 9);
+        assert_eq!(read(f.root.join("d2/b.txt")), "b");
+        let e = copy_new(&f.root.join("a.txt"), &f.root.join("d2/b.txt"), &mut budget);
+        assert_eq!(e.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(read(f.root.join("d2/b.txt")), "b");
+    }
+
+    #[test]
+    fn renames_never_replace() {
+        let f = folder();
+        let e = rename_new(&f.root.join("a.txt"), &f.root.join("docs/b.txt"));
+        assert!(e.is_err());
+        assert_eq!(read(f.root.join("docs/b.txt")), "b");
+        rename_new(&f.root.join("a.txt"), &f.root.join("docs/a.txt")).unwrap();
+        assert_eq!(read(f.root.join("docs/a.txt")), "a");
+        let e = checked_rename(&f.root.join("docs/a.txt"), &f.root.join("docs/b.txt"));
+        assert_eq!(e.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    #[test]
+    fn every_problem_reads_in_both_languages() {
+        let all = [
+            Why::NotJson("e".into()),
+            Why::TooLong,
+            Why::NoActions,
+            Why::TooManyActions(3),
+            Why::Empty,
+            Why::Absolute("p".into()),
+            Why::Drive("p".into()),
+            Why::DotPart("p".into()),
+            Why::Reserved("p".into()),
+            Why::EndsInDotOrSpace("p".into()),
+            Why::BadChar("p".into()),
+            Why::PathTooLong("p".into()),
+            Why::BadName("p".into()),
+            Why::Missing("p".into()),
+            Why::Link("p".into()),
+            Why::Exists("p".into()),
+            Why::CaseClash("p".into(), "q".into()),
+            Why::NotAFolder("p".into()),
+            Why::IntoItself("p".into()),
+            Why::SameName("p".into()),
+            Why::CopyTooBig,
+            Why::CopyTooMany,
+            Why::Unreadable("p".into(), "e".into()),
+            Why::NoFolder("e".into()),
+        ];
+        for w in all {
+            let (ko, en) = (w.message(true), w.message(false));
+            assert!(!ko.is_empty() && !en.is_empty() && ko != en, "{w:?}");
+        }
+        let p = Problem {
+            action: Some(2),
+            why: Why::Empty,
+        };
+        assert!(p.message(true).starts_with("2번째 작업"));
+        assert!(p.message(false).starts_with("Action 2"));
+    }
+}

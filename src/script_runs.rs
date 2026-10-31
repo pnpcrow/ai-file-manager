@@ -75,19 +75,8 @@ impl Run {
 /// Makes the run's folder under `runs_root` and backs up what the script will
 /// overwrite.
 pub fn prepare(plan: &Plan, root: &Path, runs_root: &Path) -> io::Result<Run> {
-    fs::create_dir_all(runs_root)?;
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-    let mut dir = runs_root.join(&stamp);
-    let mut n = 1;
-    while let Err(e) = fs::create_dir(&dir) {
-        if e.kind() != io::ErrorKind::AlreadyExists {
-            return Err(e);
-        }
-        n += 1;
-        dir = runs_root.join(format!("{stamp}-{n}"));
-    }
     let mut run = Run {
-        dir,
+        dir: new_run_dir(runs_root)?,
         log: RunLog {
             root: root.to_path_buf(),
             entries: Vec::new(),
@@ -123,6 +112,22 @@ pub fn prepare(plan: &Plan, root: &Path, runs_root: &Path) -> io::Result<Run> {
     Ok(run)
 }
 
+/// A new folder for one run under `runs_root`, named after the time.
+pub(crate) fn new_run_dir(runs_root: &Path) -> io::Result<PathBuf> {
+    fs::create_dir_all(runs_root)?;
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let mut dir = runs_root.join(&stamp);
+    let mut n = 1;
+    while let Err(e) = fs::create_dir(&dir) {
+        if e.kind() != io::ErrorKind::AlreadyExists {
+            return Err(e);
+        }
+        n += 1;
+        dir = runs_root.join(format!("{stamp}-{n}"));
+    }
+    Ok(dir)
+}
+
 fn backed_up(log: &RunLog, p: &Path) -> bool {
     log.entries
         .iter()
@@ -130,7 +135,7 @@ fn backed_up(log: &RunLog, p: &Path) -> bool {
 }
 
 /// `<base>/<i>/<file name of p>`.
-fn slot(base: &Path, i: usize, p: &Path) -> PathBuf {
+pub(crate) fn slot(base: &Path, i: usize, p: &Path) -> PathBuf {
     let name = p
         .file_name()
         .map(|n| n.to_os_string())
@@ -321,7 +326,7 @@ fn trash(p: &Path, stored: &Path, root: &Path) -> io::Result<()> {
 }
 
 /// A rename, or a copy and remove across drives (links are not followed).
-fn move_path(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn move_path(from: &Path, to: &Path) -> io::Result<()> {
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -367,7 +372,7 @@ fn copy_tree(from: &Path, to: &Path, budget: &mut u64) -> io::Result<()> {
     fs::copy(from, to).map(|_| ())
 }
 
-fn write_log(path: &Path, log: &RunLog) -> io::Result<()> {
+pub(crate) fn write_log(path: &Path, log: &RunLog) -> io::Result<()> {
     let json = serde_json::to_string_pretty(log).map_err(io::Error::other)?;
     fs::write(path, json)
 }
