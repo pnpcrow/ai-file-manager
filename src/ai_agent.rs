@@ -765,7 +765,8 @@ impl LargeAiAgent {
                     });
                     return;
                 }
-                let checked = action_plan::check(&answer, &job.working_dir);
+                let checked =
+                    action_plan::check_in(&answer, &job.working_dir, self.runs_dir.as_deref());
                 // A plan the model itself says cannot be made is shown, not asked again.
                 let declined = checked.plan.as_ref().is_some_and(|p| p.actions.is_empty());
                 if !checked.problems.is_empty() && !declined {
@@ -920,7 +921,7 @@ impl LargeAiAgent {
         answer: String,
         is_ko: bool,
     ) {
-        let checked = action_plan::check(&answer, &working_dir);
+        let checked = action_plan::check_in(&answer, &working_dir, self.runs_dir.as_deref());
         let summary = checked
             .plan
             .as_ref()
@@ -971,7 +972,11 @@ impl LargeAiAgent {
         let Some(mut review) = self.plan_review.take() else {
             return false;
         };
-        let now = action_plan::check(&review.answer, &review.working_dir);
+        let now = action_plan::check_in(
+            &review.answer,
+            &review.working_dir,
+            self.runs_dir.as_deref(),
+        );
         let shown = &review.checked;
         if now.hash != shown.hash
             || now.root != shown.root
@@ -4991,6 +4996,39 @@ mod tests {
             .unwrap()
             .contains("되돌렸습니다"));
         assert!(work.join("a.txt").exists() && !work.join("keep").exists());
+    }
+
+    /// The app data folder on another drive: a plan with trash is listed with the
+    /// reason and cannot be approved; nothing moves.
+    #[cfg(unix)]
+    #[test]
+    fn a_trash_plan_with_app_data_on_another_drive_cannot_be_approved() {
+        let Some(other) = crate::script_runs::other_volume_dir() else {
+            eprintln!("no second volume; skipped");
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let work = tmp.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("a.txt"), "a").unwrap();
+        let trash = "{\"actions\": [{\"op\": \"trash\", \"path\": \"a.txt\"}]}";
+        let mut agent = LargeAiAgent {
+            runs_dir: Some(other.path().join("runs")),
+            job: Some(plan_job(&work, trash, None)),
+            ..LargeAiAgent::default()
+        };
+        agent.poll(&AiConfig::default(), true);
+        let review = agent.plan_review.as_mut().unwrap();
+        review.user_confirmed_trash = true;
+        assert!(!review.can_approve());
+        assert!(matches!(
+            review.checked.problems[0].why,
+            action_plan::Why::TrashOtherDrive(_)
+        ));
+        assert!(!agent.approve_plan(true));
+        assert!(work.join("a.txt").exists());
+        assert!(!other.path().join("runs").exists());
     }
 
     #[test]

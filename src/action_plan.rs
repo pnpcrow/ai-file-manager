@@ -96,6 +96,8 @@ pub enum Why {
     Unreadable(String, String),
     /// The working folder cannot be resolved.
     NoFolder(String),
+    /// The run's trash would be on another drive than the working folder.
+    TrashOtherDrive(String),
 }
 
 impl Why {
@@ -195,6 +197,12 @@ impl Why {
             (Self::Unreadable(p, e), false) => format!("Cannot be read: {p} ({e})"),
             (Self::NoFolder(e), true) => format!("작업 폴더를 찾을 수 없습니다: {e}"),
             (Self::NoFolder(e), false) => format!("The working folder cannot be found: {e}"),
+            (Self::TrashOtherDrive(p), true) => format!(
+                "앱 데이터 폴더가 작업 폴더와 다른 드라이브에 있어 휴지통으로 옮길 수 없습니다. 휴지통 이동은 같은 드라이브 안에서만 합니다. trash를 빼거나 앱 데이터 폴더를 같은 드라이브에 두세요: {p}"
+            ),
+            (Self::TrashOtherDrive(p), false) => format!(
+                "The app data folder is on another drive than the working folder, so nothing can go to the trash: the trash only moves within one drive. Leave out trash, or keep the app data folder on the same drive: {p}"
+            ),
         }
     }
 }
@@ -592,6 +600,26 @@ pub fn check(text: &str, root: &Path) -> Checked {
     check_with(text, root, LIMITS)
 }
 
+/// [`check`] for a run kept under `runs_root`: a trash step is refused when the
+/// run's trash would be on another drive, where only a copy and remove could move it.
+pub fn check_in(text: &str, root: &Path, runs_root: Option<&Path>) -> Checked {
+    let mut c = check(text, root);
+    let Some(runs) = runs_root else {
+        return c;
+    };
+    if !script_runs::same_volume(&c.root, runs) {
+        let refused = c.steps.iter().filter(|s| s.kind == ChangeKind::Delete);
+        let refused: Vec<Problem> = refused
+            .map(|s| Problem {
+                action: Some(s.action + 1),
+                why: Why::TrashOtherDrive(shown(&s.to)),
+            })
+            .collect();
+        c.problems.extend(refused);
+    }
+    c
+}
+
 pub fn check_with(text: &str, root: &Path, limits: Limits) -> Checked {
     let mut out = Checked {
         plan: None,
@@ -895,6 +923,12 @@ pub fn execute(
 ) -> io::Result<Outcome> {
     if !c.can_run() {
         return Err(io::Error::other("the plan did not pass its checks"));
+    }
+    let trashes = c.steps.iter().any(|s| s.kind == ChangeKind::Delete);
+    if trashes && !script_runs::same_volume(&c.root, runs_root) {
+        return Err(io::Error::other(
+            Why::TrashOtherDrive(c.root.display().to_string()).message(is_ko),
+        ));
     }
     let run_dir = script_runs::new_run_dir(runs_root)?;
     let mut log = RunLog {
@@ -1741,6 +1775,7 @@ mod tests {
             Why::CopyTooMany,
             Why::Unreadable("p".into(), "e".into()),
             Why::NoFolder("e".into()),
+            Why::TrashOtherDrive("p".into()),
         ];
         for w in all {
             let (ko, en) = (w.message(true), w.message(false));
@@ -1752,5 +1787,50 @@ mod tests {
         };
         assert!(p.message(true).starts_with("2번째 작업"));
         assert!(p.message(false).starts_with("Action 2"));
+    }
+
+    /// Hinata R06/R08/R09: the app data folder on another device, and a folder inside
+    /// what goes to the trash that cannot be emptied. The plan is refused before it
+    /// runs, and run anyway it stops before its first step; nothing moves.
+    #[cfg(unix)]
+    #[test]
+    fn a_trash_to_another_drive_is_refused_and_moves_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(other) = script_runs::other_volume_dir() else {
+            eprintln!("no second volume; skipped");
+            return;
+        };
+        let f = folder();
+        let runs = other.path().join("runs");
+        let locked = f.root.join("docs/locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("c.txt"), "c").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let before = tree(&f.root);
+        let text = plan(r#"{"op":"mkdir","path":"n"},{"op":"trash","path":"docs"}"#);
+        let c = check_in(&text, &f.root, Some(&runs));
+        assert_eq!(
+            c.problems,
+            vec![Problem {
+                action: Some(2),
+                why: Why::TrashOtherDrive("docs".into()),
+            }]
+        );
+        assert!(!c.can_run());
+        // Without the trash, the same drives are fine.
+        let c2 = check_in(&plan(r#"{"op":"mkdir","path":"n"}"#), &f.root, Some(&runs));
+        assert!(c2.can_run(), "{:?}", c2.problems);
+        // Checked without the run's folder, then run there: refused all the same.
+        let c = check(&text, &f.root);
+        assert!(c.can_run());
+        let e = execute(&c, &runs, &AtomicBool::new(false), false).unwrap_err();
+        assert!(e.to_string().contains("another drive"), "{e}");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(tree(&f.root), before);
+        assert_eq!(read(f.root.join("docs/locked/c.txt")), "c");
+        assert!(!runs.exists());
+        // On one drive the same plan runs.
+        let c = check_in(&text, &f.root, Some(&f.runs));
+        assert!(c.can_run(), "{:?}", c.problems);
     }
 }
