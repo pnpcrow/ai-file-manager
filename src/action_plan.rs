@@ -1291,8 +1291,6 @@ fn run_step(
             // cut short (or a crash) never leaves part of a file under the planned
             // name. Both names are journaled first, so either is taken back.
             let part = part_name(&to, n);
-            // A passing name that is already there is someone else's: left alone.
-            absent(&part)?;
             log.entries.push(Entry::Created {
                 path: to.clone(),
                 dir,
@@ -1305,7 +1303,8 @@ fn run_step(
             before_act(journal);
             if let Err(e) = copy_new(&from, &part, cp) {
                 if is_taken(&e) {
-                    // The passing name was taken after the check: neither name is ours.
+                    // The passing name is someone else's (there before, or made since
+                    // the journal was written): neither name is ours, so both are left.
                     log.entries.truncate(log.entries.len() - 2);
                     // A failed write is tried again when the run ends.
                     let _ = write(log);
