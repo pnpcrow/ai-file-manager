@@ -137,16 +137,23 @@ pub struct PendingPlanReview {
 impl PendingPlanReview {
     /// The plan moves something to the app trash.
     pub fn has_trash(&self) -> bool {
-        self.checked
-            .steps
-            .iter()
-            .any(|s| s.kind == ChangeKind::Delete)
+        has_trash(&self.checked)
     }
 
     /// Whether the approve button may be pressed.
     pub fn can_approve(&self) -> bool {
-        self.checked.can_run() && (!self.has_trash() || self.user_confirmed_trash)
+        self.approves(&self.checked)
     }
+
+    /// Whether this review's approval holds for `checked`: it can run, and a move to
+    /// the trash in it was confirmed.
+    fn approves(&self, checked: &Checked) -> bool {
+        checked.can_run() && (!has_trash(checked) || self.user_confirmed_trash)
+    }
+}
+
+fn has_trash(checked: &Checked) -> bool {
+    checked.steps.iter().any(|s| s.kind == ChangeKind::Delete)
 }
 
 #[derive(Debug, Clone)]
@@ -994,7 +1001,8 @@ impl LargeAiAgent {
             self.plan_review = Some(review);
             return false;
         }
-        let refused = if !review.can_approve() {
+        // Held to what runs now (the same as what was shown, checked above).
+        let refused = if !review.approves(&now) {
             Some(if is_ko {
                 "⛔ 실행하지 않았습니다: 작업 계획이 안전 규칙에 맞지 않거나 휴지통 이동을 확인하지 않았습니다."
             } else {
