@@ -1636,12 +1636,22 @@ fn run_limited(
     })
 }
 
+/// How much of a script's output (each of stdout and stderr) is kept.
+const OUTPUT_KEPT: usize = 1 << 20;
+
+/// Reads `pipe` to its end, keeping the first [`OUTPUT_KEPT`] bytes; the rest is
+/// read and dropped, so the script is not held up by a full pipe.
 fn read_all(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(mut pipe) = pipe {
+        if let Some(pipe) = pipe {
+            let mut pipe = pipe.take(OUTPUT_KEPT as u64);
             let _ = pipe.read_to_end(&mut buf);
+            let cut = std::io::copy(&mut pipe.into_inner(), &mut std::io::sink()).unwrap_or(0);
+            if cut > 0 {
+                buf.extend_from_slice(format!("\n… ({cut} bytes more not kept)\n").as_bytes());
+            }
         }
         let _ = tx.send(buf);
     });
@@ -2776,6 +2786,21 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert!(!work.join("after.txt").exists());
         assert!(run(&mut agent), "the next one runs");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_start_of_a_long_output_is_kept() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg("head -c 3000000 /dev/zero; head -c 2000000 /dev/zero >&2; echo end");
+        let out = run_limited(cmd, Duration::from_secs(20), &AtomicBool::new(false)).unwrap();
+        assert_eq!(out.code, Some(0), "ran to its end");
+        let more = |b: &[u8]| String::from_utf8_lossy(&b[OUTPUT_KEPT..]).into_owned();
+        assert!(out.stdout.len() < OUTPUT_KEPT + 100);
+        let cut = |n: usize| format!("\n… ({} bytes more not kept)\n", n - OUTPUT_KEPT);
+        assert_eq!(more(&out.stdout), cut(3_000_004));
+        assert_eq!(more(&out.stderr), cut(2_000_000));
     }
 
     #[cfg(target_os = "linux")]
