@@ -2910,6 +2910,18 @@ mod tests {
         assert!(!work.join("docs/made").exists());
         let review = agent.pending_review.as_ref().unwrap();
         assert_eq!(review.plan.changes.len(), 1);
+        // Also when the script changes nothing in either folder.
+        let read = match Shell::current() {
+            Shell::PowerShell => "Get-ChildItem",
+            Shell::Sh => "ls",
+        };
+        let (mut agent, work) = reviewed(&tmp, read);
+        let review = agent.pending_review.as_mut().unwrap();
+        assert!(review.plan.can_run() && review.plan.changes.is_empty());
+        review.working_dir = work.join("docs");
+        assert!(!agent.approve_and_execute_pending(true));
+        let said = agent.status_message.clone().unwrap();
+        assert!(said.contains("다시 승인"), "{said}");
 
         // Another change list for the same script.
         let (mut agent, _) = reviewed(&tmp, "mkdir other");
@@ -2961,6 +2973,15 @@ mod tests {
         );
         let review = agent.pending_review.as_ref().unwrap();
         assert_eq!(review.can_approve(), Shell::current() == Shell::PowerShell);
+        let mut cfg = AiConfig::default();
+        cfg.routes.script = FeatureRoute::Off;
+        let mut agent = LargeAiAgent {
+            prompt_input: "백업".into(),
+            ..LargeAiAgent::default()
+        };
+        agent.request_script_generation(&cfg, &work, &work, &[], &[], true);
+        let review = agent.pending_review.as_ref().unwrap();
+        assert_eq!(review.shell, Shell::PowerShell);
     }
 
     #[test]
