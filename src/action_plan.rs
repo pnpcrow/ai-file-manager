@@ -2486,15 +2486,19 @@ mod tests {
         }
     }
 
-    /// The app killed before each journal write in turn, and someone else then making
-    /// every planned name the run had not made: undo from the journal on disk leaves
+    /// The app killed right before, and right after, each journal write in turn, and
+    /// someone else then making every planned name the run had not made (folders with
+    /// something in them for the folder steps): undo from the journal on disk leaves
     /// all of theirs, takes back every passing name, and puts back what was there.
     #[test]
     fn an_undo_after_a_kill_at_any_journal_write_takes_nothing_of_theirs() {
         let plan_text = r#"{"op":"mkdir","path":"n"},{"op":"copy","from":"a.txt","to":"c.txt"},{"op":"copy","from":"docs","to":"d2"},{"op":"move","from":"docs/b.txt","to":"b2.txt"},{"op":"trash","path":"a.txt"}"#;
         let made = ["n", "c.txt", "d2", "b2.txt"];
         let mut kills = 0;
-        for k in 0.. {
+        for (k, after) in [false, true]
+            .into_iter()
+            .flat_map(|after| (0..40).map(move |k| (k, after)))
+        {
             let f = folder();
             let before: Vec<_> = tree(&f.root)
                 .into_iter()
@@ -2505,21 +2509,32 @@ mod tests {
                 .collect();
             let c = check(&plan(plan_text), &f.root);
             assert!(c.can_run(), "{:?}", c.problems);
-            script_runs::KILL_AT_WRITE.with(|w| w.set(Some(k)));
+            script_runs::KILL_AT_WRITE.with(|w| w.set(Some((k, after))));
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&f, &c)));
             script_runs::KILL_AT_WRITE.with(|w| w.set(None));
             if r.is_ok() {
-                break;
+                continue;
             }
             kills += 1;
+            let k = format!("{k} after {after}");
             // Someone else takes every planned name that is free.
             let theirs: Vec<_> = made
                 .iter()
                 .map(|n| f.root.join(n))
                 .filter(|p| !p.exists())
                 .collect();
+            let mine = |p: &Path| {
+                if p.ends_with("n") || p.ends_with("d2") {
+                    p.join("x")
+                } else {
+                    p.to_path_buf()
+                }
+            };
             for p in &theirs {
-                fs::write(p, "theirs").unwrap();
+                if mine(p) != *p {
+                    fs::create_dir(p).unwrap();
+                }
+                fs::write(mine(p), "theirs").unwrap();
             }
             let run_dir = fs::read_dir(&f.runs)
                 .unwrap()
@@ -2529,10 +2544,14 @@ mod tests {
                 .path();
             if run_dir.join("log.json").exists() {
                 let u = script_runs::undo(&run_dir, true).unwrap();
-                assert!(u.complete, "kill {k}: {u:?}");
+                // A move journaled but not made, whose target someone else then
+                // took, cannot be told from a move made and its source made again:
+                // both are left and the undo says so.
+                let move_left = u.skipped.len() == 1 && u.skipped[0].contains("docs/b.txt");
+                assert!(u.complete || move_left, "kill {k}: {u:?}");
             }
             for p in &theirs {
-                assert_eq!(read(p.clone()), "theirs", "kill {k}: {}", p.display());
+                assert_eq!(read(mine(p)), "theirs", "kill {k}: {}", p.display());
             }
             assert_eq!(parts(&f.root), Vec::<String>::new(), "kill {k}");
             for (p, content) in &before {
@@ -2544,7 +2563,7 @@ mod tests {
             }
         }
         // Every write of the run: the first, one per step's record, the copies' own.
-        assert!(kills >= 8, "{kills}");
+        assert!((18..80).contains(&kills), "{kills}");
     }
 
     /// A crash right before a new folder is made, with someone else's folder made at

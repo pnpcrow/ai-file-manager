@@ -466,8 +466,9 @@ fn copy_tree(from: &Path, to: &Path, budget: &mut u64) -> io::Result<()> {
 
 #[cfg(test)]
 thread_local! {
-    /// The app is killed right before the journal write after this many more.
-    pub(crate) static KILL_AT_WRITE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The app is killed at the journal write after this many more: right before it,
+    /// or (`true`) right after it is on disk.
+    pub(crate) static KILL_AT_WRITE: std::cell::Cell<Option<(usize, bool)>> = const { std::cell::Cell::new(None) };
 }
 
 /// Writes the journal whole or not at all: under `log.json.tmp`, synced, then renamed
@@ -476,9 +477,13 @@ thread_local! {
 pub(crate) fn write_log(path: &Path, log: &RunLog) -> io::Result<()> {
     use io::Write;
     #[cfg(test)]
-    KILL_AT_WRITE.with(|k| match k.get() {
-        Some(0) => panic!("killed before a journal write"),
-        n => k.set(n.map(|n| n - 1)),
+    let kill_after = KILL_AT_WRITE.with(|k| match k.get() {
+        Some((0, false)) => panic!("killed before a journal write"),
+        Some((0, true)) => true,
+        n => {
+            k.set(n.map(|(n, after)| (n - 1, after)));
+            false
+        }
     });
     let json = serde_json::to_string_pretty(log).map_err(io::Error::other)?;
     let tmp = path.with_extension("json.tmp");
@@ -488,6 +493,10 @@ pub(crate) fn write_log(path: &Path, log: &RunLog) -> io::Result<()> {
     drop(f);
     fs::rename(&tmp, path)?;
     sync_parent(path);
+    #[cfg(test)]
+    if kill_after {
+        panic!("killed right after a journal write");
+    }
     Ok(())
 }
 
