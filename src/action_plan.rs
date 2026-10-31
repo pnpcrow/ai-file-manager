@@ -949,10 +949,10 @@ fn is_taken(e: &io::Error) -> bool {
 fn in_words(e: &io::Error, is_ko: bool) -> String {
     match e.get_ref().and_then(|i| i.downcast_ref::<Taken>()) {
         Some(Taken(name)) if is_ko => format!(
-            "복사할 때 잠시 쓰는 숨은 이름 '{name}'이(가) 이미 있습니다. 다른 것이라 건드리지 않았습니다"
+            "복사할 때 잠시 쓰는 숨은 이름 '{name}'이 이미 있어 복사하지 않았습니다(이 프로그램이 만든 것이 아니라 그대로 두었습니다)"
         ),
         Some(Taken(name)) => format!(
-            "the hidden name '{name}' the copy is written under first is already there; it is not the run's and was left alone"
+            "the hidden name '{name}' the copy is written under first is already there, so nothing was copied (this program did not make it, so it was left alone)"
         ),
         None => script_runs::explain(e, is_ko),
     }
@@ -2644,6 +2644,10 @@ mod tests {
         BEFORE_ACT.with(|h| *h.borrow_mut() = None);
         let e = out.error.unwrap();
         assert!(e.contains("숨은 이름 '.aifm-copy-"), "{e}");
+        assert!(
+            e.contains("이미 있어 복사하지 않았습니다(이 프로그램이 만든 것이 아니라"),
+            "{e}"
+        );
         assert!(out.rolled_back.unwrap().complete);
         assert_eq!(read(theirs.borrow().clone()), "theirs");
         assert!(!f.root.join("c.txt").exists());
