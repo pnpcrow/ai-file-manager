@@ -302,6 +302,11 @@ fn tracks(plan: &Plan, existed: &[(bool, bool)]) -> Vec<Entry> {
     found.into_iter().map(|(_, e)| e).collect()
 }
 
+/// Something of that kind (folder or not, not a link) is at `p`.
+fn kind_is(p: &Path, dir: bool) -> bool {
+    fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir() == dir)
+}
+
 fn is_dir(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
 }
@@ -469,9 +474,17 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
                 original,
                 stored,
                 dir,
-            } => is_dir(stored) == *dir && free(original) && move_path(stored, original).is_ok(),
+            } => {
+                // Journaled before the move: if it never happened, nothing is to undo.
+                let never = fs::symlink_metadata(stored).is_err() && kind_is(original, *dir);
+                never
+                    || (is_dir(stored) == *dir
+                        && free(original)
+                        && move_path(stored, original).is_ok())
+            }
             Entry::Moved { from, to, dir } => {
-                ours(to, *dir) && free(from) && move_path(to, from).is_ok()
+                let never = fs::symlink_metadata(to).is_err() && kind_is(from, *dir);
+                never || (ours(to, *dir) && free(from) && move_path(to, from).is_ok())
             }
             Entry::Created { path, dir } => match fs::symlink_metadata(path) {
                 Err(_) => true,

@@ -1043,8 +1043,18 @@ fn run_step(
         }
         ChangeKind::Move => {
             let (from, dir) = from.expect("a move has a source");
-            rename_new(&from, &to)?;
-            log.entries.push(Entry::Moved { from, to, dir });
+            // Journaled first, like a copy: undo skips a move that did not happen.
+            log.entries.push(Entry::Moved {
+                from: from.clone(),
+                to: to.clone(),
+                dir,
+            });
+            write(log)?;
+            if let Err(e) = rename_new(&from, &to) {
+                // Known not to have moved: nothing to take back.
+                log.entries.pop();
+                return Err(e);
+            }
         }
         ChangeKind::Delete => {
             let m = fs::symlink_metadata(&to)?;
@@ -1052,12 +1062,16 @@ fn run_step(
                 return Err(io::Error::other("link"));
             }
             let stored = script_runs::slot(&run_dir.join("trash"), n, &to);
-            script_runs::move_path(&to, &stored)?;
             log.entries.push(Entry::Trashed {
-                original: to,
-                stored,
+                original: to.clone(),
+                stored: stored.clone(),
                 dir: m.is_dir(),
             });
+            write(log)?;
+            if let Err(e) = script_runs::move_path(&to, &stored) {
+                log.entries.pop();
+                return Err(e);
+            }
         }
         ChangeKind::Write => return Err(io::Error::other("plans do not write files")),
     }
@@ -1887,5 +1901,44 @@ mod tests {
         assert!(out.rolled_back.unwrap().complete);
         assert!(runs.is_dir() && !f.root.join("r2").exists());
         assert!(out.log.undone);
+    }
+
+    /// A move is journaled before it runs. One that fails leaves no step to take back,
+    /// and one journaled but never run (the app ended) is skipped by undo.
+    #[test]
+    fn a_move_is_journaled_before_it_runs() {
+        let f = folder();
+        let c = check(
+            &plan(
+                r#"{"op":"move","from":"docs/b.txt","to":"b.txt"},{"op":"move","from":"a.txt","to":"docs/a.txt"}"#,
+            ),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        // Put there after the review: step 2 cannot move.
+        fs::write(f.root.join("docs/a.txt"), "other").unwrap();
+        let out = run(&f, &c);
+        assert_eq!(out.done, 1);
+        assert!(out.rolled_back.unwrap().complete);
+        assert_eq!(read(f.root.join("a.txt")), "a");
+        assert_eq!(read(f.root.join("docs/a.txt")), "other");
+        assert_eq!(read(f.root.join("docs/b.txt")), "b");
+        // Journaled, then the app ended before the rename.
+        let dir = f.runs.join("crash");
+        fs::create_dir_all(&dir).unwrap();
+        let log = RunLog {
+            root: f.root.clone(),
+            entries: vec![Entry::Moved {
+                from: f.root.join("a.txt"),
+                to: f.root.join("z.txt"),
+                dir: false,
+            }],
+            notes: Vec::new(),
+            undone: false,
+            done: Vec::new(),
+        };
+        script_runs::write_log(&dir.join("log.json"), &log).unwrap();
+        assert!(script_runs::undo(&dir, true).unwrap().complete);
+        assert_eq!(read(f.root.join("a.txt")), "a");
     }
 }
