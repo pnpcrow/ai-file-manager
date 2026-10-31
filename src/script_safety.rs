@@ -439,6 +439,8 @@ impl Word {
 #[derive(Default)]
 struct Lexed {
     statements: Vec<Vec<Word>>,
+    /// For each statement: it takes the output of the one before (`a | b`).
+    piped: Vec<bool>,
     /// Code inside `(…)`, `{…}`, `$(…)`; `true` for a `@{…}` hashtable.
     nested: Vec<(String, bool)>,
     problems: Vec<Reason>,
@@ -450,6 +452,8 @@ struct Lexer<'a> {
     shell: Shell,
     out: Lexed,
     stmt: Vec<Word>,
+    /// The statement being read follows a `|`.
+    piped: bool,
 }
 
 fn lex(text: &str, shell: Shell) -> Lexed {
@@ -460,6 +464,7 @@ fn lex(text: &str, shell: Shell) -> Lexed {
         shell,
         out: Lexed::default(),
         stmt: Vec::new(),
+        piped: false,
     };
     lx.run();
     lx.out
@@ -474,7 +479,9 @@ impl Lexer<'_> {
         if !self.stmt.is_empty() {
             let s = std::mem::take(&mut self.stmt);
             self.out.statements.push(s);
+            self.out.piped.push(self.piped);
         }
+        self.piped = false;
     }
 
     fn is_separator(&self, ch: char) -> bool {
@@ -497,7 +504,9 @@ impl Lexer<'_> {
                 }
                 '|' => {
                     self.end_statement();
-                    self.i += if self.peek(1) == Some('|') { 2 } else { 1 };
+                    let or = self.peek(1) == Some('|');
+                    self.piped = !or;
+                    self.i += if or { 2 } else { 1 };
                 }
                 '&' if self.peek(1) == Some('&') => {
                     self.end_statement();
@@ -963,131 +972,11 @@ impl Lexer<'_> {
 // Commands
 // ---------------------------------------------------------------------------
 
-/// Commands that only read or print (lower case; PowerShell names and aliases).
-const PS_READ_ONLY: &[&str] = &[
-    "get-childitem",
-    "gci",
-    "ls",
-    "dir",
-    "get-item",
-    "gi",
-    "get-content",
-    "gc",
-    "cat",
-    "type",
-    "test-path",
-    "join-path",
-    "split-path",
-    "resolve-path",
-    "rvpa",
-    "convert-path",
-    "get-location",
-    "gl",
-    "pwd",
-    "select-object",
-    "select",
-    "where-object",
-    "where",
-    "?",
-    "foreach-object",
-    "%",
-    "sort-object",
-    "sort",
-    "group-object",
-    "group",
-    "measure-object",
-    "measure",
-    "format-table",
-    "ft",
-    "format-list",
-    "fl",
-    "format-wide",
-    "fw",
-    "out-string",
-    "out-host",
-    "oh",
-    "out-null",
-    "write-output",
-    "echo",
-    "write",
-    "write-host",
-    "write-verbose",
-    "write-warning",
-    "write-error",
-    "write-information",
-    "write-debug",
-    "write-progress",
-    "get-filehash",
-    "get-date",
-    "get-random",
-    "compare-object",
-    "compare",
-    "diff",
-    "select-string",
-    "sls",
-    "convertto-json",
-    "convertfrom-json",
-    "convertto-csv",
-    "convertfrom-csv",
-    "get-member",
-    "gm",
-    "new-timespan",
-    "get-unique",
-    "gu",
-    "get-itemproperty",
-    "gp",
-    "start-sleep",
-    "sleep",
-    "clear-host",
-    "cls",
-];
-
 /// Keywords of the languages; they change nothing on their own.
 const PS_KEYWORDS: &[&str] = &[
     "if", "elseif", "else", "foreach", "for", "while", "do", "until", "switch", "try", "catch",
     "finally", "return", "break", "continue", "exit", "throw", "param", "begin", "process", "end",
     "function", "in",
-];
-
-const SH_READ_ONLY: &[&str] = &[
-    "ls",
-    "cat",
-    "echo",
-    "printf",
-    "pwd",
-    "test",
-    "[",
-    "[[",
-    "find",
-    "du",
-    "df",
-    "wc",
-    "sort",
-    "uniq",
-    "head",
-    "tail",
-    "grep",
-    "egrep",
-    "fgrep",
-    "stat",
-    "file",
-    "sha256sum",
-    "sha1sum",
-    "md5sum",
-    "basename",
-    "dirname",
-    "date",
-    "true",
-    "false",
-    "seq",
-    "sleep",
-    "cut",
-    "tr",
-    "realpath",
-    "readlink",
-    "nl",
-    "tree",
-    ":",
 ];
 
 const SH_KEYWORDS: &[&str] = &[
@@ -1289,6 +1178,12 @@ fn odd_member(raw: &str) -> Option<String> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Arg {
+    /// A script block `{ … }` and nothing else.
+    Block,
+    /// Every positional word from here on.
+    Values,
+    /// `Select-Object -ExpandProperty`: passes on a property, not the item.
+    Expand,
     /// A path that may hold wildcards (`-Path`).
     Path,
     /// A path taken as written (`-LiteralPath`).
@@ -1463,6 +1358,912 @@ const PS_SPECS: &[Spec] = &[
     },
 ];
 
+/// Options every command takes that only steer errors and output.
+const READ_COMMON: &[(&str, Arg)] = &[
+    ("erroraction", Arg::Value),
+    ("ea", Arg::Value),
+    ("warningaction", Arg::Value),
+    ("wa", Arg::Value),
+    ("informationaction", Arg::Value),
+    ("infa", Arg::Value),
+    ("errorvariable", Arg::Value),
+    ("ev", Arg::Value),
+    ("warningvariable", Arg::Value),
+    ("wv", Arg::Value),
+    ("outvariable", Arg::Value),
+    ("ov", Arg::Value),
+    ("pipelinevariable", Arg::Value),
+    ("pv", Arg::Value),
+    ("outbuffer", Arg::Value),
+    ("ob", Arg::Value),
+    ("verbose", Arg::Switch),
+    ("debug", Arg::Switch),
+];
+
+/// What a read-only command passes down a pipeline.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Out {
+    /// The items at its checked paths.
+    Items,
+    /// What it was given, some of it or in another order.
+    Same,
+    Other,
+}
+
+/// A PowerShell command that only reads or prints: its options and positions.
+/// `Path`/`LiteralPath` words are read paths and must be inside the folder.
+struct ReadSpec {
+    names: &'static [&'static str],
+    params: &'static [(&'static str, Arg)],
+    positional: &'static [Arg],
+    /// With no path written, reads the paths it is piped.
+    feed: bool,
+    out: Out,
+}
+
+const PATHS: [(&str, Arg); 4] = [
+    ("path", Arg::Path),
+    ("literalpath", Arg::LiteralPath),
+    ("lp", Arg::LiteralPath),
+    ("pspath", Arg::LiteralPath),
+];
+
+macro_rules! read_spec {
+    ([$($name:literal),*], [$(($p:literal, $a:ident)),* $(,)?], [$($pos:ident),*], $feed:expr, $out:ident) => {
+        ReadSpec {
+            names: &[$($name),*],
+            params: &[$(($p, Arg::$a)),*],
+            positional: &[$(Arg::$pos),*],
+            feed: $feed,
+            out: Out::$out,
+        }
+    };
+}
+
+const WHERE_OPS: &[(&str, Arg)] = &[
+    ("filterscript", Arg::Value),
+    ("property", Arg::Value),
+    ("value", Arg::Value),
+    ("eq", Arg::Switch),
+    ("ne", Arg::Switch),
+    ("gt", Arg::Switch),
+    ("ge", Arg::Switch),
+    ("lt", Arg::Switch),
+    ("le", Arg::Switch),
+    ("like", Arg::Switch),
+    ("notlike", Arg::Switch),
+    ("match", Arg::Switch),
+    ("notmatch", Arg::Switch),
+    ("contains", Arg::Switch),
+    ("notcontains", Arg::Switch),
+    ("in", Arg::Switch),
+    ("notin", Arg::Switch),
+    ("is", Arg::Switch),
+    ("isnot", Arg::Switch),
+    ("ceq", Arg::Switch),
+    ("cne", Arg::Switch),
+    ("clike", Arg::Switch),
+    ("cnotlike", Arg::Switch),
+    ("cmatch", Arg::Switch),
+    ("cnotmatch", Arg::Switch),
+    ("not", Arg::Switch),
+];
+
+const PS_READS: &[ReadSpec] = &[
+    read_spec!(
+        ["get-childitem", "gci", "ls", "dir"],
+        [
+            ("filter", Value),
+            ("include", Value),
+            ("exclude", Value),
+            ("recurse", Switch),
+            ("depth", Value),
+            ("file", Switch),
+            ("directory", Switch),
+            ("hidden", Switch),
+            ("system", Switch),
+            ("readonly", Switch),
+            ("force", Switch),
+            ("name", Switch),
+            ("attributes", Value)
+        ],
+        [Path, Value],
+        true,
+        Items
+    ),
+    read_spec!(
+        ["get-item", "gi"],
+        [
+            ("filter", Value),
+            ("include", Value),
+            ("exclude", Value),
+            ("force", Switch),
+            ("stream", Value)
+        ],
+        [Path],
+        true,
+        Items
+    ),
+    read_spec!(
+        ["get-content", "gc", "cat", "type"],
+        [
+            ("totalcount", Value),
+            ("head", Value),
+            ("first", Value),
+            ("tail", Value),
+            ("last", Value),
+            ("readcount", Value),
+            ("raw", Switch),
+            ("encoding", Value),
+            ("delimiter", Value),
+            ("stream", Value),
+            ("force", Switch),
+            ("asbytestream", Switch)
+        ],
+        [Path],
+        true,
+        Other
+    ),
+    read_spec!(
+        ["test-path"],
+        [
+            ("pathtype", Value),
+            ("type", Value),
+            ("isvalid", Switch),
+            ("filter", Value),
+            ("include", Value),
+            ("exclude", Value),
+            ("olderthan", Value),
+            ("newerthan", Value)
+        ],
+        [Path],
+        true,
+        Other
+    ),
+    read_spec!(
+        ["resolve-path", "rvpa", "convert-path", "cvpa"],
+        [("relative", Switch)],
+        [Path],
+        true,
+        Items
+    ),
+    read_spec!(
+        ["get-itemproperty", "gp"],
+        [("name", Value)],
+        [Path, Value],
+        true,
+        Other
+    ),
+    read_spec!(
+        ["get-filehash"],
+        [("algorithm", Value)],
+        [Path],
+        true,
+        Other
+    ),
+    read_spec!(
+        ["select-string", "sls"],
+        [
+            ("pattern", Value),
+            ("simplematch", Switch),
+            ("casesensitive", Switch),
+            ("quiet", Switch),
+            ("list", Switch),
+            ("notmatch", Switch),
+            ("allmatches", Switch),
+            ("encoding", Value),
+            ("context", Value),
+            ("include", Value),
+            ("exclude", Value),
+            ("raw", Switch),
+            ("noemphasis", Switch),
+            ("inputobject", Value)
+        ],
+        [Value, Path],
+        false,
+        Other
+    ),
+    // String work only: the result is checked where it is used.
+    read_spec!(
+        ["join-path"],
+        [
+            ("path", Value),
+            ("childpath", Value),
+            ("additionalchildpath", Value)
+        ],
+        [Value, Value, Values],
+        false,
+        Other
+    ),
+    read_spec!(
+        ["split-path"],
+        [
+            ("path", Value),
+            ("literalpath", Value),
+            ("parent", Switch),
+            ("leaf", Switch),
+            ("leafbase", Switch),
+            ("extension", Switch),
+            ("qualifier", Switch),
+            ("noqualifier", Switch),
+            ("isabsolute", Switch)
+        ],
+        [Value],
+        false,
+        Other
+    ),
+    read_spec!(["get-location", "gl", "pwd"], [], [], false, Other),
+    read_spec!(
+        ["select-object", "select"],
+        [
+            ("property", Value),
+            ("excludeproperty", Value),
+            ("expandproperty", Expand),
+            ("first", Value),
+            ("last", Value),
+            ("skip", Value),
+            ("skiplast", Value),
+            ("unique", Switch),
+            ("index", Value)
+        ],
+        [Value],
+        false,
+        Same
+    ),
+    ReadSpec {
+        names: &["where-object", "where", "?"],
+        params: WHERE_OPS,
+        positional: &[Arg::Value, Arg::Value],
+        feed: false,
+        out: Out::Same,
+    },
+    // Script blocks only: `% Delete` would call the method `Delete` on each item.
+    read_spec!(
+        ["foreach-object", "%"],
+        [
+            ("process", Block),
+            ("begin", Block),
+            ("end", Block),
+            ("remainingscripts", Block)
+        ],
+        [Block, Block, Block],
+        false,
+        Other
+    ),
+    read_spec!(
+        ["sort-object", "sort"],
+        [
+            ("property", Value),
+            ("descending", Switch),
+            ("unique", Switch),
+            ("casesensitive", Switch),
+            ("culture", Value),
+            ("top", Value),
+            ("bottom", Value),
+            ("stable", Switch)
+        ],
+        [Value],
+        false,
+        Same
+    ),
+    read_spec!(
+        ["group-object", "group"],
+        [
+            ("property", Value),
+            ("noelement", Switch),
+            ("ashashtable", Switch),
+            ("asstring", Switch),
+            ("casesensitive", Switch),
+            ("culture", Value)
+        ],
+        [Value],
+        false,
+        Other
+    ),
+    read_spec!(
+        ["measure-object", "measure"],
+        [
+            ("property", Value),
+            ("sum", Switch),
+            ("average", Switch),
+            ("maximum", Switch),
+            ("minimum", Switch),
+            ("line", Switch),
+            ("word", Switch),
+            ("character", Switch),
+            ("ignorewhitespace", Switch),
+            ("allstats", Switch),
+            ("standarddeviation", Switch)
+        ],
+        [Value],
+        false,
+        Other
+    ),
+    read_spec!(
+        [
+            "format-table",
+            "ft",
+            "format-list",
+            "fl",
+            "format-wide",
+            "fw"
+        ],
+        [
+            ("property", Value),
+            ("autosize", Switch),
+            ("wrap", Switch),
+            ("groupby", Value),
+            ("hidetableheaders", Switch),
+            ("column", Value),
+            ("force", Switch),
+            ("view", Value),
+            ("expand", Value)
+        ],
+        [Value],
+        false,
+        Other
+    ),
+    read_spec!(
+        ["out-string"],
+        [("stream", Switch), ("width", Value), ("nonewline", Switch)],
+        [],
+        false,
+        Other
+    ),
+    read_spec!(["out-host", "oh"], [("paging", Switch)], [], false, Other),
+    read_spec!(["out-null"], [], [], false, Other),
+    read_spec!(
+        ["write-output", "echo", "write"],
+        [("noenumerate", Switch), ("inputobject", Value)],
+        [Values],
+        false,
+        Other
+    ),
+    read_spec!(
+        ["write-host"],
+        [
+            ("nonewline", Switch),
+            ("separator", Value),
+            ("foregroundcolor", Value),
+            ("backgroundcolor", Value),
+            ("object", Value)
+        ],
+        [Values],
+        false,
+        Other
+    ),
+    read_spec!(
+        [
+            "write-verbose",
+            "write-warning",
+            "write-debug",
+            "write-error"
+        ],
+        [("message", Value), ("category", Value), ("errorid", Value)],
+        [Values],
+        false,
+        Other
+    ),
+    read_spec!(
+        ["write-information"],
+        [("messagedata", Value), ("tags", Value)],
+        [Values],
+        false,
+        Other
+    ),
+    read_spec!(
+        ["write-progress"],
+        [
+            ("activity", Value),
+            ("status", Value),
+            ("id", Value),
+            ("percentcomplete", Value),
+            ("secondsremaining", Value),
+            ("currentoperation", Value),
+            ("parentid", Value),
+            ("completed", Switch)
+        ],
+        [Value, Value, Value],
+        false,
+        Other
+    ),
+    read_spec!(
+        ["get-date"],
+        [
+            ("date", Value),
+            ("format", Value),
+            ("uformat", Value),
+            ("year", Value),
+            ("month", Value),
+            ("day", Value),
+            ("hour", Value),
+            ("minute", Value),
+            ("second", Value),
+            ("millisecond", Value),
+            ("displayhint", Value),
+            ("asutc", Switch)
+        ],
+        [Value],
+        false,
+        Other
+    ),
+    read_spec!(
+        ["get-random"],
+        [
+            ("minimum", Value),
+            ("maximum", Value),
+            ("count", Value),
+            ("setseed", Value),
+            ("inputobject", Value),
+            ("shuffle", Switch)
+        ],
+        [Value],
+        false,
+        Other
+    ),
+    read_spec!(
+        ["compare-object", "compare", "diff"],
+        [
+            ("referenceobject", Value),
+            ("differenceobject", Value),
+            ("property", Value),
+            ("syncwindow", Value),
+            ("excludedifferent", Switch),
+            ("includeequal", Switch),
+            ("passthru", Switch),
+            ("casesensitive", Switch),
+            ("culture", Value)
+        ],
+        [Value, Value],
+        false,
+        Other
+    ),
+    read_spec!(
+        ["convertto-json"],
+        [
+            ("depth", Value),
+            ("compress", Switch),
+            ("asarray", Switch),
+            ("enumsasstrings", Switch),
+            ("inputobject", Value)
+        ],
+        [Value],
+        false,
+        Other
+    ),
+    read_spec!(
+        ["convertfrom-json"],
+        [
+            ("inputobject", Value),
+            ("ashashtable", Switch),
+            ("depth", Value),
+            ("noenumerate", Switch)
+        ],
+        [Value],
+        false,
+        Other
+    ),
+    read_spec!(
+        ["convertto-csv", "convertfrom-csv"],
+        [
+            ("notypeinformation", Switch),
+            ("delimiter", Value),
+            ("inputobject", Value),
+            ("useculture", Switch),
+            ("header", Value)
+        ],
+        [Value],
+        false,
+        Other
+    ),
+    read_spec!(
+        ["get-member", "gm"],
+        [
+            ("membertype", Value),
+            ("name", Value),
+            ("static", Switch),
+            ("force", Switch),
+            ("inputobject", Value)
+        ],
+        [Value],
+        false,
+        Other
+    ),
+    read_spec!(
+        ["new-timespan"],
+        [
+            ("start", Value),
+            ("end", Value),
+            ("days", Value),
+            ("hours", Value),
+            ("minutes", Value),
+            ("seconds", Value),
+            ("milliseconds", Value)
+        ],
+        [Value, Value],
+        false,
+        Other
+    ),
+    read_spec!(
+        ["get-unique", "gu"],
+        [
+            ("asstring", Switch),
+            ("ontype", Switch),
+            ("inputobject", Value)
+        ],
+        [],
+        false,
+        Same
+    ),
+    read_spec!(
+        ["start-sleep", "sleep"],
+        [("seconds", Value), ("milliseconds", Value)],
+        [Value],
+        false,
+        Other
+    ),
+    read_spec!(["clear-host", "cls"], [], [], false, Other),
+];
+
+/// What an sh command that only reads or prints takes after its options.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Operands {
+    Paths,
+    /// A pattern, then paths (`grep`); all paths once `-e` gave the pattern.
+    PatternThenPaths,
+    /// One path at most: `uniq in out` writes `out`.
+    OnePath,
+    /// Text only; options are not read either (`echo`, `test`).
+    Text,
+}
+
+/// An sh command that only reads or prints: short options alone, short options
+/// taking a value, long options (`name=` takes a value) and its operands.
+struct ShRead {
+    names: &'static [&'static str],
+    flags: &'static str,
+    valued: &'static str,
+    long: &'static [&'static str],
+    operands: Operands,
+}
+
+const SH_READS: &[ShRead] = &[
+    ShRead {
+        names: &["ls"],
+        flags: "aAlhtrSd1FiUnGgpcuoQsk",
+        valued: "",
+        long: &[
+            "all",
+            "almost-all",
+            "human-readable",
+            "color",
+            "color=",
+            "classify",
+            "directory",
+            "reverse",
+            "full-time",
+            "time-style=",
+            "sort=",
+        ],
+        operands: Operands::Paths,
+    },
+    ShRead {
+        names: &["cat"],
+        flags: "nbsAEvTe",
+        valued: "",
+        long: &[],
+        operands: Operands::Paths,
+    },
+    ShRead {
+        names: &["wc"],
+        flags: "lwcmL",
+        valued: "",
+        long: &["lines", "words", "bytes", "chars"],
+        operands: Operands::Paths,
+    },
+    ShRead {
+        names: &["sort"],
+        flags: "rnufbdhVMsciCg",
+        valued: "kt",
+        long: &[
+            "reverse",
+            "numeric-sort",
+            "unique",
+            "human-numeric-sort",
+            "ignore-case",
+            "field-separator=",
+            "key=",
+        ],
+        operands: Operands::Paths,
+    },
+    ShRead {
+        names: &["uniq"],
+        flags: "cdiuzD",
+        valued: "fsw",
+        long: &[],
+        operands: Operands::OnePath,
+    },
+    ShRead {
+        names: &["head", "tail"],
+        flags: "qvz0123456789",
+        valued: "nc",
+        long: &["lines=", "bytes=", "quiet", "verbose"],
+        operands: Operands::Paths,
+    },
+    ShRead {
+        names: &["grep", "egrep", "fgrep"],
+        flags: "ivwxcnlLhHoqsEFrIabzZ",
+        valued: "eABCm",
+        long: &[
+            "color",
+            "color=",
+            "colour=",
+            "ignore-case",
+            "line-number",
+            "count",
+            "files-with-matches",
+            "recursive",
+            "include=",
+            "exclude=",
+            "exclude-dir=",
+            "word-regexp",
+            "only-matching",
+            "extended-regexp",
+            "fixed-strings",
+            "invert-match",
+            "no-filename",
+            "with-filename",
+            "quiet",
+            "silent",
+            "max-count=",
+        ],
+        operands: Operands::PatternThenPaths,
+    },
+    ShRead {
+        names: &["stat"],
+        flags: "t",
+        valued: "c",
+        long: &["format=", "printf=", "terse"],
+        operands: Operands::Paths,
+    },
+    ShRead {
+        names: &["file"],
+        flags: "bizkNp",
+        valued: "",
+        long: &["brief", "mime", "mime-type"],
+        operands: Operands::Paths,
+    },
+    ShRead {
+        names: &["sha256sum", "sha1sum", "md5sum"],
+        flags: "btz",
+        valued: "",
+        long: &["binary", "text", "tag", "zero"],
+        operands: Operands::Paths,
+    },
+    ShRead {
+        names: &["cut"],
+        flags: "sz",
+        valued: "dfcb",
+        long: &[
+            "delimiter=",
+            "fields=",
+            "characters=",
+            "bytes=",
+            "only-delimited",
+            "output-delimiter=",
+        ],
+        operands: Operands::Paths,
+    },
+    ShRead {
+        names: &["realpath", "readlink"],
+        flags: "efmnqsvz",
+        valued: "",
+        long: &[],
+        operands: Operands::Paths,
+    },
+    ShRead {
+        names: &["nl"],
+        flags: "p",
+        valued: "bdfhilnsvw",
+        long: &[],
+        operands: Operands::Paths,
+    },
+    ShRead {
+        names: &["tree"],
+        flags: "adfFhsDpugCnNrtvUQ",
+        valued: "LIP",
+        long: &["dirsfirst", "noreport", "du", "charset="],
+        operands: Operands::Paths,
+    },
+    ShRead {
+        names: &["du"],
+        flags: "shacbkmxl0",
+        valued: "dBt",
+        long: &[
+            "max-depth=",
+            "summarize",
+            "human-readable",
+            "apparent-size",
+            "total",
+            "all",
+            "bytes",
+            "block-size=",
+            "threshold=",
+        ],
+        operands: Operands::Paths,
+    },
+    ShRead {
+        names: &["df"],
+        flags: "hkTPial",
+        valued: "t",
+        long: &["human-readable", "print-type", "total"],
+        operands: Operands::Paths,
+    },
+    ShRead {
+        names: &["date"],
+        flags: "uRI",
+        valued: "d",
+        long: &["utc", "iso-8601", "rfc-email"],
+        operands: Operands::Text,
+    },
+    ShRead {
+        names: &["tr"],
+        flags: "dsct",
+        valued: "",
+        long: &[],
+        operands: Operands::Text,
+    },
+    ShRead {
+        names: &[
+            "echo", "printf", "pwd", "test", "[", "[[", "true", "false", "seq", "sleep",
+            "basename", "dirname", ":",
+        ],
+        flags: "",
+        valued: "",
+        long: &[],
+        operands: Operands::Text,
+    },
+];
+
+/// `find` tests and actions that only read or print, and whether they take a
+/// value.
+const FIND_TESTS: &[(&str, bool)] = &[
+    ("name", true),
+    ("iname", true),
+    ("type", true),
+    ("size", true),
+    ("mtime", true),
+    ("mmin", true),
+    ("atime", true),
+    ("amin", true),
+    ("ctime", true),
+    ("cmin", true),
+    ("maxdepth", true),
+    ("mindepth", true),
+    ("path", true),
+    ("ipath", true),
+    ("wholename", true),
+    ("perm", true),
+    ("regex", true),
+    ("iregex", true),
+    ("newer", true),
+    ("printf", true),
+    ("user", true),
+    ("group", true),
+    ("empty", false),
+    ("print", false),
+    ("print0", false),
+    ("prune", false),
+    ("o", false),
+    ("a", false),
+    ("not", false),
+    ("and", false),
+    ("or", false),
+    ("readable", false),
+    ("writable", false),
+    ("executable", false),
+    ("true", false),
+    ("false", false),
+    ("depth", false),
+    ("xdev", false),
+    ("mount", false),
+];
+
+/// A PowerShell command's words by what they are for, or the word it does not
+/// know (`-option` or one positional word too many).
+fn ps_args(
+    params: &[(&str, Arg)],
+    positional: &[Arg],
+    common: &[(&str, Arg)],
+    args: &[Word],
+) -> Result<Vec<(Arg, Vec<Word>)>, String> {
+    let mut found: Vec<(Arg, Vec<Word>)> = Vec::new();
+    let mut at = 0;
+    let mut i = 0;
+    while i < args.len() {
+        let (arg, inline) = match &args[i] {
+            Word::Param(p) => {
+                let (p, inline) = match p.split_once(':') {
+                    Some((p, v)) => (p.to_lowercase(), Some(v.to_string())),
+                    None => (p.to_lowercase(), None),
+                };
+                let all = params.iter().chain(common.iter());
+                let exact = all.clone().find(|(n, _)| *n == p);
+                let mut prefixed = all.filter(|(n, _)| n.starts_with(&p));
+                let arg = match (exact, prefixed.next(), prefixed.next()) {
+                    (Some((_, a)), _, _) => *a,
+                    (None, Some((_, a)), None) => *a,
+                    _ => return Err(format!("-{p}")),
+                };
+                i += 1;
+                if arg == Arg::Switch {
+                    // `-Force:$true` takes the next word.
+                    if inline.as_deref() == Some("") {
+                        i += 1;
+                    }
+                    continue;
+                }
+                (arg, inline.filter(|v| !v.is_empty()))
+            }
+            Word::Op(op) if op == "," => {
+                i += 1;
+                continue;
+            }
+            w => match positional.get(at) {
+                Some(a) => {
+                    if *a != Arg::Values {
+                        at += 1;
+                    }
+                    (*a, None)
+                }
+                None => return Err(w.text()),
+            },
+        };
+        let mut values = Vec::new();
+        if let Some(v) = inline {
+            values.push(Word::Lit {
+                text: v,
+                quoted: false,
+            });
+        } else if let Some(w) = args.get(i) {
+            values.push(w.clone());
+            i += 1;
+            // `'a', 'b'`.
+            while matches!(args.get(i), Some(Word::Op(op)) if op == ",") {
+                if let Some(w) = args.get(i + 1) {
+                    values.push(w.clone());
+                }
+                i += 2;
+            }
+        }
+        found.push((arg, values));
+    }
+    Ok(found)
+}
+
+/// `$_.FullName`, `$f.Directory.Name`: a property of an item the pipeline or a
+/// loop hands over.
+fn is_member_chain(w: &Word) -> bool {
+    match w {
+        Word::Var(n) => n == "_" || n == "psitem",
+        Word::Expr(t) => {
+            let Some(rest) = t.strip_prefix('$') else {
+                return false;
+            };
+            let mut parts = rest.split('.');
+            let ident = |p: &str| {
+                !p.is_empty()
+                    && p.chars().all(|c| c.is_alphanumeric() || c == '_')
+                    && !p.starts_with(|c: char| c.is_ascii_digit())
+            };
+            parts.next().is_some_and(|p| ident(p) || p == "_")
+                && rest.contains('.')
+                && parts.all(ident)
+        }
+        _ => false,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Reading statements
 // ---------------------------------------------------------------------------
@@ -1479,6 +2280,10 @@ struct Ctx<'a> {
     sets: HashMap<String, usize>,
     /// The first line with a loop.
     loop_line: Option<usize>,
+    /// For a statement after `|`: whether what comes in are items at checked paths.
+    pipe_in: Option<bool>,
+    /// Whether the last statement passed on items at checked paths.
+    pipe_out: bool,
     plan: Plan,
 }
 
@@ -1492,6 +2297,8 @@ impl<'a> Ctx<'a> {
             vars: HashMap::new(),
             sets: HashMap::new(),
             loop_line: None,
+            pipe_in: None,
+            pipe_out: false,
             plan: Plan::default(),
         };
         for l in logical_lines(script, shell) {
@@ -1582,9 +2389,7 @@ impl<'a> Ctx<'a> {
             self.problem(line, r.clone());
         }
         let alone = count == 1 && !joined;
-        for words in &lexed.statements {
-            self.statement(words, line, alone);
-        }
+        self.statements(&lexed, line, alone);
         for (inner, hashtable) in &lexed.nested {
             self.nested(inner, *hashtable, line);
         }
@@ -1603,12 +2408,21 @@ impl<'a> Ctx<'a> {
         for r in &lexed.problems {
             self.problem(line, r.clone());
         }
-        for words in &lexed.statements {
-            self.statement(words, line, false);
-        }
+        self.statements(&lexed, line, false);
         for (inner, hashtable) in &lexed.nested {
             self.nested(inner, *hashtable, line);
         }
+    }
+
+    /// The statements of a line or block, with what each pipes to the next.
+    fn statements(&mut self, lexed: &Lexed, line: usize, alone: bool) {
+        for (words, piped) in lexed.statements.iter().zip(&lexed.piped) {
+            self.pipe_in = piped.then_some(self.pipe_out);
+            self.pipe_out = false;
+            self.statement(words, line, alone);
+        }
+        self.pipe_in = None;
+        self.pipe_out = false;
     }
 
     fn statement(&mut self, words: &[Word], line: usize, alone: bool) {
@@ -1682,8 +2496,20 @@ impl<'a> Ctx<'a> {
                 return
             }
             Word::Lit { text, quoted } if !quoted || !self.shell.ps() => command_name(text),
-            // An expression on its own (a string, a variable, `(…)`) prints it.
-            _ => return,
+            // An expression on its own (a string, a variable, `(…)`) prints it; piped
+            // on, it names items only when every value is a path inside.
+            _ => {
+                self.pipe_out = words
+                    .iter()
+                    .filter(|w| !matches!(w, Word::Op(op) if op == ","))
+                    .all(|w| {
+                        self.value(w).is_some_and(|v| {
+                            let (base, canon) = (self.base.as_deref(), self.root_canon.as_deref());
+                            check_path(&v, true, base, self.root, canon).is_ok()
+                        })
+                    });
+                return;
+            }
         };
         let args = strip_redirect_targets(words);
         if NETWORK.contains(&name.as_str()) {
@@ -1715,8 +2541,11 @@ impl<'a> Ctx<'a> {
                 self.base = None;
                 return;
             }
-            if PS_READ_ONLY.contains(&name.as_str()) || PS_KEYWORDS.contains(&name.as_str()) {
+            if PS_KEYWORDS.contains(&name.as_str()) {
                 return;
+            }
+            if let Some(spec) = PS_READS.iter().find(|s| s.names.contains(&name.as_str())) {
+                return self.ps_read(spec, &name, &args, line);
             }
         } else {
             if ["rm", "rmdir", "unlink", "mkdir", "touch", "cp", "mv", "tee"]
@@ -1728,23 +2557,13 @@ impl<'a> Ctx<'a> {
                 return self.change_dir(&name, &args, line);
             }
             if name == "find" {
-                for w in &args {
-                    if let Some(p) = self.sh_option(w) {
-                        if [
-                            "delete", "exec", "execdir", "ok", "okdir", "fprint", "fprint0",
-                        ]
-                        .contains(&p.as_str())
-                            || p.starts_with("fprint")
-                            || p == "fls"
-                        {
-                            return self.problem(line, Reason::Dynamic(format!("find -{p}")));
-                        }
-                    }
-                }
+                return self.find(&args, line);
+            }
+            if SH_KEYWORDS.contains(&name.as_str()) {
                 return;
             }
-            if SH_READ_ONLY.contains(&name.as_str()) || SH_KEYWORDS.contains(&name.as_str()) {
-                return;
+            if let Some(spec) = SH_READS.iter().find(|s| s.names.contains(&name.as_str())) {
+                return self.sh_read(spec, &name, &args, line);
             }
         }
         self.problem(line, Reason::UnknownCommand(name));
@@ -1970,64 +2789,10 @@ impl<'a> Ctx<'a> {
     }
 
     fn ps_change(&mut self, spec: &Spec, name: &str, args: &[Word], line: usize, alone: bool) {
-        let mut found: Vec<(Arg, Vec<Word>)> = Vec::new();
-        let mut positional = spec.positional.iter();
-        let mut i = 0;
-        while i < args.len() {
-            let (arg, inline) = match &args[i] {
-                Word::Param(p) => {
-                    let (p, inline) = match p.split_once(':') {
-                        Some((p, v)) => (p.to_lowercase(), Some(v.to_string())),
-                        None => (p.to_lowercase(), None),
-                    };
-                    let all = spec.params.iter().chain(COMMON.iter());
-                    let exact = all.clone().find(|(n, _)| *n == p);
-                    let mut prefixed = all.filter(|(n, _)| n.starts_with(&p));
-                    let arg = match (exact, prefixed.next(), prefixed.next()) {
-                        (Some((_, a)), _, _) => *a,
-                        (None, Some((_, a)), None) => *a,
-                        _ => {
-                            return self.problem(line, Reason::Option(name.into(), format!("-{p}")))
-                        }
-                    };
-                    i += 1;
-                    if arg == Arg::Switch {
-                        // `-Force:$true` takes the next word.
-                        if inline.as_deref() == Some("") {
-                            i += 1;
-                        }
-                        continue;
-                    }
-                    (arg, inline.filter(|v| !v.is_empty()))
-                }
-                Word::Op(op) if op == "," => {
-                    i += 1;
-                    continue;
-                }
-                _ => match positional.next() {
-                    Some(a) => (*a, None),
-                    None => return self.problem(line, Reason::Option(name.into(), args[i].text())),
-                },
-            };
-            let mut values = Vec::new();
-            if let Some(v) = inline {
-                values.push(Word::Lit {
-                    text: v,
-                    quoted: false,
-                });
-            } else if let Some(w) = args.get(i) {
-                values.push(w.clone());
-                i += 1;
-                // `'a', 'b'`.
-                while matches!(args.get(i), Some(Word::Op(op)) if op == ",") {
-                    if let Some(w) = args.get(i + 1) {
-                        values.push(w.clone());
-                    }
-                    i += 2;
-                }
-            }
-            found.push((arg, values));
-        }
+        let found = match ps_args(spec.params, spec.positional, COMMON, args) {
+            Ok(found) => found,
+            Err(word) => return self.problem(line, Reason::Option(name.into(), word)),
+        };
         let get = |want: &[Arg]| -> Vec<(Word, bool)> {
             found
                 .iter()
@@ -2208,6 +2973,173 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
+    }
+
+    fn ps_read(&mut self, spec: &ReadSpec, name: &str, args: &[Word], line: usize) {
+        // Commands that read a path take it by any of its names.
+        let reads = spec.positional.contains(&Arg::Path);
+        let common: Vec<(&str, Arg)> = READ_COMMON
+            .iter()
+            .chain(PATHS.iter().filter(|_| reads))
+            .copied()
+            .collect();
+        let found = match ps_args(spec.params, spec.positional, &common, args) {
+            Ok(found) => found,
+            Err(word) => return self.problem(line, Reason::Option(name.into(), word)),
+        };
+        let mut checked = true;
+        let mut paths = 0;
+        let mut passes = spec.out == Out::Same;
+        for (arg, words) in &found {
+            for w in words {
+                match arg {
+                    Arg::Block if !matches!(w, Word::Expr(t) if t.starts_with('{')) => {
+                        return self.problem(line, Reason::Option(name.into(), w.text()));
+                    }
+                    Arg::Path | Arg::LiteralPath => {
+                        paths += 1;
+                        checked &= self.read_path(w, line);
+                    }
+                    // A computed or expanded property is not the item.
+                    Arg::Expand => passes = false,
+                    Arg::Value if matches!(w, Word::Expr(t) if t.starts_with("@{")) => {
+                        passes = false
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if paths == 0 && spec.feed {
+            match self.pipe_in {
+                Some(true) => {}
+                Some(false) => {
+                    checked = false;
+                    self.problem(line, Reason::UnknownPath(format!("{name} (파이프라인)")));
+                }
+                None if spec.out == Out::Items && self.base.is_none() => {
+                    checked = false;
+                    self.problem(line, Reason::UnknownPath(name.into()));
+                }
+                None => {}
+            }
+        }
+        self.pipe_out = match spec.out {
+            Out::Items => checked,
+            Out::Same => passes && self.pipe_in == Some(true),
+            Out::Other => false,
+        };
+    }
+
+    fn sh_read(&mut self, spec: &ShRead, name: &str, args: &[Word], line: usize) {
+        if spec.operands == Operands::Text && spec.flags.is_empty() {
+            return;
+        }
+        let mut operands: Vec<&Word> = Vec::new();
+        let mut pattern_given = false;
+        let mut options_done = false;
+        let mut i = 0;
+        while i < args.len() {
+            let w = &args[i];
+            i += 1;
+            let Some(p) = self.sh_option(w).filter(|_| !options_done) else {
+                operands.push(w);
+                continue;
+            };
+            if p == "-" {
+                options_done = true;
+                continue;
+            }
+            if let Some(long) = p.strip_prefix('-') {
+                let (n, inline) = match long.split_once('=') {
+                    Some((n, _)) => (n, true),
+                    None => (long, false),
+                };
+                if spec.long.contains(&n) && !inline {
+                    continue;
+                }
+                if spec.long.contains(&format!("{n}=").as_str()) {
+                    i += usize::from(!inline);
+                    continue;
+                }
+                return self.problem(line, Reason::Option(name.into(), format!("-{p}")));
+            }
+            for (k, c) in p.char_indices() {
+                if spec.flags.contains(c) {
+                    continue;
+                }
+                if spec.valued.contains(c) {
+                    pattern_given |= c == 'e';
+                    // `-n5` or `-n 5`.
+                    i += usize::from(k + c.len_utf8() == p.len());
+                    break;
+                }
+                return self.problem(line, Reason::Option(name.into(), format!("-{p}")));
+            }
+        }
+        let paths: &[&Word] = match spec.operands {
+            Operands::Text => return,
+            Operands::PatternThenPaths if !pattern_given => operands.get(1..).unwrap_or_default(),
+            Operands::OnePath if operands.len() > 1 => {
+                return self.problem(line, Reason::Option(name.into(), operands[1].text()));
+            }
+            _ => &operands,
+        };
+        for w in paths {
+            self.read_path(w, line);
+        }
+    }
+
+    /// `find`: start folders are read paths; only tests and actions that read or
+    /// print.
+    fn find(&mut self, args: &[Word], line: usize) {
+        let mut i = 0;
+        let mut starts = true;
+        while i < args.len() {
+            let w = &args[i];
+            i += 1;
+            let Some(p) = self.sh_option(w) else {
+                if starts && !matches!(w.text().as_str(), "(" | "!") {
+                    self.read_path(w, line);
+                } else {
+                    starts = false;
+                }
+                continue;
+            };
+            starts = false;
+            if ["delete", "exec", "execdir", "ok", "okdir", "fls"].contains(&p.as_str())
+                || p.starts_with("fprint")
+            {
+                return self.problem(line, Reason::Dynamic(format!("find -{p}")));
+            }
+            match FIND_TESTS.iter().find(|(n, _)| *n == p) {
+                Some((_, true)) => i += 1,
+                Some(_) => {}
+                // `-L`, `-H`, `-follow`: links are followed out of the folder.
+                None => return self.problem(line, Reason::Option("find".into(), format!("-{p}"))),
+            }
+        }
+    }
+
+    /// Checks a path a command reads; `true` when it is known and inside.
+    fn read_path(&mut self, w: &Word, line: usize) -> bool {
+        if let Some(v) = self.value(w) {
+            return self.checked(line, &v, true).is_some();
+        }
+        if self.shell.ps() && is_member_chain(w) {
+            // Not traced: an item's property (see the PR's known limits).
+            return false;
+        }
+        let raw = w.text();
+        // An sh glob such as `*.txt` or `docs/*.md`.
+        if !self.shell.ps()
+            && matches!(w, Word::Expr(_))
+            && raw.contains(['*', '?', '['])
+            && !raw.contains(['$', '`', '\'', '"', '(', '\\'])
+        {
+            return self.checked(line, &raw, true).is_some();
+        }
+        self.problem(line, Reason::UnknownPath(raw));
+        false
     }
 
     /// An sh option, written out or held by a variable (`"$o"` with `o=-delete`).
@@ -3068,6 +4000,107 @@ mod tests {
                 [Reason::Dynamic("$ExecutionContext".into())],
                 "{script}"
             );
+        }
+    }
+
+    #[test]
+    fn read_only_commands_read_only_inside_with_known_options() {
+        let (_t, root) = folder();
+        let outside = tempfile::tempdir().unwrap();
+        let out = outside.path().display().to_string();
+        let o = |s: &str| Reason::Outside(s.to_string());
+        let opt = |c: &str, w: &str| Reason::Option(c.into(), w.into());
+        let piped = |c: &str| Reason::UnknownPath(format!("{c} (파이프라인)"));
+        for (script, want) in [
+            (format!("Get-Content '{out}'"), o(&out)),
+            (format!("Get-ChildItem -Path:'{out}' -Recurse"), o(&out)),
+            (format!("Select-String -Pattern x -Path '{out}'"), o(&out)),
+            (format!("Get-FileHash -LiteralPath '{out}'"), o(&out)),
+            (format!("Test-Path '{out}'"), o(&out)),
+            (
+                "Get-ItemProperty 'HKLM:\\Software'".into(),
+                Reason::Special("HKLM:\\Software".into()),
+            ),
+            (
+                "Get-ChildItem -FollowSymlink".into(),
+                opt("get-childitem", "-followsymlink"),
+            ),
+            (
+                "Get-Content 'a.txt' -Wait".into(),
+                opt("get-content", "-wait"),
+            ),
+            (format!("'{out}' | Get-Content"), piped("get-content")),
+            (
+                "Get-ChildItem | Select-Object @{n='Path';e={'/etc'}} | Get-Content".into(),
+                piped("get-content"),
+            ),
+            (
+                "Get-ChildItem | Select-Object -ExpandProperty Target | Get-FileHash".into(),
+                piped("get-filehash"),
+            ),
+            (
+                "Get-ChildItem | ForEach-Object Delete".into(),
+                opt("foreach-object", "Delete"),
+            ),
+            ("Get-ChildItem | % Delete".into(), opt("%", "Delete")),
+            (
+                "Get-ChildItem | % -MemberName Delete".into(),
+                opt("%", "-membername"),
+            ),
+            (
+                "Get-Content \"$($env:TEMP)\\x\"".into(),
+                Reason::UnknownPath("\"$($env:TEMP)\\x\"".into()),
+            ),
+            (
+                format!("'a.txt', '{out}' | Get-Content"),
+                piped("get-content"),
+            ),
+        ] {
+            assert_eq!(reasons(&ps(&script, &root)), [want], "{script}");
+        }
+        for script in [
+            "Get-ChildItem 'docs' | Where-Object Length -gt 0 | Sort-Object Name | Get-FileHash",
+            "Get-ChildItem -Recurse -File | % { Get-Content $_.FullName -TotalCount 1 }",
+            "Get-ChildItem *.txt -ErrorAction SilentlyContinue | Select-Object -First 3 | Get-Content",
+            "Get-Content -LiteralPath:'a.txt' -Raw | Measure-Object -Line",
+            "'a.txt' | Get-Content",
+        ] {
+            let p = ps(script, &root);
+            assert!(p.can_run(), "{script}: {:?}", p.problems);
+        }
+        for (script, want) in [
+            ("cat /etc/passwd", o("/etc/passwd")),
+            (&*format!("grep -r x '{out}'"), o(&out)),
+            (
+                &*format!("cat '{out}'/*"),
+                Reason::UnknownPath(format!("'{out}'/*")),
+            ),
+            ("grep -R x .", opt("grep", "-R")),
+            ("sort -o b.txt a.txt", opt("sort", "-o")),
+            ("sort --output=b.txt a.txt", opt("sort", "--output=b.txt")),
+            ("uniq a.txt b.txt", opt("uniq", "b.txt")),
+            ("tail -f a.txt", opt("tail", "-f")),
+            ("ls -L docs", opt("ls", "-L")),
+            ("ls -R", opt("ls", "-R")),
+            ("sha256sum -c sums", opt("sha256sum", "-c")),
+            ("find -L .", opt("find", "-L")),
+            ("find . -follow", opt("find", "-follow")),
+            (&*format!("find '{out}' -name x"), o(&out)),
+            ("cat \"$X\"", Reason::UnknownPath("$X".into())),
+        ] {
+            assert_eq!(reasons(&sh(script, &root)), [want], "{script}");
+        }
+        for script in [
+            "cat *.txt",
+            "head -5 a.txt",
+            "grep -n -e foo a.txt docs",
+            "wc -l a.txt | sort -rn",
+            "find . -newer a.txt -name '*.txt' -print",
+            "echo -n x; printf '%s' -o; test -f a.txt",
+            "ls -la docs",
+        ] {
+            let p = sh(script, &root);
+            assert!(p.can_run(), "{script}: {:?}", p.problems);
         }
     }
 
