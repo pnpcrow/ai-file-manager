@@ -702,6 +702,8 @@ impl LargeAiAgent {
             is_ko,
         );
         let plan = script_safety::plan(&script_code, &working_dir, shell);
+        let mut audit = audit;
+        add_exec_risks(&mut audit, &script_code, &plan, &working_dir, is_ko);
         let shown = Shown::of(&script_code, &plan, &working_dir, shell);
         self.pending_review = Some(PendingScriptReview {
             prompt,
@@ -734,6 +736,13 @@ impl LargeAiAgent {
                 is_ko,
             );
             rev.plan = script_safety::plan(&rev.script_code, &rev.working_dir, rev.shell);
+            add_exec_risks(
+                &mut rev.audit,
+                &rev.script_code,
+                &rev.plan,
+                &rev.working_dir,
+                is_ko,
+            );
             rev.block_outside_workspace = block_outside_workspace;
             let shown = Shown::of(&rev.script_code, &rev.plan, &rev.working_dir, rev.shell);
             if shown != rev.shown {
@@ -1343,7 +1352,14 @@ impl LargeAiAgent {
                             });
                         }
                         for c in &review.plan.changes {
-                            ui.label(format!("• {}", c.describe(&review.working_dir, is_ko)));
+                            let line = format!("• {}", c.describe(&review.working_dir, is_ko));
+                            match exec_risk(c, &review.script_code, &review.working_dir) {
+                                Some(why) => ui.colored_label(
+                                    SecurityRiskLevel::HighWarning.color(),
+                                    format!("{line}  🟠 HIGH: {}", why.text(is_ko)),
+                                ),
+                                None => ui.label(line),
+                            };
                         }
                         if let Some(why) = review.shell_mismatch(is_ko) {
                             ui.colored_label(egui::Color32::from_rgb(248, 113, 113), why);
@@ -1914,6 +1930,167 @@ pub fn audit_script_security(
         findings,
         touches_outside_workspace: touches_outside,
         blocked_by_policy,
+    }
+}
+
+// Advisory high-risk marks for changes that could replace or make a program.
+// They only ask for the extra confirmation; what runs is still bound to the
+// approved script and change list. Removed with the JSON plan executor, which
+// will not run shell text at all.
+
+/// Why a change could end up run as a program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecRisk {
+    /// It writes, moves or copies onto a file that is already executable.
+    OverwritesProgram,
+    /// The new file sits where programs are looked up (`bin/`), has a program's
+    /// extension, or the script runs it as `./name`.
+    MakesProgram,
+}
+
+impl ExecRisk {
+    fn text(self, is_ko: bool) -> &'static str {
+        match (self, is_ko) {
+            (Self::OverwritesProgram, true) => "실행 파일을 덮어씁니다",
+            (Self::OverwritesProgram, false) => "overwrites an executable file",
+            (Self::MakesProgram, true) => "실행될 수 있는 위치/이름의 파일입니다",
+            (Self::MakesProgram, false) => "a file that can be run as a program",
+        }
+    }
+}
+
+/// Extensions a shell runs as programs.
+const PROGRAM_EXTENSIONS: &[&str] = &[
+    "exe", "com", "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msi",
+    "scr", "cpl", "sh",
+];
+
+/// Folder names programs are looked up in.
+const PROGRAM_DIRS: &[&str] = &["bin", "sbin", ".bin"];
+
+/// Whether this change could replace or make something that is later run.
+pub fn exec_risk(c: &script_safety::Change, script: &str, root: &Path) -> Option<ExecRisk> {
+    use script_safety::ChangeKind;
+    if !matches!(
+        c.kind,
+        ChangeKind::Write | ChangeKind::Copy | ChangeKind::Move
+    ) {
+        return None;
+    }
+    if is_executable_file(&c.to) {
+        return Some(ExecRisk::OverwritesProgram);
+    }
+    let rel = c.to.strip_prefix(root).unwrap_or(&c.to);
+    let in_program_dir = rel.parent().is_some_and(|dir| {
+        dir.components().any(|part| {
+            let part = part.as_os_str().to_string_lossy().to_lowercase();
+            PROGRAM_DIRS.contains(&part.as_str())
+        })
+    });
+    let extension = c.to.extension().map(|e| e.to_string_lossy().to_lowercase());
+    let program_extension = extension.is_some_and(|e| PROGRAM_EXTENSIONS.contains(&e.as_str()));
+    (in_program_dir || program_extension || runs_as_program(script, rel))
+        .then_some(ExecRisk::MakesProgram)
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .is_some_and(|e| PROGRAM_EXTENSIONS.contains(&e.as_str()))
+}
+
+/// The script starts `./rel` (or `.\rel`) as a command somewhere.
+fn runs_as_program(script: &str, rel: &Path) -> bool {
+    let rel = rel.to_string_lossy();
+    let forms = [
+        format!("./{rel}"),
+        format!(".\\{rel}"),
+        format!("./{}", rel.replace('\\', "/")),
+    ];
+    script
+        .split(['\n', ';', '&', '|', '(', '{'])
+        .map(|part| part.trim_start().trim_start_matches(['"', '\'']))
+        .any(|cmd| {
+            forms.iter().any(|f| {
+                cmd.strip_prefix(f.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t', '"', '\'']))
+            })
+        })
+}
+
+/// A line that gives a file permission to run: `chmod +x`, `chmod 755`,
+/// `icacls … /grant …(RX)`, `Unblock-File`.
+fn grants_exec(line: &str) -> bool {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let chmod = words
+        .iter()
+        .position(|w| w.trim_matches(['"', '\'']) == "chmod");
+    if let Some(at) = chmod {
+        return words[at + 1..].iter().any(|w| {
+            let w = w.trim_matches(['"', '\'']);
+            let symbolic = !w.starts_with('-')
+                && w.split(',').any(|m| {
+                    m.split_once(['+', '='])
+                        .is_some_and(|(_, perms)| perms.contains(['x', 'X']))
+                });
+            let numeric = (3..=4).contains(&w.len())
+                && w.bytes().all(|b| (b'0'..=b'7').contains(&b))
+                && w.bytes().rev().take(3).any(|b| (b - b'0') & 1 != 0);
+            symbolic || numeric
+        });
+    }
+    let lower = line.to_lowercase();
+    lower.contains("unblock-file")
+        || (lower.contains("icacls")
+            && lower.contains("/grant")
+            && ["(rx)", "(x)", "(f)", ",x", "x)"]
+                .iter()
+                .any(|p| lower.contains(p)))
+}
+
+/// Adds the exec marks to `audit`; each one is a high risk the user confirms.
+fn add_exec_risks(
+    audit: &mut ScriptSecurityAudit,
+    script: &str,
+    plan: &Plan,
+    root: &Path,
+    is_ko: bool,
+) {
+    for c in &plan.changes {
+        if let Some(why) = exec_risk(c, script, root) {
+            audit.overall_risk = audit.overall_risk.max(SecurityRiskLevel::HighWarning);
+            audit.findings.push(SecurityFinding {
+                line_number: c.line,
+                severity: SecurityRiskLevel::HighWarning,
+                rule_name: "EXECUTABLE_TARGET".to_string(),
+                description: format!("{}: {}", c.describe(root, is_ko), why.text(is_ko)),
+            });
+        }
+    }
+    for (idx, line) in script.lines().enumerate() {
+        if grants_exec(line) {
+            audit.overall_risk = audit.overall_risk.max(SecurityRiskLevel::HighWarning);
+            audit.findings.push(SecurityFinding {
+                line_number: idx + 1,
+                severity: SecurityRiskLevel::HighWarning,
+                rule_name: "EXEC_PERMISSION".to_string(),
+                description: if is_ko {
+                    "파일에 실행 권한을 줍니다.".to_string()
+                } else {
+                    "Grants a file permission to run.".to_string()
+                },
+            });
+        }
     }
 }
 
@@ -2627,6 +2804,117 @@ mod tests {
             true,
         );
         (agent, work)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changes_that_could_make_or_replace_a_program_are_a_high_risk() {
+        use std::os::unix::fs::PermissionsExt;
+        use ExecRisk::{MakesProgram, OverwritesProgram};
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let work = tmp.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        for (name, mode) in [("tool", 0o755), ("notes", 0o644)] {
+            std::fs::write(work.join(name), "x").unwrap();
+            let perms = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(work.join(name), perms).unwrap();
+        }
+        let risk_of = |script: &str| {
+            let (mut agent, work) = reviewed(&tmp, script);
+            let queued = agent.pending_review.as_ref().unwrap().can_approve();
+            // Checked again (the rule changed), the marks stay.
+            agent.re_audit_pending(AiConfig::default().block_outside_workspace, true);
+            let review = agent.pending_review.unwrap();
+            assert_eq!(queued, review.can_approve(), "{script}");
+            let problems = &review.plan.problems;
+            assert!(review.plan.can_run(), "{script}: {problems:?}");
+            let marks: Vec<_> = (review.plan.changes.iter())
+                .filter_map(|c| exec_risk(c, script, &work))
+                .collect();
+            (review.can_approve(), marks)
+        };
+        let high = |script: &str, why: ExecRisk| {
+            let (can_approve, marks) = risk_of(script);
+            assert_eq!(marks, vec![why], "{script}");
+            assert!(!can_approve, "{script}: a high risk is confirmed first");
+        };
+        high("cp a.txt tool", OverwritesProgram);
+        high("mv a.txt tool", OverwritesProgram);
+        high("echo x > tool", OverwritesProgram);
+        high("mkdir bin\ncp a.txt bin/ls", MakesProgram);
+        high("mkdir -p docs/sbin\nmv a.txt docs/sbin/x", MakesProgram);
+        high("cp a.txt run.sh", MakesProgram);
+        high("echo x > setup.EXE", MakesProgram);
+        // The control: a plain copy onto a file that does not run.
+        assert_eq!(risk_of("cp a.txt notes"), (true, vec![]));
+        assert_eq!(risk_of("cp a.txt docs/binder.txt"), (true, vec![]));
+    }
+
+    #[test]
+    fn a_file_the_script_runs_by_its_path_is_marked() {
+        let root = Path::new("/w");
+        let change = script_safety::Change {
+            line: 1,
+            kind: script_safety::ChangeKind::Copy,
+            from: Some(root.join("a.txt")),
+            to: root.join("docs/x"),
+        };
+        for script in [
+            "cp a.txt docs/x\n./docs/x",
+            "cp a.txt docs/x; ./docs/x --go",
+            "cp a.txt docs/x && \"./docs/x\"",
+            "Copy-Item a.txt docs/x; .\\docs/x",
+        ] {
+            assert_eq!(
+                exec_risk(&change, script, root),
+                Some(ExecRisk::MakesProgram),
+                "{script}"
+            );
+        }
+        for script in [
+            "cp a.txt docs/x",
+            "cp a.txt ./docs/x",
+            "./docs/xy",
+            "./docs/x.d/y",
+        ] {
+            assert_eq!(exec_risk(&change, script, root), None, "{script}");
+        }
+    }
+
+    #[test]
+    fn giving_a_file_permission_to_run_is_a_high_risk() {
+        for line in [
+            "chmod +x run",
+            "chmod u+x,g-w run",
+            "chmod a=rx run",
+            "chmod -R +X docs",
+            "chmod 755 run",
+            "chmod 0701 run",
+            "Unblock-File -LiteralPath 'a.exe'",
+            "icacls a.exe /grant Everyone:(RX)",
+        ] {
+            assert!(grants_exec(line), "{line}");
+        }
+        for line in [
+            "chmod 644 a.txt",
+            "chmod -R 600 docs",
+            "chmod go-x run",
+            "chmod u+r a.txt",
+            "icacls a.txt /grant Everyone:(R)",
+            "echo x > ./run",
+        ] {
+            assert!(!grants_exec(line), "{line}");
+        }
+        let (script, root) = ("chmod +x a", Path::new("/w"));
+        let audit = audit_script_security(script, root, false, false);
+        let mut marked = audit.clone();
+        let plan = script_safety::plan(script, root, Shell::Sh);
+        add_exec_risks(&mut marked, script, &plan, root, false);
+        assert_eq!(audit.overall_risk, SecurityRiskLevel::LowSafe);
+        assert_eq!(marked.overall_risk, SecurityRiskLevel::HighWarning);
+        let rules: Vec<_> = marked.findings.iter().map(|f| &f.rule_name).collect();
+        assert_eq!(rules, ["EXEC_PERMISSION"]);
     }
 
     #[cfg(unix)]
