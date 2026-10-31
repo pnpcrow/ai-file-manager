@@ -2462,6 +2462,67 @@ mod tests {
         }
     }
 
+    /// The app killed before each journal write in turn, and someone else then making
+    /// every planned name the run had not made: undo from the journal on disk leaves
+    /// all of theirs, takes back every passing name, and puts back what was there.
+    #[test]
+    fn an_undo_after_a_kill_at_any_journal_write_takes_nothing_of_theirs() {
+        let plan_text = r#"{"op":"mkdir","path":"n"},{"op":"copy","from":"a.txt","to":"c.txt"},{"op":"copy","from":"docs","to":"d2"},{"op":"move","from":"docs/b.txt","to":"b2.txt"},{"op":"trash","path":"a.txt"}"#;
+        let made = ["n", "c.txt", "d2", "b2.txt"];
+        let mut kills = 0;
+        for k in 0.. {
+            let f = folder();
+            let before: Vec<_> = tree(&f.root)
+                .into_iter()
+                .map(|p| {
+                    let content = fs::read(f.root.join(&p)).ok();
+                    (p, content)
+                })
+                .collect();
+            let c = check(&plan(plan_text), &f.root);
+            assert!(c.can_run(), "{:?}", c.problems);
+            script_runs::KILL_AT_WRITE.with(|w| w.set(Some(k)));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&f, &c)));
+            script_runs::KILL_AT_WRITE.with(|w| w.set(None));
+            if r.is_ok() {
+                break;
+            }
+            kills += 1;
+            // Someone else takes every planned name that is free.
+            let theirs: Vec<_> = made
+                .iter()
+                .map(|n| f.root.join(n))
+                .filter(|p| !p.exists())
+                .collect();
+            for p in &theirs {
+                fs::write(p, "theirs").unwrap();
+            }
+            let run_dir = fs::read_dir(&f.runs)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            if run_dir.join("log.json").exists() {
+                let u = script_runs::undo(&run_dir, true).unwrap();
+                assert!(u.complete, "kill {k}: {u:?}");
+            }
+            for p in &theirs {
+                assert_eq!(read(p.clone()), "theirs", "kill {k}: {}", p.display());
+            }
+            assert_eq!(parts(&f.root), Vec::<String>::new(), "kill {k}");
+            for (p, content) in &before {
+                assert_eq!(
+                    &fs::read(f.root.join(p)).ok(),
+                    content,
+                    "kill {k}: {p} not put back"
+                );
+            }
+        }
+        // Every write of the run: the first, one per step's record, the copies' own.
+        assert!(kills >= 8, "{kills}");
+    }
+
     /// The names under `dir` that look like a copy's passing name.
     fn parts(dir: &Path) -> Vec<String> {
         fs::read_dir(dir)

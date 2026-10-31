@@ -461,11 +461,22 @@ fn copy_tree(from: &Path, to: &Path, budget: &mut u64) -> io::Result<()> {
     fs::copy(from, to).map(|_| ())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The app is killed right before the journal write after this many more.
+    pub(crate) static KILL_AT_WRITE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 /// Writes the journal whole or not at all: under `log.json.tmp`, synced, then renamed
 /// over the old one and the folder synced. A write that fails or is cut short leaves
 /// the old journal as it was; a `.tmp` left behind is never read.
 pub(crate) fn write_log(path: &Path, log: &RunLog) -> io::Result<()> {
     use io::Write;
+    #[cfg(test)]
+    KILL_AT_WRITE.with(|k| match k.get() {
+        Some(0) => panic!("killed before a journal write"),
+        n => k.set(n.map(|n| n - 1)),
+    });
     let json = serde_json::to_string_pretty(log).map_err(io::Error::other)?;
     let tmp = path.with_extension("json.tmp");
     let mut f = fs::File::create(&tmp)?;
