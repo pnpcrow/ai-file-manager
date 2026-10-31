@@ -198,11 +198,16 @@ pub fn finish(mut run: Run, plan: &Plan, ended_well: bool, is_ko: bool) -> RunLo
             }),
             Err(e) => run.log.notes.push(if is_ko {
                 format!(
-                    "'{}'을(를) 휴지통으로 옮기지 못했습니다: {e}",
-                    c.to.display()
+                    "'{}'을(를) 휴지통으로 옮기지 못했습니다: {}",
+                    c.to.display(),
+                    explain(&e, true)
                 )
             } else {
-                format!("Could not move '{}' to the trash: {e}", c.to.display())
+                format!(
+                    "Could not move '{}' to the trash: {}",
+                    c.to.display(),
+                    explain(&e, false)
+                )
             }),
         }
     }
@@ -343,16 +348,43 @@ pub(crate) fn move_path(from: &Path, to: &Path) -> io::Result<()> {
             "already there",
         ));
     }
-    fs::rename(from, to).map_err(|e| {
-        if e.kind() == io::ErrorKind::CrossesDevices {
-            io::Error::new(
-                e.kind(),
-                "on another drive than the app data folder; only a move within one drive is allowed",
-            )
-        } else {
-            e
+    fs::rename(from, to)
+}
+
+/// An error from moving or copying, in words for the user: the kind for the common
+/// cases, not the system's text and number.
+pub fn explain(e: &io::Error, is_ko: bool) -> String {
+    use io::ErrorKind as K;
+    let known = match (e.kind(), is_ko) {
+        // Either side may be a mount, inside the working folder or not.
+        (K::CrossesDevices, true) => {
+            "다른 드라이브(또는 마운트된 폴더)로 넘어가야 해서 옮길 수 없습니다. 같은 드라이브 안에서만 옮깁니다"
         }
-    })
+        (K::CrossesDevices, false) => {
+            "it would cross to another drive (or a mounted folder); moves stay within one drive"
+        }
+        (K::AlreadyExists, true) => "같은 이름이 이미 있습니다",
+        (K::AlreadyExists, false) => "something with that name is already there",
+        (K::NotFound, true) => "찾을 수 없습니다",
+        (K::NotFound, false) => "it is not there",
+        (K::PermissionDenied, true) => "권한이 없습니다",
+        (K::PermissionDenied, false) => "permission denied",
+        (K::DirectoryNotEmpty, true) => "폴더가 비어 있지 않습니다",
+        (K::DirectoryNotEmpty, false) => "the folder is not empty",
+        (K::StorageFull, true) => "저장 공간이 부족합니다",
+        (K::StorageFull, false) => "the disk is full",
+        (K::Interrupted, true) => "멈춤",
+        (K::Interrupted, false) => "stopped",
+        _ => {
+            // The system's own words, without "(os error N)".
+            let text = e.to_string();
+            return match text.rfind(" (os error ") {
+                Some(i) if text.ends_with(')') => text[..i].to_string(),
+                _ => text,
+            };
+        }
+    };
+    known.to_string()
 }
 
 /// The deepest part of `p` that is there, resolved.
@@ -878,6 +910,7 @@ mod tests {
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(log.entries, vec![]);
         assert!(log.notes[0].contains("another drive"), "{:?}", log.notes);
+        assert!(!log.notes[0].contains("app data"), "{:?}", log.notes);
         assert_eq!(read(f.root.join("docs/b.txt")), "b");
         assert_eq!(read(f.root.join("docs/locked/c.txt")), "c");
         assert!(!dir.join("trash/0/docs").exists());
@@ -892,6 +925,30 @@ mod tests {
             assert!(!same_volume(&f.root, other.path()));
             assert!(!same_volume(&f.root, &other.path().join("not/yet")));
         }
+    }
+
+    #[test]
+    fn errors_are_put_in_words() {
+        let cross = io::Error::from(io::ErrorKind::CrossesDevices);
+        let ko = explain(&cross, true);
+        assert!(
+            ko.contains("다른 드라이브") && ko.contains("마운트"),
+            "{ko}"
+        );
+        // Not blamed on the app data folder: the mount may be in the working folder.
+        assert!(!ko.contains("앱 데이터"), "{ko}");
+        assert!(!explain(&cross, false).contains("app data"));
+        assert_eq!(
+            explain(&io::Error::from(io::ErrorKind::AlreadyExists), true),
+            "같은 이름이 이미 있습니다"
+        );
+        assert_eq!(
+            explain(&io::Error::from(io::ErrorKind::Interrupted), true),
+            "멈춤"
+        );
+        // Others keep the system's words, without the number.
+        let other = explain(&io::Error::from_raw_os_error(5), false);
+        assert!(!other.contains("os error") && !other.is_empty(), "{other}");
     }
 
     /// A step journaled before it ran counts as undone only when the original is

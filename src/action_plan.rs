@@ -1112,15 +1112,11 @@ pub fn execute(
         }
         let r = run_step(c, s, n, &run_dir, &journal, &mut log, &mut cp);
         if let Err(e) = r {
-            error = Some(if e.kind() == io::ErrorKind::Interrupted {
-                format!(
-                    "{} ({})",
-                    step_name(s),
-                    if is_ko { "멈춤" } else { "stopped" }
-                )
-            } else {
-                format!("{} ({})", step_name(s), e)
-            });
+            error = Some(format!(
+                "{} ({})",
+                step_name(s),
+                script_runs::explain(&e, is_ko)
+            ));
             break;
         }
         done += 1;
@@ -2200,6 +2196,12 @@ mod tests {
         fs::write(f.root.join("docs/a.txt"), "other").unwrap();
         let out = run(&f, &c);
         assert_eq!(out.done, 1);
+        // In words, not the system's text and number.
+        let e = out.error.clone().unwrap();
+        assert!(
+            e.contains("같은 이름이 이미 있습니다") && !e.contains("os error"),
+            "{e}"
+        );
         assert!(out.rolled_back.unwrap().complete);
         assert_eq!(read(f.root.join("a.txt")), "a");
         assert_eq!(read(f.root.join("docs/a.txt")), "other");
