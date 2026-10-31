@@ -388,9 +388,28 @@ pub fn rel_path(raw: &str) -> Result<Rel, Why> {
     Ok(parts.iter().map(|s| s.to_string()).collect())
 }
 
-/// A name as a case-insensitive file system may see it.
-fn fold(name: &str) -> String {
-    name.nfc().collect::<String>().to_lowercase()
+/// A name as case-insensitive file systems may see it: lower-cased (as macOS and most
+/// others fold), and upper-cased one character at a time (as NTFS does, where `σ` and
+/// `ς` are one name). Two names are one when either form is.
+fn folds(name: &str) -> [String; 2] {
+    let nfc: String = name.nfc().collect();
+    let upper = nfc
+        .chars()
+        .map(|c| {
+            let mut u = c.to_uppercase();
+            match (u.next(), u.next()) {
+                (Some(one), None) => one,
+                // NTFS keeps a letter whose capital is two letters (`ß`).
+                _ => c,
+            }
+        })
+        .collect();
+    [nfc.to_lowercase(), upper]
+}
+
+fn same_name(a: &str, b: &str) -> bool {
+    let (a, b) = (folds(a), folds(b));
+    a[0] == b[0] || a[1] == b[1]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -525,7 +544,7 @@ impl Sim<'_> {
             let names = self
                 .names(&at)
                 .map_err(|e| Why::Unreadable(shown(parent), e))?;
-            if let Some(n) = names.iter().find(|n| *n != last && fold(n) == fold(last)) {
+            if let Some(n) = names.iter().find(|n| *n != last && same_name(n, last)) {
                 return Err(Why::CaseClash(shown(p), n.clone()));
             }
         }
@@ -694,17 +713,20 @@ pub fn check_with(text: &str, root: &Path, limits: Limits) -> Checked {
         names: HashMap::new(),
         limits,
     };
-    // Every folder and name the plan writes, by its folded form.
-    let mut spelled: HashMap<Vec<String>, Rel> = HashMap::new();
+    // Every folder and name the plan writes, by each of its folded forms.
+    let mut spelled: [HashMap<Vec<String>, Rel>; 2] = [HashMap::new(), HashMap::new()];
     let (mut bytes, mut entries) = (0u64, 0usize);
     for (i, a) in plan.actions.iter().enumerate() {
         let r = paths_of(a).and_then(|(from, to)| {
             for p in from.iter().chain([&to]) {
                 for n in 1..=p.len() {
-                    let key: Vec<String> = p[..n].iter().map(|s| fold(s)).collect();
-                    let had = spelled.entry(key).or_insert_with(|| p[..n].to_vec());
-                    if *had != p[..n] {
-                        return Err(Why::CaseClash(shown(had), shown(&p[..n])));
+                    let forms: Vec<[String; 2]> = p[..n].iter().map(|s| folds(s)).collect();
+                    for (k, seen) in spelled.iter_mut().enumerate() {
+                        let key: Vec<String> = forms.iter().map(|f| f[k].clone()).collect();
+                        let had = seen.entry(key).or_insert_with(|| p[..n].to_vec());
+                        if *had != p[..n] {
+                            return Err(Why::CaseClash(shown(had), shown(&p[..n])));
+                        }
                     }
                 }
             }
@@ -1546,6 +1568,31 @@ mod tests {
             "{:?}",
             c.problems
         );
+        // NTFS upper-cases: final and middle sigma are one name there.
+        fs::write(f.root.join("σ.txt"), "s").unwrap();
+        let c = check(
+            &plan(r#"{"op":"copy","from":"a.txt","to":"ς.txt"}"#),
+            &f.root,
+        );
+        assert_eq!(
+            whys(&c),
+            vec![Why::CaseClash("ς.txt".into(), "σ.txt".into())]
+        );
+        let c = check(
+            &plan(r#"{"op":"mkdir","path":"ς"},{"op":"mkdir","path":"σ/x"}"#),
+            &f.root,
+        );
+        assert_eq!(whys(&c), vec![Why::CaseClash("ς".into(), "σ".into())]);
+        // Lower-casing: the Kelvin sign is `k` on macOS.
+        let c = check(
+            &plan("{\"op\":\"mkdir\",\"path\":\"\u{212A}\"},{\"op\":\"mkdir\",\"path\":\"k/x\"}"),
+            &f.root,
+        );
+        assert_eq!(
+            whys(&c),
+            vec![Why::CaseClash("\u{212A}".into(), "k".into())]
+        );
+        assert!(same_name("ß", "ß") && !same_name("ß", "ss"));
     }
 
     #[cfg(unix)]
