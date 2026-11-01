@@ -470,19 +470,21 @@ mod tests {
             .unwrap();
         assert_ne!(own.index_key(), bigger);
         // Another model with the same size and time, at the start or the end.
-        let big = |at: usize| {
+        let big = |at: Option<usize>| {
             let mut b = vec![7u8; 3 << 20];
-            b[at] = 8;
+            if let Some(at) = at {
+                b[at] = 8;
+            }
             std::fs::write(&p, b).unwrap();
             let f = std::fs::File::options().write(true).open(&p).unwrap();
             f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(86_400))
                 .unwrap();
             own.index_key()
         };
-        let first = big(0);
-        assert_eq!(big(0), first);
-        assert_ne!(big(1), first);
-        assert_ne!(big((3 << 20) - 1), first);
+        let same = big(None);
+        assert_eq!(big(None), same);
+        assert_ne!(big(Some(1)), same);
+        assert_ne!(big(Some((3 << 20) - 1)), same);
     }
 
     #[test]
