@@ -1076,6 +1076,7 @@ fn connection_row(
 /// Asks whether a key from the old settings, whose provider is not known, should be
 /// used for the connection just added. It is never attached without a yes.
 fn parked_key_offer_ui(ui: &mut egui::Ui, cfg: &mut AppConfig, is_ko: bool) -> bool {
+    cfg.ai.drop_offer_for_keyed_connection();
     let Some(id) = cfg.ai.parked_key_offer.clone() else {
         return false;
     };
@@ -1200,6 +1201,29 @@ mod tests {
     use super::*;
     use crate::ai_connection::TestStep;
     use crate::config::ConnectionProfile;
+
+    /// Probe S9c: the "use the old key" question goes away as soon as the new
+    /// connection has a key of its own, and stays while it has none.
+    #[test]
+    fn the_parked_key_offer_goes_away_once_the_connection_has_its_own_key() {
+        let mut cfg = AppConfig::default();
+        cfg.ai.legacy_key_parked = true;
+        *cfg.ai.key_mut(crate::config::LEGACY_CONNECTION_ID) = "sk-parked-0123456789".into();
+        let id = cfg.ai.add_connection(ConnectionPreset::Custom);
+        let ctx = egui::Context::default();
+        let frame = |cfg: &mut AppConfig| {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    parked_key_offer_ui(ui, cfg, true);
+                });
+            });
+        };
+        frame(&mut cfg);
+        assert_eq!(cfg.ai.parked_key_offer.as_deref(), Some(id.as_str()));
+        *cfg.ai.key_mut(&id) = "sk-own-0123456789".into();
+        frame(&mut cfg);
+        assert_eq!(cfg.ai.parked_key_offer, None);
+    }
 
     /// A window with a test of `id` in flight, started with the connection's settings.
     fn testing(cfg: &AppConfig, id: &str) -> (AiSettingsWindow, mpsc::Sender<TestReport>) {
