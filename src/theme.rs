@@ -6,6 +6,19 @@ use eframe::egui;
 
 pub struct ThemeEngine;
 
+/// The theme to switch to when `config` follows the system theme and `system` (the
+/// operating system's setting, if known) asks for the other built-in theme.
+pub fn system_theme_change(config: &AppConfig, system: Option<egui::Theme>) -> Option<ThemeColors> {
+    if !config.theme_follows_system {
+        return None;
+    }
+    let wanted = match system? {
+        egui::Theme::Dark => ThemeColors::default_dark(),
+        egui::Theme::Light => ThemeColors::default_light(),
+    };
+    (config.theme.name != wanted.name || config.theme.is_dark != wanted.is_dark).then_some(wanted)
+}
+
 impl ThemeEngine {
     pub fn to_color32(rgb: [u8; 3]) -> egui::Color32 {
         egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2])
@@ -50,6 +63,14 @@ impl ThemeEngine {
                 .text_styles
                 .insert(text_style, egui::FontId::new(size, family));
         }
+        // egui keeps a light and a dark style and picks one by its theme setting,
+        // which follows the system by default; pinning it to the theme's kind keeps
+        // this style when the system's setting changes.
+        ctx.set_theme(if theme.is_dark {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        });
         ctx.set_style(style);
     }
 
@@ -274,6 +295,7 @@ impl ThemeLayoutEditorState {
         }
 
         let mut changed = false;
+        let theme_before = serde_json::to_value(&config.theme).ok();
         let is_ko = config.language == Language::Korean;
         let win_title = if is_ko {
             "🎛 인터페이스 · 메뉴바 · 테마 편집 스튜디오 (UI & Menu Customizer)"
@@ -383,6 +405,11 @@ impl ThemeLayoutEditorState {
 
         self.open = open;
         if changed {
+            // A theme picked or edited here is the user's choice: stop following the
+            // system's light or dark setting.
+            if serde_json::to_value(&config.theme).ok() != theme_before {
+                config.theme_follows_system = false;
+            }
             ThemeEngine::apply_theme(ctx, &config.theme);
             let _ = config.save();
         }
@@ -441,6 +468,14 @@ impl ThemeLayoutEditorState {
         let mut changed = false;
         self.render_font_section(ui, config);
         ui.separator();
+
+        let i18n = crate::i18n::I18n::new(config.language);
+        if ui
+            .checkbox(&mut config.theme_follows_system, i18n.theme_follow_system())
+            .changed()
+        {
+            changed = true;
+        }
 
         ui.label(if is_ko {
             "프리셋 테마 선택:"
@@ -1239,5 +1274,43 @@ impl ThemeLayoutEditorState {
                 .desired_width(f32::INFINITY),
         );
         changed
+    }
+}
+
+#[cfg(test)]
+mod system_theme_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_following_config_switches_and_only_when_needed() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.theme_follows_system);
+        let dark = system_theme_change(&cfg, Some(egui::Theme::Dark)).unwrap();
+        assert_eq!(dark.name, ThemeColors::default_dark().name);
+        assert!(system_theme_change(&cfg, Some(egui::Theme::Light)).is_none());
+        assert!(system_theme_change(&cfg, None).is_none());
+        // A preset that is not the built-in pair is replaced too while following.
+        cfg.theme = ThemeColors::presets()
+            .into_iter()
+            .find(|t| !t.is_dark && t.name != ThemeColors::default_light().name)
+            .unwrap_or_else(ThemeColors::default_dark);
+        assert!(system_theme_change(&cfg, Some(egui::Theme::Light)).is_some());
+        cfg.theme_follows_system = false;
+        assert!(system_theme_change(&cfg, Some(egui::Theme::Dark)).is_none());
+    }
+
+    #[test]
+    fn applying_a_theme_pins_eguis_light_or_dark_setting() {
+        let ctx = egui::Context::default();
+        ThemeEngine::apply_theme(&ctx, &ThemeColors::default_dark());
+        assert_eq!(
+            ctx.options(|o| o.theme_preference),
+            egui::ThemePreference::Dark
+        );
+        ThemeEngine::apply_theme(&ctx, &ThemeColors::default_light());
+        assert_eq!(
+            ctx.options(|o| o.theme_preference),
+            egui::ThemePreference::Light
+        );
     }
 }

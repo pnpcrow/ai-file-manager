@@ -1375,6 +1375,18 @@ impl AiCommanderApp {
                             ui.menu_button(
                                 if is_ko { "테마 프리셋 변경" } else { "Theme Presets" },
                                 |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            self.config.theme_follows_system,
+                                            i18n.theme_follow_system(),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.config.theme_follows_system = true;
+                                        let _ = self.config.save();
+                                        ui.close_menu();
+                                    }
+                                    ui.separator();
                                     for preset in crate::config::ThemeColors::presets() {
                                         if ui
                                             .selectable_label(
@@ -1384,6 +1396,7 @@ impl AiCommanderApp {
                                             .clicked()
                                         {
                                             self.config.theme = preset;
+                                            self.config.theme_follows_system = false;
                                             ThemeEngine::apply_theme(ctx, &self.config.theme);
                                             let _ = self.config.save();
                                             ui.close_menu();
@@ -2066,6 +2079,7 @@ impl AiCommanderApp {
 
     /// Switches between the design's light and dark themes.
     fn toggle_theme(&mut self, ctx: &egui::Context) {
+        self.config.theme_follows_system = false;
         self.config.theme = if self.config.theme.is_dark {
             crate::config::ThemeColors::default_light()
         } else {
@@ -3638,7 +3652,12 @@ impl eframe::App for AiCommanderApp {
 impl AiCommanderApp {
     /// One frame of the app; [`eframe::App::update`] without the frame handle.
     fn frame(&mut self, ctx: &egui::Context) {
-        if !self.fonts_initialized {
+        // The built-in light or dark theme follows the system's setting, if chosen.
+        let system_change = crate::theme::system_theme_change(&self.config, ctx.system_theme());
+        if let Some(theme) = system_change.clone() {
+            self.config.theme = theme;
+        }
+        if !self.fonts_initialized || system_change.is_some() {
             ThemeEngine::apply_theme(ctx, &self.config.theme);
             self.fonts_initialized = true;
         }
@@ -5018,6 +5037,77 @@ mod dialog_handoff_tests {
         frame(&mut app, &ctx, &[egui::Key::Escape], true);
         assert!(matches!(app.modal, ModalDialog::None));
         assert!(file.exists());
+    }
+}
+
+#[cfg(test)]
+mod system_theme_tests {
+    use super::AiCommanderApp;
+    use crate::config::{AppConfig, ThemeColors};
+    use eframe::egui;
+
+    fn app(follows: bool) -> (tempfile::TempDir, AiCommanderApp) {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = AppConfig {
+            theme_follows_system: follows,
+            ..AppConfig::default()
+        };
+        let app = AiCommanderApp::with_config(tmp.path().to_path_buf(), cfg);
+        (tmp, app)
+    }
+
+    fn frame(app: &mut AiCommanderApp, ctx: &egui::Context, system: Option<egui::Theme>) {
+        let input = egui::RawInput {
+            system_theme: system,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.frame(ctx));
+    }
+
+    /// A new install shows the system's light or dark theme and follows changes.
+    #[test]
+    fn the_default_theme_follows_the_system() {
+        let (_tmp, mut app) = app(AppConfig::default().theme_follows_system);
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, Some(egui::Theme::Dark));
+        assert_eq!(app.config.theme.name, ThemeColors::default_dark().name);
+        assert!(ctx.style().visuals.dark_mode);
+        frame(&mut app, &ctx, Some(egui::Theme::Light));
+        assert_eq!(app.config.theme.name, ThemeColors::default_light().name);
+        assert!(!ctx.style().visuals.dark_mode);
+        // Unknown: the theme stays.
+        frame(&mut app, &ctx, None);
+        assert!(!app.config.theme.is_dark);
+    }
+
+    /// A theme the user chose stays when the system's setting changes, and egui
+    /// does not swap in its own style for the other setting.
+    #[test]
+    fn a_chosen_theme_stays_when_the_system_changes() {
+        let (_tmp, mut app) = app(true);
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, Some(egui::Theme::Light));
+        app.toggle_theme(&ctx);
+        assert!(!app.config.theme_follows_system);
+        assert!(app.config.theme.is_dark);
+        let panel = ctx.style().visuals.panel_fill;
+        frame(&mut app, &ctx, Some(egui::Theme::Light));
+        assert!(app.config.theme.is_dark);
+        assert!(ctx.style().visuals.dark_mode);
+        assert_eq!(ctx.style().visuals.panel_fill, panel);
+    }
+
+    /// Choosing "follow the system" again switches back at once.
+    #[test]
+    fn following_again_switches_at_the_next_frame() {
+        let (_tmp, mut app) = app(false);
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, Some(egui::Theme::Dark));
+        assert!(!app.config.theme.is_dark);
+        app.config.theme_follows_system = true;
+        frame(&mut app, &ctx, Some(egui::Theme::Dark));
+        assert!(app.config.theme.is_dark);
+        assert!(ctx.style().visuals.dark_mode);
     }
 }
 

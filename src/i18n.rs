@@ -1712,6 +1712,17 @@ impl I18n {
         ])
     }
 
+    pub fn theme_follow_system(&self) -> &'static str {
+        self.pick([
+            "시스템 설정 따르기",
+            "Follow the system setting",
+            "システム設定に従う",
+            "跟随系统设置",
+            "Seguir la configuración del sistema",
+            "Systemeinstellung folgen",
+        ])
+    }
+
     // Font setting (U2)
     pub fn font_section(&self) -> &'static str {
         self.pick(["글꼴", "Font", "フォント", "字体", "Fuente", "Schrift"])
@@ -1984,6 +1995,7 @@ mod u2_tests {
             I18n::theme_light,
             I18n::theme_dark,
             I18n::theme_toggle,
+            I18n::theme_follow_system,
             I18n::notices_rust_title,
         ];
         for f in all {

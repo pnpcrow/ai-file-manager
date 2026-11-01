@@ -1903,6 +1903,12 @@ fn new_connection_id() -> String {
 pub struct AppConfig {
     pub language: Language,
     pub theme: ThemeColors,
+    /// Whether `theme` is the built-in light or dark theme matching the operating
+    /// system's setting, switched when the system's setting changes. New installs
+    /// follow the system; any theme the user picks turns this off. Missing in files
+    /// saved before it existed: off, so the theme saved there stays.
+    #[serde(default)]
+    pub theme_follows_system: bool,
     pub custom_themes: Vec<ThemeColors>,
     pub layout: LayoutConfig,
     pub menubar: MenuBarConfig,
@@ -1958,6 +1964,7 @@ impl Default for AppConfig {
         Self {
             language: Language::Korean,
             theme: ThemeColors::default_light(),
+            theme_follows_system: true,
             custom_themes: Vec::new(),
             layout: LayoutConfig::default(),
             menubar: MenuBarConfig::default(),
@@ -3080,6 +3087,31 @@ mod tests {
         assert!(layout.show_nav_sidebar && layout.show_preview_pane);
         let saved = serde_json::to_string(&layout).unwrap();
         assert!(!saved.contains("ai_sidebar_position"), "{saved}");
+    }
+
+    /// A new install follows the system theme; a file saved before the setting
+    /// existed keeps its theme; the choice is saved.
+    #[test]
+    fn only_new_installs_follow_the_system_theme() {
+        assert!(AppConfig::default().theme_follows_system);
+        let mut old = serde_json::to_value(AppConfig {
+            theme: ThemeColors::default_dark(),
+            ..AppConfig::default()
+        })
+        .unwrap();
+        old.as_object_mut().unwrap().remove("theme_follows_system");
+        let cfg: AppConfig = serde_json::from_value(old).unwrap();
+        assert!(!cfg.theme_follows_system);
+        assert!(cfg.theme.is_dark);
+        for follows in [true, false] {
+            let cfg = AppConfig {
+                theme_follows_system: follows,
+                ..AppConfig::default()
+            };
+            let back: AppConfig =
+                serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+            assert_eq!(back.theme_follows_system, follows);
+        }
     }
 
     #[test]
