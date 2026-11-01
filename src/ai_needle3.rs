@@ -2830,4 +2830,131 @@ mod tests {
         n3.add_image_names(vec![(dir.path().join("b.jpg"), Ok("Bus.jpg".into()))]);
         assert_eq!(n3.images_to_name(&entries).len(), 2);
     }
+
+    fn file(name: &str, modified_str: &str) -> FileEntry {
+        let path = PathBuf::from(name);
+        FileEntry {
+            name: name.to_string(),
+            extension: path
+                .extension()
+                .map(|e| e.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            category: FileCategory::from_path(&path, false),
+            path,
+            is_dir: false,
+            is_hidden: false,
+            is_readonly: false,
+            size: 1,
+            modified: None,
+            modified_str: modified_str.to_string(),
+        }
+    }
+
+    fn rename(name: &str, modified_str: &str, mode: SmartRenameMode) -> String {
+        rename_with(name, modified_str, mode, "", "")
+    }
+
+    fn rename_with(
+        name: &str,
+        modified_str: &str,
+        mode: SmartRenameMode,
+        find: &str,
+        replace: &str,
+    ) -> String {
+        let entry = file(name, modified_str);
+        compute_needle3_smart_name(&entry, 0, mode, "", find, replace, false).0
+    }
+
+    const DATED: [SmartRenameMode; 2] = [
+        SmartRenameMode::DatePrefixedClean,
+        SmartRenameMode::DateTaggedClean,
+    ];
+
+    #[test]
+    fn the_issue_name_stays_as_it_is_when_applied_again() {
+        let name = "2026-10-28_[Report]_report.pdf";
+        let again = rename(name, "2026-10-28 09:00", SmartRenameMode::DateTaggedClean);
+        assert_eq!(again, name);
+    }
+
+    #[test]
+    fn applying_a_date_mode_again_and_again_adds_nothing() {
+        for mode in DATED {
+            let first = rename("Quarterly report.pdf", "2026-10-28 09:00", mode);
+            let mut name = first.clone();
+            for _ in 0..3 {
+                name = rename(&name, "2026-10-28 09:00", mode);
+                assert_eq!(name, first, "{mode:?}");
+            }
+            assert_eq!(name.matches("2026-10-28").count(), 1, "{name}");
+            assert!(name.ends_with(".pdf"), "{name}");
+        }
+        assert_eq!(
+            rename("Quarterly report.pdf", "2026-10-28 09:00", DATED[0]),
+            "2026-10-28_Quarterly_report.pdf"
+        );
+        assert_eq!(
+            rename("Quarterly report.pdf", "2026-10-28 09:00", DATED[1]),
+            "2026-10-28_[Report]_Quarterly_report.pdf"
+        );
+    }
+
+    #[test]
+    fn the_date_written_with_other_separators_is_taken_off_too() {
+        for name in ["2026_10_28_notes.txt", "2026.10.28 notes.txt"] {
+            let renamed = rename(name, "2026-10-28 09:00", DATED[0]);
+            assert_eq!(renamed, "2026-10-28_notes.txt", "{name}");
+        }
+    }
+
+    #[test]
+    fn a_different_or_partial_leading_date_is_kept() {
+        let other = rename("2025-01-05_notes.txt", "2026-10-28 09:00", DATED[0]);
+        assert_eq!(other, "2026-10-28_2025_01_05_notes.txt");
+        let longer = rename("2026-10-281_notes.txt", "2026-10-28 09:00", DATED[0]);
+        assert_eq!(longer, "2026-10-28_2026_10_281_notes.txt");
+    }
+
+    #[test]
+    fn a_name_that_is_only_the_date_is_not_emptied() {
+        for mode in DATED {
+            let first = rename("2026-10-28.txt", "2026-10-28 09:00", mode);
+            assert!(first.ends_with("2026_10_28.txt"), "{first}");
+            assert_eq!(rename(&first, "2026-10-28 09:00", mode), first);
+        }
+    }
+
+    #[test]
+    fn no_made_up_date_without_a_real_one() {
+        for modified in ["", "unknown", "2026/10/28 09:00", "날짜"] {
+            let renamed = rename("notes.txt", modified, DATED[0]);
+            assert_eq!(renamed, "notes.txt", "{modified:?}");
+            let tagged = rename("report.pdf", modified, DATED[1]);
+            assert_eq!(tagged, "[Report]_report.pdf", "{modified:?}");
+        }
+    }
+
+    #[test]
+    fn find_and_replace_still_runs_first() {
+        let renamed = rename_with(
+            "draft notes.txt",
+            "2026-10-28 09:00",
+            DATED[0],
+            "draft",
+            "2026-10-28",
+        );
+        assert_eq!(renamed, "2026-10-28_notes.txt");
+        let kept = rename_with("2026-10-28_x.txt", "2026-10-28 09:00", DATED[0], "x", "y");
+        assert_eq!(kept, "2026-10-28_y.txt");
+    }
+
+    #[test]
+    fn other_modes_leave_a_leading_date_alone() {
+        let renamed = rename(
+            "2026-10-28_notes.txt",
+            "2026-10-28 09:00",
+            SmartRenameMode::SemanticTaggedClean,
+        );
+        assert_eq!(renamed, "[File]_2026_10_28_notes.txt");
+    }
 }
