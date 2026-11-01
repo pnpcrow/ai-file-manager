@@ -1,0 +1,925 @@
+//! The search index of one folder: what is known about each file (JSON, written
+//! safely), its words (tantivy) and, when a meaning-search model is picked, its
+//! vectors (own file per model).
+//!
+//! Stored under `<data folder>/search/<hash of the folder path>/`. Limits (PR 11):
+//! [`MAX_FILES`] files per folder, [`TEXT_BUDGET`] bytes of text read per folder
+//! (files past it are found by name only), and the per-file limits in
+//! [`super::extract`] and [`super::models`].
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::extract;
+use super::fulltext::{FullText, TextQuery};
+use super::fuse;
+use super::models::{chunks, EmbedModel};
+use super::query::{local_date, SearchIntent, SortKey};
+use super::tokenize::Morph;
+use super::vectors::{self, LoadError, VectorFile};
+
+/// Files indexed per folder at most; the rest are not searched.
+pub const MAX_FILES: usize = 50_000;
+/// Bytes of text read per folder at most (UTF-8); later files are found by name.
+pub const TEXT_BUDGET: u64 = 512 * 1024 * 1024;
+/// Chunks sent to the model in one request.
+pub const EMBED_BATCH: usize = 8;
+/// Candidates taken from each list before fusing.
+const CANDIDATES: usize = 200;
+const STATE_FILE: &str = "files.json";
+const STATE_VERSION: u32 = 1;
+/// Folders never indexed, besides names starting with a dot.
+const SKIPPED_DIRS: &[&str] = &["node_modules", "$RECYCLE.BIN", "System Volume Information"];
+
+/// Turns texts into vectors, one per text.
+pub type Embed<'a> = dyn FnMut(&[String]) -> Result<Vec<Vec<f32>>, String> + 'a;
+
+/// Where the index of `root` lives inside `search_root` (`<data folder>/search`).
+pub fn folder_dir(search_root: &Path, root: &Path) -> PathBuf {
+    let digest = Sha256::digest(root.to_string_lossy().as_bytes());
+    search_root.join(&hex::encode(digest)[..24])
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Text {
+    /// Not a kind whose text is read.
+    None,
+    /// Characters of text indexed.
+    Read(u64),
+    /// Found by name only, and why.
+    Skipped(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub size: u64,
+    /// Modification time: seconds and nanoseconds since 1970 (0 when unknown).
+    pub mtime: (i64, u32),
+    pub text: Text,
+    /// Bytes of text counted against [`TEXT_BUDGET`].
+    pub text_bytes: u64,
+}
+
+impl FileEntry {
+    pub fn modified(&self) -> SystemTime {
+        let (s, n) = self.mtime;
+        if s >= 0 {
+            UNIX_EPOCH + Duration::new(s as u64, n)
+        } else {
+            UNIX_EPOCH - Duration::new(s.unsigned_abs(), 0) + Duration::new(0, n)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct State {
+    version: u32,
+    extractor: u32,
+    /// Whether words were indexed with the dictionary.
+    morph: bool,
+    /// Keyed by the path inside the folder, with `/` between parts.
+    files: BTreeMap<String, FileEntry>,
+}
+
+fn mtime_of(m: &fs::Metadata) -> (i64, u32) {
+    match m.modified().ok().map(|t| t.duration_since(UNIX_EPOCH)) {
+        Some(Ok(d)) => (d.as_secs() as i64, d.subsec_nanos()),
+        Some(Err(e)) => (-(e.duration().as_secs() as i64), 0),
+        None => (0, 0),
+    }
+}
+
+/// What a scan found to do.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Changes {
+    /// New or changed (size or time differs) files.
+    pub changed: Vec<String>,
+    /// Files gone since last time.
+    pub removed: Vec<String>,
+    /// More than [`MAX_FILES`] files: the rest were left out.
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hit {
+    /// Full path.
+    pub path: PathBuf,
+    /// Found by its words.
+    pub by_words: bool,
+    /// Found by meaning.
+    pub by_meaning: bool,
+}
+
+pub struct FolderIndex {
+    root: PathBuf,
+    dir: PathBuf,
+    state: State,
+    text: FullText,
+    /// The picked model's key and vectors.
+    vectors: Option<(String, VectorFile)>,
+    vectors_dirty: bool,
+    /// Files the model failed on this session, not tried again until they change.
+    embed_failed: BTreeSet<String>,
+}
+
+impl FolderIndex {
+    /// Opens (or makes) the index of `root` in `dir`. With a different dictionary
+    /// state or reader version than last time, every file is read again.
+    pub fn open(root: &Path, dir: &Path, morph: Option<Morph>) -> Result<FolderIndex, String> {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let has_morph = morph.is_some();
+        let text = FullText::open(&dir.join("fulltext"), morph)?;
+        let mut state: State = fs::read(dir.join(STATE_FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .filter(|s: &State| s.version == STATE_VERSION)
+            .unwrap_or_default();
+        let stale = state.extractor != extract::EXTRACTOR_VERSION || state.morph != has_morph;
+        if stale || (text.doc_count() == 0 && !state.files.is_empty()) {
+            text.clear()?;
+            state.files.clear();
+        }
+        state.version = STATE_VERSION;
+        state.extractor = extract::EXTRACTOR_VERSION;
+        state.morph = has_morph;
+        Ok(FolderIndex {
+            root: root.to_path_buf(),
+            dir: dir.to_path_buf(),
+            state,
+            text,
+            vectors: None,
+            vectors_dirty: false,
+            embed_failed: BTreeSet::new(),
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+    pub fn file_count(&self) -> usize {
+        self.state.files.len()
+    }
+    pub fn has_morph(&self) -> bool {
+        self.text.has_morph()
+    }
+    pub fn entry(&self, rel: &str) -> Option<&FileEntry> {
+        self.state.files.get(rel)
+    }
+    pub fn text_bytes(&self) -> u64 {
+        self.state.files.values().map(|f| f.text_bytes).sum()
+    }
+
+    /// The path inside the folder, with `/`, when `path` is in it.
+    pub fn rel(&self, path: &Path) -> Option<String> {
+        let rel = path.strip_prefix(&self.root).ok()?;
+        let parts: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        (!parts.is_empty()).then(|| parts.join("/"))
+    }
+
+    pub fn full(&self, rel: &str) -> PathBuf {
+        rel.split('/')
+            .fold(self.root.clone(), |p, part| p.join(part))
+    }
+
+    /// Whether a path inside the folder is one search skips (hidden or a known heavy
+    /// or system folder, or the index itself).
+    pub fn skipped(&self, rel: &str) -> bool {
+        rel.split('/')
+            .any(|part| part.starts_with('.') || SKIPPED_DIRS.contains(&part))
+            || self.full(rel).starts_with(&self.dir)
+    }
+
+    /// Compares the folder with what was indexed: size and time, at app start.
+    pub fn scan(&self) -> Changes {
+        let mut seen = BTreeSet::new();
+        let mut out = Changes::default();
+        let walk = walkdir::WalkDir::new(&self.root)
+            .follow_links(false)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_entry(|e| {
+                e.depth() == 0 || self.rel(e.path()).is_some_and(|r| !self.skipped(&r))
+            });
+        for e in walk.flatten() {
+            if !e.file_type().is_file() {
+                continue;
+            }
+            if seen.len() == MAX_FILES {
+                out.truncated = true;
+                break;
+            }
+            let Some(rel) = self.rel(e.path()) else {
+                continue;
+            };
+            let Ok(meta) = e.metadata() else {
+                continue;
+            };
+            let same = self
+                .state
+                .files
+                .get(&rel)
+                .is_some_and(|f| f.size == meta.len() && f.mtime == mtime_of(&meta));
+            if !same {
+                out.changed.push(rel.clone());
+            }
+            seen.insert(rel);
+        }
+        out.removed = self
+            .state
+            .files
+            .keys()
+            .filter(|k| !seen.contains(*k))
+            .cloned()
+            .collect();
+        out
+    }
+
+    /// Reads one file again (or forgets it when it is gone). Call [`Self::commit`]
+    /// after a batch.
+    pub fn update(&mut self, rel: &str) -> Result<(), String> {
+        let path = self.full(rel);
+        let meta = fs::symlink_metadata(&path).ok().filter(|m| m.is_file());
+        let Some(meta) = meta.filter(|_| !self.skipped(rel)) else {
+            self.forget(rel);
+            return Ok(());
+        };
+        if !self.state.files.contains_key(rel) && self.state.files.len() >= MAX_FILES {
+            return Ok(());
+        }
+        let old_bytes = self.state.files.get(rel).map_or(0, |f| f.text_bytes);
+        let left = TEXT_BUDGET.saturating_sub(self.text_bytes() - old_bytes);
+        let name = rel.rsplit('/').next().unwrap_or(rel).to_string();
+        let (text, body) = match extract::extract(&path) {
+            None => (Text::None, String::new()),
+            Some(Err(e)) => (Text::Skipped(e.to_string()), String::new()),
+            Some(Ok(t)) if t.len() as u64 > left => (
+                Text::Skipped("over the folder's text limit".into()),
+                String::new(),
+            ),
+            Some(Ok(t)) => (Text::Read(t.chars().count() as u64), t),
+        };
+        self.text.upsert(rel, &name, &body)?;
+        if let Some((_, v)) = &mut self.vectors {
+            v.remove(rel);
+            self.vectors_dirty = true;
+        }
+        self.embed_failed.remove(rel);
+        self.state.files.insert(
+            rel.to_string(),
+            FileEntry {
+                size: meta.len(),
+                mtime: mtime_of(&meta),
+                text,
+                text_bytes: body.len() as u64,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn forget(&mut self, rel: &str) {
+        // A folder's files go with it.
+        let inside = format!("{rel}/");
+        let gone: Vec<String> = self
+            .state
+            .files
+            .keys()
+            .filter(|k| *k == rel || k.starts_with(&inside))
+            .cloned()
+            .collect();
+        for k in gone {
+            self.text.remove(&k);
+            if let Some((_, v)) = &mut self.vectors {
+                v.remove(&k);
+                self.vectors_dirty = true;
+            }
+            self.state.files.remove(&k);
+        }
+    }
+
+    /// Makes changes searchable and writes what is known to disk.
+    pub fn commit(&mut self) -> Result<(), String> {
+        self.text.commit()?;
+        write_atomic(
+            &self.dir.join(STATE_FILE),
+            &serde_json::to_vec(&self.state).map_err(|e| e.to_string())?,
+        )?;
+        if self.vectors_dirty {
+            if let Some((key, v)) = &self.vectors {
+                v.save(&self.vectors_path(key))?;
+            }
+            self.vectors_dirty = false;
+        }
+        Ok(())
+    }
+
+    fn vectors_dir(&self) -> PathBuf {
+        self.dir.join("vectors")
+    }
+
+    fn vectors_path(&self, key: &str) -> PathBuf {
+        self.vectors_dir().join(vectors::file_name(key))
+    }
+
+    /// Uses `model`'s vectors (None: meaning search off). Vectors of any other model
+    /// or settings are deleted: changing the model makes the index again.
+    pub fn set_model(&mut self, model: Option<&EmbedModel>) -> Result<(), String> {
+        let key = model.map(EmbedModel::index_key);
+        if self.vectors.as_ref().map(|(k, _)| k) == key.as_ref() && key.is_some() {
+            return Ok(());
+        }
+        self.vectors = None;
+        self.vectors_dirty = false;
+        self.embed_failed.clear();
+        let keep = key.as_ref().map(|k| vectors::file_name(k));
+        if let Ok(entries) = fs::read_dir(self.vectors_dir()) {
+            for e in entries.flatten() {
+                if Some(e.file_name().to_string_lossy().into_owned()) != keep {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+        }
+        let (Some(key), Some(model)) = (key, model) else {
+            return Ok(());
+        };
+        let dim = model.dim as usize;
+        let mut v = match VectorFile::load(&self.vectors_path(&key), &key, dim) {
+            Ok(v) => v,
+            Err(LoadError::Missing | LoadError::OtherModel | LoadError::Damaged(_)) => {
+                VectorFile::new(&key, dim)?
+            }
+        };
+        // Files changed while another model was in use are embedded again.
+        let current: BTreeSet<&String> = self.state.files.keys().collect();
+        v.retain_paths(|p| current.contains(&p.to_string()));
+        self.vectors = Some((key, v));
+        Ok(())
+    }
+
+    /// Files with text but no vectors yet.
+    pub fn pending_embeddings(&self) -> Vec<String> {
+        let Some((_, v)) = &self.vectors else {
+            return Vec::new();
+        };
+        let done = v.paths();
+        self.state
+            .files
+            .iter()
+            .filter(|(k, f)| {
+                matches!(f.text, Text::Read(n) if n > 0)
+                    && !done.contains(k.as_str())
+                    && !self.embed_failed.contains(*k)
+            })
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    pub fn vectors_full(&self) -> bool {
+        self.vectors
+            .as_ref()
+            .is_some_and(|(_, v)| v.len() >= vectors::MAX_VECTORS)
+    }
+
+    pub fn vector_count(&self) -> usize {
+        self.vectors.as_ref().map_or(0, |(_, v)| v.len())
+    }
+
+    /// Embeds one file's text with `embed` (one vector per input). The text is read
+    /// again rather than kept. Call [`Self::commit`] after a batch.
+    pub fn embed_file(
+        &mut self,
+        rel: &str,
+        model: &EmbedModel,
+        embed: &mut Embed<'_>,
+    ) -> Result<usize, String> {
+        if self.vectors.is_none() {
+            return Ok(0);
+        }
+        let text = match extract::extract(&self.full(rel)) {
+            Some(Ok(t)) => t,
+            _ => {
+                self.embed_failed.insert(rel.to_string());
+                return Ok(0);
+            }
+        };
+        let pieces: Vec<String> = chunks(&text)
+            .iter()
+            .map(|c| model.document_text(c))
+            .collect();
+        let mut out = Vec::with_capacity(pieces.len());
+        for batch in pieces.chunks(EMBED_BATCH) {
+            match embed(batch) {
+                Ok(v) if v.len() == batch.len() => out.extend(v),
+                Ok(v) => {
+                    self.embed_failed.insert(rel.to_string());
+                    return Err(format!("{} vectors for {} pieces", v.len(), batch.len()));
+                }
+                Err(e) => {
+                    self.embed_failed.insert(rel.to_string());
+                    return Err(e);
+                }
+            }
+        }
+        let Some((_, v)) = &mut self.vectors else {
+            return Ok(0);
+        };
+        let kept = v.replace(rel, out);
+        if kept == 0 {
+            self.embed_failed.insert(rel.to_string());
+        }
+        self.vectors_dirty = true;
+        Ok(kept)
+    }
+
+    fn passes(&self, rel: &str, intent: &SearchIntent) -> bool {
+        let Some(f) = self.state.files.get(rel) else {
+            return false;
+        };
+        if !intent.extensions.is_empty() {
+            let ext = rel.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+            if !ext.is_some_and(|e| intent.extensions.contains(&e)) {
+                return false;
+            }
+        }
+        if let Some(r) = &intent.size {
+            if !r.contains(f.size) {
+                return false;
+            }
+        }
+        if let Some(r) = &intent.modified {
+            if !local_date(f.modified()).is_some_and(|d| r.contains(d)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Files matching `intent`, best first, at most `limit`. `query_vector` is the
+    /// question's vector from the picked model, for meaning search. Word and meaning
+    /// results are fused with RRF (k = 60); an asked-for order then sorts them.
+    pub fn search(
+        &self,
+        intent: &SearchIntent,
+        query_vector: Option<&[f32]>,
+        limit: usize,
+    ) -> Result<Vec<Hit>, String> {
+        let tq = TextQuery {
+            terms: intent.keywords.clone(),
+            phrases: intent.phrases.clone(),
+            exclude: intent.exclude.clone(),
+        };
+        let by_words: Vec<String> = if tq.is_empty() {
+            Vec::new()
+        } else {
+            self.text
+                .search(&tq, CANDIDATES * 4)?
+                .into_iter()
+                .map(|(p, _)| p)
+                .filter(|p| self.passes(p, intent))
+                .take(CANDIDATES)
+                .collect()
+        };
+        let by_meaning: Vec<String> = match (&self.vectors, query_vector) {
+            (Some((_, v)), Some(q)) => {
+                let excluded = self.excluded(intent)?;
+                v.search(q, CANDIDATES * 4)
+                    .into_iter()
+                    .map(|(p, _)| p)
+                    .filter(|p| self.passes(p, intent) && !excluded.contains(p))
+                    .take(CANDIDATES)
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        let mut order: Vec<String> = if by_words.is_empty() && by_meaning.is_empty() {
+            if intent.has_text() || query_vector.is_some() || !intent.has_filters() {
+                Vec::new()
+            } else {
+                // Only filters ("지난주 PDF"): every file that passes.
+                self.state
+                    .files
+                    .keys()
+                    .filter(|k| self.passes(k, intent))
+                    .cloned()
+                    .collect()
+            }
+        } else {
+            fuse::rrf(&[by_words.clone(), by_meaning.clone()])
+                .into_iter()
+                .map(|(p, _)| p)
+                .collect()
+        };
+        if let Some(sort) = intent.sort {
+            let key = |p: &String| {
+                self.state
+                    .files
+                    .get(p)
+                    .map(|f| (f.mtime, f.size))
+                    .unwrap_or_default()
+            };
+            match sort {
+                SortKey::Newest => order.sort_by_key(|p| std::cmp::Reverse(key(p).0)),
+                SortKey::Oldest => order.sort_by_key(|p| key(p).0),
+                SortKey::Largest => order.sort_by_key(|p| std::cmp::Reverse(key(p).1)),
+            }
+        } else if by_words.is_empty() && by_meaning.is_empty() {
+            let key = |p: &String| self.state.files.get(p).map(|f| f.mtime).unwrap_or_default();
+            order.sort_by_key(|p| std::cmp::Reverse(key(p)));
+        }
+        let words: BTreeSet<&String> = by_words.iter().collect();
+        let meaning: BTreeSet<&String> = by_meaning.iter().collect();
+        Ok(order
+            .iter()
+            .take(limit)
+            .map(|p| Hit {
+                path: self.full(p),
+                by_words: words.contains(p),
+                by_meaning: meaning.contains(p),
+            })
+            .collect())
+    }
+
+    /// Files containing a word the question excludes ("…빼고").
+    fn excluded(&self, intent: &SearchIntent) -> Result<BTreeSet<String>, String> {
+        if intent.exclude.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let q = TextQuery {
+            terms: intent.exclude.clone(),
+            ..TextQuery::default()
+        };
+        Ok(self
+            .text
+            .search(&q, MAX_FILES)?
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect())
+    }
+}
+
+/// Writes `bytes` to `path` safely: temporary file, flush to disk, rename over.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let dir = path.parent().ok_or("no folder")?;
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".state-")
+        .tempfile_in(dir)
+        .map_err(|e| e.to_string())?;
+    tmp.write_all(bytes).map_err(|e| e.to_string())?;
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    tmp.persist(path).map_err(|e| e.error.to_string())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::search::query::{parse, DateRange};
+    use jiff::civil::Date;
+
+    fn today() -> Date {
+        Date::new(2026, 11, 1).unwrap()
+    }
+
+    struct T {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+        dir: PathBuf,
+    }
+
+    fn setup(files: &[(&str, &str)]) -> T {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("folder");
+        for (rel, body) in files {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        }
+        let dir = folder_dir(&tmp.path().join("search"), &root);
+        T {
+            root,
+            dir,
+            _tmp: tmp,
+        }
+    }
+
+    fn index_all(ix: &mut FolderIndex) -> Changes {
+        let c = ix.scan();
+        for r in c.changed.iter().chain(&c.removed) {
+            ix.update(r).unwrap();
+        }
+        ix.commit().unwrap();
+        c
+    }
+
+    fn names(hits: &[Hit]) -> Vec<String> {
+        hits.iter()
+            .map(|h| h.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn find(ix: &FolderIndex, q: &str) -> Vec<String> {
+        names(&ix.search(&parse(q, today()), None, 50).unwrap())
+    }
+
+    #[test]
+    fn files_are_found_by_name_and_text_and_changes_are_seen() {
+        let t = setup(&[
+            ("견적서.txt", "3분기 견적 금액"),
+            ("docs/회의록.md", "다음 주 출장 일정 논의"),
+            ("photo.jpg", "binary"),
+            (".git/config", "견적"),
+            ("node_modules/x/견적.txt", "견적"),
+        ]);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        let c = index_all(&mut ix);
+        assert_eq!(c.changed, ["docs/회의록.md", "photo.jpg", "견적서.txt"]);
+        assert_eq!(ix.file_count(), 3, "hidden and node_modules are skipped");
+        assert_eq!(find(&ix, "견적"), ["견적서.txt"]);
+        assert_eq!(find(&ix, "출장 일정"), ["회의록.md"]);
+        assert_eq!(find(&ix, "photo"), ["photo.jpg"]);
+        assert_eq!(ix.entry("photo.jpg").unwrap().text, Text::None);
+        assert_eq!(ix.entry("견적서.txt").unwrap().text, Text::Read(9));
+
+        // Opening again: nothing to do.
+        drop(ix);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        assert_eq!(ix.scan(), Changes::default());
+        assert_eq!(find(&ix, "견적"), ["견적서.txt"]);
+
+        // A change in size, a removal and a removed folder.
+        fs::write(t.root.join("견적서.txt"), "계약 해지 통보").unwrap();
+        fs::remove_dir_all(t.root.join("docs")).unwrap();
+        let c = index_all(&mut ix);
+        assert_eq!(c.changed, ["견적서.txt"]);
+        assert_eq!(c.removed, ["docs/회의록.md"]);
+        assert!(find(&ix, "출장").is_empty());
+        assert_eq!(find(&ix, "해지"), ["견적서.txt"]);
+        assert!(find(&ix, "금액").is_empty());
+        // The watcher reports a folder gone: its files are forgotten.
+        fs::create_dir_all(t.root.join("a/b")).unwrap();
+        fs::write(t.root.join("a/b/c.txt"), "깊은 파일").unwrap();
+        index_all(&mut ix);
+        fs::remove_dir_all(t.root.join("a")).unwrap();
+        ix.update("a").unwrap();
+        ix.commit().unwrap();
+        assert!(ix.entry("a/b/c.txt").is_none());
+    }
+
+    #[test]
+    fn filters_alone_list_matching_files_newest_first() {
+        let t = setup(&[("a.pdf", "x"), ("b.txt", "y"), ("c.txt", "zz")]);
+        let set = |name: &str, day: u64| {
+            let f = fs::File::options()
+                .write(true)
+                .open(t.root.join(name))
+                .unwrap();
+            f.set_modified(UNIX_EPOCH + Duration::from_secs(day * 86_400 + 43_200))
+                .unwrap();
+        };
+        // 2026-10-30 is day 20_756 since 1970 (noon, so any time zone keeps the date).
+        set("a.pdf", 20_756);
+        set("b.txt", 20_755);
+        set("c.txt", 20_100);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        let mut intent = SearchIntent {
+            extensions: vec!["txt".into()],
+            ..SearchIntent::default()
+        };
+        assert_eq!(
+            names(&ix.search(&intent, None, 10).unwrap()),
+            ["b.txt", "c.txt"]
+        );
+        intent.modified = Some(DateRange {
+            start: Some(Date::new(2026, 10, 1).unwrap()),
+            end: None,
+        });
+        assert_eq!(names(&ix.search(&intent, None, 10).unwrap()), ["b.txt"]);
+        intent.extensions.clear();
+        assert_eq!(
+            names(&ix.search(&intent, None, 10).unwrap()),
+            ["a.pdf", "b.txt"]
+        );
+        let largest = SearchIntent {
+            sort: Some(SortKey::Largest),
+            extensions: vec!["txt".into()],
+            ..SearchIntent::default()
+        };
+        assert_eq!(
+            names(&ix.search(&largest, None, 10).unwrap()),
+            ["c.txt", "b.txt"]
+        );
+        // No text and no filters: nothing, rather than the whole folder.
+        assert!(ix
+            .search(&SearchIntent::default(), None, 10)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn text_past_the_folder_budget_is_found_by_name_only() {
+        let t = setup(&[("a.txt", "사과")]);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        // Pretend the folder already used the whole budget.
+        ix.state.files.get_mut("a.txt").unwrap().text_bytes = TEXT_BUDGET - 3;
+        fs::write(t.root.join("b.txt"), "바나나").unwrap();
+        ix.update("b.txt").unwrap();
+        ix.commit().unwrap();
+        assert!(matches!(ix.entry("b.txt").unwrap().text, Text::Skipped(_)));
+        assert!(find(&ix, "바나나").is_empty());
+        // Replacing a file's own text does not count it twice.
+        fs::write(t.root.join("a.txt"), "포도").unwrap();
+        ix.update("a.txt").unwrap();
+        ix.commit().unwrap();
+        assert_eq!(ix.entry("a.txt").unwrap().text, Text::Read(2));
+    }
+
+    #[test]
+    fn a_dictionary_change_reads_everything_again() {
+        let t = setup(&[("a.txt", "사과")]);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        drop(ix);
+        let mut state: State =
+            serde_json::from_slice(&fs::read(t.dir.join(STATE_FILE)).unwrap()).unwrap();
+        state.morph = true;
+        fs::write(t.dir.join(STATE_FILE), serde_json::to_vec(&state).unwrap()).unwrap();
+        let ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        assert_eq!(ix.file_count(), 0);
+        assert_eq!(ix.scan().changed, ["a.txt"]);
+        // A damaged state file also starts over.
+        fs::write(t.dir.join(STATE_FILE), b"{oops").unwrap();
+        drop(ix);
+        let ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        assert_eq!(ix.scan().changed, ["a.txt"]);
+    }
+
+    /// A stand-in model: counts of letters by code point mod 16.
+    fn fake(input: &[String]) -> Result<Vec<Vec<f32>>, String> {
+        Ok(input
+            .iter()
+            .map(|s| {
+                let mut v = vec![0.0f32; 16];
+                for c in s.chars().filter(|c| c.is_alphanumeric()) {
+                    v[c as usize % 16] += 1.0;
+                }
+                v
+            })
+            .collect())
+    }
+
+    fn model(dim: u32) -> EmbedModel {
+        EmbedModel {
+            id: "fake".into(),
+            file: Some(std::env::temp_dir().join("fake.gguf")),
+            dim,
+            ..EmbedModel::default()
+        }
+    }
+
+    fn embed_all(ix: &mut FolderIndex, m: &EmbedModel) {
+        for r in ix.pending_embeddings() {
+            ix.embed_file(&r, m, &mut fake).unwrap();
+        }
+        ix.commit().unwrap();
+    }
+
+    #[test]
+    fn meaning_search_uses_the_picked_models_vectors() {
+        let t = setup(&[
+            ("a.txt", "aaaa aaaa"),
+            ("b.txt", "bbbb bbbb"),
+            ("e.txt", ""),
+        ]);
+        let m = model(16);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        assert!(
+            ix.pending_embeddings().is_empty(),
+            "no model, nothing to embed"
+        );
+        ix.set_model(Some(&m)).unwrap();
+        assert_eq!(
+            ix.pending_embeddings(),
+            ["a.txt", "b.txt"],
+            "empty files have no vectors"
+        );
+        embed_all(&mut ix, &m);
+        assert!(ix.pending_embeddings().is_empty());
+        let q = fake(&["bbb".into()]).unwrap().remove(0);
+        let hits = ix.search(&SearchIntent::default(), Some(&q), 1).unwrap();
+        assert_eq!(names(&hits), ["b.txt"]);
+        assert!(hits[0].by_meaning && !hits[0].by_words);
+        // A word the question excludes drops meaning hits too.
+        let no_b = SearchIntent {
+            exclude: vec!["bbbb".into()],
+            ..SearchIntent::default()
+        };
+        assert_eq!(names(&ix.search(&no_b, Some(&q), 5).unwrap()), ["a.txt"]);
+        // Both lists: fused, and marked.
+        let both = parse("aaaa", today());
+        let hits = ix.search(&both, Some(&q), 5).unwrap();
+        assert_eq!(names(&hits)[0], "a.txt");
+        assert!(hits[0].by_words);
+
+        // Vectors outlive the session.
+        drop(ix);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        ix.set_model(Some(&m)).unwrap();
+        assert!(ix.pending_embeddings().is_empty());
+        assert_eq!(ix.vector_count(), 2);
+        // A changed file is embedded again.
+        fs::write(t.root.join("a.txt"), "cccc").unwrap();
+        index_all(&mut ix);
+        assert_eq!(ix.pending_embeddings(), ["a.txt"]);
+        embed_all(&mut ix, &m);
+
+        // Another model (here: other settings) starts over and deletes the old file.
+        let other = model(8);
+        ix.set_model(Some(&other)).unwrap();
+        assert_eq!(ix.pending_embeddings().len(), 2);
+        let files = fs::read_dir(t.dir.join("vectors")).unwrap().count();
+        assert_eq!(files, 0);
+        // Meaning search off: no vectors kept.
+        ix.set_model(Some(&m)).unwrap();
+        embed_all(&mut ix, &m);
+        ix.set_model(None).unwrap();
+        assert!(ix.pending_embeddings().is_empty());
+        assert_eq!(fs::read_dir(t.dir.join("vectors")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_file_the_model_fails_on_is_not_retried_until_it_changes() {
+        let t = setup(&[("a.txt", "aaaa")]);
+        let m = model(16);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        ix.set_model(Some(&m)).unwrap();
+        let mut broken = |_: &[String]| -> Result<Vec<Vec<f32>>, String> { Err("down".into()) };
+        assert!(ix.embed_file("a.txt", &m, &mut broken).is_err());
+        assert!(ix.pending_embeddings().is_empty());
+        let mut short = |_: &[String]| -> Result<Vec<Vec<f32>>, String> { Ok(vec![]) };
+        fs::write(t.root.join("a.txt"), "bbbb").unwrap();
+        index_all(&mut ix);
+        assert_eq!(ix.pending_embeddings(), ["a.txt"]);
+        assert!(ix.embed_file("a.txt", &m, &mut short).is_err());
+        assert!(ix.pending_embeddings().is_empty());
+        // A vector of the wrong length is dropped; the file is not retried either.
+        let mut wrong =
+            |i: &[String]| -> Result<Vec<Vec<f32>>, String> { Ok(vec![vec![1.0; 3]; i.len()]) };
+        fs::write(t.root.join("a.txt"), "cccc").unwrap();
+        index_all(&mut ix);
+        assert_eq!(ix.embed_file("a.txt", &m, &mut wrong), Ok(0));
+        assert!(ix.pending_embeddings().is_empty());
+    }
+
+    #[test]
+    fn damaged_vectors_are_made_again() {
+        let t = setup(&[("a.txt", "aaaa")]);
+        let m = model(16);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        ix.set_model(Some(&m)).unwrap();
+        embed_all(&mut ix, &m);
+        drop(ix);
+        let vf = t
+            .dir
+            .join("vectors")
+            .join(vectors::file_name(&m.index_key()));
+        let mut bytes = fs::read(&vf).unwrap();
+        let n = bytes.len();
+        bytes[n - 40] ^= 1;
+        fs::write(&vf, bytes).unwrap();
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        ix.set_model(Some(&m)).unwrap();
+        assert_eq!(ix.pending_embeddings(), ["a.txt"]);
+    }
+
+    #[test]
+    fn paths_outside_the_folder_and_the_index_itself_are_ignored() {
+        let t = setup(&[("a.txt", "x")]);
+        // The index stored inside the folder it indexes.
+        let inner = t.root.join("search-data");
+        let ix = FolderIndex::open(&t.root, &inner, None).unwrap();
+        assert_eq!(ix.rel(Path::new("/elsewhere/a.txt")), None);
+        assert_eq!(ix.rel(&t.root), None);
+        assert!(ix.skipped("search-data/files.json"));
+        assert!(ix.skipped("a/.hidden/b.txt"));
+        assert!(!ix.skipped("a.txt"));
+        assert_eq!(ix.scan().changed, ["a.txt"]);
+        assert_ne!(
+            folder_dir(Path::new("/s"), Path::new("/a")),
+            folder_dir(Path::new("/s"), Path::new("/b"))
+        );
+    }
+}
