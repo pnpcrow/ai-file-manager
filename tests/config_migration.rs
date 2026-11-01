@@ -565,6 +565,77 @@ fn leftover_key_of_a_rule_template_config_is_parked_in_the_key_store() {
     assert!(fs::read_to_string(&path).unwrap().contains(KEY));
 }
 
+/// A config with a parked key, and a connection the user just agreed should use it.
+fn adopted(store: &Arc<MemoryKeyStore>) -> (TempDir, PathBuf, AppConfig, String) {
+    let dir = tempdir().unwrap();
+    let path = write_v0(&dir, "BuiltInSmartSynthesizer", "", "m", KEY);
+    let mut cfg = load(&path, store);
+    let id = cfg.ai.add_connection(ConnectionPreset::Custom);
+    cfg.ai.routes.script = FeatureRoute::External(id.clone());
+    assert!(cfg.adopt_parked_key(&id));
+    (dir, path, cfg, id)
+}
+
+#[test]
+fn adopted_parked_key_is_deleted_only_after_key_and_config_are_saved() {
+    // Accepted, then the app stops before any save: the parked key is still there,
+    // and the next run still offers it.
+    let store = Arc::new(MemoryKeyStore::new());
+    let (_dir, path, cfg, _) = adopted(&store);
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID).as_deref(), Some(KEY));
+    drop(cfg);
+    let mut next = load(&path, &store);
+    assert!(next.ai.has_parked_key(), "parked key lost before any save");
+    let id = next.ai.add_connection(ConnectionPreset::Custom);
+    assert_eq!(next.ai.parked_key_offer.as_deref(), Some(id.as_str()));
+
+    // The key store fails while the new connection's key is stored: the key is used
+    // for this run only and the parked entry stays.
+    let store = Arc::new(MemoryKeyStore::new());
+    let (_dir, path, mut cfg, id) = adopted(&store);
+    store.set_failing(true);
+    cfg.save_with_key_store(&path).unwrap();
+    assert!(matches!(cfg.ai.key_status(&id), KeyStatus::SessionOnly(_)));
+    store.set_failing(false);
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID).as_deref(), Some(KEY));
+    assert!(fs::read_to_string(&path)
+        .unwrap()
+        .contains("legacy_key_parked"));
+
+    // config.json cannot be written: the parked entry stays.
+    let store = Arc::new(MemoryKeyStore::new());
+    let (dir, _path, mut cfg, id) = adopted(&store);
+    let blocker = dir.path().join("not-a-dir");
+    fs::write(&blocker, b"x").unwrap();
+    assert!(cfg
+        .save_with_key_store(&blocker.join("config.json"))
+        .is_err());
+    assert_eq!(store.peek(&id).as_deref(), Some(KEY));
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID).as_deref(), Some(KEY));
+
+    // Both saved: now it goes, and the file no longer mentions it.
+    let store = Arc::new(MemoryKeyStore::new());
+    let (_dir, path, mut cfg, id) = adopted(&store);
+    cfg.save_with_key_store(&path).unwrap();
+    assert_eq!(store.peek(&id).as_deref(), Some(KEY));
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID), None);
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("legacy_key_parked") && !text.contains("parked_key_adopted_by"));
+}
+
+#[test]
+fn a_different_key_typed_after_adopting_keeps_the_parked_key() {
+    let store = Arc::new(MemoryKeyStore::new());
+    let (_dir, path, mut cfg, id) = adopted(&store);
+    *cfg.ai.key_mut(&id) = "sk-other-0123456789".into();
+    cfg.save_with_key_store(&path).unwrap();
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID).as_deref(), Some(KEY));
+    assert!(
+        cfg.ai.has_parked_key(),
+        "parked key should be offered again"
+    );
+}
+
 #[test]
 fn typing_a_new_key_settles_the_pending_plaintext_question() {
     let dir = tempdir().unwrap();

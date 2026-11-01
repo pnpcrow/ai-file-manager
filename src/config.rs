@@ -1649,6 +1649,11 @@ pub struct AiConfig {
     /// there ([`Self::legacy_key_owner`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub legacy_key_origin: Option<String>,
+    /// The connection the user gave the parked key to ([`AppConfig::adopt_parked_key`]).
+    /// The parked entry is deleted only after that connection's key is in the key store
+    /// and config.json is saved, so a crash or a failed save before then loses nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parked_key_adopted_by: Option<String>,
     /// API keys by connection id, from the key store or the environment. Never written
     /// to config.json. A key parked under [`LEGACY_CONNECTION_ID`] may have no connection.
     #[serde(skip)]
@@ -1709,6 +1714,7 @@ struct AiConfigWire {
     routes: AiRoutes,
     legacy_key_parked: bool,
     legacy_key_origin: Option<String>,
+    parked_key_adopted_by: Option<String>,
 }
 
 impl Default for AiConfigWire {
@@ -1735,6 +1741,7 @@ impl Default for AiConfigWire {
             routes: AiRoutes::default(),
             legacy_key_parked: false,
             legacy_key_origin: None,
+            parked_key_adopted_by: None,
         }
     }
 }
@@ -1770,6 +1777,7 @@ impl From<AiConfigWire> for AiConfig {
             routes: w.routes,
             legacy_key_parked: w.legacy_key_parked,
             legacy_key_origin: w.legacy_key_origin,
+            parked_key_adopted_by: w.parked_key_adopted_by,
             keys: BTreeMap::new(),
             parked_key_offer: None,
             parked_key_declined: false,
@@ -1798,6 +1806,7 @@ impl Default for AiConfig {
             legacy_key_in_file: None,
             legacy_key_parked: false,
             legacy_key_origin: None,
+            parked_key_adopted_by: None,
             keys: BTreeMap::new(),
             parked_key_offer: None,
             parked_key_declined: false,
@@ -2002,9 +2011,10 @@ impl AiConfig {
     }
 
     /// Whether a key from the old settings is parked under [`LEGACY_CONNECTION_ID`]
-    /// with no connection using it.
+    /// with no connection using it (or about to: [`Self::parked_key_adopted_by`]).
     pub fn has_parked_key(&self) -> bool {
         self.legacy_key_parked
+            && self.parked_key_adopted_by.is_none()
             && !self.key(LEGACY_CONNECTION_ID).is_empty()
             && self.connection(LEGACY_CONNECTION_ID).is_none()
     }
@@ -2561,9 +2571,10 @@ impl AppConfig {
     }
 
     /// The user agreed to use the key parked under [`LEGACY_CONNECTION_ID`] for
-    /// connection `id` ([`AiConfig::parked_key_offer`]). The key is given to `id` (and
-    /// stored on the next save); the parked entry is deleted, or put on the
-    /// pending-delete list if that fails. Returns `false` if there was nothing to adopt.
+    /// connection `id` ([`AiConfig::parked_key_offer`]). The key is given to `id` and
+    /// stored on the next save. The parked entry stays until that save has stored the
+    /// key and written config.json ([`Self::finish_parked_key_adoption`]). Returns
+    /// `false` if there was nothing to adopt.
     pub fn adopt_parked_key(&mut self, id: &str) -> bool {
         self.ai.parked_key_offer = None;
         if !self.ai.has_parked_key() || self.ai.connection(id).is_none() {
@@ -2571,11 +2582,38 @@ impl AppConfig {
         }
         let key = self.ai.key(LEGACY_CONNECTION_ID);
         *self.ai.key_mut(id) = key;
-        self.ai.keys.remove(LEGACY_CONNECTION_ID);
-        self.ai.legacy_key_parked = false;
+        self.ai.parked_key_adopted_by = Some(id.to_string());
+        true
+    }
+
+    /// Deletes the parked entry once the connection that adopted it has the same key
+    /// in the key store. Call it only after config.json was written with that state.
+    /// If the connection is gone or now has another key, the key stays parked. If the
+    /// delete fails, the id goes on the pending-delete list. Returns whether config.json
+    /// should be written again.
+    fn finish_parked_key_adoption(&mut self) -> bool {
+        let Some(id) = self.ai.parked_key_adopted_by.clone() else {
+            return false;
+        };
+        let parked = self.ai.key(LEGACY_CONNECTION_ID);
+        let Some(c) = self.ai.connection(&id) else {
+            self.ai.parked_key_adopted_by = None;
+            return true;
+        };
+        if parked.is_empty() || self.ai.key(&id) != parked {
+            self.ai.parked_key_adopted_by = None;
+            return true;
+        }
+        if !c.has_api_key || *self.ai.key_status(&id) != KeyStatus::Stored {
+            // Not stored yet (the key store failed): keep the parked entry.
+            return false;
+        }
         if self.key_store.delete(LEGACY_CONNECTION_ID).is_err() {
             self.update_pending_deletes(&[LEGACY_CONNECTION_ID.to_string()], &[]);
         }
+        self.ai.keys.remove(LEGACY_CONNECTION_ID);
+        self.ai.legacy_key_parked = false;
+        self.ai.parked_key_adopted_by = None;
         true
     }
 
@@ -2943,10 +2981,15 @@ impl AppConfig {
     }
 
     /// Stores a changed API key in the key store, then writes the config (without the
-    /// key) to `path`.
+    /// key) to `path`. A parked key the user adopted is deleted only after both worked
+    /// ([`Self::finish_parked_key_adoption`]).
     pub fn save_with_key_store(&mut self, path: &Path) -> Result<(), String> {
         self.store_api_keys();
-        self.save_to(path)
+        self.save_to(path)?;
+        if self.finish_parked_key_adoption() {
+            self.save_to(path)?;
+        }
+        Ok(())
     }
 
     /// Writes the config to `path`. API keys are not written (except a plaintext key
