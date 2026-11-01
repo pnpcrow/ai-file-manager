@@ -737,6 +737,10 @@ fn consent_intro(feature: Feature, is_ko: bool) -> &'static str {
         (Feature::Vision, false) => "Downloads a local model that understands images. It runs only on this computer.",
         (Feature::Script, true) => "작업 스크립트를 쓰는 로컬 모델을 받습니다. 받은 모델은 이 컴퓨터 안에서만 실행됩니다.",
         (Feature::Script, false) => "Downloads a local model that writes task scripts. It runs only on this computer.",
+        (Feature::EmbedQwen3, true) | (Feature::EmbedLfm, true) => "폴더 안 문서를 뜻으로 찾게 해 주는 로컬 임베딩 모델을 받습니다. 받은 모델은 이 컴퓨터 안에서만 실행되고, 문서 내용은 밖으로 나가지 않습니다.",
+        (Feature::EmbedQwen3, false) | (Feature::EmbedLfm, false) => "Downloads a local embedding model that finds documents in the folder by meaning. It runs only on this computer; document text never leaves it.",
+        (Feature::QueryExtract, true) => "검색 질문에서 날짜·종류 같은 조건을 읽어 내는 작은 로컬 모델을 받습니다. 없어도 규칙으로 검색합니다.",
+        (Feature::QueryExtract, false) => "Downloads a small local model that reads conditions such as dates and kinds from search questions. Without it, rules read them.",
     }
 }
 
@@ -1494,6 +1498,17 @@ impl ModelInstallerHub {
                                 sup.endpoint(role)
                                     .map_err(|e| e.message(is_ko))
                                     .and_then(|ep| {
+                                        if role == Role::Embed {
+                                            // An embedding server has no chat: show the
+                                            // length of one vector instead.
+                                            return ep
+                                                .embeddings(&["OK".to_string()])
+                                                .map_err(|e| e.to_string())
+                                                .map(|v| {
+                                                    let n = v.first().map_or(0, Vec::len);
+                                                    format!("[{n}]")
+                                                });
+                                        }
                                         ep.chat(&ChatRequest {
                                             system: String::new(),
                                             user: "Reply with OK.".into(),
@@ -1703,7 +1718,7 @@ impl ModelInstallerHub {
         // License.
         ui_kit::card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.strong("LFM Open License v1.0");
+                ui.strong(manifest::license_of(plan.feature, is_ko).0);
                 if let Some(license) = self
                     .manifest
                     .feature(plan.feature)
@@ -1724,7 +1739,7 @@ impl ModelInstallerHub {
                     });
                 }
             });
-            ui_kit::hint(ui, manifest::license_summary(is_ko));
+            ui_kit::hint(ui, manifest::license_of(plan.feature, is_ko).1);
         });
         if let Some(b) = plan.blocked {
             ui.add_space(6.0);

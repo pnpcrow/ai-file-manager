@@ -18,14 +18,23 @@ pub enum Feature {
     Vision,
     /// Script generation with LFM3.
     Script,
+    /// Meaning search with Qwen3-Embedding-0.6B (Apache-2.0).
+    EmbedQwen3,
+    /// Meaning search with LFM2.5-Embedding-350M.
+    EmbedLfm,
+    /// Reading search questions into filters with LFM2-350M-Extract.
+    QueryExtract,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 4] = [
+    pub const ALL: [Feature; 7] = [
         Feature::Classify,
         Feature::ClassifyImages,
         Feature::Vision,
         Feature::Script,
+        Feature::EmbedQwen3,
+        Feature::EmbedLfm,
+        Feature::QueryExtract,
     ];
 
     /// Stable id used in `installed.json`.
@@ -35,6 +44,9 @@ impl Feature {
             Feature::ClassifyImages => "classify-images",
             Feature::Vision => "vision",
             Feature::Script => "script",
+            Feature::EmbedQwen3 => "embed-qwen3",
+            Feature::EmbedLfm => "embed-lfm",
+            Feature::QueryExtract => "query-extract",
         }
     }
 
@@ -52,7 +64,19 @@ impl Feature {
             (Feature::Vision, false) => "Image understanding",
             (Feature::Script, true) => "스크립트 생성",
             (Feature::Script, false) => "Script generation",
+            (Feature::EmbedQwen3, true) => "의미 검색 (Qwen3-Embedding 0.6B)",
+            (Feature::EmbedQwen3, false) => "Meaning search (Qwen3-Embedding 0.6B)",
+            (Feature::EmbedLfm, true) => "의미 검색 (LFM2.5-Embedding 350M)",
+            (Feature::EmbedLfm, false) => "Meaning search (LFM2.5-Embedding 350M)",
+            (Feature::QueryExtract, true) => "검색 질문 이해 (LFM2-350M-Extract)",
+            (Feature::QueryExtract, false) => "Search question reading (LFM2-350M-Extract)",
         }
+    }
+
+    /// Whether the model is under the LFM Open License (commercial use limited);
+    /// otherwise Apache-2.0.
+    pub fn is_lfm_licensed(self) -> bool {
+        !matches!(self, Feature::EmbedQwen3)
     }
 }
 
@@ -233,6 +257,16 @@ const VL_REPO: &str = "LiquidAI/LFM3-VL-2B-GGUF";
 const VL_REV: &str = "7c3b4a43c9023e80bf234fec5e826a3365c8dda8";
 const D1_REPO: &str = "LiquidAI/d1-2B-GGUF";
 const D1_REV: &str = "63be75e6586882defeb706ed4bda812d90256a6d";
+const QWEN_EMBED_REPO: &str = "Qwen/Qwen3-Embedding-0.6B-GGUF";
+const QWEN_EMBED_REV: &str = "370f27d7550e0def9b39c1f16d3fbaa13aa67728";
+const LFM_EMBED_REPO: &str = "LiquidAI/LFM2.5-Embedding-350M-GGUF";
+const LFM_EMBED_REV: &str = "a80de9c5b941d429104f0038292a0ef5a860e486";
+const EXTRACT_REPO: &str = "LiquidAI/LFM2-350M-Extract-GGUF";
+const EXTRACT_REV: &str = "b8f758b9ff37b0cad9bedfc5223cb71e31aebe9c";
+/// SHA-256 and git blob id of the LFM Open License v1.0 text shared by the d1, LFM3,
+/// LFM2.5-Embedding and LFM2-Extract repositories.
+const LFM_LICENSE_SHA256: &str = "4d28ca14dedc0b3d0fcc2b3339f0e79931faa33874f3d24f522183a8fc70068c";
+const LFM_LICENSE_OID: &str = "25e731c697c4fe4c52ee654cedf7106a827748d2";
 
 /// `https://huggingface.co/<repo>/resolve/<revision>/<file>`.
 pub fn hf_url(repo: &str, revision: &str, file: &str) -> String {
@@ -326,6 +360,40 @@ fn pinned_features() -> Vec<FeatureSpec> {
         "4d28ca14dedc0b3d0fcc2b3339f0e79931faa33874f3d24f522183a8fc70068c",
         "25e731c697c4fe4c52ee654cedf7106a827748d2",
     );
+    // The Qwen repository has no LICENSE file; its model card says Apache-2.0.
+    let qwen_embed = hf_model(
+        QWEN_EMBED_REPO,
+        QWEN_EMBED_REV,
+        "Qwen3-Embedding-0.6B-Q8_0.gguf",
+        639_150_592,
+        "06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439",
+    );
+    let lfm_embed = hf_model(
+        LFM_EMBED_REPO,
+        LFM_EMBED_REV,
+        "LFM2.5-Embedding-350M-Q8_0.gguf",
+        379_216_640,
+        "6ec5f8e8750dbc8a0e40c431fd1b7b07a13688136b2244c5a1364b54d9032599",
+    );
+    let lfm_embed_license = hf_license(
+        LFM_EMBED_REPO,
+        LFM_EMBED_REV,
+        LFM_LICENSE_SHA256,
+        LFM_LICENSE_OID,
+    );
+    let extract = hf_model(
+        EXTRACT_REPO,
+        EXTRACT_REV,
+        "LFM2-350M-Extract-Q8_0.gguf",
+        379_215_488,
+        "5ef1940b784d25378b6c140a2678b453ee517d727307d05df8a761562b79df78",
+    );
+    let extract_license = hf_license(
+        EXTRACT_REPO,
+        EXTRACT_REV,
+        LFM_LICENSE_SHA256,
+        LFM_LICENSE_OID,
+    );
     vec![
         FeatureSpec {
             feature: Feature::Classify,
@@ -343,7 +411,36 @@ fn pinned_features() -> Vec<FeatureSpec> {
             feature: Feature::Script,
             files: vec![lfm3_model, lfm3_license],
         },
+        FeatureSpec {
+            feature: Feature::EmbedQwen3,
+            files: vec![qwen_embed],
+        },
+        FeatureSpec {
+            feature: Feature::EmbedLfm,
+            files: vec![lfm_embed, lfm_embed_license],
+        },
+        FeatureSpec {
+            feature: Feature::QueryExtract,
+            files: vec![extract, extract_license],
+        },
     ]
+}
+
+/// Name and one-paragraph summary of `feature`'s model license.
+pub fn license_of(feature: Feature, is_ko: bool) -> (&'static str, &'static str) {
+    if feature.is_lfm_licensed() {
+        ("LFM Open License v1.0", license_summary(is_ko))
+    } else if is_ko {
+        (
+            "Apache License 2.0",
+            "모델 라이선스: Apache-2.0. 상업 이용을 포함해 자유롭게 쓸 수 있고, 재배포할 때는 라이선스와 고지를 함께 넣어야 합니다.",
+        )
+    } else {
+        (
+            "Apache License 2.0",
+            "Model license: Apache-2.0. Free to use, including commercially; redistribution must include the license and notices.",
+        )
+    }
 }
 
 /// One-paragraph summary of the LFM Open License v1.0 for the consent screen. The full

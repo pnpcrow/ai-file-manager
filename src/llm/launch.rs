@@ -16,10 +16,20 @@ pub enum Role {
     Vision,
     /// LFM3 script generation.
     Script,
+    /// Embedding vectors for meaning search (the model picked in the search settings).
+    Embed,
+    /// LFM2-350M-Extract: search questions read into filters.
+    Extract,
 }
 
 impl Role {
-    pub const ALL: [Role; 3] = [Role::Classify, Role::Vision, Role::Script];
+    pub const ALL: [Role; 5] = [
+        Role::Classify,
+        Role::Vision,
+        Role::Script,
+        Role::Embed,
+        Role::Extract,
+    ];
 
     /// The model name the server answers to (`--alias`), checked in `/v1/models`.
     pub fn alias(self) -> &'static str {
@@ -27,6 +37,8 @@ impl Role {
             Role::Classify => "classify",
             Role::Vision => "vision",
             Role::Script => "script",
+            Role::Embed => "embed",
+            Role::Extract => "extract",
         }
     }
 
@@ -38,6 +50,10 @@ impl Role {
             (Role::Vision, false) => "image understanding",
             (Role::Script, true) => "스크립트 생성",
             (Role::Script, false) => "script generation",
+            (Role::Embed, true) => "의미 검색",
+            (Role::Embed, false) => "meaning search",
+            (Role::Extract, true) => "검색 질문 이해",
+            (Role::Extract, false) => "search question reading",
         }
     }
 
@@ -48,6 +64,8 @@ impl Role {
             Role::Classify => &[Feature::ClassifyImages, Feature::Classify],
             Role::Vision => &[Feature::Vision],
             Role::Script => &[Feature::Script],
+            Role::Embed => &[Feature::EmbedQwen3, Feature::EmbedLfm],
+            Role::Extract => &[Feature::QueryExtract],
         }
     }
 
@@ -57,6 +75,9 @@ impl Role {
             Role::Classify => &["-b", "8192", "-ub", "8192", "-c", "16384"],
             Role::Vision => &["-c", "8192"],
             Role::Script => &["-c", "16384", "--jinja"],
+            // Replaced by [`EmbedChoice::args`] when a model is picked.
+            Role::Embed => &["--embeddings", "-c", "2048", "-b", "2048", "-ub", "2048"],
+            Role::Extract => &["-c", "4096", "--jinja"],
         }
     }
 }
@@ -65,12 +86,15 @@ impl Role {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerLaunch {
     pub role: Role,
-    /// The installed feature whose files are used.
-    pub feature: Feature,
+    /// The installed feature whose files are used; `None` for a model file of the
+    /// user's own (meaning search).
+    pub feature: Option<Feature>,
     pub exe: PathBuf,
     pub model: PathBuf,
     /// The vision projector, when the feature has one.
     pub mmproj: Option<PathBuf>,
+    /// Arguments for this role besides the model files and the common ones.
+    pub extra: Vec<String>,
 }
 
 impl ServerLaunch {
@@ -82,7 +106,7 @@ impl ServerLaunch {
             a.push("--mmproj".into());
             a.push(p.display().to_string());
         }
-        a.extend(self.role.extra_args().iter().map(|s| s.to_string()));
+        a.extend(self.extra.iter().cloned());
         a.extend(
             [
                 "--host",
@@ -130,6 +154,110 @@ pub fn plan_launch(
         return Err(NotReady::NotInstalled);
     };
     launch_for(layout, state, role, feature, set)
+}
+
+/// The meaning-search model to run: a pinned one or a GGUF file of the user's, with
+/// its settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbedChoice {
+    pub source: EmbedSource,
+    /// `-c`: longest text embedded at once, in tokens.
+    pub context: u32,
+    /// `--pooling`, for models that need it (`last` for Qwen3-Embedding).
+    pub pooling: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmbedSource {
+    Feature(Feature),
+    File(PathBuf),
+}
+
+pub const POOLINGS: [&str; 5] = ["none", "mean", "cls", "last", "rank"];
+pub const MIN_CONTEXT: u32 = 256;
+pub const MAX_CONTEXT: u32 = 32_768;
+
+impl EmbedChoice {
+    /// `--embeddings` with the context as the batch too, so one text is embedded in
+    /// one batch. A pooling llama-server does not know is left out.
+    pub fn args(&self) -> Vec<String> {
+        let c = self.context.clamp(MIN_CONTEXT, MAX_CONTEXT).to_string();
+        let mut a: Vec<String> = ["--embeddings", "-c", &c, "-b", &c, "-ub", &c]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        if let Some(p) = self.pooling.as_deref().filter(|p| POOLINGS.contains(p)) {
+            a.push("--pooling".into());
+            a.push(p.into());
+        }
+        a
+    }
+}
+
+/// Like [`plan_launch`], with the meaning-search model picked by the user for
+/// [`Role::Embed`]. Without a choice, Embed uses the first installed pinned model.
+pub fn plan_launch_with(
+    layout: &Layout,
+    state: &InstalledState,
+    role: Role,
+    embed: Option<&EmbedChoice>,
+) -> Result<ServerLaunch, NotReady> {
+    let Some(choice) = embed.filter(|_| role == Role::Embed) else {
+        return plan_launch(layout, state, role);
+    };
+    let mut launch = match &choice.source {
+        EmbedSource::Feature(f) => {
+            if !Role::Embed.features().contains(f) {
+                return Err(NotReady::Broken(format!(
+                    "{} is not an embedding model",
+                    f.id()
+                )));
+            }
+            let set = &state
+                .features
+                .get(f.id())
+                .ok_or(NotReady::NotInstalled)?
+                .current;
+            launch_for(layout, state, role, *f, set)?
+        }
+        EmbedSource::File(path) => launch_file(layout, state, role, path)?,
+    };
+    launch.extra = choice.args();
+    Ok(launch)
+}
+
+/// A model file outside the app's store, run with any installed runtime.
+fn launch_file(
+    layout: &Layout,
+    state: &InstalledState,
+    role: Role,
+    model: &std::path::Path,
+) -> Result<ServerLaunch, NotReady> {
+    if !model.is_absolute()
+        || !model
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+    {
+        return Err(NotReady::Broken("the model must be a .gguf file".into()));
+    }
+    if !fs::metadata(model).is_ok_and(|m| m.is_file()) {
+        return Err(NotReady::Broken(format!("{} is missing", model.display())));
+    }
+    let exe = state
+        .runtimes
+        .iter()
+        .filter(|(name, _)| is_runtime_dir_name(name) && is_one_component(name))
+        .map(|(name, rec)| layout.runtime_root().join(name).join(&rec.exe_rel_path))
+        .find(|exe| fs::symlink_metadata(exe).is_ok_and(|m| m.is_file()))
+        .ok_or(NotReady::NotInstalled)?;
+    Ok(ServerLaunch {
+        role,
+        feature: None,
+        exe,
+        model: model.to_path_buf(),
+        mmproj: None,
+        extra: role.extra_args().iter().map(|s| s.to_string()).collect(),
+    })
 }
 
 /// `name` is exactly one plain path component (no `..`, root, prefix or separator).
@@ -191,9 +319,10 @@ fn launch_for(
     };
     Ok(ServerLaunch {
         role,
-        feature,
+        feature: Some(feature),
         exe,
         model: path_of(model)?,
         mmproj: mmproj.map(path_of).transpose()?,
+        extra: role.extra_args().iter().map(|s| s.to_string()).collect(),
     })
 }
