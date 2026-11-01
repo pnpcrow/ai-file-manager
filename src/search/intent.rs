@@ -3,12 +3,15 @@
 //! The model only fills a JSON schema; it never computes a date. It names a relative
 //! date ("last_week", "days_ago" with n = 3, "month_of_year" with year and month),
 //! which is turned into the same Korean words the rules read and computed with jiff
-//! by [`super::query`]. Rules win: a field the rules set is kept, and the words to
-//! look for are always the rules'. The model is asked only when the question has a
-//! date, order or exclusion cue the rules did not turn into a filter, and a field it
-//! fills is used only when the question has a cue for it. An answer that breaks the
-//! schema, names a word not in the question or gives an impossible date is thrown
-//! away whole, with no second try; search then uses the rules alone.
+//! by [`super::query`]. Rules win: the model may fill only the fields
+//! [`open_fields`] leaves open, those the rules left empty and the question has a cue
+//! for; size, phrases and the words to look for are always the rules'. The only
+//! change to the rules' words is that a word the model moves to "exclude" is no longer
+//! looked for. [`merge`] says which fields the model filled, so they can be shown
+//! apart. The model is asked only when the question has a date, order or exclusion
+//! cue the rules did not turn into a filter. An answer that breaks the schema, names a
+//! word not in the question or gives an impossible date is thrown away whole, with no
+//! second try; search then uses the rules alone.
 
 use jiff::civil::Date;
 use serde_json::{json, Value};
@@ -110,12 +113,46 @@ fn has_time_cue(question: &str) -> bool {
     })
 }
 
+/// Filters of a reading, one flag per field the model may fill.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Filled {
+    pub exclude: bool,
+    /// File kind (extensions).
+    pub kind: bool,
+    pub date: bool,
+    pub sort: bool,
+}
+
+impl Filled {
+    pub fn any(self) -> bool {
+        self.exclude || self.kind || self.date || self.sort
+    }
+}
+
+/// The rules' reading with what the model added, and which fields those are.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reading {
+    pub intent: SearchIntent,
+    pub by_model: Filled,
+}
+
+/// The fields the model may fill: the ones the rules left empty. A date, order or
+/// exclusion also needs a cue in the question; a kind must be named in it, which
+/// [`merge`] checks.
+pub fn open_fields(rules: &SearchIntent, question: &str) -> Filled {
+    Filled {
+        exclude: rules.exclude.is_empty() && has_cue(question, EXCLUDE_CUES),
+        kind: rules.extensions.is_empty(),
+        date: rules.modified.is_none() && has_time_cue(question),
+        sort: rules.sort.is_none() && has_cue(question, SORT_CUES),
+    }
+}
+
 /// Whether the question has a cue the rules did not turn into a filter, so the model
 /// may add something.
 pub fn worth_asking(rules: &SearchIntent, question: &str) -> bool {
-    (rules.modified.is_none() && has_time_cue(question))
-        || (rules.sort.is_none() && has_cue(question, SORT_CUES))
-        || (rules.exclude.is_empty() && has_cue(question, EXCLUDE_CUES))
+    let open = open_fields(rules, question);
+    open.date || open.sort || open.exclude
 }
 
 /// The file kinds the model may name: the first name of each kind the rules know.
@@ -251,7 +288,7 @@ pub fn merge(
     answer: &str,
     question: &str,
     today: Date,
-) -> Result<SearchIntent, String> {
+) -> Result<Reading, String> {
     let v: Value = serde_json::from_str(answer.trim()).map_err(|e| e.to_string())?;
     let obj = v.as_object().ok_or("not an object")?;
     const FIELDS: [&str; 7] = ["exclude", "kind", "date", "sort", "n", "year", "month"];
@@ -291,22 +328,30 @@ pub fn merge(
         "largest" => Some(SortKey::Largest),
         s => return Err(format!("sort = {s}")),
     };
+    let open = open_fields(rules, question);
     let mut out = rules.clone();
-    if out.exclude.is_empty() && has_cue(question, EXCLUDE_CUES) {
+    let mut by_model = Filled::default();
+    if open.exclude && !exclude.is_empty() {
+        out.keywords.retain(|k| !exclude.contains(k));
         out.exclude = exclude;
-        let excl = out.exclude.clone();
-        out.keywords.retain(|k| !excl.contains(k));
+        by_model.exclude = true;
     }
-    if out.extensions.is_empty() {
+    if open.kind && !exts.is_empty() {
         out.extensions = exts;
+        by_model.kind = true;
     }
-    if out.modified.is_none() && has_time_cue(question) {
-        out.modified = modified;
+    if let Some(m) = modified.filter(|_| open.date) {
+        out.modified = Some(m);
+        by_model.date = true;
     }
-    if out.sort.is_none() && has_cue(question, SORT_CUES) {
-        out.sort = sort;
+    if let Some(s) = sort.filter(|_| open.sort) {
+        out.sort = Some(s);
+        by_model.sort = true;
     }
-    Ok(out)
+    Ok(Reading {
+        intent: out,
+        by_model,
+    })
 }
 
 #[cfg(test)]
@@ -362,7 +407,7 @@ mod tests {
     }
 
     fn read(q: &str, over: Value) -> Result<SearchIntent, String> {
-        merge(&parse(q, today()), &answer(over), q, today())
+        merge(&parse(q, today()), &answer(over), q, today()).map(|r| r.intent)
     }
 
     #[test]
@@ -419,7 +464,8 @@ mod tests {
             today(),
         )
         .unwrap();
-        assert_eq!(got, rules);
+        assert_eq!(got.intent, rules);
+        assert!(!got.by_model.any());
         // No cue in the question: a guessed kind, date, order or exclusion is dropped.
         let q = "청구서 모음";
         let rules = parse(q, today());
@@ -433,7 +479,8 @@ mod tests {
             today(),
         )
         .unwrap();
-        assert_eq!(got, rules);
+        assert_eq!(got.intent, rules);
+        assert!(!got.by_model.any());
         // An exclusion the rules missed.
         let got = read("초안이 아닌 보고서", json!({"exclude": ["초안"]})).unwrap();
         assert_eq!(got.exclude, ["초안"]);
@@ -470,7 +517,10 @@ mod tests {
         let rules = parse(q, today());
         assert_eq!(
             merge(&rules, &answer(json!({})), q, today()).unwrap(),
-            rules
+            Reading {
+                intent: rules,
+                by_model: Filled::default()
+            }
         );
     }
 
@@ -488,7 +538,118 @@ mod tests {
         for (names, exts) in KIND_ALIASES {
             let a = answer(json!({ "kind": names[0] }));
             let got = merge(&SearchIntent::default(), &a, names[0], today()).unwrap();
-            assert_eq!(got.extensions, exts.to_vec(), "{}", names[0]);
+            assert_eq!(got.intent.extensions, exts.to_vec(), "{}", names[0]);
         }
+    }
+
+    /// Every answer the schema allows, for the questions below.
+    fn every_answer() -> Vec<String> {
+        let mut out = Vec::new();
+        let dates = [
+            json!({"date": "yesterday"}),
+            json!({"date": "last_year"}),
+            json!({"date": "days_ago", "n": 4}),
+            json!({"date": "last_n_days", "n": 30}),
+            json!({"date": "month_of_year", "month": 3, "year": 2024}),
+            json!({"date": "none"}),
+        ];
+        for d in dates {
+            for kind in kinds() {
+                for sort in SORTS {
+                    for exclude in [json!([]), json!(["보고서"]), json!(["초안"])] {
+                        let mut v = d.clone();
+                        v["kind"] = json!(kind);
+                        v["sort"] = json!(sort);
+                        v["exclude"] = exclude;
+                        out.push(answer(v));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_field_the_rules_set_is_never_changed_by_the_model() {
+        // Each question has a cue for every field, and the rules read some of them.
+        for q in [
+            "지난주 초안 빼고 보고서 pdf 최신순 사진 아닌",
+            "어제 받은 엑셀 10MB 이상 큰순 초안 제외 보고서",
+            "2025년 3월 보고서 -초안 오래된순 워드 최근",
+            "1GB 넘는 동영상 초안 말고 보고서 3일 전쯤 큰",
+            "최근 초안 아닌 보고서 쯤 사진 순",
+        ] {
+            let rules = parse(q, today());
+            for a in every_answer() {
+                let Ok(got) = merge(&rules, &a, q, today()) else {
+                    continue;
+                };
+                let (i, by) = (&got.intent, got.by_model);
+                assert_eq!(i.size, rules.size, "{q} {a}");
+                assert_eq!(i.phrases, rules.phrases, "{q} {a}");
+                assert_eq!(i.semantic_text, rules.semantic_text, "{q} {a}");
+                // Words to look for only lose what the model moved to "exclude".
+                assert!(i.keywords.iter().all(|k| rules.keywords.contains(k)));
+                if !rules.exclude.is_empty() {
+                    assert_eq!((&i.exclude, by.exclude), (&rules.exclude, false));
+                    assert_eq!(i.keywords, rules.keywords, "{q} {a}");
+                }
+                if !rules.extensions.is_empty() {
+                    assert_eq!((&i.extensions, by.kind), (&rules.extensions, false));
+                }
+                if rules.modified.is_some() {
+                    assert_eq!((i.modified, by.date), (rules.modified, false));
+                }
+                if rules.sort.is_some() {
+                    assert_eq!((i.sort, by.sort), (rules.sort, false));
+                }
+                // A field the model did not fill is the rules'.
+                assert!(by.exclude || i.exclude == rules.exclude);
+                assert!(by.kind || i.extensions == rules.extensions);
+                assert!(by.date || i.modified == rules.modified);
+                assert!(by.sort || i.sort == rules.sort);
+            }
+        }
+    }
+
+    #[test]
+    fn the_reading_says_which_fields_the_model_filled() {
+        let q = "엊그저께쯤 초안 아닌 무거운 보고서";
+        let rules = parse(q, today());
+        assert_eq!(
+            open_fields(&rules, q),
+            Filled {
+                exclude: true,
+                kind: true,
+                date: true,
+                sort: true
+            }
+        );
+        let got = merge(
+            &rules,
+            &answer(json!({"date": "days_ago", "n": 3, "sort": "largest", "exclude": ["초안"]})),
+            q,
+            today(),
+        )
+        .unwrap();
+        assert_eq!(
+            got.by_model,
+            Filled {
+                exclude: true,
+                kind: false,
+                date: true,
+                sort: true
+            }
+        );
+        // A field the model answers "none" for is not marked.
+        let got = merge(&rules, &answer(json!({})), q, today()).unwrap();
+        assert!(!got.by_model.any());
+        // A rule field is closed, so the model's value is not marked either.
+        let q = "지난주 초안 아닌 보고서";
+        let rules = parse(q, today());
+        assert!(!open_fields(&rules, q).date);
+        let got = merge(&rules, &answer(json!({"date": "yesterday"})), q, today()).unwrap();
+        assert_eq!(got.intent.modified, rules.modified);
+        assert!(!got.by_model.date);
     }
 }
