@@ -450,6 +450,7 @@ mod tests {
     }
 
     /// `load_font_file(path)` on its own thread, given `secs` to answer.
+    #[cfg(unix)]
     fn load_within(path: &Path, secs: u64) -> Option<Result<Vec<u8>, FontError>> {
         let (tx, rx) = std::sync::mpsc::channel();
         let path = path.to_path_buf();
