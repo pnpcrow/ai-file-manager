@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use ai_file_manager::app::AiCommanderApp;
-use ai_file_manager::icon::{build_app_icon_data, save_app_icon_assets};
+use ai_file_manager::icon::build_app_icon_data;
 use ai_file_manager::instance::{self, Start};
 use ai_file_manager::llm::installer;
 use eframe::egui;
@@ -78,14 +78,13 @@ fn main() -> eframe::Result<()> {
         ai_file_manager::open_documents::started_on(d);
     }
     let initial_dir = folder.filter(|d| d.is_dir()).unwrap_or(cwd);
-    let _ = save_app_icon_assets(Path::new("assets"));
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_decorations(false)
             .with_inner_size([1560.0, 940.0])
             .with_min_inner_size([980.0, 640.0])
-            .with_title("AI Commander File Manager — Material Design Edition")
+            .with_title("AI Commander File Manager")
             .with_icon(Arc::new(build_app_icon_data())),
         ..Default::default()
     };

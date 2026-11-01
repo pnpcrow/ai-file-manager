@@ -904,7 +904,7 @@ impl AiCommanderApp {
         let mut pending_custom_cmd: Option<CustomMenuCommandType> = None;
 
         egui::menu::bar(ui, |ui| {
-            crate::icon::draw_material_app_logo(ui, 20.0);
+            crate::icon::draw_app_logo(ui, 20.0);
             ui.add_space(4.0);
             let title_resp = ui.add(
                 egui::Label::new(
