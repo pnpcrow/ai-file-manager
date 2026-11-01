@@ -499,6 +499,17 @@ pub fn parse(query: &str, today: Date) -> SearchIntent {
                 }
                 continue;
             }
+            let third = words.get(i + 2).and_then(|x| number(strip_particle(x)));
+            if let (Some((yy, "년")), Some((mm, "월")), Some((dd, "일"))) =
+                (number(w), number(n), third)
+            {
+                // "2026년 2월 3일": that day. A day that does not exist sets no filter.
+                if let Some(d) = ymd(yy, mm, dd) {
+                    intent.modified = Some(day(d));
+                }
+                i += 3;
+                continue;
+            }
             if let (Some((yy, "년")), Some(m)) = (number(w), number(n)) {
                 let r = match m {
                     (mm, "월") => month(yy, mm),
@@ -797,6 +808,12 @@ mod tests {
         assert_eq!(p("가을").modified, range((2026, 9, 1), (2026, 12, 1)));
         assert_eq!(p("겨울").modified, range((2025, 12, 1), (2026, 3, 1)));
         assert_eq!(p("2월 30일").modified, None);
+        assert_eq!(p("2026년 2월 30일").modified, None);
+        assert_eq!(p("2026년 2월 30일 보고서").keywords, ["보고서"]);
+        assert_eq!(
+            p("2026년 2월 3일에 받은 파일").modified,
+            range((2026, 2, 3), (2026, 2, 4))
+        );
         assert_eq!(p("13월").modified, None);
     }
 
