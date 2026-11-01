@@ -608,6 +608,46 @@ mod tests {
         m
     }
 
+    /// At the file cap, a file gone and a new one that sorts before it, found in one
+    /// scan: the gone file makes room first, so the new one is read in the same pass
+    /// (not only at the next scan).
+    #[test]
+    fn a_gone_file_makes_room_for_a_new_one_in_the_same_pass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("folder");
+        std::fs::create_dir_all(&root).unwrap();
+        for name in ["b.txt", "c.txt", "d.txt"] {
+            std::fs::write(root.join(name), "x").unwrap();
+        }
+        let (tx, _rx) = mpsc::channel();
+        let mut w = Worker {
+            settings: Settings {
+                root: root.clone(),
+                search_root: tmp.path().join("search"),
+                dictionary: None,
+                model: None,
+                read_questions: false,
+            },
+            models: Fake::new(""),
+            wake: Arc::new(|| {}),
+            shared: Arc::new(Mutex::new(Shared::default())),
+            tx,
+        };
+        let mut ix = w.open().unwrap();
+        ix.set_max_files(3);
+        let mut todo = Todo::default();
+        w.rescan(&mut ix, &mut todo);
+        while w.step(&mut ix, &mut todo) {}
+        assert_eq!(ix.file_count(), 3);
+        std::fs::remove_file(root.join("d.txt")).unwrap();
+        std::fs::write(root.join("a.txt"), "newcomer").unwrap();
+        w.rescan(&mut ix, &mut todo);
+        while w.step(&mut ix, &mut todo) {}
+        assert!(ix.entry("a.txt").is_some());
+        assert!(ix.entry("d.txt").is_none());
+        assert_eq!(ix.file_count(), 3);
+    }
+
     fn wait(e: &Engine, what: &str, ok: impl Fn(&Status) -> bool) -> Status {
         let until = Instant::now() + Duration::from_secs(30);
         loop {

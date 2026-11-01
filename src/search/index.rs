@@ -284,6 +284,12 @@ impl FolderIndex {
         Ok(())
     }
 
+    /// The file cap, smaller for tests.
+    #[cfg(test)]
+    pub(crate) fn set_max_files(&mut self, n: usize) {
+        self.max_files = n;
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
