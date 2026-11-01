@@ -2300,6 +2300,24 @@ pub fn compute_needle3_smart_name(
         cleaned = cleaned.replace(custom_find, custom_replace);
     }
 
+    // The file's own date (YYYY-MM-DD), when it has one: never a made-up date.
+    let date_prefix = entry
+        .modified_str
+        .get(..10)
+        .filter(|d| is_iso_date(d))
+        .map(str::to_string);
+    let dated = matches!(
+        mode,
+        SmartRenameMode::DatePrefixedClean | SmartRenameMode::DateTaggedClean
+    );
+    // A leading date that is the one these modes put there is taken off before the
+    // name is split, so applying them again does not add it a second time.
+    if let Some(date) = date_prefix.as_deref().filter(|_| dated) {
+        if let Some(rest) = strip_date(&cleaned, date) {
+            cleaned = rest.to_string();
+        }
+    }
+
     // Strip common noise prefixes & duplicate markers: "Copy of ", " - 복사본", "(1)", "[1080p]", etc.
     for noise in [
         "Copy of ",
@@ -2330,44 +2348,23 @@ pub fn compute_needle3_smart_name(
         words
     };
 
-    let date_prefix = if entry.modified_str.len() >= 10 {
-        entry.modified_str[..10].to_string()
-    } else {
-        "2026-10-20".to_string()
+    let dated_name = |rest: String| match &date_prefix {
+        Some(date) => format!("{date}_{rest}"),
+        None => rest,
     };
 
     let transformed_stem = match mode {
         SmartRenameMode::AutoClean => base_words.join("_"),
-        SmartRenameMode::DatePrefixedClean => {
-            let joined = base_words.join("_");
-            if joined.starts_with(&date_prefix) {
-                joined
-            } else {
-                format!("{}_{}", date_prefix, joined)
-            }
-        }
+        SmartRenameMode::DatePrefixedClean => dated_name(base_words.join("_")),
+        // Bracketed tags were taken out above, so the tag is put back fresh.
         SmartRenameMode::SemanticTaggedClean => {
-            let tag = infer_semantic_tag(entry);
-            let joined = base_words.join("_");
-            if joined.starts_with('[') {
-                joined
-            } else {
-                format!("{}_{}", tag, joined)
-            }
+            format!("{}_{}", infer_semantic_tag(entry), base_words.join("_"))
         }
-        SmartRenameMode::DateTaggedClean => {
-            let tag = infer_semantic_tag(entry);
-            let joined = base_words.join("_");
-            let rest = joined
-                .strip_prefix(date_prefix.as_str())
-                .map(|r| r.trim_start_matches('_'))
-                .unwrap_or(&joined);
-            if rest.starts_with('[') {
-                format!("{}_{}", date_prefix, rest)
-            } else {
-                format!("{}_{}_{}", date_prefix, tag, rest)
-            }
-        }
+        SmartRenameMode::DateTaggedClean => dated_name(format!(
+            "{}_{}",
+            infer_semantic_tag(entry),
+            base_words.join("_")
+        )),
         SmartRenameMode::SnakeCase => base_words
             .iter()
             .map(|w| w.to_lowercase())
@@ -2410,6 +2407,35 @@ pub fn compute_needle3_smart_name(
     };
 
     (final_name, 0.94, reason)
+}
+
+/// `YYYY-MM-DD`, digits and hyphens only.
+fn is_iso_date(s: &str) -> bool {
+    s.len() == 10
+        && s.char_indices().all(|(i, c)| {
+            if i == 4 || i == 7 {
+                c == '-'
+            } else {
+                c.is_ascii_digit()
+            }
+        })
+}
+
+/// `name` without a leading `date` (`YYYY-MM-DD`, written with `-`, `_` or `.`
+/// between its parts) and the separators after it, when something is left.
+fn strip_date<'a>(name: &'a str, date: &str) -> Option<&'a str> {
+    let head = name.get(..10)?;
+    let same = head
+        .chars()
+        .zip(date.chars())
+        .all(|(h, d)| h == d || (d == '-' && matches!(h, '_' | '.')));
+    if !same {
+        return None;
+    }
+    let rest = name[10..].trim_start_matches(['_', '-', '.', ' ']);
+    // Only a whole date: "2026-10-281" is not one.
+    let whole = name.len() == 10 || rest.len() < name.len() - 10;
+    (whole && !rest.is_empty()).then_some(rest)
 }
 
 fn capitalize_first(s: &str) -> String {
