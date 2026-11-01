@@ -86,6 +86,14 @@ fn has_cue(question: &str, cues: &[&str]) -> bool {
     cues.iter().any(|c| question.contains(c))
 }
 
+/// Whether the question asks for an order. "최근" is not a cue once the rules read it
+/// as a date ("최근 7일 동안").
+fn has_sort_cue(rules: &SearchIntent, question: &str) -> bool {
+    SORT_CUES
+        .iter()
+        .any(|c| (*c != "최근" || rules.modified.is_none()) && question.contains(c))
+}
+
 /// Units of time; a cue only after a number ("3일", "두 달"), so "파일" is not one.
 const TIME_UNITS: &[&str] = &["일", "주", "주일", "달", "개월", "월", "년", "해"];
 
@@ -98,10 +106,15 @@ fn numbered_date(w: &str) -> bool {
 }
 
 fn has_time_cue(question: &str) -> bool {
-    if has_cue(question, TIME_CUES) {
+    // "작년보다", "지난달보다": a comparison in the topic, not when the file was made.
+    let words: Vec<&str> = question
+        .split_whitespace()
+        .filter(|w| !w.ends_with("보다"))
+        .collect();
+    if words.iter().any(|w| has_cue(w, TIME_CUES)) {
         return true;
     }
-    let words: Vec<&str> = question.split_whitespace().map(strip_particle).collect();
+    let words: Vec<&str> = words.into_iter().map(strip_particle).collect();
     words.iter().enumerate().any(|(i, w)| {
         numbered_date(w)
             // "전" alone, not inside "전세" or "전체".
@@ -144,7 +157,7 @@ pub fn open_fields(rules: &SearchIntent, question: &str) -> Filled {
         exclude: rules.exclude.is_empty() && has_cue(question, EXCLUDE_CUES),
         kind: rules.extensions.is_empty(),
         date: rules.modified.is_none() && has_time_cue(question),
-        sort: rules.sort.is_none() && has_cue(question, SORT_CUES),
+        sort: rules.sort.is_none() && has_sort_cue(rules, question),
     }
 }
 
@@ -415,14 +428,27 @@ mod tests {
             "일정표",
             "해외 주소",
             "사진 30 장",
+            "작년보다 회사 수익이 늘었는지",
+            "지난달보다 줄어든 비용",
         ] {
             assert!(!has_time_cue(q), "{q}");
         }
         // Rules that read the whole question leave nothing to ask.
         let today = jiff::civil::date(2026, 11, 1);
-        for q in ["워드 파일", "엑셀 파일", "1MB 이상 파일"] {
+        for q in [
+            "워드 파일",
+            "엑셀 파일",
+            "1MB 이상 파일",
+            "작년보다 회사 수익이 얼마나 늘었는지 알려 주는 문서",
+            "최근 7일 동안 바뀐 파일",
+        ] {
             assert!(!worth_asking(&parse(q, today), q), "{q}");
         }
+        // "최근" the rules read as a date is not also an order; alone it still is one.
+        let q = "사진 빼고 최근 2주 동안 바뀐 파일";
+        assert!(!open_fields(&parse(q, today), q).sort);
+        assert!(has_sort_cue(&SearchIntent::default(), "최근 것"));
+        assert!(!has_sort_cue(&parse("최근 7일", today), "최근 7일"));
     }
     use crate::search::query::DateRange;
 
