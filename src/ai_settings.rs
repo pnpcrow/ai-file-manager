@@ -1211,7 +1211,7 @@ mod tests {
         *cfg.ai.key_mut(crate::config::LEGACY_CONNECTION_ID) = "sk-parked-0123456789".into();
         let id = cfg.ai.add_connection(ConnectionPreset::Custom);
         let ctx = egui::Context::default();
-        let mut frame = |cfg: &mut AppConfig| {
+        let frame = |cfg: &mut AppConfig| {
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     parked_key_offer_ui(ui, cfg, true);
