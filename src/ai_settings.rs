@@ -19,9 +19,34 @@ use std::time::{Duration, Instant};
 /// only counts if the connection still has them when it arrives (issue #9).
 struct RunningTest {
     rx: mpsc::Receiver<TestReport>,
+    settings: TestedSettings,
+    is_ko: bool,
+}
+
+/// Every setting of a connection a test result depends on. A result counts only while
+/// the connection still has the settings it was tested with.
+#[derive(Debug, Clone, PartialEq)]
+struct TestedSettings {
     base_url: String,
     model: String,
-    is_ko: bool,
+    key: crate::secrets::SecretString,
+    preset: crate::config::ConnectionPreset,
+    thinking_off: crate::ai_connection::ThinkingOff,
+    timeout_secs: u32,
+}
+
+impl TestedSettings {
+    fn of(cfg: &AppConfig, id: &str) -> Option<Self> {
+        let c = cfg.ai.connection(id)?;
+        Some(Self {
+            base_url: c.base_url.clone(),
+            model: c.model.clone(),
+            key: cfg.ai.key(id),
+            preset: c.preset,
+            thinking_off: c.thinking_off,
+            timeout_secs: c.timeout_secs,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -44,7 +69,9 @@ impl AiSettingsWindow {
     /// on its own, and a test sends only a fixed sample (never user data) and is never
     /// recorded as consent.
     pub fn start_test(&mut self, cfg: &AppConfig, id: &str, is_ko: bool) {
-        let Some(target) = cfg.ai.connection_target(id) else {
+        let (Some(target), Some(settings)) =
+            (cfg.ai.connection_target(id), TestedSettings::of(cfg, id))
+        else {
             return;
         };
         if let Some(problem) = crate::ai_connection::base_url_problem(&target.base_url, is_ko) {
@@ -54,8 +81,7 @@ impl AiSettingsWindow {
         let (tx, rx) = mpsc::channel();
         let started = RunningTest {
             rx,
-            base_url: target.base_url.clone(),
-            model: target.model.clone(),
+            settings,
             is_ko,
         };
         std::thread::spawn(move || {
@@ -65,8 +91,9 @@ impl AiSettingsWindow {
     }
 
     /// Applies finished connection tests to the config. Returns `true` if it changed.
-    /// A result whose URL or model no longer matches the connection is dropped: it
-    /// says nothing about the settings the connection has now.
+    /// A result is dropped when any setting it depends on changed meanwhile (URL,
+    /// model, key, server kind, thinking switch, time limit): it says nothing about the
+    /// settings the connection has now.
     pub fn poll_tests(&mut self, cfg: &mut AppConfig, health: &ConnectionHealth) -> bool {
         let done: Vec<(String, TestReport)> = self
             .running
@@ -78,17 +105,13 @@ impl AiSettingsWindow {
             let Some(started) = self.running.remove(&id) else {
                 continue;
             };
-            let now = cfg
-                .ai
-                .connection(&id)
-                .map(|c| (c.base_url.as_str(), c.model.as_str()));
-            if now != Some((started.base_url.as_str(), started.model.as_str())) {
+            if TestedSettings::of(cfg, &id).as_ref() != Some(&started.settings) {
                 self.reports.remove(&id);
                 self.status = Some(if started.is_ko {
-                    "시험하는 동안 URL이나 모델이 바뀌어 그 결과는 버렸습니다. 다시 시험하세요."
+                    "시험하는 동안 연결 설정(URL, 모델, 키 등)이 바뀌어 그 결과는 버렸습니다. 다시 시험하세요."
                         .to_string()
                 } else {
-                    "The URL or model changed during the test, so its result was discarded. Test again."
+                    "The connection settings (URL, model, key, ...) changed during the test, so its result was discarded. Test again."
                         .to_string()
                 });
                 continue;
@@ -1180,15 +1203,13 @@ mod tests {
 
     /// A window with a test of `id` in flight, started with the connection's settings.
     fn testing(cfg: &AppConfig, id: &str) -> (AiSettingsWindow, mpsc::Sender<TestReport>) {
-        let conn = cfg.ai.connection(id).unwrap();
         let (tx, rx) = mpsc::channel();
         let mut window = AiSettingsWindow::default();
         window.running.insert(
             id.to_string(),
             RunningTest {
                 rx,
-                base_url: conn.base_url.clone(),
-                model: conn.model.clone(),
+                settings: TestedSettings::of(cfg, id).unwrap(),
                 is_ko: true,
             },
         );
@@ -1226,12 +1247,19 @@ mod tests {
     #[test]
     fn a_test_result_counts_only_for_the_settings_it_tested() {
         type Edit = fn(&mut ConnectionProfile);
-        let edits: [(&str, Edit); 3] = [
+        let edits: [(&str, Edit); 7] = [
             ("url", |c| {
                 c.base_url = "http://other.example:8080/v1".into()
             }),
             ("model", |c| c.model = "new-model".into()),
             ("model cleared", |c| c.model.clear()),
+            ("preset", |c| c.preset = ConnectionPreset::Ollama),
+            ("thinking", |c| {
+                c.thinking_off = crate::ai_connection::ThinkingOff::ChatTemplateKwargs
+            }),
+            ("timeout", |c| c.timeout_secs += 5),
+            // The key lives beside the profile; see the test below.
+            ("key", |_| {}),
         ];
         for (what, edit) in edits {
             let mut cfg = AppConfig::default();
@@ -1243,6 +1271,9 @@ mod tests {
             }
             let (mut window, tx) = testing(&cfg, &id);
             edit(cfg.ai.connection_mut(&id).unwrap());
+            if what == "key" {
+                *cfg.ai.key_mut(&id) = crate::secrets::SecretString::new("sk-new");
+            }
             let before = cfg.ai.connection(&id).unwrap().clone();
             let health = knocked_out(&id);
             tx.send(passing_report()).unwrap();
