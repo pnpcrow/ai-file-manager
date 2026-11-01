@@ -581,19 +581,39 @@ impl Needle3Engine {
     }
 
     /// What the header says about who classifies.
-    fn organize_route_label(ai_cfg: &AiConfig, is_ko: bool) -> String {
-        match (ai_cfg.route(AiFeature::Classify), is_ko) {
-            (FeatureRoute::Off, true) => "● 규칙 기반 분류".to_string(),
-            (FeatureRoute::Off, false) => "● Rule-based classification".to_string(),
-            (FeatureRoute::Local, true) => "● 로컬 AI 분류 (d1)".to_string(),
-            (FeatureRoute::Local, false) => "● Local AI classification (d1)".to_string(),
-            (FeatureRoute::External(id), _) => {
+    fn organize_route_label(ai_cfg: &AiConfig, i18n: &I18n) -> String {
+        match ai_cfg.route(AiFeature::Classify) {
+            FeatureRoute::Off => i18n
+                .pick([
+                    "● 규칙 기반 분류",
+                    "● Rule-based classification",
+                    "● ルールによる分類",
+                    "● 基于规则的分类",
+                    "● Clasificación por reglas",
+                    "● Regelbasierte Einordnung",
+                ])
+                .to_string(),
+            FeatureRoute::Local => i18n
+                .pick([
+                    "● 로컬 AI 분류 (d1)",
+                    "● Local AI classification (d1)",
+                    "● ローカル AI で分類 (d1)",
+                    "● 本地 AI 分类 (d1)",
+                    "● Clasificación con IA local (d1)",
+                    "● Lokale KI-Einordnung (d1)",
+                ])
+                .to_string(),
+            FeatureRoute::External(id) => {
                 let name = ai_cfg.connection(id).map_or(id.clone(), |c| c.name.clone());
-                if is_ko {
-                    format!("● 외부 AI 분류: {name}")
-                } else {
-                    format!("● External AI classification: {name}")
-                }
+                let what = i18n.pick([
+                    "● 외부 AI 분류",
+                    "● External AI classification",
+                    "● 外部 AI で分類",
+                    "● 外部 AI 分类",
+                    "● Clasificación con IA externa",
+                    "● Externe KI-Einordnung",
+                ]);
+                format!("{what}: {name}")
             }
         }
     }
@@ -1332,7 +1352,7 @@ impl Needle3Engine {
         // Poll before starting, so a result is seen at the earliest one frame later.
         self.poll_organize_classify(ai_cfg, is_ko);
         self.start_organize_classify(ctx, ai_cfg, is_ko);
-        let route_label = Self::organize_route_label(ai_cfg, is_ko);
+        let route_label = Self::organize_route_label(ai_cfg, i18n);
 
         let mut disk_changed = false;
         let mut open = self.open_modal;
@@ -1618,7 +1638,7 @@ impl Needle3Engine {
                             Source::ExternalChat => Tone::Warning,
                         };
                         ui.horizontal(|ui| {
-                            chip(ui, prop.source.label(is_ko), tone);
+                            chip(ui, prop.source.name(i18n), tone);
                             if let Some(ai) = &prop.ai_conflict {
                                 chip(
                                     ui,

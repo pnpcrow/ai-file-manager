@@ -48,16 +48,37 @@ pub enum Source {
 
 impl Source {
     pub fn label(self, is_ko: bool) -> &'static str {
-        match (self, is_ko) {
-            (Source::Rules, true) => "규칙",
-            (Source::Rules, false) => "Rules",
-            (Source::D1Local, true) => "d1 로컬",
-            (Source::D1Local, false) => "d1 local",
-            (Source::D1External, true) => "d1 외부",
-            (Source::D1External, false) => "d1 external",
-            (Source::ExternalChat, true) => "외부 LLM",
-            (Source::ExternalChat, false) => "External LLM",
-        }
+        self.name(&crate::i18n::I18n::ko_or_en(is_ko))
+    }
+
+    pub fn name(self, i18n: &crate::i18n::I18n) -> &'static str {
+        i18n.pick(match self {
+            Source::Rules => ["규칙", "Rules", "ルール", "规则", "Reglas", "Regeln"],
+            Source::D1Local => [
+                "d1 로컬",
+                "d1 local",
+                "d1 ローカル",
+                "d1 本地",
+                "d1 local",
+                "d1 lokal",
+            ],
+            Source::D1External => [
+                "d1 외부",
+                "d1 external",
+                "d1 外部",
+                "d1 外部",
+                "d1 externo",
+                "d1 extern",
+            ],
+            Source::ExternalChat => [
+                "외부 LLM",
+                "External LLM",
+                "外部 LLM",
+                "外部 LLM",
+                "LLM externo",
+                "Externes LLM",
+            ],
+        })
     }
 }
 

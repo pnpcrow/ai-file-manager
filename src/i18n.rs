@@ -2043,7 +2043,8 @@ mod u2_tests {
         let only_two = regex::Regex::new(concat!(
             r#"if is_ko \{\s*("|format!|tpl\.)"#,
             r#"|match \([^)]*is_ko\)"#,
-            r#"|\b(section|action|new_menu_builtin_action|act|strat|mode|dec)\.(label|description)\(is_ko\)"#,
+            r#"|\b(section|action|new_menu_builtin_action|act|strat|mode|dec|source)\.(label|description)\(is_ko\)"#,
+            r#"|route_label\([^)]*is_ko\)"#,
             r#"|\btr\("#,
         ))
         .unwrap();
