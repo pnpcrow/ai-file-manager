@@ -2300,6 +2300,24 @@ pub fn compute_needle3_smart_name(
         cleaned = cleaned.replace(custom_find, custom_replace);
     }
 
+    // The file's own date (YYYY-MM-DD), when it has one: never a made-up date.
+    let date_prefix = entry
+        .modified_str
+        .get(..10)
+        .filter(|d| is_iso_date(d))
+        .map(str::to_string);
+    let dated = matches!(
+        mode,
+        SmartRenameMode::DatePrefixedClean | SmartRenameMode::DateTaggedClean
+    );
+    // A leading date that is the one these modes put there is taken off before the
+    // name is split, so applying them again does not add it a second time.
+    if let Some(date) = date_prefix.as_deref().filter(|_| dated) {
+        if let Some(rest) = strip_date(&cleaned, date) {
+            cleaned = rest.to_string();
+        }
+    }
+
     // Strip common noise prefixes & duplicate markers: "Copy of ", " - 복사본", "(1)", "[1080p]", etc.
     for noise in [
         "Copy of ",
@@ -2330,44 +2348,23 @@ pub fn compute_needle3_smart_name(
         words
     };
 
-    let date_prefix = if entry.modified_str.len() >= 10 {
-        entry.modified_str[..10].to_string()
-    } else {
-        "2026-10-20".to_string()
+    let dated_name = |rest: String| match &date_prefix {
+        Some(date) => format!("{date}_{rest}"),
+        None => rest,
     };
 
     let transformed_stem = match mode {
         SmartRenameMode::AutoClean => base_words.join("_"),
-        SmartRenameMode::DatePrefixedClean => {
-            let joined = base_words.join("_");
-            if joined.starts_with(&date_prefix) {
-                joined
-            } else {
-                format!("{}_{}", date_prefix, joined)
-            }
-        }
+        SmartRenameMode::DatePrefixedClean => dated_name(base_words.join("_")),
+        // Bracketed tags were taken out above, so the tag is put back fresh.
         SmartRenameMode::SemanticTaggedClean => {
-            let tag = infer_semantic_tag(entry);
-            let joined = base_words.join("_");
-            if joined.starts_with('[') {
-                joined
-            } else {
-                format!("{}_{}", tag, joined)
-            }
+            format!("{}_{}", infer_semantic_tag(entry), base_words.join("_"))
         }
-        SmartRenameMode::DateTaggedClean => {
-            let tag = infer_semantic_tag(entry);
-            let joined = base_words.join("_");
-            let rest = joined
-                .strip_prefix(date_prefix.as_str())
-                .map(|r| r.trim_start_matches('_'))
-                .unwrap_or(&joined);
-            if rest.starts_with('[') {
-                format!("{}_{}", date_prefix, rest)
-            } else {
-                format!("{}_{}_{}", date_prefix, tag, rest)
-            }
-        }
+        SmartRenameMode::DateTaggedClean => dated_name(format!(
+            "{}_{}",
+            infer_semantic_tag(entry),
+            base_words.join("_")
+        )),
         SmartRenameMode::SnakeCase => base_words
             .iter()
             .map(|w| w.to_lowercase())
@@ -2410,6 +2407,35 @@ pub fn compute_needle3_smart_name(
     };
 
     (final_name, 0.94, reason)
+}
+
+/// `YYYY-MM-DD`, digits and hyphens only.
+fn is_iso_date(s: &str) -> bool {
+    s.len() == 10
+        && s.char_indices().all(|(i, c)| {
+            if i == 4 || i == 7 {
+                c == '-'
+            } else {
+                c.is_ascii_digit()
+            }
+        })
+}
+
+/// `name` without a leading `date` (`YYYY-MM-DD`, written with `-`, `_` or `.`
+/// between its parts) and the separators after it, when something is left.
+fn strip_date<'a>(name: &'a str, date: &str) -> Option<&'a str> {
+    let head = name.get(..10)?;
+    let same = head
+        .chars()
+        .zip(date.chars())
+        .all(|(h, d)| h == d || (d == '-' && matches!(h, '_' | '.')));
+    if !same {
+        return None;
+    }
+    let rest = name[10..].trim_start_matches(['_', '-', '.', ' ']);
+    // Only a whole date: "2026-10-281" is not one.
+    let whole = name.len() == 10 || rest.len() < name.len() - 10;
+    (whole && !rest.is_empty()).then_some(rest)
 }
 
 fn capitalize_first(s: &str) -> String {
@@ -2803,5 +2829,132 @@ mod tests {
         assert_eq!(n3.images_to_name(&entries), [dir.path().join("b.jpg")]);
         n3.add_image_names(vec![(dir.path().join("b.jpg"), Ok("Bus.jpg".into()))]);
         assert_eq!(n3.images_to_name(&entries).len(), 2);
+    }
+
+    fn file(name: &str, modified_str: &str) -> FileEntry {
+        let path = PathBuf::from(name);
+        FileEntry {
+            name: name.to_string(),
+            extension: path
+                .extension()
+                .map(|e| e.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            category: FileCategory::from_path(&path, false),
+            path,
+            is_dir: false,
+            is_hidden: false,
+            is_readonly: false,
+            size: 1,
+            modified: None,
+            modified_str: modified_str.to_string(),
+        }
+    }
+
+    fn rename(name: &str, modified_str: &str, mode: SmartRenameMode) -> String {
+        rename_with(name, modified_str, mode, "", "")
+    }
+
+    fn rename_with(
+        name: &str,
+        modified_str: &str,
+        mode: SmartRenameMode,
+        find: &str,
+        replace: &str,
+    ) -> String {
+        let entry = file(name, modified_str);
+        compute_needle3_smart_name(&entry, 0, mode, "", find, replace, false).0
+    }
+
+    const DATED: [SmartRenameMode; 2] = [
+        SmartRenameMode::DatePrefixedClean,
+        SmartRenameMode::DateTaggedClean,
+    ];
+
+    #[test]
+    fn the_issue_name_stays_as_it_is_when_applied_again() {
+        let name = "2026-10-28_[Report]_report.pdf";
+        let again = rename(name, "2026-10-28 09:00", SmartRenameMode::DateTaggedClean);
+        assert_eq!(again, name);
+    }
+
+    #[test]
+    fn applying_a_date_mode_again_and_again_adds_nothing() {
+        for mode in DATED {
+            let first = rename("Quarterly report.pdf", "2026-10-28 09:00", mode);
+            let mut name = first.clone();
+            for _ in 0..3 {
+                name = rename(&name, "2026-10-28 09:00", mode);
+                assert_eq!(name, first, "{mode:?}");
+            }
+            assert_eq!(name.matches("2026-10-28").count(), 1, "{name}");
+            assert!(name.ends_with(".pdf"), "{name}");
+        }
+        assert_eq!(
+            rename("Quarterly report.pdf", "2026-10-28 09:00", DATED[0]),
+            "2026-10-28_Quarterly_report.pdf"
+        );
+        assert_eq!(
+            rename("Quarterly report.pdf", "2026-10-28 09:00", DATED[1]),
+            "2026-10-28_[Report]_Quarterly_report.pdf"
+        );
+    }
+
+    #[test]
+    fn the_date_written_with_other_separators_is_taken_off_too() {
+        for name in ["2026_10_28_notes.txt", "2026.10.28 notes.txt"] {
+            let renamed = rename(name, "2026-10-28 09:00", DATED[0]);
+            assert_eq!(renamed, "2026-10-28_notes.txt", "{name}");
+        }
+    }
+
+    #[test]
+    fn a_different_or_partial_leading_date_is_kept() {
+        let other = rename("2025-01-05_notes.txt", "2026-10-28 09:00", DATED[0]);
+        assert_eq!(other, "2026-10-28_2025_01_05_notes.txt");
+        let longer = rename("2026-10-281_notes.txt", "2026-10-28 09:00", DATED[0]);
+        assert_eq!(longer, "2026-10-28_2026_10_281_notes.txt");
+    }
+
+    #[test]
+    fn a_name_that_is_only_the_date_is_not_emptied() {
+        for mode in DATED {
+            let first = rename("2026-10-28.txt", "2026-10-28 09:00", mode);
+            assert!(first.ends_with("2026_10_28.txt"), "{first}");
+            assert_eq!(rename(&first, "2026-10-28 09:00", mode), first);
+        }
+    }
+
+    #[test]
+    fn no_made_up_date_without_a_real_one() {
+        for modified in ["", "unknown", "2026/10/28 09:00", "날짜"] {
+            let renamed = rename("notes.txt", modified, DATED[0]);
+            assert_eq!(renamed, "notes.txt", "{modified:?}");
+            let tagged = rename("report.pdf", modified, DATED[1]);
+            assert_eq!(tagged, "[Report]_report.pdf", "{modified:?}");
+        }
+    }
+
+    #[test]
+    fn find_and_replace_still_runs_first() {
+        let renamed = rename_with(
+            "draft notes.txt",
+            "2026-10-28 09:00",
+            DATED[0],
+            "draft",
+            "2026-10-28",
+        );
+        assert_eq!(renamed, "2026-10-28_notes.txt");
+        let kept = rename_with("2026-10-28_x.txt", "2026-10-28 09:00", DATED[0], "x", "y");
+        assert_eq!(kept, "2026-10-28_y.txt");
+    }
+
+    #[test]
+    fn other_modes_leave_a_leading_date_alone() {
+        let renamed = rename(
+            "2026-10-28_notes.txt",
+            "2026-10-28 09:00",
+            SmartRenameMode::SemanticTaggedClean,
+        );
+        assert_eq!(renamed, "[File]_2026_10_28_notes.txt");
     }
 }
