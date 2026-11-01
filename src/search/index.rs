@@ -524,7 +524,8 @@ impl FolderIndex {
                     .collect()
             }
         } else {
-            fuse::rrf(&[by_words.clone(), by_meaning.clone()])
+            // Meaning first: it wins ties.
+            fuse::rrf(&[by_meaning.clone(), by_words.clone()])
                 .into_iter()
                 .map(|(p, _)| p)
                 .collect()
@@ -848,11 +849,12 @@ mod tests {
             ..SearchIntent::default()
         };
         assert_eq!(names(&ix.search(&no_b, Some(&q), 5).unwrap()), ["a.txt"]);
-        // Both lists: fused, and marked.
+        // Both lists: fused, and marked. Each file tops one list; the meaning hit
+        // wins the tie (the benchmark's questions are said in other words).
         let both = parse("aaaa", today());
         let hits = ix.search(&both, Some(&q), 5).unwrap();
-        assert_eq!(names(&hits)[0], "a.txt");
-        assert!(hits[0].by_words);
+        assert_eq!(names(&hits), ["b.txt", "a.txt"]);
+        assert!(hits[0].by_meaning && hits[1].by_words);
 
         // Vectors outlive the session.
         drop(ix);
