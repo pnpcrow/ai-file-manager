@@ -4812,6 +4812,11 @@ mod modal_focus_tests {
             assert_ne!(focused_label(&ctx), Some(cancel.clone()));
             run(&mut app, &ctx, &[Tab]);
             run(&mut app, &ctx, &[]);
+            assert_eq!(focused_label(&ctx), Some(cancel.clone()));
+            // When the modal's own anchor holds the focus, Cancel takes it back.
+            let anchor = crate::ui_kit::modal_focus_anchor("file_delete");
+            ctx.memory_mut(|m| m.request_focus(anchor));
+            run(&mut app, &ctx, &[]);
             assert_eq!(focused_label(&ctx), Some(cancel));
             run(&mut app, &ctx, &[press]);
             run(&mut app, &ctx, &[]);
