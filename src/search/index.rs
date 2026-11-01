@@ -69,6 +69,10 @@ pub struct FileEntry {
     pub size: u64,
     /// Modification time: seconds and nanoseconds since 1970 (0 when unknown).
     pub mtime: (i64, u32),
+    /// What else tells a changed file from the one read when size and time are
+    /// kept (`touch -r`, `cp -p`, a file renamed over it): see [`stamp_of`].
+    #[serde(default)]
+    pub stamp: [i64; 3],
     pub text: Text,
     /// Bytes of text counted against [`TEXT_BUDGET`].
     pub text_bytes: u64,
@@ -105,6 +109,31 @@ fn mtime_of(m: &fs::Metadata) -> (i64, u32) {
         Some(Err(e)) => (-(e.duration().as_secs() as i64), 0),
         None => (0, 0),
     }
+}
+
+/// Status change time and inode on unix, which writing or replacing a file sets and
+/// nothing sets back; creation time on Windows. Zero where unknown.
+fn stamp_of(m: &fs::Metadata) -> [i64; 3] {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        [m.ctime(), m.ctime_nsec(), m.ino() as i64]
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        [m.creation_time() as i64, 0, 0]
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = m;
+        [0; 3]
+    }
+}
+
+/// Whether `known` is the file `meta` describes, as far as size and times tell.
+fn same_file(known: &FileEntry, meta: &fs::Metadata) -> bool {
+    known.size == meta.len() && known.mtime == mtime_of(meta) && known.stamp == stamp_of(meta)
 }
 
 /// What a scan found to do.
@@ -338,7 +367,7 @@ impl FolderIndex {
             let Ok(meta) = e.metadata() else {
                 continue;
             };
-            if known.size != meta.len() || known.mtime != mtime_of(&meta) {
+            if !same_file(known, &meta) {
                 out.changed.push(rel.clone());
             }
             seen.insert(rel);
@@ -393,6 +422,7 @@ impl FolderIndex {
             FileEntry {
                 size: meta.len(),
                 mtime: mtime_of(&meta),
+                stamp: stamp_of(&meta),
                 text,
                 text_bytes: body.len() as u64,
             },
@@ -406,8 +436,7 @@ impl FolderIndex {
         let Some(known) = self.state.files.get(rel) else {
             return false;
         };
-        fs::symlink_metadata(self.full(rel))
-            .is_ok_and(|m| m.is_file() && m.len() == known.size && mtime_of(&m) == known.mtime)
+        fs::symlink_metadata(self.full(rel)).is_ok_and(|m| m.is_file() && same_file(known, &m))
     }
 
     pub fn forget(&mut self, rel: &str) {
@@ -855,7 +884,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_is_current_until_its_size_or_time_changes() {
+    fn a_file_is_current_until_it_changes() {
         let t = setup(&[("a.txt", "four")]);
         let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
         index_all(&mut ix);
@@ -875,8 +904,27 @@ mod tests {
         fs::write(&p, "four").unwrap();
         set_time(then + std::time::Duration::from_secs(5));
         assert!(!ix.is_current("a.txt"));
+        // Written, then size and time put back (`touch -r`).
         set_time(then);
+        #[cfg(unix)]
+        {
+            assert!(!ix.is_current("a.txt"));
+            assert_eq!(ix.scan().changed, ["a.txt"]);
+        }
+        index_all(&mut ix);
         assert!(ix.is_current("a.txt"));
+        // Another file with the same size and time renamed over it (`cp -p`).
+        let other = t.root.join("other");
+        fs::write(&other, "FOUR").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&other)
+            .unwrap()
+            .set_modified(fs::metadata(&p).unwrap().modified().unwrap())
+            .unwrap();
+        fs::rename(&other, &p).unwrap();
+        #[cfg(unix)]
+        assert!(!ix.is_current("a.txt"));
     }
 
     #[test]
