@@ -66,6 +66,18 @@ SDK headers. According to the upstream
 distribution terms for those parts are unclear. They are included only in macOS
 builds.
 
+## Downloaded on request (not shipped)
+
+Search downloads these only when the user asks for them; none is in the program or
+its installer.
+
+- Korean dictionary: mecab-ko-dic as packed by lindera (`lindera-ko-dic-6.2.0`),
+  Apache-2.0, from https://github.com/lindera/lindera/releases.
+- Qwen3-Embedding-0.6B (GGUF): Apache-2.0, by the Qwen team.
+- LFM2.5-Embedding-350M and LFM2-350M-Extract (GGUF): LFM Open License v1.0 by
+  Liquid AI; commercial use is limited for companies with USD 10 million or more in
+  annual revenue. The app shows this next to the model.
+
 ## Shipping
 
 The licence texts above are compiled into the program and shown under
