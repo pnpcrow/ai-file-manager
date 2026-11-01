@@ -1508,6 +1508,31 @@ pub(crate) mod tests {
         let chain = format!("/Filter [{}]", "/FlateDecode ".repeat(8));
         let pdf = raw_pdf(&chain, "\n", &deep, "");
         assert!(pdf_unpacked_size(&pdf, u64::MAX).unwrap() > page_with(10).len() as u64);
+        // Parsing that would take too long: each unclosed string runs to the end.
+        let mut slow = Vec::new();
+        for _ in 0..300 {
+            slow.extend_from_slice(b"<< /A (");
+            slow.extend(std::iter::repeat_n(b'a', 500));
+        }
+        assert_eq!(
+            pdf_unpacked_size(&slow, u64::MAX),
+            Err(Uncountable::TooComplex)
+        );
+    }
+
+    /// ASCII85 is counted as the PDF reader reads it: white space is skipped, and a
+    /// `z` inside a group ends the stream.
+    #[test]
+    fn ascii85_is_counted_the_way_the_reader_reads_it() {
+        let count = |data: &str| {
+            let pdf = raw_pdf("/Filter /ASCII85Decode", "\n", data.as_bytes(), "");
+            pdf_unpacked_size(&pdf, u64::MAX)
+        };
+        let zs = "z".repeat(1000);
+        assert_eq!(count(&format!("{zs}~>")), Ok(4000));
+        let spaced: String = zs.chars().map(|c| format!("{c} \n\t")).collect();
+        assert_eq!(count(&format!("{spaced}~>")), Ok(4000));
+        assert_eq!(count(&format!("!!z{zs}~>")), Ok(0));
     }
 
     /// A one-page PDF with `text` in Helvetica, built with lopdf.

@@ -1182,20 +1182,28 @@ mod tests {
         embed_all(&mut ix, &m);
         // Parked changes reach the disk.
         ix.set_model(None).unwrap();
-        fs::remove_file(t.root.join("b.txt")).unwrap();
+        fs::write(t.root.join("b.txt"), "ffff").unwrap();
         index_all(&mut ix);
         drop(ix);
         let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
         ix.set_model(Some(&m)).unwrap();
         assert_eq!(ix.vector_count(), 1);
-        assert!(ix.pending_embeddings().is_empty());
+        assert_eq!(ix.pending_embeddings(), ["b.txt"]);
+        embed_all(&mut ix, &m);
         // A restart with no model and no change keeps them too.
         drop(ix);
         let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
         ix.set_model(None).unwrap();
         index_all(&mut ix);
         ix.set_model(Some(&m)).unwrap();
-        assert_eq!(ix.vector_count(), 1);
+        assert_eq!(ix.vector_count(), 2);
+        // Parked vectors are not taken for another model.
+        ix.set_model(None).unwrap();
+        ix.set_model(Some(&other)).unwrap();
+        assert_eq!(ix.vector_count(), 0);
+        assert_eq!(ix.pending_embeddings().len(), 2);
+        ix.set_model(Some(&m)).unwrap();
+        embed_all(&mut ix, &m);
         // A file changed while no vectors were loaded at all: those on disk may be
         // out of date, so the model starts over (and says so on disk).
         drop(ix);
@@ -1207,7 +1215,7 @@ mod tests {
         let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
         ix.set_model(Some(&m)).unwrap();
         assert_eq!(ix.vector_count(), 0);
-        assert_eq!(ix.pending_embeddings(), ["a.txt"]);
+        assert_eq!(ix.pending_embeddings(), ["a.txt", "b.txt"]);
         ix.commit().unwrap();
         drop(ix);
         let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
@@ -1217,7 +1225,7 @@ mod tests {
         drop(ix);
         let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
         ix.set_model(Some(&m)).unwrap();
-        assert_eq!(ix.vector_count(), 1);
+        assert_eq!(ix.vector_count(), 2);
     }
 
     #[test]
