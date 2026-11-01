@@ -2019,6 +2019,17 @@ impl AiConfig {
             && self.connection(LEGACY_CONNECTION_ID).is_none()
     }
 
+    /// Drops [`Self::parked_key_offer`] once the offered connection has a key of its
+    /// own (typed or saved), so the question goes away and that key is never replaced.
+    pub fn drop_offer_for_keyed_connection(&mut self) {
+        if let Some(id) = &self.parked_key_offer {
+            let key = self.key(id);
+            if !key.is_empty() && key != self.key(LEGACY_CONNECTION_ID) {
+                self.parked_key_offer = None;
+            }
+        }
+    }
+
     /// The user said no to [`Self::parked_key_offer`]: do not ask again this run.
     pub fn decline_parked_key(&mut self) {
         self.parked_key_offer = None;
@@ -2589,13 +2600,18 @@ impl AppConfig {
     /// connection `id` ([`AiConfig::parked_key_offer`]). The key is given to `id` and
     /// stored on the next save. The parked entry stays until that save has stored the
     /// key and written config.json ([`Self::finish_parked_key_adoption`]). Returns
-    /// `false` if there was nothing to adopt.
+    /// `false` if there was nothing to adopt, or if `id` already has a different key
+    /// (typed or stored by the user), which is never replaced.
     pub fn adopt_parked_key(&mut self, id: &str) -> bool {
         self.ai.parked_key_offer = None;
         if !self.ai.has_parked_key() || self.ai.connection(id).is_none() {
             return false;
         }
         let key = self.ai.key(LEGACY_CONNECTION_ID);
+        let own = self.ai.key(id);
+        if !own.is_empty() && own != key {
+            return false;
+        }
         *self.ai.key_mut(id) = key;
         self.ai.parked_key_adopted_by = Some(id.to_string());
         true
@@ -2999,6 +3015,7 @@ impl AppConfig {
     /// key) to `path`. A parked key the user adopted is deleted only after both worked
     /// ([`Self::finish_parked_key_adoption`]).
     pub fn save_with_key_store(&mut self, path: &Path) -> Result<(), String> {
+        self.ai.drop_offer_for_keyed_connection();
         self.store_api_keys();
         self.save_to(path)?;
         if self.finish_parked_key_adoption() {

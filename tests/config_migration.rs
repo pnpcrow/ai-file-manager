@@ -1280,3 +1280,34 @@ fn a_restart_never_replaces_a_key_the_store_has_with_the_parked_key() {
     assert_eq!(store.peek(LEGACY_CONNECTION_ID).as_deref(), Some(KEY));
     assert!(next.ai.has_parked_key());
 }
+
+#[test]
+fn adopting_never_replaces_a_key_the_user_entered() {
+    // Probe S9c: the user types their own key for the new connection and saves while
+    // the offer is shown, then clicks "Use it here".
+    let dir = tempdir().unwrap();
+    let path = write_v0(&dir, "BuiltInSmartSynthesizer", "", "m", KEY);
+    let store = Arc::new(MemoryKeyStore::new());
+    let mut cfg = load(&path, &store);
+    let id = cfg.ai.add_connection(ConnectionPreset::Custom);
+    cfg.ai.routes.script = FeatureRoute::External(id.clone());
+    assert_eq!(cfg.ai.parked_key_offer.as_deref(), Some(id.as_str()));
+    *cfg.ai.key_mut(&id) = "sk-own-0123456789".into();
+    cfg.save_with_key_store(&path).unwrap();
+    assert_eq!(cfg.ai.parked_key_offer, None, "offer still shown");
+    assert!(!cfg.adopt_parked_key(&id), "own key replaced");
+    cfg.save_with_key_store(&path).unwrap();
+    assert_eq!(store.peek(&id).as_deref(), Some("sk-own-0123456789"));
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID).as_deref(), Some(KEY));
+    assert!(cfg.ai.has_parked_key());
+
+    // Typed but not saved yet: the offer goes away on the next frame, and adopting
+    // still refuses.
+    let id = cfg.ai.add_connection(ConnectionPreset::Custom);
+    assert_eq!(cfg.ai.parked_key_offer.as_deref(), Some(id.as_str()));
+    *cfg.ai.key_mut(&id) = "sk-typed-0123456789".into();
+    cfg.ai.drop_offer_for_keyed_connection();
+    assert_eq!(cfg.ai.parked_key_offer, None);
+    assert!(!cfg.adopt_parked_key(&id));
+    assert_eq!(cfg.ai.key(&id).expose(), "sk-typed-0123456789");
+}

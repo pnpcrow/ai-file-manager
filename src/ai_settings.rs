@@ -1076,6 +1076,7 @@ fn connection_row(
 /// Asks whether a key from the old settings, whose provider is not known, should be
 /// used for the connection just added. It is never attached without a yes.
 fn parked_key_offer_ui(ui: &mut egui::Ui, cfg: &mut AppConfig, is_ko: bool) -> bool {
+    cfg.ai.drop_offer_for_keyed_connection();
     let Some(id) = cfg.ai.parked_key_offer.clone() else {
         return false;
     };
