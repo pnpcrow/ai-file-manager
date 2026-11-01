@@ -257,46 +257,59 @@ impl FolderIndex {
         Ok(text)
     }
 
-    /// Opens `rel` for reading only when the file opened is the plain file inside the
-    /// folder that [`Self::update`] checked: a folder on the way swapped for a link
-    /// between the check and the open (so the open reads elsewhere) is caught by
-    /// checking again after the open that the path, through plain folders, still
-    /// names the very file opened (same device and inode). On Unix the last part is
-    /// opened without following a link, and without waiting on a pipe. On Windows
-    /// the file opened is checked to be a plain file, but a swap made between the
-    /// check and the open is not caught (a known limit).
+    /// Opens `rel` for reading only when it is a plain file inside the folder. On Unix
+    /// the path is walked one part at a time from the folder, each folder opened
+    /// relative to the one before without following a link, and the file itself
+    /// opened without following a link and without waiting on a pipe: a folder on
+    /// the way swapped for a link at any moment cannot lead the open elsewhere. On
+    /// Windows the file opened is checked to be a plain file, but a folder swapped
+    /// for a link after [`Self::update`] checked it is not caught (a known limit).
+    #[cfg(unix)]
     fn open_inside(&self, rel: &str) -> Result<fs::File, String> {
-        let path = self.full(rel);
-        let mut options = fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+        let at = |dir: Option<&OwnedFd>, name: &[u8], flags| -> Result<OwnedFd, String> {
+            let name = std::ffi::CString::new(name).map_err(|e| e.to_string())?;
+            let dir = dir.map_or(libc::AT_FDCWD, |d| d.as_raw_fd());
+            // SAFETY: `name` is a C string that outlives the call; `dir` is open.
+            let fd = unsafe { libc::openat(dir, name.as_ptr(), flags | libc::O_CLOEXEC) };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            // SAFETY: `fd` was just opened and nothing else owns it.
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        };
+        // Folders only need to be walked through, not listed.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const FOLDER: libc::c_int = libc::O_PATH | libc::O_DIRECTORY;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        const FOLDER: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY;
+        let parts: Vec<&str> = rel.split('/').collect();
+        let Some((name, folders)) = parts.split_last() else {
+            return Err("no file name".into());
+        };
+        if parts.iter().any(|p| matches!(*p, "" | "." | "..")) {
+            return Err("not a path inside the folder".into());
         }
-        let file = options.open(&path).map_err(|e| e.to_string())?;
-        let opened = file.metadata().map_err(|e| e.to_string())?;
-        if !opened.is_file() {
+        let mut dir = at(None, self.root.as_os_str().as_bytes(), FOLDER)?;
+        for folder in folders {
+            dir = at(Some(&dir), folder.as_bytes(), FOLDER | libc::O_NOFOLLOW)?;
+        }
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        let file = fs::File::from(at(Some(&dir), name.as_bytes(), flags)?);
+        if !file.metadata().map_err(|e| e.to_string())?.is_file() {
             return Err("not a plain file".into());
         }
-        self.still_names(rel, &opened)?;
         Ok(file)
     }
 
-    /// Whether `rel`, through plain folders, still names the file `opened` describes.
-    #[cfg(unix)]
-    fn still_names(&self, rel: &str, opened: &fs::Metadata) -> Result<(), String> {
-        use std::os::unix::fs::MetadataExt;
-        let named = fs::symlink_metadata(self.full(rel)).map_err(|e| e.to_string())?;
-        if self.through_link(rel) || (named.dev(), named.ino()) != (opened.dev(), opened.ino()) {
-            return Err("the file changed while it was opened".into());
-        }
-        Ok(())
-    }
-
     #[cfg(not(unix))]
-    fn still_names(&self, _rel: &str, _opened: &fs::Metadata) -> Result<(), String> {
-        Ok(())
+    fn open_inside(&self, rel: &str) -> Result<fs::File, String> {
+        let file = fs::File::open(self.full(rel)).map_err(|e| e.to_string())?;
+        if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+            return Err("not a plain file".into());
+        }
+        Ok(file)
     }
 
     /// The file cap, smaller for tests.
@@ -1404,39 +1417,87 @@ mod tests {
         assert_eq!(ix.vector_count(), 0);
     }
 
-    /// A folder swapped for a link between the check and the open: the file opened
-    /// is not read when the path no longer names it, and a link or a pipe at the
-    /// last part is not opened at all.
+    /// A folder swapped for a link between the check and the open: the open does not
+    /// go through it. A link or a pipe at the last part is not opened at all: a pipe
+    /// elsewhere reached through a link is not even touched (opening it would wake
+    /// whoever writes to it).
     #[cfg(unix)]
     #[test]
     fn a_file_swapped_while_it_is_opened_is_not_read() {
-        let t = setup(&[("d/a.txt", "inside"), ("b.txt", "x")]);
+        let t = setup(&[("d/e/a.txt", "inside"), ("b.txt", "x")]);
         let outside = t._tmp.path().join("outside");
-        fs::create_dir_all(&outside).unwrap();
-        fs::write(outside.join("a.txt"), "zebrasecret").unwrap();
+        fs::create_dir_all(outside.join("e")).unwrap();
+        fs::write(outside.join("e/a.txt"), "zebrasecret").unwrap();
         let ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
-        let inside = fs::metadata(t.root.join("d/a.txt")).unwrap();
-        let elsewhere = fs::metadata(outside.join("a.txt")).unwrap();
-        assert_eq!(ix.still_names("d/a.txt", &inside), Ok(()));
-        // Opened through a link, then swapped back: the path names another file.
-        assert!(ix.still_names("d/a.txt", &elsewhere).is_err());
-        assert!(ix.still_names("b.txt", &inside).is_err());
-        // Still a link when checked again.
+        assert!(ix.open_inside("d/e/a.txt").is_ok());
+        // A folder on the way is a link, at either depth.
         fs::rename(t.root.join("d"), t.root.join("d_real")).unwrap();
         std::os::unix::fs::symlink(&outside, t.root.join("d")).unwrap();
-        assert!(ix.open_inside("d/a.txt").is_err());
-        assert!(ix.still_names("d/a.txt", &elsewhere).is_err());
+        assert!(ix.open_inside("d/e/a.txt").is_err());
         fs::remove_file(t.root.join("d")).unwrap();
         fs::rename(t.root.join("d_real"), t.root.join("d")).unwrap();
-        assert!(ix.open_inside("d/a.txt").is_ok());
+        fs::rename(t.root.join("d/e"), t.root.join("d/e_real")).unwrap();
+        std::os::unix::fs::symlink(outside.join("e"), t.root.join("d/e")).unwrap();
+        assert!(ix.open_inside("d/e/a.txt").is_err());
+        fs::remove_file(t.root.join("d/e")).unwrap();
+        fs::rename(t.root.join("d/e_real"), t.root.join("d/e")).unwrap();
+        let mut file = ix.open_inside("d/e/a.txt").unwrap();
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut file, &mut text).unwrap();
+        assert_eq!(text, "inside");
+        // Not paths inside the folder.
+        for rel in [
+            "../outside/e/a.txt",
+            "d/../b.txt",
+            "./b.txt",
+            "d//e/a.txt",
+            "",
+        ] {
+            assert!(ix.open_inside(rel).is_err(), "{rel}");
+        }
         // A link or a pipe as the file itself.
-        std::os::unix::fs::symlink(outside.join("a.txt"), t.root.join("l.txt")).unwrap();
+        std::os::unix::fs::symlink(outside.join("e/a.txt"), t.root.join("l.txt")).unwrap();
         assert!(ix.open_inside("l.txt").is_err());
-        let fifo =
-            std::ffi::CString::new(t.root.join("p.txt").into_os_string().into_encoded_bytes())
-                .unwrap();
-        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let mkfifo = |p: &Path| {
+            let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        };
+        mkfifo(&t.root.join("p.txt"));
         assert!(ix.open_inside("p.txt").is_err());
+        // A pipe outside, through a link: its writer, waiting for a reader, stays waiting.
+        let pipe = outside.join("pipe");
+        mkfifo(&pipe);
+        std::os::unix::fs::symlink(&pipe, t.root.join("q.txt")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = {
+            let pipe = pipe.clone();
+            std::thread::spawn(move || {
+                let w = fs::OpenOptions::new().write(true).open(&pipe);
+                tx.send(()).unwrap();
+                drop(w);
+            })
+        };
+        // Opened again and again while the writer gets to waiting.
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        while std::time::Instant::now() < until {
+            assert!(ix.open_inside("q.txt").is_err());
+        }
+        let woken = rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .is_ok();
+        // Let the writer go.
+        let r = {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&pipe)
+                .unwrap()
+        };
+        rx.recv().ok();
+        writer.join().unwrap();
+        drop(r);
+        assert!(!woken, "the pipe outside was opened");
     }
 
     #[cfg(unix)]
