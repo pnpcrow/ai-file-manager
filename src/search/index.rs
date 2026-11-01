@@ -1174,6 +1174,7 @@ mod tests {
         assert!(ix.pending_embeddings().is_empty());
         assert_eq!(ix.vector_count(), 0);
         assert_eq!(fs::read_dir(t.dir.join("vectors")).unwrap().count(), 1);
+        // Another length each time: a write in the same clock tick keeps the time.
         fs::write(t.root.join("b.txt"), "dddd").unwrap();
         index_all(&mut ix);
         ix.set_model(Some(&m)).unwrap();
@@ -1182,7 +1183,7 @@ mod tests {
         embed_all(&mut ix, &m);
         // Parked changes reach the disk.
         ix.set_model(None).unwrap();
-        fs::write(t.root.join("b.txt"), "ffff").unwrap();
+        fs::write(t.root.join("b.txt"), "ffffff").unwrap();
         index_all(&mut ix);
         drop(ix);
         let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
@@ -1209,7 +1210,7 @@ mod tests {
         drop(ix);
         let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
         ix.set_model(None).unwrap();
-        fs::write(t.root.join("a.txt"), "eeee").unwrap();
+        fs::write(t.root.join("a.txt"), "eeeeeeeee").unwrap();
         index_all(&mut ix);
         drop(ix);
         let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
