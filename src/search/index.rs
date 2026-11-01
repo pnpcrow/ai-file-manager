@@ -92,6 +92,10 @@ struct State {
     morph: bool,
     /// Keyed by the path inside the folder, with `/` between parts.
     files: BTreeMap<String, FileEntry>,
+    /// Files changed while no vectors were loaded (no model): vectors on disk may be
+    /// out of date, so the next model loaded starts over.
+    #[serde(default)]
+    vectors_stale: bool,
 }
 
 /// The file being read, so a read that ends the app is not tried again.
@@ -138,6 +142,10 @@ pub struct FolderIndex {
     text: FullText,
     /// The picked model's key and vectors.
     vectors: Option<(String, VectorFile)>,
+    /// The model's vectors, unused while the model is unavailable (a model file gone
+    /// for a moment, say): kept, and changes still remove from them, so the same
+    /// model coming back does not embed everything again.
+    parked: Option<(String, VectorFile)>,
     vectors_dirty: bool,
     /// Files the model failed on this session, not tried again until they change.
     embed_failed: BTreeSet<String>,
@@ -171,6 +179,7 @@ impl FolderIndex {
             state,
             text,
             vectors: None,
+            parked: None,
             vectors_dirty: false,
             embed_failed: BTreeSet::new(),
             max_files: MAX_FILES,
@@ -430,10 +439,7 @@ impl FolderIndex {
             Some(Ok(t)) => (Text::Read(t.chars().count() as u64), t),
         };
         self.text.upsert(rel, &name, &body)?;
-        if let Some((_, v)) = &mut self.vectors {
-            v.remove(rel);
-            self.vectors_dirty = true;
-        }
+        self.drop_vectors(rel);
         self.embed_failed.remove(rel);
         self.state.files.insert(
             rel.to_string(),
@@ -459,11 +465,20 @@ impl FolderIndex {
             .collect();
         for k in gone {
             self.text.remove(&k);
-            if let Some((_, v)) = &mut self.vectors {
-                v.remove(&k);
+            self.drop_vectors(&k);
+            self.state.files.remove(&k);
+        }
+    }
+
+    /// Removes `rel`'s vectors, in use or parked; with none loaded, marks those on
+    /// disk out of date.
+    fn drop_vectors(&mut self, rel: &str) {
+        match (&mut self.vectors, &mut self.parked) {
+            (Some((_, v)), _) | (None, Some((_, v))) => {
+                v.remove(rel);
                 self.vectors_dirty = true;
             }
-            self.state.files.remove(&k);
+            (None, None) => self.state.vectors_stale = true,
         }
     }
 
@@ -473,7 +488,7 @@ impl FolderIndex {
         // Vectors first: a changed file's old vectors are gone from disk before the
         // file list says it was read, so a stop in between reads it again.
         if self.vectors_dirty {
-            if let Some((key, v)) = &self.vectors {
+            if let Some((key, v)) = self.vectors.as_ref().or(self.parked.as_ref()) {
                 v.save(&self.vectors_path(key))?;
             }
             self.vectors_dirty = false;
@@ -492,14 +507,29 @@ impl FolderIndex {
         self.vectors_dir().join(vectors::file_name(key))
     }
 
-    /// Uses `model`'s vectors (None: meaning search off). Vectors of any other model
-    /// or settings are deleted: changing the model makes the index again.
+    /// Uses `model`'s vectors. None (meaning search off, or the model unavailable)
+    /// parks the vectors in use: kept on disk and up to date, and used again when the
+    /// same model comes back. Vectors of any other model or settings are deleted:
+    /// changing the model makes the index again.
     pub fn set_model(&mut self, model: Option<&EmbedModel>) -> Result<(), String> {
-        let key = model.map(EmbedModel::index_key);
-        if self.vectors.as_ref().map(|(k, _)| k) == key.as_ref() && key.is_some() {
+        let Some(model) = model else {
+            if let Some(v) = self.vectors.take() {
+                self.parked = Some(v);
+            }
+            return Ok(());
+        };
+        let key = model.index_key();
+        if self.vectors.as_ref().is_some_and(|(k, _)| *k == key) {
             return Ok(());
         }
+        if let Some(v) = self.parked.take_if(|(k, _)| *k == key) {
+            self.vectors = Some(v);
+            return Ok(());
+        }
+        let key = Some(key);
+        let model = Some(model);
         self.vectors = None;
+        self.parked = None;
         self.vectors_dirty = false;
         self.embed_failed.clear();
         let keep = key.as_ref().map(|k| vectors::file_name(k));
@@ -514,12 +544,19 @@ impl FolderIndex {
             return Ok(());
         };
         let dim = model.dim as usize;
-        let mut v = match VectorFile::load(&self.vectors_path(&key), &key, dim) {
+        let loaded = match self.state.vectors_stale {
+            true => Err(LoadError::Missing),
+            false => VectorFile::load(&self.vectors_path(&key), &key, dim),
+        };
+        let mut v = match loaded {
             Ok(v) => v,
             Err(LoadError::Missing | LoadError::OtherModel | LoadError::Damaged(_)) => {
+                // Written over at the next commit.
+                self.vectors_dirty = self.state.vectors_stale;
                 VectorFile::new(&key, dim)?
             }
         };
+        self.state.vectors_stale = false;
         // Files changed while another model was in use are embedded again.
         let current: BTreeSet<&String> = self.state.files.keys().collect();
         v.retain_paths(|p| current.contains(&p.to_string()));
@@ -1129,12 +1166,58 @@ mod tests {
         assert_eq!(ix.pending_embeddings().len(), 2);
         let files = fs::read_dir(t.dir.join("vectors")).unwrap().count();
         assert_eq!(files, 0);
-        // Meaning search off: no vectors kept.
+        // Meaning search off, or the model file gone for a moment: the vectors are
+        // kept, and the same model coming back embeds only what changed meanwhile.
         ix.set_model(Some(&m)).unwrap();
         embed_all(&mut ix, &m);
         ix.set_model(None).unwrap();
         assert!(ix.pending_embeddings().is_empty());
-        assert_eq!(fs::read_dir(t.dir.join("vectors")).unwrap().count(), 0);
+        assert_eq!(ix.vector_count(), 0);
+        assert_eq!(fs::read_dir(t.dir.join("vectors")).unwrap().count(), 1);
+        fs::write(t.root.join("b.txt"), "dddd").unwrap();
+        index_all(&mut ix);
+        ix.set_model(Some(&m)).unwrap();
+        assert_eq!(ix.pending_embeddings(), ["b.txt"]);
+        assert_eq!(ix.vector_count(), 1);
+        embed_all(&mut ix, &m);
+        // Parked changes reach the disk.
+        ix.set_model(None).unwrap();
+        fs::remove_file(t.root.join("b.txt")).unwrap();
+        index_all(&mut ix);
+        drop(ix);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        ix.set_model(Some(&m)).unwrap();
+        assert_eq!(ix.vector_count(), 1);
+        assert!(ix.pending_embeddings().is_empty());
+        // A restart with no model and no change keeps them too.
+        drop(ix);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        ix.set_model(None).unwrap();
+        index_all(&mut ix);
+        ix.set_model(Some(&m)).unwrap();
+        assert_eq!(ix.vector_count(), 1);
+        // A file changed while no vectors were loaded at all: those on disk may be
+        // out of date, so the model starts over (and says so on disk).
+        drop(ix);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        ix.set_model(None).unwrap();
+        fs::write(t.root.join("a.txt"), "eeee").unwrap();
+        index_all(&mut ix);
+        drop(ix);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        ix.set_model(Some(&m)).unwrap();
+        assert_eq!(ix.vector_count(), 0);
+        assert_eq!(ix.pending_embeddings(), ["a.txt"]);
+        ix.commit().unwrap();
+        drop(ix);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        ix.set_model(Some(&m)).unwrap();
+        assert_eq!(ix.vector_count(), 0);
+        embed_all(&mut ix, &m);
+        drop(ix);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        ix.set_model(Some(&m)).unwrap();
+        assert_eq!(ix.vector_count(), 1);
     }
 
     #[test]
