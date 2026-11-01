@@ -1378,3 +1378,42 @@ fn a_parked_entry_deleted_before_the_last_save_clears_the_parked_flag() {
     let text = fs::read_to_string(&path).unwrap();
     assert!(!text.contains("legacy_key_parked") && !text.contains("parked_key_adopted_by"));
 }
+
+#[test]
+fn adopting_without_a_free_parked_key_changes_nothing() {
+    // No parked key at all.
+    let dir = tempdir().unwrap();
+    let path = write_v0(&dir, "BuiltInSmartSynthesizer", "", "m", "");
+    let store = Arc::new(MemoryKeyStore::new());
+    let mut cfg = load(&path, &store);
+    let id = cfg.ai.add_connection(ConnectionPreset::Custom);
+    assert!(!cfg.adopt_parked_key(&id));
+    assert_eq!(cfg.ai.parked_key_adopted_by, None);
+
+    // The parked key is already being adopted by another connection.
+    let store = Arc::new(MemoryKeyStore::new());
+    let (_dir, _path, mut cfg, first) = adopted(&store);
+    let second = cfg.ai.add_connection(ConnectionPreset::Custom);
+    assert!(!cfg.adopt_parked_key(&second));
+    assert_eq!(cfg.ai.key(&second).expose(), "");
+    assert_eq!(
+        cfg.ai.parked_key_adopted_by.as_deref(),
+        Some(first.as_str())
+    );
+}
+
+#[test]
+fn a_pending_adoption_for_a_missing_connection_is_dropped_at_start() {
+    let store = Arc::new(MemoryKeyStore::new());
+    let (_dir, path, mut cfg, id) = adopted(&store);
+    cfg.ai.connections.retain(|c| c.id != id);
+    cfg.save_to(&path).unwrap();
+    let next = load(&path, &store);
+    assert!(
+        !next.ai.keys.contains_key(&id),
+        "slot made for a missing connection"
+    );
+    assert_eq!(next.ai.parked_key_adopted_by, None);
+    assert!(next.ai.has_parked_key());
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID).as_deref(), Some(KEY));
+}
