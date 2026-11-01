@@ -3081,6 +3081,7 @@ impl AiCommanderApp {
                     ui.add_space(6.0);
                     egui::ScrollArea::vertical()
                         .max_height(420.0)
+                        .min_scrolled_height(360.0)
                         .show(ui, |ui| {
                             for (i, notice) in crate::notices::NOTICES.iter().enumerate() {
                                 crate::ui_kit::card(ui, |ui| {
