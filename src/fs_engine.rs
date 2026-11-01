@@ -457,9 +457,16 @@ pub fn rename_problem(target: &Path, new_name: &str) -> Option<RenameError> {
         return None;
     }
     let dst = target.parent()?.join(name);
-    let case_only = current.to_string_lossy().to_lowercase() == name.to_lowercase();
+    // Unix compares the entries themselves (a.txt and A.txt can be two files there);
+    // Windows names ignore case, so a case-only change names the item itself.
+    let case_only = cfg!(not(unix)) && differs_only_in_case(&current.to_string_lossy(), name);
     let taken = fs::symlink_metadata(&dst).is_ok() && !same_entry(target, &dst) && !case_only;
     taken.then_some(RenameError::Exists)
+}
+
+/// Whether two names differ only in the case of their letters.
+fn differs_only_in_case(a: &str, b: &str) -> bool {
+    a != b && a.to_lowercase() == b.to_lowercase()
 }
 
 /// Whether `a` and `b` are the same directory entry (e.g. `a.txt` and `A.txt` on a
@@ -1017,11 +1024,23 @@ mod rename_tests {
             (" b.txt ", Some(E::Exists)),
             ("dir", Some(E::Exists)),
             ("a.txt", None),
-            ("A.txt", None),
             ("c.txt", None),
         ] {
             assert_eq!(rename_problem(&a, name), want, "{name:?}");
         }
+        // A case-only change is not a clash, unless (on unix) another file has
+        // that name.
+        if !same_entry(&a, &tmp.path().join("A.txt")) {
+            assert_eq!(rename_problem(&a, "A.txt"), None);
+            #[cfg(unix)]
+            {
+                fs::write(tmp.path().join("A.txt"), "A").unwrap();
+                assert_eq!(rename_problem(&a, "A.txt"), Some(E::Exists));
+            }
+        }
+        assert!(differs_only_in_case("a.txt", "A.TXT"));
+        assert!(!differs_only_in_case("a.txt", "a.txt"));
+        assert!(!differs_only_in_case("a.txt", "b.txt"));
         assert_eq!(fs::read_to_string(&a).unwrap(), "a");
         assert_eq!(fs::read_to_string(tmp.path().join("b.txt")).unwrap(), "b");
     }

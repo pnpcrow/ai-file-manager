@@ -3142,11 +3142,10 @@ impl AiCommanderApp {
                         None,
                         i18n.common_cancel(),
                     );
-                    (choice, live)
+                    choice
                 });
                 let entered = ctx.input(|i| i.key_pressed(egui::Key::Enter));
-                let (choice, live) = shown.inner.unzip();
-                let confirm = match choice.flatten() {
+                let confirm = match shown.inner.flatten() {
                     Some(DialogChoice::Confirm) => true,
                     Some(DialogChoice::Cancel) => {
                         close_modal = true;
@@ -3154,10 +3153,7 @@ impl AiCommanderApp {
                     }
                     _ => entered,
                 };
-                if let (true, Some(Some(e))) = (confirm, live) {
-                    // Enter on a refused name keeps the dialog open with the reason.
-                    *problem = Some(e);
-                } else if confirm {
+                if confirm {
                     // A refused name keeps the dialog open with the reason; nothing
                     // is ever merged into the parent or overwritten.
                     match crate::fs_engine::rename_entry(target_path, new_name) {
