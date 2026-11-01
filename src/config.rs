@@ -2223,6 +2223,8 @@ pub struct AppConfig {
     pub layout: LayoutConfig,
     pub menubar: MenuBarConfig,
     pub ai: AiConfig,
+    /// Search in the open folder: the meaning-search models and the one picked.
+    pub search: crate::search::models::SearchConfig,
     pub bookmarks: Vec<PathBuf>,
     /// A font file the user picked to draw the app with instead of the embedded
     /// Pretendard (see [`crate::fonts`]). Unset: Pretendard.
@@ -2279,6 +2281,7 @@ impl Default for AppConfig {
             layout: LayoutConfig::default(),
             menubar: MenuBarConfig::default(),
             ai: AiConfig::default(),
+            search: crate::search::models::SearchConfig::default(),
             bookmarks,
             ui_font: None,
             save_blocked_for: None,

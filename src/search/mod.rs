@@ -7,3 +7,4 @@ pub mod fulltext;
 pub mod vectors;
 pub mod query;
 pub mod fuse;
+pub mod models;
