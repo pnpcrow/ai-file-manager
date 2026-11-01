@@ -565,8 +565,33 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
         parent_inside(p, &root) && fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() == dir)
     };
     let free = |p: &Path| parent_inside(p, &root) && fs::symlink_metadata(p).is_err();
+    // Paths of later entries left undone: an earlier entry on one of them (or
+    // inside or above one) waits for them, so it never acts on what is there now
+    // and is not counted done while a later step still needs its path.
+    let mut held: Vec<PathBuf> = Vec::new();
     for (i, e) in log.entries.iter().enumerate().rev() {
         if log.done.contains(&i) {
+            continue;
+        }
+        let paths = touched(e);
+        // A made folder is removed only when empty, so one above a held path can
+        // try: it stays while anything is left in it.
+        let made = matches!(e, Entry::MadeDir { .. });
+        if paths.iter().any(|p| {
+            held.iter()
+                .any(|h| p.starts_with(h) || (!made && h.starts_with(p)))
+        }) {
+            held.extend(paths.iter().map(|p| p.to_path_buf()));
+            let at = paths[0].display();
+            out.skipped.push(if is_ko {
+                format!(
+                    "'{at}'은(는) 같은 경로의 뒤 단계를 되돌리지 못해 미뤘습니다. 그 단계를 정리한 뒤 다시 되돌려 주세요"
+                )
+            } else {
+                format!(
+                    "Left '{at}' for later: a later step on the same path could not be undone. Undo again once that is sorted out"
+                )
+            });
             continue;
         }
         // A rename that fails because it would cross drives is told apart.
@@ -659,7 +684,10 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
         if done {
             out.restored += usize::from(!quiet);
             log.done.push(i);
-        } else if let Some(names) = kept {
+            continue;
+        }
+        held.extend(paths.iter().map(|p| p.to_path_buf()));
+        if let Some(names) = kept {
             out.skipped.push(if is_ko {
                 format!(
                     "'{}' 폴더는 이번 작업이 기록하지 않은 항목이 들어 있어 그 위 폴더와 함께 남겨 두었습니다: {}",
@@ -703,6 +731,20 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
     out.complete = log.done.len() == log.entries.len();
     log.undone = out.complete;
     out
+}
+
+/// The paths in the working folder an entry's undo acts on.
+fn touched(e: &Entry) -> Vec<&Path> {
+    match e {
+        Entry::Trashed { original, .. } | Entry::BackedUp { original, .. } => vec![original],
+        Entry::Moved { from, to, .. } => vec![from, to],
+        Entry::Created { path, .. }
+        | Entry::MadeDir { path }
+        | Entry::Intent {
+            part: Some(path), ..
+        } => vec![path],
+        Entry::Intent { part: None, .. } => Vec::new(),
+    }
 }
 
 /// Bytes in the files under `p` (or of the file `p`), links not followed.
