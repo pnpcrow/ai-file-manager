@@ -524,6 +524,81 @@ pub fn move_path(src: &Path, dst: &Path) -> Result<(), String> {
     delete_path(src)
 }
 
+/// Why the rename dialog cannot use a new name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenameError {
+    /// Empty or only spaces.
+    EmptyName,
+    /// `.` or `..`, which name the folder itself or its parent.
+    DotName,
+    /// Has `/` or `\`, which would move the item elsewhere.
+    HasSeparator,
+    /// Something else already has the name; nothing is ever overwritten.
+    Exists,
+    /// The file system refused (the message of the error).
+    Failed(String),
+}
+
+/// The new name typed into the rename dialog, trimmed, if it names an item in the
+/// same folder.
+pub fn check_new_name(name: &str) -> Result<&str, RenameError> {
+    let name = name.trim();
+    if name.is_empty() {
+        Err(RenameError::EmptyName)
+    } else if name == "." || name == ".." {
+        Err(RenameError::DotName)
+    } else if name.contains(['/', '\\']) {
+        Err(RenameError::HasSeparator)
+    } else {
+        Ok(name)
+    }
+}
+
+/// Renames `target` to `new_name` in the same folder. Refuses a name that is empty,
+/// `.`/`..` or has a path separator, and never replaces an existing item. Returns the
+/// new path, or `None` when the name did not change.
+pub fn rename_entry(target: &Path, new_name: &str) -> Result<Option<PathBuf>, RenameError> {
+    let name = check_new_name(new_name)?;
+    let failed = |e: std::io::Error| RenameError::Failed(e.to_string());
+    let parent = target
+        .parent()
+        .ok_or_else(|| RenameError::Failed(format!("no parent folder: {}", target.display())))?;
+    if target.file_name().is_some_and(|n| n == name) {
+        return Ok(None);
+    }
+    let dst = parent.join(name);
+    if same_entry(target, &dst) {
+        // Only the case of the letters changes, on a file system that ignores it.
+        fs::rename(target, &dst).map_err(failed)?;
+    } else {
+        crate::action_plan::rename_new(target, &dst).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                RenameError::Exists
+            } else {
+                failed(e)
+            }
+        })?;
+    }
+    Ok(Some(dst))
+}
+
+/// Whether `a` and `b` are the same directory entry (e.g. `a.txt` and `A.txt` on a
+/// file system that ignores case). Symlinks are not followed.
+#[cfg(unix)]
+fn same_entry(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+/// Windows renames `a.txt` to `A.txt` without replacing, so no check is needed.
+#[cfg(not(unix))]
+fn same_entry(_: &Path, _: &Path) -> bool {
+    false
+}
+
 pub fn delete_path(target: &Path) -> Result<(), String> {
     if !target.exists() {
         return Ok(());
@@ -968,4 +1043,78 @@ pub fn combine_file_parts(first_part: &Path, output_path: &Path) -> Result<u64, 
     }
 
     Ok(total_written)
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+
+    #[test]
+    fn names_that_leave_the_folder_are_refused() {
+        for (name, e) in [
+            ("", RenameError::EmptyName),
+            ("   ", RenameError::EmptyName),
+            (".", RenameError::DotName),
+            (" .. ", RenameError::DotName),
+            ("a/b", RenameError::HasSeparator),
+            ("a\\b", RenameError::HasSeparator),
+            ("../x", RenameError::HasSeparator),
+        ] {
+            assert_eq!(check_new_name(name), Err(e), "{name:?}");
+        }
+        assert_eq!(check_new_name("  new.txt "), Ok("new.txt"));
+        assert_eq!(check_new_name("...x"), Ok("...x"));
+    }
+
+    /// A folder renamed to an empty name stays as it is, with its files; before,
+    /// it was merged into its parent and deleted.
+    #[test]
+    fn a_bad_name_leaves_the_folder_and_its_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("sub");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("inner.txt"), "in").unwrap();
+        fs::write(tmp.path().join("inner.txt"), "out").unwrap();
+        for name in ["", " ", ".", "..", "x/y"] {
+            assert!(rename_entry(&dir, name).is_err(), "{name:?}");
+            assert_eq!(fs::read_to_string(dir.join("inner.txt")).unwrap(), "in");
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("inner.txt")).unwrap(),
+                "out"
+            );
+        }
+    }
+
+    #[test]
+    fn an_existing_name_is_never_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a.txt");
+        let b = tmp.path().join("b.txt");
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        assert_eq!(rename_entry(&a, "b.txt"), Err(RenameError::Exists));
+        assert_eq!(fs::read_to_string(&a).unwrap(), "a");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "b");
+        // A folder with the name is not replaced either.
+        let d = tmp.path().join("d");
+        fs::create_dir(&d).unwrap();
+        fs::write(d.join("keep"), "k").unwrap();
+        let e = tmp.path().join("e");
+        fs::create_dir(&e).unwrap();
+        assert_eq!(rename_entry(&e, "d"), Err(RenameError::Exists));
+        assert_eq!(fs::read_to_string(d.join("keep")).unwrap(), "k");
+        assert!(e.is_dir());
+    }
+
+    #[test]
+    fn a_good_name_renames_in_the_same_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a.txt");
+        fs::write(&a, "a").unwrap();
+        assert_eq!(rename_entry(&a, "a.txt"), Ok(None));
+        let new = tmp.path().join("new name.txt");
+        assert_eq!(rename_entry(&a, " new name.txt "), Ok(Some(new.clone())));
+        assert!(!a.exists());
+        assert_eq!(fs::read_to_string(&new).unwrap(), "a");
+    }
 }

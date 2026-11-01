@@ -1051,6 +1051,57 @@ impl I18n {
         }
     }
 
+    /// Why the rename dialog cannot use the name typed.
+    pub fn rename_error(&self, e: &crate::fs_engine::RenameError) -> String {
+        use crate::fs_engine::RenameError as E;
+        let text = match e {
+            E::EmptyName => [
+                "새 이름을 입력하세요.",
+                "Type a new name.",
+                "新しい名前を入力してください。",
+                "请输入新名称。",
+                "Escribe un nombre nuevo.",
+                "Geben Sie einen neuen Namen ein.",
+            ],
+            E::DotName => [
+                "'.'이나 '..'은 이름으로 쓸 수 없습니다.",
+                "'.' and '..' cannot be used as a name.",
+                "「.」や「..」は名前に使えません。",
+                "不能使用“.”或“..”作为名称。",
+                "'.' y '..' no se pueden usar como nombre.",
+                "„.“ und „..“ sind als Name nicht erlaubt.",
+            ],
+            E::HasSeparator => [
+                "이름에 / 나 \\ 를 넣을 수 없습니다.",
+                "A name cannot contain / or \\.",
+                "名前に / や \\ は使えません。",
+                "名称不能包含 / 或 \\。",
+                "Un nombre no puede contener / ni \\.",
+                "Ein Name darf weder / noch \\ enthalten.",
+            ],
+            E::Exists => [
+                "같은 이름의 항목이 이미 있습니다. 덮어쓰지 않습니다.",
+                "An item with this name already exists. It is not overwritten.",
+                "同じ名前の項目がすでにあります。上書きはしません。",
+                "已存在同名项目，不会覆盖。",
+                "Ya existe un elemento con ese nombre. No se sobrescribe.",
+                "Ein Element mit diesem Namen existiert bereits. Es wird nicht überschrieben.",
+            ],
+            E::Failed(msg) => {
+                let lead = self.pick([
+                    "이름을 바꾸지 못했습니다",
+                    "Could not rename",
+                    "名前を変更できませんでした",
+                    "无法重命名",
+                    "No se pudo cambiar el nombre",
+                    "Umbenennen fehlgeschlagen",
+                ]);
+                return format!("{lead}: {msg}");
+            }
+        };
+        self.pick(text).to_string()
+    }
+
     pub fn common_close(&self) -> &'static str {
         self.pick(["닫기", "Close", "閉じる", "关闭", "Cerrar", "Schließen"])
     }
@@ -1858,6 +1909,27 @@ mod u2_tests {
                 "{lang:?}"
             );
             assert!(i.notices_rust_count(339).contains("339"), "{lang:?}");
+        }
+    }
+
+    /// Every rename refusal is told in all six languages.
+    #[test]
+    fn rename_errors_are_in_six_languages() {
+        use crate::fs_engine::RenameError as E;
+        for e in [
+            E::EmptyName,
+            E::DotName,
+            E::HasSeparator,
+            E::Exists,
+            E::Failed("denied".into()),
+        ] {
+            let texts: Vec<_> = ALL.iter().map(|l| I18n::new(*l).rename_error(&e)).collect();
+            for (i, a) in texts.iter().enumerate() {
+                assert!(!a.trim().is_empty());
+                for b in &texts[i + 1..] {
+                    assert_ne!(a, b, "{e:?}");
+                }
+            }
         }
     }
 

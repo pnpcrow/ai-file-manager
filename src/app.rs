@@ -36,6 +36,8 @@ pub enum ModalDialog {
     RenameSingle {
         target_path: PathBuf,
         new_name: String,
+        /// Why the last name tried was refused; the dialog stays open.
+        problem: Option<crate::fs_engine::RenameError>,
     },
     ConfirmDelete {
         targets: Vec<PathBuf>,
@@ -2810,6 +2812,7 @@ impl AiCommanderApp {
                     self.modal = ModalDialog::RenameSingle {
                         target_path: path,
                         new_name: name,
+                        problem: None,
                     };
                 }
                 DeferredPaneAction::ConfirmDelete(targets) => {
@@ -2998,6 +3001,7 @@ impl AiCommanderApp {
             ModalDialog::RenameSingle {
                 target_path,
                 new_name,
+                problem,
             } => {
                 let shown = crate::ui_kit::modal(ctx, "file_rename", 420.0, |ui| {
                     crate::ui_kit::title(ui, i18n.dlg_rename(), None);
@@ -3005,6 +3009,14 @@ impl AiCommanderApp {
                     let field =
                         ui.add(egui::TextEdit::singleline(new_name).desired_width(f32::INFINITY));
                     field.request_focus();
+                    if field.changed() {
+                        *problem = None;
+                    }
+                    if let Some(e) = problem.as_ref() {
+                        let p = crate::ui_kit::Palette::of(ui);
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(i18n.rename_error(e)).color(p.danger));
+                    }
                     ui.add_space(10.0);
                     dialog_buttons(ui, i18n.dlg_rename(), false, i18n.common_cancel())
                 });
@@ -3018,13 +3030,17 @@ impl AiCommanderApp {
                     _ => entered,
                 };
                 if confirm {
-                    if let Some(parent) = target_path.parent() {
-                        let dst = parent.join(new_name.trim());
-                        if move_path(target_path, &dst).is_ok() {
-                            self.window_mgr.refresh_all_windows(show_hidden);
+                    // A refused name keeps the dialog open with the reason; nothing
+                    // is ever merged into the parent or overwritten.
+                    match crate::fs_engine::rename_entry(target_path, new_name) {
+                        Ok(renamed) => {
+                            if renamed.is_some() {
+                                self.window_mgr.refresh_all_windows(show_hidden);
+                            }
+                            close_modal = true;
                         }
+                        Err(e) => *problem = Some(e),
                     }
-                    close_modal = true;
                 }
                 if shown.dismissed {
                     close_modal = true;
@@ -4572,6 +4588,64 @@ mod modal_focus_tests {
             }
             assert!(file.exists(), "{frames:?}");
         }
+    }
+
+    fn rename_with_enter(app: &mut AiCommanderApp, target: &std::path::Path, name: &str) {
+        app.modal = super::ModalDialog::RenameSingle {
+            target_path: target.to_path_buf(),
+            new_name: name.to_string(),
+            problem: None,
+        };
+        let ctx = egui::Context::default();
+        run(app, &ctx, &[]);
+        run(app, &ctx, &[egui::Key::Enter]);
+    }
+
+    /// A refused name keeps the rename dialog open with the reason, and nothing on
+    /// disk changes: no merge into the parent, no overwrite.
+    #[test]
+    fn a_refused_rename_changes_nothing_and_says_why() {
+        use crate::fs_engine::RenameError as E;
+        for (name, why) in [
+            ("", E::EmptyName),
+            ("  ", E::EmptyName),
+            ("..", E::DotName),
+            ("x/y", E::HasSeparator),
+            ("b.txt", E::Exists),
+        ] {
+            let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+            app.ai_settings.open = false;
+            let files = tmp.path().join("files");
+            let sub = files.join("sub");
+            std::fs::create_dir(&sub).unwrap();
+            std::fs::write(sub.join("a.txt"), "inner").unwrap();
+            std::fs::write(files.join("b.txt"), "b").unwrap();
+            let target = if why == E::Exists {
+                files.join("a.txt")
+            } else {
+                sub.clone()
+            };
+            rename_with_enter(&mut app, &target, name);
+            assert!(
+                matches!(&app.modal, super::ModalDialog::RenameSingle { problem: Some(p), .. } if *p == why),
+                "{name:?}: {:?}",
+                app.modal
+            );
+            assert_eq!(std::fs::read_to_string(sub.join("a.txt")).unwrap(), "inner");
+            assert_eq!(std::fs::read_to_string(files.join("a.txt")).unwrap(), "x");
+            assert_eq!(std::fs::read_to_string(files.join("b.txt")).unwrap(), "b");
+        }
+    }
+
+    #[test]
+    fn a_good_rename_closes_the_dialog() {
+        let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let files = tmp.path().join("files");
+        rename_with_enter(&mut app, &files.join("a.txt"), "c.txt");
+        assert!(matches!(app.modal, super::ModalDialog::None));
+        assert_eq!(std::fs::read_to_string(files.join("c.txt")).unwrap(), "x");
+        assert!(!files.join("a.txt").exists());
     }
 
     /// The open-source notices window stays until Escape and keeps the screen inert.
