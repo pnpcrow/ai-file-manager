@@ -749,12 +749,12 @@ mod tests {
         wait(&e, "read", |s| s.phase == Phase::Ready && s.files == 3);
         ask(&e, 1, "고양이");
         assert_eq!(fake.reads.load(Ordering::SeqCst), 0);
-        let a = ask(&e, 2, "고양이 제일 새로운 거");
+        let a = ask(&e, 2, "고양이 무거운 거");
         assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
         assert_eq!(names(&a), vec!["pets.txt"]);
         // Off: never asked.
         e.set_read_questions(false);
-        ask(&e, 3, "고양이 제일 새로운 거");
+        ask(&e, 3, "고양이 무거운 거");
         assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
     }
 }

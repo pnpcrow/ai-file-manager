@@ -129,6 +129,28 @@ const FILLER: &[&str] = &[
     "에서",
     "중에",
     "중",
+    "것",
+    "거",
+    "것부터",
+    "것들",
+    // What was done to a file; the date says when, the word itself is not in it.
+    "수정한",
+    "수정된",
+    "고친",
+    "만든",
+    "만들어진",
+    "저장한",
+    "저장된",
+    "바뀐",
+    "바꾼",
+    "변경된",
+    "변경한",
+    "작성한",
+    "생성된",
+    "편집한",
+    "받은",
+    "다운받은",
+    "올린",
 ];
 
 /// Particles taken off the end of a word, longest first.
@@ -213,7 +235,7 @@ fn number(s: &str) -> Option<(i64, &str)> {
     Some((s[..end].parse().ok()?, &s[end..]))
 }
 
-fn korean_number(s: &str) -> Option<(i64, &str)> {
+pub(crate) fn korean_number(s: &str) -> Option<(i64, &str)> {
     if let Some(n) = number(s) {
         return Some(n);
     }
@@ -427,8 +449,55 @@ pub fn parse(query: &str, today: Date) -> SearchIntent {
                 if let Some(r) = within(n, today) {
                     intent.modified = Some(r);
                     i += 2;
+                    // "최근 7일 동안"
+                    if words
+                        .get(i)
+                        .is_some_and(|x| matches!(strip_particle(x), "동안" | "이내" | "안에"))
+                    {
+                        i += 1;
+                    }
                     continue;
                 }
+            }
+            // "두 달 전", "3 일 전": number, unit, "전" as three words.
+            if let Some(after) = words.get(i + 2).map(|x| strip_particle(x)) {
+                if matches!(after, "전" | "전에")
+                    && korean_number(w).is_some_and(|(_, r)| r.is_empty())
+                {
+                    if let Some(r) = ago(&joined, today) {
+                        intent.modified = Some(r);
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+            // "가장 큰", "제일 오래된": an order.
+            if matches!(w, "가장" | "제일") {
+                let sort = match n {
+                    "큰" | "무거운" => Some(SortKey::Largest),
+                    "오래된" | "옛날" => Some(SortKey::Oldest),
+                    "최근" | "최신" | "새로운" => Some(SortKey::Newest),
+                    _ => None,
+                };
+                if let Some(s) = sort {
+                    intent.sort = Some(s);
+                    i += 2;
+                    continue;
+                }
+            }
+            // "용량 큰 (순서로)", "큰 순서로".
+            if (matches!(w, "용량" | "크기") && n == "큰")
+                || (w == "큰" && matches!(n, "순" | "순서" | "순으로" | "순서로"))
+            {
+                intent.sort = Some(SortKey::Largest);
+                i += 2;
+                if words
+                    .get(i)
+                    .is_some_and(|x| matches!(*x, "순" | "순서" | "순으로" | "순서로"))
+                {
+                    i += 1;
+                }
+                continue;
             }
             if let (Some((yy, "년")), Some(m)) = (number(w), number(n)) {
                 let r = match m {
@@ -541,7 +610,9 @@ pub fn parse(query: &str, today: Date) -> SearchIntent {
         }
         // Order.
         let sort = match lower.as_str() {
-            "최신순" | "최근순" | "최신" | "최근" | "새로운" => Some(SortKey::Newest),
+            "최신순" | "최근순" | "최신" | "최근" | "새로운" | "요즘" | "요새" => {
+                Some(SortKey::Newest)
+            }
             "오래된순" | "오래된" | "옛날" => Some(SortKey::Oldest),
             "큰순" | "용량순" | "크기순" => Some(SortKey::Largest),
             _ => None,
@@ -600,6 +671,13 @@ fn push_unique(v: &mut Vec<String>, s: &str) {
 
 /// "3일", "2주", "한달", "1년" before "전": the day, week, month or year that long ago.
 fn ago(w: &str, today: Date) -> Option<DateRange> {
+    if let Some(n) = match w {
+        "열흘" => Some(10),
+        "보름" => Some(15),
+        _ => None,
+    } {
+        return Some(day(add_days(today, -n)));
+    }
     let (n, unit) = korean_number(w)?;
     match unit {
         "일" => Some(day(add_days(today, -n))),
@@ -795,6 +873,53 @@ mod tests {
         assert_eq!(p("한글 문서").extensions, ["hwp", "hwpx"]);
         assert_eq!(p("최신순 회의록").sort, Some(SortKey::Newest));
         assert_eq!(p("오래된 순서").sort, Some(SortKey::Oldest));
+        for (q, sort) in [
+            ("가장 큰 파일", SortKey::Largest),
+            ("제일 오래된 문서", SortKey::Oldest),
+            ("용량 큰 순서로 보여 줘", SortKey::Largest),
+            ("큰 순서로", SortKey::Largest),
+            ("요즘 고친 것부터 보여 줘", SortKey::Newest),
+        ] {
+            let i = p(q);
+            assert_eq!(i.sort, Some(sort), "{q}");
+            assert!(i.size.is_none() && i.keywords.is_empty(), "{q}: {i:?}");
+        }
+    }
+
+    #[test]
+    fn what_was_done_is_not_a_word_to_find() {
+        for q in [
+            "오늘 수정한 파일",
+            "어제 만든 파일",
+            "지난주에 고친 파일",
+            "엊그제 저장한 파일",
+        ] {
+            let i = p(q);
+            assert!(
+                i.keywords.is_empty() && i.semantic_text.is_empty(),
+                "{q}: {i:?}"
+            );
+            assert!(i.modified.is_some(), "{q}");
+        }
+        let i = p("최근 7일 동안 바뀐 파일");
+        assert_eq!(i.modified, range((2026, 10, 26), (2026, 11, 2)));
+        assert!(i.keywords.is_empty(), "{i:?}");
+    }
+
+    #[test]
+    fn spelled_out_spans_ago() {
+        assert_eq!(
+            p("두 달 전 파일").modified,
+            range((2026, 9, 1), (2026, 10, 1))
+        );
+        assert_eq!(p("3 일 전").modified, range((2026, 10, 29), (2026, 10, 30)));
+        assert_eq!(
+            p("보름 전 파일").modified,
+            range((2026, 10, 17), (2026, 10, 18))
+        );
+        assert_eq!(p("열흘 전").modified, range((2026, 10, 22), (2026, 10, 23)));
+        // A number word that is not a span stays a word.
+        assert_eq!(p("두 사람 전 대화").modified, None);
     }
 
     #[test]

@@ -13,7 +13,7 @@
 use jiff::civil::Date;
 use serde_json::{json, Value};
 
-use super::query::{parse, SearchIntent, SortKey, KIND_ALIASES};
+use super::query::{korean_number, parse, strip_particle, SearchIntent, SortKey, KIND_ALIASES};
 use crate::ai_connection::ChatRequest;
 
 const DATES: &[&str] = &[
@@ -36,7 +36,6 @@ const DATES: &[&str] = &[
 const SORTS: &[&str] = &["none", "newest", "oldest", "largest"];
 /// Parts of words that say when.
 const TIME_CUES: &[&str] = &[
-    "전",
     "최근",
     "지난",
     "저번",
@@ -53,12 +52,7 @@ const TIME_CUES: &[&str] = &[
     "사흘",
     "나흘",
     "열흘",
-    "일",
-    "주",
-    "달",
-    "월",
-    "년",
-    "해",
+    "보름",
     "크리스마스",
     "설날",
     "추석",
@@ -89,8 +83,31 @@ fn has_cue(question: &str, cues: &[&str]) -> bool {
     cues.iter().any(|c| question.contains(c))
 }
 
+/// Units of time; a cue only after a number ("3일", "두 달"), so "파일" is not one.
+const TIME_UNITS: &[&str] = &["일", "주", "주일", "달", "개월", "월", "년", "해"];
+
+/// A year ("2025") or a numbered date ("2025-03", "3/4"); not a size ("1.5MB").
+fn numbered_date(w: &str) -> bool {
+    let sep = |b: u8| b"-./".contains(&b);
+    w.bytes().any(|b| b.is_ascii_digit())
+        && w.bytes().all(|b| b.is_ascii_digit() || sep(b))
+        && (w.len() == 4 || w.bytes().any(sep))
+}
+
 fn has_time_cue(question: &str) -> bool {
-    question.chars().any(|c| c.is_ascii_digit()) || has_cue(question, TIME_CUES)
+    if has_cue(question, TIME_CUES) {
+        return true;
+    }
+    let words: Vec<&str> = question.split_whitespace().map(strip_particle).collect();
+    words.iter().enumerate().any(|(i, w)| {
+        numbered_date(w)
+            // "전" alone, not inside "전세" or "전체".
+            || matches!(*w, "전" | "전에" | "전쯤" | "전부터" | "이전")
+            || korean_number(w).is_some_and(|(_, unit)| TIME_UNITS.contains(&unit))
+            || (i > 0
+                && korean_number(words[i - 1]).is_some_and(|(_, rest)| rest.is_empty())
+                && TIME_UNITS.contains(w))
+    })
 }
 
 /// Whether the question has a cue the rules did not turn into a filter, so the model
@@ -295,6 +312,33 @@ pub fn merge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_cues_need_a_time_word() {
+        for q in [
+            "3일 전 파일",
+            "두 달 전",
+            "보름 전 보고서",
+            "지난번 회의",
+            "2025 예산",
+        ] {
+            assert!(has_time_cue(q), "{q}");
+        }
+        for q in [
+            "워드 파일",
+            "아파트 전세 계약",
+            "전체 목록",
+            "일정표",
+            "해외 주소",
+        ] {
+            assert!(!has_time_cue(q), "{q}");
+        }
+        // Rules that read the whole question leave nothing to ask.
+        let today = jiff::civil::date(2026, 11, 1);
+        for q in ["워드 파일", "엑셀 파일", "1MB 이상 파일"] {
+            assert!(!worth_asking(&parse(q, today), q), "{q}");
+        }
+    }
     use crate::search::query::DateRange;
 
     fn today() -> Date {
