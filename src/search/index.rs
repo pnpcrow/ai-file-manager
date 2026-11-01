@@ -32,6 +32,9 @@ pub const TEXT_BUDGET: u64 = 512 * 1024 * 1024;
 pub const EMBED_BATCH: usize = 8;
 /// Candidates taken from each list before fusing.
 const CANDIDATES: usize = 200;
+/// Meaning hits are kept only within this cosine distance of the best one (and above
+/// zero): far below the best they are noise, since every text is a little similar.
+pub const MEANING_BAND: f32 = 0.10;
 const STATE_FILE: &str = "files.json";
 const STATE_VERSION: u32 = 1;
 /// Folders never indexed, besides names starting with a dot.
@@ -490,10 +493,16 @@ impl FolderIndex {
         let by_meaning: Vec<String> = match (&self.vectors, query_vector) {
             (Some((_, v)), Some(q)) => {
                 let excluded = self.excluded(intent)?;
-                v.search(q, CANDIDATES * 4)
+                let found: Vec<(String, f32)> = v
+                    .search(q, CANDIDATES * 4)
                     .into_iter()
+                    .filter(|(p, _)| self.passes(p, intent) && !excluded.contains(p))
+                    .collect();
+                let floor = found.first().map_or(0.0, |b| (b.1 - MEANING_BAND).max(0.0));
+                found
+                    .into_iter()
+                    .filter(|(_, s)| *s > floor)
                     .map(|(p, _)| p)
-                    .filter(|p| self.passes(p, intent) && !excluded.contains(p))
                     .take(CANDIDATES)
                     .collect()
             }
@@ -816,11 +825,12 @@ mod tests {
         );
         embed_all(&mut ix, &m);
         assert!(ix.pending_embeddings().is_empty());
-        let q = fake(&["bbb".into()]).unwrap().remove(0);
-        let hits = ix.search(&SearchIntent::default(), Some(&q), 1).unwrap();
+        let q = fake(&["abbb".into()]).unwrap().remove(0);
+        // a.txt is a little similar, far below the best: left out.
+        let hits = ix.search(&SearchIntent::default(), Some(&q), 5).unwrap();
         assert_eq!(names(&hits), ["b.txt"]);
         assert!(hits[0].by_meaning && !hits[0].by_words);
-        // A word the question excludes drops meaning hits too.
+        // A word the question excludes drops meaning hits too; the next best is kept.
         let no_b = SearchIntent {
             exclude: vec!["bbbb".into()],
             ..SearchIntent::default()
