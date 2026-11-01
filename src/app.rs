@@ -3055,7 +3055,7 @@ impl AiCommanderApp {
                         .add(egui::TextEdit::singleline(folder_name).desired_width(f32::INFINITY));
                     field.request_focus();
                     ui.add_space(10.0);
-                    dialog_buttons(ui, i18n.dlg_create(), false, i18n.common_cancel())
+                    dialog_buttons(ui, i18n.dlg_create(), None, i18n.common_cancel())
                 });
                 let entered = ctx.input(|i| i.key_pressed(egui::Key::Enter));
                 match shown.inner.flatten() {
@@ -3094,7 +3094,7 @@ impl AiCommanderApp {
                             .desired_width(f32::INFINITY),
                     );
                     ui.add_space(10.0);
-                    dialog_buttons(ui, i18n.dlg_save(), false, i18n.common_cancel())
+                    dialog_buttons(ui, i18n.dlg_save(), None, i18n.common_cancel())
                 });
                 match shown.inner.flatten() {
                     Some(DialogChoice::Confirm) => {
@@ -3132,7 +3132,7 @@ impl AiCommanderApp {
                         ui.label(egui::RichText::new(i18n.rename_error(e)).color(p.danger));
                     }
                     ui.add_space(10.0);
-                    dialog_buttons(ui, i18n.dlg_rename(), false, i18n.common_cancel())
+                    dialog_buttons(ui, i18n.dlg_rename(), None, i18n.common_cancel())
                 });
                 let entered = ctx.input(|i| i.key_pressed(egui::Key::Enter));
                 let confirm = match shown.inner.flatten() {
@@ -3183,7 +3183,12 @@ impl AiCommanderApp {
                         }
                     });
                     ui.add_space(10.0);
-                    dialog_buttons(ui, i18n.dlg_delete_button(), true, i18n.common_cancel())
+                    dialog_buttons(
+                        ui,
+                        i18n.dlg_delete_button(),
+                        Some("file_delete"),
+                        i18n.common_cancel(),
+                    )
                 });
                 match shown.inner.flatten() {
                     Some(DialogChoice::Confirm) => {
@@ -3692,31 +3697,33 @@ enum DialogChoice {
     Cancel,
 }
 
-/// The right-aligned button row of a file dialog: the main action, which is red when
-/// `danger` (deleting), and Cancel at the right end.
+/// The right-aligned button row of a file dialog: the main action and Cancel at the
+/// right end. `danger_in` names the modal of a dialog that deletes: its main action
+/// is red, and Cancel holds the focus when the dialog opens.
 ///
 /// Cancel is made first, so it is also the first Tab stop. A danger button answers
 /// only a pointer click: Tab, Enter or Space can never confirm a delete.
 fn dialog_buttons(
     ui: &mut egui::Ui,
     confirm: &str,
-    danger: bool,
+    danger_in: Option<&str>,
     cancel: &str,
 ) -> Option<DialogChoice> {
     let p = crate::ui_kit::Palette::of(ui);
     let mut choice = None;
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        if ui
-            .add(
-                egui::Button::new(cancel)
-                    .rounding(7.0)
-                    .min_size(egui::vec2(0.0, 26.0)),
-            )
-            .clicked()
-        {
+        let cancel = ui.add(
+            egui::Button::new(cancel)
+                .rounding(7.0)
+                .min_size(egui::vec2(0.0, 26.0)),
+        );
+        if let Some(modal_id) = danger_in {
+            crate::ui_kit::focus_by_default(&cancel, modal_id);
+        }
+        if cancel.clicked() {
             choice = Some(DialogChoice::Cancel);
         }
-        let confirmed = if danger {
+        let confirmed = if danger_in.is_some() {
             let main = ui.add(
                 egui::Button::new(egui::RichText::new(confirm).color(egui::Color32::WHITE))
                     .fill(p.danger)
@@ -4703,19 +4710,24 @@ mod modal_focus_tests {
     }
 
     /// Commander panes fill the window: no preview pane there.
-    /// Enter never confirms a delete (only the red button does); Escape closes it.
+    /// Enter never confirms a delete (only the red button does: Enter answers the
+    /// focused Cancel); Escape closes the dialog.
     #[test]
     fn enter_does_not_delete_and_escape_closes_the_delete_dialog() {
         let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
         app.ai_settings.open = false;
         let file = tmp.path().join("files").join("a.txt");
-        app.modal = super::ModalDialog::ConfirmDelete {
+        let delete = || super::ModalDialog::ConfirmDelete {
             targets: vec![file.clone()],
         };
+        app.modal = delete();
         let ctx = egui::Context::default();
         run(&mut app, &ctx, &[]);
         run(&mut app, &ctx, &[egui::Key::Enter]);
+        run(&mut app, &ctx, &[]);
         assert!(file.exists());
+        app.modal = delete();
+        run(&mut app, &ctx, &[]);
         assert!(matches!(
             app.modal,
             super::ModalDialog::ConfirmDelete { .. }
@@ -4725,8 +4737,8 @@ mod modal_focus_tests {
         assert!(file.exists());
     }
 
-    /// No key sequence confirms a delete: Tab reaches Cancel first, and the red
-    /// button answers only a pointer click. Tried as separate frames and in one frame.
+    /// No key sequence confirms a delete: Cancel has the focus when the dialog opens
+    /// and is the first Tab stop, and the red button answers only a pointer click. Tried as separate frames and in one frame.
     #[test]
     fn tab_then_enter_or_space_does_not_delete() {
         use egui::Key::{Enter, Space, Tab};
@@ -4750,6 +4762,44 @@ mod modal_focus_tests {
                 run(&mut app, &ctx, keys);
             }
             assert!(file.exists(), "{frames:?}");
+        }
+    }
+
+    /// The label of the widget that has the keyboard focus after the last frame.
+    fn focused_label(ctx: &egui::Context) -> Option<String> {
+        let id = ctx.memory(|m| m.focused())?;
+        ctx.viewport(|vp| vp.prev_pass.widgets.info(id).and_then(|i| i.label.clone()))
+    }
+
+    /// The delete dialog opens with Cancel focused, so Enter or Space right away
+    /// cancels; after Tab moves to the red button, Enter still does not delete.
+    #[test]
+    fn the_delete_dialog_opens_with_cancel_focused() {
+        use egui::Key::{Enter, Space, Tab};
+        for press in [Enter, Space] {
+            let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+            app.ai_settings.open = false;
+            let file = tmp.path().join("files").join("a.txt");
+            app.modal = super::ModalDialog::ConfirmDelete {
+                targets: vec![file.clone()],
+            };
+            let ctx = egui::Context::default();
+            run(&mut app, &ctx, &[]);
+            run(&mut app, &ctx, &[]);
+            let cancel = crate::i18n::I18n::new(app.config.language)
+                .common_cancel()
+                .to_string();
+            assert_eq!(focused_label(&ctx), Some(cancel.clone()));
+            // Tab past the red button and back keeps Cancel the default.
+            run(&mut app, &ctx, &[Tab]);
+            assert_ne!(focused_label(&ctx), Some(cancel.clone()));
+            run(&mut app, &ctx, &[Tab]);
+            run(&mut app, &ctx, &[]);
+            assert_eq!(focused_label(&ctx), Some(cancel));
+            run(&mut app, &ctx, &[press]);
+            run(&mut app, &ctx, &[]);
+            assert!(matches!(app.modal, super::ModalDialog::None), "{press:?}");
+            assert!(file.exists());
         }
     }
 

@@ -1811,14 +1811,15 @@ impl ModelInstallerHub {
             "Se conservan los archivos y el entorno que usa otra función.",
             "Dateien und Laufzeit, die eine andere Funktion nutzt, bleiben erhalten.",
         ]));
-        // Close comes first (also the first Tab stop); turning off and deleting answer
-        // only a pointer click, so no key press can remove model files.
+        // Close comes first (also the first Tab stop) and holds the focus when the
+        // dialog opens; turning off and deleting answer only a pointer click, so no key
+        // press can remove model files.
         let mut choice = None;
         ui.horizontal(|ui| {
-            if ui
-                .button(i18n.pick(["닫기", "Close", "閉じる", "关闭", "Cerrar", "Schließen"]))
-                .clicked()
-            {
+            let close =
+                ui.button(i18n.pick(["닫기", "Close", "閉じる", "关闭", "Cerrar", "Schließen"]));
+            ui_kit::focus_by_default(&close, "ai_remove_files");
+            if close.clicked() {
                 self.dialog = None;
             }
             let idle = !self.busy();
@@ -2214,6 +2215,31 @@ mod tests {
                 keys_frame(&mut hub, &ctx, keys);
             }
             assert!(hub.change.is_none(), "{frames:?}");
+        }
+    }
+
+    /// The remove-model dialog opens with Close focused: Enter or Space right away
+    /// closes it and nothing is turned off or deleted.
+    #[test]
+    fn the_remove_model_dialog_opens_with_close_focused() {
+        for press in [egui::Key::Enter, egui::Key::Space] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut hub = ModelInstallerHub::new(Some(Layout::new(tmp.path().join("data"))));
+            hub.dialog = Some(HubDialog::Remove {
+                feature: Feature::Classify,
+                freed: 1,
+            });
+            let ctx = egui::Context::default();
+            keys_frame(&mut hub, &ctx, &[]);
+            keys_frame(&mut hub, &ctx, &[]);
+            let focused = ctx.memory(|m| m.focused());
+            assert!(focused.is_some());
+            assert_ne!(focused, Some(ui_kit::modal_focus_anchor("ai_remove_files")));
+            // Only Close answers a key, so Enter or Space closing the dialog shows that
+            // Close has the focus.
+            keys_frame(&mut hub, &ctx, &[press]);
+            assert!(hub.dialog.is_none(), "{press:?}");
+            assert!(hub.change.is_none());
         }
     }
 

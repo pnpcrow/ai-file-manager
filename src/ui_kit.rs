@@ -458,6 +458,16 @@ pub fn modal_focus_anchor(id: &str) -> egui::Id {
     egui::Id::new((id, "focus"))
 }
 
+/// Gives `button` the keyboard focus while the [`modal`] `modal_id` has no focused
+/// widget of its own (it has just opened, or Tab left its last widget), so that a
+/// dialog that destroys something opens with its safe answer focused.
+pub fn focus_by_default(button: &egui::Response, modal_id: &str) {
+    let focused = button.ctx.memory(|m| m.focused());
+    if focused.is_none() || focused == Some(modal_focus_anchor(modal_id)) {
+        button.request_focus();
+    }
+}
+
 /// The layer a [`modal`] with this `id` is drawn on.
 pub fn modal_layer(id: &str) -> egui::LayerId {
     egui::LayerId::new(egui::Order::Foreground, egui::Id::new((id, "modal")))
