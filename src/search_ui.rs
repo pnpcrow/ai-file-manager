@@ -358,7 +358,7 @@ fn results(ui: &mut egui::Ui, a: &Answer, root: &Path, i18n: &I18n) -> Option<Pa
         if let Meaning::Failed(_) = a.meaning {
             ui_kit::toned(ui, i18n.cs_model_failed(), Tone::Warning);
         }
-        if a.model_read {
+        if a.by_model.any() {
             ui_kit::hint(ui, i18n.cs_model_read());
         }
     });
