@@ -999,8 +999,10 @@ const MAX_PDF_DRAW_DEPTH: usize = 32;
 const MAX_PDF_DRAWN_BYTES: u64 = 4 * MAX_PDF_UNPACKED_BYTES;
 /// Most words (numbers, names, operators) in the drawing instructions the reader
 /// holds at once, a page's and those of the objects it is drawing. The reader keeps
-/// about 120 bytes for each.
-const MAX_PDF_WORDS: u64 = 2_000_000;
+/// about 120 bytes for each: 6 million is about 720 MB, under the child process's
+/// memory limit even while its list grows. (Real slides with 2.5 million words on a
+/// page are read.)
+const MAX_PDF_WORDS: u64 = 6_000_000;
 /// Longest chain of `/Parent` links from a page that the reader follows.
 const MAX_PDF_PAGE_DEPTH: usize = 64;
 
