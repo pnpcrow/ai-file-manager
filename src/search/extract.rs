@@ -2,11 +2,13 @@
 //!
 //! Limits (PR 11): text files up to [`MAX_TEXT_BYTES`], PDF and docx up to
 //! [`MAX_DOC_BYTES`], and at most [`MAX_CHARS`] characters kept per file. A PDF that
-//! makes the extractor panic, or takes longer than [`PDF_TIMEOUT`], gives an error
-//! instead; the file is still found by name.
+//! makes the extractor panic, takes longer than [`PDF_TIMEOUT`], or whose compressed
+//! streams unpack to more than [`MAX_PDF_UNPACKED_BYTES`], gives an error instead;
+//! the file is still found by name.
 
+use std::cell::Cell;
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, Read};
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -19,6 +21,12 @@ pub const MAX_TEXT_BYTES: u64 = 10 * 1024 * 1024;
 pub const MAX_DOC_BYTES: u64 = 50 * 1024 * 1024;
 /// Most bytes read out of a docx's `word/document.xml` (guards against zip bombs).
 pub const MAX_DOCX_XML_BYTES: u64 = 64 * 1024 * 1024;
+/// Most bytes the compressed (FlateDecode) streams of one PDF may unpack to, all
+/// together. The PDF reader unpacks them with no limit, and running out of memory
+/// ends the app rather than the reading thread, so this is counted first.
+pub const MAX_PDF_UNPACKED_BYTES: u64 = 128 * 1024 * 1024;
+/// Compressed streams inside compressed streams followed, at most.
+const MAX_PDF_NESTING: u32 = 4;
 /// Longest a single PDF may take.
 pub const PDF_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -49,6 +57,8 @@ pub enum ExtractError {
     Io(String),
     Unreadable(String),
     TimedOut,
+    /// The PDF's compressed streams unpack to more than this many bytes.
+    UnpacksTooLarge(u64),
 }
 
 impl std::fmt::Display for ExtractError {
@@ -58,6 +68,9 @@ impl std::fmt::Display for ExtractError {
             ExtractError::Io(e) => write!(f, "cannot read: {e}"),
             ExtractError::Unreadable(e) => write!(f, "cannot read the text: {e}"),
             ExtractError::TimedOut => write!(f, "reading the text took too long"),
+            ExtractError::UnpacksTooLarge(n) => {
+                write!(f, "the file unpacks to more than {n} bytes")
+            }
         }
     }
 }
@@ -127,8 +140,93 @@ pub fn cap_chars(mut text: String, max: usize) -> String {
     text
 }
 
+/// Counts the bytes it passes on, into a total shared by every level.
+struct Counted<'a, R> {
+    inner: R,
+    total: &'a Cell<u64>,
+}
+
+impl<R: Read> Read for Counted<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.total.set(self.total.get() + n as u64);
+        Ok(n)
+    }
+}
+
+/// Whether `b` starts like a zlib stream (RFC 1950: deflate, header check).
+fn zlib_header(b: &[u8]) -> bool {
+    b.len() >= 2 && b[0] & 0x0F == 8 && (u16::from(b[0]) << 8 | u16::from(b[1])) % 31 == 0
+}
+
+/// Reads `r` to its end, following zlib streams inside it, until `total` passes `cap`.
+fn drain(r: &mut dyn BufRead, total: &Cell<u64>, cap: u64, depth: u32) {
+    while total.get() <= cap {
+        let buf = match r.fill_buf() {
+            Ok(b) if !b.is_empty() => b,
+            _ => return,
+        };
+        if depth < MAX_PDF_NESTING && zlib_header(buf) {
+            let inner = flate2::bufread::ZlibDecoder::new(&mut *r);
+            let mut inner = std::io::BufReader::new(Counted { inner, total });
+            let before = total.get();
+            drain(&mut inner, total, cap, depth + 1);
+            if total.get() == before {
+                // Not zlib after all: count it as plain bytes.
+                let n = r.fill_buf().map_or(0, |b| b.len().min(2));
+                r.consume(n);
+            }
+            continue;
+        }
+        let n = buf.len();
+        r.consume(n);
+    }
+}
+
+/// Bytes the zlib (FlateDecode) streams of a PDF unpack to, counted as they are
+/// unpacked and not kept; counting stops once past `cap`.
+fn pdf_unpacked_size(bytes: &[u8], cap: u64) -> u64 {
+    let total = Cell::new(0u64);
+    let mut at = 0;
+    while let Some(i) = bytes[at..].windows(6).position(|w| w == b"stream") {
+        let mut start = at + i + 6;
+        at = start;
+        if bytes[..start - 6].ends_with(b"end") {
+            continue;
+        }
+        // The data starts after the end of line that follows the keyword.
+        if bytes.get(start) == Some(&b'\r') {
+            start += 1;
+        }
+        if bytes.get(start) == Some(&b'\n') {
+            start += 1;
+        }
+        if start == at || !zlib_header(&bytes[start..]) {
+            continue;
+        }
+        let mut src = &bytes[start..];
+        let decoder = flate2::bufread::ZlibDecoder::new(&mut src);
+        let mut level = std::io::BufReader::new(Counted {
+            inner: decoder,
+            total: &total,
+        });
+        drain(&mut level, &total, cap, 1);
+        drop(level);
+        if total.get() > cap {
+            break;
+        }
+        // Past the compressed data: it is not PDF syntax.
+        at = (bytes.len() - src.len()).max(start + 1);
+    }
+    total.get()
+}
+
 /// PDF text on its own thread: a panic or a hang in the extractor gives an error.
 fn pdf_text(bytes: Vec<u8>, timeout: Duration) -> Result<String, ExtractError> {
+    let unpacked = pdf_unpacked_size(&bytes, MAX_PDF_UNPACKED_BYTES);
+    if unpacked > MAX_PDF_UNPACKED_BYTES {
+        return Err(ExtractError::UnpacksTooLarge(MAX_PDF_UNPACKED_BYTES));
+    }
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("search-pdf".into())
@@ -326,6 +424,85 @@ mod tests {
         let pdf = tiny_pdf("Quarterly budget");
         let text = pdf_text(pdf, PDF_TIMEOUT).unwrap();
         assert!(text.contains("Quarterly budget"), "{text:?}");
+    }
+
+    fn zlib(data: &[u8]) -> Vec<u8> {
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    /// A one-page PDF whose page shows `text` followed by `spaces` spaces, packed with
+    /// FlateDecode once, or twice when `twice`.
+    fn packed_pdf(text: &str, spaces: usize, twice: bool) -> Vec<u8> {
+        use lopdf::{dictionary, Document, Object, Stream};
+        let mut content = format!("BT /F1 24 Tf 72 700 Td ({text}) Tj ET").into_bytes();
+        content.resize(content.len() + spaces, b' ');
+        let mut data = zlib(&content);
+        drop(content);
+        let mut filter: Object = "FlateDecode".into();
+        if twice {
+            data = zlib(&data);
+            filter = vec!["FlateDecode".into(), "FlateDecode".into()].into();
+        }
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let mut stream = Stream::new(dictionary! { "Filter" => filter }, data);
+        stream.allows_compression = false;
+        let content_id = doc.add_object(stream);
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id, "Contents" => content_id,
+        });
+        let pages = dictionary! {
+            "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1,
+            "Resources" => resources_id, "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+        };
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog_id);
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn packed_streams_are_counted_once_per_level() {
+        let pdf = packed_pdf("Quarterly budget", 1 << 20, false);
+        let page = ("BT /F1 24 Tf 72 700 Td (Quarterly budget) Tj ET".len() + (1 << 20)) as u64;
+        assert_eq!(pdf_unpacked_size(&pdf, u64::MAX), page);
+        // Twice packed: both levels count.
+        let twice = packed_pdf("Quarterly budget", 1 << 20, true);
+        let size = pdf_unpacked_size(&twice, u64::MAX);
+        assert!(size > page && size < page + page / 50, "{size}");
+        // Counting stops soon after the cap.
+        assert!(pdf_unpacked_size(&pdf, 1000) < 100_000);
+        // Unpacked PDFs and files without streams count nothing.
+        assert_eq!(pdf_unpacked_size(&tiny_pdf("x"), u64::MAX), 0);
+        assert_eq!(pdf_unpacked_size(b"endstream stream\nx\x9c", u64::MAX), 0);
+        // Under the cap the text is read.
+        let text = pdf_text(pdf, PDF_TIMEOUT).unwrap();
+        assert!(text.contains("Quarterly budget"), "{text:?}");
+    }
+
+    #[test]
+    fn a_pdf_that_unpacks_past_the_cap_is_not_read() {
+        let over = MAX_PDF_UNPACKED_BYTES as usize + 1024;
+        for twice in [false, true] {
+            let bomb = packed_pdf("bomb", over, twice);
+            assert!(bomb.len() < 2 * 1024 * 1024, "{}", bomb.len());
+            let t0 = std::time::Instant::now();
+            assert_eq!(
+                pdf_text(bomb, PDF_TIMEOUT),
+                Err(ExtractError::UnpacksTooLarge(MAX_PDF_UNPACKED_BYTES))
+            );
+            assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+        }
     }
 
     /// A one-page PDF with `text` in Helvetica, built with lopdf.
