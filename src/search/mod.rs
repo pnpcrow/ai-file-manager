@@ -12,3 +12,4 @@ pub mod kodic;
 pub mod index;
 pub mod intent;
 pub mod engine;
+pub mod text;
