@@ -501,8 +501,8 @@ impl Worker {
         if self.settings.read_questions && intent::worth_asking(&intent, question) {
             if let Ok(text) = self.models.read_question(&intent::request(question)) {
                 if let Ok(merged) = intent::merge(&intent, &text, question, today) {
-                    model_read = merged != intent;
-                    intent = merged;
+                    model_read = merged.by_model.any();
+                    intent = merged.intent;
                 }
             }
         }
