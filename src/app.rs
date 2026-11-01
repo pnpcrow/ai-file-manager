@@ -3117,7 +3117,38 @@ impl AiCommanderApp {
                                 crate::ui_kit::hint(ui, i18n.notices_app_icon_line());
                             });
                             ui.add_space(6.0);
-                            crate::ui_kit::hint(ui, i18n.notices_crates_line());
+                            crate::ui_kit::card(ui, |ui| {
+                                ui.strong(i18n.notices_rust_title());
+                                crate::ui_kit::hint(
+                                    ui,
+                                    i18n.notices_rust_count(crate::notices::rust_crate_count()),
+                                );
+                                crate::ui_kit::hint(ui, i18n.notices_crates_line());
+                                egui::CollapsingHeader::new(i18n.notices_full_text())
+                                    .id_salt("notice_text_rust")
+                                    .show(ui, |ui| {
+                                        // About 20,000 lines: lay out only the visible rows.
+                                        static LINES: std::sync::OnceLock<Vec<&'static str>> =
+                                            std::sync::OnceLock::new();
+                                        let lines = LINES.get_or_init(|| {
+                                            crate::notices::RUST_LICENSES.lines().collect()
+                                        });
+                                        let row = ui.text_style_height(&egui::TextStyle::Monospace);
+                                        egui::ScrollArea::both()
+                                            .id_salt("notice_text_rust_rows")
+                                            .max_height(320.0)
+                                            .show_rows(ui, row, lines.len(), |ui, range| {
+                                                for line in &lines[range] {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(*line).monospace(),
+                                                        )
+                                                        .extend(),
+                                                    );
+                                                }
+                                            });
+                                    });
+                            });
                         });
                     ui.add_space(10.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

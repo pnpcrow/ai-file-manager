@@ -1345,12 +1345,12 @@ impl I18n {
 
     pub fn notices_intro(&self) -> &'static str {
         self.pick([
-            "이 프로그램에는 아래 오픈소스 글꼴과 아이콘이 들어 있습니다. 각 항목은 해당 라이선스를 따릅니다.",
-            "This program includes the open-source fonts and icons below. Each one is used under its own licence.",
-            "このプログラムには以下のオープンソースのフォントとアイコンが含まれています。それぞれのライセンスに従って使用しています。",
-            "本程序包含以下开源字体和图标，各自按其许可证使用。",
-            "Este programa incluye las fuentes e iconos de código abierto siguientes. Cada uno se usa según su propia licencia.",
-            "Dieses Programm enthält die folgenden Open-Source-Schriften und -Symbole. Jede wird unter ihrer eigenen Lizenz verwendet.",
+            "이 프로그램에는 아래 오픈소스 글꼴, 아이콘, 라이브러리가 들어 있습니다. 각 항목은 해당 라이선스를 따릅니다.",
+            "This program includes the open-source fonts, icons and libraries below. Each one is used under its own licence.",
+            "このプログラムには以下のオープンソースのフォント、アイコン、ライブラリが含まれています。それぞれのライセンスに従って使用しています。",
+            "本程序包含以下开源字体、图标和库，各自按其许可证使用。",
+            "Este programa incluye las fuentes, iconos y bibliotecas de código abierto siguientes. Cada uno se usa según su propia licencia.",
+            "Dieses Programm enthält die folgenden Open-Source-Schriften, -Symbole und -Bibliotheken. Alle werden unter ihrer jeweiligen Lizenz verwendet.",
         ])
     }
 
@@ -1417,15 +1417,48 @@ impl I18n {
         ])
     }
 
+    /// Points to `notices::RUST_LICENSES_FILE`.
     pub fn notices_crates_line(&self) -> &'static str {
         self.pick([
-            "프로그램은 Cargo.lock에 적힌 Rust 라이브러리로 빌드되며, 각 라이브러리의 라이선스는 해당 소스 패키지에 들어 있습니다. 전체 목록: THIRD_PARTY_NOTICES.md",
-            "The program is built from the Rust libraries listed in Cargo.lock; each library's licence is in its source package. Full list: THIRD_PARTY_NOTICES.md",
-            "このプログラムは Cargo.lock に記載された Rust ライブラリでビルドされています。各ライブラリのライセンスはそれぞれのソースパッケージにあります。一覧: THIRD_PARTY_NOTICES.md",
-            "本程序由 Cargo.lock 中列出的 Rust 库构建，各库的许可证见其源码包。完整列表：THIRD_PARTY_NOTICES.md",
-            "El programa se compila con las bibliotecas de Rust de Cargo.lock; la licencia de cada una está en su paquete de código fuente. Lista completa: THIRD_PARTY_NOTICES.md",
-            "Das Programm wird aus den in Cargo.lock aufgeführten Rust-Bibliotheken gebaut; die Lizenz jeder Bibliothek liegt in ihrem Quellpaket. Vollständige Liste: THIRD_PARTY_NOTICES.md",
+            "전체 목록과 라이선스 전문: THIRD_PARTY_LICENSES_RUST.txt",
+            "Full list and licence texts: THIRD_PARTY_LICENSES_RUST.txt",
+            "全一覧とライセンス全文: THIRD_PARTY_LICENSES_RUST.txt",
+            "完整列表和许可证全文：THIRD_PARTY_LICENSES_RUST.txt",
+            "Lista completa y textos de las licencias: THIRD_PARTY_LICENSES_RUST.txt",
+            "Vollständige Liste und Lizenztexte: THIRD_PARTY_LICENSES_RUST.txt",
         ])
+    }
+
+    pub fn notices_rust_title(&self) -> &'static str {
+        self.pick([
+            "Rust 라이브러리",
+            "Rust libraries",
+            "Rust ライブラリ",
+            "Rust 库",
+            "Bibliotecas de Rust",
+            "Rust-Bibliotheken",
+        ])
+    }
+
+    pub fn notices_rust_count(&self, crates: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("프로그램에 링크된 Rust 크레이트 {crates}개와 각 라이선스"),
+            Language::English => format!(
+                "The {crates} Rust crates linked into the program, each under its own licence"
+            ),
+            Language::Japanese => format!(
+                "プログラムにリンクされた Rust クレート {crates} 個と、それぞれのライセンス"
+            ),
+            Language::ChineseSimplified => {
+                format!("程序链接的 {crates} 个 Rust crate 及其各自的许可证")
+            }
+            Language::Spanish => format!(
+                "Los {crates} crates de Rust enlazados en el programa, cada uno con su licencia"
+            ),
+            Language::German => format!(
+                "Die {crates} in das Programm gelinkten Rust-Crates, jeweils unter eigener Lizenz"
+            ),
+        }
     }
 
     pub fn ai_panel_close(&self) -> &'static str {
@@ -1806,6 +1839,28 @@ mod u2_tests {
         );
     }
 
+    #[test]
+    fn notices_lines_name_libraries_and_the_rust_licence_file() {
+        let libraries = [
+            "라이브러리",
+            "libraries",
+            "ライブラリ",
+            "库",
+            "bibliotecas",
+            "Bibliotheken",
+        ];
+        for (lang, word) in ALL.into_iter().zip(libraries) {
+            let i = I18n::new(lang);
+            assert!(i.notices_intro().contains(word), "{lang:?}");
+            assert!(
+                i.notices_crates_line()
+                    .ends_with(crate::notices::RUST_LICENSES_FILE),
+                "{lang:?}"
+            );
+            assert!(i.notices_rust_count(339).contains("339"), "{lang:?}");
+        }
+    }
+
     /// Every U2 string exists in all six languages and is translated.
     #[test]
     fn u2_strings_are_in_six_languages() {
@@ -1857,6 +1912,7 @@ mod u2_tests {
             I18n::theme_light,
             I18n::theme_dark,
             I18n::theme_toggle,
+            I18n::notices_rust_title,
         ];
         for f in all {
             let texts: Vec<_> = ALL.iter().map(|l| f(&I18n::new(*l))).collect();
