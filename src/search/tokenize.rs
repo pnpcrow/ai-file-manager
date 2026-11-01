@@ -6,7 +6,12 @@
 //! - [`Morph`]: used when the Korean dictionary (ko-dic) has been downloaded. Words
 //!   come from lindera, without particles, endings and punctuation ("보고서를" →
 //!   "보고서").
+//!
+//! Both read the text in NFC first: macOS names and some apps' text spell Hangul as
+//! separate jamo (NFD), which would not match the same word typed as syllables.
+//! Token offsets are then into the NFC text.
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -87,8 +92,18 @@ fn runs(text: &str) -> Vec<(Run, usize, usize)> {
     out
 }
 
+/// `text` in NFC (unchanged when it already is).
+pub fn nfc(text: &str) -> Cow<'_, str> {
+    use unicode_normalization::{is_nfc_quick, IsNormalized, UnicodeNormalization};
+    match is_nfc_quick(text.chars()) {
+        IsNormalized::Yes => Cow::Borrowed(text),
+        _ => Cow::Owned(text.nfc().collect()),
+    }
+}
+
 /// The bigram tokens of `text`.
 pub fn bigrams(text: &str) -> Vec<Token> {
+    let text = &*nfc(text);
     let mut tokens = Vec::new();
     let mut push = |from: usize, to: usize, text: String| {
         let position = tokens.len();
@@ -148,6 +163,7 @@ impl Morph {
 
     /// The words of `text` that carry meaning.
     pub fn words(&self, text: &str) -> Vec<Token> {
+        let text = &*nfc(text);
         let mut out = Vec::new();
         // lindera works on one line at a time well; long text is cut at line ends.
         let mut base = 0;
@@ -234,6 +250,15 @@ mod tests {
             &"2026 분기 보고서"[t[3].offset_from..t[3].offset_to],
             "고서"
         );
+    }
+
+    #[test]
+    fn hangul_spelled_as_jamo_gives_the_same_tokens() {
+        use unicode_normalization::UnicodeNormalization;
+        let nfd: String = "계약서 Café".nfd().collect();
+        assert_ne!(nfd, "계약서 Café");
+        assert_eq!(texts(&bigrams(&nfd)), ["계약", "약서", "café"]);
+        assert!(matches!(nfc("계약서"), Cow::Borrowed(_)));
     }
 
     #[test]

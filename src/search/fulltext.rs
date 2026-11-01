@@ -19,7 +19,7 @@ use tantivy::{Index, IndexReader, IndexWriter, TantivyDocument, Term};
 use super::tokenize::{bigrams, Bigram, Morph, Nothing};
 
 /// Bumped when the schema or a tokenizer changes; an older index is rebuilt.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 const VERSION_FILE: &str = "aifm-schema-version";
 const BIGRAM: &str = "aifm_bigram";
 const MORPH: &str = "aifm_morph";
@@ -419,6 +419,24 @@ mod tests {
         ft.clear().unwrap();
         ft.commit().unwrap();
         assert_eq!(ft.doc_count(), 0);
+    }
+
+    #[test]
+    fn jamo_and_syllables_find_each_other() {
+        use unicode_normalization::UnicodeNormalization;
+        let dir = tempfile::tempdir().unwrap();
+        let ft = FullText::open(&dir.path().join("ft"), None).unwrap();
+        let nfd = |s: &str| s.nfd().collect::<String>();
+        ft.upsert("/a/x.txt", &nfd("계약서.txt"), "").unwrap();
+        ft.upsert("/a/y.txt", "y.txt", &nfd("분기 보고서")).unwrap();
+        ft.upsert("/a/z.txt", "z.txt", "견적 금액").unwrap();
+        ft.commit().unwrap();
+        assert_eq!(paths(ft.search(&q(&["계약서"]), 10).unwrap()), ["/a/x.txt"]);
+        assert_eq!(paths(ft.search(&q(&["보고서"]), 10).unwrap()), ["/a/y.txt"]);
+        assert_eq!(
+            paths(ft.search(&q(&[&nfd("견적")]), 10).unwrap()),
+            ["/a/z.txt"]
+        );
     }
 
     #[test]
