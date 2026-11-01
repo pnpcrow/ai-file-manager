@@ -316,7 +316,7 @@ impl Worker {
         let has_dictionary = ix.has_morph();
         self.set_status(|s| s.has_dictionary = has_dictionary);
         let mut todo = Todo::default();
-        self.rescan(&ix, &mut todo);
+        self.rescan(&mut ix, &mut todo);
         loop {
             // Questions and changes first.
             loop {
@@ -355,12 +355,17 @@ impl Worker {
         });
     }
 
-    fn rescan(&self, ix: &FolderIndex, todo: &mut Todo) {
+    fn rescan(&self, ix: &mut FolderIndex, todo: &mut Todo) {
         let c = ix.scan();
         let truncated = c.truncated;
         self.set_status(|s| s.truncated = truncated);
+        // Files gone first (no reading): they make room under the file cap for the
+        // new files the scan counted on.
+        for r in &c.removed {
+            let _ = ix.update(r);
+            todo.uncommitted += 1;
+        }
         todo.read.extend(c.changed);
-        todo.read.extend(c.removed);
         todo.read_total = todo.read.len();
     }
 

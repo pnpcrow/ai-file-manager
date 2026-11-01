@@ -139,6 +139,8 @@ pub struct FolderIndex {
     vectors_dirty: bool,
     /// Files the model failed on this session, not tried again until they change.
     embed_failed: BTreeSet<String>,
+    /// [`MAX_FILES`], smaller in tests.
+    max_files: usize,
 }
 
 impl FolderIndex {
@@ -169,6 +171,7 @@ impl FolderIndex {
             vectors: None,
             vectors_dirty: false,
             embed_failed: BTreeSet::new(),
+            max_files: MAX_FILES,
         };
         ix.after_a_stopped_read()?;
         Ok(ix)
@@ -283,8 +286,12 @@ impl FolderIndex {
     }
 
     /// Compares the folder with what was indexed: size and time, at app start.
+    ///
+    /// The file cap counts as in [`Self::update`]: files already indexed stay, and
+    /// new ones (by name) fill what is left, so a full folder is not read again.
     pub fn scan(&self) -> Changes {
         let mut seen = BTreeSet::new();
+        let mut new = Vec::new();
         let mut out = Changes::default();
         let walk = walkdir::WalkDir::new(&self.root)
             .follow_links(false)
@@ -297,26 +304,32 @@ impl FolderIndex {
             if !e.file_type().is_file() {
                 continue;
             }
-            if seen.len() == MAX_FILES {
-                out.truncated = true;
-                break;
-            }
             let Some(rel) = self.rel(e.path()) else {
+                continue;
+            };
+            let Some(known) = self.state.files.get(&rel) else {
+                if new.len() < self.max_files {
+                    new.push(rel);
+                } else {
+                    out.truncated = true;
+                }
                 continue;
             };
             let Ok(meta) = e.metadata() else {
                 continue;
             };
-            let same = self
-                .state
-                .files
-                .get(&rel)
-                .is_some_and(|f| f.size == meta.len() && f.mtime == mtime_of(&meta));
-            if !same {
+            if known.size != meta.len() || known.mtime != mtime_of(&meta) {
                 out.changed.push(rel.clone());
             }
             seen.insert(rel);
         }
+        let room = self.max_files.saturating_sub(seen.len());
+        if new.len() > room {
+            out.truncated = true;
+            new.truncate(room);
+        }
+        out.changed.extend(new);
+        out.changed.sort();
         out.removed = self
             .state
             .files
@@ -336,7 +349,7 @@ impl FolderIndex {
             self.forget(rel);
             return Ok(());
         };
-        if !self.state.files.contains_key(rel) && self.state.files.len() >= MAX_FILES {
+        if !self.state.files.contains_key(rel) && self.state.files.len() >= self.max_files {
             return Ok(());
         }
         let old_bytes = self.state.files.get(rel).map_or(0, |f| f.text_bytes);
@@ -726,7 +739,7 @@ mod tests {
 
     fn index_all(ix: &mut FolderIndex) -> Changes {
         let c = ix.scan();
-        for r in c.changed.iter().chain(&c.removed) {
+        for r in c.removed.iter().chain(&c.changed) {
             ix.update(r).unwrap();
         }
         ix.commit().unwrap();
@@ -867,6 +880,61 @@ mod tests {
         ix.update("a.txt").unwrap();
         ix.commit().unwrap();
         assert!(!find(&ix, "포도").is_empty());
+    }
+
+    #[test]
+    fn a_full_folder_is_not_read_again_on_every_scan() {
+        // As many files as the cap allows, then one more made while running.
+        let t = setup(&[]);
+        fs::create_dir_all(&t.root).unwrap();
+        for i in 0..10 {
+            fs::write(t.root.join(format!("f{i:05}.txt")), "").unwrap();
+        }
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        ix.max_files = 10;
+        let c = index_all(&mut ix);
+        assert_eq!((c.changed.len(), c.truncated), (10, false));
+        fs::write(t.root.join("a-new.txt"), "").unwrap();
+        ix.update("a-new.txt").unwrap();
+        assert!(ix.entry("a-new.txt").is_none(), "no room");
+        let c = ix.scan();
+        assert_eq!(
+            (c.changed.len(), c.removed.len(), c.truncated),
+            (0, 0, true)
+        );
+        // A file goes: the new one takes its place, once.
+        fs::remove_file(t.root.join("f00007.txt")).unwrap();
+        let c = index_all(&mut ix);
+        assert_eq!(
+            (c.changed, c.removed),
+            (
+                vec!["a-new.txt".to_string()],
+                vec!["f00007.txt".to_string()]
+            )
+        );
+        assert!(ix.entry("a-new.txt").is_some());
+        let c = ix.scan();
+        assert_eq!(
+            (c.changed.len(), c.removed.len(), c.truncated),
+            (0, 0, false)
+        );
+        // A file the watcher added past the scan's order stays.
+        fs::write(t.root.join("a-new.txt"), "x").unwrap();
+        fs::write(t.root.join("0-first.txt"), "").unwrap();
+        let c = index_all(&mut ix);
+        assert_eq!(
+            c.changed,
+            ["a-new.txt"],
+            "known files stay; no room for 0-first"
+        );
+        assert!(c.truncated && c.removed.is_empty());
+        assert_eq!(
+            ix.scan(),
+            Changes {
+                truncated: true,
+                ..Changes::default()
+            }
+        );
     }
 
     #[test]
