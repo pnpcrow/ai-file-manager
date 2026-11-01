@@ -18,7 +18,7 @@ pub enum Role {
     Script,
     /// Embedding vectors for meaning search (the model picked in the search settings).
     Embed,
-    /// LFM2-350M-Extract: search questions read into filters.
+    /// Qwen3-4B-Instruct-2507: search questions read into filters.
     Extract,
 }
 
@@ -65,7 +65,7 @@ impl Role {
             Role::Vision => &[Feature::Vision],
             Role::Script => &[Feature::Script],
             Role::Embed => &[Feature::EmbedQwen3, Feature::EmbedLfm],
-            Role::Extract => &[Feature::QueryExtract],
+            Role::Extract => &[Feature::QueryQwen3],
         }
     }
 

@@ -48,7 +48,7 @@ impl Want {
         };
         let read_questions = layout.is_some()
             && cfg.search.read_questions_with_model
-            && hub.local_model_line(Feature::QueryExtract).is_ready();
+            && hub.local_model_line(Feature::QueryQwen3).is_ready();
         Want {
             layout,
             dictionary,
@@ -491,7 +491,7 @@ impl SearchSettings {
                     i18n.cs_read_questions(),
                 )
                 .changed();
-            let line = hub.local_model_line(Feature::QueryExtract);
+            let line = hub.local_model_line(Feature::QueryQwen3);
             let ready = line.is_ready();
             ui_kit::chip(
                 ui,
@@ -503,7 +503,7 @@ impl SearchSettings {
                 if ready { Tone::Success } else { Tone::Neutral },
             );
             if line.can_install() && ui.link(i18n.cs_download()).clicked() {
-                hub.ask_install(Feature::QueryExtract);
+                hub.ask_install(Feature::QueryQwen3);
             }
         });
         ui_kit::hint(ui, i18n.cs_read_questions_note());

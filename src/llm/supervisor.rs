@@ -837,7 +837,8 @@ fn target(
         key,
         timeout: cfg.request_timeout,
         thinking_off: thinking_off(role),
-        temperature: None,
+        // The question reader fills a schema: the same answer every time.
+        temperature: (role == Role::Extract).then_some(0.0),
         max_tokens: None,
         caps,
     }
@@ -2033,6 +2034,8 @@ mod tests {
             );
         }
         assert_eq!(of(Role::Classify).thinking_off, ThinkingOff::None);
+        assert_eq!(of(Role::Extract).temperature, Some(0.0));
+        assert_eq!(of(Role::Script).temperature, None);
     }
 
     #[test]
