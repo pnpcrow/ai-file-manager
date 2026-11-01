@@ -128,22 +128,33 @@ impl EmbedModel {
     }
 
     /// What the vectors depend on: a change to any of it makes the old vectors
-    /// useless, so it names the vector file and the index is made again.
+    /// useless, so it names the vector file and the index is made again. A model
+    /// file of the user's own counts with its size and time: a new file under the
+    /// same name is another model. (Pinned models are fixed by their checksum.)
     pub fn index_key(&self) -> String {
+        let file = self.file.as_ref().map(|p| {
+            let meta = std::fs::metadata(p).ok();
+            let size = meta.as_ref().map_or(0, |m| m.len());
+            let time = meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            (p.as_os_str().as_encoded_bytes().to_vec(), size, time)
+        });
         let mut h = Sha256::new();
         for part in [
-            self.feature.clone().unwrap_or_default(),
-            self.file
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
-            self.document_prefix.clone(),
-            self.dim.to_string(),
-            self.pooling.clone().unwrap_or_default(),
-            self.context.to_string(),
+            self.feature.clone().unwrap_or_default().into_bytes(),
+            file.as_ref().map(|f| f.0.clone()).unwrap_or_default(),
+            self.document_prefix.clone().into_bytes(),
+            self.dim.to_string().into_bytes(),
+            self.pooling.clone().unwrap_or_default().into_bytes(),
+            self.context.to_string().into_bytes(),
         ] {
-            h.update(part.as_bytes());
+            h.update(&part);
             h.update([0]);
+        }
+        if let Some((_, size, time)) = file {
+            h.update(format!("{size}:{time}").as_bytes());
         }
         format!("{}@{}", self.id, &hex::encode(h.finalize())[..12])
     }
@@ -407,6 +418,28 @@ mod tests {
         ] {
             assert_ne!(changed.index_key(), key, "{changed:?}");
         }
+    }
+
+    #[test]
+    fn the_index_key_changes_with_the_model_files_size_and_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("own.gguf");
+        std::fs::write(&p, b"GGUF one").unwrap();
+        let own = EmbedModel {
+            feature: None,
+            file: Some(p.clone()),
+            ..builtin_models().remove(0)
+        };
+        let key = own.index_key();
+        assert_eq!(own.index_key(), key, "the same file, the same key");
+        std::fs::write(&p, b"GGUF other model").unwrap();
+        let bigger = own.index_key();
+        assert_ne!(bigger, key);
+        // Same size, another time.
+        let f = std::fs::File::options().write(true).open(&p).unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(86_400))
+            .unwrap();
+        assert_ne!(own.index_key(), bigger);
     }
 
     #[test]
