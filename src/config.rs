@@ -1664,6 +1664,10 @@ pub struct AiConfig {
     pub parked_key_offer: Option<String>,
     #[serde(skip)]
     pub parked_key_declined: bool,
+    /// The parked key could not be read at start (key store error, not "no entry").
+    /// A pending adoption is then kept for the next start.
+    #[serde(skip)]
+    pub parked_key_unreadable: bool,
 }
 
 /// The API key of one connection while the app runs.
@@ -1781,6 +1785,7 @@ impl From<AiConfigWire> for AiConfig {
             keys: BTreeMap::new(),
             parked_key_offer: None,
             parked_key_declined: false,
+            parked_key_unreadable: false,
         }
     }
 }
@@ -1810,6 +1815,7 @@ impl Default for AiConfig {
             keys: BTreeMap::new(),
             parked_key_offer: None,
             parked_key_declined: false,
+            parked_key_unreadable: false,
         }
     }
 }
@@ -2379,11 +2385,15 @@ impl AppConfig {
                 .iter()
                 .any(|c| c.id == LEGACY_CONNECTION_ID);
         if parked {
-            if let Ok(Some(key)) = self.key_store.get(LEGACY_CONNECTION_ID) {
-                self.ai.keys.insert(
-                    LEGACY_CONNECTION_ID.to_string(),
-                    KeySlot::loaded(key, KeyStatus::Stored),
-                );
+            match self.key_store.get(LEGACY_CONNECTION_ID) {
+                Ok(Some(key)) => {
+                    self.ai.keys.insert(
+                        LEGACY_CONNECTION_ID.to_string(),
+                        KeySlot::loaded(key, KeyStatus::Stored),
+                    );
+                }
+                Ok(None) => {}
+                Err(_) => self.ai.parked_key_unreadable = true,
             }
         }
         self.resume_parked_key_adoption();
@@ -2630,6 +2640,10 @@ impl AppConfig {
         if self.ai.connection(&id).is_none() {
             self.ai.parked_key_adopted_by = None;
             return true;
+        }
+        if self.ai.parked_key_unreadable {
+            // Unknown whether the parked key is still there: decide on a later start.
+            return false;
         }
         if parked.is_empty() || self.ai.key(&id) != parked {
             self.ai.parked_key_adopted_by = None;

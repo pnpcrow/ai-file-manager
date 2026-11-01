@@ -1311,3 +1311,27 @@ fn adopting_never_replaces_a_key_the_user_entered() {
     assert!(!cfg.adopt_parked_key(&id));
     assert_eq!(cfg.ai.key(&id).expose(), "sk-typed-0123456789");
 }
+
+#[test]
+fn a_key_store_read_failure_at_start_keeps_the_pending_adoption() {
+    // Probe S6b: the key store failed on the save, and on the next start it cannot
+    // be read either. The adoption must survive that start and resume on the one
+    // after it.
+    let store = Arc::new(MemoryKeyStore::new());
+    let (_dir, path, mut cfg, id) = adopted(&store);
+    store.set_failing(true);
+    cfg.save_with_key_store(&path).unwrap();
+    let blind = load(&path, &store);
+    assert_eq!(blind.ai.parked_key_adopted_by.as_deref(), Some(id.as_str()));
+    drop(blind);
+    assert!(fs::read_to_string(&path)
+        .unwrap()
+        .contains("parked_key_adopted_by"));
+
+    store.set_failing(false);
+    let mut next = load(&path, &store);
+    assert_eq!(next.ai.key(&id).expose(), KEY, "adoption did not resume");
+    next.save_with_key_store(&path).unwrap();
+    assert_eq!(store.peek(&id).as_deref(), Some(KEY));
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID), None);
+}
