@@ -20,6 +20,15 @@ pub fn system_theme_change(config: &AppConfig, system: Option<egui::Theme>) -> O
     (config.theme.name != wanted.name || config.theme.is_dark != wanted.is_dark).then_some(wanted)
 }
 
+/// A theme picked or edited in the theme editor is the user's choice: stop following
+/// the system's light or dark setting when `config.theme` differs from `before` (its
+/// JSON when the editor's frame began). Layout or menu edits keep following.
+fn stop_following_if_theme_changed(config: &mut AppConfig, before: Option<&serde_json::Value>) {
+    if serde_json::to_value(&config.theme).ok().as_ref() != before {
+        config.theme_follows_system = false;
+    }
+}
+
 impl ThemeEngine {
     pub fn to_color32(rgb: [u8; 3]) -> egui::Color32 {
         egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2])
@@ -421,11 +430,7 @@ impl ThemeLayoutEditorState {
 
         self.open = open;
         if changed {
-            // A theme picked or edited here is the user's choice: stop following the
-            // system's light or dark setting.
-            if serde_json::to_value(&config.theme).ok() != theme_before {
-                config.theme_follows_system = false;
-            }
+            stop_following_if_theme_changed(config, theme_before.as_ref());
             ThemeEngine::apply_theme(ctx, &config.theme);
             let _ = config.save();
         }
@@ -1590,5 +1595,20 @@ mod system_theme_tests {
             ctx.options(|o| o.theme_preference),
             egui::ThemePreference::Light
         );
+    }
+
+    /// A theme picked in the editor stops following the system; a frame that changed
+    /// something else (layout, menus) keeps following.
+    #[test]
+    fn an_edited_theme_stops_following_the_system() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.theme_follows_system);
+        let before = serde_json::to_value(&cfg.theme).unwrap();
+        cfg.layout.show_preview_pane = !cfg.layout.show_preview_pane;
+        stop_following_if_theme_changed(&mut cfg, Some(&before));
+        assert!(cfg.theme_follows_system, "a layout edit keeps following");
+        cfg.theme = ThemeColors::default_dark();
+        stop_following_if_theme_changed(&mut cfg, Some(&before));
+        assert!(!cfg.theme_follows_system, "a picked theme stops following");
     }
 }
