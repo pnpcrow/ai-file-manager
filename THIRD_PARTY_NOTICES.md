@@ -57,6 +57,13 @@ Copyleft: option-ext 0.2.0 (used by `dirs`) is under the Mozilla Public License 
 It is used unmodified; its source code is at https://github.com/soc/option-ext and
 https://crates.io/crates/option-ext/0.2.0. No GPL, LGPL or AGPL crate is linked.
 
+objc2 (objc2, block2, dispatch2 and the objc2-* framework crates, such as
+objc2-foundation and objc2-app-kit): some of these crates are generated from Apple
+SDK headers. According to the upstream
+[LICENSE.md](https://github.com/madsmtm/objc2/blob/objc2-0.6.5/LICENSE.md), the
+distribution terms for those parts are unclear. They are included only in macOS
+builds.
+
 ## Shipping
 
 The licence texts above are compiled into the program and shown under
