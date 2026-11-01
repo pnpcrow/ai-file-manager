@@ -558,7 +558,7 @@ impl Worker {
         let mut intent = parse(question, today);
         let mut model_read = false;
         if self.settings.read_questions && intent::worth_asking(&intent, question) {
-            if let Ok(text) = self.models.read_question(&intent::request(question)) {
+            if let Ok(text) = self.models.read_question(&intent::request(question, today)) {
                 if let Ok(merged) = intent::merge(&intent, &text, question, today) {
                     model_read = merged.by_model.any();
                     intent = merged.intent;
