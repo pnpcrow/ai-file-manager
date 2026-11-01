@@ -1245,3 +1245,38 @@ fn a_parked_key_that_cannot_be_deleted_after_adopting_is_deleted_next_run() {
     assert_eq!(next.ai.key(&id).expose(), KEY);
     assert!(!next.ai.has_parked_key());
 }
+
+#[test]
+fn a_pending_adoption_is_not_offered_again_and_ends_with_its_connection() {
+    let store = Arc::new(MemoryKeyStore::new());
+    let (_dir, path, mut cfg, id) = adopted(&store);
+    let other = cfg.ai.add_connection(ConnectionPreset::Custom);
+    assert_eq!(cfg.ai.parked_key_offer, None, "offered twice");
+    assert_eq!(cfg.ai.key(&other).expose(), "");
+
+    // The adopting connection is removed before the save: the key stays parked and
+    // can be offered again.
+    cfg.remove_connection(&id).unwrap();
+    cfg.save_with_key_store(&path).unwrap();
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID).as_deref(), Some(KEY));
+    assert!(cfg.ai.has_parked_key());
+    assert!(!fs::read_to_string(&path)
+        .unwrap()
+        .contains("parked_key_adopted_by"));
+}
+
+#[test]
+fn a_restart_never_replaces_a_key_the_store_has_with_the_parked_key() {
+    // The key store failed on the save; by the next start it holds another key for
+    // the connection (for example written late by a call that timed out).
+    let store = Arc::new(MemoryKeyStore::new());
+    let (_dir, path, mut cfg, id) = adopted(&store);
+    store.set_failing(true);
+    cfg.save_with_key_store(&path).unwrap();
+    store.set_failing(false);
+    store.set(&id, &"sk-other-0123456789".into()).unwrap();
+    let next = load(&path, &store);
+    assert_eq!(next.ai.key(&id).expose(), "sk-other-0123456789");
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID).as_deref(), Some(KEY));
+    assert!(next.ai.has_parked_key());
+}
