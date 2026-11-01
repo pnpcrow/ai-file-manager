@@ -37,6 +37,8 @@ const CANDIDATES: usize = 200;
 pub const MEANING_BAND: f32 = 0.10;
 const STATE_FILE: &str = "files.json";
 const STATE_VERSION: u32 = 1;
+/// Names the PDF or docx being read, while it is read.
+const READING_FILE: &str = "reading.json";
 /// Folders never indexed, besides names starting with a dot.
 const SKIPPED_DIRS: &[&str] = &["node_modules", "$RECYCLE.BIN", "System Volume Information"];
 
@@ -88,6 +90,14 @@ struct State {
     morph: bool,
     /// Keyed by the path inside the folder, with `/` between parts.
     files: BTreeMap<String, FileEntry>,
+}
+
+/// The file being read, so a read that ends the app is not tried again.
+#[derive(Debug, Serialize, Deserialize)]
+struct Reading {
+    rel: String,
+    size: u64,
+    mtime: (i64, u32),
 }
 
 fn mtime_of(m: &fs::Metadata) -> (i64, u32) {
@@ -151,7 +161,7 @@ impl FolderIndex {
         state.version = STATE_VERSION;
         state.extractor = extract::EXTRACTOR_VERSION;
         state.morph = has_morph;
-        Ok(FolderIndex {
+        let mut ix = FolderIndex {
             root: root.to_path_buf(),
             dir: dir.to_path_buf(),
             state,
@@ -159,7 +169,66 @@ impl FolderIndex {
             vectors: None,
             vectors_dirty: false,
             embed_failed: BTreeSet::new(),
-        })
+        };
+        ix.after_a_stopped_read()?;
+        Ok(ix)
+    }
+
+    /// A note left by [`Self::read_text`] means reading that file ended the app (out
+    /// of memory, say): it is recorded as found by name only, and not read again
+    /// until it changes.
+    fn after_a_stopped_read(&mut self) -> Result<(), String> {
+        let note = self.dir.join(READING_FILE);
+        let Ok(bytes) = fs::read(&note) else {
+            return Ok(());
+        };
+        if let Ok(r) = serde_json::from_slice::<Reading>(&bytes) {
+            if !self.skipped(&r.rel) {
+                let name = r.rel.rsplit('/').next().unwrap_or(&r.rel).to_string();
+                self.text.upsert(&r.rel, &name, "")?;
+                self.state.files.insert(
+                    r.rel,
+                    FileEntry {
+                        size: r.size,
+                        mtime: r.mtime,
+                        text: Text::Skipped("reading it stopped the app".into()),
+                        text_bytes: 0,
+                    },
+                );
+                self.commit()?;
+            }
+        }
+        fs::remove_file(&note).map_err(|e| e.to_string())
+    }
+
+    /// The text of `rel`. While a PDF or docx is read, a note names it: running out
+    /// of memory ends the app without a chance to record anything.
+    fn read_text(
+        &self,
+        rel: &str,
+        size: u64,
+        mtime: (i64, u32),
+    ) -> Result<Option<Result<String, extract::ExtractError>>, String> {
+        let path = self.full(rel);
+        let risky = matches!(
+            extract::kind_of(&path),
+            Some(extract::Kind::Pdf | extract::Kind::Docx)
+        );
+        let note = self.dir.join(READING_FILE);
+        if risky {
+            let r = Reading {
+                rel: rel.to_string(),
+                size,
+                mtime,
+            };
+            let bytes = serde_json::to_vec(&r).map_err(|e| e.to_string())?;
+            fs::write(&note, bytes).map_err(|e| e.to_string())?;
+        }
+        let text = extract::extract(&path);
+        if risky {
+            fs::remove_file(&note).map_err(|e| e.to_string())?;
+        }
+        Ok(text)
     }
 
     pub fn root(&self) -> &Path {
@@ -273,7 +342,7 @@ impl FolderIndex {
         let old_bytes = self.state.files.get(rel).map_or(0, |f| f.text_bytes);
         let left = TEXT_BUDGET.saturating_sub(self.text_bytes() - old_bytes);
         let name = rel.rsplit('/').next().unwrap_or(rel).to_string();
-        let (text, body) = match extract::extract(&path) {
+        let (text, body) = match self.read_text(rel, meta.len(), mtime_of(&meta))? {
             None => (Text::None, String::new()),
             Some(Err(e)) => (Text::Skipped(e.to_string()), String::new()),
             Some(Ok(t)) if t.len() as u64 > left => (
@@ -422,7 +491,12 @@ impl FolderIndex {
             self.embed_failed.insert(rel.to_string());
             return Ok(0);
         }
-        let text = match extract::extract(&self.full(rel)) {
+        let (size, mtime) = self
+            .state
+            .files
+            .get(rel)
+            .map_or((0, (0, 0)), |f| (f.size, f.mtime));
+        let text = match self.read_text(rel, size, mtime)? {
             Some(Ok(t)) => t,
             _ => {
                 self.embed_failed.insert(rel.to_string());
@@ -965,6 +1039,47 @@ mod tests {
         let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
         ix.set_model(Some(&m)).unwrap();
         assert_eq!(ix.pending_embeddings(), ["a.txt"]);
+    }
+
+    #[test]
+    fn a_file_whose_reading_stopped_the_app_is_not_read_again() {
+        use crate::search::extract::tests::tiny_pdf;
+        let pdf = tiny_pdf("zebrabudget");
+        let t = setup(&[("a.txt", "x")]);
+        fs::write(t.root.join("b.pdf"), &pdf).unwrap();
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        assert_eq!(find(&ix, "zebrabudget"), ["b.pdf"]);
+        assert!(
+            !t.dir.join(READING_FILE).exists(),
+            "the note goes after reading"
+        );
+        // The app ends while reading c.pdf: the note is left behind.
+        fs::write(t.root.join("c.pdf"), &pdf).unwrap();
+        let meta = fs::metadata(t.root.join("c.pdf")).unwrap();
+        let note = Reading {
+            rel: "c.pdf".into(),
+            size: meta.len(),
+            mtime: mtime_of(&meta),
+        };
+        fs::write(t.dir.join(READING_FILE), serde_json::to_vec(&note).unwrap()).unwrap();
+        drop(ix);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        assert!(!t.dir.join(READING_FILE).exists());
+        let c = ix.entry("c.pdf").unwrap().clone();
+        assert!(matches!(c.text, Text::Skipped(_)), "{c:?}");
+        assert_eq!(ix.scan(), Changes::default(), "not read again");
+        assert_eq!(find(&ix, "c.pdf"), ["c.pdf"], "still found by name");
+        assert_eq!(find(&ix, "zebrabudget"), ["b.pdf"]);
+        // Once it changes, it is read again.
+        fs::write(t.root.join("c.pdf"), tiny_pdf("quokka")).unwrap();
+        index_all(&mut ix);
+        assert_eq!(find(&ix, "quokka"), ["c.pdf"]);
+        // A damaged note is dropped.
+        fs::write(t.dir.join(READING_FILE), b"{oops").unwrap();
+        drop(ix);
+        FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        assert!(!t.dir.join(READING_FILE).exists());
     }
 
     #[cfg(unix)]

@@ -306,7 +306,7 @@ fn docx_xml_text(xml: &[u8]) -> Result<String, quick_xml::Error> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
 
