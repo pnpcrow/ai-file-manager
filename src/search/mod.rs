@@ -4,3 +4,4 @@
 pub mod extract;
 pub mod tokenize;
 pub mod fulltext;
+pub mod vectors;
