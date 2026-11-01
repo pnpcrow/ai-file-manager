@@ -149,6 +149,8 @@ pub struct FolderIndex {
     vectors_dirty: bool,
     /// Files the model failed on this session, not tried again until they change.
     embed_failed: BTreeSet<String>,
+    /// Files not read because an earlier PDF is still being read; read again later.
+    deferred: BTreeSet<String>,
     /// [`MAX_FILES`], smaller in tests.
     max_files: usize,
 }
@@ -182,6 +184,7 @@ impl FolderIndex {
             parked: None,
             vectors_dirty: false,
             embed_failed: BTreeSet::new(),
+            deferred: BTreeSet::new(),
             max_files: MAX_FILES,
         };
         ix.after_a_stopped_read()?;
@@ -240,6 +243,9 @@ impl FolderIndex {
         }
         let text = match extract::kind_of(&path) {
             None => None,
+            // Tests stand in for a PDF read held back by a slow one.
+            #[cfg(test)]
+            Some(_) if rel.contains("held-back") => Some(Err(extract::ExtractError::Busy)),
             Some(_) => match self.open_inside(rel) {
                 Ok(file) => extract::extract_file(file, &path),
                 Err(e) => Some(Err(extract::ExtractError::Io(e))),
@@ -424,11 +430,15 @@ impl FolderIndex {
         let name = rel.rsplit('/').next().unwrap_or(rel).to_string();
         let read = self.read_text(rel, meta.len(), mtime_of(&meta))?;
         // Not read now (an earlier PDF is still being read): kept by name, with a time
-        // that does not match, so the next scan reads it again.
-        let mtime = match read {
-            Some(Err(extract::ExtractError::Busy)) => (0, 0),
-            _ => mtime_of(&meta),
-        };
+        // that does not match, so the next scan reads it again, and handed back by
+        // [`Self::take_deferred`] to be tried after the other files.
+        let busy = matches!(read, Some(Err(extract::ExtractError::Busy)));
+        let mtime = if busy { (0, 0) } else { mtime_of(&meta) };
+        if busy {
+            self.deferred.insert(rel.to_string());
+        } else {
+            self.deferred.remove(rel);
+        }
         let (text, body) = match read {
             None => (Text::None, String::new()),
             Some(Err(e)) => (Text::Skipped(e.to_string()), String::new()),
@@ -453,6 +463,21 @@ impl FolderIndex {
         Ok(())
     }
 
+    /// Whether the index already has `rel` as it is on disk (same size and time), so
+    /// reading it again would change nothing.
+    pub fn is_current(&self, rel: &str) -> bool {
+        let Some(known) = self.state.files.get(rel) else {
+            return false;
+        };
+        fs::symlink_metadata(self.full(rel))
+            .is_ok_and(|m| m.is_file() && m.len() == known.size && mtime_of(&m) == known.mtime)
+    }
+
+    /// Files held back by a slow PDF since the last call, to read again.
+    pub fn take_deferred(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.deferred).into_iter().collect()
+    }
+
     pub fn forget(&mut self, rel: &str) {
         // A folder's files go with it.
         let inside = format!("{rel}/");
@@ -466,6 +491,7 @@ impl FolderIndex {
         for k in gone {
             self.text.remove(&k);
             self.drop_vectors(&k);
+            self.deferred.remove(&k);
             self.state.files.remove(&k);
         }
     }

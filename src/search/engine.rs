@@ -24,6 +24,8 @@ const EMBED_BACKOFF: Duration = Duration::from_secs(60);
 pub const MAX_HITS: usize = 200;
 /// File events are gathered for this long before they are handled.
 const DEBOUNCE: Duration = Duration::from_secs(2);
+/// How often files held back by a slow PDF are tried again.
+const RETRY_HELD_BACK: Duration = Duration::from_secs(60);
 
 /// The models search may use; local only.
 pub trait Models: Send + Sync {
@@ -238,8 +240,20 @@ struct Todo {
     embed: Vec<String>,
     embed_total: usize,
     embed_after: Option<Instant>,
+    /// When files held back by a slow PDF are tried again.
+    retry_after: Option<Instant>,
     uncommitted: usize,
     last_commit: Option<Instant>,
+}
+
+/// Whether a watcher event can change a file: made, written, renamed or removed.
+/// Opening, reading and closing do not.
+fn changes_files(kind: &notify_debouncer_full::notify::EventKind) -> bool {
+    use notify_debouncer_full::notify::EventKind;
+    matches!(
+        kind,
+        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+    )
 }
 
 impl Worker {
@@ -282,7 +296,13 @@ impl Worker {
                 if events.iter().any(|e| e.need_rescan()) {
                     let _ = tx.send(Cmd::Rescan);
                 }
-                let paths: Vec<PathBuf> = events.into_iter().flat_map(|e| e.event.paths).collect();
+                // Only what changes a file. Linux reports opening and reading too (our
+                // own reads among them), which would read every file again forever.
+                let paths: Vec<PathBuf> = events
+                    .into_iter()
+                    .filter(|e| changes_files(&e.event.kind))
+                    .flat_map(|e| e.event.paths)
+                    .collect();
                 if !paths.is_empty() {
                     let _ = tx.send(Cmd::Changed(paths));
                 }
@@ -379,6 +399,16 @@ impl Worker {
 
     /// Does one piece of work; false when there is none.
     fn step(&mut self, ix: &mut FolderIndex, todo: &mut Todo) -> bool {
+        // Files held back by a slow PDF go after the others, and not more often than
+        // every RETRY_HELD_BACK, so a PDF that stays slow does not keep the rest waiting.
+        if todo.read.is_empty() && todo.retry_after.is_none_or(|t| Instant::now() >= t) {
+            let held = ix.take_deferred();
+            if !held.is_empty() {
+                todo.read.extend(held);
+                todo.read_total = todo.read.len();
+                todo.retry_after = Some(Instant::now() + RETRY_HELD_BACK);
+            }
+        }
         if let Some(rel) = todo.read.pop_first() {
             let _ = ix.update(&rel);
             todo.uncommitted += 1;
@@ -466,7 +496,7 @@ impl Worker {
                     let Some(rel) = ix.rel(&p) else {
                         continue;
                     };
-                    if ix.skipped(&rel) {
+                    if ix.skipped(&rel) || ix.is_current(&rel) {
                         continue;
                     }
                     // Not `is_dir`: that follows a link out of the folder.
@@ -648,6 +678,100 @@ mod tests {
         assert_eq!(ix.file_count(), 3);
     }
 
+    fn worker(root: &Path, search: PathBuf) -> Worker {
+        let (tx, _rx) = mpsc::channel();
+        Worker {
+            settings: Settings {
+                root: root.to_path_buf(),
+                search_root: search,
+                dictionary: None,
+                model: None,
+                read_questions: false,
+            },
+            models: Fake::new(""),
+            wake: Arc::new(|| {}),
+            shared: Arc::new(Mutex::new(Shared::default())),
+            tx,
+        }
+    }
+
+    /// A PDF held back by a slow one waits until the other files are read, is tried
+    /// again only after a while, and the next scan reads it again too.
+    #[test]
+    fn a_slow_pdf_does_not_hold_back_other_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("folder");
+        std::fs::create_dir_all(&root).unwrap();
+        for name in ["0-held-back.pdf", "a.txt", "b.txt"] {
+            std::fs::write(root.join(name), "words").unwrap();
+        }
+        let mut w = worker(&root, tmp.path().join("search"));
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        w.rescan(&mut ix, &mut todo);
+        let mut steps = 0;
+        while w.step(&mut ix, &mut todo) {
+            steps += 1;
+            assert!(steps < 20, "the held-back PDF keeps the worker busy");
+        }
+        for name in ["a.txt", "b.txt"] {
+            assert_eq!(
+                ix.entry(name).unwrap().text,
+                super::super::index::Text::Read(5),
+                "{name}"
+            );
+        }
+        let held = ix.entry("0-held-back.pdf").unwrap();
+        assert_eq!(held.mtime, (0, 0));
+        assert_eq!(ix.scan().changed, ["0-held-back.pdf"]);
+        // Tried again once the wait is over.
+        todo.retry_after = Some(Instant::now());
+        assert!(w.step(&mut ix, &mut todo));
+        assert!(!w.step(&mut ix, &mut todo));
+    }
+
+    /// A watcher event for a file the index has as it is (a read, say) reads nothing.
+    #[test]
+    fn an_event_for_an_unchanged_file_reads_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("folder");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "words").unwrap();
+        let mut w = worker(&root, tmp.path().join("search"));
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        w.rescan(&mut ix, &mut todo);
+        while w.step(&mut ix, &mut todo) {}
+        w.handle(Cmd::Changed(vec![root.join("a.txt")]), &mut ix, &mut todo);
+        assert!(todo.read.is_empty());
+        std::fs::write(root.join("a.txt"), "other words").unwrap();
+        w.handle(Cmd::Changed(vec![root.join("a.txt")]), &mut ix, &mut todo);
+        assert_eq!(todo.read.len(), 1);
+    }
+
+    /// Opening, reading and closing files are not changes; making, writing, renaming
+    /// and removing are.
+    #[test]
+    fn only_changes_to_files_count() {
+        use notify_debouncer_full::notify::event::{
+            AccessKind, AccessMode, CreateKind, ModifyKind, RemoveKind, RenameMode,
+        };
+        use notify_debouncer_full::notify::EventKind;
+        assert!(!changes_files(&EventKind::Access(AccessKind::Open(
+            AccessMode::Any
+        ))));
+        assert!(!changes_files(&EventKind::Access(AccessKind::Close(
+            AccessMode::Read
+        ))));
+        assert!(!changes_files(&EventKind::Any));
+        assert!(changes_files(&EventKind::Create(CreateKind::File)));
+        assert!(changes_files(&EventKind::Modify(ModifyKind::Any)));
+        assert!(changes_files(&EventKind::Modify(ModifyKind::Name(
+            RenameMode::Both
+        ))));
+        assert!(changes_files(&EventKind::Remove(RemoveKind::File)));
+    }
+
     fn wait(e: &Engine, what: &str, ok: impl Fn(&Status) -> bool) -> Status {
         let until = Instant::now() + Duration::from_secs(30);
         loop {
@@ -724,6 +848,26 @@ mod tests {
             fake,
             Arc::new(|| {}),
         )
+    }
+
+    /// Once everything is embedded, the folder stays quiet: reading files (the
+    /// engine's own reads among them) does not make it read and embed them again.
+    #[test]
+    fn idle_embedding_call_count_does_not_grow() {
+        let s = setup();
+        let fake = Fake::new("");
+        let e = start(&s, Some(model()), fake.clone(), false);
+        wait(&e, "embedded", |st| {
+            st.phase == Phase::Ready && st.vectors == 3
+        });
+        let calls = fake.embeds.load(Ordering::SeqCst);
+        for name in ["pets.txt", "notes.txt", "sub/money.md"] {
+            std::fs::read(s.root.join(name)).unwrap();
+        }
+        std::thread::sleep(DEBOUNCE * 3);
+        assert_eq!(fake.embeds.load(Ordering::SeqCst), calls);
+        let st = e.status();
+        assert_eq!((st.phase, st.vectors), (Phase::Ready, 3));
     }
 
     #[test]
