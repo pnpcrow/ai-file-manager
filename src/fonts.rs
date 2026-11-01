@@ -37,6 +37,8 @@ pub const MAX_FONT_BYTES: u64 = 64 * 1024 * 1024;
 pub enum FontError {
     /// The file could not be read (the message of the I/O error).
     Read(String),
+    /// Not a regular file: a folder, a pipe or a device such as `/dev/zero`.
+    NotAFile,
     /// Larger than [`MAX_FONT_BYTES`]; the size in bytes.
     TooLarge(u64),
     /// Does not start like a TrueType, OpenType or collection file.
@@ -76,6 +78,16 @@ impl FontError {
                 n.div_ceil(1024 * 1024),
                 MAX_FONT_BYTES / (1024 * 1024)
             ),
+            Self::NotAFile => i18n
+                .pick([
+                    "일반 파일이 아닙니다 (폴더, 파이프, 장치)",
+                    "Not a regular file (a folder, pipe or device)",
+                    "通常のファイルではありません (フォルダー、パイプ、デバイス)",
+                    "不是普通文件 (文件夹、管道或设备)",
+                    "No es un archivo normal (carpeta, tubería o dispositivo)",
+                    "Keine normale Datei (Ordner, Pipe oder Gerät)",
+                ])
+                .into(),
             Self::NotAFont => i18n
                 .pick([
                     "TTF, OTF, TTC 글꼴 파일이 아닙니다",
@@ -145,16 +157,30 @@ pub fn check_font(bytes: &[u8]) -> Result<(), FontError> {
     }
 }
 
-/// Reads and checks the font file at `path`. The size is checked before reading.
+/// Reads and checks the font file at `path`. Only a regular file is read, and at most
+/// [`MAX_FONT_BYTES`] + 1 bytes of it: a pipe would block the app (at every launch,
+/// once saved) and a device such as `/dev/zero` never ends, and both report size 0.
 pub fn load_font_file(path: &Path) -> Result<Vec<u8>, FontError> {
-    let len = std::fs::metadata(path)
-        .map_err(|e| FontError::Read(e.to_string()))?
-        .len();
-    if len > MAX_FONT_BYTES {
-        return Err(FontError::TooLarge(len));
+    use std::io::Read;
+    let read_err = |e: std::io::Error| FontError::Read(e.to_string());
+    // The path is looked at before it is opened: opening a pipe waits for a writer.
+    let meta = std::fs::metadata(path).map_err(read_err)?;
+    if !meta.is_file() {
+        return Err(FontError::NotAFile);
     }
-    let bytes = std::fs::read(path).map_err(|e| FontError::Read(e.to_string()))?;
-    // The file may have grown between the two calls.
+    if meta.len() > MAX_FONT_BYTES {
+        return Err(FontError::TooLarge(meta.len()));
+    }
+    let file = std::fs::File::open(path).map_err(read_err)?;
+    // The path may have been swapped since: what was opened must be a file too.
+    if !file.metadata().map_err(read_err)?.is_file() {
+        return Err(FontError::NotAFile);
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FONT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(read_err)?;
+    // The file may have grown since its size was read.
     if bytes.len() as u64 > MAX_FONT_BYTES {
         return Err(FontError::TooLarge(bytes.len() as u64));
     }
@@ -423,6 +449,48 @@ mod tests {
         );
     }
 
+    /// `load_font_file(path)` on its own thread, given `secs` to answer.
+    fn load_within(path: &Path, secs: u64) -> Option<Result<Vec<u8>, FontError>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = path.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = tx.send(load_font_file(&path));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(secs)).ok()
+    }
+
+    /// A folder is refused as not a file.
+    #[test]
+    fn a_folder_is_not_a_font_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load_font_file(dir.path()), Err(FontError::NotAFile));
+    }
+
+    /// A named pipe reports size 0; it is refused at once instead of blocking the
+    /// app until something writes to it.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_is_refused_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("font.ttf");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if !made.map(|s| s.success()).unwrap_or(false) {
+            return; // No mkfifo on this system.
+        }
+        assert_eq!(load_within(&fifo, 5), Some(Err(FontError::NotAFile)));
+    }
+
+    /// `/dev/zero` reports size 0 and never ends; it is refused, not read.
+    #[cfg(unix)]
+    #[test]
+    fn an_endless_device_is_refused_without_reading_it() {
+        let zero = Path::new("/dev/zero");
+        if !zero.exists() {
+            return;
+        }
+        assert_eq!(load_within(zero, 5), Some(Err(FontError::NotAFile)));
+    }
+
     /// One frame with `ctx`, to make egui build its fonts.
     fn frame(ctx: &egui::Context) {
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
@@ -487,6 +555,7 @@ mod tests {
         ];
         for e in [
             FontError::Read("x".into()),
+            FontError::NotAFile,
             FontError::TooLarge(MAX_FONT_BYTES + 1),
             FontError::NotAFont,
             FontError::Unreadable,
