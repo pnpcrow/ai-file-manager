@@ -179,11 +179,14 @@ enum PdfFilter {
 }
 
 /// The filters of a stream, as the reader applies them: the decodable start of the
-/// list, plus the LZW `/EarlyChange` setting.
+/// list, plus the LZW `/EarlyChange` setting and the predictor row length.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PdfChain {
     filters: Vec<PdfFilter>,
     early_change: bool,
+    /// Bytes in a row of the PNG predictor the reader undoes after each Flate and LZW
+    /// layer; 0 when there is none.
+    row: u64,
 }
 
 /// Why a PDF's unpacked size cannot be counted; such a PDF is not read.
@@ -197,6 +200,10 @@ enum Uncountable {
 const MAX_PDF_FILTERS: usize = 8;
 /// Deepest nesting of arrays and dictionaries parsed.
 const MAX_PDF_DEPTH: u32 = 32;
+/// Longest PNG predictor row allowed. The reader sets up two rows before it reads any
+/// data, so a few bytes asking for huge rows would take gigabytes; real rows are far
+/// shorter (a 100,000-pixel-wide 16-bit RGBA image has 800 KB rows).
+const MAX_PDF_ROW_BYTES: u64 = 4 * 1024 * 1024;
 /// Parsing work allowed, in bytes stepped over per byte of the file.
 const PDF_PARSE_WORK_PER_BYTE: u64 = 64;
 
@@ -441,10 +448,12 @@ impl PdfParser<'_> {
 }
 
 /// The chain a stream dictionary asks for, as `Stream::filters` and
-/// `decompressed_content` in lopdf 0.42 read it, with `/EarlyChange` from the
-/// `/DecodeParms` dictionary. `None` when `/Filter` is neither a name nor an array of
-/// names (a reference, say): the reader would not unpack it, but it is not counted
-/// on that, and the PDF is not read.
+/// `decompressed_content` in lopdf 0.42 read it, with `/EarlyChange` and the PNG
+/// predictor (`/Predictor` 10 to 15, `/Columns`, `/Colors`, `/BitsPerComponent`) from
+/// the `/DecodeParms` dictionary. `None` when `/Filter` is neither a name nor an array
+/// of names (a reference, say): the reader would not unpack it, but it is not counted
+/// on that, and the PDF is not read. `None` too when a predictor row is longer than
+/// [`MAX_PDF_ROW_BYTES`].
 fn pdf_chain(dict: &PdfValue) -> Option<PdfChain> {
     let names: Vec<&[u8]> = match dict.get(b"Filter") {
         None => Vec::new(),
@@ -467,13 +476,29 @@ fn pdf_chain(dict: &PdfValue) -> Option<PdfChain> {
             _ => None,
         })
         .collect();
-    let early_change = match dict.get(b"DecodeParms").and_then(|p| p.get(b"EarlyChange")) {
-        Some(PdfValue::Int(n)) => *n != 0,
-        _ => true,
+    let params = dict.get(b"DecodeParms");
+    let int = |key: &[u8]| match params.and_then(|p| p.get(key)) {
+        Some(PdfValue::Int(n)) => Some(*n),
+        _ => None,
+    };
+    let early_change = int(b"EarlyChange").is_none_or(|n| n != 0);
+    // As `decompress_predictor`: other predictors, TIFF's 2 among them, are ignored.
+    let row = if (10..=15).contains(&int(b"Predictor").unwrap_or(1)) {
+        let columns = int(b"Columns").unwrap_or(1).max(1) as u64;
+        let colors = int(b"Colors").unwrap_or(1).max(1) as u64;
+        let bits = int(b"BitsPerComponent").unwrap_or(8).max(8) as u64;
+        let row = (colors.checked_mul(bits)? / 8).checked_mul(columns)?;
+        if row > MAX_PDF_ROW_BYTES {
+            return None;
+        }
+        row
+    } else {
+        0
     };
     Some(PdfChain {
         filters,
         early_change,
+        row,
     })
 }
 
@@ -539,24 +564,34 @@ fn memchr_all<'a>(hay: &'a [u8], needle: &'a [u8]) -> impl Iterator<Item = usize
 }
 
 /// A reader of the output of `filters` applied to `data` in order, each layer's output
-/// counted into `total`.
+/// counted into `total`; twice for a Flate or LZW layer with a predictor, as the
+/// reader holds both the layer's output and the rows it undoes the predictor into.
 fn pdf_layers<'a>(
     data: &'a [u8],
     filters: &'a [PdfFilter],
-    early_change: bool,
+    chain: &'a PdfChain,
     total: &'a Cell<u64>,
 ) -> Box<dyn Read + 'a> {
     let Some((last, upstream)) = filters.split_last() else {
         return Box::new(data);
     };
-    let input = pdf_layers(data, upstream, early_change, total);
+    let early_change = chain.early_change;
+    let input = pdf_layers(data, upstream, chain, total);
     let layer: Box<dyn Read + 'a> = match last {
         PdfFilter::Flate => Box::new(FlateLayer {
             state: FlateState::Zlib(flate2::read::ZlibDecoder::new(input), false),
-            reopen: Box::new(move || pdf_layers(data, upstream, early_change, total)),
+            reopen: Box::new(move || pdf_layers(data, upstream, chain, total)),
         }),
         PdfFilter::Lzw => Box::new(LzwLayer::new(input, early_change)),
         PdfFilter::Ascii85 => Box::new(Ascii85Layer::new(input)),
+    };
+    let layer: Box<dyn Read + 'a> = if chain.row > 0 && *last != PdfFilter::Ascii85 {
+        Box::new(Counted {
+            inner: layer,
+            total,
+        })
+    } else {
+        layer
     };
     Box::new(Counted {
         inner: layer,
@@ -861,8 +896,14 @@ fn pdf_unpacked_size(bytes: &[u8], cap: u64) -> Result<u64, Uncountable> {
     for (start, chains) in pdf_streams(bytes)? {
         let mut most = 0u64;
         for chain in &chains {
-            let total = Cell::new(0u64);
-            let mut r = pdf_layers(&bytes[start..], &chain.filters, chain.early_change, &total);
+            // The two predictor rows of each layer that has them.
+            let predicted = chain
+                .filters
+                .iter()
+                .filter(|f| **f != PdfFilter::Ascii85)
+                .count() as u64;
+            let total = Cell::new(predicted * 2 * chain.row);
+            let mut r = pdf_layers(&bytes[start..], &chain.filters, chain, &total);
             while sum + total.get() <= cap {
                 match r.read(&mut buf) {
                     Ok(0) | Err(_) => break,
@@ -1457,6 +1498,76 @@ pub(crate) mod tests {
         let mut pdf = b"<< /Filter /FlateDecode >>\nstream ".to_vec();
         pdf.extend(zlib(&page));
         assert_eq!(pdf_unpacked_size(&pdf, u64::MAX), Ok(0));
+    }
+
+    /// PNG predictor rows: the reader sets up two before reading, so rows too long
+    /// are refused before anything is unpacked, through Flate or LZW alike; rows that
+    /// fit are counted with the copy the reader makes.
+    #[test]
+    fn predictor_rows_are_counted_and_huge_ones_refused() {
+        // 0x08000000 columns: 2 x 128 MiB rows from a stream of a few bytes.
+        let tiny = zlib(b"\0");
+        for dict in [
+            "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 134217728 >>",
+            "/Filter /LZWDecode /DecodeParms << /Predictor 15 /Columns 134217728 >>",
+            "/Filter /FlateDecode /DecodeParms << /Predictor 10 /Columns 1048577 /Colors 4 >>",
+            "/Filter /FlateDecode /DecodeParms << /Predictor 11 /Columns 262145 \
+             /BitsPerComponent 128 >>",
+            "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 2 \
+             /Colors 4611686018427387904 /BitsPerComponent 8 >>",
+        ] {
+            let pdf = raw_pdf(dict, "\n", &tiny, "");
+            assert_eq!(
+                pdf_unpacked_size(&pdf, u64::MAX),
+                Err(Uncountable::TooComplex),
+                "{dict}"
+            );
+            assert!(matches!(
+                pdf_text(pdf, PDF_TIMEOUT),
+                Err(ExtractError::Unreadable(_))
+            ));
+        }
+        // Rows at the limit are allowed.
+        let at_limit = format!(
+            "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns {} >>",
+            MAX_PDF_ROW_BYTES
+        );
+        let pdf = raw_pdf(&at_limit, "\n", &tiny, "");
+        assert_eq!(
+            pdf_unpacked_size(&pdf, u64::MAX),
+            Ok(2 * MAX_PDF_ROW_BYTES + 2)
+        );
+        // Not a PNG predictor, or rows the reader takes as one column: no rows.
+        for dict in [
+            "/Filter /FlateDecode /DecodeParms << /Predictor 2 /Columns 134217728 >>",
+            "/Filter /FlateDecode /DecodeParms << /Predictor 16 /Columns 134217728 >>",
+            "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 9 0 R >>",
+            "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns -5 >>",
+        ] {
+            let pdf = raw_pdf(dict, "\n", &tiny, "");
+            let want = if dict.contains("Predictor 12") {
+                2 + 2
+            } else {
+                1
+            };
+            assert_eq!(pdf_unpacked_size(&pdf, u64::MAX), Ok(want), "{dict}");
+        }
+        // A real predicted page: rows of 100 bytes, each after a filter byte 0.
+        let mut page = page_with(1000);
+        page.resize(page.len().div_ceil(100) * 100, b' ');
+        let mut rows = Vec::new();
+        for row in page.chunks(100) {
+            rows.push(0);
+            rows.extend_from_slice(row);
+        }
+        let dict = "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 100 >>";
+        let pdf = raw_pdf(dict, "\n", &zlib(&rows), "");
+        assert_eq!(
+            pdf_unpacked_size(&pdf, u64::MAX),
+            Ok(2 * 100 + 2 * rows.len() as u64)
+        );
+        let text = pdf_text(pdf, PDF_TIMEOUT).unwrap();
+        assert!(text.contains("bombmarker"), "{text:?}");
     }
 
     #[test]
