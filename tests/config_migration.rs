@@ -1335,3 +1335,26 @@ fn a_key_store_read_failure_at_start_keeps_the_pending_adoption() {
     assert_eq!(store.peek(&id).as_deref(), Some(KEY));
     assert_eq!(store.peek(LEGACY_CONNECTION_ID), None);
 }
+
+#[test]
+fn an_empty_key_store_entry_never_leads_to_deleting_the_parked_key() {
+    // Probe S12: the adoption is pending and the key store holds an empty entry for
+    // the connection. The start gives the parked key back, but it is not stored yet,
+    // so the parked entry must stay until a save stores it.
+    let store = Arc::new(MemoryKeyStore::new());
+    let (_dir, path, mut cfg, id) = adopted(&store);
+    store.set_failing(true);
+    cfg.save_with_key_store(&path).unwrap();
+    store.set_failing(false);
+    store.set(&id, &"".into()).unwrap();
+    let mut next = load(&path, &store);
+    assert_eq!(next.ai.key(&id).expose(), KEY);
+    assert_eq!(
+        store.peek(LEGACY_CONNECTION_ID).as_deref(),
+        Some(KEY),
+        "key lost"
+    );
+    next.save_with_key_store(&path).unwrap();
+    assert_eq!(store.peek(&id).as_deref(), Some(KEY));
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID), None);
+}

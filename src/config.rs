@@ -2649,8 +2649,14 @@ impl AppConfig {
             self.ai.parked_key_adopted_by = None;
             return true;
         }
-        if *self.ai.key_status(&id) != KeyStatus::Stored {
-            // Not stored yet (the key store failed): keep the parked entry.
+        let stored = self
+            .ai
+            .keys
+            .get(&id)
+            .is_some_and(|slot| slot.status == KeyStatus::Stored && slot.snapshot == slot.key);
+        if !stored {
+            // Not in the key store yet (it failed, or holds something else, such as an
+            // empty entry): keep the parked entry.
             return false;
         }
         if self.key_store.delete(LEGACY_CONNECTION_ID).is_err() {
