@@ -1453,9 +1453,7 @@ impl AiCommanderApp {
             // Chromeless Window Controls (Minimize, Maximize/Restore, Close)
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .button(
-                        egui::RichText::new("✕").color(egui::Color32::from_rgb(248, 113, 113)),
-                    )
+                    .button(egui::RichText::new("✕").color(crate::ui_kit::Palette::of(ui).danger))
                     .on_hover_text(if is_ko { "닫기" } else { "Close" })
                     .clicked()
                 {
@@ -2270,37 +2268,28 @@ impl AiCommanderApp {
                                 }
                             });
                         }
-                        if ui
-                            .button(if is_ko {
-                                "🗗 이 탭을 새 윈도우로 분리"
-                            } else {
-                                "🗗 Detach Tab to New Window"
-                            })
-                            .clicked()
-                        {
+                        if ui.button(i18n.menu_detach_tab()).clicked() {
                             detach_tab_new_win = Some(t_idx);
                             ui.close_menu();
                         }
                         ui.separator();
-                        if ui
-                            .button(if is_ko { "📑 탭 복제" } else { "📑 Duplicate Tab" })
-                            .clicked()
-                        {
+                        if ui.button(i18n.menu_duplicate_tab()).clicked() {
                             tab_to_duplicate = Some(tab.current_dir.clone());
                             ui.close_menu();
                         }
                         if ui
                             .button(if tab.locked {
-                                "🔓 탭 잠금 해제 (Unlock)"
+                                i18n.menu_unlock_tab()
                             } else {
-                                "🔒 탭 잠금 (Lock Tab)"
+                                i18n.menu_lock_tab()
                             })
                             .clicked()
                         {
                             tab.locked = !tab.locked;
                             ui.close_menu();
                         }
-                        if num_tabs > 1 && !tab.locked && ui.button("✖ Close Tab").clicked() {
+                        if num_tabs > 1 && !tab.locked && ui.button(i18n.menu_close_tab()).clicked()
+                        {
                             tab_to_close = Some(t_idx);
                             ui.close_menu();
                         }
@@ -2612,7 +2601,7 @@ impl AiCommanderApp {
                                 ));
                                 ui.separator();
 
-                                if ui.button(format!("👁 {}", i18n.fn_preview())).clicked() {
+                                if ui.button(i18n.fn_preview()).clicked() {
                                     deferred_actions
                                         .push(DeferredPaneAction::OpenPreview(entry.clone()));
                                     ui.close_menu();
@@ -2625,7 +2614,7 @@ impl AiCommanderApp {
                                             | FileCategory::Code
                                             | FileCategory::Document
                                     )
-                                    && ui.button(format!("✏ {}", i18n.fn_f4_edit())).clicked()
+                                    && ui.button(i18n.fn_f4_edit()).clicked()
                                 {
                                     deferred_actions
                                         .push(DeferredPaneAction::OpenPreviewEdit(entry.clone()));
@@ -2676,13 +2665,7 @@ impl AiCommanderApp {
                                     ui.close_menu();
                                 }
                                 if entry.category != FileCategory::ParentDir
-                                    && ui
-                                        .button(if is_ko {
-                                            "✏ 이름 바꾸기 (Rename)"
-                                        } else {
-                                            "✏ Rename"
-                                        })
-                                        .clicked()
+                                    && ui.button(i18n.dlg_rename()).clicked()
                                 {
                                     deferred_actions.push(DeferredPaneAction::StartRename(
                                         entry.path.clone(),
@@ -2694,7 +2677,7 @@ impl AiCommanderApp {
                                     && ui
                                         .button(
                                             egui::RichText::new(i18n.fn_f8_delete())
-                                                .color(egui::Color32::from_rgb(248, 113, 113)),
+                                                .color(crate::ui_kit::Palette::of(ui).danger),
                                         )
                                         .clicked()
                                 {
@@ -2717,16 +2700,9 @@ impl AiCommanderApp {
                                 }
 
                                 if entry.category != FileCategory::ParentDir {
-                                    if ui
-                                        .button(if is_ko {
-                                            "📦 ZIP으로 압축"
-                                        } else {
-                                            "📦 Compress to ZIP"
-                                        })
-                                        .clicked()
-                                    {
-                                        let zip_out = current_dir_clone
-                                            .join(format!("{}.zip", entry.name));
+                                    if ui.button(i18n.menu_zip()).clicked() {
+                                        let zip_out =
+                                            current_dir_clone.join(format!("{}.zip", entry.name));
                                         deferred_actions.push(DeferredPaneAction::PackZip(
                                             zip_out,
                                             vec![entry.path.clone()],
@@ -2734,13 +2710,7 @@ impl AiCommanderApp {
                                         ui.close_menu();
                                     }
                                     if entry.extension.eq_ignore_ascii_case("zip")
-                                        && ui
-                                            .button(if is_ko {
-                                                "📂 여기에 ZIP 압축 풀기"
-                                            } else {
-                                                "📂 Extract ZIP Here"
-                                            })
-                                            .clicked()
+                                        && ui.button(i18n.menu_unzip()).clicked()
                                     {
                                         let stem = entry
                                             .path
@@ -2755,10 +2725,7 @@ impl AiCommanderApp {
                                         ui.close_menu();
                                     }
                                     if !entry.is_dir {
-                                        if ui
-                                            .button("🔢 SHA-256 / MD5 Checksum")
-                                            .clicked()
-                                        {
+                                        if ui.button(i18n.tool_checksums()).clicked() {
                                             deferred_actions.push(
                                                 DeferredPaneAction::ShowChecksums(vec![
                                                     entry.path.clone(),
@@ -2766,27 +2733,14 @@ impl AiCommanderApp {
                                             );
                                             ui.close_menu();
                                         }
-                                        if ui
-                                            .button(if is_ko {
-                                                "✂ 파일 분할 (Split File)"
-                                            } else {
-                                                "✂ Split File into Parts"
-                                            })
-                                            .clicked()
-                                        {
+                                        if ui.button(i18n.tool_split()).clicked() {
                                             deferred_actions.push(DeferredPaneAction::SplitFile(
                                                 entry.path.clone(),
                                             ));
                                             ui.close_menu();
                                         }
                                         if entry.name.ends_with(".001")
-                                            && ui
-                                                .button(if is_ko {
-                                                    "🔗 분할 파일 합치기 (.001 Combine)"
-                                                } else {
-                                                    "🔗 Combine Split Parts (.001)"
-                                                })
-                                                .clicked()
+                                            && ui.button(i18n.menu_combine()).clicked()
                                         {
                                             deferred_actions.push(
                                                 DeferredPaneAction::CombineParts(
@@ -2954,198 +2908,226 @@ impl AiCommanderApp {
     }
 
     fn render_modals(&mut self, ctx: &egui::Context) {
-        let is_ko = self.config.language == Language::Korean;
+        let i18n = I18n::new(self.config.language);
         let show_hidden = self.config.layout.show_hidden_files;
         let mut close_modal = false;
         let mut navigate_to_found: Option<PathBuf> = None;
 
+        let mut create_folder = false;
         match &mut self.modal {
             ModalDialog::None => {}
             ModalDialog::CreateFolder {
                 parent_dir,
                 folder_name,
             } => {
-                egui::Window::new(if is_ko {
-                    "📁 새 폴더 만들기 (F7)"
-                } else {
-                    "📁 Create New Folder (F7)"
-                })
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.label(format!("Parent: {}", parent_dir.display()));
-                    ui.text_edit_singleline(folder_name);
-                    ui.horizontal(|ui| {
-                        if ui.button("✅ Create").clicked()
-                            || ui.input(|i| i.key_pressed(egui::Key::Enter))
-                        {
-                            let target = parent_dir.join(folder_name.trim());
-                            if create_directory(&target).is_ok() {
-                                self.status_text = format!("Created folder {}", target.display());
-                                self.window_mgr.refresh_all_windows(show_hidden);
-                            }
-                            close_modal = true;
-                        }
-                        if ui.button("✖ Cancel").clicked() {
-                            close_modal = true;
-                        }
-                    });
+                let shown = crate::ui_kit::modal(ctx, "file_new_folder", 420.0, |ui| {
+                    crate::ui_kit::title(ui, i18n.dlg_new_folder(), None);
+                    crate::ui_kit::hint(ui, i18n.dlg_location(&parent_dir.display().to_string()));
+                    ui.add_space(8.0);
+                    let field = ui
+                        .add(egui::TextEdit::singleline(folder_name).desired_width(f32::INFINITY));
+                    field.request_focus();
+                    ui.add_space(10.0);
+                    dialog_buttons(ui, i18n.dlg_create(), false, i18n.common_cancel())
                 });
+                let entered = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                match shown.inner.flatten() {
+                    Some(DialogChoice::Confirm) => create_folder = true,
+                    Some(DialogChoice::Cancel) => close_modal = true,
+                    _ if entered => create_folder = true,
+                    _ => {}
+                }
+                if create_folder {
+                    let target = parent_dir.join(folder_name.trim());
+                    if create_directory(&target).is_ok() {
+                        self.status_text = i18n.status_created(&target.display().to_string());
+                        self.window_mgr.refresh_all_windows(show_hidden);
+                    }
+                    close_modal = true;
+                }
+                if shown.dismissed {
+                    close_modal = true;
+                }
             }
             ModalDialog::CreateFile {
                 parent_dir,
                 file_name,
                 initial_content,
             } => {
-                egui::Window::new(if is_ko {
-                    "📄 새 텍스트 파일 만들기"
-                } else {
-                    "📄 Create New Text File"
-                })
-                .collapsible(false)
-                .show(ctx, |ui| {
-                    ui.label(format!("Directory: {}", parent_dir.display()));
-                    ui.text_edit_singleline(file_name);
+                let shown = crate::ui_kit::modal(ctx, "file_new_text", 520.0, |ui| {
+                    crate::ui_kit::title(ui, i18n.dlg_new_file(), None);
+                    crate::ui_kit::hint(ui, i18n.dlg_location(&parent_dir.display().to_string()));
+                    ui.add_space(8.0);
+                    ui.add(egui::TextEdit::singleline(file_name).desired_width(f32::INFINITY));
+                    ui.add_space(6.0);
                     ui.add(
                         egui::TextEdit::multiline(initial_content)
                             .code_editor()
-                            .desired_rows(6),
+                            .desired_rows(6)
+                            .desired_width(f32::INFINITY),
                     );
-                    ui.horizontal(|ui| {
-                        if ui.button("✅ Save").clicked() {
-                            let target = parent_dir.join(file_name.trim());
-                            if create_empty_or_text_file(&target, initial_content).is_ok() {
-                                self.status_text = format!("Created file {}", target.display());
-                                self.window_mgr.refresh_all_windows(show_hidden);
-                            }
-                            close_modal = true;
-                        }
-                        if ui.button("✖ Cancel").clicked() {
-                            close_modal = true;
-                        }
-                    });
+                    ui.add_space(10.0);
+                    dialog_buttons(ui, i18n.dlg_save(), false, i18n.common_cancel())
                 });
+                match shown.inner.flatten() {
+                    Some(DialogChoice::Confirm) => {
+                        let target = parent_dir.join(file_name.trim());
+                        if create_empty_or_text_file(&target, initial_content).is_ok() {
+                            self.status_text = i18n.status_created(&target.display().to_string());
+                            self.window_mgr.refresh_all_windows(show_hidden);
+                        }
+                        close_modal = true;
+                    }
+                    Some(DialogChoice::Cancel) => close_modal = true,
+                    _ => {}
+                }
+                if shown.dismissed {
+                    close_modal = true;
+                }
             }
             ModalDialog::RenameSingle {
                 target_path,
                 new_name,
             } => {
-                egui::Window::new(if is_ko {
-                    "✏ 이름 바꾸기"
-                } else {
-                    "✏ Rename Item"
-                })
-                .collapsible(false)
-                .show(ctx, |ui| {
-                    ui.text_edit_singleline(new_name);
-                    ui.horizontal(|ui| {
-                        if ui.button("✅ Rename").clicked()
-                            || ui.input(|i| i.key_pressed(egui::Key::Enter))
-                        {
-                            if let Some(parent) = target_path.parent() {
-                                let dst = parent.join(new_name.trim());
-                                if move_path(target_path, &dst).is_ok() {
-                                    self.window_mgr.refresh_all_windows(show_hidden);
-                                }
-                            }
-                            close_modal = true;
-                        }
-                        if ui.button("✖ Cancel").clicked() {
-                            close_modal = true;
-                        }
-                    });
+                let shown = crate::ui_kit::modal(ctx, "file_rename", 420.0, |ui| {
+                    crate::ui_kit::title(ui, i18n.dlg_rename(), None);
+                    ui.add_space(8.0);
+                    let field =
+                        ui.add(egui::TextEdit::singleline(new_name).desired_width(f32::INFINITY));
+                    field.request_focus();
+                    ui.add_space(10.0);
+                    dialog_buttons(ui, i18n.dlg_rename(), false, i18n.common_cancel())
                 });
+                let entered = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                let confirm = match shown.inner.flatten() {
+                    Some(DialogChoice::Confirm) => true,
+                    Some(DialogChoice::Cancel) => {
+                        close_modal = true;
+                        false
+                    }
+                    _ => entered,
+                };
+                if confirm {
+                    if let Some(parent) = target_path.parent() {
+                        let dst = parent.join(new_name.trim());
+                        if move_path(target_path, &dst).is_ok() {
+                            self.window_mgr.refresh_all_windows(show_hidden);
+                        }
+                    }
+                    close_modal = true;
+                }
+                if shown.dismissed {
+                    close_modal = true;
+                }
             }
             ModalDialog::ConfirmDelete { targets } => {
-                egui::Window::new(if is_ko {
-                    "🗑 삭제 확인 (F8)"
-                } else {
-                    "🗑 Confirm Delete (F8)"
-                })
-                .collapsible(false)
-                .show(ctx, |ui| {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(248, 113, 113),
-                        format!("Are you sure you want to delete {} item(s)?", targets.len()),
-                    );
-                    for t in targets.iter().take(10) {
-                        ui.monospace(t.to_string_lossy());
-                    }
+                let shown = crate::ui_kit::modal(ctx, "file_delete", 460.0, |ui| {
+                    let p = crate::ui_kit::Palette::of(ui);
                     ui.horizontal(|ui| {
-                        if ui
-                            .button(
-                                egui::RichText::new("🗑 Delete Permanently")
-                                    .color(egui::Color32::from_rgb(248, 113, 113)),
-                            )
-                            .clicked()
-                        {
-                            let mut deleted = 0;
-                            for t in targets.iter() {
-                                if delete_path(t).is_ok() {
-                                    deleted += 1;
-                                }
-                            }
-                            self.status_text = format!("Deleted {} item(s)", deleted);
-                            self.window_mgr.refresh_all_windows(show_hidden);
-                            close_modal = true;
+                        crate::ui_icons::icon(ui, VectorIcon::Delete, 18.0, p.danger);
+                        crate::ui_kit::title(ui, i18n.dlg_delete(), None);
+                    });
+                    crate::ui_kit::hint(ui, i18n.dlg_delete_question(targets.len()));
+                    ui.add_space(6.0);
+                    crate::ui_kit::card(ui, |ui| {
+                        for t in targets.iter().take(10) {
+                            ui.label(
+                                egui::RichText::new(t.to_string_lossy())
+                                    .monospace()
+                                    .small()
+                                    .color(p.text_2),
+                            );
                         }
-                        if ui.button("✖ Cancel").clicked()
-                            || ui.input(|i| i.key_pressed(egui::Key::Escape))
-                        {
-                            close_modal = true;
+                        if targets.len() > 10 {
+                            crate::ui_kit::hint(ui, format!("… +{}", targets.len() - 10));
                         }
                     });
+                    ui.add_space(10.0);
+                    dialog_buttons(ui, i18n.dlg_delete_button(), true, i18n.common_cancel())
                 });
+                match shown.inner.flatten() {
+                    Some(DialogChoice::Confirm) => {
+                        let mut deleted = 0;
+                        for t in targets.iter() {
+                            if delete_path(t).is_ok() {
+                                deleted += 1;
+                            }
+                        }
+                        self.status_text = i18n.status_deleted(deleted);
+                        self.window_mgr.refresh_all_windows(show_hidden);
+                        close_modal = true;
+                    }
+                    Some(DialogChoice::Cancel) => close_modal = true,
+                    _ => {}
+                }
+                if shown.dismissed {
+                    close_modal = true;
+                }
             }
             ModalDialog::ChecksumsView { items } => {
-                egui::Window::new("🔢 SHA-256 & MD5 Checksums")
+                egui::Window::new(i18n.tool_checksums())
                     .default_size([620.0, 320.0])
                     .show(ctx, |ui| {
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             for info in items.iter() {
                                 egui::Frame::group(ui.style()).show(ui, |ui| {
                                     ui.strong(info.path.to_string_lossy());
-                                    ui.label(format!("Size: {}", format_bytes(info.size)));
+                                    crate::ui_kit::hint(
+                                        ui,
+                                        i18n.tool_size(&format_bytes(info.size)),
+                                    );
                                     ui.monospace(format!("SHA-256: {}", info.sha256));
                                     ui.monospace(format!("MD5:     {}", info.md5));
                                 });
                             }
                         });
-                        if ui.button("Close").clicked() {
+                        if ui.button(i18n.common_close()).clicked() {
                             close_modal = true;
                         }
                     });
             }
             ModalDialog::FileCompareView { result } => {
-                egui::Window::new("⚖ File Comparison (SHA-256 & Diff)")
+                egui::Window::new(i18n.tool_compare())
                     .default_size([680.0, 460.0])
                     .show(ctx, |ui| {
-                        ui.label(format!("Left:  {} ({})", result.left_path.display(), format_bytes(result.left_size)));
-                        ui.label(format!("Right: {} ({})", result.right_path.display(), format_bytes(result.right_size)));
+                        ui.label(format!(
+                            "{}: {} ({})",
+                            i18n.tool_left(),
+                            result.left_path.display(),
+                            format_bytes(result.left_size)
+                        ));
+                        ui.label(format!(
+                            "{}: {} ({})",
+                            i18n.tool_right(),
+                            result.right_path.display(),
+                            format_bytes(result.right_size)
+                        ));
                         if result.identical {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(52, 211, 153),
-                                "✅ Files are 100% IDENTICAL (SHA-256 match)",
+                            crate::ui_kit::chip(
+                                ui,
+                                i18n.tool_identical(),
+                                crate::ui_kit::Tone::Success,
                             );
                         } else {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(248, 113, 113),
-                                "⚠ Files are DIFFERENT",
+                            crate::ui_kit::chip(
+                                ui,
+                                i18n.tool_different(),
+                                crate::ui_kit::Tone::Danger,
                             );
                             egui::ScrollArea::vertical()
                                 .max_height(280.0)
                                 .show(ui, |ui| {
                                     for line in &result.diff_lines {
                                         let c = if line.starts_with('-') {
-                                            egui::Color32::from_rgb(248, 113, 113)
+                                            crate::ui_kit::Palette::of(ui).danger
                                         } else {
-                                            egui::Color32::from_rgb(52, 211, 153)
+                                            crate::ui_kit::Palette::of(ui).success
                                         };
                                         ui.colored_label(c, egui::RichText::new(line).monospace());
                                     }
                                 });
                         }
-                        if ui.button("Close").clicked() {
+                        if ui.button(i18n.common_close()).clicked() {
                             close_modal = true;
                         }
                     });
@@ -3155,16 +3137,17 @@ impl AiCommanderApp {
                 right_dir,
                 entries,
             } => {
-                egui::Window::new("🔄 Directory Compare & Synchronize")
+                egui::Window::new(i18n.tool_sync())
                     .default_size([740.0, 480.0])
                     .show(ctx, |ui| {
                         ui.label(format!(
-                            "Left: {}   <===>   Right: {}",
+                            "{}: {}  ⇄  {}: {}",
+                            i18n.tool_left(),
                             left_dir.display(),
+                            i18n.tool_right(),
                             right_dir.display()
                         ));
-                        if ui
-                            .button("✅ Synchronize Selected Items (Left <-> Right)")
+                        if crate::ui_kit::primary_button(ui, true, i18n.tool_sync_selected())
                             .clicked()
                         {
                             let mut synced = 0;
@@ -3192,7 +3175,7 @@ impl AiCommanderApp {
                                     _ => {}
                                 }
                             }
-                            self.status_text = format!("Synchronized {} files", synced);
+                            self.status_text = i18n.status_synced(synced);
                             self.window_mgr.refresh_all_windows(show_hidden);
                             close_modal = true;
                         }
@@ -3208,7 +3191,7 @@ impl AiCommanderApp {
                                     });
                                 }
                             });
-                        if ui.button("Close").clicked() {
+                        if ui.button(i18n.common_close()).clicked() {
                             close_modal = true;
                         }
                     });
@@ -3220,19 +3203,21 @@ impl AiCommanderApp {
                 use_regex,
                 results,
             } => {
-                egui::Window::new("🔍 Commander File & Content Search (Alt+F7)")
+                egui::Window::new(i18n.tool_search())
                     .default_size([720.0, 500.0])
                     .show(ctx, |ui| {
-                        ui.label(format!("Root: {}", root_dir.display()));
+                        crate::ui_kit::hint(ui, i18n.dlg_location(&root_dir.display().to_string()));
                         ui.horizontal(|ui| {
-                            ui.label("Filename:");
+                            ui.label(i18n.tool_search_name());
                             ui.text_edit_singleline(name_query);
-                            ui.checkbox(use_regex, "Regex");
+                            ui.checkbox(use_regex, i18n.tool_search_regex());
                         });
                         ui.horizontal(|ui| {
-                            ui.label("Content text:");
+                            ui.label(i18n.tool_search_content());
                             ui.text_edit_singleline(content_query);
-                            if ui.button("🔍 Search Now").clicked() {
+                            if crate::ui_kit::primary_button(ui, true, i18n.tool_search_now())
+                                .clicked()
+                            {
                                 *results = search_files_recursive(
                                     root_dir,
                                     name_query,
@@ -3248,7 +3233,7 @@ impl AiCommanderApp {
                             .show(ui, |ui| {
                                 for r in results.iter() {
                                     ui.horizontal(|ui| {
-                                        if ui.small_button("📂 Go").clicked() {
+                                        if ui.small_button(i18n.tool_search_go()).clicked() {
                                             navigate_to_found = Some(r.path.clone());
                                         }
                                         ui.monospace(r.path.to_string_lossy());
@@ -3258,7 +3243,7 @@ impl AiCommanderApp {
                                     });
                                 }
                             });
-                        if ui.button("Close").clicked() {
+                        if ui.button(i18n.common_close()).clicked() {
                             close_modal = true;
                         }
                     });
@@ -3267,25 +3252,27 @@ impl AiCommanderApp {
                 source_file,
                 chunk_kb,
             } => {
-                egui::Window::new("✂ Split File into Parts")
+                egui::Window::new(i18n.tool_split())
                     .collapsible(false)
                     .show(ctx, |ui| {
-                        ui.label(format!("File: {}", source_file.display()));
+                        crate::ui_kit::hint(ui, source_file.display().to_string());
                         ui.horizontal(|ui| {
-                            ui.label("Chunk Size (KB):");
+                            ui.label(i18n.tool_split_chunk());
                             ui.add(egui::DragValue::new(chunk_kb).range(1..=1_048_576));
                         });
                         ui.horizontal(|ui| {
-                            if ui.button("✅ Split").clicked() {
+                            if crate::ui_kit::primary_button(ui, true, i18n.tool_split_button())
+                                .clicked()
+                            {
                                 if let Ok(parts) =
                                     split_file_into_parts(source_file, *chunk_kb * 1024)
                                 {
-                                    self.status_text = format!("Created {} split parts", parts.len());
+                                    self.status_text = i18n.status_split(parts.len());
                                     self.window_mgr.refresh_all_windows(show_hidden);
                                 }
                                 close_modal = true;
                             }
-                            if ui.button("✖ Cancel").clicked() {
+                            if ui.button(i18n.common_cancel()).clicked() {
                                 close_modal = true;
                             }
                         });
@@ -3465,6 +3452,51 @@ fn preview_pane_shown(enabled: bool, panes: PaneOrientation, ai_panel_open: bool
     enabled && panes == PaneOrientation::SinglePane && !ai_panel_open
 }
 
+/// The button a file dialog's user pressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DialogChoice {
+    Confirm,
+    Cancel,
+}
+
+/// The right-aligned button row of a file dialog: Cancel and the main action, which
+/// is red when `danger` (deleting).
+fn dialog_buttons(
+    ui: &mut egui::Ui,
+    confirm: &str,
+    danger: bool,
+    cancel: &str,
+) -> Option<DialogChoice> {
+    let p = crate::ui_kit::Palette::of(ui);
+    let mut choice = None;
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let main = if danger {
+            ui.add(
+                egui::Button::new(egui::RichText::new(confirm).color(egui::Color32::WHITE))
+                    .fill(p.danger)
+                    .rounding(7.0)
+                    .min_size(egui::vec2(0.0, 26.0)),
+            )
+        } else {
+            crate::ui_kit::primary_button(ui, true, confirm)
+        };
+        if main.clicked() {
+            choice = Some(DialogChoice::Confirm);
+        }
+        if ui
+            .add(
+                egui::Button::new(cancel)
+                    .rounding(7.0)
+                    .min_size(egui::vec2(0.0, 26.0)),
+            )
+            .clicked()
+        {
+            choice = Some(DialogChoice::Cancel);
+        }
+    });
+    choice
+}
+
 /// The AI panel shows only while an AI task has it open and the AI agent is on.
 fn ai_panel_shown(open: bool, large_ai_enabled: bool) -> bool {
     open && large_ai_enabled
@@ -3511,7 +3543,7 @@ impl AiCommanderApp {
             let text =
                 crate::ai_runtime::emergency_message(why, self.config.language == Language::Korean);
             egui::TopBottomPanel::top("emergency_banner").show(ctx, |ui| {
-                ui.colored_label(egui::Color32::from_rgb(250, 204, 21), text);
+                ui.colored_label(crate::ui_kit::Palette::of(ui).warning, text);
             });
         }
 
@@ -3568,7 +3600,7 @@ impl AiCommanderApp {
             }
             DockPosition::Floating => {
                 let mut open = true;
-                egui::Window::new(format!("💻 {}", i18n.menu_terminal()))
+                egui::Window::new(i18n.menu_terminal())
                     .open(&mut open)
                     .resizable(true)
                     .default_size([720.0, 340.0])
@@ -4388,6 +4420,46 @@ mod modal_focus_tests {
     }
 
     /// Commander panes fill the window: no preview pane there.
+    /// Enter never confirms a delete (only the red button does); Escape closes it.
+    #[test]
+    fn enter_does_not_delete_and_escape_closes_the_delete_dialog() {
+        let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let file = tmp.path().join("files").join("a.txt");
+        app.modal = super::ModalDialog::ConfirmDelete {
+            targets: vec![file.clone()],
+        };
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        run(&mut app, &ctx, &[egui::Key::Enter]);
+        assert!(file.exists());
+        assert!(matches!(
+            app.modal,
+            super::ModalDialog::ConfirmDelete { .. }
+        ));
+        run(&mut app, &ctx, &[egui::Key::Escape]);
+        assert!(matches!(app.modal, super::ModalDialog::None));
+        assert!(file.exists());
+    }
+
+    /// Enter in the new-folder dialog makes the folder and closes the dialog.
+    #[test]
+    fn enter_creates_the_new_folder() {
+        let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let parent = tmp.path().join("files");
+        app.modal = super::ModalDialog::CreateFolder {
+            parent_dir: parent.clone(),
+            folder_name: "made".into(),
+        };
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        assert!(!parent.join("made").exists());
+        run(&mut app, &ctx, &[egui::Key::Enter]);
+        assert!(parent.join("made").is_dir());
+        assert!(matches!(app.modal, super::ModalDialog::None));
+    }
+
     #[test]
     fn commander_has_no_preview_pane() {
         let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::HorizontalDual, false);

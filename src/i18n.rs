@@ -694,6 +694,633 @@ impl I18n {
         ])
     }
 
+    pub fn ai_route_heading(&self) -> &'static str {
+        self.pick([
+            "요청 경로",
+            "Where requests go",
+            "リクエストの送信先",
+            "请求发往",
+            "Destino de las solicitudes",
+            "Wohin Anfragen gehen",
+        ])
+    }
+
+    pub fn ai_connections_button(&self) -> &'static str {
+        self.pick([
+            "AI 연결 설정",
+            "AI connections",
+            "AI 接続設定",
+            "AI 连接设置",
+            "Conexiones de IA",
+            "KI-Verbindungen",
+        ])
+    }
+
+    pub fn ai_route_external(&self) -> &'static str {
+        self.pick([
+            "외부 전송",
+            "Sent outside",
+            "外部に送信",
+            "发送到外部",
+            "Se envía fuera",
+            "Wird nach außen gesendet",
+        ])
+    }
+
+    pub fn ai_route_this_pc(&self) -> &'static str {
+        self.pick([
+            "내 PC의 서버",
+            "Server on this PC",
+            "この PC のサーバー",
+            "本机服务器",
+            "Servidor en este PC",
+            "Server auf diesem PC",
+        ])
+    }
+
+    pub fn ai_route_local(&self) -> &'static str {
+        self.pick([
+            "로컬 모델",
+            "Local model",
+            "ローカルモデル",
+            "本地模型",
+            "Modelo local",
+            "Lokales Modell",
+        ])
+    }
+
+    pub fn ai_route_rules(&self) -> &'static str {
+        self.pick([
+            "AI 연결 없음",
+            "No AI connection",
+            "AI 接続なし",
+            "无 AI 连接",
+            "Sin conexión de IA",
+            "Keine KI-Verbindung",
+        ])
+    }
+
+    pub fn ai_route_rules_hint(&self) -> &'static str {
+        self.pick([
+            "규칙 템플릿으로 스크립트를 만듭니다.",
+            "Scripts come from rule templates.",
+            "ルールのテンプレートからスクリプトを作ります。",
+            "将用规则模板生成脚本。",
+            "Los scripts salen de plantillas de reglas.",
+            "Skripte entstehen aus Regelvorlagen.",
+        ])
+    }
+
+    pub fn ai_context_line(&self, dir: &str, selected: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("{dir} · 선택 {selected}개"),
+            Language::English => format!("{dir} · {selected} selected"),
+            Language::Japanese => format!("{dir} · {selected} 件選択"),
+            Language::ChineseSimplified => format!("{dir} · 已选 {selected} 项"),
+            Language::Spanish => format!("{dir} · {selected} seleccionados"),
+            Language::German => format!("{dir} · {selected} ausgewählt"),
+        }
+    }
+
+    pub fn ai_disconnected(&self, secs: u64) -> String {
+        match self.lang {
+            Language::Korean => format!("끊김 ({secs}초 뒤 다시 시도)"),
+            Language::English => format!("Disconnected (retrying in {secs} s)"),
+            Language::Japanese => format!("切断 ({secs} 秒後に再試行)"),
+            Language::ChineseSimplified => format!("已断开 ({secs} 秒后重试)"),
+            Language::Spanish => format!("Desconectado (reintento en {secs} s)"),
+            Language::German => format!("Getrennt (neuer Versuch in {secs} s)"),
+        }
+    }
+
+    pub fn ai_reconnect(&self) -> &'static str {
+        self.pick([
+            "다시 연결",
+            "Reconnect",
+            "再接続",
+            "重新连接",
+            "Reconectar",
+            "Neu verbinden",
+        ])
+    }
+
+    pub fn ai_install_script_model(&self) -> &'static str {
+        self.pick([
+            "로컬 스크립트 모델 설치…",
+            "Install the local script model…",
+            "ローカルのスクリプトモデルをインストール…",
+            "安装本地脚本模型…",
+            "Instalar el modelo local de scripts…",
+            "Lokales Skriptmodell installieren…",
+        ])
+    }
+
+    pub fn ai_preparing_script_model(&self) -> &'static str {
+        self.pick([
+            "로컬 스크립트 모델 준비 중…",
+            "Getting the local script model ready…",
+            "ローカルのスクリプトモデルを準備中…",
+            "正在准备本地脚本模型…",
+            "Preparando el modelo local de scripts…",
+            "Lokales Skriptmodell wird vorbereitet…",
+        ])
+    }
+
+    pub fn ai_preview_sent(&self) -> &'static str {
+        self.pick([
+            "보낼 내용 미리보기",
+            "Preview what is sent",
+            "送信内容のプレビュー",
+            "预览发送内容",
+            "Ver lo que se envía",
+            "Vorschau des Gesendeten",
+        ])
+    }
+
+    pub fn ai_try_again(&self) -> &'static str {
+        self.pick([
+            "다시 시도",
+            "Try again",
+            "再試行",
+            "重试",
+            "Reintentar",
+            "Erneut versuchen",
+        ])
+    }
+
+    pub fn common_cancel(&self) -> &'static str {
+        self.pick([
+            "취소",
+            "Cancel",
+            "キャンセル",
+            "取消",
+            "Cancelar",
+            "Abbrechen",
+        ])
+    }
+
+    pub fn describe_image(&self) -> &'static str {
+        self.pick([
+            "이미지 설명",
+            "Describe image",
+            "画像を説明",
+            "描述图片",
+            "Describir imagen",
+            "Bild beschreiben",
+        ])
+    }
+
+    pub fn describe_again(&self) -> &'static str {
+        self.pick([
+            "다시 설명 받기",
+            "Describe again",
+            "もう一度説明",
+            "重新描述",
+            "Describir de nuevo",
+            "Erneut beschreiben",
+        ])
+    }
+
+    pub fn describe_answer(&self) -> &'static str {
+        self.pick([
+            "AI 설명",
+            "AI description",
+            "AI による説明",
+            "AI 描述",
+            "Descripción de la IA",
+            "KI-Beschreibung",
+        ])
+    }
+
+    pub fn describe_preparing(&self) -> &'static str {
+        self.pick([
+            "로컬 이미지 이해 모델을 준비하는 중…",
+            "Preparing the local image model…",
+            "ローカルの画像モデルを準備中…",
+            "正在准备本地图像模型…",
+            "Preparando el modelo local de imágenes…",
+            "Lokales Bildmodell wird vorbereitet…",
+        ])
+    }
+
+    pub fn describe_reading(&self) -> &'static str {
+        self.pick([
+            "이미지를 읽는 중…",
+            "Reading the image…",
+            "画像を読み取り中…",
+            "正在读取图片…",
+            "Leyendo la imagen…",
+            "Bild wird gelesen…",
+        ])
+    }
+
+    pub fn describe_install(&self) -> &'static str {
+        self.pick([
+            "이미지 이해 설치…",
+            "Install image understanding…",
+            "画像理解をインストール…",
+            "安装图像理解…",
+            "Instalar comprensión de imágenes…",
+            "Bildverständnis installieren…",
+        ])
+    }
+
+    pub fn needle3_auto_conflict_check(&self) -> &'static str {
+        self.pick([
+            "복사/이동 충돌 시 자동 분석",
+            "Analyze copy/move conflicts automatically",
+            "コピー/移動の競合を自動で分析",
+            "复制/移动冲突时自动分析",
+            "Analizar conflictos de copia/movimiento automáticamente",
+            "Kopier-/Verschiebekonflikte automatisch analysieren",
+        ])
+    }
+
+    pub fn needle3_local_features(&self) -> &'static str {
+        self.pick([
+            "로컬 AI 기능 설치",
+            "Local AI features",
+            "ローカル AI 機能",
+            "本地 AI 功能",
+            "Funciones de IA locales",
+            "Lokale KI-Funktionen",
+        ])
+    }
+
+    pub fn dlg_new_folder(&self) -> &'static str {
+        self.pick([
+            "새 폴더",
+            "New folder",
+            "新しいフォルダー",
+            "新建文件夹",
+            "Nueva carpeta",
+            "Neuer Ordner",
+        ])
+    }
+
+    pub fn dlg_new_file(&self) -> &'static str {
+        self.pick([
+            "새 텍스트 파일",
+            "New text file",
+            "新しいテキストファイル",
+            "新建文本文件",
+            "Nuevo archivo de texto",
+            "Neue Textdatei",
+        ])
+    }
+
+    pub fn dlg_rename(&self) -> &'static str {
+        self.pick([
+            "이름 바꾸기",
+            "Rename",
+            "名前を変更",
+            "重命名",
+            "Cambiar nombre",
+            "Umbenennen",
+        ])
+    }
+
+    pub fn dlg_delete(&self) -> &'static str {
+        self.pick(["삭제", "Delete", "削除", "删除", "Eliminar", "Löschen"])
+    }
+
+    pub fn dlg_delete_button(&self) -> &'static str {
+        self.pick([
+            "영구 삭제",
+            "Delete permanently",
+            "完全に削除",
+            "永久删除",
+            "Eliminar para siempre",
+            "Endgültig löschen",
+        ])
+    }
+
+    pub fn dlg_create(&self) -> &'static str {
+        self.pick(["만들기", "Create", "作成", "创建", "Crear", "Erstellen"])
+    }
+
+    pub fn dlg_save(&self) -> &'static str {
+        self.pick(["저장", "Save", "保存", "保存", "Guardar", "Speichern"])
+    }
+
+    pub fn dlg_location(&self, dir: &str) -> String {
+        match self.lang {
+            Language::Korean => format!("위치: {dir}"),
+            Language::English => format!("In {dir}"),
+            Language::Japanese => format!("場所: {dir}"),
+            Language::ChineseSimplified => format!("位置: {dir}"),
+            Language::Spanish => format!("En {dir}"),
+            Language::German => format!("In {dir}"),
+        }
+    }
+
+    pub fn dlg_delete_question(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("항목 {n}개를 영구 삭제할까요? 되돌릴 수 없습니다."),
+            Language::English => format!("Delete {n} item(s) permanently? This cannot be undone."),
+            Language::Japanese => format!("{n} 件を完全に削除しますか? 元に戻せません。"),
+            Language::ChineseSimplified => format!("要永久删除 {n} 项吗? 此操作无法撤销。"),
+            Language::Spanish => {
+                format!("¿Eliminar {n} elemento(s) para siempre? No se puede deshacer.")
+            }
+            Language::German => {
+                format!("{n} Element(e) endgültig löschen? Das lässt sich nicht rückgängig machen.")
+            }
+        }
+    }
+
+    pub fn status_created(&self, path: &str) -> String {
+        match self.lang {
+            Language::Korean => format!("만들었습니다: {path}"),
+            Language::English => format!("Created {path}"),
+            Language::Japanese => format!("作成しました: {path}"),
+            Language::ChineseSimplified => format!("已创建: {path}"),
+            Language::Spanish => format!("Creado: {path}"),
+            Language::German => format!("Erstellt: {path}"),
+        }
+    }
+
+    pub fn status_deleted(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("항목 {n}개를 삭제했습니다"),
+            Language::English => format!("Deleted {n} item(s)"),
+            Language::Japanese => format!("{n} 件を削除しました"),
+            Language::ChineseSimplified => format!("已删除 {n} 项"),
+            Language::Spanish => format!("{n} elemento(s) eliminados"),
+            Language::German => format!("{n} Element(e) gelöscht"),
+        }
+    }
+
+    pub fn common_close(&self) -> &'static str {
+        self.pick(["닫기", "Close", "閉じる", "关闭", "Cerrar", "Schließen"])
+    }
+
+    pub fn tool_checksums(&self) -> &'static str {
+        self.pick([
+            "체크섬 (SHA-256 · MD5)",
+            "Checksums (SHA-256 · MD5)",
+            "チェックサム (SHA-256 · MD5)",
+            "校验和 (SHA-256 · MD5)",
+            "Sumas de verificación (SHA-256 · MD5)",
+            "Prüfsummen (SHA-256 · MD5)",
+        ])
+    }
+
+    pub fn tool_compare(&self) -> &'static str {
+        self.pick([
+            "파일 비교",
+            "Compare files",
+            "ファイルの比較",
+            "比较文件",
+            "Comparar archivos",
+            "Dateien vergleichen",
+        ])
+    }
+
+    pub fn tool_left(&self) -> &'static str {
+        self.pick(["왼쪽", "Left", "左", "左侧", "Izquierda", "Links"])
+    }
+
+    pub fn tool_right(&self) -> &'static str {
+        self.pick(["오른쪽", "Right", "右", "右侧", "Derecha", "Rechts"])
+    }
+
+    pub fn tool_identical(&self) -> &'static str {
+        self.pick([
+            "두 파일이 같습니다 (SHA-256 일치)",
+            "The files are identical (SHA-256 match)",
+            "2 つのファイルは同一です (SHA-256 一致)",
+            "两个文件相同 (SHA-256 一致)",
+            "Los archivos son idénticos (SHA-256 coincide)",
+            "Die Dateien sind identisch (SHA-256 gleich)",
+        ])
+    }
+
+    pub fn tool_different(&self) -> &'static str {
+        self.pick([
+            "두 파일이 다릅니다",
+            "The files differ",
+            "2 つのファイルは異なります",
+            "两个文件不同",
+            "Los archivos son distintos",
+            "Die Dateien unterscheiden sich",
+        ])
+    }
+
+    pub fn tool_sync(&self) -> &'static str {
+        self.pick([
+            "폴더 비교 및 동기화",
+            "Compare and sync folders",
+            "フォルダーの比較と同期",
+            "比较并同步文件夹",
+            "Comparar y sincronizar carpetas",
+            "Ordner vergleichen und abgleichen",
+        ])
+    }
+
+    pub fn tool_sync_selected(&self) -> &'static str {
+        self.pick([
+            "선택한 항목 동기화",
+            "Sync the selected items",
+            "選択した項目を同期",
+            "同步所选项目",
+            "Sincronizar los elementos elegidos",
+            "Ausgewählte Elemente abgleichen",
+        ])
+    }
+
+    pub fn tool_search(&self) -> &'static str {
+        self.pick([
+            "파일·내용 검색",
+            "Search files and contents",
+            "ファイルと内容の検索",
+            "搜索文件和内容",
+            "Buscar archivos y contenido",
+            "Dateien und Inhalte suchen",
+        ])
+    }
+
+    pub fn tool_search_name(&self) -> &'static str {
+        self.pick([
+            "파일 이름",
+            "File name",
+            "ファイル名",
+            "文件名",
+            "Nombre de archivo",
+            "Dateiname",
+        ])
+    }
+
+    pub fn tool_search_content(&self) -> &'static str {
+        self.pick(["내용", "Contents", "内容", "内容", "Contenido", "Inhalt"])
+    }
+
+    pub fn tool_search_regex(&self) -> &'static str {
+        self.pick([
+            "정규식",
+            "Regex",
+            "正規表現",
+            "正则表达式",
+            "Regex",
+            "Regex",
+        ])
+    }
+
+    pub fn tool_search_now(&self) -> &'static str {
+        self.pick(["검색", "Search", "検索", "搜索", "Buscar", "Suchen"])
+    }
+
+    pub fn tool_search_go(&self) -> &'static str {
+        self.pick(["이동", "Go", "移動", "前往", "Ir", "Öffnen"])
+    }
+
+    pub fn tool_split(&self) -> &'static str {
+        self.pick([
+            "파일 분할",
+            "Split a file",
+            "ファイルの分割",
+            "拆分文件",
+            "Dividir un archivo",
+            "Datei aufteilen",
+        ])
+    }
+
+    pub fn tool_split_chunk(&self) -> &'static str {
+        self.pick([
+            "조각 크기 (KB)",
+            "Part size (KB)",
+            "分割サイズ (KB)",
+            "分块大小 (KB)",
+            "Tamaño de cada parte (KB)",
+            "Teilgröße (KB)",
+        ])
+    }
+
+    pub fn tool_split_button(&self) -> &'static str {
+        self.pick(["분할", "Split", "分割", "拆分", "Dividir", "Aufteilen"])
+    }
+
+    pub fn tool_size(&self, size: &str) -> String {
+        match self.lang {
+            Language::Korean => format!("크기: {size}"),
+            Language::English => format!("Size: {size}"),
+            Language::Japanese => format!("サイズ: {size}"),
+            Language::ChineseSimplified => format!("大小: {size}"),
+            Language::Spanish => format!("Tamaño: {size}"),
+            Language::German => format!("Größe: {size}"),
+        }
+    }
+
+    pub fn status_synced(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("파일 {n}개를 동기화했습니다"),
+            Language::English => format!("Synced {n} file(s)"),
+            Language::Japanese => format!("{n} 件のファイルを同期しました"),
+            Language::ChineseSimplified => format!("已同步 {n} 个文件"),
+            Language::Spanish => format!("{n} archivo(s) sincronizados"),
+            Language::German => format!("{n} Datei(en) abgeglichen"),
+        }
+    }
+
+    pub fn status_split(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("조각 {n}개를 만들었습니다"),
+            Language::English => format!("Created {n} part(s)"),
+            Language::Japanese => format!("{n} 個に分割しました"),
+            Language::ChineseSimplified => format!("已生成 {n} 个分块"),
+            Language::Spanish => format!("{n} parte(s) creadas"),
+            Language::German => format!("{n} Teil(e) erstellt"),
+        }
+    }
+
+    pub fn menu_detach_tab(&self) -> &'static str {
+        self.pick([
+            "이 탭을 새 창으로 분리",
+            "Move tab to a new window",
+            "このタブを新しいウィンドウへ",
+            "将此标签移到新窗口",
+            "Mover la pestaña a una ventana nueva",
+            "Tab in neues Fenster verschieben",
+        ])
+    }
+
+    pub fn menu_duplicate_tab(&self) -> &'static str {
+        self.pick([
+            "탭 복제",
+            "Duplicate tab",
+            "タブを複製",
+            "复制标签",
+            "Duplicar pestaña",
+            "Tab duplizieren",
+        ])
+    }
+
+    pub fn menu_lock_tab(&self) -> &'static str {
+        self.pick([
+            "탭 잠금",
+            "Lock tab",
+            "タブをロック",
+            "锁定标签",
+            "Bloquear pestaña",
+            "Tab sperren",
+        ])
+    }
+
+    pub fn menu_unlock_tab(&self) -> &'static str {
+        self.pick([
+            "탭 잠금 해제",
+            "Unlock tab",
+            "タブのロックを解除",
+            "解锁标签",
+            "Desbloquear pestaña",
+            "Tab entsperren",
+        ])
+    }
+
+    pub fn menu_close_tab(&self) -> &'static str {
+        self.pick([
+            "탭 닫기",
+            "Close tab",
+            "タブを閉じる",
+            "关闭标签",
+            "Cerrar pestaña",
+            "Tab schließen",
+        ])
+    }
+
+    pub fn menu_zip(&self) -> &'static str {
+        self.pick([
+            "ZIP으로 압축",
+            "Compress to ZIP",
+            "ZIP に圧縮",
+            "压缩为 ZIP",
+            "Comprimir en ZIP",
+            "Als ZIP komprimieren",
+        ])
+    }
+
+    pub fn menu_unzip(&self) -> &'static str {
+        self.pick([
+            "여기에 ZIP 압축 풀기",
+            "Extract ZIP here",
+            "ここに ZIP を展開",
+            "在此解压 ZIP",
+            "Extraer el ZIP aquí",
+            "ZIP hier entpacken",
+        ])
+    }
+
+    pub fn menu_combine(&self) -> &'static str {
+        self.pick([
+            "분할 파일 합치기 (.001)",
+            "Combine split parts (.001)",
+            "分割ファイルを結合 (.001)",
+            "合并分块文件 (.001)",
+            "Unir partes divididas (.001)",
+            "Geteilte Teile zusammenfügen (.001)",
+        ])
+    }
+
     pub fn ai_panel_close(&self) -> &'static str {
         self.pick([
             "AI 패널 닫기",
@@ -1021,6 +1648,25 @@ mod u2_tests {
         let texts = ["ko", "en", "ja", "zh", "es", "de"];
         let got: Vec<_> = ALL.iter().map(|l| I18n::new(*l).pick(texts)).collect();
         assert_eq!(got, texts);
+    }
+
+    #[test]
+    fn ai_panel_lines_carry_their_numbers_in_every_language() {
+        for lang in ALL {
+            let i = I18n::new(lang);
+            let line = i.ai_context_line("/tmp/zz", 7);
+            assert!(
+                line.contains("/tmp/zz") && line.contains('7'),
+                "{lang:?}: {line}"
+            );
+            assert!(i.ai_disconnected(42).contains("42"), "{lang:?}");
+            assert!(i.dlg_delete_question(3).contains('3'), "{lang:?}");
+            assert!(i.status_deleted(5).contains('5'), "{lang:?}");
+            assert!(i.status_created("/a/b").contains("/a/b"), "{lang:?}");
+            assert!(i.dlg_location("/a").contains("/a"), "{lang:?}");
+            assert!(i.status_synced(4).contains('4') && i.status_split(6).contains('6'));
+            assert!(i.tool_size("9 KB").contains("9 KB"), "{lang:?}");
+        }
     }
 
     #[test]

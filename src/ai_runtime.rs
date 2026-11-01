@@ -254,43 +254,43 @@ pub fn builtin_agent_prompt_templates() -> Vec<BuiltInAgentPromptTemplate> {
     vec![
         BuiltInAgentPromptTemplate {
             id: "tpl_agt_ext_stats",
-            badge_ko: "📊 확장자별 용량 통계",
-            badge_en: "📊 Stats by Extension",
+            badge_ko: "확장자별 용량 통계",
+            badge_en: "Stats by Extension",
             prompt_ko: "현재 폴더의 파일들을 확장자별로 그룹화해서 개수와 총 용량(KB) 통계를 표로 출력해줘",
             prompt_en: "Group files in current folder by extension and print count and total size table",
         },
         BuiltInAgentPromptTemplate {
             id: "tpl_agt_date_backup",
-            badge_ko: "🗂 날짜별 백업 폴더 복사",
-            badge_en: "🗂 Backup by Date",
+            badge_ko: "날짜별 백업 폴더 복사",
+            badge_en: "Backup by Date",
             prompt_ko: "현재 폴더의 모든 파일을 수정일(YYYY-MM-DD) 기준 하위 폴더를 만들어 안전하게 복사해줘",
             prompt_en: "Copy files into YYYY-MM-DD subfolders based on modified date",
         },
         BuiltInAgentPromptTemplate {
             id: "tpl_agt_top_large",
-            badge_ko: "🔎 대용량 파일 TOP 10",
-            badge_en: "🔎 Top 10 Largest",
+            badge_ko: "대용량 파일 TOP 10",
+            badge_en: "Top 10 Largest",
             prompt_ko: "현재 폴더 및 하위 폴더에서 가장 용량이 큰 상위 10개 파일의 이름과 크기를 찾아줘",
             prompt_en: "Find the top 10 largest files in current directory and subdirectories",
         },
         BuiltInAgentPromptTemplate {
             id: "tpl_agt_sha256_dups",
-            badge_ko: "🔐 SHA-256 중복 파일 탐색",
-            badge_en: "🔐 Find SHA-256 Duplicates",
+            badge_ko: "SHA-256 중복 파일 탐색",
+            badge_en: "Find SHA-256 Duplicates",
             prompt_ko: "현재 폴더에서 SHA-256 해시가 동일한 중복 파일들을 찾아서 그룹별로 보여줘",
             prompt_en: "Find duplicate files with identical SHA-256 hashes in the current directory",
         },
         BuiltInAgentPromptTemplate {
             id: "tpl_agt_empty_temp",
-            badge_ko: "🧹 빈 폴더/임시파일 탐색",
-            badge_en: "🧹 Find Empty/Temp",
+            badge_ko: "빈 폴더/임시파일 탐색",
+            badge_en: "Find Empty/Temp",
             prompt_ko: "현재 폴더에서 비어있는 하위 폴더나 .tmp, .bak, .log 임시 파일 목록을 조회해줘",
             prompt_en: "List empty folders and .tmp / .bak / .log temporary files in current directory",
         },
         BuiltInAgentPromptTemplate {
             id: "tpl_agt_csv_inventory",
-            badge_ko: "📋 파일 목록 CSV 내보내기",
-            badge_en: "📋 Export File Inventory CSV",
+            badge_ko: "파일 목록 CSV 내보내기",
+            badge_en: "Export File Inventory CSV",
             prompt_ko: "현재 폴더의 모든 파일 이름, 확장자, 크기, 수정일을 file_inventory.csv 파일로 저장해줘",
             prompt_en: "Export all filenames, extensions, sizes, and modified dates in current folder to file_inventory.csv",
         },
@@ -1076,11 +1076,11 @@ impl ModelInstallerHub {
 
         if let Some(found) = &self.legacy {
             if let Some(text) = legacy::notice(found, is_ko) {
-                ui.colored_label(egui::Color32::from_rgb(250, 204, 21), text);
+                ui.colored_label(crate::ui_kit::Palette::of(ui).warning, text);
             }
         }
         if let Some(banner) = &self.banner {
-            ui.colored_label(egui::Color32::from_rgb(56, 189, 248), banner);
+            ui.colored_label(crate::ui_kit::Palette::of(ui).accent_text, banner);
         }
         if self.change.is_some() {
             ui.horizontal(|ui| {
@@ -1094,7 +1094,7 @@ impl ModelInstallerHub {
         }
         let Some(layout) = self.layout.clone() else {
             ui.colored_label(
-                egui::Color32::from_rgb(248, 113, 113),
+                crate::ui_kit::Palette::of(ui).danger,
                 match installer::local_ai_off() {
                     Some(why) => emergency_message(why, is_ko),
                     None if is_ko => {
@@ -1109,8 +1109,10 @@ impl ModelInstallerHub {
         let state = self.state();
         if let Err(e) = &state {
             ui.colored_label(
-                egui::Color32::from_rgb(248, 113, 113),
-                format!("❌ {}", installer::Blocked::StateUnreadable.message(is_ko)),
+                crate::ui_kit::Palette::of(ui).danger,
+                installer::Blocked::StateUnreadable
+                    .message(is_ko)
+                    .to_string(),
             );
             ui.small(e);
         }
@@ -1148,17 +1150,15 @@ impl ModelInstallerHub {
                     });
                     if ui
                         .small_button(if is_ko {
-                            "🧹 받다 만 파일 정리"
+                            "받다 만 파일 정리"
                         } else {
-                            "🧹 Clean unfinished downloads"
+                            "Clean unfinished downloads"
                         })
                         .clicked()
                     {
                         match installer::clear_partial_downloads(&layout) {
                             Ok(_) => self.paused = None,
-                            Err(e) => {
-                                self.banner = Some(format!("❌ {}", lock::localize(&e, is_ko)))
-                            }
+                            Err(e) => self.banner = Some(lock::localize(&e, is_ko).to_string()),
                         }
                         self.refresh();
                     }
@@ -1211,9 +1211,9 @@ impl ModelInstallerHub {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.strong(if is_ko {
-                    format!("⬇ {} 설치 중", job.feature.label(true))
+                    format!("{} 설치 중", job.feature.label(true))
                 } else {
-                    format!("⬇ Installing {}", job.feature.label(false))
+                    format!("Installing {}", job.feature.label(false))
                 });
                 ui.label(format!(
                     "{:.1} MB / {:.1} MB",
@@ -1223,9 +1223,9 @@ impl ModelInstallerHub {
                 if stopping {
                     // A stalled connection is noticed only when its read times out.
                     ui.label(if is_ko {
-                        "⏳ 멈추는 중… (연결이 멈춰 있으면 최대 15초)"
+                        "멈추는 중… (연결이 멈춰 있으면 최대 15초)"
                     } else {
-                        "⏳ Stopping… (up to 15 s if the connection is stalled)"
+                        "Stopping… (up to 15 s if the connection is stalled)"
                     });
                 } else if ui
                     .small_button(if is_ko {
@@ -1314,7 +1314,7 @@ impl ModelInstallerHub {
                     ui.small(e.message(is_ko));
                 }
                 if let Some(n) = &s.notice {
-                    ui.colored_label(egui::Color32::from_rgb(250, 204, 21), n.message(is_ko));
+                    ui.colored_label(crate::ui_kit::Palette::of(ui).warning, n.message(is_ko));
                 }
             }
             self.render_trial(ui, ctx, layout, is_ko);
@@ -1411,27 +1411,27 @@ impl ModelInstallerHub {
                 // The model may take minutes to load; say so rather than "asking".
                 None if preparing(t.role) => {
                     ui.small(if is_ko {
-                        format!("⏳ {} 모델 준비 중…", label)
+                        format!("{} 모델 준비 중…", label)
                     } else {
-                        format!("⏳ Getting the {} model ready…", label)
+                        format!("Getting the {} model ready…", label)
                     });
                 }
                 None => {
                     ui.small(if is_ko {
-                        format!("⏳ {} 모델에 묻는 중…", label)
+                        format!("{} 모델에 묻는 중…", label)
                     } else {
-                        format!("⏳ Asking the {} model…", label)
+                        format!("Asking the {} model…", label)
                     });
                 }
                 Some(Ok(answer)) => {
                     ui.small(if is_ko {
-                        format!("✅ {} 모델 답: {}", label, answer.trim())
+                        format!("{} 모델 답: {}", label, answer.trim())
                     } else {
-                        format!("✅ The {} model answered: {}", label, answer.trim())
+                        format!("The {} model answered: {}", label, answer.trim())
                     });
                 }
                 Some(Err(e)) => {
-                    ui.colored_label(egui::Color32::from_rgb(248, 113, 113), format!("❌ {}", e));
+                    ui.colored_label(crate::ui_kit::Palette::of(ui).danger, e.to_string());
                 }
             }
         }
@@ -1700,31 +1700,31 @@ impl ModelInstallerHub {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(feature.label(is_ko));
                 let (color, text) = match (&status, is_ko) {
-                    (FeatureStatus::NotInstalled, true) => (egui::Color32::GRAY, "설치 안 됨".to_string()),
-                    (FeatureStatus::NotInstalled, false) => (egui::Color32::GRAY, "Not installed".to_string()),
-                    (FeatureStatus::Installed, true) => (egui::Color32::from_rgb(52, 211, 153), "✔ 설치됨".to_string()),
-                    (FeatureStatus::Installed, false) => (egui::Color32::from_rgb(52, 211, 153), "✔ Installed".to_string()),
-                    (FeatureStatus::UpdateAvailable, true) => (egui::Color32::from_rgb(250, 204, 21), "업데이트 있음".to_string()),
-                    (FeatureStatus::UpdateAvailable, false) => (egui::Color32::from_rgb(250, 204, 21), "Update available".to_string()),
-                    (FeatureStatus::Damaged(f), true) => (egui::Color32::from_rgb(248, 113, 113), format!("⚠ 손상됨: {}", f)),
-                    (FeatureStatus::Damaged(f), false) => (egui::Color32::from_rgb(248, 113, 113), format!("⚠ Damaged: {}", f)),
+                    (FeatureStatus::NotInstalled, true) => (crate::ui_kit::Palette::of(ui).text_3, "설치 안 됨".to_string()),
+                    (FeatureStatus::NotInstalled, false) => (crate::ui_kit::Palette::of(ui).text_3, "Not installed".to_string()),
+                    (FeatureStatus::Installed, true) => (crate::ui_kit::Palette::of(ui).success, "설치됨".to_string()),
+                    (FeatureStatus::Installed, false) => (crate::ui_kit::Palette::of(ui).success, "Installed".to_string()),
+                    (FeatureStatus::UpdateAvailable, true) => (crate::ui_kit::Palette::of(ui).warning, "업데이트 있음".to_string()),
+                    (FeatureStatus::UpdateAvailable, false) => (crate::ui_kit::Palette::of(ui).warning, "Update available".to_string()),
+                    (FeatureStatus::Damaged(f), true) => (crate::ui_kit::Palette::of(ui).danger, format!("손상됨: {}", f)),
+                    (FeatureStatus::Damaged(f), false) => (crate::ui_kit::Palette::of(ui).danger, format!("Damaged: {}", f)),
                 };
                 ui.colored_label(color, text);
             });
             ui.horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(idle, |ui| {
                     if self.paused == Some(feature)
-                        && ui.button(if is_ko { "▶ 이어 받기" } else { "▶ Resume" }).clicked()
+                        && ui.button(if is_ko { "이어 받기" } else { "Resume" }).clicked()
                     {
                         self.start_install(feature, ctx);
                     }
                     let install_label = match (&status, is_ko) {
-                        (FeatureStatus::NotInstalled, true) => Some("⬇ 설치…"),
-                        (FeatureStatus::NotInstalled, false) => Some("⬇ Install…"),
+                        (FeatureStatus::NotInstalled, true) => Some("설치…"),
+                        (FeatureStatus::NotInstalled, false) => Some("Install…"),
                         (FeatureStatus::UpdateAvailable, true) => Some("⬆ 업데이트…"),
                         (FeatureStatus::UpdateAvailable, false) => Some("⬆ Update…"),
-                        (FeatureStatus::Damaged(_), true) => Some("⬇ 다시 설치…"),
-                        (FeatureStatus::Damaged(_), false) => Some("⬇ Reinstall…"),
+                        (FeatureStatus::Damaged(_), true) => Some("다시 설치…"),
+                        (FeatureStatus::Damaged(_), false) => Some("Reinstall…"),
                         (FeatureStatus::Installed, _) => None,
                     };
                     if let Some(l) = install_label {
@@ -1733,14 +1733,14 @@ impl ModelInstallerHub {
                         }
                     }
                     if status != FeatureStatus::NotInstalled {
-                        if ui.button(if is_ko { "🗑 제거…" } else { "🗑 Remove…" }).clicked() {
+                        if ui.button(if is_ko { "제거…" } else { "Remove…" }).clicked() {
                             if let Ok(st) = state {
                                 let freed = installer::bytes_freed_by_removing(layout, &self.manifest, st, feature);
                                 self.dialog = Some(HubDialog::Remove { feature, freed });
                             }
                         }
                         if ui
-                            .button(if is_ko { "🔍 다시 검증" } else { "🔍 Verify again" })
+                            .button(if is_ko { "다시 검증" } else { "Verify again" })
                             .on_hover_text(if is_ko {
                                 "모든 파일의 SHA-256을 다시 계산합니다. 큰 파일은 시간이 걸립니다. 맞지 않는 파일은 지웁니다."
                             } else {
@@ -1755,7 +1755,7 @@ impl ModelInstallerHub {
                         }
                     }
                     if has_previous
-                        && ui.button(if is_ko { "↩ 이전 버전으로" } else { "↩ Roll back" }).clicked()
+                        && ui.button(if is_ko { "이전 버전으로" } else { "Roll back" }).clicked()
                     {
                         self.begin_change(layout, FileChange::RollBack(feature), ctx);
                     }

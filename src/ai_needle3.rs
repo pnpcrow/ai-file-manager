@@ -10,6 +10,7 @@ use crate::fs_engine::{
 };
 use crate::i18n::I18n;
 use crate::llm::manifest::Feature;
+use crate::ui_icons::VectorIcon;
 use crate::ui_kit::{chip, Tone};
 use crate::vision::{self, Blocked, Limits, Task};
 use chrono::{DateTime, Local};
@@ -764,7 +765,7 @@ impl Needle3Engine {
             }
         });
         if let Some(note) = &self.image_names_note {
-            ui.colored_label(egui::Color32::from_rgb(251, 191, 36), note);
+            ui.colored_label(crate::ui_kit::Palette::of(ui).warning, note);
         }
         ui.small(tr(
             "AI가 지은 이름은 체크한 것만 바뀝니다. 이 모드에서는 접두어·찾기·바꾸기를 쓰지 않습니다.",
@@ -1178,83 +1179,67 @@ impl Needle3Engine {
         let mut disk_changed = false;
         let mut open = self.open_modal;
 
-        egui::Window::new(format!("🧠 {}", i18n.needle3_title()))
+        egui::Window::new(i18n.needle3_title())
             .open(&mut open)
             .resizable(true)
             .default_size([880.0, 640.0])
             .enabled(!inert)
             .show(ctx, |ui| {
+                let p = crate::ui_kit::Palette::of(ui);
                 // Status header: who classifies (the Classify route of the settings).
-                egui::Frame::group(ui.style()).show(ui, |ui| {
+                crate::ui_kit::card(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(egui::Color32::from_rgb(250, 204, 21), &route_label);
-                        ui.separator();
-                        ui.label(format!("📂 {}", current_dir.display()));
-                        ui.separator();
-                        ui.checkbox(
-                            &mut ai_cfg.local_ai_auto_conflict_check,
-                            if is_ko {
-                                "복사/이동 충돌 시 자동 분석"
-                            } else {
-                                "Auto-Analyze Copy/Move Conflicts"
-                            },
-                        );
+                        crate::ui_icons::icon(ui, VectorIcon::Sparkles, 14.0, p.accent);
+                        crate::ui_kit::chip(ui, route_label.as_str(), Tone::Accent);
+                        crate::ui_icons::icon(ui, VectorIcon::Folder, 14.0, p.text_3);
+                        crate::ui_kit::hint(ui, current_dir.display().to_string());
                     });
+                    ui.checkbox(
+                        &mut ai_cfg.local_ai_auto_conflict_check,
+                        i18n.needle3_auto_conflict_check(),
+                    );
                 });
+                ui.add_space(6.0);
 
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .selectable_label(
-                            self.active_tab == 0,
-                            format!("📂 {}", i18n.needle3_auto_organize()),
-                        )
-                        .clicked()
-                    {
-                        self.active_tab = 0;
-                    }
-                    if ui
-                        .selectable_label(
-                            self.active_tab == 1,
-                            format!("✨ {}", i18n.needle3_smart_rename()),
-                        )
-                        .clicked()
-                    {
-                        self.active_tab = 1;
-                    }
-                    let conflict_badge = if self.pending_conflicts.is_empty() {
-                        format!("⚖ {}", i18n.needle3_conflict_resolver())
-                    } else {
-                        format!(
-                            "⚠ {} ({})",
-                            i18n.needle3_conflict_resolver(),
-                            self.pending_conflicts.len()
-                        )
-                    };
-                    if ui
-                        .selectable_label(self.active_tab == 2, conflict_badge)
-                        .clicked()
-                    {
-                        self.active_tab = 2;
-                    }
-                    if ui
-                        .selectable_label(
-                            self.active_tab == 3,
-                            if is_ko {
-                                "⚡ 로컬 AI 기능 설치"
-                            } else {
-                                "⚡ Local AI features"
-                            },
-                        )
-                        .clicked()
-                    {
-                        self.active_tab = 3;
-                    }
-                });
-                ui.separator();
+                let conflicts = if self.pending_conflicts.is_empty() {
+                    i18n.needle3_conflict_resolver().to_string()
+                } else {
+                    format!(
+                        "{} ({})",
+                        i18n.needle3_conflict_resolver(),
+                        self.pending_conflicts.len()
+                    )
+                };
+                let tabs = [
+                    crate::ui_kit::Segment {
+                        value: 0,
+                        label: i18n.needle3_auto_organize(),
+                        disabled_why: None,
+                    },
+                    crate::ui_kit::Segment {
+                        value: 1,
+                        label: i18n.needle3_smart_rename(),
+                        disabled_why: None,
+                    },
+                    crate::ui_kit::Segment {
+                        value: 2,
+                        label: conflicts.as_str(),
+                        disabled_why: None,
+                    },
+                    crate::ui_kit::Segment {
+                        value: 3,
+                        label: i18n.needle3_local_features(),
+                        disabled_why: None,
+                    },
+                ];
+                if let Some(tab) = crate::ui_kit::segmented(ui, &self.active_tab, &tabs) {
+                    self.active_tab = tab;
+                }
+                ui.add_space(6.0);
 
                 if let Some(msg) = &self.status_message {
-                    ui.colored_label(egui::Color32::from_rgb(56, 189, 248), msg);
-                    ui.separator();
+                    crate::ui_kit::toned(ui, msg.as_str(), Tone::Accent);
+                    ui.add_space(4.0);
                 }
 
                 match self.active_tab {
@@ -1306,9 +1291,9 @@ impl Needle3Engine {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(if is_ko {
-                    "📋 내장 분류 템플릿:"
+                    "내장 분류 템플릿:"
                 } else {
-                    "📋 Built-in Organize Templates:"
+                    "Built-in Organize Templates:"
                 });
                 for (idx, tpl) in templates.iter().enumerate() {
                     let active = self.organize_strategy == OrganizeStrategy::TemplateRules
@@ -1329,7 +1314,7 @@ impl Needle3Engine {
                 if let Some(tpl) = templates.get(self.active_organize_template_idx) {
                     ui.small(
                         egui::RichText::new(if is_ko { tpl.desc_ko } else { tpl.desc_en })
-                            .color(egui::Color32::from_rgb(148, 163, 184)),
+                            .color(crate::ui_kit::Palette::of(ui).text_3),
                     );
                 }
             }
@@ -1355,9 +1340,9 @@ impl Needle3Engine {
         ui.horizontal(|ui| {
             if ui
                 .button(if is_ko {
-                    "🔍 현재 폴더 분석 및 분류 계획 생성"
+                    "현재 폴더 분석 및 분류 계획 생성"
                 } else {
-                    "🔍 Analyze Current Folder & Propose Plan"
+                    "Analyze Current Folder & Propose Plan"
                 })
                 .clicked()
             {
@@ -1366,20 +1351,16 @@ impl Needle3Engine {
 
             // Not while the AI is still changing the plan.
             if !self.organize_proposals.is_empty()
-                && ui
-                    .add_enabled(
-                        !self.organize_classifying(),
-                        egui::Button::new(
-                            egui::RichText::new(if is_ko {
-                                "✅ 선택한 파일 자동 폴더 분류 실행"
-                            } else {
-                                "✅ Execute Auto Folder Classification"
-                            })
-                            .strong()
-                            .color(egui::Color32::from_rgb(52, 211, 153)),
-                        ),
-                    )
-                    .clicked()
+                && crate::ui_kit::primary_button(
+                    ui,
+                    !self.organize_classifying(),
+                    if is_ko {
+                        "선택한 파일 자동 폴더 분류 실행"
+                    } else {
+                        "Execute Auto Folder Classification"
+                    },
+                )
+                .clicked()
             {
                 if self.execute_organize_plan(is_ko) > 0 {
                     changed = true;
@@ -1389,9 +1370,9 @@ impl Needle3Engine {
             if !self.organize_undo_stack.is_empty()
                 && ui
                     .button(if is_ko {
-                        "↩ 이전 분류 실행 취소 (Undo)"
+                        "이전 분류 실행 취소 (Undo)"
                     } else {
-                        "↩ Undo Last Organize"
+                        "Undo Last Organize"
                     })
                     .clicked()
             {
@@ -1426,8 +1407,8 @@ impl Needle3Engine {
                         ui.checkbox(&mut prop.selected, "");
                         ui.monospace(&prop.file_name);
                         ui.colored_label(
-                            egui::Color32::from_rgb(250, 204, 21),
-                            format!("📁 {}/", prop.target_subfolder),
+                            crate::ui_kit::Palette::of(ui).warning,
+                            format!("{}/", prop.target_subfolder),
                         );
                         let tone = match prop.source {
                             Source::Rules => Tone::Neutral,
@@ -1484,7 +1465,7 @@ impl Needle3Engine {
             });
         } else if let Some(note) = &self.organize_note {
             ui.horizontal_wrapped(|ui| {
-                ui.colored_label(egui::Color32::from_rgb(251, 146, 60), format!("ⓘ {note}"));
+                ui.colored_label(crate::ui_kit::Palette::of(ui).warning, note.to_string());
                 if self.organize_install_hint
                     && ui
                         .button(if is_ko {
@@ -1517,9 +1498,9 @@ impl Needle3Engine {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(if is_ko {
-                    "📋 내장 이름 정리 템플릿:"
+                    "내장 이름 정리 템플릿:"
                 } else {
-                    "📋 Built-in Rename Templates:"
+                    "Built-in Rename Templates:"
                 });
                 for (idx, tpl) in rename_templates.iter().enumerate() {
                     let active = self.active_rename_template_idx == idx;
@@ -1553,7 +1534,7 @@ impl Needle3Engine {
             if let Some(tpl) = rename_templates.get(self.active_rename_template_idx) {
                 ui.small(
                     egui::RichText::new(if is_ko { tpl.desc_ko } else { tpl.desc_en })
-                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                        .color(crate::ui_kit::Palette::of(ui).text_3),
                 );
             }
         });
@@ -1612,9 +1593,9 @@ impl Needle3Engine {
         ui.horizontal(|ui| {
             if ui
                 .button(if is_ko {
-                    "🔍 이름 변환 미리보기 생성"
+                    "이름 변환 미리보기 생성"
                 } else {
-                    "🔍 Preview Rename"
+                    "Preview Rename"
                 })
                 .clicked()
             {
@@ -1622,17 +1603,16 @@ impl Needle3Engine {
             }
 
             if !self.rename_proposals.is_empty()
-                && ui
-                    .button(
-                        egui::RichText::new(if is_ko {
-                            "✅ 일괄 이름 변환 적용"
-                        } else {
-                            "✅ Apply Batch Rename"
-                        })
-                        .strong()
-                        .color(egui::Color32::from_rgb(52, 211, 153)),
-                    )
-                    .clicked()
+                && crate::ui_kit::primary_button(
+                    ui,
+                    true,
+                    if is_ko {
+                        "일괄 이름 변환 적용"
+                    } else {
+                        "Apply Batch Rename"
+                    },
+                )
+                .clicked()
             {
                 if self.execute_rename_plan(is_ko) > 0 {
                     changed = true;
@@ -1642,9 +1622,9 @@ impl Needle3Engine {
             if !self.rename_undo_stack.is_empty()
                 && ui
                     .button(if is_ko {
-                        "↩ 이전 이름 변환 취소 (Undo)"
+                        "이전 이름 변환 취소 (Undo)"
                     } else {
-                        "↩ Undo Last Rename"
+                        "Undo Last Rename"
                     })
                     .clicked()
             {
@@ -1676,7 +1656,7 @@ impl Needle3Engine {
                         ui.checkbox(&mut prop.selected, "");
                         ui.monospace(&prop.original_name);
                         ui.colored_label(
-                            egui::Color32::from_rgb(56, 189, 248),
+                            crate::ui_kit::Palette::of(ui).accent_text,
                             &prop.proposed_name,
                         );
                         if prop.never_overwrite {
@@ -1707,9 +1687,9 @@ impl Needle3Engine {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(if is_ko {
-                    "📋 내장 충돌 해결 템플릿:"
+                    "내장 충돌 해결 템플릿:"
                 } else {
-                    "📋 Built-in Conflict Templates:"
+                    "Built-in Conflict Templates:"
                 });
                 for (idx, tpl) in conflict_templates.iter().enumerate() {
                     let active = self.active_conflict_template_idx == idx;
@@ -1726,7 +1706,7 @@ impl Needle3Engine {
             if let Some(tpl) = conflict_templates.get(self.active_conflict_template_idx) {
                 ui.small(
                     egui::RichText::new(if is_ko { tpl.desc_ko } else { tpl.desc_en })
-                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                        .color(crate::ui_kit::Palette::of(ui).text_3),
                 );
             }
         });
@@ -1734,9 +1714,9 @@ impl Needle3Engine {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .button(if is_ko {
-                    "🔍 현재 폴더 내 중복/유사 충돌 파일 스캔"
+                    "현재 폴더 내 중복/유사 충돌 파일 스캔"
                 } else {
-                    "🔍 Scan Current Folder for Duplicate/Colliding Files"
+                    "Scan Current Folder for Duplicate/Colliding Files"
                 })
                 .clicked()
             {
@@ -1756,21 +1736,21 @@ impl Needle3Engine {
         ui.horizontal_wrapped(|ui| {
             ui.strong(if is_ko {
                 format!(
-                    "⚠ {}건의 파일 이름 충돌이 감지되었습니다. 분석 결과를 확인하고 처리 방법을 결정하세요:",
+                    "{}건의 파일 이름 충돌이 감지되었습니다. 분석 결과를 확인하고 처리 방법을 결정하세요:",
                     self.pending_conflicts.len()
                 )
             } else {
                 format!(
-                    "⚠ {} filename conflicts detected. Review the analysis and confirm:",
+                    "{} filename conflicts detected. Review the analysis and confirm:",
                     self.pending_conflicts.len()
                 )
             });
 
             if ui
                 .button(if is_ko {
-                    "✔ 모두 추천값으로 설정"
+                    "모두 추천값으로 설정"
                 } else {
-                    "✔ Set All to Recommendation"
+                    "Set All to Recommendation"
                 })
                 .clicked()
             {
@@ -1779,17 +1759,16 @@ impl Needle3Engine {
                 }
             }
 
-            if ui
-                .button(
-                    egui::RichText::new(if is_ko {
-                        "✅ 결정 사항 일괄 적용 실행"
-                    } else {
-                        "✅ Apply All Decisions"
-                    })
-                    .strong()
-                    .color(egui::Color32::from_rgb(52, 211, 153)),
-                )
-                .clicked()
+            if crate::ui_kit::primary_button(
+                ui,
+                true,
+                if is_ko {
+                    "결정 사항 일괄 적용 실행"
+                } else {
+                    "Apply All Decisions"
+                },
+            )
+            .clicked()
             {
                 if self.apply_conflict_resolutions(is_ko) > 0 {
                     changed = true;
@@ -1805,11 +1784,11 @@ impl Needle3Engine {
                         ui.strong(format!("#{}: {}", idx + 1, item.file_name));
                         ui.separator();
                         let badge_color = if item.exact_sha256_match {
-                            egui::Color32::from_rgb(52, 211, 153)
+                            crate::ui_kit::Palette::of(ui).success
                         } else if item.content_similarity > 0.75 {
-                            egui::Color32::from_rgb(250, 204, 21)
+                            crate::ui_kit::Palette::of(ui).warning
                         } else {
-                            egui::Color32::from_rgb(248, 113, 113)
+                            crate::ui_kit::Palette::of(ui).danger
                         };
                         ui.colored_label(
                             badge_color,
@@ -1835,7 +1814,10 @@ impl Needle3Engine {
                         ));
                     });
 
-                    ui.colored_label(egui::Color32::from_rgb(125, 211, 252), &item.explanation);
+                    ui.colored_label(
+                        crate::ui_kit::Palette::of(ui).accent_text,
+                        &item.explanation,
+                    );
 
                     ui.horizontal_wrapped(|ui| {
                         ui.label(if is_ko { "결정 선택:" } else { "Decision:" });
@@ -1846,7 +1828,7 @@ impl Needle3Engine {
                         ] {
                             let is_rec = dec == item.recommended_decision;
                             let text = if is_rec {
-                                format!("★ {} (추천)", dec.label(is_ko))
+                                format!("{} (추천)", dec.label(is_ko))
                             } else {
                                 dec.label(is_ko).to_string()
                             };

@@ -164,53 +164,69 @@ impl ImageDescription {
     }
 
     /// The bar above the image: the button (or why it is off), progress, the answer.
-    fn render(&mut self, ui: &mut egui::Ui, is_ko: bool) {
-        let tr = |ko: &'static str, en: &'static str| if is_ko { ko } else { en };
+    fn render(&mut self, ui: &mut egui::Ui, i18n: &I18n, is_ko: bool) {
+        let p = crate::ui_kit::Palette::of(ui);
         ui.horizontal_wrapped(|ui| {
             if let Some((_, job)) = &self.running {
                 ui.spinner();
-                ui.label(if job.preparing() {
-                    tr(
-                        "로컬 이미지 이해 모델을 준비하는 중…",
-                        "Preparing the local image model…",
-                    )
-                } else {
-                    tr("이미지를 읽는 중…", "Reading the image…")
-                });
-                if ui.small_button(tr("취소", "Cancel")).clicked() {
+                crate::ui_kit::hint(
+                    ui,
+                    if job.preparing() {
+                        i18n.describe_preparing()
+                    } else {
+                        i18n.describe_reading()
+                    },
+                );
+                if ui.small_button(i18n.common_cancel()).clicked() {
                     job.cancel();
                     self.running = None;
                 }
                 return;
             }
-            let label = if self.answer.is_some() {
-                tr("🔁 다시 설명 받기", "🔁 Describe again")
+            let (icon, label) = if self.answer.is_some() {
+                (crate::ui_icons::VectorIcon::Refresh, i18n.describe_again())
             } else {
-                tr("🖼 이미지 설명", "🖼 Describe image")
+                (crate::ui_icons::VectorIcon::ScanText, i18n.describe_image())
             };
-            let button = egui::Button::new(label).small();
-            let resp = ui.add_enabled(self.blocked.is_none(), button);
-            if resp.clicked() {
+            let resp = ui.add_enabled_ui(self.blocked.is_none(), |ui| {
+                crate::explorer_ui::icon_button(ui, icon, label)
+            });
+            if resp.inner.clicked() {
                 self.ask = DescribeAsk::Start;
             }
             if let Some(why) = &self.blocked {
-                ui.small(why.message(is_ko));
+                crate::ui_kit::hint(ui, why.message(is_ko));
             }
             let install = self.blocked.as_ref().is_some_and(Blocked::wants_install);
-            if (install || self.install_hint)
-                && ui
-                    .small_button(tr("이미지 이해 설치…", "Install image understanding…"))
-                    .clicked()
+            if (install || self.install_hint) && ui.small_button(i18n.describe_install()).clicked()
             {
                 self.ask = DescribeAsk::Install;
             }
         });
         match self.answer.as_ref().map(|(_, a)| a) {
             Some(Ok(text)) => {
-                ui.add(egui::Label::new(text.as_str()).selectable(true));
+                ui.add_space(4.0);
+                crate::ui_kit::card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        crate::ui_icons::icon(
+                            ui,
+                            crate::ui_icons::VectorIcon::Sparkles,
+                            14.0,
+                            p.accent,
+                        );
+                        crate::explorer_ui::section_title(ui, i18n.describe_answer());
+                    });
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(text.as_str()).color(p.text))
+                            .selectable(true),
+                    );
+                });
             }
             Some(Err(e)) => {
-                ui.colored_label(egui::Color32::from_rgb(248, 113, 113), format!("❌ {}", e));
+                ui.horizontal_wrapped(|ui| {
+                    crate::ui_icons::icon(ui, crate::ui_icons::VectorIcon::CircleX, 14.0, p.danger);
+                    crate::ui_kit::toned(ui, e.to_string(), crate::ui_kit::Tone::Danger);
+                });
             }
             None => {}
         }
@@ -463,7 +479,7 @@ impl QuickLookPreview {
                 });
                 crate::theme::ThemeEngine::render_chromeless_window_frame(
                     vp_ctx,
-                    egui::Color32::from_rgb(71, 85, 105),
+                    crate::ui_kit::Palette::of_ctx(vp_ctx).border_strong,
                 );
             }
         });
@@ -517,7 +533,7 @@ impl QuickLookPreview {
             if !entry.is_dir {
                 ui.small(
                     egui::RichText::new(entry.formatted_size())
-                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                        .color(crate::ui_kit::Palette::of(ui).text_3),
                 );
             }
             let info_tooltip = format!(
@@ -532,7 +548,7 @@ impl QuickLookPreview {
             ui.small_button("ℹ").on_hover_text(info_tooltip);
 
             if let Some(banner) = &self.status_banner {
-                ui.colored_label(egui::Color32::from_rgb(52, 211, 153), banner);
+                ui.colored_label(crate::ui_kit::Palette::of(ui).success, banner);
             }
 
             // Interactive middle drag strip for moving the chromeless preview window
@@ -618,12 +634,12 @@ impl QuickLookPreview {
                 let w = *width;
                 let h = *height;
                 if vision::is_image(&entry.path) {
-                    self.describe.render(ui, is_ko);
+                    self.describe.render(ui, i18n, is_ko);
                 }
 
                 // Full-bleed Image Canvas occupying 100% of remaining preview window area
                 egui::Frame::canvas(ui.style())
-                    .fill(egui::Color32::from_rgb(11, 14, 20))
+                    .fill(crate::ui_kit::Palette::of(ui).bg_subtle)
                     .rounding(egui::Rounding::same(8.0))
                     .inner_margin(egui::Margin::same(4.0))
                     .show(ui, |ui| {
@@ -748,7 +764,7 @@ impl QuickLookPreview {
                     painter.rect_filled(
                         wave_rect,
                         egui::Rounding::same(6.0),
-                        egui::Color32::from_rgb(15, 18, 26),
+                        crate::ui_kit::Palette::of(ui).bg_subtle,
                     );
                     let n = waveform_bars.len().max(1);
                     let bw = wave_rect.width() / n as f32;
@@ -772,9 +788,9 @@ impl QuickLookPreview {
                             ),
                         );
                         let color = if bar_pos <= progress_ratio {
-                            egui::Color32::from_rgb(56, 189, 248)
+                            crate::ui_kit::Palette::of(ui).accent_text
                         } else {
-                            egui::Color32::from_rgb(71, 85, 105)
+                            crate::ui_kit::Palette::of(ui).border_strong
                         };
                         painter.rect_filled(r, egui::Rounding::same(2.0), color);
                     }
@@ -878,7 +894,7 @@ impl QuickLookPreview {
                                 }
                                 ui.horizontal(|ui| {
                                     ui.colored_label(
-                                        egui::Color32::from_rgb(100, 116, 139),
+                                        crate::ui_kit::Palette::of(ui).text_3,
                                         format!("{:>4} │", idx + 1),
                                     );
                                     ui.monospace(line);
