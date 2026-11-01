@@ -125,6 +125,18 @@ mod tests {
                 .unwrap_or_else(|| panic!("no section for {line}"));
             assert!(section.contains("\n--- "), "no licence text for {line}");
         }
+        let standard = RUST_LICENSES
+            .split("\n\n=====")
+            .filter(|s| s.contains(": SPDX standard text ---"));
+        for section in standard {
+            assert!(
+                section.contains(
+                    "Note: the package has no licence file, so the SPDX standard text is included"
+                ),
+                "standard text without the note: {}",
+                section.lines().nth(1).unwrap_or_default()
+            );
+        }
         for text in [
             "Apache License",
             "Permission is hereby granted",
@@ -143,7 +155,23 @@ mod tests {
             .and_then(|s| s.split("\n\n").next())
             .unwrap_or_default();
         for line in copyleft.lines().filter(|l| l.starts_with("- ")) {
-            let name_ver = line[2..].split(" (").next().unwrap_or_default();
+            let (name_ver, licence) = line[2..].split_once(" (").unwrap_or_default();
+            if licence.starts_with("MPL-2.0") {
+                let section = RUST_LICENSES
+                    .split_once(&format!("\n{name_ver}\n="))
+                    .map(|(_, rest)| rest.split("\n\n=====").next().unwrap_or_default())
+                    .unwrap_or_default();
+                for phrase in [
+                    "Mozilla Public License Version 2.0",
+                    "10.4. Distributing",
+                    "Exhibit B",
+                ] {
+                    assert!(
+                        section.contains(phrase),
+                        "{name_ver}: MPL text lacks {phrase}"
+                    );
+                }
+            }
             assert!(
                 NOTICES_FILE.contains(name_ver),
                 "THIRD_PARTY_NOTICES.md does not mention copyleft crate {name_ver}"
