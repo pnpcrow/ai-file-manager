@@ -401,6 +401,28 @@ mod tests {
         assert_eq!(load_font_file(&edge), Err(FontError::NotAFont));
     }
 
+    /// The size comes from the file system before any byte is read: an unreadable
+    /// file over the limit is still called too large, not unreadable.
+    #[cfg(unix)]
+    #[test]
+    fn size_is_checked_before_the_file_is_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.ttf");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(MAX_FONT_BYTES + 1)
+            .unwrap();
+        std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&big).is_ok() {
+            return; // Running as root: permissions do not stop the read.
+        }
+        assert_eq!(
+            load_font_file(&big),
+            Err(FontError::TooLarge(MAX_FONT_BYTES + 1))
+        );
+    }
+
     /// One frame with `ctx`, to make egui build its fonts.
     fn frame(ctx: &egui::Context) {
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
