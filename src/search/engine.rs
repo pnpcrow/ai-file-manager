@@ -701,6 +701,9 @@ mod tests {
         e.set_model(Some(model()));
         let st = wait(&e, "error", |s| s.embed_error.is_some());
         assert_eq!(st.vectors, 0);
+        // One failure waits out the backoff instead of trying every file.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(fake.embeds.load(Ordering::SeqCst), 1);
         let a = ask(&e, 2, "고양이");
         assert!(matches!(a.meaning, Meaning::Failed(_)), "{:?}", a.meaning);
         assert_eq!(names(&a), vec!["pets.txt"]);

@@ -261,6 +261,32 @@ mod tests {
     }
 
     #[test]
+    fn long_text_keeps_only_the_first_characters() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = dir.path().join("long.txt");
+        fs::write(&long, "가".repeat(MAX_CHARS + 10)).unwrap();
+        let text = extract(&long).unwrap().unwrap();
+        assert_eq!(text.chars().count(), MAX_CHARS);
+    }
+
+    #[test]
+    fn a_docx_with_too_much_xml_is_not_read() {
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default();
+        w.start_file("word/document.xml", opts).unwrap();
+        let chunk = vec![b' '; 1024 * 1024];
+        for _ in 0..MAX_DOCX_XML_BYTES / chunk.len() as u64 {
+            w.write_all(&chunk).unwrap();
+        }
+        w.write_all(b" ").unwrap();
+        let big = w.finish().unwrap().into_inner();
+        assert_eq!(
+            docx_text(&big),
+            Err(ExtractError::TooLarge(MAX_DOCX_XML_BYTES + 1))
+        );
+    }
+
+    #[test]
     fn a_broken_docx_is_an_error_not_a_panic() {
         assert!(matches!(
             docx_text(b"not a zip"),

@@ -748,6 +748,28 @@ mod tests {
     }
 
     #[test]
+    fn new_files_past_the_file_cap_are_not_added() {
+        let t = setup(&[("a.txt", "사과")]);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        // Pretend the folder already holds the most files it may.
+        let entry = ix.entry("a.txt").unwrap().clone();
+        for i in ix.state.files.len()..MAX_FILES {
+            ix.state
+                .files
+                .insert(format!("fake/{i}.txt"), entry.clone());
+        }
+        fs::write(t.root.join("b.txt"), "바나나").unwrap();
+        ix.update("b.txt").unwrap();
+        assert!(ix.entry("b.txt").is_none());
+        // A file it already knows is still updated.
+        fs::write(t.root.join("a.txt"), "포도").unwrap();
+        ix.update("a.txt").unwrap();
+        ix.commit().unwrap();
+        assert!(!find(&ix, "포도").is_empty());
+    }
+
+    #[test]
     fn text_past_the_folder_budget_is_found_by_name_only() {
         let t = setup(&[("a.txt", "사과")]);
         let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
