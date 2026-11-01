@@ -242,7 +242,10 @@ impl FolderIndex {
             // SAFETY: `fd` was just opened and nothing else owns it.
             Ok(unsafe { OwnedFd::from_raw_fd(fd) })
         };
-        // Folders only need to be walked through, not listed.
+        // Folders only need to be walked through, not listed. Elsewhere there is no
+        // O_PATH (macOS's O_SEARCH is not in every libc), so a folder that may be
+        // walked through but not listed (`chmod 711`) cannot be opened, and the files
+        // in it are found by name only.
         #[cfg(any(target_os = "linux", target_os = "android"))]
         const FOLDER: libc::c_int = libc::O_PATH | libc::O_DIRECTORY;
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
