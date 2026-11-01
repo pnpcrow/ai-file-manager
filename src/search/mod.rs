@@ -8,3 +8,4 @@ pub mod vectors;
 pub mod query;
 pub mod fuse;
 pub mod models;
+pub mod kodic;
