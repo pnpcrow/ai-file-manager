@@ -2294,7 +2294,20 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// Where the settings are kept. Tests get a folder of their own per thread, so no
+    /// test reads or writes the user's settings.
     pub fn config_file_path() -> PathBuf {
+        #[cfg(test)]
+        {
+            test_config_dir().join("config.json")
+        }
+        #[cfg(not(test))]
+        {
+            Self::user_config_file_path()
+        }
+    }
+
+    fn user_config_file_path() -> PathBuf {
         if let Some(proj_dirs) = dirs::config_dir() {
             proj_dirs.join("ai-file-manager").join("config.json")
         } else {
@@ -3448,9 +3461,38 @@ fn sync_dir(dir: &Path) {
     let _ = dir;
 }
 
+/// A temporary folder for the settings of the tests run on this thread, deleted when
+/// the thread ends.
+#[cfg(test)]
+fn test_config_dir() -> PathBuf {
+    thread_local! {
+        static DIR: tempfile::TempDir =
+            tempfile::tempdir().expect("a temporary folder for the test's settings");
+    }
+    DIR.with(|d| d.path().to_path_buf())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Settings saved or loaded by a test never reach the user's: each test thread
+    /// has a folder of its own.
+    #[test]
+    fn tests_never_touch_the_users_settings() {
+        let user = AppConfig::user_config_file_path();
+        let path = AppConfig::config_file_path();
+        assert_ne!(path, user);
+        assert!(!path.starts_with(user.parent().unwrap()));
+        assert!(path.starts_with(std::env::temp_dir()));
+        let mut config = AppConfig::default();
+        config.save().unwrap();
+        assert!(path.is_file());
+        let other = std::thread::spawn(AppConfig::config_file_path)
+            .join()
+            .unwrap();
+        assert_ne!(other, path);
+    }
 
     /// A new install opens as a plain file explorer.
     #[test]
