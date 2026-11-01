@@ -335,6 +335,28 @@ mod tests {
     }
 
     #[test]
+    fn a_sealed_file_with_too_many_records_is_damaged() {
+        let mut f = VectorFile::new("m", 1).unwrap();
+        f.entries = (0..=MAX_VECTORS)
+            .map(|i| Entry {
+                path: format!("/p{i}"),
+                chunk: 0,
+                vector: vec![1.0],
+            })
+            .collect();
+        let bytes = f.encode();
+        assert_eq!(
+            VectorFile::decode(&bytes, "m", 1).err(),
+            Some(LoadError::Damaged("too many records".into()))
+        );
+        f.entries.pop();
+        assert_eq!(
+            VectorFile::decode(&f.encode(), "m", 1).unwrap().len(),
+            MAX_VECTORS
+        );
+    }
+
+    #[test]
     fn replace_drops_bad_vectors_and_old_chunks() {
         let mut f = sample();
         assert_eq!(f.len(), 3);

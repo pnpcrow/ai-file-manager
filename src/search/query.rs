@@ -920,6 +920,9 @@ mod tests {
         assert_eq!(p("열흘 전").modified, range((2026, 10, 22), (2026, 10, 23)));
         // A number word that is not a span stays a word.
         assert_eq!(p("두 사람 전 대화").modified, None);
+        // Only a whole number word starts a span: joined, these would read as one.
+        assert_eq!(p("2주 일 전").modified, None);
+        assert_eq!(p("다 섯달 전").modified, None);
     }
 
     #[test]
