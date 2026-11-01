@@ -96,6 +96,8 @@ pub struct AiCommanderApp {
     pub available_drives: Vec<PathBuf>,
     pub status_text: String,
     pub fonts_initialized: bool,
+    /// Why the font file of the settings is not used, after [`Self::apply_fonts`].
+    pub font_error: Option<crate::fonts::FontError>,
     /// The plaintext API key from config.json could not be moved to the key store and
     /// the user has not chosen what to do with it yet.
     pub legacy_key_prompt_open: bool,
@@ -182,6 +184,7 @@ impl AiCommanderApp {
             available_drives,
             status_text,
             fonts_initialized: false,
+            font_error: None,
             legacy_key_prompt_open,
             instance: None,
             emergency: None,
@@ -190,6 +193,47 @@ impl AiCommanderApp {
             last_active: 0,
             dialog_handoff: None,
         }
+    }
+
+    /// Installs the app's fonts: the font file of the settings when it is set and
+    /// usable, else the embedded Pretendard. A font that cannot be used is reported in
+    /// the status line and the settings keep it, so the user sees why and can change it.
+    pub fn apply_fonts(&mut self, ctx: &egui::Context) {
+        let lang = self.config.language;
+        self.font_error = crate::fonts::install(ctx, self.config.ui_font.as_deref());
+        if let Some(e) = &self.font_error {
+            let failed = I18n::new(lang).font_failed();
+            self.status_text = format!("⚠ {failed}: {}", e.message(lang));
+        }
+    }
+
+    /// Switches to the font file `font` (`None`: Pretendard) and saves the setting.
+    pub fn change_font(&mut self, ctx: &egui::Context, font: Option<PathBuf>) {
+        if self.switch_font(ctx, font) {
+            if let Err(e) = self.config.save() {
+                self.status_text = e;
+            }
+        }
+    }
+
+    /// [`Self::change_font`] without saving; whether the setting changed. A file that
+    /// cannot be used changes nothing: the font stays as it was and the settings
+    /// window says why.
+    fn switch_font(&mut self, ctx: &egui::Context, font: Option<PathBuf>) -> bool {
+        let i18n = I18n::new(self.config.language);
+        if let Some(path) = &font {
+            if let Err(e) = crate::fonts::load_font_file(path) {
+                let failed = i18n.font_failed();
+                self.theme_editor.status_message = format!("⚠ {failed}: {}", e.message(i18n.lang));
+                return false;
+            }
+        }
+        self.config.ui_font = font;
+        self.apply_fonts(ctx);
+        if self.font_error.is_none() {
+            self.theme_editor.status_message = i18n.font_applied().to_string();
+        }
+        true
     }
 
     /// Hands the app the single-instance lock (see [`crate::instance`]), or the reason
@@ -3404,6 +3448,7 @@ impl AiCommanderApp {
 
         // Live Theme & Layout Editor Studio
         let prev_show_hidden = self.config.layout.show_hidden_files;
+        self.theme_editor.selected_file = self.selected_entry(0).map(|e| e.path);
         if self
             .theme_editor
             .render_window(ctx, &mut self.config, inert)
@@ -3411,6 +3456,9 @@ impl AiCommanderApp {
         {
             self.window_mgr
                 .refresh_all_windows(self.config.layout.show_hidden_files);
+        }
+        if let Some(font) = self.theme_editor.font_request.take() {
+            self.change_font(ctx, font);
         }
 
         // Commander Modal Dialogs
@@ -4400,5 +4448,66 @@ mod dialog_handoff_tests {
         frame(&mut app, &ctx, &[egui::Key::Escape], true);
         assert!(matches!(app.modal, ModalDialog::None));
         assert!(file.exists());
+    }
+}
+
+#[cfg(test)]
+mod font_setting_tests {
+    use super::AiCommanderApp;
+    use crate::config::AppConfig;
+    use eframe::egui;
+
+    fn app() -> (tempfile::TempDir, AiCommanderApp) {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = AiCommanderApp::with_config(tmp.path().to_path_buf(), AppConfig::default());
+        (tmp, app)
+    }
+
+    #[test]
+    fn a_bad_font_file_changes_nothing() {
+        let (tmp, mut app) = app();
+        let ctx = egui::Context::default();
+        let bad = tmp.path().join("bad.ttf");
+        std::fs::write(&bad, b"not a font").unwrap();
+        assert!(!app.switch_font(&ctx, Some(bad)));
+        assert_eq!(app.config.ui_font, None);
+        assert!(app.theme_editor.status_message.starts_with("⚠"));
+    }
+
+    #[test]
+    fn a_good_font_file_is_kept_and_reset_goes_back() {
+        let (tmp, mut app) = app();
+        let ctx = egui::Context::default();
+        let good = tmp.path().join("mine.otf");
+        std::fs::write(&good, crate::fonts::PRETENDARD_SEMIBOLD).unwrap();
+        assert!(app.switch_font(&ctx, Some(good.clone())));
+        assert_eq!(app.config.ui_font, Some(good));
+        assert_eq!(app.font_error, None);
+        assert!(!app.theme_editor.status_message.starts_with("⚠"));
+        assert!(app.switch_font(&ctx, None));
+        assert_eq!(app.config.ui_font, None);
+    }
+
+    #[test]
+    fn font_files_are_known_by_their_extension() {
+        use crate::theme::is_font_file_name as f;
+        assert!(f("a.ttf".as_ref()) && f("B.OTF".as_ref()) && f("c.TtC".as_ref()));
+        assert!(!f("a.woff2".as_ref()) && !f("ttf".as_ref()) && !f("a.ttf.zip".as_ref()));
+    }
+
+    /// A font file that went bad since it was saved is reported at start, and the
+    /// app draws with Pretendard.
+    #[test]
+    fn a_saved_font_that_went_bad_is_reported_at_start() {
+        let (tmp, mut app) = app();
+        let gone = tmp.path().join("gone.ttf");
+        app.config.ui_font = Some(gone);
+        let ctx = egui::Context::default();
+        app.apply_fonts(&ctx);
+        assert!(matches!(
+            app.font_error,
+            Some(crate::fonts::FontError::Read(_))
+        ));
+        assert!(app.status_text.starts_with("⚠"), "{}", app.status_text);
     }
 }

@@ -1774,6 +1774,9 @@ pub struct AppConfig {
     pub menubar: MenuBarConfig,
     pub ai: AiConfig,
     pub bookmarks: Vec<PathBuf>,
+    /// A font file the user picked to draw the app with instead of the embedded
+    /// Pretendard (see [`crate::fonts`]). Unset: Pretendard.
+    pub ui_font: Option<PathBuf>,
     /// Set by [`Self::load_from`] when the file at this path could not be read or parsed
     /// and could not be backed up either. [`Self::save_to`] then refuses to write that
     /// path, so the user's only copy of their settings is never replaced by defaults.
@@ -1826,6 +1829,7 @@ impl Default for AppConfig {
             menubar: MenuBarConfig::default(),
             ai: AiConfig::default(),
             bookmarks,
+            ui_font: None,
             save_blocked_for: None,
             key_store: KeyStoreHandle::default(),
             in_place_backup_left: None,

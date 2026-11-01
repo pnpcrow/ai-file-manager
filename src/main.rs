@@ -8,41 +8,6 @@ use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub fn configure_system_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-
-    let candidate_paths = [
-        ("cjk_kr", "C:\\Windows\\Fonts\\malgun.ttf"),
-        ("cjk_jp", "C:\\Windows\\Fonts\\msgothic.ttc"),
-        ("cjk_zh", "C:\\Windows\\Fonts\\msyh.ttc"),
-        ("symbols", "C:\\Windows\\Fonts\\seguisym.ttf"),
-        ("emoji", "C:\\Windows\\Fonts\\seguiemj.ttf"),
-        ("mono_win", "C:\\Windows\\Fonts\\consola.ttf"),
-    ];
-
-    for (name, path) in candidate_paths {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert(name.to_string(), egui::FontData::from_owned(bytes).into());
-            if name == "mono_win" {
-                if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-                    family.insert(0, name.to_string());
-                }
-            } else {
-                if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                    family.push(name.to_string());
-                }
-                if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-                    family.push(name.to_string());
-                }
-            }
-        }
-    }
-
-    ctx.set_fonts(fonts);
-}
-
 /// The folder named on the command line (the first argument not starting with `-`),
 /// made absolute against the working directory.
 fn folder_argument(cwd: &Path) -> Option<PathBuf> {
@@ -67,7 +32,7 @@ fn show_message(text_ko: String, text_en: String) -> eframe::Result<()> {
     let mut fonts = false;
     eframe::run_simple_native("AI Commander File Manager", options, move |ctx, _| {
         if !fonts {
-            configure_system_fonts(ctx);
+            ai_file_manager::fonts::install(ctx, None);
             fonts = true;
         }
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -129,7 +94,6 @@ fn main() -> eframe::Result<()> {
         "AI Commander File Manager",
         options,
         Box::new(move |cc| {
-            configure_system_fonts(&cc.egui_ctx);
             egui_extras::install_image_loaders(&cc.egui_ctx);
             if let Some(p) = &primary {
                 let ctx = cc.egui_ctx.clone();
@@ -137,9 +101,9 @@ fn main() -> eframe::Result<()> {
             }
             let ctx = cc.egui_ctx.clone();
             ai_file_manager::open_documents::set_waker(move || ctx.request_repaint());
-            Ok(Box::new(
-                AiCommanderApp::new(initial_dir).with_instance(primary, emergency),
-            ))
+            let mut app = AiCommanderApp::new(initial_dir).with_instance(primary, emergency);
+            app.apply_fonts(&cc.egui_ctx);
+            Ok(Box::new(app))
         }),
     )
 }

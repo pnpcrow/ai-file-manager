@@ -200,6 +200,13 @@ impl ThemeEngine {
     }
 }
 
+/// Whether `path` is named like a font file egui can read.
+pub fn is_font_file_name(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| ["ttf", "otf", "ttc"].contains(&e.to_ascii_lowercase().as_str()))
+}
+
 pub struct ThemeLayoutEditorState {
     pub open: bool,
     pub active_tab: usize, // 0: Theme Editor, 1: Layout Editor, 2: Menu Bar & Toolbar Customizer, 3: JSON Import/Export
@@ -214,6 +221,12 @@ pub struct ThemeLayoutEditorState {
     pub new_menu_cmd_kind: usize, // 0: BuiltInAction, 1: NavigateToPath, 2: ShellCommand
     pub new_menu_builtin_action: ToolbarActionKind,
     pub new_menu_param: String,
+    /// The path typed in the font setting.
+    pub font_path_input: String,
+    /// A font change the app applies after this frame: `Some(None)` is Pretendard.
+    pub font_request: Option<Option<std::path::PathBuf>>,
+    /// The file selected in the explorer, set by the app before drawing.
+    pub selected_file: Option<std::path::PathBuf>,
 }
 
 impl Default for ThemeLayoutEditorState {
@@ -231,6 +244,9 @@ impl Default for ThemeLayoutEditorState {
             new_menu_cmd_kind: 0,
             new_menu_builtin_action: ToolbarActionKind::DirectorySync,
             new_menu_param: String::new(),
+            font_path_input: String::new(),
+            font_request: None,
+            selected_file: None,
         }
     }
 }
@@ -362,8 +378,58 @@ impl ThemeLayoutEditorState {
         changed
     }
 
+    /// The font setting: the font in use, a path to type or the file selected in the
+    /// explorer, and the way back to Pretendard. The app applies the request after this
+    /// frame (see `AiCommanderApp::apply_fonts`) and checks the file before using it.
+    fn render_font_section(&mut self, ui: &mut egui::Ui, config: &AppConfig) {
+        let i18n = crate::i18n::I18n::new(config.language);
+        crate::ui_kit::title(ui, i18n.font_section(), Some(i18n.font_default_note()));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(i18n.font_in_use());
+            let current = match &config.ui_font {
+                Some(p) => p.display().to_string(),
+                None => i18n.font_builtin().to_string(),
+            };
+            ui.label(egui::RichText::new(current).monospace());
+        });
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.font_path_input)
+                    .hint_text(i18n.font_path_hint())
+                    .desired_width(320.0),
+            );
+            let typed = self.font_path_input.trim();
+            if crate::ui_kit::primary_button(ui, !typed.is_empty(), i18n.font_apply()).clicked() {
+                self.font_request = Some(Some(std::path::PathBuf::from(typed)));
+            }
+        });
+        ui.horizontal(|ui| {
+            let font = self.selected_file.clone().filter(|p| is_font_file_name(p));
+            let r = ui.add_enabled(font.is_some(), egui::Button::new(i18n.font_use_selected()));
+            let r = r.on_disabled_hover_text(i18n.font_no_selection());
+            if r.clicked() {
+                if let Some(p) = font {
+                    self.font_path_input = p.display().to_string();
+                    self.font_request = Some(Some(p));
+                }
+            }
+            if ui
+                .add_enabled(
+                    config.ui_font.is_some(),
+                    egui::Button::new(i18n.font_reset()),
+                )
+                .clicked()
+            {
+                self.font_request = Some(None);
+            }
+        });
+    }
+
     fn render_theme_tab(&mut self, ui: &mut egui::Ui, config: &mut AppConfig, is_ko: bool) -> bool {
         let mut changed = false;
+        self.render_font_section(ui, config);
+        ui.separator();
 
         ui.label(if is_ko {
             "프리셋 테마 선택:"

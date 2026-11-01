@@ -478,4 +478,169 @@ impl I18n {
             Language::German => "🗔 Tab in Fenster verschieben",
         }
     }
+
+    /// The entry of `texts` for this language, in the order Korean, English, Japanese,
+    /// Chinese (Simplified), Spanish, German.
+    pub fn pick(&self, texts: [&'static str; 6]) -> &'static str {
+        texts[match self.lang {
+            Language::Korean => 0,
+            Language::English => 1,
+            Language::Japanese => 2,
+            Language::ChineseSimplified => 3,
+            Language::Spanish => 4,
+            Language::German => 5,
+        }]
+    }
+
+    // Font setting (U2)
+    pub fn font_section(&self) -> &'static str {
+        self.pick(["글꼴", "Font", "フォント", "字体", "Fuente", "Schrift"])
+    }
+
+    pub fn font_default_note(&self) -> &'static str {
+        self.pick([
+            "기본 글꼴은 앱에 들어 있는 Pretendard입니다. 다른 글꼴 파일을 고르면 그 글꼴로 표시하고, 그 글꼴에 없는 글자는 Pretendard로 표시합니다.",
+            "The default font is Pretendard, built into the app. If you pick another font file, the app uses it and shows characters it lacks in Pretendard.",
+            "既定のフォントはアプリに内蔵の Pretendard です。別のフォントファイルを選ぶとそのフォントで表示し、含まれない文字は Pretendard で表示します。",
+            "默认字体是应用内置的 Pretendard。选择其他字体文件后将使用该字体，其中没有的字符用 Pretendard 显示。",
+            "La fuente predeterminada es Pretendard, incluida en la aplicación. Si eliges otro archivo de fuente, se usa ese y los caracteres que le falten se muestran con Pretendard.",
+            "Die Standardschrift ist das in die App eingebaute Pretendard. Wählen Sie eine andere Schriftdatei, nutzt die App diese und zeigt fehlende Zeichen in Pretendard.",
+        ])
+    }
+
+    pub fn font_in_use(&self) -> &'static str {
+        self.pick([
+            "지금 쓰는 글꼴",
+            "Font in use",
+            "使用中のフォント",
+            "当前字体",
+            "Fuente en uso",
+            "Verwendete Schrift",
+        ])
+    }
+
+    pub fn font_builtin(&self) -> &'static str {
+        self.pick([
+            "Pretendard (내장)",
+            "Pretendard (built in)",
+            "Pretendard (内蔵)",
+            "Pretendard (内置)",
+            "Pretendard (incluida)",
+            "Pretendard (eingebaut)",
+        ])
+    }
+
+    pub fn font_path_hint(&self) -> &'static str {
+        self.pick([
+            "글꼴 파일 경로 (.ttf, .otf, .ttc)",
+            "Font file path (.ttf, .otf, .ttc)",
+            "フォントファイルのパス (.ttf, .otf, .ttc)",
+            "字体文件路径 (.ttf, .otf, .ttc)",
+            "Ruta del archivo de fuente (.ttf, .otf, .ttc)",
+            "Pfad der Schriftdatei (.ttf, .otf, .ttc)",
+        ])
+    }
+
+    pub fn font_apply(&self) -> &'static str {
+        self.pick(["적용", "Apply", "適用", "应用", "Aplicar", "Anwenden"])
+    }
+
+    pub fn font_use_selected(&self) -> &'static str {
+        self.pick([
+            "탐색기에서 고른 파일 쓰기",
+            "Use the file selected in the explorer",
+            "エクスプローラーで選んだファイルを使う",
+            "使用在浏览器中选中的文件",
+            "Usar el archivo seleccionado en el explorador",
+            "Im Explorer gewählte Datei verwenden",
+        ])
+    }
+
+    pub fn font_no_selection(&self) -> &'static str {
+        self.pick([
+            "탐색기에서 .ttf, .otf, .ttc 파일을 먼저 고르세요",
+            "Select a .ttf, .otf or .ttc file in the explorer first",
+            "先にエクスプローラーで .ttf、.otf、.ttc ファイルを選んでください",
+            "请先在浏览器中选择 .ttf、.otf 或 .ttc 文件",
+            "Primero selecciona un archivo .ttf, .otf o .ttc en el explorador",
+            "Wählen Sie zuerst im Explorer eine .ttf-, .otf- oder .ttc-Datei",
+        ])
+    }
+
+    pub fn font_reset(&self) -> &'static str {
+        self.pick([
+            "기본 글꼴로 되돌리기",
+            "Back to the default font",
+            "既定のフォントに戻す",
+            "恢复默认字体",
+            "Volver a la fuente predeterminada",
+            "Zurück zur Standardschrift",
+        ])
+    }
+
+    pub fn font_applied(&self) -> &'static str {
+        self.pick([
+            "글꼴을 바꿨습니다",
+            "Font changed",
+            "フォントを変更しました",
+            "已更改字体",
+            "Fuente cambiada",
+            "Schrift geändert",
+        ])
+    }
+
+    pub fn font_failed(&self) -> &'static str {
+        self.pick([
+            "이 글꼴은 쓸 수 없어 기본 글꼴(Pretendard)로 표시합니다",
+            "This font cannot be used, so the default font (Pretendard) is shown",
+            "このフォントは使えないため、既定のフォント (Pretendard) で表示します",
+            "无法使用此字体，因此显示默认字体 (Pretendard)",
+            "Esta fuente no se puede usar, así que se muestra la predeterminada (Pretendard)",
+            "Diese Schrift ist nicht nutzbar, daher wird die Standardschrift (Pretendard) gezeigt",
+        ])
+    }
+}
+
+#[cfg(test)]
+mod u2_tests {
+    use super::*;
+
+    const ALL: [Language; 6] = [
+        Language::Korean,
+        Language::English,
+        Language::Japanese,
+        Language::ChineseSimplified,
+        Language::Spanish,
+        Language::German,
+    ];
+
+    #[test]
+    fn pick_follows_the_language_order() {
+        let texts = ["ko", "en", "ja", "zh", "es", "de"];
+        let got: Vec<_> = ALL.iter().map(|l| I18n::new(*l).pick(texts)).collect();
+        assert_eq!(got, texts);
+    }
+
+    /// Every U2 string exists in all six languages and is translated.
+    #[test]
+    fn u2_strings_are_in_six_languages() {
+        let all: &[fn(&I18n) -> &'static str] = &[
+            I18n::font_section,
+            I18n::font_default_note,
+            I18n::font_in_use,
+            I18n::font_builtin,
+            I18n::font_path_hint,
+            I18n::font_apply,
+            I18n::font_use_selected,
+            I18n::font_no_selection,
+            I18n::font_reset,
+            I18n::font_applied,
+            I18n::font_failed,
+        ];
+        for f in all {
+            let texts: Vec<_> = ALL.iter().map(|l| f(&I18n::new(*l))).collect();
+            assert!(texts.iter().all(|t| !t.trim().is_empty()), "{texts:?}");
+            assert_ne!(texts[0], texts[1], "{texts:?}");
+        }
+    }
 }
