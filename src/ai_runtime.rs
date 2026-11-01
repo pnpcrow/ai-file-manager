@@ -2180,13 +2180,27 @@ mod tests {
     #[test]
     fn tab_then_enter_or_space_does_not_remove_model_files() {
         use egui::Key::{Enter, Space, Tab};
-        let sequences: [&[&[egui::Key]]; 5] = [
-            &[&[Tab], &[Enter]],
-            &[&[Tab], &[Space]],
-            &[&[Tab, Enter]],
-            &[&[Tab, Space]],
-            &[&[Tab], &[Tab], &[Enter], &[Tab], &[Tab], &[Tab], &[Space]],
+        let mut sequences: Vec<Vec<Vec<egui::Key>>> = vec![
+            vec![vec![Tab, Enter]],
+            vec![vec![Tab, Space]],
+            vec![
+                vec![Tab],
+                vec![Tab],
+                vec![Enter],
+                vec![Tab],
+                vec![Tab],
+                vec![Tab],
+                vec![Space],
+            ],
         ];
+        // Each of the first four Tab stops, then Enter or Space in its own frame.
+        for tabs in 1..=4 {
+            for press in [Enter, Space] {
+                let mut frames = vec![vec![Tab]; tabs];
+                frames.push(vec![press]);
+                sequences.push(frames);
+            }
+        }
         for frames in sequences {
             let tmp = tempfile::tempdir().unwrap();
             let mut hub = ModelInstallerHub::new(Some(Layout::new(tmp.path().join("data"))));
@@ -2196,7 +2210,7 @@ mod tests {
             });
             let ctx = egui::Context::default();
             keys_frame(&mut hub, &ctx, &[]);
-            for keys in frames {
+            for keys in &frames {
                 keys_frame(&mut hub, &ctx, keys);
             }
             assert!(hub.change.is_none(), "{frames:?}");
