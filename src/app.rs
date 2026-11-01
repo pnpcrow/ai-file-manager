@@ -3055,7 +3055,7 @@ impl AiCommanderApp {
                         .add(egui::TextEdit::singleline(folder_name).desired_width(f32::INFINITY));
                     field.request_focus();
                     ui.add_space(10.0);
-                    dialog_buttons(ui, i18n.dlg_create(), None, i18n.common_cancel())
+                    dialog_buttons(ui, i18n.dlg_create(), true, None, i18n.common_cancel())
                 });
                 let entered = ctx.input(|i| i.key_pressed(egui::Key::Enter));
                 match shown.inner.flatten() {
@@ -3094,7 +3094,7 @@ impl AiCommanderApp {
                             .desired_width(f32::INFINITY),
                     );
                     ui.add_space(10.0);
-                    dialog_buttons(ui, i18n.dlg_save(), None, i18n.common_cancel())
+                    dialog_buttons(ui, i18n.dlg_save(), true, None, i18n.common_cancel())
                 });
                 match shown.inner.flatten() {
                     Some(DialogChoice::Confirm) => {
@@ -3126,16 +3126,27 @@ impl AiCommanderApp {
                     if field.changed() {
                         *problem = None;
                     }
-                    if let Some(e) = problem.as_ref() {
+                    // Warn while the name is typed (empty, taken, ...) and keep Rename
+                    // off until it is usable; a refusal from the rename itself stays.
+                    let live = crate::fs_engine::rename_problem(target_path, new_name);
+                    if let Some(e) = live.as_ref().or(problem.as_ref()) {
                         let p = crate::ui_kit::Palette::of(ui);
                         ui.add_space(4.0);
                         ui.label(egui::RichText::new(i18n.rename_error(e)).color(p.danger));
                     }
                     ui.add_space(10.0);
-                    dialog_buttons(ui, i18n.dlg_rename(), None, i18n.common_cancel())
+                    let choice = dialog_buttons(
+                        ui,
+                        i18n.dlg_rename(),
+                        live.is_none(),
+                        None,
+                        i18n.common_cancel(),
+                    );
+                    (choice, live)
                 });
                 let entered = ctx.input(|i| i.key_pressed(egui::Key::Enter));
-                let confirm = match shown.inner.flatten() {
+                let (choice, live) = shown.inner.unzip();
+                let confirm = match choice.flatten() {
                     Some(DialogChoice::Confirm) => true,
                     Some(DialogChoice::Cancel) => {
                         close_modal = true;
@@ -3143,7 +3154,10 @@ impl AiCommanderApp {
                     }
                     _ => entered,
                 };
-                if confirm {
+                if let (true, Some(Some(e))) = (confirm, live) {
+                    // Enter on a refused name keeps the dialog open with the reason.
+                    *problem = Some(e);
+                } else if confirm {
                     // A refused name keeps the dialog open with the reason; nothing
                     // is ever merged into the parent or overwritten.
                     match crate::fs_engine::rename_entry(target_path, new_name) {
@@ -3186,6 +3200,7 @@ impl AiCommanderApp {
                     dialog_buttons(
                         ui,
                         i18n.dlg_delete_button(),
+                        true,
                         Some("file_delete"),
                         i18n.common_cancel(),
                     )
@@ -3697,15 +3712,16 @@ enum DialogChoice {
     Cancel,
 }
 
-/// The right-aligned button row of a file dialog: the main action and Cancel at the
-/// right end. `danger_in` names the modal of a dialog that deletes: its main action
-/// is red, and Cancel holds the focus when the dialog opens.
+/// The right-aligned button row of a file dialog: the main action, off unless
+/// `enabled`, and Cancel at the right end. `danger_in` names the modal of a dialog
+/// that deletes: its main action is red, and Cancel holds the focus when it opens.
 ///
 /// Cancel is made first, so it is also the first Tab stop. A danger button answers
 /// only a pointer click: Tab, Enter or Space can never confirm a delete.
 fn dialog_buttons(
     ui: &mut egui::Ui,
     confirm: &str,
+    enabled: bool,
     danger_in: Option<&str>,
     cancel: &str,
 ) -> Option<DialogChoice> {
@@ -3724,7 +3740,8 @@ fn dialog_buttons(
             choice = Some(DialogChoice::Cancel);
         }
         let confirmed = if danger_in.is_some() {
-            let main = ui.add(
+            let main = ui.add_enabled(
+                enabled,
                 egui::Button::new(egui::RichText::new(confirm).color(egui::Color32::WHITE))
                     .fill(p.danger)
                     .rounding(7.0)
@@ -3732,7 +3749,7 @@ fn dialog_buttons(
             );
             crate::ui_kit::pointer_clicked(&main)
         } else {
-            crate::ui_kit::primary_button(ui, true, confirm).clicked()
+            crate::ui_kit::primary_button(ui, enabled, confirm).clicked()
         };
         if confirmed {
             choice = Some(DialogChoice::Confirm);
@@ -4848,6 +4865,42 @@ mod modal_focus_tests {
             assert_eq!(std::fs::read_to_string(files.join("a.txt")).unwrap(), "x");
             assert_eq!(std::fs::read_to_string(files.join("b.txt")).unwrap(), "b");
         }
+    }
+
+    /// A taken or empty name turns Rename off before anything is tried, and a free
+    /// name turns it back on.
+    #[test]
+    fn rename_is_off_while_the_name_is_taken_or_empty() {
+        let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let files = tmp.path().join("files");
+        std::fs::write(files.join("b.txt"), "b").unwrap();
+        let rename = crate::i18n::I18n::new(app.config.language)
+            .dlg_rename()
+            .to_string();
+        let ctx = egui::Context::default();
+        for (name, enabled) in [
+            ("b.txt", false),
+            ("", false),
+            ("c.txt", true),
+            ("a.txt", true),
+        ] {
+            app.modal = super::ModalDialog::RenameSingle {
+                target_path: files.join("a.txt"),
+                new_name: name.to_string(),
+                problem: None,
+            };
+            run(&mut app, &ctx, &[]);
+            run(&mut app, &ctx, &[]);
+            let button: Vec<_> = focusable(&ctx)
+                .into_iter()
+                .filter(|w| w.label.as_deref() == Some(rename.as_str()))
+                .collect();
+            assert_eq!(button.len(), 1, "{name:?}: {button:?}");
+            assert_eq!(button[0].enabled, enabled, "{name:?}");
+        }
+        assert_eq!(std::fs::read_to_string(files.join("a.txt")).unwrap(), "x");
+        assert_eq!(std::fs::read_to_string(files.join("b.txt")).unwrap(), "b");
     }
 
     #[test]

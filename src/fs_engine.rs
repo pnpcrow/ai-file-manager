@@ -443,6 +443,25 @@ pub fn rename_entry(target: &Path, new_name: &str) -> Result<Option<PathBuf>, Re
     Ok(Some(dst))
 }
 
+/// Why `new_name` cannot be used for `target` right now, checked while the name is
+/// typed so the dialog can warn before anything is tried: an empty, `.`/`..` or
+/// separator name, or a name another item in the folder already has. `None` when the
+/// name is unchanged or free. Changing only the case of the letters is not a clash.
+pub fn rename_problem(target: &Path, new_name: &str) -> Option<RenameError> {
+    let name = match check_new_name(new_name) {
+        Ok(name) => name,
+        Err(e) => return Some(e),
+    };
+    let current = target.file_name()?;
+    if current == name {
+        return None;
+    }
+    let dst = target.parent()?.join(name);
+    let case_only = current.to_string_lossy().to_lowercase() == name.to_lowercase();
+    let taken = fs::symlink_metadata(&dst).is_ok() && !same_entry(target, &dst) && !case_only;
+    taken.then_some(RenameError::Exists)
+}
+
 /// Whether `a` and `b` are the same directory entry (e.g. `a.txt` and `A.txt` on a
 /// file system that ignores case). Symlinks are not followed.
 #[cfg(unix)]
@@ -977,6 +996,34 @@ mod rename_tests {
         assert_eq!(rename_entry(&a, " new name.txt "), Ok(Some(new.clone())));
         assert!(!a.exists());
         assert_eq!(fs::read_to_string(&new).unwrap(), "a");
+    }
+
+    /// The dialog warns while the name is typed: empty, dot and separator names,
+    /// and a name another item has; an unchanged, free or case-only name is fine.
+    #[test]
+    fn a_taken_or_empty_name_is_warned_about_before_renaming() {
+        use RenameError as E;
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a.txt");
+        fs::write(&a, "a").unwrap();
+        fs::write(tmp.path().join("b.txt"), "b").unwrap();
+        fs::create_dir(tmp.path().join("dir")).unwrap();
+        for (name, want) in [
+            ("", Some(E::EmptyName)),
+            ("   ", Some(E::EmptyName)),
+            ("..", Some(E::DotName)),
+            ("x/y", Some(E::HasSeparator)),
+            ("b.txt", Some(E::Exists)),
+            (" b.txt ", Some(E::Exists)),
+            ("dir", Some(E::Exists)),
+            ("a.txt", None),
+            ("A.txt", None),
+            ("c.txt", None),
+        ] {
+            assert_eq!(rename_problem(&a, name), want, "{name:?}");
+        }
+        assert_eq!(fs::read_to_string(&a).unwrap(), "a");
+        assert_eq!(fs::read_to_string(tmp.path().join("b.txt")).unwrap(), "b");
     }
 }
 
