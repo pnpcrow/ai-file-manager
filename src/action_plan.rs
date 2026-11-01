@@ -2676,6 +2676,62 @@ mod tests {
         assert!(!n.exists());
     }
 
+    /// Issue #26: a copy moved on, and someone else's file put where the copy was.
+    /// Undo leaves their file, waits with the copy's entry, and is not complete,
+    /// again and again; once their file is gone, it finishes and only the copy goes.
+    #[test]
+    fn an_undo_waits_with_a_copy_whose_later_move_could_not_be_undone() {
+        let f = folder();
+        let c = check(
+            &plan(
+                r#"{"op":"copy","from":"a.txt","to":"b.txt"},{"op":"move","from":"b.txt","to":"c.txt"}"#,
+            ),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        let out = run(&f, &c);
+        assert!(out.error.is_none(), "{:?}", out.error);
+        let (b, journal) = (f.root.join("b.txt"), out.run_dir.join("log.json"));
+        fs::write(&b, "theirs").unwrap();
+        for _ in 0..2 {
+            let u = script_runs::undo(&out.run_dir, true).unwrap();
+            assert!(!u.complete && u.restored == 0, "{u:?}");
+            assert!(u.skipped.iter().any(|s| s.contains("미뤘습니다")), "{u:?}");
+            assert_eq!(read(b.clone()), "theirs");
+            assert_eq!(read(f.root.join("c.txt")), "a");
+            let on_disk = script_runs::read_log(&journal).unwrap();
+            // Only the quiet intent (its passing name long gone) is done.
+            assert!(!on_disk.undone && on_disk.done == [0], "{on_disk:?}");
+        }
+        fs::remove_file(&b).unwrap();
+        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        assert!(u.complete, "{u:?}");
+        assert_eq!(tree(&f.root), vec!["a.txt", "docs/", "docs/b.txt"]);
+        assert_eq!(read(f.root.join("a.txt")), "a");
+        assert!(script_runs::read_log(&journal).unwrap().undone);
+    }
+
+    /// A copy moved on twice, and a folder copied and moved, undo whole.
+    #[test]
+    fn a_copy_moved_along_a_chain_is_undone() {
+        let f = folder();
+        let before = tree(&f.root);
+        let c = check(
+            &plan(
+                r#"{"op":"copy","from":"a.txt","to":"b.txt"},{"op":"move","from":"b.txt","to":"c.txt"},{"op":"move","from":"c.txt","to":"docs/d.txt"},
+                {"op":"copy","from":"docs","to":"e"},{"op":"move","from":"e","to":"g"}"#,
+            ),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        let out = run(&f, &c);
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(read(f.root.join("g/d.txt")), "a");
+        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        assert!(u.complete && u.skipped.is_empty(), "{u:?}");
+        assert_eq!(tree(&f.root), before);
+    }
+
     /// Each run picks its own random nonce (64 bits) and writes a copy under a
     /// passing name that carries it, as the intent says.
     #[test]
