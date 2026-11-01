@@ -26,10 +26,59 @@ impl ShellKind {
     }
 }
 
+/// What a piece of terminal text is. The colour comes from the palette of the theme in
+/// use when the line is drawn, so old lines follow a theme change too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TermColor {
+    Text,
+    Muted,
+    Faint,
+    Accent,
+    Success,
+    Warning,
+    Danger,
+    /// One of the eight ANSI colours, 0 (black) to 7 (white); bright ones share them.
+    Ansi(u8),
+    /// The colour of a file kind in a directory listing.
+    Kind(crate::ui_kit::FileKind),
+}
+
+impl TermColor {
+    pub fn resolve(self, p: &crate::ui_kit::Palette) -> egui::Color32 {
+        use crate::ui_kit::FileKind;
+        match self {
+            Self::Text => p.text,
+            Self::Muted => p.text_2,
+            Self::Faint => p.text_3,
+            Self::Accent => p.accent_text,
+            Self::Success => p.success,
+            Self::Warning => p.warning,
+            Self::Danger => p.danger,
+            Self::Ansi(n) => match n {
+                0 => p.text_3,
+                1 => p.danger,
+                2 => p.success,
+                3 => p.warning,
+                4 => p.file_kind(FileKind::Document),
+                5 if p.is_dark() => egui::Color32::from_rgb(0xB9, 0x8A, 0xF0),
+                5 => egui::Color32::from_rgb(0x8E, 0x4E, 0xC6),
+                6 => p.file_kind(FileKind::Image),
+                _ => p.text,
+            },
+            Self::Kind(kind) => p.file_kind(kind),
+        }
+    }
+}
+
+/// The background of the terminal output.
+pub fn terminal_background(p: &crate::ui_kit::Palette) -> egui::Color32 {
+    p.bg_surface
+}
+
 #[derive(Debug, Clone)]
 pub struct AnsiSpan {
     pub text: String,
-    pub color: egui::Color32,
+    pub color: TermColor,
     pub bold: bool,
 }
 
@@ -40,7 +89,7 @@ pub struct TerminalLine {
 }
 
 impl TerminalLine {
-    pub fn plain(text: impl Into<String>, color: egui::Color32) -> Self {
+    pub fn plain(text: impl Into<String>, color: TermColor) -> Self {
         Self {
             spans: vec![AnsiSpan {
                 text: text.into(),
@@ -53,9 +102,9 @@ impl TerminalLine {
 
     pub fn from_ansi(raw: &str, is_error: bool) -> Self {
         let default_color = if is_error {
-            egui::Color32::from_rgb(248, 113, 113)
+            TermColor::Danger
         } else {
-            egui::Color32::from_rgb(226, 232, 240)
+            TermColor::Text
         };
         Self {
             spans: parse_ansi_spans(raw, default_color),
@@ -64,7 +113,7 @@ impl TerminalLine {
     }
 }
 
-pub fn parse_ansi_spans(input: &str, default_color: egui::Color32) -> Vec<AnsiSpan> {
+pub fn parse_ansi_spans(input: &str, default_color: TermColor) -> Vec<AnsiSpan> {
     let mut spans = Vec::new();
     let mut current_color = default_color;
     let mut current_bold = false;
@@ -94,14 +143,14 @@ pub fn parse_ansi_spans(input: &str, default_color: egui::Color32) -> Vec<AnsiSp
                                         current_bold = false;
                                     }
                                     1 => current_bold = true,
-                                    30 | 90 => current_color = egui::Color32::from_rgb(148, 163, 184),
-                                    31 | 91 => current_color = egui::Color32::from_rgb(248, 113, 113),
-                                    32 | 92 => current_color = egui::Color32::from_rgb(52, 211, 153),
-                                    33 | 93 => current_color = egui::Color32::from_rgb(250, 204, 21),
-                                    34 | 94 => current_color = egui::Color32::from_rgb(96, 165, 250),
-                                    35 | 95 => current_color = egui::Color32::from_rgb(192, 132, 252),
-                                    36 | 96 => current_color = egui::Color32::from_rgb(56, 189, 248),
-                                    37 | 97 => current_color = egui::Color32::from_rgb(248, 250, 252),
+                                    30 | 90 => current_color = TermColor::Ansi(0),
+                                    31 | 91 => current_color = TermColor::Ansi(1),
+                                    32 | 92 => current_color = TermColor::Ansi(2),
+                                    33 | 93 => current_color = TermColor::Ansi(3),
+                                    34 | 94 => current_color = TermColor::Ansi(4),
+                                    35 | 95 => current_color = TermColor::Ansi(5),
+                                    36 | 96 => current_color = TermColor::Ansi(6),
+                                    37 | 97 => current_color = TermColor::Ansi(7),
                                     _ => {}
                                 }
                             }
@@ -357,11 +406,11 @@ impl TtySession {
                 shell.label(),
                 clean_cwd.display()
             ),
-            egui::Color32::from_rgb(56, 189, 248),
+            TermColor::Accent,
         ));
         lines.push(TerminalLine::plain(
             "Instant Console Engine active. Type commands directly, use Tab to autocomplete, or 'cd <dir>' to navigate.",
-            egui::Color32::from_rgb(148, 163, 184),
+            TermColor::Muted,
         ));
 
         let (event_tx, rx) = mpsc::channel();
@@ -427,7 +476,7 @@ impl TtySession {
             self.update_title();
             self.lines.push(TerminalLine::plain(
                 format!("📂 Working directory synced to: {}", self.cwd.display()),
-                egui::Color32::from_rgb(52, 211, 153),
+                TermColor::Success,
             ));
         }
     }
@@ -447,7 +496,7 @@ impl TtySession {
                     if code != 0 {
                         self.lines.push(TerminalLine::plain(
                             format!("[Process exited with code {}]", code),
-                            egui::Color32::from_rgb(251, 191, 36),
+                            TermColor::Warning,
                         ));
                     }
                     self.is_running = false;
@@ -484,7 +533,7 @@ impl TtySession {
             "pwd" | "gl" | "get-location" if parts.len() == 1 => {
                 self.lines.push(TerminalLine::plain(
                     self.cwd.display().to_string(),
-                    egui::Color32::from_rgb(226, 232, 240),
+                    TermColor::Text,
                 ));
                 true
             }
@@ -513,18 +562,18 @@ impl TtySession {
                     Ok(entries) => {
                         self.lines.push(TerminalLine::plain(
                             format!(" Directory of {}", target_dir.display()),
-                            egui::Color32::from_rgb(148, 163, 184),
+                            TermColor::Muted,
                         ));
                         self.lines.push(TerminalLine::plain(
                             format!(
                                 "{:<7} {:<17} {:>11}  {}",
                                 "Mode", "LastWriteTime", "Length", "Name"
                             ),
-                            egui::Color32::from_rgb(100, 116, 139),
+                            TermColor::Faint,
                         ));
                         self.lines.push(TerminalLine::plain(
                             "------- ----------------- -----------  ------------------------",
-                            egui::Color32::from_rgb(71, 85, 105),
+                            TermColor::Faint,
                         ));
 
                         let mut dir_cnt = 0usize;
@@ -544,11 +593,7 @@ impl TtySession {
                                 total_bytes += e.size;
                                 format_bytes(e.size)
                             };
-                            let color = if e.is_dir {
-                                egui::Color32::from_rgb(56, 189, 248)
-                            } else {
-                                e.category.badge_color()
-                            };
+                            let color = TermColor::Kind(e.category.file_kind());
                             self.lines.push(TerminalLine {
                                 spans: vec![
                                     AnsiSpan {
@@ -556,7 +601,7 @@ impl TtySession {
                                             "{:<7} {:<17} {:>11}  ",
                                             mode, e.modified_str, size_str
                                         ),
-                                        color: egui::Color32::from_rgb(203, 213, 225),
+                                        color: TermColor::Muted,
                                         bold: false,
                                     },
                                     AnsiSpan {
@@ -576,13 +621,13 @@ impl TtySession {
                                 format_bytes(total_bytes),
                                 dir_cnt
                             ),
-                            egui::Color32::from_rgb(148, 163, 184),
+                            TermColor::Muted,
                         ));
                     }
                     Err(e) => {
                         self.lines.push(TerminalLine::plain(
                             format!("ls/dir error: {}", e),
-                            egui::Color32::from_rgb(248, 113, 113),
+                            TermColor::Danger,
                         ));
                     }
                 }
@@ -602,16 +647,14 @@ impl TtySession {
                     Ok(bytes) => {
                         let text = decode_console_bytes(&bytes);
                         for line in text.lines().take(500) {
-                            self.lines.push(TerminalLine::plain(
-                                line.to_string(),
-                                egui::Color32::from_rgb(226, 232, 240),
-                            ));
+                            self.lines
+                                .push(TerminalLine::plain(line.to_string(), TermColor::Text));
                         }
                     }
                     Err(e) => {
                         self.lines.push(TerminalLine::plain(
                             format!("{}: {}", path.display(), e),
-                            egui::Color32::from_rgb(248, 113, 113),
+                            TermColor::Danger,
                         ));
                     }
                 }
@@ -633,7 +676,7 @@ impl TtySession {
         // Echo prompt + command
         self.lines.push(TerminalLine::plain(
             format!("{} > {}", self.cwd.display(), cmd),
-            egui::Color32::from_rgb(250, 204, 21),
+            TermColor::Warning,
         ));
 
         // Handle built-in clear
@@ -664,7 +707,7 @@ impl TtySession {
             } else {
                 self.lines.push(TerminalLine::plain(
                     format!("cd: directory does not exist: {}", candidate.display()),
-                    egui::Color32::from_rgb(248, 113, 113),
+                    TermColor::Danger,
                 ));
             }
             return;
@@ -695,7 +738,7 @@ impl TtySession {
                 self.is_running = false;
                 self.lines.push(TerminalLine::plain(
                     "Failed to dispatch command to shell session.",
-                    egui::Color32::from_rgb(248, 113, 113),
+                    TermColor::Danger,
                 ));
             }
         }
@@ -708,7 +751,7 @@ impl TtySession {
         self.is_running = false;
         self.lines.push(TerminalLine::plain(
             "^C (Interrupted — shell reset)",
-            egui::Color32::from_rgb(248, 113, 113),
+            TermColor::Danger,
         ));
         self.ensure_shell_ready();
     }
@@ -903,7 +946,7 @@ impl TtyManager {
                 if ui
                     .button(
                         egui::RichText::new("⏹ Ctrl+C (Kill)")
-                            .color(egui::Color32::from_rgb(248, 113, 113)),
+                            .color(crate::ui_kit::Palette::of_ctx(ui.ctx()).danger),
                     )
                     .clicked()
                 {
@@ -946,8 +989,10 @@ impl TtyManager {
         } else {
             (ui.available_height() - 62.0).clamp(90.0, 520.0)
         };
+        let palette = crate::ui_kit::Palette::of_ctx(ui.ctx());
         egui::Frame::canvas(ui.style())
-            .fill(egui::Color32::from_rgb(12, 15, 21))
+            .fill(terminal_background(&palette))
+            .stroke(egui::Stroke::new(1.0_f32, palette.border))
             .rounding(egui::Rounding::same(6.0))
             .inner_margin(egui::Margin::same(8.0))
             .show(ui, |ui| {
@@ -963,7 +1008,7 @@ impl TtyManager {
                                 for span in &line.spans {
                                     let mut rt = egui::RichText::new(&span.text)
                                         .monospace()
-                                        .color(span.color);
+                                        .color(span.color.resolve(&palette));
                                     if span.bold {
                                         rt = rt.strong();
                                     }
@@ -976,10 +1021,7 @@ impl TtyManager {
 
         // Bottom Prompt Input Line
         ui.horizontal(|ui| {
-            ui.colored_label(
-                egui::Color32::from_rgb(52, 211, 153),
-                format!("{} >", session.cwd.display()),
-            );
+            ui.colored_label(palette.accent_text, format!("{} >", session.cwd.display()));
             let input_resp = ui.add(
                 egui::TextEdit::singleline(&mut session.input_line)
                     .font(egui::TextStyle::Monospace)
@@ -1050,4 +1092,98 @@ pub fn decode_console_bytes(raw: &[u8]) -> String {
     }
     let (cow, _, _) = encoding_rs::EUC_KR.decode(trimmed);
     cow.into_owned()
+}
+
+#[cfg(test)]
+mod colour_tests {
+    use super::*;
+    use crate::ui_kit::{FileKind, Palette, DARK, LIGHT};
+
+    /// WCAG contrast ratio of two colours.
+    fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
+        let lum = |c: egui::Color32| {
+            let f = |v: u8| {
+                let v = v as f32 / 255.0;
+                if v <= 0.03928 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+        };
+        let (x, y) = (lum(a), lum(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    fn every_colour() -> Vec<TermColor> {
+        let mut all = vec![
+            TermColor::Text,
+            TermColor::Muted,
+            TermColor::Faint,
+            TermColor::Accent,
+            TermColor::Success,
+            TermColor::Warning,
+            TermColor::Danger,
+        ];
+        all.extend((0..8).map(TermColor::Ansi));
+        all.extend(
+            [
+                FileKind::Folder,
+                FileKind::Pdf,
+                FileKind::Image,
+                FileKind::Archive,
+                FileKind::Code,
+                FileKind::Document,
+                FileKind::Sheet,
+                FileKind::Other,
+            ]
+            .map(TermColor::Kind),
+        );
+        all
+    }
+
+    #[test]
+    fn terminal_text_is_readable_in_light_and_dark() {
+        for (name, p) in [("light", &LIGHT), ("dark", &DARK)] {
+            let bg = terminal_background(p);
+            for c in every_colour() {
+                let ratio = contrast(c.resolve(p), bg);
+                assert!(ratio >= 3.0, "{name} {c:?}: {ratio:.2}");
+            }
+            assert!(contrast(TermColor::Text.resolve(p), bg) >= 7.0, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_terminal_follows_the_theme() {
+        let light: Palette = LIGHT;
+        assert_eq!(terminal_background(&light), LIGHT.bg_surface);
+        assert_eq!(terminal_background(&DARK), DARK.bg_surface);
+        for c in every_colour() {
+            if c != TermColor::Kind(FileKind::Other) {
+                assert_ne!(c.resolve(&LIGHT), c.resolve(&DARK), "{c:?}");
+            }
+        }
+        assert_eq!(TermColor::Ansi(1).resolve(&DARK), DARK.danger);
+        assert_eq!(TermColor::Ansi(2).resolve(&LIGHT), LIGHT.success);
+        assert_eq!(TermColor::Ansi(7).resolve(&LIGHT), LIGHT.text);
+    }
+
+    #[test]
+    fn ansi_codes_pick_roles_and_reset_to_the_default() {
+        let spans = parse_ansi_spans("\x1b[91ma\x1b[1;36mb\x1b[0mc", TermColor::Danger);
+        let got: Vec<_> = spans
+            .iter()
+            .map(|s| (s.text.as_str(), s.color, s.bold))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("a", TermColor::Ansi(1), false),
+                ("b", TermColor::Ansi(6), true),
+                ("c", TermColor::Danger, false),
+            ]
+        );
+    }
 }

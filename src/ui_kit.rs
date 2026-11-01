@@ -180,9 +180,14 @@ impl Palette {
         Self::of_ctx(ui.ctx())
     }
 
+    /// Whether this is a dark palette (dark surfaces, light text).
+    pub fn is_dark(&self) -> bool {
+        self.bg_surface.r() < 0x80
+    }
+
     /// The colour of a file kind's icon (design notes, section 3).
     pub fn file_kind(&self, kind: FileKind) -> Color32 {
-        let dark = self.bg_surface.r() < 0x80;
+        let dark = self.is_dark();
         let (light, dark_c) = match kind {
             FileKind::Folder => (0x6E78D9, 0x8F97F2),
             FileKind::Pdf => (0xD0494D, 0xEC6A6E),

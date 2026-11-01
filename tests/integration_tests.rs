@@ -17,7 +17,7 @@ use ai_file_manager::i18n::I18n;
 use ai_file_manager::image_editor::{apply_image_operation, ImageEditOp, SaveTargetMode};
 use ai_file_manager::preview::{PreviewContent, QuickLookPreview};
 use ai_file_manager::tabs_windows::WindowManager;
-use ai_file_manager::tty::{parse_ansi_spans, TtyManager};
+use ai_file_manager::tty::{parse_ansi_spans, TermColor, TtyManager};
 use eframe::egui;
 use image::{GenericImageView, ImageBuffer, Rgba};
 use std::fs;
@@ -294,13 +294,12 @@ fn test_large_ai_agent_and_script_security_gate() {
 
 #[test]
 fn test_tty_ansi_parser_and_session_management() {
-    let spans = parse_ansi_spans(
-        "\x1b[32mSUCCESS:\x1b[0m Build finished",
-        egui::Color32::WHITE,
-    );
+    let spans = parse_ansi_spans("\x1b[32mSUCCESS:\x1b[0m Build finished", TermColor::Text);
     assert_eq!(spans.len(), 2);
     assert_eq!(spans[0].text, "SUCCESS:");
+    assert_eq!(spans[0].color, TermColor::Ansi(2));
     assert_eq!(spans[1].text, " Build finished");
+    assert_eq!(spans[1].color, TermColor::Text);
 
     let tmp = tempdir().unwrap();
     let sample_file = tmp.path().join("tty_test_한글파일.txt");
