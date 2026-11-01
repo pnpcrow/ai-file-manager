@@ -511,6 +511,25 @@ fn pdf_streams(bytes: &[u8]) -> Result<Vec<(usize, Vec<PdfChain>)>, Uncountable>
     let budget = (bytes.len() as u64 + 1) * PDF_PARSE_WORK_PER_BYTE;
     let mut streams: std::collections::BTreeMap<usize, Vec<PdfChain>> = Default::default();
     let mut encrypted = false;
+    // The reader takes `/Encrypt` only from a trailer: the dictionary after a
+    // `trailer` keyword, or a cross-reference stream's dictionary.
+    let mut trailers = std::collections::BTreeSet::new();
+    for at in memchr_all(bytes, b"trailer") {
+        let mut p = PdfParser {
+            b: bytes,
+            i: at + 7,
+            work: &work,
+            budget,
+            encrypted: false,
+        };
+        match p.space() {
+            Ok(()) if bytes[p.i..].starts_with(b"<<") => {
+                trailers.insert(p.i);
+            }
+            Ok(()) | Err(ParseStop::NotSyntax) => {}
+            Err(ParseStop::Limit) => return Err(Uncountable::TooComplex),
+        }
+    }
     for at in memchr_all(bytes, b"<<") {
         let mut p = PdfParser {
             b: bytes,
@@ -524,9 +543,10 @@ fn pdf_streams(bytes: &[u8]) -> Result<Vec<(usize, Vec<PdfChain>)>, Uncountable>
             Err(ParseStop::NotSyntax) => continue,
             Err(ParseStop::Limit) => return Err(Uncountable::TooComplex),
         };
-        encrypted |= p.encrypted;
         // lopdf: dictionary, space, `stream`, spaces or tabs, end of line.
-        if p.space().is_err() || !bytes[p.i..].starts_with(b"stream") {
+        let stream = p.space().is_ok() && bytes[p.i..].starts_with(b"stream");
+        encrypted |= p.encrypted && (stream || trailers.contains(&at));
+        if !stream {
             continue;
         }
         let mut start = p.i + 6;
@@ -1568,6 +1588,40 @@ pub(crate) mod tests {
         );
         let text = pdf_text(pdf, PDF_TIMEOUT).unwrap();
         assert!(text.contains("bombmarker"), "{text:?}");
+    }
+
+    /// Only a trailer makes a PDF encrypted for the reader: `/Encrypt` in a page's
+    /// text does not, after `trailer` (comments or no space between) or in a
+    /// cross-reference stream it does.
+    #[test]
+    fn only_a_trailer_makes_a_pdf_encrypted() {
+        let text = b"BT /F1 12 Tf 72 700 Td (see << /Encrypt 5 0 R >> here) Tj ET";
+        let pdf = raw_pdf("", "\n", text, "");
+        assert_eq!(pdf_unpacked_size(&pdf, u64::MAX), Ok(0));
+        let read = pdf_text(pdf, PDF_TIMEOUT).unwrap();
+        assert!(read.contains("here"), "{read:?}");
+        let packed = zlib(&page_with(10));
+        let pdf = raw_pdf("/Filter /FlateDecode", "\n", &packed, "");
+        let at = pdf.windows(9).position(|w| w == b"trailer\n<").unwrap();
+        let with = |head: &[u8]| [&pdf[..at], head, &pdf[at + 10..]].concat();
+        let commented = with(b"trailer %note\n<< /Encrypt 9 0 R ");
+        let tight = with(b"trailer<</Encrypt 9 0 R ");
+        for pdf in [commented, tight] {
+            assert_eq!(
+                pdf_unpacked_size(&pdf, u64::MAX),
+                Err(Uncountable::Encrypted)
+            );
+        }
+        let xref = raw_pdf(
+            "/Type /XRef /Encrypt 9 0 R /Filter /FlateDecode",
+            "\n",
+            &packed,
+            "",
+        );
+        assert_eq!(
+            pdf_unpacked_size(&xref, u64::MAX),
+            Err(Uncountable::Encrypted)
+        );
     }
 
     #[test]
