@@ -14,6 +14,20 @@ pub struct Notice {
 /// The repository's notices file, compiled in so a test keeps it and the window in step.
 pub const NOTICES_FILE: &str = include_str!("../THIRD_PARTY_NOTICES.md");
 
+/// Every Rust crate linked into the program, with its full licence texts; written by
+/// `scripts/gen-rust-licenses.py`. Compiled in so a single-file build still carries it.
+pub const RUST_LICENSES: &str = include_str!("../THIRD_PARTY_LICENSES_RUST.txt");
+pub const RUST_LICENSES_FILE: &str = "THIRD_PARTY_LICENSES_RUST.txt";
+
+/// The crate count from the header of [`RUST_LICENSES`].
+pub fn rust_crate_count() -> usize {
+    RUST_LICENSES
+        .lines()
+        .find_map(|line| line.strip_prefix("Crates: "))
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or(0)
+}
+
 const EGUI_FONT_TEXTS: &str = concat!(
     "Hack\n\n",
     include_str!("../assets/licenses/egui_default_fonts/Hack-Regular.txt"),
@@ -73,6 +87,50 @@ mod tests {
             for phrase in phrases {
                 assert!(notice.text.contains(phrase), "{name}: missing {phrase}");
             }
+        }
+    }
+
+    #[test]
+    fn the_rust_licence_file_was_generated_from_this_cargo_lock() {
+        use sha2::{Digest, Sha256};
+        let lock = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock"))
+            .expect("Cargo.lock")
+            .replace("\r\n", "\n");
+        let digest: String = Sha256::digest(lock.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert!(
+            RUST_LICENSES.contains(&format!("Cargo.lock sha256 {digest}")),
+            "{RUST_LICENSES_FILE} is out of date: run python3 scripts/gen-rust-licenses.py"
+        );
+    }
+
+    #[test]
+    fn the_rust_licence_file_lists_and_licenses_every_crate() {
+        let listed: Vec<&str> = RUST_LICENSES
+            .split("\n\n")
+            .find(|block| block.starts_with("- "))
+            .unwrap_or_default()
+            .lines()
+            .collect();
+        assert!(listed.len() > 100, "only {} crates listed", listed.len());
+        assert_eq!(rust_crate_count(), listed.len());
+        for line in listed {
+            let name_ver: Vec<&str> = line[2..].split([' ', ':']).take(2).collect();
+            let heading = format!("\n{} {}\n=", name_ver[0], name_ver[1]);
+            let section = RUST_LICENSES
+                .split_once(&heading)
+                .map(|(_, rest)| rest.split("\n\n=====").next().unwrap_or_default())
+                .unwrap_or_else(|| panic!("no section for {line}"));
+            assert!(section.contains("\n--- "), "no licence text for {line}");
+        }
+        for text in [
+            "Apache License",
+            "Permission is hereby granted",
+            "Mozilla Public License",
+        ] {
+            assert!(RUST_LICENSES.contains(text), "missing {text}");
         }
     }
 
