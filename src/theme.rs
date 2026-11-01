@@ -650,52 +650,37 @@ impl ThemeLayoutEditorState {
 
         ui.separator();
         ui.heading(if is_ko {
-            "AI 에이전트 프롬프트 영역 및 내장 터미널(TTY) 위치"
+            "탐색기 패널 및 내장 터미널(TTY) 위치"
         } else {
-            "AI Agent Sidebar & Built-in TTY Dock Position"
+            "Explorer Panels & Built-in TTY Dock Position"
+        });
+        ui.horizontal_wrapped(|ui| {
+            changed |= ui
+                .checkbox(
+                    &mut layout.show_nav_sidebar,
+                    if is_ko {
+                        "탐색 사이드바"
+                    } else {
+                        "Navigation sidebar"
+                    },
+                )
+                .changed();
+            changed |= ui
+                .checkbox(
+                    &mut layout.show_preview_pane,
+                    if is_ko {
+                        "미리 보기 창"
+                    } else {
+                        "Preview pane"
+                    },
+                )
+                .changed();
         });
 
         egui::Grid::new("dock_positions_grid")
             .num_columns(2)
             .spacing([16.0, 10.0])
             .show(ui, |ui| {
-                ui.label(if is_ko {
-                    "AI 에이전트 프롬프트 위치:"
-                } else {
-                    "AI Prompt Panel Position:"
-                });
-                ui.horizontal(|ui| {
-                    changed |= ui
-                        .selectable_value(
-                            &mut layout.ai_sidebar_position,
-                            DockPosition::Right,
-                            if is_ko { "우측 도킹" } else { "Right Dock" },
-                        )
-                        .changed();
-                    changed |= ui
-                        .selectable_value(
-                            &mut layout.ai_sidebar_position,
-                            DockPosition::Left,
-                            if is_ko { "좌측 도킹" } else { "Left Dock" },
-                        )
-                        .changed();
-                    changed |= ui
-                        .selectable_value(
-                            &mut layout.ai_sidebar_position,
-                            DockPosition::Floating,
-                            if is_ko { "독립 창" } else { "Floating" },
-                        )
-                        .changed();
-                    changed |= ui
-                        .selectable_value(
-                            &mut layout.ai_sidebar_position,
-                            DockPosition::Hidden,
-                            if is_ko { "숨김" } else { "Hidden" },
-                        )
-                        .changed();
-                });
-                ui.end_row();
-
                 ui.label(if is_ko {
                     "내장 TTY 터미널 위치:"
                 } else {
@@ -733,7 +718,11 @@ impl ThemeLayoutEditorState {
                 });
                 ui.end_row();
 
-                ui.label(if is_ko { "AI 사이드바 너비" } else { "AI Sidebar Width" });
+                ui.label(if is_ko {
+                    "AI 패널 너비"
+                } else {
+                    "AI Panel Width"
+                });
                 changed |= ui
                     .add(egui::Slider::new(&mut layout.ai_sidebar_width, 260.0..=620.0))
                     .changed();

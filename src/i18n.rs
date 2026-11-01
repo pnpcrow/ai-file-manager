@@ -492,6 +492,408 @@ impl I18n {
         }]
     }
 
+    /// The kind column and preview label of a file category.
+    pub fn file_kind(&self, category: crate::fs_engine::FileCategory) -> &'static str {
+        use crate::fs_engine::FileCategory as C;
+        self.pick(match category {
+            C::ParentDir => [
+                "상위 폴더",
+                "Parent folder",
+                "親フォルダー",
+                "上级文件夹",
+                "Carpeta superior",
+                "Übergeordneter Ordner",
+            ],
+            C::Directory => [
+                "폴더",
+                "Folder",
+                "フォルダー",
+                "文件夹",
+                "Carpeta",
+                "Ordner",
+            ],
+            C::Image => ["이미지", "Image", "画像", "图片", "Imagen", "Bild"],
+            C::Video => ["동영상", "Video", "動画", "视频", "Vídeo", "Video"],
+            C::Audio => ["오디오", "Audio", "オーディオ", "音频", "Audio", "Audio"],
+            C::Pdf => [
+                "PDF 문서",
+                "PDF document",
+                "PDF 文書",
+                "PDF 文档",
+                "Documento PDF",
+                "PDF-Dokument",
+            ],
+            C::Document => ["문서", "Document", "文書", "文档", "Documento", "Dokument"],
+            C::Text => ["텍스트", "Text", "テキスト", "文本", "Texto", "Text"],
+            C::Code => [
+                "소스 코드",
+                "Source code",
+                "ソースコード",
+                "源代码",
+                "Código fuente",
+                "Quellcode",
+            ],
+            C::Archive => [
+                "압축 파일",
+                "Archive",
+                "圧縮ファイル",
+                "压缩文件",
+                "Archivo comprimido",
+                "Archiv",
+            ],
+            C::Executable => [
+                "실행 파일",
+                "Program",
+                "実行ファイル",
+                "可执行文件",
+                "Ejecutable",
+                "Programm",
+            ],
+            C::Binary => ["파일", "File", "ファイル", "文件", "Archivo", "Datei"],
+        })
+    }
+
+    // Explorer layout (U2)
+    pub fn nav_quick_access(&self) -> &'static str {
+        self.pick([
+            "빠른 접근",
+            "Quick access",
+            "クイックアクセス",
+            "快速访问",
+            "Acceso rápido",
+            "Schnellzugriff",
+        ])
+    }
+
+    pub fn nav_home(&self) -> &'static str {
+        self.pick(["홈", "Home", "ホーム", "主目录", "Inicio", "Startseite"])
+    }
+
+    pub fn nav_desktop(&self) -> &'static str {
+        self.pick([
+            "바탕 화면",
+            "Desktop",
+            "デスクトップ",
+            "桌面",
+            "Escritorio",
+            "Desktop",
+        ])
+    }
+
+    pub fn nav_downloads(&self) -> &'static str {
+        self.pick([
+            "다운로드",
+            "Downloads",
+            "ダウンロード",
+            "下载",
+            "Descargas",
+            "Downloads",
+        ])
+    }
+
+    pub fn nav_documents(&self) -> &'static str {
+        self.pick([
+            "문서",
+            "Documents",
+            "ドキュメント",
+            "文档",
+            "Documentos",
+            "Dokumente",
+        ])
+    }
+
+    pub fn nav_pictures(&self) -> &'static str {
+        self.pick(["사진", "Pictures", "ピクチャ", "图片", "Imágenes", "Bilder"])
+    }
+
+    pub fn nav_drives(&self) -> &'static str {
+        self.pick([
+            "드라이브",
+            "Drives",
+            "ドライブ",
+            "驱动器",
+            "Unidades",
+            "Laufwerke",
+        ])
+    }
+
+    pub fn nav_bookmarks(&self) -> &'static str {
+        self.pick([
+            "즐겨찾기",
+            "Bookmarks",
+            "お気に入り",
+            "收藏夹",
+            "Favoritos",
+            "Favoriten",
+        ])
+    }
+
+    pub fn nav_no_bookmarks(&self) -> &'static str {
+        self.pick([
+            "즐겨찾기가 없습니다",
+            "No bookmarks yet",
+            "お気に入りはありません",
+            "还没有收藏",
+            "Aún no hay favoritos",
+            "Noch keine Favoriten",
+        ])
+    }
+
+    pub fn nav_ai_tasks(&self) -> &'static str {
+        self.pick([
+            "AI 작업",
+            "AI tasks",
+            "AI 作業",
+            "AI 任务",
+            "Tareas de IA",
+            "KI-Aufgaben",
+        ])
+    }
+
+    pub fn ai_task_classify(&self) -> &'static str {
+        self.pick([
+            "분류 제안",
+            "Suggest folders",
+            "分類の提案",
+            "分类建议",
+            "Sugerir carpetas",
+            "Ordner vorschlagen",
+        ])
+    }
+
+    pub fn ai_task_rename(&self) -> &'static str {
+        self.pick([
+            "이름 정리",
+            "Tidy names",
+            "名前の整理",
+            "整理名称",
+            "Ordenar nombres",
+            "Namen aufräumen",
+        ])
+    }
+
+    pub fn ai_task_duplicates(&self) -> &'static str {
+        self.pick([
+            "중복 찾기",
+            "Find duplicates",
+            "重複を探す",
+            "查找重复",
+            "Buscar duplicados",
+            "Duplikate finden",
+        ])
+    }
+
+    pub fn ai_task_script(&self) -> &'static str {
+        self.pick([
+            "작업 스크립트",
+            "Task script",
+            "作業スクリプト",
+            "任务脚本",
+            "Script de tarea",
+            "Aufgabenskript",
+        ])
+    }
+
+    pub fn ai_panel_close(&self) -> &'static str {
+        self.pick([
+            "AI 패널 닫기",
+            "Close the AI panel",
+            "AI パネルを閉じる",
+            "关闭 AI 面板",
+            "Cerrar el panel de IA",
+            "KI-Bereich schließen",
+        ])
+    }
+
+    pub fn preview_pane(&self) -> &'static str {
+        self.pick([
+            "미리 보기",
+            "Preview",
+            "プレビュー",
+            "预览",
+            "Vista previa",
+            "Vorschau",
+        ])
+    }
+
+    pub fn preview_pane_toggle(&self) -> &'static str {
+        self.pick([
+            "미리 보기 창 보이기/숨기기",
+            "Show or hide the preview pane",
+            "プレビューウィンドウの表示/非表示",
+            "显示或隐藏预览窗格",
+            "Mostrar u ocultar la vista previa",
+            "Vorschaubereich ein-/ausblenden",
+        ])
+    }
+
+    pub fn preview_nothing(&self) -> &'static str {
+        self.pick([
+            "파일을 고르면 여기에 미리 보기가 나옵니다.",
+            "Select a file to preview it here.",
+            "ファイルを選ぶとここにプレビューが表示されます。",
+            "选择文件后会在这里显示预览。",
+            "Selecciona un archivo para verlo aquí.",
+            "Wählen Sie eine Datei, um sie hier zu sehen.",
+        ])
+    }
+
+    pub fn preview_open(&self) -> &'static str {
+        self.pick(["열기", "Open", "開く", "打开", "Abrir", "Öffnen"])
+    }
+
+    pub fn preview_quick_look(&self) -> &'static str {
+        self.pick([
+            "크게 보기",
+            "Quick Look",
+            "クイックルック",
+            "快速查看",
+            "Vista rápida",
+            "Schnellansicht",
+        ])
+    }
+
+    pub fn preview_copy_path(&self) -> &'static str {
+        self.pick([
+            "경로 복사",
+            "Copy path",
+            "パスをコピー",
+            "复制路径",
+            "Copiar ruta",
+            "Pfad kopieren",
+        ])
+    }
+
+    pub fn preview_path_copied(&self) -> &'static str {
+        self.pick([
+            "경로를 복사했습니다",
+            "Path copied",
+            "パスをコピーしました",
+            "已复制路径",
+            "Ruta copiada",
+            "Pfad kopiert",
+        ])
+    }
+
+    pub fn preview_info(&self) -> &'static str {
+        self.pick(["정보", "Details", "情報", "信息", "Detalles", "Details"])
+    }
+
+    pub fn preview_modified(&self) -> &'static str {
+        self.pick([
+            "수정한 날짜",
+            "Modified",
+            "更新日時",
+            "修改日期",
+            "Modificado",
+            "Geändert",
+        ])
+    }
+
+    pub fn preview_location(&self) -> &'static str {
+        self.pick(["위치", "Location", "場所", "位置", "Ubicación", "Ort"])
+    }
+
+    pub fn preview_kind(&self) -> &'static str {
+        self.pick(["종류", "Kind", "種類", "类型", "Tipo", "Art"])
+    }
+
+    pub fn preview_size(&self) -> &'static str {
+        self.pick(["크기", "Size", "サイズ", "大小", "Tamaño", "Größe"])
+    }
+
+    pub fn search_in_folder(&self) -> &'static str {
+        self.pick([
+            "이 폴더에서 찾기",
+            "Search this folder",
+            "このフォルダーを検索",
+            "在此文件夹中搜索",
+            "Buscar en esta carpeta",
+            "Diesen Ordner durchsuchen",
+        ])
+    }
+
+    pub fn status_items(&self) -> &'static str {
+        self.pick(["항목", "Items", "項目", "项目", "Elementos", "Elemente"])
+    }
+
+    pub fn status_selected(&self) -> &'static str {
+        self.pick([
+            "선택",
+            "Selected",
+            "選択",
+            "已选",
+            "Seleccionados",
+            "Ausgewählt",
+        ])
+    }
+
+    pub fn mode_explorer(&self) -> &'static str {
+        self.pick([
+            "탐색기",
+            "Explorer",
+            "エクスプローラー",
+            "资源管理器",
+            "Explorador",
+            "Explorer",
+        ])
+    }
+
+    pub fn mode_commander(&self) -> &'static str {
+        self.pick([
+            "커맨더 (2창)",
+            "Commander (2 panes)",
+            "コマンダー (2 画面)",
+            "双栏 (2 窗格)",
+            "Comandante (2 paneles)",
+            "Commander (2 Bereiche)",
+        ])
+    }
+
+    pub fn mode_commander3(&self) -> &'static str {
+        self.pick([
+            "커맨더 (3창)",
+            "Commander (3 panes)",
+            "コマンダー (3 画面)",
+            "三栏 (3 窗格)",
+            "Comandante (3 paneles)",
+            "Commander (3 Bereiche)",
+        ])
+    }
+
+    pub fn theme_light(&self) -> &'static str {
+        self.pick([
+            "밝은 테마",
+            "Light theme",
+            "ライトテーマ",
+            "浅色主题",
+            "Tema claro",
+            "Helles Design",
+        ])
+    }
+
+    pub fn theme_dark(&self) -> &'static str {
+        self.pick([
+            "어두운 테마",
+            "Dark theme",
+            "ダークテーマ",
+            "深色主题",
+            "Tema oscuro",
+            "Dunkles Design",
+        ])
+    }
+
+    pub fn theme_toggle(&self) -> &'static str {
+        self.pick([
+            "밝은/어두운 테마 바꾸기",
+            "Switch light/dark theme",
+            "ライト/ダークを切り替え",
+            "切换浅色/深色主题",
+            "Cambiar tema claro/oscuro",
+            "Hell/Dunkel umschalten",
+        ])
+    }
+
     // Font setting (U2)
     pub fn font_section(&self) -> &'static str {
         self.pick(["글꼴", "Font", "フォント", "字体", "Fuente", "Schrift"])
@@ -621,6 +1023,36 @@ mod u2_tests {
         assert_eq!(got, texts);
     }
 
+    #[test]
+    fn file_kinds_are_in_six_languages() {
+        use crate::fs_engine::FileCategory as C;
+        let all = [
+            C::ParentDir,
+            C::Directory,
+            C::Image,
+            C::Video,
+            C::Audio,
+            C::Pdf,
+            C::Document,
+            C::Text,
+            C::Code,
+            C::Archive,
+            C::Executable,
+            C::Binary,
+        ];
+        for c in all {
+            let ko = I18n::new(Language::Korean).file_kind(c);
+            assert_ne!(ko, I18n::new(Language::English).file_kind(c), "{c:?}");
+            for lang in ALL {
+                assert!(!I18n::new(lang).file_kind(c).is_empty());
+            }
+        }
+        assert_eq!(
+            I18n::new(Language::German).file_kind(C::Directory),
+            "Ordner"
+        );
+    }
+
     /// Every U2 string exists in all six languages and is translated.
     #[test]
     fn u2_strings_are_in_six_languages() {
@@ -636,6 +1068,42 @@ mod u2_tests {
             I18n::font_reset,
             I18n::font_applied,
             I18n::font_failed,
+            I18n::nav_quick_access,
+            I18n::nav_home,
+            I18n::nav_desktop,
+            I18n::nav_downloads,
+            I18n::nav_documents,
+            I18n::nav_pictures,
+            I18n::nav_drives,
+            I18n::nav_bookmarks,
+            I18n::nav_no_bookmarks,
+            I18n::nav_ai_tasks,
+            I18n::ai_task_classify,
+            I18n::ai_task_rename,
+            I18n::ai_task_duplicates,
+            I18n::ai_task_script,
+            I18n::ai_panel_close,
+            I18n::preview_pane,
+            I18n::preview_pane_toggle,
+            I18n::preview_nothing,
+            I18n::preview_open,
+            I18n::preview_quick_look,
+            I18n::preview_copy_path,
+            I18n::preview_path_copied,
+            I18n::preview_info,
+            I18n::preview_modified,
+            I18n::preview_location,
+            I18n::preview_kind,
+            I18n::preview_size,
+            I18n::search_in_folder,
+            I18n::status_items,
+            I18n::status_selected,
+            I18n::mode_explorer,
+            I18n::mode_commander,
+            I18n::mode_commander3,
+            I18n::theme_light,
+            I18n::theme_dark,
+            I18n::theme_toggle,
         ];
         for f in all {
             let texts: Vec<_> = ALL.iter().map(|l| f(&I18n::new(*l))).collect();

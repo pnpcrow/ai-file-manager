@@ -7,9 +7,9 @@ use crate::config::{
 use crate::fs_engine::{
     combine_file_parts, compare_directories, compare_two_files, compute_checksums,
     copy_path_recursive, create_directory, create_empty_or_text_file, delete_path, format_bytes,
-    list_available_drives, move_path, pack_to_zip, render_file_icon_badge, search_files_recursive,
-    split_file_into_parts, unpack_zip, DirSyncEntry, FileCategory, FileChecksumInfo,
-    FileCompareResult, FileEntry, SearchResultItem, SortColumn, SyncStatus,
+    list_available_drives, move_path, pack_to_zip, search_files_recursive, split_file_into_parts,
+    unpack_zip, DirSyncEntry, FileCategory, FileChecksumInfo, FileCompareResult, FileEntry,
+    SearchResultItem, SyncStatus,
 };
 use crate::i18n::I18n;
 use crate::image_editor::render_image_context_menu;
@@ -96,6 +96,11 @@ pub struct AiCommanderApp {
     pub available_drives: Vec<PathBuf>,
     pub status_text: String,
     pub fonts_initialized: bool,
+    /// The AI panel is open. It opens only when an AI task is used and is not
+    /// remembered: every launch starts as a plain file explorer.
+    pub ai_panel_open: bool,
+    /// The preview pane's picture of the selected file.
+    pub thumbnails: crate::explorer_ui::Thumbnails,
     /// Why the font file of the settings is not used, after [`Self::apply_fonts`].
     pub font_error: Option<crate::fonts::FontError>,
     /// The plaintext API key from config.json could not be moved to the key store and
@@ -159,7 +164,7 @@ impl AiCommanderApp {
             ),
             None => config
                 .startup_notice(config.language == Language::Korean)
-                .unwrap_or_else(|| "Ready — Press [Space] for Quick Look Preview, [F5] Copy, [F6] Move, [F7] Mkdir, [F8] Delete".to_string()),
+                .unwrap_or_default(),
         };
         let legacy_key_prompt_open = config.ai.needs_legacy_key_decision();
         let show_hidden = config.layout.show_hidden_files;
@@ -184,6 +189,8 @@ impl AiCommanderApp {
             available_drives,
             status_text,
             fonts_initialized: false,
+            ai_panel_open: false,
+            thumbnails: Default::default(),
             font_error: None,
             legacy_key_prompt_open,
             instance: None,
@@ -765,12 +772,12 @@ impl AiCommanderApp {
                 self.needle3.active_tab = 3;
             }
             ToolbarActionKind::AiSidebarToggle => {
-                self.config.layout.ai_sidebar_position = match self.config.layout.ai_sidebar_position
-                {
-                    DockPosition::Hidden => DockPosition::Right,
-                    _ => DockPosition::Hidden,
-                };
-                let _ = self.config.save();
+                if self.config.ai.large_ai_enabled {
+                    self.ai_panel_open = !self.ai_panel_open;
+                } else {
+                    // Nothing to show yet: the AI settings say how to turn it on.
+                    self.ai_settings.open = true;
+                }
             }
             ToolbarActionKind::OpenTerminal => {
                 let dir = self.active_dir(win_idx);
@@ -858,11 +865,9 @@ impl AiCommanderApp {
                 !self.needle3.pending_conflicts.is_empty(),
             ),
             ToolbarActionKind::AiModelHub => (VectorIcon::AiModelHub, Some(success), false),
-            ToolbarActionKind::AiSidebarToggle => (
-                VectorIcon::AiSidebar,
-                Some(accent),
-                self.config.layout.ai_sidebar_position != DockPosition::Hidden,
-            ),
+            ToolbarActionKind::AiSidebarToggle => {
+                (VectorIcon::AiSidebar, Some(accent), self.ai_panel_open)
+            }
             ToolbarActionKind::OpenTerminal => (
                 VectorIcon::Terminal,
                 None,
@@ -1618,7 +1623,10 @@ impl AiCommanderApp {
     fn render_bottom_bars(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, win_idx: usize) {
         let i18n = I18n::new(self.config.language);
 
-        if self.config.layout.show_function_key_bar {
+        if crate::explorer_ui::fkey_bar_shown(
+            self.config.layout.show_function_key_bar,
+            self.config.layout.pane_orientation,
+        ) {
             ui.horizontal_wrapped(|ui| {
                 let btn_w = (ui.available_width() / 7.2).max(80.0);
                 if ui
@@ -1687,9 +1695,44 @@ impl AiCommanderApp {
         }
 
         if self.config.layout.show_status_bar {
-            ui.separator();
+            let p = crate::ui_kit::Palette::of(ui);
+            let (items, selected) = self
+                .window_mgr
+                .windows
+                .get(win_idx)
+                .map(|w| {
+                    let tab = w.active_pane().active_tab();
+                    let items = tab
+                        .entries
+                        .iter()
+                        .filter(|e| e.category != crate::fs_engine::FileCategory::ParentDir)
+                        .count();
+                    (items, tab.marked_paths.len())
+                })
+                .unwrap_or_default();
             ui.horizontal(|ui| {
-                ui.small(&self.status_text);
+                ui.set_min_height(22.0);
+                let counts = if selected > 0 {
+                    format!(
+                        "{} {items} · {} {selected}",
+                        i18n.status_items(),
+                        i18n.status_selected()
+                    )
+                } else {
+                    format!("{} {items}", i18n.status_items())
+                };
+                ui.label(egui::RichText::new(counts).small().color(p.text_2));
+                if !self.status_text.is_empty() {
+                    ui.label(egui::RichText::new("·").small().color(p.text_3));
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&self.status_text)
+                                .small()
+                                .color(p.text_2),
+                        )
+                        .truncate(),
+                    );
+                }
                 let is_ko = self.config.language == Language::Korean;
                 let (tone, runtime, passing) = crate::ai_runtime::runtime_status_line(
                     self.needle3.runtime.layout.as_ref(),
@@ -1699,16 +1742,328 @@ impl AiCommanderApp {
                     ctx.request_repaint_after(std::time::Duration::from_millis(500));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.small(format!(
-                        "Windows: {} | Language: {} | Theme: {}",
-                        self.window_mgr.windows.len(),
-                        self.config.language.code().to_uppercase(),
-                        self.config.theme.name
-                    ));
-                    ui.separator();
+                    let dark = self.config.theme.is_dark;
+                    let toggle = crate::ui_icons::icon(
+                        ui,
+                        if dark {
+                            VectorIcon::Sun
+                        } else {
+                            VectorIcon::Moon
+                        },
+                        14.0,
+                        p.text_2,
+                    )
+                    .interact(egui::Sense::click())
+                    .on_hover_text(i18n.theme_toggle());
+                    if toggle.clicked() {
+                        self.toggle_theme(ctx);
+                    }
+                    ui.label(
+                        egui::RichText::new(self.config.language.code().to_uppercase())
+                            .small()
+                            .color(p.text_3),
+                    );
+                    if self.window_mgr.windows.len() > 1 {
+                        ui.label(
+                            egui::RichText::new(format!("▢ {}", self.window_mgr.windows.len()))
+                                .small()
+                                .color(p.text_3),
+                        );
+                    }
                     crate::ui_kit::toned(ui, runtime, tone);
                 });
             });
+        }
+    }
+
+    /// The side panels of window `win_idx`: navigation, the AI panel (main window,
+    /// only while open) and the preview pane (explorer mode only).
+    fn render_side_panels(&mut self, ctx: &egui::Context, win_idx: usize, inert: bool) {
+        let palette = crate::ui_kit::Palette::of_ctx(ctx);
+        if self.config.layout.show_nav_sidebar {
+            egui::SidePanel::left(format!("nav_{win_idx}"))
+                .resizable(!inert)
+                .default_width(crate::explorer_ui::NAV_WIDTH)
+                .min_width(crate::explorer_ui::NAV_MIN_WIDTH)
+                .frame(
+                    egui::Frame::none()
+                        .fill(palette.bg_sidebar)
+                        .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                        .stroke(egui::Stroke::new(1.0_f32, palette.border)),
+                )
+                .show(ctx, |ui| {
+                    crate::ui_kit::inert_behind_modal(ui, inert);
+                    self.render_nav_sidebar(ui, ctx, win_idx);
+                });
+        }
+        if win_idx == 0 && ai_panel_shown(self.ai_panel_open, self.config.ai.large_ai_enabled) {
+            self.render_ai_panel(ctx, inert);
+        }
+        if preview_pane_shown(
+            self.config.layout.show_preview_pane,
+            self.config.layout.pane_orientation,
+            win_idx == 0 && self.ai_panel_open,
+        ) {
+            egui::SidePanel::right(format!("preview_{win_idx}"))
+                .resizable(!inert)
+                .default_width(crate::explorer_ui::PREVIEW_WIDTH)
+                .min_width(crate::explorer_ui::PREVIEW_MIN_WIDTH)
+                .frame(
+                    egui::Frame::none()
+                        .fill(palette.bg_surface)
+                        .inner_margin(egui::Margin::symmetric(14.0, 6.0))
+                        .stroke(egui::Stroke::new(1.0_f32, palette.border)),
+                )
+                .show(ctx, |ui| {
+                    crate::ui_kit::inert_behind_modal(ui, inert);
+                    self.render_preview_pane(ui, ctx, win_idx);
+                });
+        }
+    }
+
+    /// Quick access, drives, bookmarks and the AI tasks.
+    fn render_nav_sidebar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, win_idx: usize) {
+        use crate::explorer_ui::{nav_item, quick_access, section_title};
+        let i18n = I18n::new(self.config.language);
+        let Some(window) = self.window_mgr.windows.get(win_idx) else {
+            return;
+        };
+        let current = window.active_pane().active_tab().current_dir.clone();
+        let mut go: Option<PathBuf> = None;
+        let mut action: Option<ToolbarActionKind> = None;
+        let mut toggle_ai = false;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                section_title(ui, i18n.nav_quick_access());
+                for (icon, label, dir) in quick_access(&i18n) {
+                    if nav_item(ui, icon, label, current == dir, None)
+                        .on_hover_text(dir.display().to_string())
+                        .clicked()
+                    {
+                        go = Some(dir);
+                    }
+                }
+                section_title(ui, i18n.nav_drives());
+                for drive in &self.available_drives {
+                    let label = drive.display().to_string();
+                    if nav_item(ui, VectorIcon::DriveDisk, &label, &current == drive, None)
+                        .clicked()
+                    {
+                        go = Some(drive.clone());
+                    }
+                }
+                section_title(ui, i18n.nav_bookmarks());
+                if self.config.bookmarks.is_empty() {
+                    let p = crate::ui_kit::Palette::of(ui);
+                    ui.label(
+                        egui::RichText::new(i18n.nav_no_bookmarks())
+                            .small()
+                            .color(p.text_3),
+                    );
+                }
+                for bookmark in &self.config.bookmarks {
+                    let name = bookmark
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| bookmark.display().to_string());
+                    if nav_item(
+                        ui,
+                        VectorIcon::BookmarkStar,
+                        &name,
+                        &current == bookmark,
+                        None,
+                    )
+                    .on_hover_text(bookmark.display().to_string())
+                    .clicked()
+                    {
+                        go = Some(bookmark.clone());
+                    }
+                }
+                section_title(ui, i18n.nav_ai_tasks());
+                if nav_item(
+                    ui,
+                    VectorIcon::AiOrganize,
+                    i18n.ai_task_classify(),
+                    false,
+                    None,
+                )
+                .clicked()
+                {
+                    action = Some(ToolbarActionKind::AiOrganize);
+                }
+                if nav_item(ui, VectorIcon::AiRename, i18n.ai_task_rename(), false, None).clicked()
+                {
+                    action = Some(ToolbarActionKind::AiRename);
+                }
+                let conflicts = self.needle3.pending_conflicts.len();
+                let badge = (conflicts > 0).then(|| conflicts.to_string());
+                if nav_item(
+                    ui,
+                    VectorIcon::AiConflict,
+                    i18n.ai_task_duplicates(),
+                    false,
+                    badge.as_deref(),
+                )
+                .clicked()
+                {
+                    action = Some(ToolbarActionKind::AiConflict);
+                }
+                if nav_item(
+                    ui,
+                    VectorIcon::Script,
+                    i18n.ai_task_script(),
+                    self.ai_panel_open,
+                    None,
+                )
+                .clicked()
+                {
+                    toggle_ai = true;
+                }
+            });
+        if let Some(dir) = go {
+            let show_hidden = self.config.layout.show_hidden_files;
+            self.window_mgr.windows[win_idx]
+                .active_pane_mut()
+                .active_tab_mut()
+                .navigate_to(dir, show_hidden);
+        }
+        if let Some(action) = action {
+            self.execute_toolbar_action(action, ctx, win_idx);
+        }
+        if toggle_ai {
+            self.execute_toolbar_action(ToolbarActionKind::AiSidebarToggle, ctx, win_idx);
+        }
+    }
+
+    /// The AI panel (task script generation), opened from an AI task and closed
+    /// with its X. It replaces the always-on AI sidebars.
+    fn render_ai_panel(&mut self, ctx: &egui::Context, inert: bool) {
+        let i18n = I18n::new(self.config.language);
+        let is_ko = self.config.language == Language::Korean;
+        let show_hidden = self.config.layout.show_hidden_files;
+        let palette = crate::ui_kit::Palette::of_ctx(ctx);
+        let active_dir = self.active_dir(0);
+        let target_dir = self.target_dir(0);
+        let tab = self.window_mgr.windows[0].active_pane().active_tab();
+        let selected_paths = tab.actionable_paths();
+        let entries = tab.entries.clone();
+        let mut ai_executed = false;
+        let mut close = false;
+        egui::SidePanel::right("ai_panel")
+            .resizable(!inert)
+            .default_width(self.config.layout.ai_sidebar_width)
+            .min_width(300.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(palette.bg_surface)
+                    .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                    .stroke(egui::Stroke::new(1.0_f32, palette.border)),
+            )
+            .show(ctx, |ui| {
+                crate::ui_kit::inert_behind_modal(ui, inert);
+                ui.horizontal(|ui| {
+                    crate::ui_icons::icon(ui, VectorIcon::Sparkles, 16.0, palette.accent);
+                    ui.label(
+                        egui::RichText::new(i18n.large_ai_panel_title())
+                            .strong()
+                            .color(palette.text),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if crate::ui_icons::icon(ui, VectorIcon::CloseX, 16.0, palette.text_2)
+                            .interact(egui::Sense::click())
+                            .on_hover_text(i18n.ai_panel_close())
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    });
+                });
+                ui.separator();
+                ai_executed = self.large_ai.render_panel(
+                    ui,
+                    &mut self.config.ai,
+                    &mut self.needle3.runtime,
+                    &active_dir,
+                    &target_dir,
+                    &selected_paths,
+                    &entries,
+                    &i18n,
+                    is_ko,
+                );
+            });
+        if close {
+            self.ai_panel_open = false;
+        }
+        if ai_executed {
+            self.window_mgr.refresh_all_windows(show_hidden);
+        }
+        if std::mem::take(&mut self.large_ai.show_settings_panel) {
+            self.ai_settings.open = true;
+        }
+        if std::mem::take(&mut self.large_ai.save_requested) {
+            if let Err(e) = self.config.save() {
+                self.status_text = e;
+            }
+        }
+    }
+
+    /// The docked preview of the selected file.
+    fn render_preview_pane(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, win_idx: usize) {
+        let i18n = I18n::new(self.config.language);
+        let entry = self.selected_entry(win_idx);
+        let kind = entry
+            .as_ref()
+            .map(|e| i18n.file_kind(e.category))
+            .unwrap_or_default();
+        let picture = entry
+            .as_ref()
+            .filter(|e| e.category == FileCategory::Image)
+            .map(|e| self.thumbnails.get(ctx, &e.path));
+        let action = egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                crate::explorer_ui::preview_pane(ui, entry.as_ref(), picture, kind, &i18n)
+            })
+            .inner;
+        let (Some(action), Some(entry)) = (action, entry) else {
+            return;
+        };
+        match action {
+            crate::explorer_ui::PreviewAction::Open if entry.is_dir => {
+                let show_hidden = self.config.layout.show_hidden_files;
+                self.window_mgr.windows[win_idx]
+                    .active_pane_mut()
+                    .active_tab_mut()
+                    .navigate_to(entry.path.clone(), show_hidden);
+            }
+            crate::explorer_ui::PreviewAction::Open => {
+                if let Err(e) = crate::preview::open_with_system_default(&entry.path) {
+                    self.status_text = e;
+                }
+            }
+            crate::explorer_ui::PreviewAction::QuickLook => {
+                self.preview.open = true;
+                self.preview.load_entry(ctx, &entry, true);
+            }
+            crate::explorer_ui::PreviewAction::CopyPath => {
+                ctx.copy_text(entry.path.display().to_string());
+                self.status_text = i18n.preview_path_copied().to_string();
+            }
+        }
+    }
+
+    /// Switches between the design's light and dark themes.
+    fn toggle_theme(&mut self, ctx: &egui::Context) {
+        self.config.theme = if self.config.theme.is_dark {
+            crate::config::ThemeColors::default_light()
+        } else {
+            crate::config::ThemeColors::default_dark()
+        };
+        ThemeEngine::apply_theme(ctx, &self.config.theme);
+        if let Err(e) = self.config.save() {
+            self.status_text = e;
         }
     }
 
@@ -1756,11 +2111,8 @@ impl AiCommanderApp {
     ) {
         let is_active_pane = self.window_mgr.windows[win_idx].active_pane == pane_idx;
         let accent = ThemeEngine::to_color32(self.config.theme.accent);
-        let border_color = if is_active_pane {
-            accent
-        } else {
-            ThemeEngine::to_color32(self.config.theme.border)
-        };
+        let palette = crate::ui_kit::Palette::of(ui);
+        let commander = self.config.layout.pane_orientation != PaneOrientation::SinglePane;
         let i18n = I18n::new(self.config.language);
         let is_ko = self.config.language == Language::Korean;
         let show_hidden = self.config.layout.show_hidden_files;
@@ -1775,15 +2127,26 @@ impl AiCommanderApp {
             .map(|(idx, w)| (idx, w.title.clone()))
             .collect();
 
-        let card_radius = (self.config.theme.corner_radius + 3.0).min(16.0);
-        let frame = egui::Frame::group(ui.style())
-            .fill(ThemeEngine::to_color32(self.config.theme.bg_primary))
-            .rounding(egui::Rounding::same(card_radius))
-            .stroke(egui::Stroke::new(
-                if is_active_pane { 1.6_f32 } else { 0.9_f32 },
-                border_color,
-            ))
-            .inner_margin(egui::Margin::same(10.0));
+        // The explorer is one flat surface; Commander panes are cards with the
+        // active one outlined in the accent colour.
+        let frame = if commander {
+            egui::Frame::none()
+                .fill(palette.bg_surface)
+                .rounding(egui::Rounding::same(10.0))
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    if is_active_pane {
+                        palette.accent
+                    } else {
+                        palette.border
+                    },
+                ))
+                .inner_margin(egui::Margin::same(8.0))
+        } else {
+            egui::Frame::none()
+                .fill(palette.bg_surface)
+                .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+        };
 
         let show_labels = self.config.layout.show_button_labels;
         let borderless = self.config.layout.borderless_buttons;
@@ -2082,134 +2445,91 @@ impl AiCommanderApp {
                 {
                     tab.refresh(show_hidden);
                 }
-                let path_resp = ui.add(
-                    egui::TextEdit::singleline(&mut tab.path_input)
-                        .desired_width((ui.available_width() - 125.0).max(90.0)),
-                );
-                if path_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    let target = PathBuf::from(tab.path_input.trim());
-                    tab.navigate_to(target, show_hidden);
+                // The path shows as clickable folders; clicking beside them (or
+                // turning breadcrumbs off) gives a field to type a path.
+                let edit_id = egui::Id::new(("aifm-path-edit", win_idx, pane_idx));
+                let field_id = edit_id.with("field");
+                let editing = !self.config.layout.show_breadcrumbs
+                    || ui.data(|d| d.get_temp::<bool>(edit_id).unwrap_or(false));
+                let path_w = (ui.available_width() - 190.0).max(90.0);
+                if editing {
+                    let path_resp = ui.add(
+                        egui::TextEdit::singleline(&mut tab.path_input)
+                            .id(field_id)
+                            .desired_width(path_w)
+                            .min_size(egui::vec2(0.0, 26.0)),
+                    );
+                    if path_resp.lost_focus() {
+                        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            let target = PathBuf::from(tab.path_input.trim());
+                            tab.navigate_to(target, show_hidden);
+                        }
+                        ui.data_mut(|d| d.insert_temp(edit_id, false));
+                    }
+                } else {
+                    let (go, edit) = crate::explorer_ui::path_bar(
+                        ui,
+                        (win_idx, pane_idx),
+                        &tab.current_dir,
+                        path_w,
+                    );
+                    if let Some(target) = go {
+                        deferred_actions
+                            .push(DeferredPaneAction::Navigate(win_idx, pane_idx, target));
+                    }
+                    if edit {
+                        tab.path_input = tab.current_dir.display().to_string();
+                        ui.data_mut(|d| d.insert_temp(edit_id, true));
+                        ui.memory_mut(|m| m.request_focus(field_id));
+                    }
                 }
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut tab.filter_query)
-                            .desired_width(105.0)
-                            .hint_text(if is_ko { "필터..." } else { "Filter..." }),
+                            .desired_width(ui.available_width().min(200.0))
+                            .min_size(egui::vec2(0.0, 26.0))
+                            .hint_text(
+                                egui::RichText::new(i18n.search_in_folder()).color(palette.text_3),
+                            ),
                     )
                     .changed()
                 {
                     tab.refresh(show_hidden);
                 }
             });
-
-            if self.config.layout.show_breadcrumbs {
-                let ancestors: Vec<PathBuf> = tab
-                    .current_dir
-                    .ancestors()
-                    .map(|p| p.to_path_buf())
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-                ui.horizontal_wrapped(|ui| {
-                    for (i, anc) in ancestors.iter().enumerate() {
-                        let seg = anc
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .map(|s| s.to_string())
-                            .unwrap_or_else(|| anc.to_string_lossy().to_string());
-                        if ui.small_button(seg).clicked() {
-                            deferred_actions.push(DeferredPaneAction::Navigate(
-                                win_idx,
-                                pane_idx,
-                                anc.clone(),
-                            ));
-                        }
-                        if i + 1 < ancestors.len() {
-                            ui.small("›");
-                        }
-                    }
-                });
-            }
-
-            ui.separator();
+            ui.add_space(6.0);
 
             // 4. Sortable Column Headers
             let sort_spec = tab.sort;
-            ui.horizontal(|ui| {
-                let arrow = |col: SortColumn| -> &'static str {
-                    if sort_spec.column == col {
-                        if sort_spec.ascending {
-                            " ▲"
-                        } else {
-                            " ▼"
-                        }
-                    } else {
-                        ""
-                    }
-                };
-                if ui
-                    .button(format!("{}{}", i18n.col_name(), arrow(SortColumn::Name)))
-                    .clicked()
-                {
-                    tab.toggle_sort(SortColumn::Name, show_hidden);
-                }
-                if self.config.layout.show_ext_column
-                    && ui
-                        .button(format!(
-                            "{}{}",
-                            i18n.col_ext(),
-                            arrow(SortColumn::Extension)
-                        ))
-                        .clicked()
-                {
-                    tab.toggle_sort(SortColumn::Extension, show_hidden);
-                }
-                if self.config.layout.show_category_column
-                    && ui
-                        .button(format!(
-                            "{}{}",
-                            i18n.col_type(),
-                            arrow(SortColumn::Category)
-                        ))
-                        .clicked()
-                {
-                    tab.toggle_sort(SortColumn::Category, show_hidden);
-                }
-                if self.config.layout.show_size_column
-                    && ui
-                        .button(format!("{}{}", i18n.col_size(), arrow(SortColumn::Size)))
-                        .clicked()
-                {
-                    tab.toggle_sort(SortColumn::Size, show_hidden);
-                }
-                if self.config.layout.show_date_column
-                    && ui
-                        .button(format!(
-                            "{}{}",
-                            i18n.col_date(),
-                            arrow(SortColumn::Modified)
-                        ))
-                        .clicked()
-                {
-                    tab.toggle_sort(SortColumn::Modified, show_hidden);
-                }
-            });
-
-            ui.separator();
+            let columns = crate::explorer_ui::Columns {
+                kind: self.config.layout.show_category_column,
+                size: self.config.layout.show_size_column,
+                date: self.config.layout.show_date_column,
+            };
+            if let Some(column) = crate::explorer_ui::header(
+                ui,
+                (win_idx, pane_idx),
+                columns,
+                sort_spec,
+                [
+                    i18n.col_name(),
+                    i18n.col_type(),
+                    i18n.col_size(),
+                    i18n.col_date(),
+                ],
+            ) {
+                tab.toggle_sort(column, show_hidden);
+            }
 
             // 5. Scrollable File List with Icons, Badges, Selection & Context Menu
-            let row_h = self.config.theme.row_height;
-            let icon_scale = self.config.theme.icon_scale;
-            let show_ext = self.config.layout.show_ext_column;
-            let show_cat = self.config.layout.show_category_column;
-            let show_size = self.config.layout.show_size_column;
-            let show_date = self.config.layout.show_date_column;
+            let row_h = self.config.theme.row_height.max(20.0);
 
             let entries_snapshot = tab.entries.clone();
             let current_selected_idx = tab.selected_idx;
             let current_dir_clone = tab.current_dir.clone();
 
+            // Rows sit flush; `show_rows` counts this spacing per row.
+            ui.spacing_mut().item_spacing.y = 0.0;
             egui::ScrollArea::vertical()
                 .id_salt(format!("pane_scroll_{}_{}", win_idx, pane_idx))
                 .auto_shrink([false, false])
@@ -2222,44 +2542,44 @@ impl AiCommanderApp {
                         let is_marked = tab.marked_paths.contains(&entry.path);
 
                         ui.horizontal(|ui| {
-                            // Mark checkbox (except for "..")
-                            if entry.category != FileCategory::ParentDir {
-                                let mut marked = is_marked;
-                                if ui.checkbox(&mut marked, "").changed() {
-                                    if marked {
-                                        tab.marked_paths.insert(entry.path.clone());
-                                    } else {
-                                        tab.marked_paths.remove(&entry.path);
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            // Commander keeps a mark checkbox per row; the explorer
+                            // marks with Ctrl-click.
+                            if commander {
+                                if entry.category != FileCategory::ParentDir {
+                                    let mut marked = is_marked;
+                                    if ui.checkbox(&mut marked, "").changed() {
+                                        if marked {
+                                            tab.marked_paths.insert(entry.path.clone());
+                                        } else {
+                                            tab.marked_paths.remove(&entry.path);
+                                        }
                                     }
+                                } else {
+                                    ui.add_space(22.0);
                                 }
-                            } else {
-                                ui.add_space(22.0);
                             }
-
-                            // Vector colored File Category Badge + Icon
-                            render_file_icon_badge(ui, entry.category, icon_scale);
-
-                            let name_color = if is_marked {
-                                egui::Color32::from_rgb(250, 204, 21)
-                            } else if entry.is_dir {
-                                egui::Color32::from_rgb(125, 211, 252)
-                            } else {
-                                ThemeEngine::to_color32(self.config.theme.text_primary)
+                            let row = crate::explorer_ui::Row {
+                                entry,
+                                kind_label: i18n.file_kind(entry.category),
+                                size: if entry.is_dir {
+                                    String::new()
+                                } else {
+                                    entry.formatted_size()
+                                },
+                                selected: is_selected,
+                                marked: is_marked,
+                                focused: is_active_pane,
                             };
+                            let resp = crate::explorer_ui::file_row(ui, columns, row_h, &row);
 
-                            let resp = ui
-                                .selectable_label(
-                                    is_selected,
-                                    egui::RichText::new(&entry.name).color(name_color),
-                                )
-                                .on_hover_text(format!(
-                                    "{}\n{}  |  {}  |  {}",
-                                    entry.path.display(),
-                                    entry.category.label(is_ko),
-                                    entry.formatted_size(),
-                                    &entry.modified_str
-                                ));
-
+                            if resp.clicked()
+                                && ui.input(|i| i.modifiers.command)
+                                && entry.category != FileCategory::ParentDir
+                                && !tab.marked_paths.remove(&entry.path)
+                            {
+                                tab.marked_paths.insert(entry.path.clone());
+                            }
                             if resp.clicked() {
                                 tab.selected_idx = idx;
                                 activate_this_pane = true;
@@ -2478,40 +2798,6 @@ impl AiCommanderApp {
                                     }
                                 }
                             });
-
-                            // Right-aligned metadata columns
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if show_date && !entry.modified_str.is_empty() {
-                                        ui.monospace(
-                                            egui::RichText::new(&entry.modified_str)
-                                                .small()
-                                                .color(ThemeEngine::to_color32(
-                                                    self.config.theme.text_secondary,
-                                                )),
-                                        );
-                                        ui.add_space(6.0);
-                                    }
-                                    if show_size {
-                                        ui.monospace(
-                                            egui::RichText::new(entry.formatted_size()).small(),
-                                        );
-                                        ui.add_space(6.0);
-                                    }
-                                    if show_cat {
-                                        ui.colored_label(
-                                            entry.category.badge_color(),
-                                            egui::RichText::new(entry.category.label(is_ko))
-                                                .small(),
-                                        );
-                                        ui.add_space(6.0);
-                                    }
-                                    if show_ext && !entry.extension.is_empty() {
-                                        ui.small(format!(".{}", entry.extension));
-                                    }
-                                },
-                            );
                         });
                     }
                 });
@@ -3138,6 +3424,7 @@ impl AiCommanderApp {
                     crate::ui_kit::inert_behind_modal(ui, inert);
                     self.render_bottom_bars(ui, ctx, win_idx);
                 });
+                self.render_side_panels(ctx, win_idx, inert);
                 egui::CentralPanel::default().show(ctx, |ui| {
                     crate::ui_kit::inert_behind_modal(ui, inert);
                     self.render_commander_panes(ui, ctx, win_idx);
@@ -3170,6 +3457,17 @@ impl AiCommanderApp {
         }
         let _ = show_hidden;
     }
+}
+
+/// The preview pane belongs to the explorer (one pane) and gives its room to the
+/// AI panel while that is open.
+fn preview_pane_shown(enabled: bool, panes: PaneOrientation, ai_panel_open: bool) -> bool {
+    enabled && panes == PaneOrientation::SinglePane && !ai_panel_open
+}
+
+/// The AI panel shows only while an AI task has it open and the AI agent is on.
+fn ai_panel_shown(open: bool, large_ai_enabled: bool) -> bool {
+    open && large_ai_enabled
 }
 
 impl eframe::App for AiCommanderApp {
@@ -3293,100 +3591,10 @@ impl AiCommanderApp {
         }
         self.config.layout.tty_height = tty_height;
 
-        // Tier 2 Large AI Agent Prompt Sidebar & Script Security Gate
-        if self.config.ai.large_ai_enabled {
-            let target_dir_0 = self.target_dir(0);
-            let selected_paths = self.window_mgr.windows[0]
-                .active_pane()
-                .active_tab()
-                .actionable_paths();
-            let entries_0 = self.window_mgr.windows[0]
-                .active_pane()
-                .active_tab()
-                .entries
-                .clone();
-            let mut ai_executed = false;
+        // Explorer side panels: navigation on the left; on the right the AI panel
+        // (only while an AI task is open) and the preview of the selected file.
+        self.render_side_panels(ctx, 0, inert);
 
-            match self.config.layout.ai_sidebar_position {
-                DockPosition::Right => {
-                    egui::SidePanel::right("large_ai_right_sidebar")
-                        .resizable(!inert)
-                        .default_width(self.config.layout.ai_sidebar_width)
-                        .min_width(280.0)
-                        .show(ctx, |ui| {
-                            crate::ui_kit::inert_behind_modal(ui, inert);
-                            ai_executed = self.large_ai.render_panel(
-                                ui,
-                                &mut self.config.ai,
-                                &mut self.needle3.runtime,
-                                &active_dir_0,
-                                &target_dir_0,
-                                &selected_paths,
-                                &entries_0,
-                                &i18n,
-                                is_ko,
-                            );
-                        });
-                }
-                DockPosition::Left => {
-                    egui::SidePanel::left("large_ai_left_sidebar")
-                        .resizable(!inert)
-                        .default_width(self.config.layout.ai_sidebar_width)
-                        .min_width(280.0)
-                        .show(ctx, |ui| {
-                            crate::ui_kit::inert_behind_modal(ui, inert);
-                            ai_executed = self.large_ai.render_panel(
-                                ui,
-                                &mut self.config.ai,
-                                &mut self.needle3.runtime,
-                                &active_dir_0,
-                                &target_dir_0,
-                                &selected_paths,
-                                &entries_0,
-                                &i18n,
-                                is_ko,
-                            );
-                        });
-                }
-                DockPosition::Floating => {
-                    let mut open = true;
-                    egui::Window::new(format!("🤖 {}", i18n.large_ai_panel_title()))
-                        .open(&mut open)
-                        .resizable(true)
-                        .default_size([480.0, 560.0])
-                        .enabled(!inert)
-                        .show(ctx, |ui| {
-                            ai_executed = self.large_ai.render_panel(
-                                ui,
-                                &mut self.config.ai,
-                                &mut self.needle3.runtime,
-                                &active_dir_0,
-                                &target_dir_0,
-                                &selected_paths,
-                                &entries_0,
-                                &i18n,
-                                is_ko,
-                            );
-                        });
-                    if !open {
-                        self.config.layout.ai_sidebar_position = DockPosition::Hidden;
-                    }
-                }
-                _ => {}
-            }
-
-            if ai_executed {
-                self.window_mgr.refresh_all_windows(show_hidden);
-            }
-            if std::mem::take(&mut self.large_ai.show_settings_panel) {
-                self.ai_settings.open = true;
-            }
-            if std::mem::take(&mut self.large_ai.save_requested) {
-                if let Err(e) = self.config.save() {
-                    self.status_text = e;
-                }
-            }
-        }
         self.ai_settings.render(
             ctx,
             &mut self.config,
@@ -3949,7 +4157,9 @@ mod shortcut_guard_tests {
 mod modal_focus_tests {
     use super::AiCommanderApp;
     use crate::ai_runtime::{HubDialog, ModelInstallerHub};
-    use crate::config::{AppConfig, ConnectionPreset, DockPosition, Language};
+    use crate::config::{
+        AppConfig, ConnectionPreset, DockPosition, Language, PaneOrientation, ToolbarActionKind,
+    };
     use crate::llm::manifest::Feature;
     use crate::llm::store::Layout;
     use crate::secrets::{KeyStoreHandle, MemoryKeyStore};
@@ -3963,11 +4173,15 @@ mod modal_focus_tests {
     /// settings window open, so that "연결 삭제" and the terminal's input are on
     /// screen.
     fn app() -> (tempfile::TempDir, AiCommanderApp) {
-        app_in(DockPosition::Bottom, DockPosition::Right)
+        app_in(DockPosition::Bottom, PaneOrientation::HorizontalDual, true)
     }
 
-    /// [`app`] with the terminal and the AI sidebar at `tty` and `ai`.
-    fn app_in(tty: DockPosition, ai: DockPosition) -> (tempfile::TempDir, AiCommanderApp) {
+    /// [`app`] with the terminal at `tty`, `panes` and the AI panel open or not.
+    fn app_in(
+        tty: DockPosition,
+        panes: PaneOrientation,
+        ai_open: bool,
+    ) -> (tempfile::TempDir, AiCommanderApp) {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("files");
         std::fs::create_dir(&dir).unwrap();
@@ -3977,7 +4191,7 @@ mod modal_focus_tests {
             ..AppConfig::default()
         };
         cfg.layout.tty_position = tty;
-        cfg.layout.ai_sidebar_position = ai;
+        cfg.layout.pane_orientation = panes;
         cfg.ai.large_ai_enabled = true;
         cfg.layout.show_function_key_bar = true;
         cfg.ai.add_connection(ConnectionPreset::Ollama);
@@ -3986,6 +4200,7 @@ mod modal_focus_tests {
         let data = Layout::new(tmp.path().join("data"));
         app.needle3.runtime = ModelInstallerHub::new(Some(data));
         app.ai_settings.open = true;
+        app.ai_panel_open = ai_open;
         (tmp, app)
     }
 
@@ -4087,14 +4302,21 @@ mod modal_focus_tests {
     }
 
     /// Under the consent, every widget Tab could stop at outside the consent is
-    /// disabled: in the second window as well, with the terminal and the AI sidebar
-    /// docked on every side or floating, with the other tool windows open, "연결 삭제",
-    /// the terminal's input and the function keys (F8 deletes) included.
+    /// disabled: in the second window as well, in the explorer and in Commander,
+    /// with the terminal docked or floating, the AI panel open or closed, the other
+    /// tool windows open, "연결 삭제", the terminal's input, the navigation sidebar,
+    /// the preview pane and the function keys (F8 deletes) included.
     #[test]
     fn the_screen_behind_the_consent_is_inert() {
-        use DockPosition::{Bottom, Floating, Left, Right, Top};
-        for (tty, ai) in [(Bottom, Right), (Top, Left), (Floating, Floating)] {
-            let (_tmp, mut app) = app_in(tty, ai);
+        use DockPosition::{Bottom, Floating, Hidden, Top};
+        use PaneOrientation::{HorizontalDual, SinglePane, TriplePane};
+        for (tty, panes, ai) in [
+            (Bottom, HorizontalDual, true),
+            (Top, SinglePane, true),
+            (Floating, TriplePane, false),
+            (Hidden, SinglePane, false),
+        ] {
+            let (_tmp, mut app) = app_in(tty, panes, ai);
             app.open_window(0, None);
             app.needle3.open_modal = true;
             app.theme_editor.open = true;
@@ -4115,9 +4337,64 @@ mod modal_focus_tests {
             let (n, m) = (behind.len(), before.len());
             assert!(n * 4 > m * 3, "{tty:?}: {n} of {m}");
             let enabled: Vec<&Widget> = behind.iter().filter(|w| w.enabled).collect();
-            assert!(enabled.is_empty(), "{tty:?}/{ai:?}: {enabled:?}");
+            assert!(enabled.is_empty(), "{tty:?}/{panes:?}/{ai}: {enabled:?}");
             assert!(!remove_button(&ctx).enabled);
         }
+    }
+
+    fn panel_shown(ctx: &egui::Context, id: &str) -> bool {
+        egui::containers::panel::PanelState::load(ctx, egui::Id::new(id)).is_some()
+    }
+
+    /// The app starts as a plain explorer: navigation and preview, no AI panel.
+    /// An AI task opens the panel; its toggle closes it again.
+    #[test]
+    fn the_ai_panel_appears_only_when_an_ai_task_opens_it() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        assert!(panel_shown(&ctx, "nav_0"));
+        assert!(panel_shown(&ctx, "preview_0"));
+        assert!(!panel_shown(&ctx, "ai_panel"));
+        app.execute_toolbar_action(ToolbarActionKind::AiSidebarToggle, &ctx, 0);
+        assert!(app.ai_panel_open);
+        let with_ai = egui::Context::default();
+        run(&mut app, &with_ai, &[]);
+        assert!(panel_shown(&with_ai, "ai_panel"));
+        // The preview gives its room to the AI panel.
+        assert!(!panel_shown(&with_ai, "preview_0"));
+        app.execute_toolbar_action(ToolbarActionKind::AiSidebarToggle, &ctx, 0);
+        assert!(!app.ai_panel_open);
+        let fresh = egui::Context::default();
+        run(&mut app, &fresh, &[]);
+        assert!(!panel_shown(&fresh, "ai_panel"));
+    }
+
+    /// With the AI agent off, the AI task opens the AI settings instead of an empty
+    /// panel.
+    #[test]
+    fn with_the_ai_agent_off_the_ai_task_opens_the_settings() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        app.config.ai.large_ai_enabled = false;
+        let ctx = egui::Context::default();
+        app.execute_toolbar_action(ToolbarActionKind::AiSidebarToggle, &ctx, 0);
+        assert!(!app.ai_panel_open);
+        assert!(app.ai_settings.open);
+        app.ai_panel_open = true;
+        run(&mut app, &ctx, &[]);
+        assert!(!panel_shown(&ctx, "ai_panel"));
+    }
+
+    /// Commander panes fill the window: no preview pane there.
+    #[test]
+    fn commander_has_no_preview_pane() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::HorizontalDual, false);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        assert!(panel_shown(&ctx, "nav_0"));
+        assert!(!panel_shown(&ctx, "preview_0"));
     }
 
     /// Enter on "연결 삭제" does nothing while the consent is open.

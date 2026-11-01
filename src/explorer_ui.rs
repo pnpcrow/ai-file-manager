@@ -1,0 +1,913 @@
+//! The explorer screen of the design (`01-explorer`): navigation sidebar, path bar,
+//! file rows and the preview pane. Everything here paints with the installed
+//! [`Palette`] and Lucide icons, so the explorer, Commander panes and the AI screens
+//! share one look.
+
+use crate::config::PaneOrientation;
+use crate::fs_engine::{FileCategory, FileEntry, SortColumn, SortSpec};
+use crate::i18n::I18n;
+use crate::ui_icons::{paint_vector_icon, VectorIcon};
+use crate::ui_kit::{FileKind, Palette};
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
+use std::path::{Path, PathBuf};
+
+/// Sizes from the design notes.
+pub const NAV_WIDTH: f32 = 232.0;
+pub const NAV_MIN_WIDTH: f32 = 200.0;
+pub const PREVIEW_WIDTH: f32 = 340.0;
+pub const PREVIEW_MIN_WIDTH: f32 = 280.0;
+pub const NAV_ROW: f32 = 30.0;
+pub const HEADER_ROW: f32 = 28.0;
+pub const ICON: f32 = 16.0;
+
+/// The function-key bar belongs to Commander mode only: the explorer (one pane)
+/// is a plain file browser.
+pub fn fkey_bar_shown(enabled: bool, panes: PaneOrientation) -> bool {
+    enabled && panes != PaneOrientation::SinglePane
+}
+
+/// Icon and colour kind of a file row.
+pub fn file_icon(entry: &FileEntry) -> (VectorIcon, FileKind) {
+    let kind = FileKind::of(&entry.name, entry.is_dir);
+    let icon = match entry.category {
+        FileCategory::ParentDir => VectorIcon::UpDir,
+        FileCategory::Directory => VectorIcon::Folder,
+        FileCategory::Image => VectorIcon::Image,
+        FileCategory::Video => VectorIcon::Film,
+        FileCategory::Audio => VectorIcon::Music,
+        FileCategory::Archive => VectorIcon::Archive,
+        FileCategory::Executable => VectorIcon::Package,
+        FileCategory::Code => VectorIcon::FileCode,
+        _ if kind == FileKind::Sheet => VectorIcon::Sheet,
+        FileCategory::Pdf | FileCategory::Document | FileCategory::Text => VectorIcon::FileText,
+        FileCategory::Binary => VectorIcon::File,
+    };
+    (icon, kind)
+}
+
+/// `name` split into the part shown in full and a dimmed extension (`.pdf`).
+/// Folders and names without a stem keep everything in the first part.
+pub fn split_name(name: &str, is_dir: bool) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(dot) if !is_dir && dot > 0 && dot + 1 < name.len() => name.split_at(dot),
+        _ => (name, ""),
+    }
+}
+
+/// The folders of `path` from the root, each with the path it opens. When there are
+/// more than `keep`, the first ones are dropped and `true` says so.
+pub fn breadcrumb_segments(path: &Path, keep: usize) -> (Vec<(String, PathBuf)>, bool) {
+    let mut all: Vec<(String, PathBuf)> = path
+        .ancestors()
+        .map(|p| {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.to_string_lossy().into_owned());
+            (name, p.to_path_buf())
+        })
+        .filter(|(name, _)| !name.is_empty())
+        .collect();
+    all.reverse();
+    let keep = keep.max(1);
+    if all.len() > keep {
+        (all.split_off(all.len() - keep), true)
+    } else {
+        (all, false)
+    }
+}
+
+/// The user's usual folders that exist on this computer.
+pub fn quick_access(i18n: &I18n) -> Vec<(VectorIcon, &'static str, PathBuf)> {
+    [
+        (VectorIcon::Home, i18n.nav_home(), dirs::home_dir()),
+        (VectorIcon::Desktop, i18n.nav_desktop(), dirs::desktop_dir()),
+        (
+            VectorIcon::Download,
+            i18n.nav_downloads(),
+            dirs::download_dir(),
+        ),
+        (
+            VectorIcon::FileText,
+            i18n.nav_documents(),
+            dirs::document_dir(),
+        ),
+        (VectorIcon::Image, i18n.nav_pictures(), dirs::picture_dir()),
+    ]
+    .into_iter()
+    .filter_map(|(icon, label, dir)| Some((icon, label, dir.filter(|d| d.is_dir())?)))
+    .collect()
+}
+
+/// Small grey section heading of the sidebar and the preview pane.
+pub fn section_title(ui: &mut egui::Ui, text: &str) {
+    let p = Palette::of(ui);
+    ui.add_space(10.0);
+    ui.label(egui::RichText::new(text).small().color(p.text_3));
+    ui.add_space(2.0);
+}
+
+fn font(ui: &egui::Ui, style: egui::TextStyle) -> FontId {
+    style.resolve(ui.style())
+}
+
+/// One sidebar line: icon, label and an optional count on the right.
+pub fn nav_item(
+    ui: &mut egui::Ui,
+    icon: VectorIcon,
+    label: &str,
+    active: bool,
+    badge: Option<&str>,
+) -> egui::Response {
+    let p = Palette::of(ui);
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, NAV_ROW), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if active {
+            painter.rect_filled(rect, 6.0, p.bg_selected);
+        } else if response.hovered() {
+            painter.rect_filled(rect, 6.0, p.bg_hover);
+        }
+        let color = if active { p.accent_text } else { p.text_2 };
+        paint_vector_icon(
+            painter,
+            Pos2::new(rect.left() + 10.0 + ICON / 2.0, rect.center().y),
+            ICON,
+            icon,
+            color,
+        );
+        let mut right = rect.right() - 8.0;
+        if let Some(badge) = badge {
+            let g = painter.layout_no_wrap(
+                badge.to_string(),
+                font(ui, egui::TextStyle::Small),
+                p.text_3,
+            );
+            right -= g.size().x;
+            painter.galley(
+                Pos2::new(right, rect.center().y - g.size().y / 2.0),
+                g,
+                p.text_3,
+            );
+            right -= 6.0;
+        }
+        let text_left = rect.left() + 10.0 + ICON + 10.0;
+        let g = painter.layout_no_wrap(label.to_string(), font(ui, egui::TextStyle::Body), p.text);
+        let clip = Rect::from_min_max(
+            Pos2::new(text_left, rect.top()),
+            Pos2::new(right, rect.bottom()),
+        );
+        painter.with_clip_rect(clip).galley(
+            Pos2::new(text_left, rect.center().y - g.size().y / 2.0),
+            g,
+            p.text,
+        );
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Which columns the file list shows after the name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Columns {
+    pub kind: bool,
+    pub size: bool,
+    pub date: bool,
+}
+
+/// Where each column of a row goes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColumnRects {
+    pub name: Rect,
+    pub kind: Option<Rect>,
+    pub size: Option<Rect>,
+    pub date: Option<Rect>,
+}
+
+impl Columns {
+    pub const KIND_WIDTH: f32 = 130.0;
+    pub const SIZE_WIDTH: f32 = 84.0;
+    pub const DATE_WIDTH: f32 = 136.0;
+    /// The name column never gets narrower than this; columns on the right give way.
+    pub const NAME_MIN: f32 = 140.0;
+
+    /// Splits a row into columns. Narrow panes drop the kind, then the date, then
+    /// the size, so the name always stays readable.
+    pub fn layout(self, row: Rect) -> ColumnRects {
+        let inner = row.shrink2(Vec2::new(10.0, 0.0));
+        let mut wanted = [
+            (self.date, Self::DATE_WIDTH),
+            (self.size, Self::SIZE_WIDTH),
+            (self.kind, Self::KIND_WIDTH),
+        ];
+        let used =
+            |w: &[(bool, f32); 3]| -> f32 { w.iter().filter(|c| c.0).map(|c| c.1 + 12.0).sum() };
+        // Drop order: kind, date, size.
+        for drop in [2, 0, 1] {
+            if inner.width() - used(&wanted) >= Self::NAME_MIN {
+                break;
+            }
+            wanted[drop].0 = false;
+        }
+        let mut right = inner.right();
+        let mut take = |(on, width): (bool, f32)| {
+            on.then(|| {
+                let r = Rect::from_min_max(
+                    Pos2::new(right - width, inner.top()),
+                    Pos2::new(right, inner.bottom()),
+                );
+                right -= width + 12.0;
+                r
+            })
+        };
+        let date = take(wanted[0]);
+        let size = take(wanted[1]);
+        let kind = take(wanted[2]);
+        ColumnRects {
+            name: Rect::from_min_max(inner.left_top(), Pos2::new(right, inner.bottom())),
+            kind,
+            size,
+            date,
+        }
+    }
+}
+
+fn clipped_text(
+    painter: &egui::Painter,
+    rect: Rect,
+    align: Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) {
+    painter
+        .with_clip_rect(rect.intersect(painter.clip_rect()))
+        .text(align.pos_in_rect(&rect), align, text, font, color);
+}
+
+/// The column header of the file list. Returns the column the user clicked.
+pub fn header(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    columns: Columns,
+    sort: SortSpec,
+    labels: [&str; 4],
+) -> Option<SortColumn> {
+    let p = Palette::of(ui);
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, HEADER_ROW), Sense::hover());
+    let rects = columns.layout(rect);
+    let small = font(ui, egui::TextStyle::Small);
+    let mut clicked = None;
+    let id = egui::Id::new(("aifm-col", id_salt));
+    let cells = [
+        (
+            Some(rects.name.with_min_x(rects.name.left() + ICON + 10.0)),
+            SortColumn::Name,
+            labels[0],
+            Align2::LEFT_CENTER,
+        ),
+        (
+            rects.kind,
+            SortColumn::Category,
+            labels[1],
+            Align2::LEFT_CENTER,
+        ),
+        (
+            rects.size,
+            SortColumn::Size,
+            labels[2],
+            Align2::RIGHT_CENTER,
+        ),
+        (
+            rects.date,
+            SortColumn::Modified,
+            labels[3],
+            Align2::LEFT_CENTER,
+        ),
+    ];
+    for (cell, column, label, align) in cells {
+        let Some(cell) = cell else { continue };
+        let response = ui.interact(cell, id.with(column as u8), Sense::click());
+        let color = if response.hovered() || sort.column == column {
+            p.text
+        } else {
+            p.text_2
+        };
+        let text = if sort.column == column {
+            format!("{label} {}", if sort.ascending { "↑" } else { "↓" })
+        } else {
+            label.to_string()
+        };
+        clipped_text(ui.painter(), cell, align, &text, small.clone(), color);
+        if response.clicked() {
+            clicked = Some(column);
+        }
+    }
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0_f32, p.border),
+    );
+    clicked
+}
+
+/// What a file row shows.
+pub struct Row<'a> {
+    pub entry: &'a FileEntry,
+    pub kind_label: &'a str,
+    pub size: String,
+    pub selected: bool,
+    pub marked: bool,
+    /// The pane has the keyboard focus (selection drawn in the accent tint).
+    pub focused: bool,
+}
+
+/// Paints one file row and returns its click response.
+pub fn file_row(ui: &mut egui::Ui, columns: Columns, height: f32, row: &Row<'_>) -> egui::Response {
+    let p = Palette::of(ui);
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let painter = ui.painter();
+    let fill = if row.selected && row.focused {
+        Some(p.bg_selected)
+    } else if row.selected {
+        Some(p.bg_subtle)
+    } else if response.hovered() {
+        Some(p.bg_hover)
+    } else {
+        None
+    };
+    if let Some(fill) = fill {
+        painter.rect_filled(rect.shrink2(Vec2::new(0.0, 1.0)), 6.0, fill);
+    }
+    if row.marked {
+        painter.rect_filled(
+            Rect::from_min_size(
+                rect.left_top() + Vec2::new(1.0, 6.0),
+                Vec2::new(3.0, rect.height() - 12.0),
+            ),
+            1.5,
+            p.accent,
+        );
+    }
+    let rects = columns.layout(rect);
+    let (icon, kind) = file_icon(row.entry);
+    paint_vector_icon(
+        painter,
+        Pos2::new(rects.name.left() + ICON / 2.0, rect.center().y),
+        ICON,
+        icon,
+        p.file_kind(kind),
+    );
+    let body = font(ui, egui::TextStyle::Body);
+    let (stem, ext) = split_name(&row.entry.name, row.entry.is_dir);
+    let name_rect = rects.name.with_min_x(rects.name.left() + ICON + 10.0);
+    let name_color = if row.marked { p.accent_text } else { p.text };
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        stem,
+        0.0,
+        egui::TextFormat::simple(body.clone(), name_color),
+    );
+    job.append(ext, 0.0, egui::TextFormat::simple(body.clone(), p.text_3));
+    job.wrap = egui::text::TextWrapping::truncate_at_width(name_rect.width());
+    let galley = ui.fonts(|f| f.layout_job(job));
+    painter.galley(
+        Pos2::new(name_rect.left(), rect.center().y - galley.size().y / 2.0),
+        galley,
+        name_color,
+    );
+    let secondary = font(ui, egui::TextStyle::Body);
+    if let Some(r) = rects.kind {
+        clipped_text(
+            painter,
+            r,
+            Align2::LEFT_CENTER,
+            row.kind_label,
+            secondary.clone(),
+            p.text_2,
+        );
+    }
+    if let Some(r) = rects.size {
+        clipped_text(
+            painter,
+            r,
+            Align2::RIGHT_CENTER,
+            &row.size,
+            font(ui, egui::TextStyle::Monospace),
+            p.text_2,
+        );
+    }
+    if let Some(r) = rects.date {
+        clipped_text(
+            painter,
+            r,
+            Align2::LEFT_CENTER,
+            &row.entry.modified_str,
+            font(ui, egui::TextStyle::Monospace),
+            p.text_2,
+        );
+    }
+    response
+}
+
+/// The path bar: the folders of `path` as clickable segments in an input-like box.
+/// Returns the folder the user clicked, and whether the box beside the folders was
+/// clicked (to type a path instead).
+pub fn path_bar(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    path: &Path,
+    width: f32,
+) -> (Option<PathBuf>, bool) {
+    let p = Palette::of(ui);
+    let height = 30.0;
+    let id = egui::Id::new(("aifm-crumbs", id_salt));
+    let rect = ui
+        .allocate_exact_size(Vec2::new(width, height), Sense::hover())
+        .0;
+    let response = ui.interact(rect, id, Sense::click());
+    let painter = ui.painter().clone();
+    painter.rect(rect, 7.0, p.bg_surface, Stroke::new(1.0_f32, p.border));
+    paint_vector_icon(
+        &painter,
+        Pos2::new(rect.left() + 10.0 + 7.0, rect.center().y),
+        14.0,
+        VectorIcon::DriveDisk,
+        p.text_3,
+    );
+    let body = font(ui, egui::TextStyle::Body);
+    let mut x = rect.left() + 32.0;
+    let room = rect.right() - 8.0;
+    // Keep as many trailing folders as fit.
+    let (all, _) = breadcrumb_segments(path, usize::MAX);
+    let widths: Vec<f32> = all
+        .iter()
+        .map(|(name, _)| {
+            ui.fonts(|f| {
+                f.layout_no_wrap(name.clone(), body.clone(), p.text)
+                    .size()
+                    .x
+            }) + 22.0
+        })
+        .collect();
+    let mut start = 0;
+    while start + 1 < all.len() && widths[start..].iter().sum::<f32>() + 20.0 > room - x {
+        start += 1;
+    }
+    if start > 0 {
+        painter.text(
+            Pos2::new(x, rect.center().y),
+            Align2::LEFT_CENTER,
+            "…",
+            body.clone(),
+            p.text_3,
+        );
+        x += 16.0;
+    }
+    let mut clicked = None;
+    let last = all.len().saturating_sub(1);
+    for (i, (name, target)) in all.iter().enumerate().skip(start) {
+        let galley = ui.fonts(|f| {
+            f.layout_no_wrap(
+                name.clone(),
+                body.clone(),
+                if i == last { p.text } else { p.text_2 },
+            )
+        });
+        let seg = Rect::from_min_size(
+            Pos2::new(x, rect.top() + 4.0),
+            Vec2::new(galley.size().x + 8.0, height - 8.0),
+        )
+        .intersect(rect);
+        let r = ui.interact(seg, id.with(i), Sense::click());
+        if r.hovered() {
+            painter.rect_filled(seg, 5.0, p.bg_hover);
+        }
+        let color = if i == last { p.text } else { p.text_2 };
+        painter.with_clip_rect(rect).galley(
+            Pos2::new(x + 4.0, rect.center().y - galley.size().y / 2.0),
+            galley,
+            color,
+        );
+        if r.clicked() {
+            clicked = Some(target.clone());
+        }
+        x += seg.width();
+        if i != last {
+            paint_vector_icon(
+                &painter,
+                Pos2::new(x + 7.0, rect.center().y),
+                12.0,
+                VectorIcon::ChevronRight,
+                p.text_3,
+            );
+            x += 14.0;
+        }
+    }
+    (clicked, response.clicked())
+}
+
+/// Pictures larger than this are not decoded for the preview pane.
+pub const THUMB_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Longest side of a preview-pane picture, in pixels.
+pub const THUMB_SIDE: u32 = 640;
+
+/// Decodes `path` into a picture no larger than [`THUMB_SIDE`] on its longest side.
+pub fn decode_thumbnail(path: &Path) -> Result<egui::ColorImage, String> {
+    let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if len > THUMB_MAX_BYTES {
+        return Err(format!("{len} bytes"));
+    }
+    let image = image::open(path).map_err(|e| e.to_string())?;
+    // `thumbnail` also enlarges small pictures; those stay as they are.
+    let small = if image.width().max(image.height()) > THUMB_SIDE {
+        image.thumbnail(THUMB_SIDE, THUMB_SIDE).to_rgba8()
+    } else {
+        image.to_rgba8()
+    };
+    let (w, h) = small.dimensions();
+    Ok(egui::ColorImage::from_rgba_unmultiplied(
+        [w as usize, h as usize],
+        small.as_flat_samples().as_slice(),
+    ))
+}
+
+enum ThumbState {
+    Loading(std::sync::mpsc::Receiver<Result<egui::ColorImage, String>>),
+    Ready(egui::TextureHandle),
+    Failed,
+}
+
+/// The preview pane's picture of the selected file, decoded off the UI thread.
+/// Only the latest file is kept.
+#[derive(Default)]
+pub struct Thumbnails {
+    current: Option<(PathBuf, ThumbState)>,
+}
+
+/// What the preview pane can show for a picture.
+pub enum Thumb<'a> {
+    Loading,
+    Ready(&'a egui::TextureHandle),
+    Failed,
+}
+
+impl Thumbnails {
+    /// The picture for `path`, starting its decoding on first use.
+    pub fn get(&mut self, ctx: &egui::Context, path: &Path) -> Thumb<'_> {
+        if self.current.as_ref().map(|(p, _)| p.as_path()) != Some(path) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let job = path.to_path_buf();
+            let repaint = ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(decode_thumbnail(&job));
+                repaint.request_repaint();
+            });
+            self.current = Some((path.to_path_buf(), ThumbState::Loading(rx)));
+        }
+        let (_, state) = self.current.as_mut().expect("set above");
+        if let ThumbState::Loading(rx) = state {
+            match rx.try_recv() {
+                Ok(Ok(image)) => {
+                    let texture =
+                        ctx.load_texture("aifm-preview-thumb", image, egui::TextureOptions::LINEAR);
+                    *state = ThumbState::Ready(texture);
+                }
+                Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    *state = ThumbState::Failed
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        match state {
+            ThumbState::Loading(_) => Thumb::Loading,
+            ThumbState::Ready(texture) => Thumb::Ready(texture),
+            ThumbState::Failed => Thumb::Failed,
+        }
+    }
+}
+
+/// What the user asked for in the preview pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewAction {
+    Open,
+    QuickLook,
+    CopyPath,
+}
+
+/// A small outlined button with an icon, as in the preview pane.
+pub fn icon_button(ui: &mut egui::Ui, icon: VectorIcon, text: &str) -> egui::Response {
+    let p = Palette::of(ui);
+    let body = font(ui, egui::TextStyle::Button);
+    let galley = ui.fonts(|f| f.layout_no_wrap(text.to_string(), body, p.text));
+    let size = Vec2::new(galley.size().x + ICON + 26.0, 28.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if response.hovered() {
+            p.bg_hover
+        } else {
+            p.bg_elevated
+        };
+        ui.painter()
+            .rect(rect, 6.0, fill, Stroke::new(1.0_f32, p.border_strong));
+        paint_vector_icon(
+            ui.painter(),
+            Pos2::new(rect.left() + 10.0 + 7.0, rect.center().y),
+            14.0,
+            icon,
+            p.text_2,
+        );
+        ui.painter().galley(
+            Pos2::new(
+                rect.left() + 10.0 + ICON + 4.0,
+                rect.center().y - galley.size().y / 2.0,
+            ),
+            galley,
+            p.text,
+        );
+    }
+    response
+}
+
+fn info_line(ui: &mut egui::Ui, key: &str, value: &str) {
+    let p = Palette::of(ui);
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(92.0, 20.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_width(92.0);
+                ui.add(egui::Label::new(egui::RichText::new(key).color(p.text_2)).truncate());
+            },
+        );
+        ui.add(egui::Label::new(egui::RichText::new(value).color(p.text)).wrap());
+    });
+}
+
+/// The docked preview pane for `entry` (the selected file).
+pub fn preview_pane(
+    ui: &mut egui::Ui,
+    entry: Option<&FileEntry>,
+    picture: Option<Thumb<'_>>,
+    kind_label: &str,
+    i18n: &I18n,
+) -> Option<PreviewAction> {
+    let p = Palette::of(ui);
+    section_title(ui, i18n.preview_pane());
+    let Some(entry) = entry.filter(|e| e.category != FileCategory::ParentDir) else {
+        ui.add_space(24.0);
+        ui.vertical_centered(|ui| {
+            paint_icon_block(ui, VectorIcon::PreviewEye, p.text_3, 96.0);
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(i18n.preview_nothing()).color(p.text_2));
+        });
+        return None;
+    };
+    let (icon, kind) = file_icon(entry);
+    ui.add_space(4.0);
+    let width = ui.available_width();
+    match picture {
+        Some(Thumb::Ready(texture)) => {
+            let size = texture.size_vec2();
+            let scale = (width / size.x).min(220.0 / size.y).min(1.0);
+            let shown = size * scale;
+            let (rect, _) =
+                ui.allocate_exact_size(Vec2::new(width, shown.y.max(120.0)), Sense::hover());
+            ui.painter().rect_filled(rect, 10.0, p.bg_subtle);
+            let image_rect = Rect::from_center_size(rect.center(), shown);
+            egui::Image::new((texture.id(), shown))
+                .rounding(8.0)
+                .paint_at(ui, image_rect);
+        }
+        Some(Thumb::Loading) => {
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 150.0), Sense::hover());
+            ui.painter().rect_filled(rect, 10.0, p.bg_subtle);
+            ui.put(
+                Rect::from_center_size(rect.center(), Vec2::splat(24.0)),
+                egui::Spinner::new(),
+            );
+        }
+        Some(Thumb::Failed) | None => paint_icon_block(ui, icon, p.file_kind(kind), 150.0),
+    }
+    ui.add_space(12.0);
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(&entry.name)
+                .strong()
+                .size(15.0)
+                .color(p.text),
+        )
+        .wrap(),
+    );
+    let size = if entry.is_dir {
+        String::new()
+    } else {
+        format!(" · {}", entry.formatted_size())
+    };
+    ui.label(egui::RichText::new(format!("{kind_label}{size}")).color(p.text_2));
+    ui.add_space(10.0);
+    let mut action = None;
+    ui.horizontal_wrapped(|ui| {
+        if icon_button(ui, VectorIcon::ExternalLink, i18n.preview_open()).clicked() {
+            action = Some(PreviewAction::Open);
+        }
+        if !entry.is_dir
+            && icon_button(ui, VectorIcon::PreviewEye, i18n.preview_quick_look()).clicked()
+        {
+            action = Some(PreviewAction::QuickLook);
+        }
+        if icon_button(ui, VectorIcon::Copy, i18n.preview_copy_path()).clicked() {
+            action = Some(PreviewAction::CopyPath);
+        }
+    });
+    ui.add_space(6.0);
+    ui.separator();
+    section_title(ui, i18n.preview_info());
+    info_line(ui, i18n.preview_kind(), kind_label);
+    if !entry.is_dir {
+        info_line(ui, i18n.preview_size(), &entry.formatted_size());
+    }
+    if !entry.modified_str.is_empty() {
+        info_line(ui, i18n.preview_modified(), &entry.modified_str);
+    }
+    if let Some(parent) = entry.path.parent() {
+        info_line(ui, i18n.preview_location(), &parent.display().to_string());
+    }
+    action
+}
+
+/// A rounded tile with a large icon, for files without a picture preview.
+fn paint_icon_block(ui: &mut egui::Ui, icon: VectorIcon, color: Color32, height: f32) {
+    let p = Palette::of(ui);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+    ui.painter().rect_filled(rect, 10.0, p.bg_subtle);
+    paint_vector_icon(
+        ui.painter(),
+        rect.center(),
+        (height * 0.36).min(56.0),
+        icon,
+        color,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(name: &str, dir: bool) -> FileEntry {
+        let path = PathBuf::from("/x").join(name);
+        FileEntry {
+            name: name.into(),
+            extension: path
+                .extension()
+                .map(|e| e.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            category: FileCategory::from_path(&path, dir),
+            path,
+            is_dir: dir,
+            is_hidden: false,
+            is_readonly: false,
+            size: 1,
+            modified: None,
+            modified_str: String::new(),
+        }
+    }
+
+    #[test]
+    fn pictures_are_shrunk_for_the_preview_and_bad_files_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let big = tmp.path().join("big.png");
+        image::RgbaImage::from_pixel(1280, 320, image::Rgba([10, 20, 30, 255]))
+            .save(&big)
+            .unwrap();
+        let shown = decode_thumbnail(&big).unwrap();
+        assert_eq!(shown.size, [THUMB_SIDE as usize, 160]);
+        assert_eq!(shown.pixels[0], Color32::from_rgb(10, 20, 30));
+        let small = tmp.path().join("small.png");
+        image::RgbaImage::new(40, 30).save(&small).unwrap();
+        assert_eq!(decode_thumbnail(&small).unwrap().size, [40, 30]);
+        let broken = tmp.path().join("broken.jpg");
+        std::fs::write(&broken, b"not a picture").unwrap();
+        assert!(decode_thumbnail(&broken).is_err());
+        let huge = tmp.path().join("huge.png");
+        std::fs::File::create(&huge)
+            .unwrap()
+            .set_len(THUMB_MAX_BYTES + 1)
+            .unwrap();
+        assert!(decode_thumbnail(&huge).unwrap_err().contains("bytes"));
+    }
+
+    #[test]
+    fn the_function_key_bar_is_only_for_commander() {
+        use PaneOrientation::*;
+        assert!(!fkey_bar_shown(true, SinglePane));
+        for panes in [HorizontalDual, VerticalDual, TriplePane] {
+            assert!(fkey_bar_shown(true, panes));
+            assert!(!fkey_bar_shown(false, panes));
+        }
+    }
+
+    #[test]
+    fn rows_get_the_icon_and_colour_of_their_kind() {
+        assert_eq!(
+            file_icon(&entry("docs", true)),
+            (VectorIcon::Folder, FileKind::Folder)
+        );
+        assert_eq!(
+            file_icon(&entry("a.pdf", false)),
+            (VectorIcon::FileText, FileKind::Pdf)
+        );
+        assert_eq!(
+            file_icon(&entry("b.xlsx", false)),
+            (VectorIcon::Sheet, FileKind::Sheet)
+        );
+        assert_eq!(file_icon(&entry("c.png", false)).0, VectorIcon::Image);
+        assert_eq!(
+            file_icon(&entry("d.zip", false)),
+            (VectorIcon::Archive, FileKind::Archive)
+        );
+        assert_eq!(
+            file_icon(&entry("e.rs", false)),
+            (VectorIcon::FileCode, FileKind::Code)
+        );
+        assert_eq!(
+            file_icon(&entry("f.docx", false)),
+            (VectorIcon::FileText, FileKind::Document)
+        );
+        let mut up = entry("..", true);
+        up.category = FileCategory::ParentDir;
+        assert_eq!(file_icon(&up).0, VectorIcon::UpDir);
+    }
+
+    #[test]
+    fn names_split_off_their_extension_for_dimming() {
+        assert_eq!(
+            split_name("report.final.pdf", false),
+            ("report.final", ".pdf")
+        );
+        assert_eq!(split_name("archive.d", true), ("archive.d", ""));
+        assert_eq!(split_name(".bashrc", false), (".bashrc", ""));
+        assert_eq!(split_name("README", false), ("README", ""));
+        assert_eq!(split_name("trailing.", false), ("trailing.", ""));
+    }
+
+    #[test]
+    fn breadcrumbs_run_from_the_root_and_keep_the_last_folders() {
+        let path = Path::new("/home/jihoon/Downloads");
+        let (all, cut) = breadcrumb_segments(path, 10);
+        assert!(!cut);
+        let names: Vec<_> = all.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(names, ["/", "home", "jihoon", "Downloads"]);
+        assert_eq!(all[2].1, PathBuf::from("/home/jihoon"));
+        let (last, cut) = breadcrumb_segments(path, 2);
+        assert!(cut);
+        assert_eq!(
+            last.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(),
+            ["jihoon", "Downloads"]
+        );
+        assert_eq!(breadcrumb_segments(path, 0).0.len(), 1);
+    }
+
+    #[test]
+    fn narrow_rows_drop_kind_then_date_then_size() {
+        let all = Columns {
+            kind: true,
+            size: true,
+            date: true,
+        };
+        let row = |w: f32| Rect::from_min_size(Pos2::ZERO, Vec2::new(w, 30.0));
+        let wide = all.layout(row(900.0));
+        assert!(wide.kind.is_some() && wide.size.is_some() && wide.date.is_some());
+        assert!(wide.name.right() < wide.kind.unwrap().left());
+        assert!(wide.kind.unwrap().right() < wide.size.unwrap().left());
+        assert!(wide.size.unwrap().right() < wide.date.unwrap().left());
+        assert!((wide.date.unwrap().right() - 890.0).abs() < 0.01);
+        let no_kind = all.layout(row(420.0));
+        assert!(no_kind.kind.is_none() && no_kind.date.is_some() && no_kind.size.is_some());
+        let only_size = all.layout(row(280.0));
+        assert!(only_size.kind.is_none() && only_size.date.is_none() && only_size.size.is_some());
+        let name_only = all.layout(row(160.0));
+        assert_eq!(
+            (name_only.kind, name_only.size, name_only.date),
+            (None, None, None)
+        );
+        for w in [160.0, 280.0, 420.0, 900.0] {
+            assert!(
+                all.layout(row(w)).name.width() >= Columns::NAME_MIN.min(w - 20.0),
+                "{w}"
+            );
+        }
+        let hidden = Columns {
+            kind: false,
+            size: false,
+            date: true,
+        }
+        .layout(row(900.0));
+        assert!(hidden.kind.is_none() && hidden.size.is_none() && hidden.date.is_some());
+    }
+}

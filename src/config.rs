@@ -90,8 +90,12 @@ fn default_true() -> bool {
 #[serde(default)]
 pub struct LayoutConfig {
     pub pane_orientation: PaneOrientation,
-    pub ai_sidebar_position: DockPosition,
+    /// Width of the AI panel, which opens only when an AI task is used.
     pub ai_sidebar_width: f32,
+    /// The navigation sidebar (quick access, drives, bookmarks, AI tasks).
+    pub show_nav_sidebar: bool,
+    /// The docked preview pane of the selected file.
+    pub show_preview_pane: bool,
     pub tty_position: DockPosition,
     pub tty_height: f32,
     pub show_toolbar: bool,
@@ -115,14 +119,17 @@ pub struct LayoutConfig {
 impl Default for LayoutConfig {
     fn default() -> Self {
         Self {
-            pane_orientation: PaneOrientation::HorizontalDual,
-            ai_sidebar_position: DockPosition::Right,
-            ai_sidebar_width: 350.0,
-            tty_position: DockPosition::Bottom,
+            // A new install opens as a plain file explorer; Commander panes, the
+            // terminal and the AI panel are one click away.
+            pane_orientation: PaneOrientation::SinglePane,
+            ai_sidebar_width: 360.0,
+            show_nav_sidebar: true,
+            show_preview_pane: true,
+            tty_position: DockPosition::Hidden,
             tty_height: 200.0,
             show_toolbar: true,
-            show_drive_bar: true,
-            show_breadcrumbs: false,
+            show_drive_bar: false,
+            show_breadcrumbs: true,
             show_function_key_bar: false,
             show_status_bar: true,
             show_hidden_files: false,
@@ -3049,6 +3056,31 @@ fn sync_dir(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A new install opens as a plain file explorer.
+    #[test]
+    fn a_new_layout_is_the_explorer() {
+        let layout = LayoutConfig::default();
+        assert_eq!(layout.pane_orientation, PaneOrientation::SinglePane);
+        assert_eq!(layout.tty_position, DockPosition::Hidden);
+        assert!(layout.show_nav_sidebar && layout.show_preview_pane);
+        assert!(layout.show_breadcrumbs && !layout.show_drive_bar);
+        assert!(!layout.show_function_key_bar);
+    }
+
+    /// A layout saved before the explorer still loads: the removed AI sidebar
+    /// position is ignored and the new panels are on.
+    #[test]
+    fn an_old_layout_still_loads() {
+        let old = r#"{"pane_orientation":"HorizontalDual","ai_sidebar_position":"Left","ai_sidebar_width":420.0,"tty_position":"Bottom"}"#;
+        let layout: LayoutConfig = serde_json::from_str(old).unwrap();
+        assert_eq!(layout.pane_orientation, PaneOrientation::HorizontalDual);
+        assert_eq!(layout.tty_position, DockPosition::Bottom);
+        assert_eq!(layout.ai_sidebar_width, 420.0);
+        assert!(layout.show_nav_sidebar && layout.show_preview_pane);
+        let saved = serde_json::to_string(&layout).unwrap();
+        assert!(!saved.contains("ai_sidebar_position"), "{saved}");
+    }
 
     #[test]
     fn in_place_write_rolls_back_a_failed_write() {

@@ -7,6 +7,7 @@ pub mod ai_settings;
 pub mod app;
 pub mod classify;
 pub mod config;
+pub mod explorer_ui;
 pub mod fonts;
 pub mod fs_engine;
 pub mod i18n;
