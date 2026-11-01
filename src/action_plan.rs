@@ -2782,6 +2782,56 @@ mod tests {
         assert!(script_runs::read_log(&journal).unwrap().undone);
     }
 
+    /// A step that waits holds every path it names: what came before it on its
+    /// other path waits too, so a later undo finds the copy where it was made.
+    #[test]
+    fn an_undo_waits_along_a_chain_of_moves() {
+        let f = folder();
+        let before = tree(&f.root);
+        let c = check(
+            &plan(
+                r#"{"op":"copy","from":"a.txt","to":"p.txt"},{"op":"move","from":"p.txt","to":"q.txt"},{"op":"move","from":"q.txt","to":"r.txt"}"#,
+            ),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        let out = run(&f, &c);
+        assert!(out.error.is_none(), "{:?}", out.error);
+        let q = f.root.join("q.txt");
+        fs::write(&q, "theirs").unwrap();
+        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        assert!(!u.complete && u.restored == 0, "{u:?}");
+        fs::remove_file(&q).unwrap();
+        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        assert!(u.complete, "{u:?}");
+        assert_eq!(tree(&f.root), before);
+    }
+
+    /// A folder moved away waits while a later step inside it could not be undone,
+    /// so that step can still be undone once its name is free again.
+    #[test]
+    fn an_undo_waits_with_a_folder_a_later_step_reached_into() {
+        let f = folder();
+        let before = tree(&f.root);
+        let c = check(
+            &plan(
+                r#"{"op":"move","from":"docs","to":"d2"},{"op":"move","from":"a.txt","to":"d2/a.txt"}"#,
+            ),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        let out = run(&f, &c);
+        assert!(out.error.is_none(), "{:?}", out.error);
+        fs::write(f.root.join("a.txt"), "theirs").unwrap();
+        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        assert!(!u.complete && u.restored == 0, "{u:?}");
+        assert_eq!(read(f.root.join("d2/a.txt")), "a");
+        fs::remove_file(f.root.join("a.txt")).unwrap();
+        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        assert!(u.complete, "{u:?}");
+        assert_eq!(tree(&f.root), before);
+    }
+
     /// A copy moved on twice, and a folder copied and moved, undo whole.
     #[test]
     fn a_copy_moved_along_a_chain_is_undone() {
@@ -2871,6 +2921,13 @@ mod tests {
         fs::create_dir(f.root.join("c.txt")).unwrap();
         let u = script_runs::undo(&out.run_dir, true).unwrap();
         assert!(!u.complete && u.skipped.len() == 2, "{u:?}");
+        // A folder is not called a changed copy: it is not the copy at all.
+        assert!(
+            u.skipped
+                .iter()
+                .any(|s| s.contains("c.txt'은(는) 되돌리지 못했습니다")),
+            "{u:?}"
+        );
         assert_eq!(read(f.root.join("b.txt")), "ab");
         assert!(f.root.join("c.txt").is_dir());
     }

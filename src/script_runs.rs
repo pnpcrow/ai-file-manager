@@ -1182,6 +1182,31 @@ mod tests {
         assert_eq!(read(f.root.join("docs/x")), "a");
     }
 
+    #[test]
+    fn a_copied_file_outside_the_folder_is_left_whatever_the_log_says() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("work");
+        let run_dir = tmp.path().join("runs/r1");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+        let outside = tmp.path().join("x.txt");
+        fs::write(&outside, "x").unwrap();
+        let mut log = RunLog {
+            root,
+            entries: vec![Entry::Copied {
+                path: outside.clone(),
+                len: 1,
+                sha256: file_sha256(&outside).unwrap(),
+            }],
+            notes: Vec::new(),
+            undone: false,
+            done: Vec::new(),
+        };
+        let u = undo_in(&run_dir, &mut log, true);
+        assert_eq!((u.restored, u.complete), (0, false), "{u:?}");
+        assert_eq!(read(outside), "x");
+    }
+
     #[cfg(unix)]
     #[test]
     fn undo_leaves_alone_what_is_in_the_way() {
