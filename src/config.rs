@@ -2611,15 +2611,15 @@ impl AppConfig {
             return false;
         };
         let parked = self.ai.key(LEGACY_CONNECTION_ID);
-        let Some(c) = self.ai.connection(&id) else {
+        if self.ai.connection(&id).is_none() {
             self.ai.parked_key_adopted_by = None;
             return true;
-        };
+        }
         if parked.is_empty() || self.ai.key(&id) != parked {
             self.ai.parked_key_adopted_by = None;
             return true;
         }
-        if !c.has_api_key || *self.ai.key_status(&id) != KeyStatus::Stored {
+        if *self.ai.key_status(&id) != KeyStatus::Stored {
             // Not stored yet (the key store failed): keep the parked entry.
             return false;
         }
