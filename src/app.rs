@@ -227,8 +227,12 @@ impl AiCommanderApp {
     /// [`Self::change_font`] without saving; whether the setting changed. A file that
     /// cannot be used changes nothing: the font stays as it was and the settings
     /// window says why.
+    ///
+    /// A relative path is made absolute first (against the current folder), so the
+    /// saved setting still finds the file when the app starts from another folder.
     fn switch_font(&mut self, ctx: &egui::Context, font: Option<PathBuf>) -> bool {
         let i18n = I18n::new(self.config.language);
+        let font = font.map(|p| std::path::absolute(&p).unwrap_or(p));
         if let Some(path) = &font {
             if let Err(e) = crate::fonts::load_font_file(path) {
                 let failed = i18n.font_failed();
@@ -4978,6 +4982,19 @@ mod font_setting_tests {
         assert!(!app.theme_editor.status_message.starts_with("⚠"));
         assert!(app.switch_font(&ctx, None));
         assert_eq!(app.config.ui_font, None);
+    }
+
+    /// A relative font path is saved as an absolute one.
+    #[test]
+    fn a_relative_font_path_is_saved_absolute() {
+        let (_tmp, mut app) = app();
+        let ctx = egui::Context::default();
+        let relative = std::path::Path::new("assets/fonts/Pretendard-Regular.otf");
+        assert!(relative.is_file(), "tests run in the crate folder");
+        assert!(app.switch_font(&ctx, Some(relative.to_path_buf())));
+        let saved = app.config.ui_font.clone().unwrap();
+        assert!(saved.is_absolute(), "{}", saved.display());
+        assert_eq!(saved, std::env::current_dir().unwrap().join(relative));
     }
 
     #[test]
