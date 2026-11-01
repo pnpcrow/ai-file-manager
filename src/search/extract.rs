@@ -8,7 +8,7 @@
 
 use std::cell::Cell;
 use std::fs;
-use std::io::{BufRead, Read};
+use std::io::Read;
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -21,12 +21,12 @@ pub const MAX_TEXT_BYTES: u64 = 10 * 1024 * 1024;
 pub const MAX_DOC_BYTES: u64 = 50 * 1024 * 1024;
 /// Most bytes read out of a docx's `word/document.xml` (guards against zip bombs).
 pub const MAX_DOCX_XML_BYTES: u64 = 64 * 1024 * 1024;
-/// Most bytes the compressed (FlateDecode) streams of one PDF may unpack to, all
-/// together. The PDF reader unpacks them with no limit, and running out of memory
-/// ends the app rather than the reading thread, so this is counted first.
+/// Most bytes the packed streams of one PDF may unpack to, all together, counting
+/// every filter layer (FlateDecode, LZWDecode, ASCII85Decode). The PDF reader unpacks
+/// them with no limit, and running out of memory ends the app rather than the
+/// reading thread, so this is counted first. Encrypted PDFs, whose streams cannot be
+/// counted before they are decrypted, are not read.
 pub const MAX_PDF_UNPACKED_BYTES: u64 = 128 * 1024 * 1024;
-/// Compressed streams inside compressed streams followed, at most.
-const MAX_PDF_NESTING: u32 = 4;
 /// Longest a single PDF may take.
 pub const PDF_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -38,7 +38,7 @@ pub enum Kind {
 }
 
 /// Bumped when extraction changes, so files are read again.
-pub const EXTRACTOR_VERSION: u32 = 1;
+pub const EXTRACTOR_VERSION: u32 = 2;
 
 /// The kind of file search reads the text of, by extension.
 pub fn kind_of(path: &Path) -> Option<Kind> {
@@ -79,21 +79,33 @@ impl std::fmt::Display for ExtractError {
 /// not read.
 pub fn extract(path: &Path) -> Option<Result<String, ExtractError>> {
     let kind = kind_of(path)?;
-    Some(extract_kind(path, kind))
+    Some(
+        fs::File::open(path)
+            .map_err(|e| ExtractError::Io(e.to_string()))
+            .and_then(|f| extract_kind(f, kind)),
+    )
 }
 
-fn extract_kind(path: &Path, kind: Kind) -> Result<String, ExtractError> {
+/// The text of `file`, an open file named `path` (which gives its kind); for a caller
+/// that checked the file it opened.
+pub fn extract_file(file: fs::File, path: &Path) -> Option<Result<String, ExtractError>> {
+    let kind = kind_of(path)?;
+    Some(extract_kind(file, kind))
+}
+
+fn extract_kind(file: fs::File, kind: Kind) -> Result<String, ExtractError> {
     let limit = match kind {
         Kind::Text => MAX_TEXT_BYTES,
         Kind::Pdf | Kind::Docx => MAX_DOC_BYTES,
     };
-    let len = fs::metadata(path)
+    let len = file
+        .metadata()
         .map_err(|e| ExtractError::Io(e.to_string()))?
         .len();
     if len > limit {
         return Err(ExtractError::TooLarge(len));
     }
-    let bytes = read_at_most(path, limit)?;
+    let bytes = read_at_most(file, limit)?;
     let text = match kind {
         Kind::Text => decode_text(&bytes),
         Kind::Pdf => pdf_text(bytes, PDF_TIMEOUT)?,
@@ -102,8 +114,7 @@ fn extract_kind(path: &Path, kind: Kind) -> Result<String, ExtractError> {
     Ok(cap_chars(text, MAX_CHARS))
 }
 
-fn read_at_most(path: &Path, limit: u64) -> Result<Vec<u8>, ExtractError> {
-    let f = fs::File::open(path).map_err(|e| ExtractError::Io(e.to_string()))?;
+fn read_at_most(f: fs::File, limit: u64) -> Result<Vec<u8>, ExtractError> {
     let mut bytes = Vec::new();
     f.take(limit + 1)
         .read_to_end(&mut bytes)
@@ -140,7 +151,7 @@ pub fn cap_chars(mut text: String, max: usize) -> String {
     text
 }
 
-/// Counts the bytes it passes on, into a total shared by every level.
+/// Counts the bytes it passes on, into a total shared by every layer.
 struct Counted<'a, R> {
     inner: R,
     total: &'a Cell<u64>,
@@ -154,78 +165,733 @@ impl<R: Read> Read for Counted<'_, R> {
     }
 }
 
-/// Whether `b` starts like a zlib stream (RFC 1950: deflate, header check).
-fn zlib_header(b: &[u8]) -> bool {
-    b.len() >= 2 && b[0] & 0x0F == 8 && (u16::from(b[0]) << 8 | u16::from(b[1])) % 31 == 0
+/// A filter the PDF reader (lopdf 0.42, through pdf-extract) unpacks. It stops at the
+/// first filter of a stream's `/Filter` list that is not one of these, so those
+/// cannot make the stream bigger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PdfFilter {
+    Flate,
+    Lzw,
+    Ascii85,
 }
 
-/// Reads `r` to its end, following zlib streams inside it, until `total` passes `cap`.
-fn drain(r: &mut dyn BufRead, total: &Cell<u64>, cap: u64, depth: u32) {
-    while total.get() <= cap {
-        let buf = match r.fill_buf() {
-            Ok(b) if !b.is_empty() => b,
-            _ => return,
-        };
-        if depth < MAX_PDF_NESTING && zlib_header(buf) {
-            let inner = flate2::bufread::ZlibDecoder::new(&mut *r);
-            let mut inner = std::io::BufReader::new(Counted { inner, total });
-            let before = total.get();
-            drain(&mut inner, total, cap, depth + 1);
-            if total.get() == before {
-                // Not zlib after all: count it as plain bytes.
-                let n = r.fill_buf().map_or(0, |b| b.len().min(2));
-                r.consume(n);
-            }
-            continue;
+/// The filters of a stream, as the reader applies them: the decodable start of the
+/// list, plus the LZW `/EarlyChange` setting.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PdfChain {
+    filters: Vec<PdfFilter>,
+    early_change: bool,
+}
+
+/// Why a PDF's unpacked size cannot be counted; such a PDF is not read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Uncountable {
+    Encrypted,
+    TooComplex,
+}
+
+/// Most filters in one stream's chain counted.
+const MAX_PDF_FILTERS: usize = 8;
+/// Deepest nesting of arrays and dictionaries parsed.
+const MAX_PDF_DEPTH: u32 = 32;
+/// Parsing work allowed, in bytes stepped over per byte of the file.
+const PDF_PARSE_WORK_PER_BYTE: u64 = 64;
+
+/// A PDF value, only as far as the counting needs it.
+#[derive(Debug)]
+enum PdfValue {
+    Name(Vec<u8>),
+    Array(Vec<PdfValue>),
+    Dict(Vec<(Vec<u8>, PdfValue)>),
+    Int(i64),
+    Other,
+}
+
+impl PdfValue {
+    /// The value of `key`; the last one when the key is repeated, as the reader keeps.
+    fn get(&self, key: &[u8]) -> Option<&PdfValue> {
+        match self {
+            PdfValue::Dict(d) => d.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
         }
-        let n = buf.len();
-        r.consume(n);
     }
 }
 
-/// Bytes the zlib (FlateDecode) streams of a PDF unpack to, counted as they are
-/// unpacked and not kept; counting stops once past `cap`.
-fn pdf_unpacked_size(bytes: &[u8], cap: u64) -> u64 {
-    let total = Cell::new(0u64);
-    let mut at = 0;
-    while let Some(i) = bytes[at..].windows(6).position(|w| w == b"stream") {
-        let mut start = at + i + 6;
-        at = start;
-        if bytes[..start - 6].ends_with(b"end") {
+/// PDF syntax read the way lopdf 0.42 reads it, with a budget of steps.
+struct PdfParser<'a> {
+    b: &'a [u8],
+    i: usize,
+    work: &'a Cell<u64>,
+    budget: u64,
+    encrypted: bool,
+}
+
+/// The parse failed (not PDF syntax here) or ran out of budget or depth.
+#[derive(Debug, PartialEq, Eq)]
+enum ParseStop {
+    NotSyntax,
+    Limit,
+}
+
+fn pdf_white(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\r' | b'\n' | 0x0C | 0)
+}
+
+fn pdf_delimiter(c: u8) -> bool {
+    matches!(
+        c,
+        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+    )
+}
+
+impl PdfParser<'_> {
+    fn step(&mut self) -> Result<(), ParseStop> {
+        self.work.set(self.work.get() + 1);
+        if self.work.get() > self.budget {
+            return Err(ParseStop::Limit);
+        }
+        self.i += 1;
+        Ok(())
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.b.get(self.i).copied()
+    }
+
+    /// White space and comments; a comment must end with an end of line.
+    fn space(&mut self) -> Result<(), ParseStop> {
+        while let Some(c) = self.peek() {
+            if pdf_white(c) {
+                self.step()?;
+            } else if c == b'%' {
+                loop {
+                    match self.peek() {
+                        None => return Err(ParseStop::NotSyntax),
+                        Some(b'\r' | b'\n') => break,
+                        Some(_) => self.step()?,
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn name(&mut self) -> Result<Vec<u8>, ParseStop> {
+        self.step()?; // the '/'
+        let mut name = Vec::new();
+        while let Some(c) = self.peek() {
+            if pdf_white(c) || pdf_delimiter(c) {
+                break;
+            }
+            self.step()?;
+            let hex = |c: u8| (c as char).to_digit(16);
+            if c == b'#' {
+                let hi = self.peek().and_then(hex);
+                let lo = self.b.get(self.i + 1).copied().and_then(hex);
+                if let (Some(hi), Some(lo)) = (hi, lo) {
+                    self.step()?;
+                    self.step()?;
+                    name.push((hi * 16 + lo) as u8);
+                    continue;
+                }
+            }
+            name.push(c);
+        }
+        Ok(name)
+    }
+
+    fn literal_string(&mut self) -> Result<(), ParseStop> {
+        self.step()?; // the '('
+        let mut open = 1u32;
+        loop {
+            match self.peek() {
+                None => return Err(ParseStop::NotSyntax),
+                Some(b'\\') => {
+                    self.step()?;
+                    if self.peek().is_some() {
+                        self.step()?;
+                    }
+                }
+                Some(b'(') => {
+                    open += 1;
+                    self.step()?;
+                }
+                Some(b')') => {
+                    self.step()?;
+                    open -= 1;
+                    if open == 0 {
+                        return Ok(());
+                    }
+                }
+                Some(_) => self.step()?,
+            }
+        }
+    }
+
+    fn hex_string(&mut self) -> Result<(), ParseStop> {
+        self.step()?; // the '<'
+        loop {
+            match self.peek() {
+                Some(b'>') => return self.step(),
+                Some(c) if c.is_ascii_hexdigit() || pdf_white(c) => self.step()?,
+                _ => return Err(ParseStop::NotSyntax),
+            }
+        }
+    }
+
+    /// A number, or an indirect reference `n g R` (given as [`PdfValue::Other`]).
+    fn number(&mut self) -> Result<PdfValue, ParseStop> {
+        let start = self.i;
+        while matches!(self.peek(), Some(b'0'..=b'9' | b'+' | b'-' | b'.')) {
+            self.step()?;
+        }
+        let text = &self.b[start..self.i];
+        if text.is_empty() {
+            return Err(ParseStop::NotSyntax);
+        }
+        let int = std::str::from_utf8(text).ok().and_then(|t| t.parse().ok());
+        // `n g R`: look ahead without moving on when it is not one.
+        if let Some(n) = int {
+            let back = self.i;
+            if self.space().is_ok() && matches!(self.peek(), Some(b'0'..=b'9')) {
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.step()?;
+                }
+                if self.space().is_ok() && self.peek() == Some(b'R') {
+                    let after = self.b.get(self.i + 1).copied();
+                    if after.map_or(true, |c| pdf_white(c) || pdf_delimiter(c)) {
+                        self.step()?;
+                        return Ok(PdfValue::Other);
+                    }
+                }
+            }
+            self.i = back;
+            return Ok(PdfValue::Int(n));
+        }
+        Ok(PdfValue::Other)
+    }
+
+    fn value(&mut self, depth: u32) -> Result<PdfValue, ParseStop> {
+        if depth > MAX_PDF_DEPTH {
+            return Err(ParseStop::Limit);
+        }
+        match self.peek() {
+            Some(b'/') => Ok(PdfValue::Name(self.name()?)),
+            Some(b'<') if self.b.get(self.i + 1) == Some(&b'<') => self.dict(depth + 1),
+            Some(b'<') => self.hex_string().map(|()| PdfValue::Other),
+            Some(b'(') => self.literal_string().map(|()| PdfValue::Other),
+            Some(b'[') => {
+                self.step()?;
+                let mut items = Vec::new();
+                loop {
+                    self.space()?;
+                    if self.peek() == Some(b']') {
+                        self.step()?;
+                        return Ok(PdfValue::Array(items));
+                    }
+                    items.push(self.value(depth + 1)?);
+                }
+            }
+            Some(b'0'..=b'9' | b'+' | b'-' | b'.') => self.number(),
+            Some(c) if c.is_ascii_alphabetic() => {
+                // true, false, null, and other keywords.
+                while matches!(self.peek(), Some(c) if c.is_ascii_alphabetic()) {
+                    self.step()?;
+                }
+                Ok(PdfValue::Other)
+            }
+            _ => Err(ParseStop::NotSyntax),
+        }
+    }
+
+    /// A dictionary starting at `<<`.
+    fn dict(&mut self, depth: u32) -> Result<PdfValue, ParseStop> {
+        if depth > MAX_PDF_DEPTH {
+            return Err(ParseStop::Limit);
+        }
+        self.step()?;
+        self.step()?;
+        let mut entries = Vec::new();
+        loop {
+            self.space()?;
+            match self.peek() {
+                Some(b'>') if self.b.get(self.i + 1) == Some(&b'>') => {
+                    self.step()?;
+                    self.step()?;
+                    return Ok(PdfValue::Dict(entries));
+                }
+                Some(b'/') => {
+                    let key = self.name()?;
+                    self.space()?;
+                    let value = self.value(depth)?;
+                    if key == b"Encrypt" {
+                        self.encrypted = true;
+                    }
+                    entries.push((key, value));
+                }
+                _ => return Err(ParseStop::NotSyntax),
+            }
+        }
+    }
+}
+
+/// The chain a stream dictionary asks for, as `Stream::filters` and
+/// `decompressed_content` in lopdf 0.42 read it, with `/EarlyChange` from the
+/// `/DecodeParms` dictionary. `None` when `/Filter` is neither a name nor an array of
+/// names (a reference, say): the reader would not unpack it, but it is not counted
+/// on that, and the PDF is not read.
+fn pdf_chain(dict: &PdfValue) -> Option<PdfChain> {
+    let names: Vec<&[u8]> = match dict.get(b"Filter") {
+        None => Vec::new(),
+        Some(PdfValue::Name(n)) => vec![n],
+        Some(PdfValue::Array(items)) => items
+            .iter()
+            .map(|v| match v {
+                PdfValue::Name(n) => Some(n.as_slice()),
+                _ => None,
+            })
+            .collect::<Option<_>>()?,
+        Some(_) => return None,
+    };
+    let filters = names
+        .iter()
+        .map_while(|n| match *n {
+            b"FlateDecode" => Some(PdfFilter::Flate),
+            b"LZWDecode" => Some(PdfFilter::Lzw),
+            b"ASCII85Decode" => Some(PdfFilter::Ascii85),
+            _ => None,
+        })
+        .collect();
+    let early_change = match dict.get(b"DecodeParms").and_then(|p| p.get(b"EarlyChange")) {
+        Some(PdfValue::Int(n)) => *n != 0,
+        _ => true,
+    };
+    Some(PdfChain {
+        filters,
+        early_change,
+    })
+}
+
+/// Every stream of a PDF: where its data starts and the chains its dictionary may
+/// ask for. Each `<<` in the file is tried as the start of a stream dictionary, so a
+/// dictionary hidden in a string or a comment of another is found too, and a stream
+/// with more than one reading counts each reading.
+fn pdf_streams(bytes: &[u8]) -> Result<Vec<(usize, Vec<PdfChain>)>, Uncountable> {
+    let work = Cell::new(0u64);
+    let budget = (bytes.len() as u64 + 1) * PDF_PARSE_WORK_PER_BYTE;
+    let mut streams: std::collections::BTreeMap<usize, Vec<PdfChain>> = Default::default();
+    let mut encrypted = false;
+    for at in memchr_all(bytes, b"<<") {
+        let mut p = PdfParser {
+            b: bytes,
+            i: at,
+            work: &work,
+            budget,
+            encrypted: false,
+        };
+        let dict = match p.dict(1) {
+            Ok(d) => d,
+            Err(ParseStop::NotSyntax) => continue,
+            Err(ParseStop::Limit) => return Err(Uncountable::TooComplex),
+        };
+        encrypted |= p.encrypted;
+        // lopdf: dictionary, space, `stream`, spaces or tabs, end of line.
+        if p.space().is_err() || !bytes[p.i..].starts_with(b"stream") {
             continue;
         }
-        // The data starts after the end of line that follows the keyword.
-        if bytes.get(start) == Some(&b'\r') {
+        let mut start = p.i + 6;
+        while matches!(bytes.get(start), Some(b' ' | b'\t')) {
             start += 1;
         }
-        if bytes.get(start) == Some(&b'\n') {
+        if bytes[start..].starts_with(b"\r\n") {
+            start += 2;
+        } else if matches!(bytes.get(start), Some(b'\n' | b'\r')) {
             start += 1;
-        }
-        if start == at || !zlib_header(&bytes[start..]) {
+        } else {
             continue;
         }
-        let mut src = &bytes[start..];
-        let decoder = flate2::bufread::ZlibDecoder::new(&mut src);
-        let mut level = std::io::BufReader::new(Counted {
-            inner: decoder,
-            total: &total,
-        });
-        drain(&mut level, &total, cap, 1);
-        drop(level);
-        if total.get() > cap {
+        let chain = pdf_chain(&dict).ok_or(Uncountable::TooComplex)?;
+        if chain.filters.len() > MAX_PDF_FILTERS {
+            return Err(Uncountable::TooComplex);
+        }
+        let chains = streams.entry(start).or_default();
+        if !chains.contains(&chain) {
+            chains.push(chain);
+        }
+    }
+    if encrypted {
+        return Err(Uncountable::Encrypted);
+    }
+    Ok(streams.into_iter().collect())
+}
+
+/// Every place `needle` starts in `hay`.
+fn memchr_all<'a>(hay: &'a [u8], needle: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
+    hay.windows(needle.len())
+        .enumerate()
+        .filter(move |(_, w)| *w == needle)
+        .map(|(i, _)| i)
+}
+
+/// A reader of the output of `filters` applied to `data` in order, each layer's output
+/// counted into `total`.
+fn pdf_layers<'a>(
+    data: &'a [u8],
+    filters: &'a [PdfFilter],
+    early_change: bool,
+    total: &'a Cell<u64>,
+) -> Box<dyn Read + 'a> {
+    let Some((last, upstream)) = filters.split_last() else {
+        return Box::new(data);
+    };
+    let input = pdf_layers(data, upstream, early_change, total);
+    let layer: Box<dyn Read + 'a> = match last {
+        PdfFilter::Flate => Box::new(FlateLayer {
+            state: FlateState::Zlib(flate2::read::ZlibDecoder::new(input), false),
+            reopen: Box::new(move || pdf_layers(data, upstream, early_change, total)),
+        }),
+        PdfFilter::Lzw => Box::new(LzwLayer::new(input, early_change)),
+        PdfFilter::Ascii85 => Box::new(Ascii85Layer::new(input)),
+    };
+    Box::new(Counted {
+        inner: layer,
+        total,
+    })
+}
+
+enum FlateState<'a> {
+    /// Unpacking as zlib; whether any byte came out yet.
+    Zlib(flate2::read::ZlibDecoder<Box<dyn Read + 'a>>, bool),
+    Raw(flate2::read::DeflateDecoder<Box<dyn Read + 'a>>),
+    Done,
+}
+
+/// FlateDecode as lopdf 0.42 `decompress_zlib` does it: zlib, and when that fails
+/// before any output, raw deflate from the third byte. Output before an error is kept.
+struct FlateLayer<'a> {
+    state: FlateState<'a>,
+    reopen: Box<dyn Fn() -> Box<dyn Read + 'a> + 'a>,
+}
+
+impl Read for FlateLayer<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let r = match &mut self.state {
+                FlateState::Zlib(z, produced) => match z.read(buf) {
+                    Ok(n) => {
+                        *produced |= n > 0;
+                        Ok(n)
+                    }
+                    Err(_) if !*produced => {
+                        let mut input = (self.reopen)();
+                        let mut head = [0u8; 2];
+                        if input.read_exact(&mut head).is_err() {
+                            self.state = FlateState::Done;
+                            return Ok(0);
+                        }
+                        self.state = FlateState::Raw(flate2::read::DeflateDecoder::new(input));
+                        continue;
+                    }
+                    Err(e) => Err(e),
+                },
+                FlateState::Raw(d) => d.read(buf),
+                FlateState::Done => Ok(0),
+            };
+            return match r {
+                Ok(n) => Ok(n),
+                Err(_) => {
+                    self.state = FlateState::Done;
+                    Ok(0)
+                }
+            };
+        }
+    }
+}
+
+/// LZWDecode as lopdf 0.42 runs it through weezl 0.1 (MSB first, 8-bit symbols,
+/// `/EarlyChange` 1 by default): codes widen from 9 to 12 bits one code early when
+/// `early_change`, the table holds 4096 entries, and output before a bad code is kept.
+struct LzwLayer<'a> {
+    input: Box<dyn Read + 'a>,
+    early_change: bool,
+    bits: u32,
+    nbits: u32,
+    size: u32,
+    next: u16,
+    prev: Option<u16>,
+    prefix: Vec<u16>,
+    last: Vec<u8>,
+    first: Vec<u8>,
+    word: Vec<u8>,
+    at: usize,
+    done: bool,
+}
+
+const LZW_CLEAR: u16 = 256;
+const LZW_END: u16 = 257;
+const LZW_ENTRIES: usize = 4096;
+
+impl<'a> LzwLayer<'a> {
+    fn new(input: Box<dyn Read + 'a>, early_change: bool) -> Self {
+        let mut l = LzwLayer {
+            input: Box::new(std::io::BufReader::new(input)),
+            early_change,
+            bits: 0,
+            nbits: 0,
+            size: 9,
+            next: 258,
+            prev: None,
+            prefix: vec![0; LZW_ENTRIES],
+            last: (0..LZW_ENTRIES).map(|c| c as u8).collect(),
+            first: (0..LZW_ENTRIES).map(|c| c as u8).collect(),
+            word: Vec::with_capacity(LZW_ENTRIES),
+            at: 0,
+            done: false,
+        };
+        l.reset();
+        l
+    }
+
+    fn reset(&mut self) {
+        self.size = 9;
+        self.next = 258;
+        self.prev = None;
+    }
+
+    fn code(&mut self) -> Option<u16> {
+        while self.nbits < self.size {
+            let mut b = [0u8; 1];
+            match self.input.read(&mut b) {
+                Ok(1) => {
+                    self.bits = (self.bits << 8) | u32::from(b[0]);
+                    self.nbits += 8;
+                }
+                _ => return None,
+            }
+        }
+        self.nbits -= self.size;
+        let code = (self.bits >> self.nbits) & ((1 << self.size) - 1);
+        self.bits &= (1 << self.nbits) - 1;
+        Some(code as u16)
+    }
+
+    /// The word of `code` into `self.word`.
+    fn spell(&mut self, mut code: u16) {
+        self.word.clear();
+        while code > LZW_END {
+            self.word.push(self.last[usize::from(code)]);
+            code = self.prefix[usize::from(code)];
+        }
+        self.word.push(code as u8);
+        self.word.reverse();
+    }
+
+    /// The next word into `self.word`; false at the end or on a bad code.
+    fn decode_one(&mut self) -> bool {
+        loop {
+            let Some(code) = self.code() else {
+                return false;
+            };
+            if code == LZW_CLEAR {
+                self.reset();
+                continue;
+            }
+            if code == LZW_END {
+                return false;
+            }
+            let Some(prev) = self.prev else {
+                if code >= self.next {
+                    return false;
+                }
+                self.spell(code);
+                self.prev = Some(code);
+                return true;
+            };
+            if code > self.next {
+                return false;
+            }
+            if code == self.next {
+                self.spell(prev);
+                let f = self.first[usize::from(prev)];
+                self.word.push(f);
+            } else {
+                self.spell(code);
+            }
+            if usize::from(self.next) < LZW_ENTRIES {
+                let n = usize::from(self.next);
+                self.prefix[n] = prev;
+                self.last[n] = self.word[0];
+                self.first[n] = self.first[usize::from(prev)];
+                let max_code = (1u32 << self.size) - 1;
+                if u32::from(self.next) >= max_code - u32::from(self.early_change) && self.size < 12
+                {
+                    self.size += 1;
+                }
+                self.next += 1;
+            }
+            self.prev = Some(code);
+            return true;
+        }
+    }
+}
+
+impl Read for LzwLayer<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.at == self.word.len() {
+            if self.done || !self.decode_one() {
+                self.done = true;
+                return Ok(0);
+            }
+            self.at = 0;
+        }
+        let n = buf.len().min(self.word.len() - self.at);
+        buf[..n].copy_from_slice(&self.word[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+/// ASCII85Decode as lopdf 0.42 `decode_ascii85` does it: white space skipped, `z`
+/// for four zero bytes between groups, a short last group padded, and the end at the
+/// first byte outside `!`..`u`. An error (a `z` inside a group, a group past 32 bits)
+/// ends the output there.
+struct Ascii85Layer<'a> {
+    input: std::io::BufReader<Box<dyn Read + 'a>>,
+    out: [u8; 4],
+    len: usize,
+    at: usize,
+    done: bool,
+}
+
+impl<'a> Ascii85Layer<'a> {
+    fn new(input: Box<dyn Read + 'a>) -> Self {
+        Ascii85Layer {
+            input: std::io::BufReader::new(input),
+            out: [0; 4],
+            len: 0,
+            at: 0,
+            done: false,
+        }
+    }
+
+    /// The next group into `self.out`; false at the end.
+    fn group(&mut self) -> bool {
+        let mut digits = [0u8; 5];
+        let mut count = 0;
+        loop {
+            let mut b = [0u8; 1];
+            let c = match self.input.read(&mut b) {
+                Ok(1) => b[0],
+                _ => break,
+            };
+            if c == b'z' {
+                if count != 0 {
+                    return false;
+                }
+                self.out = [0; 4];
+                self.len = 4;
+                return true;
+            }
+            if c.is_ascii_whitespace() {
+                continue;
+            }
+            if !(b'!'..=b'u').contains(&c) {
+                break;
+            }
+            digits[count] = c - b'!';
+            count += 1;
+            if count == 5 {
+                return self.emit(digits, 4);
+            }
+        }
+        if count == 0 {
+            return false;
+        }
+        for d in &mut digits[count..] {
+            *d = b'u' - b'!';
+        }
+        self.done = true;
+        self.emit(digits, count - 1)
+    }
+
+    fn emit(&mut self, digits: [u8; 5], len: usize) -> bool {
+        let mut v: u32 = 0;
+        for d in digits {
+            // lopdf checks the multiplication only; the addition wraps (release).
+            match v.checked_mul(85) {
+                Some(n) => v = n.wrapping_add(u32::from(d)),
+                None => return false,
+            }
+        }
+        self.out = v.to_be_bytes();
+        self.len = len;
+        true
+    }
+}
+
+impl Read for Ascii85Layer<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.at == self.len {
+            if self.done || !self.group() {
+                self.done = true;
+                self.len = 0;
+                self.at = 0;
+                return Ok(0);
+            }
+            self.at = 0;
+        }
+        let n = buf.len().min(self.len - self.at);
+        buf[..n].copy_from_slice(&self.out[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+/// Bytes the streams of a PDF unpack to, counted as they are unpacked and not kept,
+/// following each stream's filter chain the way the PDF reader does; every layer of
+/// a chain counts, as the reader holds each. Counting stops once past `cap`.
+fn pdf_unpacked_size(bytes: &[u8], cap: u64) -> Result<u64, Uncountable> {
+    let mut sum = 0u64;
+    let mut buf = vec![0u8; 64 * 1024];
+    for (start, chains) in pdf_streams(bytes)? {
+        let mut most = 0u64;
+        for chain in &chains {
+            let total = Cell::new(0u64);
+            let mut r = pdf_layers(&bytes[start..], &chain.filters, chain.early_change, &total);
+            while sum + total.get() <= cap {
+                match r.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            drop(r);
+            most = most.max(total.get());
+        }
+        sum += most;
+        if sum > cap {
             break;
         }
-        // Past the compressed data: it is not PDF syntax.
-        at = (bytes.len() - src.len()).max(start + 1);
     }
-    total.get()
+    Ok(sum)
 }
 
 /// PDF text on its own thread: a panic or a hang in the extractor gives an error.
 fn pdf_text(bytes: Vec<u8>, timeout: Duration) -> Result<String, ExtractError> {
-    let unpacked = pdf_unpacked_size(&bytes, MAX_PDF_UNPACKED_BYTES);
-    if unpacked > MAX_PDF_UNPACKED_BYTES {
-        return Err(ExtractError::UnpacksTooLarge(MAX_PDF_UNPACKED_BYTES));
+    match pdf_unpacked_size(&bytes, MAX_PDF_UNPACKED_BYTES) {
+        Ok(n) if n > MAX_PDF_UNPACKED_BYTES => {
+            return Err(ExtractError::UnpacksTooLarge(MAX_PDF_UNPACKED_BYTES));
+        }
+        Ok(_) => {}
+        Err(Uncountable::Encrypted) => {
+            return Err(ExtractError::Unreadable("the PDF is encrypted".into()));
+        }
+        Err(Uncountable::TooComplex) => {
+            return Err(ExtractError::Unreadable(
+                "the PDF is too complex to check before reading".into(),
+            ));
+        }
     }
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
@@ -475,16 +1141,19 @@ pub(crate) mod tests {
     fn packed_streams_are_counted_once_per_level() {
         let pdf = packed_pdf("Quarterly budget", 1 << 20, false);
         let page = ("BT /F1 24 Tf 72 700 Td (Quarterly budget) Tj ET".len() + (1 << 20)) as u64;
-        assert_eq!(pdf_unpacked_size(&pdf, u64::MAX), page);
+        assert_eq!(pdf_unpacked_size(&pdf, u64::MAX), Ok(page));
         // Twice packed: both levels count.
         let twice = packed_pdf("Quarterly budget", 1 << 20, true);
-        let size = pdf_unpacked_size(&twice, u64::MAX);
+        let size = pdf_unpacked_size(&twice, u64::MAX).unwrap();
         assert!(size > page && size < page + page / 50, "{size}");
         // Counting stops soon after the cap.
-        assert!(pdf_unpacked_size(&pdf, 1000) < 100_000);
+        assert!(pdf_unpacked_size(&pdf, 1000).unwrap() < 100_000);
         // Unpacked PDFs and files without streams count nothing.
-        assert_eq!(pdf_unpacked_size(&tiny_pdf("x"), u64::MAX), 0);
-        assert_eq!(pdf_unpacked_size(b"endstream stream\nx\x9c", u64::MAX), 0);
+        assert_eq!(pdf_unpacked_size(&tiny_pdf("x"), u64::MAX), Ok(0));
+        assert_eq!(
+            pdf_unpacked_size(b"endstream stream\nx\x9c", u64::MAX),
+            Ok(0)
+        );
         // Under the cap the text is read.
         let text = pdf_text(pdf, PDF_TIMEOUT).unwrap();
         assert!(text.contains("Quarterly budget"), "{text:?}");
@@ -503,6 +1172,276 @@ pub(crate) mod tests {
             );
             assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
         }
+    }
+
+    /// A one-page PDF written byte by byte (own xref), its page content one stream
+    /// with `dict` entries, `sep` after the `stream` keyword, and `data`.
+    fn raw_pdf(dict: &str, sep: &str, data: &[u8], trailer: &str) -> Vec<u8> {
+        let mut content = format!("<< /Length {} {dict} >>\nstream{sep}", data.len()).into_bytes();
+        content.extend_from_slice(data);
+        content.extend_from_slice(b"\nendstream");
+        let objs: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] \
+              /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"
+                .to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            content,
+        ];
+        let mut out = b"%PDF-1.5\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            out.extend_from_slice(o);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes(),
+        );
+        for o in offsets {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R {trailer} >>\nstartxref\n{xref}\n%%EOF\n",
+                objs.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    const PAGE: &str = "BT /F1 12 Tf 72 700 Td (bombmarker) Tj ET ";
+
+    /// `PAGE` and then `spaces` spaces.
+    fn page_with(spaces: usize) -> Vec<u8> {
+        let mut page = PAGE.as_bytes().to_vec();
+        page.resize(page.len() + spaces, b' ');
+        page
+    }
+
+    fn deflate(data: &[u8]) -> Vec<u8> {
+        let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    /// ASCII85 of `d`, with `z` for zero groups and the `~>` end mark.
+    fn a85(d: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for chunk in d.chunks(4) {
+            let mut b = [0u8; 4];
+            b[..chunk.len()].copy_from_slice(chunk);
+            let mut v = u32::from_be_bytes(b);
+            if chunk.len() == 4 && v == 0 {
+                out.push(b'z');
+                continue;
+            }
+            let mut digits = [0u8; 5];
+            for k in (0..5).rev() {
+                digits[k] = (v % 85) as u8 + b'!';
+                v /= 85;
+            }
+            out.extend_from_slice(&digits[..chunk.len() + 1]);
+        }
+        out.extend_from_slice(b"~>");
+        out
+    }
+
+    /// LZW as PDF writes it (MSB first, clear code first, end code last), widening
+    /// codes one early when `early_change`, as libtiff does.
+    fn lzw(data: &[u8], early_change: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        let (mut acc, mut nacc) = (0u64, 0u32);
+        let mut put = |code: u32, width: u32, out: &mut Vec<u8>| {
+            acc = (acc << width) | u64::from(code);
+            nacc += width;
+            while nacc >= 8 {
+                nacc -= 8;
+                out.push((acc >> nacc) as u8);
+            }
+        };
+        let mut table = std::collections::HashMap::<(u32, u8), u32>::new();
+        let (mut width, mut free) = (9u32, 258u32);
+        put(256, width, &mut out);
+        let mut word: Option<u32> = None;
+        for &c in data {
+            let Some(w) = word else {
+                word = Some(u32::from(c));
+                continue;
+            };
+            if let Some(&x) = table.get(&(w, c)) {
+                word = Some(x);
+                continue;
+            }
+            put(w, width, &mut out);
+            table.insert((w, c), free);
+            free += 1;
+            if free == 4094 {
+                put(256, width, &mut out);
+                table.clear();
+                (width, free) = (9, 258);
+            } else if free > (1 << width) - 1 + u32::from(!early_change) {
+                width += 1;
+            }
+            word = Some(u32::from(c));
+        }
+        if let Some(w) = word {
+            put(w, width, &mut out);
+        }
+        put(257, width, &mut out);
+        put(0, 7, &mut out);
+        out
+    }
+
+    /// The re-review's three ways past the old count, and LZW, are counted to the
+    /// byte, and the reader reads the same streams (the marker text comes out).
+    #[test]
+    fn every_way_the_reader_unpacks_a_stream_is_counted() {
+        let n = 3 << 20;
+        let page = page_with(n);
+        let len = page.len() as u64;
+        let packed = zlib(&page);
+        // Spaces or a tab before the end of line.
+        for sep in [" \n", "\t\r\n", " \t \r"] {
+            let pdf = raw_pdf("/Filter /FlateDecode", sep, &packed, "");
+            assert_eq!(pdf_unpacked_size(&pdf, u64::MAX), Ok(len), "{sep:?}");
+        }
+        // Two bytes that are not a zlib header, then raw deflate.
+        let mut raw = b"\0\0".to_vec();
+        raw.extend(deflate(&page));
+        let pdf = raw_pdf("/Filter /FlateDecode", "\n", &raw, "");
+        assert_eq!(pdf_unpacked_size(&pdf, u64::MAX), Ok(len));
+        // ASCII85 then Flate: both layers count.
+        let pdf = raw_pdf(
+            "/Filter [/ASCII85Decode /FlateDecode]",
+            "\n",
+            &a85(&packed),
+            "",
+        );
+        assert_eq!(
+            pdf_unpacked_size(&pdf, u64::MAX),
+            Ok(packed.len() as u64 + len)
+        );
+        // LZW, with either code-width switch.
+        let pdf = raw_pdf("/Filter /LZWDecode", "\n", &lzw(&page, true), "");
+        assert_eq!(pdf_unpacked_size(&pdf, u64::MAX), Ok(len));
+        let late = "/Filter /LZWDecode /DecodeParms << /EarlyChange 0 >>";
+        let pdf = raw_pdf(late, "\n", &lzw(&page, false), "");
+        assert_eq!(pdf_unpacked_size(&pdf, u64::MAX), Ok(len));
+        let wrong = raw_pdf(late, "\n", &lzw(&page, true), "");
+        assert_ne!(pdf_unpacked_size(&wrong, u64::MAX), Ok(len));
+        // Flate five times over (the old count followed four).
+        let mut deep = page.clone();
+        for _ in 0..5 {
+            deep = zlib(&deep);
+        }
+        let chain = "/Filter [/FlateDecode /FlateDecode /FlateDecode /FlateDecode /FlateDecode]";
+        let pdf = raw_pdf(chain, "\n", &deep, "");
+        assert!(pdf_unpacked_size(&pdf, u64::MAX).unwrap() > len);
+        // Past the cap, counting stops soon after it.
+        let pdf = raw_pdf("/Filter /LZWDecode", "\n", &lzw(&page, true), "");
+        let over = pdf_unpacked_size(&pdf, 1 << 20).unwrap();
+        assert!(over > 1 << 20 && over < 2 << 20, "{over}");
+
+        // The reader reads each of these the same way.
+        let small = page_with(1000);
+        let packed = zlib(&small);
+        let mut raw = b"\0\0".to_vec();
+        raw.extend(deflate(&small));
+        let late_small = lzw(&page_with(300_000), false);
+        for pdf in [
+            raw_pdf("/Filter /FlateDecode", " \t\n", &packed, ""),
+            raw_pdf("/Filter /FlateDecode", "\n", &raw, ""),
+            raw_pdf(
+                "/Filter [/ASCII85Decode /FlateDecode]",
+                "\n",
+                &a85(&packed),
+                "",
+            ),
+            raw_pdf("/Filter /LZWDecode", "\n", &lzw(&small, true), ""),
+            raw_pdf(late, "\n", &late_small, ""),
+        ] {
+            let text = pdf_text(pdf, PDF_TIMEOUT).unwrap();
+            assert!(text.contains("bombmarker"), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_stream_dictionary_hidden_in_another_is_counted() {
+        let page = page_with(1 << 20);
+        let len = page.len() as u64;
+        // The real dictionary has a comment; a shorter one inside it ends at the same
+        // place. Both readings are tried, the larger counts.
+        let pdf = raw_pdf("/Filter /FlateDecode % << /A 1\n", "\n", &zlib(&page), "");
+        assert_eq!(pdf_unpacked_size(&pdf, u64::MAX), Ok(len));
+        // A name spelled with # escapes.
+        let pdf = raw_pdf("/Filter /Flate#44ecode", "\n", &zlib(&page), "");
+        assert_eq!(pdf_unpacked_size(&pdf, u64::MAX), Ok(len));
+        // Filters the reader does not unpack, and no filter, count nothing.
+        let pdf = raw_pdf("/Filter /DCTDecode", "\n", &zlib(&page), "");
+        assert_eq!(pdf_unpacked_size(&pdf, u64::MAX), Ok(0));
+        let pdf = raw_pdf("/Filter [/FlateDecode /DCTDecode]", "\n", &zlib(&page), "");
+        assert_eq!(pdf_unpacked_size(&pdf, u64::MAX), Ok(len));
+        // `stream` without a dictionary, or with no end of line, is not a stream.
+        assert_eq!(pdf_unpacked_size(b"stream\nx\x9c", u64::MAX), Ok(0));
+        let mut pdf = b"<< /Filter /FlateDecode >>\nstream ".to_vec();
+        pdf.extend(zlib(&page));
+        assert_eq!(pdf_unpacked_size(&pdf, u64::MAX), Ok(0));
+    }
+
+    #[test]
+    fn pdfs_that_cannot_be_counted_are_not_read() {
+        let packed = zlib(&page_with(10));
+        for (dict, trailer, want) in [
+            (
+                "/Filter /FlateDecode",
+                "/Encrypt 9 0 R",
+                Uncountable::Encrypted,
+            ),
+            (
+                "/Filter /FlateDecode",
+                "/Encr#79pt 9 0 R",
+                Uncountable::Encrypted,
+            ),
+            ("/Filter 9 0 R", "", Uncountable::TooComplex),
+            ("/Filter [/FlateDecode 9 0 R]", "", Uncountable::TooComplex),
+            (
+                "/Filter [/FlateDecode /FlateDecode /FlateDecode /FlateDecode /FlateDecode \
+                 /FlateDecode /FlateDecode /FlateDecode /FlateDecode]",
+                "",
+                Uncountable::TooComplex,
+            ),
+        ] {
+            let pdf = raw_pdf(dict, "\n", &packed, trailer);
+            assert_eq!(
+                pdf_unpacked_size(&pdf, u64::MAX),
+                Err(want),
+                "{dict} {trailer}"
+            );
+            assert!(matches!(
+                pdf_text(pdf, PDF_TIMEOUT),
+                Err(ExtractError::Unreadable(_))
+            ));
+        }
+        // Nesting past the limit.
+        let deep = format!("/A {}{}", "[".repeat(40), "]".repeat(40));
+        let pdf = raw_pdf(&deep, "\n", &packed, "");
+        assert_eq!(
+            pdf_unpacked_size(&pdf, u64::MAX),
+            Err(Uncountable::TooComplex)
+        );
+        // Eight filters are counted.
+        let mut deep = page_with(10);
+        for _ in 0..8 {
+            deep = zlib(&deep);
+        }
+        let chain = format!("/Filter [{}]", "/FlateDecode ".repeat(8));
+        let pdf = raw_pdf(&chain, "\n", &deep, "");
+        assert!(pdf_unpacked_size(&pdf, u64::MAX).unwrap() > page_with(10).len() as u64);
     }
 
     /// A one-page PDF with `text` in Helvetica, built with lopdf.
