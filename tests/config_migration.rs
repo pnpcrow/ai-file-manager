@@ -1220,3 +1220,28 @@ fn two_running_copies_keep_each_others_pending_deletes() {
     assert_eq!(store.peek(&b), None);
     assert!(!first.pending_deletes_path().unwrap().exists());
 }
+
+#[test]
+fn a_parked_key_that_cannot_be_deleted_after_adopting_is_deleted_next_run() {
+    let dir = tempdir().unwrap();
+    let data = dir.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let path = write_v0(&dir, "BuiltInSmartSynthesizer", "", "m", KEY);
+    let store = Arc::new(MemoryKeyStore::new());
+    let mut cfg = load_in(&path, &store, &data);
+    let id = cfg.ai.add_connection(ConnectionPreset::Custom);
+    cfg.ai.routes.script = FeatureRoute::External(id.clone());
+    assert!(cfg.adopt_parked_key(&id));
+    store.set_failing_deletes(true);
+    cfg.save_with_key_store(&path).unwrap();
+    assert_eq!(store.peek(&id).as_deref(), Some(KEY));
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID).as_deref(), Some(KEY));
+    let list = fs::read_to_string(cfg.pending_deletes_path().unwrap()).unwrap();
+    assert!(list.contains(LEGACY_CONNECTION_ID), "{}", list);
+
+    store.set_failing_deletes(false);
+    let next = load_in(&path, &store, &data);
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID), None);
+    assert_eq!(next.ai.key(&id).expose(), KEY);
+    assert!(!next.ai.has_parked_key());
+}
