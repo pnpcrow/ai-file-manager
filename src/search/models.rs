@@ -129,8 +129,9 @@ impl EmbedModel {
 
     /// What the vectors depend on: a change to any of it makes the old vectors
     /// useless, so it names the vector file and the index is made again. A model
-    /// file of the user's own counts with its size and time: a new file under the
-    /// same name is another model. (Pinned models are fixed by their checksum.)
+    /// file of the user's own counts with its size, time and first and last MiB (the
+    /// header names the model): a new file under the same name is another model,
+    /// even with the same size and time. (Pinned models are fixed by their checksum.)
     pub fn index_key(&self) -> String {
         let file = self.file.as_ref().map(|p| {
             let meta = std::fs::metadata(p).ok();
@@ -139,7 +140,12 @@ impl EmbedModel {
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_nanos());
-            (p.as_os_str().as_encoded_bytes().to_vec(), size, time)
+            (
+                p.as_os_str().as_encoded_bytes().to_vec(),
+                size,
+                time,
+                ends_of(p),
+            )
         });
         let mut h = Sha256::new();
         for part in [
@@ -153,8 +159,9 @@ impl EmbedModel {
             h.update(&part);
             h.update([0]);
         }
-        if let Some((_, size, time)) = file {
+        if let Some((_, size, time, ends)) = file {
             h.update(format!("{size}:{time}").as_bytes());
+            h.update(ends);
         }
         format!("{}@{}", self.id, &hex::encode(h.finalize())[..12])
     }
@@ -252,6 +259,28 @@ pub fn chunks(text: &str) -> Vec<String> {
             .map_or(back, |ws| ws + 1);
     }
     out
+}
+
+/// Hash of a file's first and last MiB; empty when it cannot be read.
+fn ends_of(path: &std::path::Path) -> Vec<u8> {
+    use std::io::{Read, Seek, SeekFrom};
+    const PART: u64 = 1 << 20;
+    let read = || -> std::io::Result<Vec<u8>> {
+        let mut f = std::fs::File::open(path)?;
+        let mut h = Sha256::new();
+        let mut buf = Vec::new();
+        (&mut f).take(PART).read_to_end(&mut buf)?;
+        h.update(&buf);
+        let len = f.metadata()?.len();
+        if len > PART {
+            f.seek(SeekFrom::Start(len.saturating_sub(PART).max(PART)))?;
+            buf.clear();
+            f.take(PART).read_to_end(&mut buf)?;
+            h.update(&buf);
+        }
+        Ok(h.finalize().to_vec())
+    };
+    read().unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -421,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    fn the_index_key_changes_with_the_model_files_size_and_time() {
+    fn the_index_key_changes_with_the_model_file() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("own.gguf");
         std::fs::write(&p, b"GGUF one").unwrap();
@@ -440,6 +469,20 @@ mod tests {
         f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(86_400))
             .unwrap();
         assert_ne!(own.index_key(), bigger);
+        // Another model with the same size and time, at the start or the end.
+        let big = |at: usize| {
+            let mut b = vec![7u8; 3 << 20];
+            b[at] = 8;
+            std::fs::write(&p, b).unwrap();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(86_400))
+                .unwrap();
+            own.index_key()
+        };
+        let first = big(0);
+        assert_eq!(big(0), first);
+        assert_ne!(big(1), first);
+        assert_ne!(big((3 << 20) - 1), first);
     }
 
     #[test]
