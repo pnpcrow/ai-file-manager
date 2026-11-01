@@ -1514,6 +1514,7 @@ impl ModelInstallerHub {
                                             user: "Reply with OK.".into(),
                                             image_data_url: None,
                                             max_tokens: Some(16),
+                                            json_schema: None,
                                         })
                                         .map_err(|e| e.to_string())
                                     });

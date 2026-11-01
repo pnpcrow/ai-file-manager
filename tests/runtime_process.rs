@@ -167,6 +167,7 @@ fn ask(ep: &dyn AiEndpoint) -> Result<String, String> {
         user: "hi".into(),
         image_data_url: None,
         max_tokens: None,
+        json_schema: None,
     })
     .map_err(|e| e.to_string())
 }

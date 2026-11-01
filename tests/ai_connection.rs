@@ -120,6 +120,7 @@ fn hello() -> ChatRequest {
         user: "hi".to_string(),
         image_data_url: None,
         max_tokens: None,
+        json_schema: None,
     }
 }
 
@@ -210,6 +211,24 @@ fn the_key_goes_in_a_bearer_header_only_when_set() {
     assert_eq!(seen[0].body["model"], "m-1");
     assert_eq!(seen[0].body["messages"][0]["content"], "sys");
     assert_eq!(seen[0].body["messages"][1]["content"], "hi");
+}
+
+#[test]
+fn a_json_schema_is_sent_as_the_response_format() {
+    let (base, seen) = fake_server(|_, _| chat_ok());
+    let client = OpenAiCompatClient::new(target(&base, ""));
+    let schema = serde_json::json!({ "type": "object", "properties": {} });
+    let req = ChatRequest {
+        json_schema: Some(schema.clone()),
+        ..hello()
+    };
+    client.chat(&req).unwrap();
+    client.chat(&hello()).unwrap();
+    let seen = seen.lock().unwrap();
+    let rf = &seen[0].body["response_format"];
+    assert_eq!(rf["type"], "json_schema");
+    assert_eq!(rf["json_schema"]["schema"], schema);
+    assert!(seen[1].body.get("response_format").is_none());
 }
 
 #[test]
