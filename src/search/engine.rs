@@ -512,7 +512,17 @@ impl Worker {
                 .models
                 .embed(&[m.query_text(&intent.semantic_text)], true)
             {
-                Ok(mut v) if v.len() == 1 => (Some(v.remove(0)), Meaning::Used),
+                Ok(mut v) if v.len() == 1 && v[0].len() == m.dim as usize => {
+                    (Some(v.remove(0)), Meaning::Used)
+                }
+                Ok(v) if v.len() == 1 => (
+                    None,
+                    Meaning::Failed(format!(
+                        "the model gave vectors of {} numbers, not {}",
+                        v[0].len(),
+                        m.dim
+                    )),
+                ),
                 Ok(_) => (None, Meaning::Failed("no vector".into())),
                 Err(e) => (None, Meaning::Failed(e)),
             },
@@ -709,6 +719,18 @@ mod tests {
         let a = ask(&e, 2, "고양이");
         assert!(matches!(a.meaning, Meaning::Failed(_)), "{:?}", a.meaning);
         assert_eq!(names(&a), vec!["pets.txt"]);
+    }
+
+    #[test]
+    fn a_model_of_another_length_is_an_error_not_ready() {
+        let s = setup();
+        let mut m = model();
+        m.dim = 8;
+        let e = start(&s, Some(m), Fake::new("{}"), false);
+        let st = wait(&e, "error", |s| s.embed_error.is_some());
+        assert!(st.embed_error.unwrap().contains("4 numbers, not 8"));
+        assert_eq!(st.vectors, 0);
+        assert!(matches!(ask(&e, 1, "고양이").meaning, Meaning::Failed(_)));
     }
 
     #[test]

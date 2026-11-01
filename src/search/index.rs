@@ -521,6 +521,15 @@ impl FolderIndex {
                 }
             }
         }
+        // Another length than the model's: the settings are wrong, not this file.
+        if let Some(bad) = out.iter().find(|x| x.len() != model.dim as usize) {
+            self.embed_failed.insert(rel.to_string());
+            return Err(format!(
+                "the model gave vectors of {} numbers, not {}",
+                bad.len(),
+                model.dim
+            ));
+        }
         let Some((_, v)) = &mut self.vectors else {
             return Ok(0);
         };
@@ -1010,13 +1019,15 @@ mod tests {
         assert_eq!(ix.pending_embeddings(), ["a.txt"]);
         assert!(ix.embed_file("a.txt", &m, &mut short).is_err());
         assert!(ix.pending_embeddings().is_empty());
-        // A vector of the wrong length is dropped; the file is not retried either.
+        // Vectors of the wrong length: an error, nothing kept, not retried either.
         let mut wrong =
             |i: &[String]| -> Result<Vec<Vec<f32>>, String> { Ok(vec![vec![1.0; 3]; i.len()]) };
         fs::write(t.root.join("a.txt"), "cccc").unwrap();
         index_all(&mut ix);
-        assert_eq!(ix.embed_file("a.txt", &m, &mut wrong), Ok(0));
+        let e = ix.embed_file("a.txt", &m, &mut wrong).unwrap_err();
+        assert!(e.contains("3 numbers, not 16"), "{e}");
         assert!(ix.pending_embeddings().is_empty());
+        assert_eq!(ix.vector_count(), 0);
     }
 
     #[test]
