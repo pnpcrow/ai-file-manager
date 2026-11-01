@@ -407,7 +407,14 @@ impl FolderIndex {
         let old_bytes = self.state.files.get(rel).map_or(0, |f| f.text_bytes);
         let left = TEXT_BUDGET.saturating_sub(self.text_bytes() - old_bytes);
         let name = rel.rsplit('/').next().unwrap_or(rel).to_string();
-        let (text, body) = match self.read_text(rel, meta.len(), mtime_of(&meta))? {
+        let read = self.read_text(rel, meta.len(), mtime_of(&meta))?;
+        // Not read now (an earlier PDF is still being read): kept by name, with a time
+        // that does not match, so the next scan reads it again.
+        let mtime = match read {
+            Some(Err(extract::ExtractError::Busy)) => (0, 0),
+            _ => mtime_of(&meta),
+        };
+        let (text, body) = match read {
             None => (Text::None, String::new()),
             Some(Err(e)) => (Text::Skipped(e.to_string()), String::new()),
             Some(Ok(t)) if t.len() as u64 > left => (
@@ -426,7 +433,7 @@ impl FolderIndex {
             rel.to_string(),
             FileEntry {
                 size: meta.len(),
-                mtime: mtime_of(&meta),
+                mtime,
                 text,
                 text_bytes: body.len() as u64,
             },

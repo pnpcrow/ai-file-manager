@@ -10,7 +10,7 @@ use std::cell::Cell;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{mpsc, Condvar, Mutex};
 use std::time::Duration;
 
 /// Characters kept per file (about 100 pages of text).
@@ -59,6 +59,8 @@ pub enum ExtractError {
     TimedOut,
     /// The PDF's compressed streams unpack to more than this many bytes.
     UnpacksTooLarge(u64),
+    /// An earlier PDF that took too long is still being read.
+    Busy,
 }
 
 impl std::fmt::Display for ExtractError {
@@ -71,6 +73,7 @@ impl std::fmt::Display for ExtractError {
             ExtractError::UnpacksTooLarge(n) => {
                 write!(f, "the file unpacks to more than {n} bytes")
             }
+            ExtractError::Busy => write!(f, "an earlier PDF is still being read"),
         }
     }
 }
@@ -893,17 +896,50 @@ fn pdf_text(bytes: Vec<u8>, timeout: Duration) -> Result<String, ExtractError> {
             ));
         }
     }
+    match on_reader_thread(timeout, move || pdf_extract::extract_text_from_mem(&bytes))? {
+        Ok(text) => Ok(text),
+        Err(e) => Err(ExtractError::Unreadable(e.to_string())),
+    }
+}
+
+/// PDF reader threads still running: one that timed out goes on in the background
+/// (a thread cannot be stopped), so at most one runs at a time and the next PDF
+/// waits for it.
+static READERS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// `read` on its own thread, giving up after `timeout`. While an earlier reader that
+/// timed out still runs, waits up to `timeout` for it to finish, else gives
+/// [`ExtractError::Busy`] without starting another.
+fn on_reader_thread<T: Send + 'static>(
+    timeout: Duration,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ExtractError> {
+    let (lock, done) = &READERS;
+    let running = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut running, _) = done
+        .wait_timeout_while(running, timeout, |n| *n > 0)
+        .unwrap_or_else(|e| e.into_inner());
+    if *running > 0 {
+        return Err(ExtractError::Busy);
+    }
+    *running += 1;
+    drop(running);
     let (tx, rx) = mpsc::channel();
-    std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("search-pdf".into())
         .spawn(move || {
-            let r = std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem(&bytes));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read));
             let _ = tx.send(r);
-        })
-        .map_err(|e| ExtractError::Io(e.to_string()))?;
+            let (lock, done) = &READERS;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+            done.notify_all();
+        });
+    if let Err(e) = spawned {
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        return Err(ExtractError::Io(e.to_string()));
+    }
     match rx.recv_timeout(timeout) {
-        Ok(Ok(Ok(text))) => Ok(text),
-        Ok(Ok(Err(e))) => Err(ExtractError::Unreadable(e.to_string())),
+        Ok(Ok(r)) => Ok(r),
         Ok(Err(_)) => Err(ExtractError::Unreadable("the PDF reader failed".into())),
         Err(_) => Err(ExtractError::TimedOut),
     }
@@ -1083,6 +1119,36 @@ pub(crate) mod tests {
     fn a_broken_pdf_is_an_error_not_a_panic() {
         let r = pdf_text(b"%PDF-1.4 garbage".to_vec(), PDF_TIMEOUT);
         assert!(matches!(r, Err(ExtractError::Unreadable(_))), "{r:?}");
+    }
+
+    /// A reader that timed out keeps running; the next waits for it and is not
+    /// started while it runs, so at most one lingers.
+    #[test]
+    fn a_reader_that_timed_out_holds_back_the_next() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let short = Duration::from_millis(300);
+        let (go, wait) = mpsc::channel::<()>();
+        let wait = Arc::new(Mutex::new(wait));
+        // Other tests read PDFs too: try again while one of theirs runs.
+        let slow = loop {
+            let wait = wait.clone();
+            let r = on_reader_thread(short, move || {
+                let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(60));
+                1
+            });
+            if r != Err(ExtractError::Busy) {
+                break r;
+            }
+        };
+        assert_eq!(slow, Err(ExtractError::TimedOut));
+        let started = Arc::new(AtomicBool::new(false));
+        let s = started.clone();
+        let next = on_reader_thread(short, move || s.store(true, Ordering::SeqCst));
+        assert_eq!(next, Err(ExtractError::Busy));
+        assert!(!started.load(Ordering::SeqCst));
+        go.send(()).unwrap();
+        assert_eq!(on_reader_thread(PDF_TIMEOUT, || 3), Ok(3));
     }
 
     #[test]
