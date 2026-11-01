@@ -268,6 +268,23 @@ fn add_system_fonts(defs: &mut FontDefinitions) {
     }
 }
 
+fn installed_id() -> egui::Id {
+    egui::Id::new("aifm-fonts-installed")
+}
+
+/// The family for semibold text in `ctx`: [`bold`] once [`install`] has run there, else
+/// the plain proportional family (egui panics on a family it has no fonts for).
+pub fn strong(ctx: &egui::Context) -> FontFamily {
+    if ctx
+        .data(|d| d.get_temp::<bool>(installed_id()))
+        .unwrap_or(false)
+    {
+        bold()
+    } else {
+        FontFamily::Proportional
+    }
+}
+
 /// Installs the app's fonts in `ctx`: `user_font` when it is set and usable, else
 /// Pretendard. Returns why the user's font is not used, if it is set and is not.
 pub fn install(ctx: &egui::Context, user_font: Option<&Path>) -> Option<FontError> {
@@ -279,6 +296,7 @@ pub fn install(ctx: &egui::Context, user_font: Option<&Path>) -> Option<FontErro
     let mut defs = definitions(user);
     add_system_fonts(&mut defs);
     ctx.set_fonts(defs);
+    ctx.data_mut(|d| d.insert_temp(installed_id(), true));
     error
 }
 
@@ -409,6 +427,14 @@ mod tests {
             assert!(!f.lock().fonts.definitions().font_data.contains_key(USER));
             assert!(f.has_glyph(&FontId::proportional(13.0), '가'));
         });
+    }
+
+    #[test]
+    fn strong_text_is_bold_only_once_the_fonts_are_installed() {
+        let ctx = egui::Context::default();
+        assert_eq!(strong(&ctx), FontFamily::Proportional);
+        install(&ctx, None);
+        assert_eq!(strong(&ctx), bold());
     }
 
     #[test]

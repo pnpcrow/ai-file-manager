@@ -538,15 +538,133 @@ pub struct ThemeColors {
     pub icon_scale: f32,
     pub corner_radius: f32,
     pub item_spacing: f32,
+    /// The colours of the design notes that older themes do not have. Missing ones are
+    /// mixed from the colours above (see `ui_kit::Palette::from_theme`).
+    #[serde(default)]
+    pub tokens: DesignTokens,
 }
+
+/// Extra colours of the design system (design notes, section 3). `None` means "derive
+/// from the theme's other colours", so the presets from before U2 and themes saved by
+/// older versions keep working.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesignTokens {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bg_sidebar: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bg_elevated: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub border_strong: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_tertiary: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accent_soft: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accent_text: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub success_soft: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning_soft: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub danger_soft: Option<[u8; 3]>,
+}
+
+/// Name of [`ThemeColors::default_light`].
+pub const DEFAULT_LIGHT_THEME: &str = "AI File Manager Light";
+/// Name of [`ThemeColors::default_dark`].
+pub const DEFAULT_DARK_THEME: &str = "AI File Manager Dark";
 
 impl Default for ThemeColors {
     fn default() -> Self {
-        Self::material_you_dark()
+        Self::default_light()
     }
 }
 
 impl ThemeColors {
+    /// The light theme of the design (design notes, section 3).
+    pub fn default_light() -> Self {
+        Self {
+            name: DEFAULT_LIGHT_THEME.to_string(),
+            is_dark: false,
+            bg_primary: [0xF7, 0xF7, 0xF8],
+            bg_secondary: [0xF4, 0xF4, 0xF6],
+            bg_panel: [0xFF, 0xFF, 0xFF],
+            bg_selected: [0xE7, 0xE9, 0xFB],
+            bg_hover: [0xEB, 0xEB, 0xEE],
+            text_primary: [0x1B, 0x1C, 0x1F],
+            text_secondary: [0x5D, 0x61, 0x6A],
+            accent: [0x5E, 0x6A, 0xD2],
+            border: [0xE3, 0xE4, 0xE8],
+            success: [0x2E, 0x8F, 0x5E],
+            warning: [0xB7, 0x79, 0x1F],
+            danger: [0xCD, 0x3B, 0x3F],
+            font_size: 13.0,
+            row_height: 30.0,
+            icon_scale: 1.0,
+            corner_radius: 7.0,
+            item_spacing: 6.0,
+            tokens: DesignTokens {
+                bg_sidebar: Some([0xF1, 0xF1, 0xF3]),
+                bg_elevated: Some([0xFF, 0xFF, 0xFF]),
+                border_strong: Some([0xD2, 0xD4, 0xDA]),
+                text_tertiary: Some([0x8B, 0x90, 0x99]),
+                accent_soft: Some([0xEC, 0xEE, 0xFC]),
+                accent_text: Some([0x44, 0x50, 0xB8]),
+                success_soft: Some([0xE5, 0xF4, 0xEC]),
+                warning_soft: Some([0xFB, 0xF1, 0xDF]),
+                danger_soft: Some([0xFB, 0xE9, 0xE9]),
+            },
+        }
+    }
+
+    /// The dark theme of the design (design notes, section 3).
+    pub fn default_dark() -> Self {
+        Self {
+            name: DEFAULT_DARK_THEME.to_string(),
+            is_dark: true,
+            bg_primary: [0x0F, 0x10, 0x11],
+            bg_secondary: [0x1B, 0x1C, 0x1F],
+            bg_panel: [0x17, 0x18, 0x1A],
+            bg_selected: [0x26, 0x2A, 0x45],
+            bg_hover: [0x22, 0x23, 0x27],
+            text_primary: [0xE6, 0xE7, 0xE9],
+            text_secondary: [0xA0, 0xA4, 0xAC],
+            accent: [0x6C, 0x76, 0xE0],
+            border: [0x25, 0x27, 0x2B],
+            success: [0x4C, 0xB7, 0x82],
+            warning: [0xE2, 0xA3, 0x3B],
+            danger: [0xE5, 0x48, 0x4D],
+            font_size: 13.0,
+            row_height: 30.0,
+            icon_scale: 1.0,
+            corner_radius: 7.0,
+            item_spacing: 6.0,
+            tokens: DesignTokens {
+                bg_sidebar: Some([0x13, 0x14, 0x16]),
+                bg_elevated: Some([0x1D, 0x1E, 0x21]),
+                border_strong: Some([0x34, 0x36, 0x3C]),
+                // The notes' #6D727B reads too faint in egui; they suggest #767B84.
+                text_tertiary: Some([0x76, 0x7B, 0x84]),
+                accent_soft: Some([0x23, 0x26, 0x4A]),
+                accent_text: Some([0xA7, 0xAE, 0xF5]),
+                success_soft: Some([0x16, 0x29, 0x1F]),
+                warning_soft: Some([0x2C, 0x23, 0x14]),
+                danger_soft: Some([0x2D, 0x17, 0x18]),
+            },
+        }
+    }
+
+    /// The other theme of the same family: the design's dark for its light and back;
+    /// for the older presets, the default theme of the other brightness.
+    pub fn toggled(&self) -> Self {
+        if self.is_dark {
+            Self::default_light()
+        } else {
+            Self::default_dark()
+        }
+    }
+
     pub fn material_you_dark() -> Self {
         Self {
             name: "Material You Dark (M3)".to_string(),
@@ -568,6 +686,7 @@ impl ThemeColors {
             icon_scale: 1.05,
             corner_radius: 8.0,
             item_spacing: 5.0,
+            tokens: DesignTokens::default(),
         }
     }
 
@@ -592,6 +711,7 @@ impl ThemeColors {
             icon_scale: 1.05,
             corner_radius: 8.0,
             item_spacing: 5.0,
+            tokens: DesignTokens::default(),
         }
     }
 
@@ -616,6 +736,7 @@ impl ThemeColors {
             icon_scale: 1.0,
             corner_radius: 5.0,
             item_spacing: 4.0,
+            tokens: DesignTokens::default(),
         }
     }
 
@@ -640,6 +761,7 @@ impl ThemeColors {
             icon_scale: 1.0,
             corner_radius: 2.0,
             item_spacing: 3.0,
+            tokens: DesignTokens::default(),
         }
     }
 
@@ -664,6 +786,7 @@ impl ThemeColors {
             icon_scale: 1.0,
             corner_radius: 6.0,
             item_spacing: 4.0,
+            tokens: DesignTokens::default(),
         }
     }
 
@@ -688,6 +811,7 @@ impl ThemeColors {
             icon_scale: 1.0,
             corner_radius: 4.0,
             item_spacing: 4.0,
+            tokens: DesignTokens::default(),
         }
     }
 
@@ -712,11 +836,14 @@ impl ThemeColors {
             icon_scale: 1.0,
             corner_radius: 5.0,
             item_spacing: 4.0,
+            tokens: DesignTokens::default(),
         }
     }
 
     pub fn presets() -> Vec<Self> {
         vec![
+            Self::default_light(),
+            Self::default_dark(),
             Self::material_you_dark(),
             Self::material_you_light(),
             Self::cyber_dark(),
@@ -1823,7 +1950,7 @@ impl Default for AppConfig {
         }
         Self {
             language: Language::Korean,
-            theme: ThemeColors::material_you_dark(),
+            theme: ThemeColors::default_light(),
             custom_themes: Vec::new(),
             layout: LayoutConfig::default(),
             menubar: MenuBarConfig::default(),

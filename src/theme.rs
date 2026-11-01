@@ -11,117 +11,128 @@ impl ThemeEngine {
         egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2])
     }
 
+    /// Sets egui's style from `theme` through the design system's palette (see
+    /// [`crate::ui_kit::Palette::from_theme`]), so every screen, also the ones the
+    /// mockups do not show, gets the same colours, radii and spacing.
     pub fn apply_theme(ctx: &egui::Context, theme: &ThemeColors) {
+        let p = crate::ui_kit::Palette::from_theme(theme);
+        crate::ui_kit::install(ctx, p);
         let mut style = (*ctx.style()).clone();
-        let mut visuals = if theme.is_dark {
+        style.visuals = Self::visuals(theme, &p);
+
+        let s = &mut style.spacing;
+        // A 4 px grid: 6 between items, 8 between an icon and its label.
+        s.item_spacing = egui::vec2(theme.item_spacing + 2.0, theme.item_spacing);
+        s.button_padding = egui::vec2(10.0, 4.0);
+        s.interact_size.y = 26.0;
+        s.icon_spacing = 8.0;
+        s.window_margin = egui::Margin::same(14.0);
+        s.menu_margin = egui::Margin::same(6.0);
+        s.indent = 16.0;
+        s.combo_height = 260.0;
+
+        let base = theme.font_size.clamp(10.0, 24.0);
+        let strong = crate::fonts::strong(ctx);
+        let prop = egui::FontFamily::Proportional;
+        let styles = [
+            (egui::TextStyle::Body, base, prop.clone()),
+            (egui::TextStyle::Button, base - 0.5, prop.clone()),
+            (egui::TextStyle::Small, (base - 1.5).max(9.0), prop),
+            (
+                egui::TextStyle::Monospace,
+                (base - 1.0).max(10.0),
+                egui::FontFamily::Monospace,
+            ),
+            (egui::TextStyle::Heading, base + 3.0, strong),
+        ];
+        for (text_style, size, family) in styles {
+            style
+                .text_styles
+                .insert(text_style, egui::FontId::new(size, family));
+        }
+        ctx.set_style(style);
+    }
+
+    /// egui's colours for `theme`, whose design palette is `p`.
+    fn visuals(theme: &ThemeColors, p: &crate::ui_kit::Palette) -> egui::Visuals {
+        let mut v = if theme.is_dark {
             egui::Visuals::dark()
         } else {
             egui::Visuals::light()
         };
+        v.panel_fill = p.bg_surface;
+        v.window_fill = p.bg_elevated;
+        v.extreme_bg_color = p.bg_subtle;
+        v.faint_bg_color = p.bg_subtle;
+        v.code_bg_color = p.bg_subtle;
+        v.override_text_color = Some(p.text);
+        v.hyperlink_color = p.accent_text;
+        v.warn_fg_color = p.warning;
+        v.error_fg_color = p.danger;
 
-        let bg_primary = Self::to_color32(theme.bg_primary);
-        let bg_secondary = Self::to_color32(theme.bg_secondary);
-        let bg_panel = Self::to_color32(theme.bg_panel);
-        let bg_selected = Self::to_color32(theme.bg_selected);
-        let bg_hover = Self::to_color32(theme.bg_hover);
-        let text_primary = Self::to_color32(theme.text_primary);
-        let text_secondary = Self::to_color32(theme.text_secondary);
-        let accent = Self::to_color32(theme.accent);
-        let border = Self::to_color32(theme.border);
-
-        visuals.panel_fill = bg_panel;
-        visuals.window_fill = bg_primary;
-        visuals.extreme_bg_color = bg_secondary;
-        visuals.faint_bg_color = bg_secondary;
-        visuals.override_text_color = Some(text_primary);
-        visuals.hyperlink_color = accent;
-        visuals.warn_fg_color = Self::to_color32(theme.warning);
-        visuals.error_fg_color = Self::to_color32(theme.danger);
-
-        let rounding = egui::Rounding::same(theme.corner_radius);
-        let card_rounding = egui::Rounding::same((theme.corner_radius + 3.0).min(16.0));
-        visuals.window_rounding = card_rounding;
-        visuals.menu_rounding = rounding;
-        visuals.window_stroke = egui::Stroke::new(1.0_f32, border);
-
-        // Material Design 3 Elevation Shadows
-        let shadow_alpha = if theme.is_dark { 110 } else { 40 };
-        visuals.window_shadow = egui::epaint::Shadow {
-            offset: egui::vec2(0.0, 4.0),
-            blur: 14.0,
-            spread: 1.0,
-            color: egui::Color32::from_black_alpha(shadow_alpha),
+        let r = theme.corner_radius.clamp(0.0, 14.0);
+        v.window_rounding = egui::Rounding::same((r + 5.0).min(16.0));
+        v.menu_rounding = egui::Rounding::same((r + 1.0).min(14.0));
+        v.window_stroke = egui::Stroke::new(1.0_f32, p.border);
+        // Modal shadow of the notes: light y12 blur32 14 %, dark y16 blur40 50 %.
+        let (y, blur, alpha) = if theme.is_dark {
+            (16.0, 40.0, 128)
+        } else {
+            (12.0, 32.0, 36)
         };
-        visuals.popup_shadow = egui::epaint::Shadow {
-            offset: egui::vec2(0.0, 3.0),
-            blur: 10.0,
-            spread: 0.5,
-            color: egui::Color32::from_black_alpha(shadow_alpha),
+        v.window_shadow = egui::epaint::Shadow {
+            offset: egui::vec2(0.0, y),
+            blur,
+            spread: 0.0,
+            color: egui::Color32::from_black_alpha(alpha),
+        };
+        v.popup_shadow = egui::epaint::Shadow {
+            offset: egui::vec2(0.0, 6.0),
+            blur: 18.0,
+            spread: 0.0,
+            color: egui::Color32::from_black_alpha(alpha / 2),
         };
 
-        visuals.selection.bg_fill = bg_selected;
-        visuals.selection.stroke = egui::Stroke::new(1.0_f32, accent);
+        // A selected row is bg-selected without a border; the text cursor is accent.
+        v.selection.bg_fill = p.bg_selected;
+        v.selection.stroke = egui::Stroke::new(1.0_f32, p.accent);
+        v.text_cursor.stroke = egui::Stroke::new(1.5_f32, p.accent);
 
-        visuals.widgets.noninteractive.bg_fill = bg_primary;
-        visuals.widgets.noninteractive.weak_bg_fill = bg_secondary;
-        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(0.6_f32, border);
-        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, text_secondary);
-        visuals.widgets.noninteractive.rounding = rounding;
+        let rounding = egui::Rounding::same(r);
+        let w = &mut v.widgets;
+        w.noninteractive.bg_fill = p.bg_surface;
+        w.noninteractive.weak_bg_fill = p.bg_subtle;
+        w.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
+        w.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, p.text_2);
+        w.noninteractive.rounding = rounding;
 
-        // Modern Explorer Borderless Ghost Button Styling (no box outline when idle)
-        visuals.widgets.inactive.bg_fill = bg_secondary;
-        visuals.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
-        visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
-        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, text_primary);
-        visuals.widgets.inactive.rounding = rounding;
+        // Buttons and inputs: a surface with the strong border; text in `text`.
+        w.inactive.bg_fill = p.bg_subtle;
+        w.inactive.weak_bg_fill = p.bg_elevated;
+        w.inactive.bg_stroke = egui::Stroke::new(1.0_f32, p.border_strong);
+        w.inactive.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
+        w.inactive.rounding = rounding;
 
-        visuals.widgets.hovered.bg_fill = bg_hover;
-        visuals.widgets.hovered.weak_bg_fill = bg_hover;
-        visuals.widgets.hovered.bg_stroke = egui::Stroke::NONE;
-        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.1_f32, text_primary);
-        visuals.widgets.hovered.rounding = rounding;
+        w.hovered.bg_fill = p.bg_hover;
+        w.hovered.weak_bg_fill = p.bg_hover;
+        w.hovered.bg_stroke = egui::Stroke::new(1.0_f32, p.border_strong);
+        w.hovered.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
+        w.hovered.rounding = rounding;
+        w.hovered.expansion = 0.0;
 
-        visuals.widgets.active.bg_fill = bg_selected;
-        visuals.widgets.active.weak_bg_fill = bg_selected;
-        visuals.widgets.active.bg_stroke = egui::Stroke::NONE;
-        visuals.widgets.active.fg_stroke = egui::Stroke::new(1.2_f32, text_primary);
-        visuals.widgets.active.rounding = rounding;
+        w.active.bg_fill = p.bg_selected;
+        w.active.weak_bg_fill = p.bg_selected;
+        w.active.bg_stroke = egui::Stroke::new(1.0_f32, p.accent);
+        w.active.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
+        w.active.rounding = rounding;
+        w.active.expansion = 0.0;
 
-        visuals.widgets.open.bg_fill = bg_selected;
-        visuals.widgets.open.weak_bg_fill = bg_selected;
-        visuals.widgets.open.bg_stroke = egui::Stroke::NONE;
-        visuals.widgets.open.fg_stroke = egui::Stroke::new(1.1_f32, text_primary);
-        visuals.widgets.open.rounding = rounding;
-
-        style.visuals = visuals;
-        style.spacing.item_spacing = egui::vec2(theme.item_spacing * 1.3, theme.item_spacing);
-        style.spacing.button_padding = egui::vec2(8.0, 4.0);
-        style.spacing.window_margin = egui::Margin::same(12.0);
-        style.spacing.menu_margin = egui::Margin::same(8.0);
-
-        let base_size = theme.font_size.clamp(10.0, 24.0);
-        style.text_styles.insert(
-            egui::TextStyle::Body,
-            egui::FontId::new(base_size, egui::FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            egui::TextStyle::Button,
-            egui::FontId::new(base_size, egui::FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            egui::TextStyle::Monospace,
-            egui::FontId::new((base_size - 0.5).max(10.0), egui::FontFamily::Monospace),
-        );
-        style.text_styles.insert(
-            egui::TextStyle::Small,
-            egui::FontId::new((base_size - 2.0).max(9.0), egui::FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            egui::TextStyle::Heading,
-            egui::FontId::new(base_size + 4.0, egui::FontFamily::Proportional),
-        );
-
-        ctx.set_style(style);
+        w.open.bg_fill = p.bg_hover;
+        w.open.weak_bg_fill = p.bg_hover;
+        w.open.bg_stroke = egui::Stroke::new(1.0_f32, p.border_strong);
+        w.open.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
+        w.open.rounding = rounding;
+        v
     }
 
     /// Draws a subtle outer border and handles 8-direction edge/corner resizing for chromeless windows (`with_decorations(false)`).

@@ -7,9 +7,15 @@ use eframe::egui::{self, Color32, RichText};
 /// The colour tokens of the design notes (section 3), for one theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Palette {
+    /// Tab strip and window head.
+    pub bg_app: Color32,
+    /// Sidebar, title bar and status bar.
+    pub bg_sidebar: Color32,
+    /// File list and preview.
     pub bg_surface: Color32,
     pub bg_elevated: Color32,
     pub bg_subtle: Color32,
+    pub bg_hover: Color32,
     pub bg_selected: Color32,
     pub border: Color32,
     pub border_strong: Color32,
@@ -34,9 +40,12 @@ const fn rgb(hex: u32) -> Color32 {
 }
 
 pub const LIGHT: Palette = Palette {
+    bg_app: rgb(0xF7F7F8),
+    bg_sidebar: rgb(0xF1F1F3),
     bg_surface: rgb(0xFFFFFF),
     bg_elevated: rgb(0xFFFFFF),
     bg_subtle: rgb(0xF4F4F6),
+    bg_hover: rgb(0xEBEBEE),
     bg_selected: rgb(0xE7E9FB),
     border: rgb(0xE3E4E8),
     border_strong: rgb(0xD2D4DA),
@@ -57,9 +66,12 @@ pub const LIGHT: Palette = Palette {
 };
 
 pub const DARK: Palette = Palette {
+    bg_app: rgb(0x0F1011),
+    bg_sidebar: rgb(0x131416),
     bg_surface: rgb(0x17181A),
     bg_elevated: rgb(0x1D1E21),
     bg_subtle: rgb(0x1B1C1F),
+    bg_hover: rgb(0x222327),
     bg_selected: rgb(0x262A45),
     border: rgb(0x25272B),
     border_strong: rgb(0x34363C),
@@ -80,18 +92,108 @@ pub const DARK: Palette = Palette {
     backdrop: Color32::from_rgba_premultiplied(0, 0, 0, 140),
 };
 
+/// `a` with `t` (0..=1) of `b` mixed in.
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
+
+fn rgb3(c: [u8; 3]) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+
+/// Where [`install`] keeps the palette of the theme in use.
+fn palette_id() -> egui::Id {
+    egui::Id::new("aifm-ui-kit-palette")
+}
+
+/// Makes `palette` the one [`Palette::of`] returns in `ctx`.
+pub fn install(ctx: &egui::Context, palette: Palette) {
+    ctx.data_mut(|d| d.insert_temp(palette_id(), palette));
+}
+
 impl Palette {
-    pub fn for_theme(dark: bool) -> &'static Palette {
+    /// The design's own light or dark palette.
+    pub fn for_theme(dark: bool) -> Palette {
         if dark {
-            &DARK
+            DARK
         } else {
-            &LIGHT
+            LIGHT
         }
     }
 
-    /// The palette matching the current egui theme.
-    pub fn of(ui: &egui::Ui) -> &'static Palette {
-        Self::for_theme(ui.visuals().dark_mode)
+    /// The palette of `theme`: its colours, and for the design colours it does not
+    /// set, colours mixed from the ones it has. The design themes give exactly
+    /// [`LIGHT`] and [`DARK`].
+    pub fn from_theme(theme: &crate::config::ThemeColors) -> Palette {
+        let t = &theme.tokens;
+        let surface = rgb3(theme.bg_panel);
+        let accent = rgb3(theme.accent);
+        let text_2 = rgb3(theme.text_secondary);
+        let border = rgb3(theme.border);
+        let soft =
+            |c: Color32, own: Option<[u8; 3]>| own.map(rgb3).unwrap_or(mix(c, surface, 0.85));
+        let success = rgb3(theme.success);
+        let warning = rgb3(theme.warning);
+        let danger = rgb3(theme.danger);
+        Palette {
+            bg_app: rgb3(theme.bg_primary),
+            bg_sidebar: t.bg_sidebar.map(rgb3).unwrap_or(rgb3(theme.bg_primary)),
+            bg_surface: surface,
+            bg_elevated: t.bg_elevated.map(rgb3).unwrap_or(surface),
+            bg_subtle: rgb3(theme.bg_secondary),
+            bg_hover: rgb3(theme.bg_hover),
+            bg_selected: rgb3(theme.bg_selected),
+            border,
+            border_strong: t
+                .border_strong
+                .map(rgb3)
+                .unwrap_or(mix(border, text_2, 0.25)),
+            text: rgb3(theme.text_primary),
+            text_2,
+            text_3: t
+                .text_tertiary
+                .map(rgb3)
+                .unwrap_or(mix(text_2, surface, 0.3)),
+            accent,
+            accent_soft: soft(accent, t.accent_soft),
+            accent_text: t.accent_text.map(rgb3).unwrap_or(accent),
+            success,
+            success_soft: soft(success, t.success_soft),
+            warning,
+            warning_soft: soft(warning, t.warning_soft),
+            danger,
+            danger_soft: soft(danger, t.danger_soft),
+            backdrop: Self::for_theme(theme.is_dark).backdrop,
+        }
+    }
+
+    /// The palette of the theme in use (see [`install`]), or the design's own light or
+    /// dark one when none was installed.
+    pub fn of_ctx(ctx: &egui::Context) -> Palette {
+        ctx.data(|d| d.get_temp(palette_id()))
+            .unwrap_or_else(|| Self::for_theme(ctx.style().visuals.dark_mode))
+    }
+
+    /// [`Self::of_ctx`] for the context of `ui`.
+    pub fn of(ui: &egui::Ui) -> Palette {
+        Self::of_ctx(ui.ctx())
+    }
+
+    /// The colour of a file kind's icon (design notes, section 3).
+    pub fn file_kind(&self, kind: FileKind) -> Color32 {
+        let dark = self.bg_surface.r() < 0x80;
+        let (light, dark_c) = match kind {
+            FileKind::Folder => (0x6E78D9, 0x8F97F2),
+            FileKind::Pdf => (0xD0494D, 0xEC6A6E),
+            FileKind::Image => (0x2B9A8C, 0x4CC0B0),
+            FileKind::Archive => (0xB7791F, 0xE2A33B),
+            FileKind::Code => (0x3B8F4F, 0x5FC277),
+            FileKind::Document => (0x3B74D1, 0x6C9CF0),
+            FileKind::Sheet => (0x2E8F5E, 0x4CB782),
+            FileKind::Other => (0x8B9099, 0x8A8F98),
+        };
+        rgb(if dark { dark_c } else { light })
     }
 
     /// Text and background colours of a chip in `tone`.
@@ -102,6 +204,46 @@ impl Palette {
             Tone::Success => (self.success, self.success_soft),
             Tone::Warning => (self.warning, self.warning_soft),
             Tone::Danger => (self.danger, self.danger_soft),
+        }
+    }
+}
+
+/// The kinds of file the design gives an icon colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    Folder,
+    Pdf,
+    Image,
+    Archive,
+    Code,
+    Document,
+    Sheet,
+    Other,
+}
+
+impl FileKind {
+    /// The kind of a file named `name` (`dir`: a folder).
+    pub fn of(name: &str, dir: bool) -> FileKind {
+        if dir {
+            return FileKind::Folder;
+        }
+        let ext = name
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        match ext.as_str() {
+            "pdf" => FileKind::Pdf,
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "heic" | "tif" | "tiff"
+            | "ico" => FileKind::Image,
+            "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "bz2" | "zst" | "msi" | "exe" | "dmg"
+            | "deb" | "rpm" | "pkg" | "apk" => FileKind::Archive,
+            "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "c" | "h" | "cpp" | "hpp" | "cs" | "go"
+            | "java" | "kt" | "swift" | "sh" | "ps1" | "bat" | "cmd" | "json" | "toml" | "yaml"
+            | "yml" | "xml" | "html" | "css" | "log" | "sql" => FileKind::Code,
+            "doc" | "docx" | "hwp" | "hwpx" | "txt" | "md" | "rtf" | "odt" | "ppt" | "pptx"
+            | "key" | "pages" => FileKind::Document,
+            "xls" | "xlsx" | "csv" | "tsv" | "ods" | "numbers" => FileKind::Sheet,
+            _ => FileKind::Other,
         }
     }
 }
@@ -151,7 +293,8 @@ pub fn chip(ui: &mut egui::Ui, text: impl Into<String>, tone: Tone) -> egui::Res
 /// A screen or section title with an optional grey line under it.
 pub fn title(ui: &mut egui::Ui, text: &str, sub: Option<&str>) {
     let p = Palette::of(ui);
-    ui.label(RichText::new(text).size(16.0).strong().color(p.text));
+    let family = crate::fonts::strong(ui.ctx());
+    ui.label(RichText::new(text).size(16.0).family(family).color(p.text));
     if let Some(sub) = sub {
         ui.label(RichText::new(sub).small().color(p.text_2));
     }
@@ -322,7 +465,7 @@ pub fn modal<R>(
     width: f32,
     add: impl FnOnce(&mut egui::Ui) -> R,
 ) -> ModalResponse<R> {
-    let p = Palette::for_theme(ctx.style().visuals.dark_mode);
+    let p = Palette::of_ctx(ctx);
     let screen = ctx.screen_rect();
     let backdrop_clicked = egui::Area::new(egui::Id::new((id, "backdrop")))
         .order(egui::Order::Foreground)
@@ -394,8 +537,63 @@ mod tests {
         assert_eq!(DARK.accent, Color32::from_rgb(0x6C, 0x76, 0xE0));
         assert_eq!(LIGHT.warning_soft, Color32::from_rgb(0xFB, 0xF1, 0xDF));
         assert_eq!(DARK.bg_surface, Color32::from_rgb(0x17, 0x18, 0x1A));
-        assert_eq!(Palette::for_theme(true), &DARK);
-        assert_eq!(Palette::for_theme(false), &LIGHT);
+        assert_eq!(Palette::for_theme(true), DARK);
+        assert_eq!(Palette::for_theme(false), LIGHT);
+    }
+
+    /// The design themes of the settings give exactly the design's palettes.
+    #[test]
+    fn the_default_themes_are_the_design_palettes() {
+        use crate::config::ThemeColors;
+        assert_eq!(Palette::from_theme(&ThemeColors::default_light()), LIGHT);
+        assert_eq!(Palette::from_theme(&ThemeColors::default_dark()), DARK);
+    }
+
+    /// An older theme without the new colours gets ones mixed from its own.
+    #[test]
+    fn older_themes_get_mixed_colours() {
+        use crate::config::ThemeColors;
+        let t = ThemeColors::nord_frost();
+        let p = Palette::from_theme(&t);
+        assert_eq!(p.accent, rgb3(t.accent));
+        assert_eq!(p.accent_text, rgb3(t.accent));
+        assert_eq!(p.bg_elevated, rgb3(t.bg_panel));
+        assert_eq!(p.accent_soft, mix(rgb3(t.accent), rgb3(t.bg_panel), 0.85));
+        assert_ne!(p.accent_soft, p.accent);
+        assert_eq!(p.backdrop, DARK.backdrop);
+    }
+
+    #[test]
+    fn mix_goes_from_one_colour_to_the_other() {
+        let a = Color32::from_rgb(0, 100, 200);
+        let b = Color32::from_rgb(200, 100, 0);
+        assert_eq!(mix(a, b, 0.0), a);
+        assert_eq!(mix(a, b, 1.0), b);
+        assert_eq!(mix(a, b, 0.5), Color32::from_rgb(100, 100, 100));
+    }
+
+    #[test]
+    fn the_installed_palette_is_the_one_used() {
+        let ctx = egui::Context::default();
+        let dark = ctx.style().visuals.dark_mode;
+        assert_eq!(Palette::of_ctx(&ctx), Palette::for_theme(dark));
+        let other = Palette::for_theme(!dark);
+        install(&ctx, other);
+        assert_eq!(Palette::of_ctx(&ctx), other);
+    }
+
+    #[test]
+    fn file_kinds_follow_the_extension() {
+        assert_eq!(FileKind::of("a.PDF", false), FileKind::Pdf);
+        assert_eq!(FileKind::of("photo.jpeg", false), FileKind::Image);
+        assert_eq!(FileKind::of("x.tar.gz", false), FileKind::Archive);
+        assert_eq!(FileKind::of("main.rs", false), FileKind::Code);
+        assert_eq!(FileKind::of("notes.md", false), FileKind::Document);
+        assert_eq!(FileKind::of("q.xlsx", false), FileKind::Sheet);
+        assert_eq!(FileKind::of("README", false), FileKind::Other);
+        assert_eq!(FileKind::of("photos.jpg", true), FileKind::Folder);
+        assert_eq!(LIGHT.file_kind(FileKind::Pdf), rgb(0xD0494D));
+        assert_eq!(DARK.file_kind(FileKind::Pdf), rgb(0xEC6A6E));
     }
 
     #[test]
