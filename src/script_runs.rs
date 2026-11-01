@@ -12,6 +12,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::script_safety::{within, ChangeKind, Plan};
 
@@ -36,10 +37,18 @@ pub enum Entry {
     },
     /// A path that was not there before the script ran.
     Created { path: PathBuf, dir: bool },
-    /// A folder the run made empty. Only what the journal names inside it is the
-    /// run's: its own entries, later in the journal, are taken back first, and the
-    /// folder is removed only once it is empty. Anything else in it keeps it.
+    /// A folder the run made empty, or one a copy made. Only what the journal names
+    /// inside it is the run's: its own entries, later in the journal, are taken back
+    /// first, and the folder is removed only once it is empty. Anything else in it
+    /// keeps it.
     MadeDir { path: PathBuf },
+    /// A file a copy made, `len` bytes with SHA-256 `sha256`. It is taken back only
+    /// while it is still that file: one changed or put there by someone else stays.
+    Copied {
+        path: PathBuf,
+        len: u64,
+        sha256: String,
+    },
     /// A new folder about to be made at `to`, or a copy about to be written under the
     /// passing name `part` and renamed to `to`. Only `part` is the run's, and only
     /// while its name carries the run's random `nonce` and it is no larger than the
@@ -598,6 +607,8 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
         let mut crossed = false;
         // A made folder kept for what is left in it, and those names.
         let mut kept: Option<Vec<String>> = None;
+        // A copied file left because it is no longer what the copy wrote.
+        let mut changed = false;
         let mut mv = |from: &Path, to: &Path| match move_path(from, to) {
             Ok(()) => true,
             Err(e) => {
@@ -641,6 +652,15 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
                         && mv(path, &slot(&away, i, path))
                 }
             },
+            Entry::Copied { path, len, sha256 } => match fs::symlink_metadata(path) {
+                Err(_) => true,
+                Ok(m) if !parent_inside(path, &root) || !m.is_file() => false,
+                Ok(m) if m.len() != *len || file_sha256(path).ok().as_ref() != Some(sha256) => {
+                    changed = true;
+                    false
+                }
+                Ok(_) => mv(path, &slot(&away, i, path)),
+            },
             // Whatever is at `to` is not the run's without a `Created` entry.
             Entry::Intent { part: None, .. } => true,
             // Removed only when empty: what is left in it is not the run's.
@@ -676,6 +696,7 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
             Entry::Moved { from, .. } => from,
             Entry::Created { path, .. }
             | Entry::MadeDir { path }
+            | Entry::Copied { path, .. }
             | Entry::Intent {
                 part: Some(path), ..
             } => path,
@@ -700,6 +721,15 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
                     at.display(),
                     names.join(", ")
                 )
+            });
+        } else if changed {
+            out.skipped.push(if is_ko {
+                format!(
+                    "'{}'은(는) 복사한 뒤 내용이 바뀌어 남겨 두었습니다",
+                    at.display()
+                )
+            } else {
+                format!("Kept '{}': it changed after it was copied", at.display())
             });
         } else if crossed {
             out.other_drive += 1;
@@ -740,11 +770,19 @@ fn touched(e: &Entry) -> Vec<&Path> {
         Entry::Moved { from, to, .. } => vec![from, to],
         Entry::Created { path, .. }
         | Entry::MadeDir { path }
+        | Entry::Copied { path, .. }
         | Entry::Intent {
             part: Some(path), ..
         } => vec![path],
         Entry::Intent { part: None, .. } => Vec::new(),
     }
+}
+
+/// SHA-256 of the file `p`'s contents, in hex.
+pub(crate) fn file_sha256(p: &Path) -> io::Result<String> {
+    let mut h = Sha256::new();
+    io::copy(&mut fs::File::open(p)?, &mut h)?;
+    Ok(hex::encode(h.finalize()))
 }
 
 /// Bytes in the files under `p` (or of the file `p`), links not followed.

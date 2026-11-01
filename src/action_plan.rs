@@ -921,6 +921,8 @@ struct Copying<'a> {
     cancel: &'a AtomicBool,
     /// The run's random nonce, in its passing names.
     nonce: &'a str,
+    /// How many more files and folders the run's copies may make (and journal).
+    entries: usize,
 }
 
 /// How much of a file is copied between checks of the stop request.
@@ -960,14 +962,47 @@ fn in_words(e: &io::Error, is_ko: bool) -> String {
     }
 }
 
-/// Copies `from` to `to`, which must not exist, refusing links, within the budget.
-/// A stop request is checked before each file and folder and between chunks. When
-/// `to` is there already, the error says so ([`is_taken`]).
-fn copy_new(from: &Path, to: &Path, cp: &mut Copying) -> io::Result<()> {
-    copy_in(from, to, cp, true)
+/// What a copy made, relative to its top (`""` is the top itself), in the order it
+/// made them: each folder before what is in it, and each file with its length and
+/// SHA-256.
+type Made = Vec<(PathBuf, Option<(u64, String)>)>;
+
+/// Copies `from` to `to`, which must not exist, refusing links, within the budget
+/// and the count of files and folders. A stop request is checked before each file
+/// and folder and between chunks. When `to` is there already, the error says so
+/// ([`is_taken`]).
+fn copy_new(from: &Path, to: &Path, cp: &mut Copying) -> io::Result<Made> {
+    let mut made = Vec::new();
+    copy_in(from, to, cp, Path::new(""), &mut made)?;
+    Ok(made)
 }
 
-fn copy_in(from: &Path, to: &Path, cp: &mut Copying, top: bool) -> io::Result<()> {
+/// A file being written that keeps the SHA-256 of what went into it.
+struct Hashed<'a> {
+    to: &'a mut fs::File,
+    h: Sha256,
+}
+
+impl io::Write for Hashed<'_> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let n = self.to.write(b)?;
+        self.h.update(&b[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.to.flush()
+    }
+}
+
+fn copy_in(
+    from: &Path,
+    to: &Path,
+    cp: &mut Copying,
+    rel: &Path,
+    made: &mut Made,
+) -> io::Result<()> {
+    let top = rel.as_os_str().is_empty();
     let taken = |e: io::Error| {
         if top && e.kind() == io::ErrorKind::AlreadyExists {
             let name = to.file_name().unwrap_or_default().to_string_lossy();
@@ -983,11 +1018,20 @@ fn copy_in(from: &Path, to: &Path, cp: &mut Copying, top: bool) -> io::Result<()
     if meta.file_type().is_symlink() {
         return Err(io::Error::other(format!("link: {}", from.display())));
     }
+    // Each one is journaled: the count stays within what the check allowed.
+    if cp.entries == 0 {
+        return Err(io::Error::other(format!(
+            "the copies hold more than {COPY_ENTRY_LIMIT} files and folders"
+        )));
+    }
+    cp.entries -= 1;
     if meta.is_dir() {
         fs::create_dir(to).map_err(taken)?;
+        made.push((rel.to_path_buf(), None));
         for e in fs::read_dir(from)? {
             let e = e?;
-            copy_in(&e.path(), &to.join(e.file_name()), cp, false)?;
+            let name = e.file_name();
+            copy_in(&e.path(), &to.join(&name), cp, &rel.join(&name), made)?;
         }
         return Ok(());
     }
@@ -997,6 +1041,10 @@ fn copy_in(from: &Path, to: &Path, cp: &mut Copying, top: bool) -> io::Result<()
         .create_new(true)
         .open(to)
         .map_err(taken)?;
+    let mut dst = Hashed {
+        to: &mut dst,
+        h: Sha256::new(),
+    };
     let mut n = 0;
     loop {
         let got = io::copy(&mut (&mut src).take(COPY_CHUNK), &mut dst)?;
@@ -1012,8 +1060,9 @@ fn copy_in(from: &Path, to: &Path, cp: &mut Copying, top: bool) -> io::Result<()
         return Err(io::Error::other("the copies are larger than 1 GiB"));
     }
     cp.budget -= n;
-    dst.set_permissions(kept(meta.permissions()))?;
-    dst.sync_all()
+    made.push((rel.to_path_buf(), Some((n, hex::encode(dst.h.finalize())))));
+    dst.to.set_permissions(kept(meta.permissions()))?;
+    dst.to.sync_all()
 }
 
 /// The name a copy to `to` is written under until it is whole: in the same folder,
@@ -1237,6 +1286,7 @@ pub fn execute(
         budget: COPY_LIMIT,
         cancel,
         nonce: &nonce,
+        entries: COPY_ENTRY_LIMIT,
     };
     let mut done = 0;
     let mut error = None;
@@ -1378,17 +1428,35 @@ fn run_step(
             });
             write(log)?;
             before_act(journal);
-            if let Err(e) = copy_new(&from, &part, cp).and_then(|()| rename_new(&part, &to)) {
-                if is_taken(&e) {
-                    // The passing name is someone else's: nothing here is ours.
-                    log.entries.pop();
-                    // A failed write is tried again when the run ends.
-                    let _ = write(log);
+            let made = match copy_new(&from, &part, cp)
+                .and_then(|made| rename_new(&part, &to).map(|()| made))
+            {
+                Ok(made) => made,
+                Err(e) => {
+                    if is_taken(&e) {
+                        // The passing name is someone else's: nothing here is ours.
+                        log.entries.pop();
+                        // A failed write is tried again when the run ends.
+                        let _ = write(log);
+                    }
+                    return Err(e);
                 }
-                return Err(e);
-            }
+            };
             script_runs::sync_parent(&to);
-            log.entries.push(Entry::Created { path: to, dir });
+            // Each file and folder the copy made, folders before what is in them:
+            // undo takes back, deepest first, only files still as copied and
+            // folders left empty, so what someone else put in or changed stays.
+            for (rel, file) in made {
+                let path = if rel.as_os_str().is_empty() {
+                    to.clone()
+                } else {
+                    to.join(rel)
+                };
+                log.entries.push(match file {
+                    None => Entry::MadeDir { path },
+                    Some((len, sha256)) => Entry::Copied { path, len, sha256 },
+                });
+            }
             write(log)?;
         }
         ChangeKind::Move => {
@@ -2029,11 +2097,12 @@ mod tests {
         );
         assert_eq!(read(out.run_dir.join("trash/5/docs/c.txt")), "b");
         let journal = script_runs::read_log(&out.run_dir.join("log.json")).unwrap();
-        // Six steps, and the intents of the copy and the two new folders.
-        assert_eq!(journal.entries.len(), 9);
+        // Six steps (the copy as its folder and its file), and the intents of the
+        // copy and the two new folders.
+        assert_eq!(journal.entries.len(), 10);
         let undone = script_runs::undo(&out.run_dir, true).unwrap();
         assert!(undone.complete, "{:?}", undone.skipped);
-        assert_eq!(undone.restored, 6);
+        assert_eq!(undone.restored, 7);
         assert_eq!(tree(&f.root), before);
         assert_eq!(read(f.root.join("docs/b.txt")), "b");
     }
@@ -2192,6 +2261,7 @@ mod tests {
             budget: 0,
             cancel: &go,
             nonce: "",
+            entries: COPY_ENTRY_LIMIT,
         };
         let r = copy_new(&f.root.join("docs"), &f.root.join("d3"), &mut cp);
         assert!(r.is_err());
@@ -2219,6 +2289,7 @@ mod tests {
             budget: 10,
             cancel: &go,
             nonce: "",
+            entries: COPY_ENTRY_LIMIT,
         };
         copy_new(&f.root.join("docs"), &f.root.join("d2"), &mut cp).unwrap();
         assert_eq!(cp.budget, 9);
@@ -3069,6 +3140,7 @@ mod tests {
                 let state = match log.entries.last().unwrap() {
                     Entry::Created { path, .. } => ("created", path.exists()),
                     Entry::MadeDir { path } => ("made", path.exists()),
+                    Entry::Copied { path, .. } => ("copied", path.exists()),
                     Entry::Intent { part, to, .. } => (
                         "intent",
                         part.as_ref().is_some_and(|p| p.exists()) || to.exists(),
@@ -3123,6 +3195,7 @@ mod tests {
             budget: 0,
             cancel: &stop,
             nonce,
+            entries: COPY_ENTRY_LIMIT,
         };
         let e = run_step(&c, &c.steps[0], 0, &run_dir, &journal, &mut log, &mut cp);
         assert!(e.is_err());
@@ -3173,6 +3246,7 @@ mod tests {
             budget: COPY_LIMIT,
             cancel: &stop,
             nonce: "",
+            entries: COPY_ENTRY_LIMIT,
         };
         let e = copy_new(&f.root.join("docs"), &f.root.join("d2"), &mut cp).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::Interrupted);
