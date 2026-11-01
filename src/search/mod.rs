@@ -2,3 +2,4 @@
 //! docx files, kept in a local index that follows changes to the folder.
 
 pub mod extract;
+pub mod tokenize;
