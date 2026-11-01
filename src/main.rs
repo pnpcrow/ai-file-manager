@@ -48,6 +48,8 @@ fn show_message(text_ko: String, text_en: String) -> eframe::Result<()> {
 }
 
 fn main() -> eframe::Result<()> {
+    // Started again to read one PDF or docx for search: does only that.
+    ai_file_manager::search::worker::run_if_asked();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let folder = folder_argument(&cwd);
     // First of all, before anything reads settings or writes files: is another copy of

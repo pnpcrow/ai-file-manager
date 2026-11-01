@@ -1,0 +1,336 @@
+//! PDF and docx text is read in a child process: the app's own program started again
+//! with [`WORKER_ARG`]. Whatever a file does to the reader (crash, run out of memory or
+//! stack, hang) ends only the child; the file is then found by name only.
+//!
+//! The child gets the file's kind and bytes on stdin and writes its answer on stdout
+//! after [`ANSWER_MARK`]. It may use at most [`CHILD_MEMORY`] of address space (unix:
+//! `RLIMIT_AS`, which macOS does not enforce; Windows: a job object's process memory
+//! limit), and is killed after the timeout it is given.
+
+use super::extract::{ExtractError, Kind, MAX_CHARS, MAX_DOC_BYTES};
+use std::io::{Read, Write};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+/// The first argument that makes the program read one document and exit.
+pub const WORKER_ARG: &str = "--extract-worker";
+/// What comes before the child's answer, so other output is never taken for one.
+const ANSWER_MARK: &[u8] = b"\0AIFM-EXTRACT-ANSWER-1\0";
+/// Most address space the child may use.
+pub const CHILD_MEMORY: u64 = 2 << 30;
+/// Longest answer read from the child: [`MAX_CHARS`] characters as JSON.
+const MAX_ANSWER_BYTES: u64 = (MAX_CHARS as u64) * 4 * 6 + 1024;
+
+/// In `main`, before anything else: when started as a reader, reads one document and
+/// exits.
+pub fn run_if_asked() {
+    if std::env::args_os().nth(1).is_some_and(|a| a == WORKER_ARG) {
+        serve();
+        std::process::exit(0);
+    }
+}
+
+fn kind_byte(kind: Kind) -> u8 {
+    match kind {
+        Kind::Text => 0,
+        Kind::Pdf => 1,
+        Kind::Docx => 2,
+    }
+}
+
+fn kind_of_byte(b: u8) -> Option<Kind> {
+    match b {
+        0 => Some(Kind::Text),
+        1 => Some(Kind::Pdf),
+        2 => Some(Kind::Docx),
+        _ => None,
+    }
+}
+
+/// The child: reads the kind and the bytes, writes the answer.
+fn serve() {
+    // Ends itself if the app is gone and nobody kills it.
+    std::thread::spawn(|| {
+        std::thread::sleep(super::extract::PDF_TIMEOUT * 3);
+        std::process::exit(2);
+    });
+    let mut input = Vec::new();
+    let read = std::io::stdin()
+        .lock()
+        .take(MAX_DOC_BYTES + 2)
+        .read_to_end(&mut input);
+    #[cfg(test)]
+    tests::act_up(&input);
+    let answer = match (read, input.split_first()) {
+        (Ok(_), Some((&k, bytes))) => match kind_of_byte(k) {
+            Some(kind) => {
+                let bytes = bytes.to_vec();
+                drop(input);
+                std::panic::catch_unwind(move || super::extract::read_document(kind, bytes))
+                    .unwrap_or_else(|_| Err(ExtractError::Unreadable("the reader failed".into())))
+            }
+            None => Err(ExtractError::Io("unknown kind".into())),
+        },
+        (Ok(_), None) => Err(ExtractError::Io("nothing to read".into())),
+        (Err(e), _) => Err(ExtractError::Io(e.to_string())),
+    };
+    let Ok(json) = serde_json::to_vec(&answer) else {
+        return;
+    };
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(ANSWER_MARK);
+    let _ = out.write_all(&json);
+    let _ = out.flush();
+}
+
+/// The command that starts a child reader.
+fn child_command() -> std::io::Result<Command> {
+    let exe = std::env::current_exe()?;
+    let mut cmd = Command::new(exe);
+    #[cfg(not(test))]
+    cmd.arg(WORKER_ARG);
+    // Tests run in the test program: its test `child_entry` serves.
+    #[cfg(test)]
+    cmd.args([
+        "search::worker::tests::child_entry",
+        "--exact",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+        "-q",
+    ])
+    .env(tests::CHILD_ENV, "1");
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: runs in the child between fork and exec and only calls
+        // async-signal-safe functions; errors are ignored (the timeout still holds).
+        unsafe {
+            cmd.pre_exec(|| {
+                let limit = libc::rlimit {
+                    rlim_cur: CHILD_MEMORY as libc::rlim_t,
+                    rlim_max: CHILD_MEMORY as libc::rlim_t,
+                };
+                libc::setrlimit(libc::RLIMIT_AS, &limit);
+                // Ends with the thread that started it (the search worker).
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    Ok(cmd)
+}
+
+/// The text of a PDF or docx, read by a child process that is given at most `timeout`.
+/// A child that ends without an answer (a crash, out of memory or stack) gives
+/// [`ExtractError::Unreadable`]; one that takes too long is killed and gives
+/// [`ExtractError::TimedOut`].
+pub fn read_in_child(
+    kind: Kind,
+    bytes: Vec<u8>,
+    timeout: Duration,
+) -> Result<String, ExtractError> {
+    let io = |e: std::io::Error| ExtractError::Io(format!("cannot start the reader: {e}"));
+    let mut child = child_command().map_err(io)?.spawn().map_err(io)?;
+    #[cfg(windows)]
+    let _job = win::limit(&child);
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(ExtractError::Io("cannot start the reader".into()));
+    };
+    let writer = std::thread::spawn(move || {
+        // A child that stopped reading makes this fail; its answer tells why.
+        let _ = stdin
+            .write_all(&[kind_byte(kind)])
+            .and_then(|()| stdin.write_all(&bytes));
+    });
+    let (tx, rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = stdout.take(MAX_ANSWER_BYTES).read_to_end(&mut out);
+        let _ = tx.send(out);
+    });
+    let out = rx.recv_timeout(timeout);
+    if out.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait();
+    let _ = writer.join();
+    let _ = reader.join();
+    let Ok(out) = out else {
+        return Err(ExtractError::TimedOut);
+    };
+    answer(&out).unwrap_or_else(|| {
+        let how = match status {
+            Ok(s) => s.to_string(),
+            Err(e) => e.to_string(),
+        };
+        Err(ExtractError::Unreadable(format!(
+            "the reader stopped without an answer ({how})"
+        )))
+    })
+}
+
+/// The answer after the last [`ANSWER_MARK`] in the child's output.
+fn answer(out: &[u8]) -> Option<Result<String, ExtractError>> {
+    let at = out
+        .windows(ANSWER_MARK.len())
+        .rposition(|w| w == ANSWER_MARK)?;
+    serde_json::from_slice(&out[at + ANSWER_MARK.len()..]).ok()
+}
+
+#[cfg(windows)]
+mod win {
+    use super::CHILD_MEMORY;
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    };
+
+    /// A job holding one child: closing it ends the child.
+    pub struct Job(HANDLE);
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: our open handle, closed once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// Puts `child` in a job of its own with the memory limit. None if that fails:
+    /// the child then has only the timeout.
+    pub fn limit(child: &Child) -> Option<Job> {
+        // SAFETY: no name and default security; the handle is checked.
+        let h = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if h.is_null() {
+            return None;
+        }
+        let job = Job(h);
+        // SAFETY: all-zero is a valid JOBOBJECT_EXTENDED_LIMIT_INFORMATION.
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        info.ProcessMemoryLimit = CHILD_MEMORY as usize;
+        // SAFETY: `info` is the structure the class names, with its size.
+        let set = unsafe {
+            SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        // SAFETY: both handles are open; the child's is owned by `child`.
+        let ok = set != 0
+            && unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE) } != 0;
+        ok.then_some(job)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// Set for a test program started as a child reader.
+    pub const CHILD_ENV: &str = "AIFM_EXTRACT_CHILD";
+
+    /// The child side of [`read_in_child`] in tests: the test program started again
+    /// runs only this test.
+    #[test]
+    #[ignore = "run by read_in_child as a child process"]
+    fn child_entry() {
+        if std::env::var_os(CHILD_ENV).is_some() {
+            serve();
+            std::process::exit(0);
+        }
+    }
+
+    /// Files whose bytes start with `%TEST-` make the child misbehave.
+    pub fn act_up(input: &[u8]) {
+        let Some(what) = input.get(1..).and_then(|b| b.strip_prefix(b"%TEST-")) else {
+            return;
+        };
+        if what.starts_with(b"ABORT") {
+            std::process::abort();
+        } else if what.starts_with(b"OOM") {
+            // More than the child may use: the allocation fails and the child aborts.
+            let v = vec![1u8; (CHILD_MEMORY * 2) as usize];
+            std::hint::black_box(&v);
+        } else if what.starts_with(b"STACK") {
+            fn deeper(n: u64) -> u64 {
+                if n == u64::MAX {
+                    return 0;
+                }
+                let pad = std::hint::black_box([n; 64]);
+                deeper(n + 1) + pad[0]
+            }
+            std::hint::black_box(deeper(0));
+        } else if what.starts_with(b"HANG") {
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        } else if what.starts_with(b"PANIC") {
+            panic!("a reader bug");
+        }
+    }
+
+    fn read(bytes: &[u8]) -> Result<String, ExtractError> {
+        read_in_child(Kind::Pdf, bytes.to_vec(), Duration::from_secs(2))
+    }
+
+    #[test]
+    fn a_child_that_dies_gives_an_error_not_a_crash() {
+        // Only Linux enforces the memory limit the "OOM" child runs into.
+        let kinds: &[&str] = if cfg!(any(target_os = "linux", target_os = "android")) {
+            &["ABORT", "OOM", "STACK", "PANIC"]
+        } else {
+            &["ABORT", "STACK", "PANIC"]
+        };
+        for what in kinds {
+            let r = read(format!("%TEST-{what}").as_bytes());
+            assert!(
+                matches!(&r, Err(ExtractError::Unreadable(e)) if e.contains("without an answer")),
+                "{what}: {r:?}"
+            );
+        }
+        let started = std::time::Instant::now();
+        assert_eq!(read(b"%TEST-HANG"), Err(ExtractError::TimedOut));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_child_reads_a_pdf_and_a_docx() {
+        let pdf = super::super::extract::tests::tiny_pdf("child budget");
+        let text = read_in_child(Kind::Pdf, pdf, Duration::from_secs(20)).unwrap();
+        assert!(text.contains("child budget"), "{text:?}");
+        let r = read_in_child(Kind::Docx, b"not a zip".to_vec(), Duration::from_secs(20));
+        assert!(matches!(r, Err(ExtractError::Unreadable(_))), "{r:?}");
+    }
+
+    #[test]
+    fn only_the_last_mark_starts_the_answer() {
+        let mut out = b"running 1 test\n".to_vec();
+        out.extend_from_slice(ANSWER_MARK);
+        out.extend_from_slice(b"junk");
+        out.extend_from_slice(ANSWER_MARK);
+        out.extend_from_slice(br#"{"Ok":"text"}"#);
+        assert_eq!(answer(&out), Some(Ok("text".into())));
+        assert_eq!(answer(b"no mark"), None);
+    }
+}

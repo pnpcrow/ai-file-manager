@@ -1,16 +1,16 @@
 //! Text of the files search reads: plain text and Markdown, PDF and docx.
 //!
 //! Limits (PR 11): text files up to [`MAX_TEXT_BYTES`], PDF and docx up to
-//! [`MAX_DOC_BYTES`], and at most [`MAX_CHARS`] characters kept per file. A PDF that
-//! makes the extractor panic, takes longer than [`PDF_TIMEOUT`], or whose compressed
-//! streams unpack to more than [`MAX_PDF_UNPACKED_BYTES`], gives an error instead;
-//! the file is still found by name.
+//! [`MAX_DOC_BYTES`], and at most [`MAX_CHARS`] characters kept per file. PDF and
+//! docx are read in a child process (see [`super::worker`]): one that crashes, runs
+//! out of memory or takes longer than [`PDF_TIMEOUT`] gives an error, and the file is
+//! still found by name. A PDF whose compressed streams unpack to more than
+//! [`MAX_PDF_UNPACKED_BYTES`], or that draws too much, is refused before reading.
 
 use std::cell::Cell;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
-use std::sync::{mpsc, Condvar, Mutex};
 use std::time::Duration;
 
 /// Characters kept per file (about 100 pages of text).
@@ -27,7 +27,7 @@ pub const MAX_DOCX_XML_BYTES: u64 = 64 * 1024 * 1024;
 /// reading thread, so this is counted first. Encrypted PDFs, whose streams cannot be
 /// counted before they are decrypted, are not read.
 pub const MAX_PDF_UNPACKED_BYTES: u64 = 128 * 1024 * 1024;
-/// Longest a single PDF may take.
+/// Longest reading a single PDF or docx may take, child process included.
 pub const PDF_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,7 +38,7 @@ pub enum Kind {
 }
 
 /// Bumped when extraction changes, so files are read again.
-pub const EXTRACTOR_VERSION: u32 = 2;
+pub const EXTRACTOR_VERSION: u32 = 3;
 
 /// The kind of file search reads the text of, by extension.
 pub fn kind_of(path: &Path) -> Option<Kind> {
@@ -51,7 +51,7 @@ pub fn kind_of(path: &Path) -> Option<Kind> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ExtractError {
     TooLarge(u64),
     Io(String),
@@ -59,8 +59,6 @@ pub enum ExtractError {
     TimedOut,
     /// The PDF's compressed streams unpack to more than this many bytes.
     UnpacksTooLarge(u64),
-    /// An earlier PDF that took too long is still being read.
-    Busy,
 }
 
 impl std::fmt::Display for ExtractError {
@@ -73,7 +71,6 @@ impl std::fmt::Display for ExtractError {
             ExtractError::UnpacksTooLarge(n) => {
                 write!(f, "the file unpacks to more than {n} bytes")
             }
-            ExtractError::Busy => write!(f, "an earlier PDF is still being read"),
         }
     }
 }
@@ -109,9 +106,30 @@ fn extract_kind(file: fs::File, kind: Kind) -> Result<String, ExtractError> {
         return Err(ExtractError::TooLarge(len));
     }
     let bytes = read_at_most(file, limit)?;
+    match kind {
+        Kind::Text => Ok(cap_chars(decode_text(&bytes), MAX_CHARS)),
+        Kind::Pdf | Kind::Docx => {
+            let timeout = timeout_for(&bytes);
+            super::worker::read_in_child(kind, bytes, timeout)
+        }
+    }
+}
+
+/// [`PDF_TIMEOUT`]; tests stand in for a reader that hangs with a short one.
+fn timeout_for(_bytes: &[u8]) -> Duration {
+    #[cfg(test)]
+    if _bytes.starts_with(b"%TEST-") {
+        return Duration::from_secs(2);
+    }
+    PDF_TIMEOUT
+}
+
+/// The text of a PDF or docx, at most [`MAX_CHARS`] characters, read in this process:
+/// what the child process runs (see [`super::worker`]).
+pub(crate) fn read_document(kind: Kind, bytes: Vec<u8>) -> Result<String, ExtractError> {
     let text = match kind {
         Kind::Text => decode_text(&bytes),
-        Kind::Pdf => pdf_text(bytes, PDF_TIMEOUT)?,
+        Kind::Pdf => pdf_text(bytes)?,
         Kind::Docx => docx_text(&bytes)?,
     };
     Ok(cap_chars(text, MAX_CHARS))
@@ -941,8 +959,8 @@ fn pdf_unpacked_size(bytes: &[u8], cap: u64) -> Result<u64, Uncountable> {
     Ok(sum)
 }
 
-/// PDF text on its own thread: a panic or a hang in the extractor gives an error.
-fn pdf_text(bytes: Vec<u8>, timeout: Duration) -> Result<String, ExtractError> {
+/// PDF text, after checks that refuse what would take too much memory or time.
+fn pdf_text(bytes: Vec<u8>) -> Result<String, ExtractError> {
     match pdf_unpacked_size(&bytes, MAX_PDF_UNPACKED_BYTES) {
         Ok(n) if n > MAX_PDF_UNPACKED_BYTES => {
             return Err(ExtractError::UnpacksTooLarge(MAX_PDF_UNPACKED_BYTES));
@@ -957,16 +975,16 @@ fn pdf_text(bytes: Vec<u8>, timeout: Duration) -> Result<String, ExtractError> {
             ));
         }
     }
-    on_reader_thread(timeout, move || -> Result<String, String> {
-        // As `pdf_extract::extract_text_from_mem`, with the drawing checked first.
+    // As `pdf_extract::extract_text_from_mem`, with the drawing checked first.
+    let read = || -> Result<String, String> {
         let doc = pdf_extract::Document::load_mem(&bytes).map_err(|e| e.to_string())?;
         pdf_drawing_fits(&doc)?;
         let mut text = String::new();
         let mut out = pdf_extract::PlainTextOutput::new(&mut text);
         pdf_extract::output_doc(&doc, &mut out).map_err(|e| e.to_string())?;
         Ok(text)
-    })?
-    .map_err(ExtractError::Unreadable)
+    };
+    read().map_err(ExtractError::Unreadable)
 }
 
 /// Most `Do` (draw an object) steps the reader may take in a PDF, counted through
@@ -1189,49 +1207,6 @@ fn pdf_drawing_fits(doc: &pdf_extract::Document) -> Result<(), String> {
     Ok(())
 }
 
-/// PDF reader threads still running: one that timed out goes on in the background
-/// (a thread cannot be stopped), so at most one runs at a time and the next PDF
-/// waits for it.
-static READERS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
-
-/// `read` on its own thread, giving up after `timeout`. While an earlier reader that
-/// timed out still runs, waits up to `timeout` for it to finish, else gives
-/// [`ExtractError::Busy`] without starting another.
-fn on_reader_thread<T: Send + 'static>(
-    timeout: Duration,
-    read: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, ExtractError> {
-    let (lock, done) = &READERS;
-    let running = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let (mut running, _) = done
-        .wait_timeout_while(running, timeout, |n| *n > 0)
-        .unwrap_or_else(|e| e.into_inner());
-    if *running > 0 {
-        return Err(ExtractError::Busy);
-    }
-    *running += 1;
-    drop(running);
-    let (tx, rx) = mpsc::channel();
-    let spawned = std::thread::Builder::new()
-        .name("search-pdf".into())
-        .spawn(move || {
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read));
-            let _ = tx.send(r);
-            let (lock, done) = &READERS;
-            *lock.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
-            done.notify_all();
-        });
-    if let Err(e) = spawned {
-        *lock.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
-        return Err(ExtractError::Io(e.to_string()));
-    }
-    match rx.recv_timeout(timeout) {
-        Ok(Ok(r)) => Ok(r),
-        Ok(Err(_)) => Err(ExtractError::Unreadable("the PDF reader failed".into())),
-        Err(_) => Err(ExtractError::TimedOut),
-    }
-}
-
 /// The text of a docx: `w:t` runs, with tabs, line breaks and a line per paragraph.
 pub fn docx_text(bytes: &[u8]) -> Result<String, ExtractError> {
     let bad = |e: &dyn std::fmt::Display| ExtractError::Unreadable(e.to_string());
@@ -1404,44 +1379,14 @@ pub(crate) mod tests {
 
     #[test]
     fn a_broken_pdf_is_an_error_not_a_panic() {
-        let r = pdf_text(b"%PDF-1.4 garbage".to_vec(), PDF_TIMEOUT);
+        let r = pdf_text(b"%PDF-1.4 garbage".to_vec());
         assert!(matches!(r, Err(ExtractError::Unreadable(_))), "{r:?}");
-    }
-
-    /// A reader that timed out keeps running; the next waits for it and is not
-    /// started while it runs, so at most one lingers.
-    #[test]
-    fn a_reader_that_timed_out_holds_back_the_next() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
-        let short = Duration::from_millis(300);
-        let (go, wait) = mpsc::channel::<()>();
-        let wait = Arc::new(Mutex::new(wait));
-        // Other tests read PDFs too: try again while one of theirs runs.
-        let slow = loop {
-            let wait = wait.clone();
-            let r = on_reader_thread(short, move || {
-                let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(60));
-                1
-            });
-            if r != Err(ExtractError::Busy) {
-                break r;
-            }
-        };
-        assert_eq!(slow, Err(ExtractError::TimedOut));
-        let started = Arc::new(AtomicBool::new(false));
-        let s = started.clone();
-        let next = on_reader_thread(short, move || s.store(true, Ordering::SeqCst));
-        assert_eq!(next, Err(ExtractError::Busy));
-        assert!(!started.load(Ordering::SeqCst));
-        go.send(()).unwrap();
-        assert_eq!(on_reader_thread(PDF_TIMEOUT, || 3), Ok(3));
     }
 
     #[test]
     fn a_real_pdf_gives_its_text() {
         let pdf = tiny_pdf("Quarterly budget");
-        let text = pdf_text(pdf, PDF_TIMEOUT).unwrap();
+        let text = pdf_text(pdf).unwrap();
         assert!(text.contains("Quarterly budget"), "{text:?}");
     }
 
@@ -1508,7 +1453,7 @@ pub(crate) mod tests {
             Ok(0)
         );
         // Under the cap the text is read.
-        let text = pdf_text(pdf, PDF_TIMEOUT).unwrap();
+        let text = pdf_text(pdf).unwrap();
         assert!(text.contains("Quarterly budget"), "{text:?}");
     }
 
@@ -1520,7 +1465,7 @@ pub(crate) mod tests {
             assert!(bomb.len() < 2 * 1024 * 1024, "{}", bomb.len());
             let t0 = std::time::Instant::now();
             assert_eq!(
-                pdf_text(bomb, PDF_TIMEOUT),
+                pdf_text(bomb),
                 Err(ExtractError::UnpacksTooLarge(MAX_PDF_UNPACKED_BYTES))
             );
             assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
@@ -1718,7 +1663,7 @@ pub(crate) mod tests {
             raw_pdf("/Filter /LZWDecode", "\n", &lzw(&small, true), ""),
             raw_pdf(late, "\n", &late_small, ""),
         ] {
-            let text = pdf_text(pdf, PDF_TIMEOUT).unwrap();
+            let text = pdf_text(pdf).unwrap();
             assert!(text.contains("bombmarker"), "{text:?}");
         }
     }
@@ -1771,10 +1716,7 @@ pub(crate) mod tests {
                 Err(Uncountable::TooComplex),
                 "{dict}"
             );
-            assert!(matches!(
-                pdf_text(pdf, PDF_TIMEOUT),
-                Err(ExtractError::Unreadable(_))
-            ));
+            assert!(matches!(pdf_text(pdf), Err(ExtractError::Unreadable(_))));
         }
         // Rows at the limit are allowed.
         let at_limit = format!(
@@ -1815,7 +1757,7 @@ pub(crate) mod tests {
             pdf_unpacked_size(&pdf, u64::MAX),
             Ok(2 * 100 + 2 * rows.len() as u64)
         );
-        let text = pdf_text(pdf, PDF_TIMEOUT).unwrap();
+        let text = pdf_text(pdf).unwrap();
         assert!(text.contains("bombmarker"), "{text:?}");
     }
 
@@ -1827,7 +1769,7 @@ pub(crate) mod tests {
         let text = b"BT /F1 12 Tf 72 700 Td (see << /Encrypt 5 0 R >> here) Tj ET";
         let pdf = raw_pdf("", "\n", text, "");
         assert_eq!(pdf_unpacked_size(&pdf, u64::MAX), Ok(0));
-        let read = pdf_text(pdf, PDF_TIMEOUT).unwrap();
+        let read = pdf_text(pdf).unwrap();
         assert!(read.contains("here"), "{read:?}");
         let packed = zlib(&page_with(10));
         let pdf = raw_pdf("/Filter /FlateDecode", "\n", &packed, "");
@@ -1910,6 +1852,37 @@ pub(crate) mod tests {
         out
     }
 
+    /// PDFs that break the reader (a form drawing itself with glued words, a font
+    /// mapping four billion codes) give an error for that file only; this process
+    /// goes on, and reads the next file.
+    #[test]
+    fn pdfs_that_break_the_reader_give_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let itself = forms_pdf(
+            b"BT /F1 12 Tf 72 700 Td (recurpage) Tj ET /Fm1 Do",
+            &[("Fm1", 0)],
+            &[FormSpec {
+                own: Some(&[("Fm1", 0)]),
+                content: b"/Fm1 0Do",
+            }],
+        );
+        let cmap = b"begincmap\n1 begincodespacerange <00000000> <FFFFFFFF> endcodespacerange\n\
+            1 beginbfrange\n<00000000> <FFFFFFFF> <00000000>\nendbfrange\nendcmap\n";
+        let codes = tiny_pdf_with("tumarker", Some(cmap));
+        for (name, pdf) in [("itself.pdf", itself), ("codes.pdf", codes)] {
+            let path = dir.path().join(name);
+            fs::write(&path, pdf).unwrap();
+            let r = extract(&path).unwrap();
+            assert!(
+                matches!(r, Err(ExtractError::Unreadable(_) | ExtractError::TimedOut)),
+                "{name}: {r:?}"
+            );
+        }
+        let ok = dir.path().join("ok.pdf");
+        fs::write(&ok, tiny_pdf("still reading")).unwrap();
+        assert!(extract(&ok).unwrap().unwrap().contains("still reading"));
+    }
+
     struct FormSpec<'a> {
         own: Option<&'a [(&'a str, usize)]>,
         content: &'a [u8],
@@ -1923,7 +1896,7 @@ pub(crate) mod tests {
         let text = b"BT /F1 12 Tf 72 700 Td (formmarker) Tj ET".as_slice();
         let refused = |pdf: Vec<u8>, why: &str| {
             let started = std::time::Instant::now();
-            let r = pdf_text(pdf, PDF_TIMEOUT);
+            let r = pdf_text(pdf);
             assert!(
                 matches!(&r, Err(ExtractError::Unreadable(e)) if e.contains("draws too much")),
                 "{why}: {r:?}"
@@ -2016,7 +1989,7 @@ pub(crate) mod tests {
             content: text,
         };
         let pdf = forms_pdf(b"/Fm1 Do /Fm1 Do /Fm1 Do", &[("Fm1", 0)], &[outer, inner]);
-        let read = pdf_text(pdf, PDF_TIMEOUT).unwrap();
+        let read = pdf_text(pdf).unwrap();
         assert_eq!(read.matches("formmarker").count(), 3, "{read:?}");
     }
 
@@ -2041,7 +2014,7 @@ pub(crate) mod tests {
         doc.trailer.set("Root", catalog);
         let mut pdf = Vec::new();
         doc.save_to(&mut pdf).unwrap();
-        let r = pdf_text(pdf, PDF_TIMEOUT);
+        let r = pdf_text(pdf);
         assert!(
             matches!(&r, Err(ExtractError::Unreadable(e)) if e.contains("loop")),
             "{r:?}"
@@ -2077,10 +2050,7 @@ pub(crate) mod tests {
                 Err(want),
                 "{dict} {trailer}"
             );
-            assert!(matches!(
-                pdf_text(pdf, PDF_TIMEOUT),
-                Err(ExtractError::Unreadable(_))
-            ));
+            assert!(matches!(pdf_text(pdf), Err(ExtractError::Unreadable(_))));
         }
         // Nesting past the limit.
         let deep = format!("/A {}{}", "[".repeat(40), "]".repeat(40));
@@ -2126,13 +2096,23 @@ pub(crate) mod tests {
 
     /// A one-page PDF with `text` in Helvetica, built with lopdf.
     pub(crate) fn tiny_pdf(text: &str) -> Vec<u8> {
+        tiny_pdf_with(text, None)
+    }
+
+    /// [`tiny_pdf`], its font mapped to Unicode by `to_unicode` when given.
+    fn tiny_pdf_with(text: &str, to_unicode: Option<&[u8]>) -> Vec<u8> {
         use lopdf::content::{Content, Operation};
         use lopdf::{dictionary, Document, Object, Stream};
         let mut doc = Document::with_version("1.5");
         let pages_id = doc.new_object_id();
-        let font_id = doc.add_object(dictionary! {
+        let mut font = dictionary! {
             "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
-        });
+        };
+        if let Some(cmap) = to_unicode {
+            let id = doc.add_object(Stream::new(dictionary! {}, cmap.to_vec()));
+            font.set("ToUnicode", id);
+        }
+        let font_id = doc.add_object(font);
         let resources_id = doc.add_object(dictionary! {
             "Font" => dictionary! { "F1" => font_id },
         });

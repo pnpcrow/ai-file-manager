@@ -13,3 +13,4 @@ pub mod query;
 pub mod text;
 pub mod tokenize;
 pub mod vectors;
+pub mod worker;

@@ -24,8 +24,6 @@ const EMBED_BACKOFF: Duration = Duration::from_secs(60);
 pub const MAX_HITS: usize = 200;
 /// File events are gathered for this long before they are handled.
 const DEBOUNCE: Duration = Duration::from_secs(2);
-/// How often files held back by a slow PDF are tried again.
-const RETRY_HELD_BACK: Duration = Duration::from_secs(60);
 
 /// The models search may use; local only.
 pub trait Models: Send + Sync {
@@ -240,8 +238,6 @@ struct Todo {
     embed: Vec<String>,
     embed_total: usize,
     embed_after: Option<Instant>,
-    /// When files held back by a slow PDF are tried again.
-    retry_after: Option<Instant>,
     uncommitted: usize,
     last_commit: Option<Instant>,
 }
@@ -399,16 +395,6 @@ impl Worker {
 
     /// Does one piece of work; false when there is none.
     fn step(&mut self, ix: &mut FolderIndex, todo: &mut Todo) -> bool {
-        // Files held back by a slow PDF go after the others, and not more often than
-        // every RETRY_HELD_BACK, so a PDF that stays slow does not keep the rest waiting.
-        if todo.read.is_empty() && todo.retry_after.is_none_or(|t| Instant::now() >= t) {
-            let held = ix.take_deferred();
-            if !held.is_empty() {
-                todo.read.extend(held);
-                todo.read_total = todo.read.len();
-                todo.retry_after = Some(Instant::now() + RETRY_HELD_BACK);
-            }
-        }
         if let Some(rel) = todo.read.pop_first() {
             let _ = ix.update(&rel);
             todo.uncommitted += 1;
@@ -695,25 +681,24 @@ mod tests {
         }
     }
 
-    /// A PDF held back by a slow one waits until the other files are read, is tried
-    /// again only after a while, and the next scan reads it again too.
+    /// A PDF that hangs its reader costs only its timeout: the other files are read,
+    /// and it is found by name only and not read again until it changes.
     #[test]
     fn a_slow_pdf_does_not_hold_back_other_files() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("folder");
         std::fs::create_dir_all(&root).unwrap();
-        for name in ["0-held-back.pdf", "a.txt", "b.txt"] {
+        std::fs::write(root.join("0-slow.pdf"), "%TEST-HANG").unwrap();
+        for name in ["a.txt", "b.txt"] {
             std::fs::write(root.join(name), "words").unwrap();
         }
         let mut w = worker(&root, tmp.path().join("search"));
         let mut ix = w.open().unwrap();
         let mut todo = Todo::default();
         w.rescan(&mut ix, &mut todo);
-        let mut steps = 0;
-        while w.step(&mut ix, &mut todo) {
-            steps += 1;
-            assert!(steps < 20, "the held-back PDF keeps the worker busy");
-        }
+        let started = Instant::now();
+        while w.step(&mut ix, &mut todo) {}
+        assert!(started.elapsed() < Duration::from_secs(15));
         for name in ["a.txt", "b.txt"] {
             assert_eq!(
                 ix.entry(name).unwrap().text,
@@ -721,13 +706,14 @@ mod tests {
                 "{name}"
             );
         }
-        let held = ix.entry("0-held-back.pdf").unwrap();
-        assert_eq!(held.mtime, (0, 0));
-        assert_eq!(ix.scan().changed, ["0-held-back.pdf"]);
-        // Tried again once the wait is over.
-        todo.retry_after = Some(Instant::now());
-        assert!(w.step(&mut ix, &mut todo));
-        assert!(!w.step(&mut ix, &mut todo));
+        let slow = ix.entry("0-slow.pdf").unwrap();
+        assert_eq!(
+            slow.text,
+            super::super::index::Text::Skipped(
+                super::super::extract::ExtractError::TimedOut.to_string()
+            )
+        );
+        assert!(ix.scan().changed.is_empty());
     }
 
     /// A watcher event for a file the index has as it is (a read, say) reads nothing.
