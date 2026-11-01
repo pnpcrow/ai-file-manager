@@ -17,7 +17,7 @@ use ai_file_manager::i18n::I18n;
 use ai_file_manager::image_editor::{apply_image_operation, ImageEditOp, SaveTargetMode};
 use ai_file_manager::preview::{PreviewContent, QuickLookPreview};
 use ai_file_manager::tabs_windows::WindowManager;
-use ai_file_manager::tty::{parse_ansi_spans, TtyManager};
+use ai_file_manager::tty::{parse_ansi_spans, TermColor, TtyManager};
 use eframe::egui;
 use image::{GenericImageView, ImageBuffer, Rgba};
 use std::fs;
@@ -294,13 +294,12 @@ fn test_large_ai_agent_and_script_security_gate() {
 
 #[test]
 fn test_tty_ansi_parser_and_session_management() {
-    let spans = parse_ansi_spans(
-        "\x1b[32mSUCCESS:\x1b[0m Build finished",
-        egui::Color32::WHITE,
-    );
+    let spans = parse_ansi_spans("\x1b[32mSUCCESS:\x1b[0m Build finished", TermColor::Text);
     assert_eq!(spans.len(), 2);
     assert_eq!(spans[0].text, "SUCCESS:");
+    assert_eq!(spans[0].color, TermColor::Ansi(2));
     assert_eq!(spans[1].text, " Build finished");
+    assert_eq!(spans[1].color, TermColor::Text);
 
     let tmp = tempdir().unwrap();
     let sample_file = tmp.path().join("tty_test_한글파일.txt");
@@ -377,16 +376,24 @@ fn test_quick_look_preview_modes_and_selection_sync() {
 }
 
 #[test]
-fn test_material_app_icon_generation() {
+fn test_app_icon_is_embedded() {
     let icon_data = ai_file_manager::icon::build_app_icon_data();
     assert_eq!(icon_data.width, 64);
     assert_eq!(icon_data.height, 64);
     assert_eq!(icon_data.rgba.len(), 64 * 64 * 4);
 
-    let assets_dir = std::path::Path::new("assets");
-    ai_file_manager::icon::save_app_icon_assets(assets_dir).unwrap();
-    assert!(assets_dir.join("app_icon.png").exists());
-    assert!(assets_dir.join("app_icon.ico").exists());
+    // Writes into a scratch folder, never into the repository's own assets.
+    let tmp = tempdir().unwrap();
+    let assets_dir = tmp.path().join("assets");
+    ai_file_manager::icon::save_app_icon_assets(&assets_dir).unwrap();
+    assert_eq!(
+        std::fs::read(assets_dir.join("app_icon.png")).unwrap(),
+        ai_file_manager::icon::APP_ICON_256_PNG
+    );
+    assert_eq!(
+        std::fs::read(assets_dir.join("app_icon.ico")).unwrap(),
+        ai_file_manager::icon::APP_ICON_ICO
+    );
 }
 
 #[test]
@@ -1287,6 +1294,18 @@ fn test_user_visible_ai_text_makes_no_inflated_claims() {
             ]
             .map(String::from),
         );
+        for kind in ToolbarActionKind::all() {
+            texts.extend([kind.name(&i18n), kind.describe(&i18n)].map(String::from));
+        }
+        for t in builtin_organize_templates() {
+            texts.extend([t.name(&i18n), t.desc(&i18n)].map(String::from));
+        }
+        for t in builtin_rename_templates() {
+            texts.extend([t.name(&i18n), t.desc(&i18n)].map(String::from));
+        }
+        for t in builtin_conflict_templates() {
+            texts.extend([t.name(&i18n), t.desc(&i18n)].map(String::from));
+        }
     }
 
     let banned = [

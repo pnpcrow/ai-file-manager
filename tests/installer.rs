@@ -1231,7 +1231,13 @@ fn a_launch_during_another_install_is_counted_later() {
     let ctx = egui::Context::default();
     let mut draw = || {
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| hub.render(ui, ctx, true));
+            egui::CentralPanel::default().show(ctx, |ui| {
+                hub.render(
+                    ui,
+                    ctx,
+                    &ai_file_manager::i18n::I18n::new(ai_file_manager::config::Language::Korean),
+                )
+            });
         });
     };
     let held = InstallLock::try_acquire(&w.layout).unwrap();

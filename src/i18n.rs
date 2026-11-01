@@ -10,6 +10,20 @@ impl I18n {
         Self { lang }
     }
 
+    /// Whether the language is Korean, for text that has only Korean and English yet.
+    pub fn is_ko(&self) -> bool {
+        self.lang == Language::Korean
+    }
+
+    /// Korean or English, for callers that still pass `is_ko`.
+    pub fn ko_or_en(is_ko: bool) -> Self {
+        Self::new(if is_ko {
+            Language::Korean
+        } else {
+            Language::English
+        })
+    }
+
     pub fn app_title(&self) -> &'static str {
         match self.lang {
             Language::Korean => "AI 커맨더 파일 매니저",
@@ -476,6 +490,1715 @@ impl I18n {
             Language::ChineseSimplified => "🗔 移动标签页到其他窗口",
             Language::Spanish => "🗔 Mover Pestaña a Ventana",
             Language::German => "🗔 Tab in Fenster verschieben",
+        }
+    }
+
+    /// The entry of `texts` for this language, in the order Korean, English, Japanese,
+    /// Chinese (Simplified), Spanish, German.
+    pub fn pick(&self, texts: [&'static str; 6]) -> &'static str {
+        texts[match self.lang {
+            Language::Korean => 0,
+            Language::English => 1,
+            Language::Japanese => 2,
+            Language::ChineseSimplified => 3,
+            Language::Spanish => 4,
+            Language::German => 5,
+        }]
+    }
+
+    /// The kind column and preview label of a file category.
+    pub fn file_kind(&self, category: crate::fs_engine::FileCategory) -> &'static str {
+        use crate::fs_engine::FileCategory as C;
+        self.pick(match category {
+            C::ParentDir => [
+                "상위 폴더",
+                "Parent folder",
+                "親フォルダー",
+                "上级文件夹",
+                "Carpeta superior",
+                "Übergeordneter Ordner",
+            ],
+            C::Directory => [
+                "폴더",
+                "Folder",
+                "フォルダー",
+                "文件夹",
+                "Carpeta",
+                "Ordner",
+            ],
+            C::Image => ["이미지", "Image", "画像", "图片", "Imagen", "Bild"],
+            C::Video => ["동영상", "Video", "動画", "视频", "Vídeo", "Video"],
+            C::Audio => ["오디오", "Audio", "オーディオ", "音频", "Audio", "Audio"],
+            C::Pdf => [
+                "PDF 문서",
+                "PDF document",
+                "PDF 文書",
+                "PDF 文档",
+                "Documento PDF",
+                "PDF-Dokument",
+            ],
+            C::Document => ["문서", "Document", "文書", "文档", "Documento", "Dokument"],
+            C::Text => ["텍스트", "Text", "テキスト", "文本", "Texto", "Text"],
+            C::Code => [
+                "소스 코드",
+                "Source code",
+                "ソースコード",
+                "源代码",
+                "Código fuente",
+                "Quellcode",
+            ],
+            C::Archive => [
+                "압축 파일",
+                "Archive",
+                "圧縮ファイル",
+                "压缩文件",
+                "Archivo comprimido",
+                "Archiv",
+            ],
+            C::Executable => [
+                "실행 파일",
+                "Program",
+                "実行ファイル",
+                "可执行文件",
+                "Ejecutable",
+                "Programm",
+            ],
+            C::Binary => ["파일", "File", "ファイル", "文件", "Archivo", "Datei"],
+        })
+    }
+
+    // Explorer layout (U2)
+    pub fn nav_quick_access(&self) -> &'static str {
+        self.pick([
+            "빠른 접근",
+            "Quick access",
+            "クイックアクセス",
+            "快速访问",
+            "Acceso rápido",
+            "Schnellzugriff",
+        ])
+    }
+
+    pub fn nav_home(&self) -> &'static str {
+        self.pick(["홈", "Home", "ホーム", "主目录", "Inicio", "Startseite"])
+    }
+
+    pub fn nav_desktop(&self) -> &'static str {
+        self.pick([
+            "바탕 화면",
+            "Desktop",
+            "デスクトップ",
+            "桌面",
+            "Escritorio",
+            "Desktop",
+        ])
+    }
+
+    pub fn nav_downloads(&self) -> &'static str {
+        self.pick([
+            "다운로드",
+            "Downloads",
+            "ダウンロード",
+            "下载",
+            "Descargas",
+            "Downloads",
+        ])
+    }
+
+    pub fn nav_documents(&self) -> &'static str {
+        self.pick([
+            "문서",
+            "Documents",
+            "ドキュメント",
+            "文档",
+            "Documentos",
+            "Dokumente",
+        ])
+    }
+
+    pub fn nav_pictures(&self) -> &'static str {
+        self.pick(["사진", "Pictures", "ピクチャ", "图片", "Imágenes", "Bilder"])
+    }
+
+    pub fn nav_drives(&self) -> &'static str {
+        self.pick([
+            "드라이브",
+            "Drives",
+            "ドライブ",
+            "驱动器",
+            "Unidades",
+            "Laufwerke",
+        ])
+    }
+
+    pub fn nav_bookmarks(&self) -> &'static str {
+        self.pick([
+            "즐겨찾기",
+            "Bookmarks",
+            "お気に入り",
+            "收藏夹",
+            "Favoritos",
+            "Favoriten",
+        ])
+    }
+
+    pub fn nav_no_bookmarks(&self) -> &'static str {
+        self.pick([
+            "즐겨찾기가 없습니다",
+            "No bookmarks yet",
+            "お気に入りはありません",
+            "还没有收藏",
+            "Aún no hay favoritos",
+            "Noch keine Favoriten",
+        ])
+    }
+
+    pub fn nav_ai_tasks(&self) -> &'static str {
+        self.pick([
+            "AI 작업",
+            "AI tasks",
+            "AI 作業",
+            "AI 任务",
+            "Tareas de IA",
+            "KI-Aufgaben",
+        ])
+    }
+
+    pub fn ai_task_classify(&self) -> &'static str {
+        self.pick([
+            "분류 제안",
+            "Suggest folders",
+            "分類の提案",
+            "分类建议",
+            "Sugerir carpetas",
+            "Ordner vorschlagen",
+        ])
+    }
+
+    pub fn ai_task_rename(&self) -> &'static str {
+        self.pick([
+            "이름 정리",
+            "Tidy names",
+            "名前の整理",
+            "整理名称",
+            "Ordenar nombres",
+            "Namen aufräumen",
+        ])
+    }
+
+    pub fn ai_task_duplicates(&self) -> &'static str {
+        self.pick([
+            "중복 찾기",
+            "Find duplicates",
+            "重複を探す",
+            "查找重复",
+            "Buscar duplicados",
+            "Duplikate finden",
+        ])
+    }
+
+    pub fn ai_task_script(&self) -> &'static str {
+        self.pick([
+            "작업 스크립트",
+            "Task script",
+            "作業スクリプト",
+            "任务脚本",
+            "Script de tarea",
+            "Aufgabenskript",
+        ])
+    }
+
+    pub fn ai_route_heading(&self) -> &'static str {
+        self.pick([
+            "요청 경로",
+            "Where requests go",
+            "リクエストの送信先",
+            "请求发往",
+            "Destino de las solicitudes",
+            "Wohin Anfragen gehen",
+        ])
+    }
+
+    pub fn ai_connections_button(&self) -> &'static str {
+        self.pick([
+            "AI 연결 설정",
+            "AI connections",
+            "AI 接続設定",
+            "AI 连接设置",
+            "Conexiones de IA",
+            "KI-Verbindungen",
+        ])
+    }
+
+    pub fn ai_route_external(&self) -> &'static str {
+        self.pick([
+            "외부 전송",
+            "Sent outside",
+            "外部に送信",
+            "发送到外部",
+            "Se envía fuera",
+            "Wird nach außen gesendet",
+        ])
+    }
+
+    pub fn ai_route_this_pc(&self) -> &'static str {
+        self.pick([
+            "내 PC의 서버",
+            "Server on this PC",
+            "この PC のサーバー",
+            "本机服务器",
+            "Servidor en este PC",
+            "Server auf diesem PC",
+        ])
+    }
+
+    pub fn ai_route_local(&self) -> &'static str {
+        self.pick([
+            "로컬 모델",
+            "Local model",
+            "ローカルモデル",
+            "本地模型",
+            "Modelo local",
+            "Lokales Modell",
+        ])
+    }
+
+    pub fn ai_route_rules(&self) -> &'static str {
+        self.pick([
+            "AI 연결 없음",
+            "No AI connection",
+            "AI 接続なし",
+            "无 AI 连接",
+            "Sin conexión de IA",
+            "Keine KI-Verbindung",
+        ])
+    }
+
+    pub fn ai_route_rules_hint(&self) -> &'static str {
+        self.pick([
+            "규칙 템플릿으로 스크립트를 만듭니다.",
+            "Scripts come from rule templates.",
+            "ルールのテンプレートからスクリプトを作ります。",
+            "将用规则模板生成脚本。",
+            "Los scripts salen de plantillas de reglas.",
+            "Skripte entstehen aus Regelvorlagen.",
+        ])
+    }
+
+    pub fn ai_context_line(&self, dir: &str, selected: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("{dir} · 선택 {selected}개"),
+            Language::English => format!("{dir} · {selected} selected"),
+            Language::Japanese => format!("{dir} · {selected} 件選択"),
+            Language::ChineseSimplified => format!("{dir} · 已选 {selected} 项"),
+            Language::Spanish => format!("{dir} · {selected} seleccionados"),
+            Language::German => format!("{dir} · {selected} ausgewählt"),
+        }
+    }
+
+    pub fn ai_disconnected(&self, secs: u64) -> String {
+        match self.lang {
+            Language::Korean => format!("끊김 ({secs}초 뒤 다시 시도)"),
+            Language::English => format!("Disconnected (retrying in {secs} s)"),
+            Language::Japanese => format!("切断 ({secs} 秒後に再試行)"),
+            Language::ChineseSimplified => format!("已断开 ({secs} 秒后重试)"),
+            Language::Spanish => format!("Desconectado (reintento en {secs} s)"),
+            Language::German => format!("Getrennt (neuer Versuch in {secs} s)"),
+        }
+    }
+
+    pub fn ai_reconnect(&self) -> &'static str {
+        self.pick([
+            "다시 연결",
+            "Reconnect",
+            "再接続",
+            "重新连接",
+            "Reconectar",
+            "Neu verbinden",
+        ])
+    }
+
+    pub fn ai_install_script_model(&self) -> &'static str {
+        self.pick([
+            "로컬 스크립트 모델 설치…",
+            "Install the local script model…",
+            "ローカルのスクリプトモデルをインストール…",
+            "安装本地脚本模型…",
+            "Instalar el modelo local de scripts…",
+            "Lokales Skriptmodell installieren…",
+        ])
+    }
+
+    pub fn ai_preparing_script_model(&self) -> &'static str {
+        self.pick([
+            "로컬 스크립트 모델 준비 중…",
+            "Getting the local script model ready…",
+            "ローカルのスクリプトモデルを準備中…",
+            "正在准备本地脚本模型…",
+            "Preparando el modelo local de scripts…",
+            "Lokales Skriptmodell wird vorbereitet…",
+        ])
+    }
+
+    pub fn ai_preview_sent(&self) -> &'static str {
+        self.pick([
+            "보낼 내용 미리보기",
+            "Preview what is sent",
+            "送信内容のプレビュー",
+            "预览发送内容",
+            "Ver lo que se envía",
+            "Vorschau des Gesendeten",
+        ])
+    }
+
+    pub fn ai_try_again(&self) -> &'static str {
+        self.pick([
+            "다시 시도",
+            "Try again",
+            "再試行",
+            "重试",
+            "Reintentar",
+            "Erneut versuchen",
+        ])
+    }
+
+    pub fn common_cancel(&self) -> &'static str {
+        self.pick([
+            "취소",
+            "Cancel",
+            "キャンセル",
+            "取消",
+            "Cancelar",
+            "Abbrechen",
+        ])
+    }
+
+    pub fn describe_image(&self) -> &'static str {
+        self.pick([
+            "이미지 설명",
+            "Describe image",
+            "画像を説明",
+            "描述图片",
+            "Describir imagen",
+            "Bild beschreiben",
+        ])
+    }
+
+    pub fn describe_again(&self) -> &'static str {
+        self.pick([
+            "다시 설명 받기",
+            "Describe again",
+            "もう一度説明",
+            "重新描述",
+            "Describir de nuevo",
+            "Erneut beschreiben",
+        ])
+    }
+
+    pub fn describe_answer(&self) -> &'static str {
+        self.pick([
+            "AI 설명",
+            "AI description",
+            "AI による説明",
+            "AI 描述",
+            "Descripción de la IA",
+            "KI-Beschreibung",
+        ])
+    }
+
+    pub fn describe_preparing(&self) -> &'static str {
+        self.pick([
+            "로컬 이미지 이해 모델을 준비하는 중…",
+            "Preparing the local image model…",
+            "ローカルの画像モデルを準備中…",
+            "正在准备本地图像模型…",
+            "Preparando el modelo local de imágenes…",
+            "Lokales Bildmodell wird vorbereitet…",
+        ])
+    }
+
+    pub fn describe_reading(&self) -> &'static str {
+        self.pick([
+            "이미지를 읽는 중…",
+            "Reading the image…",
+            "画像を読み取り中…",
+            "正在读取图片…",
+            "Leyendo la imagen…",
+            "Bild wird gelesen…",
+        ])
+    }
+
+    pub fn describe_install(&self) -> &'static str {
+        self.pick([
+            "이미지 이해 설치…",
+            "Install image understanding…",
+            "画像理解をインストール…",
+            "安装图像理解…",
+            "Instalar comprensión de imágenes…",
+            "Bildverständnis installieren…",
+        ])
+    }
+
+    pub fn needle3_auto_conflict_check(&self) -> &'static str {
+        self.pick([
+            "복사/이동 충돌 시 자동 분석",
+            "Analyze copy/move conflicts automatically",
+            "コピー/移動の競合を自動で分析",
+            "复制/移动冲突时自动分析",
+            "Analizar conflictos de copia/movimiento automáticamente",
+            "Kopier-/Verschiebekonflikte automatisch analysieren",
+        ])
+    }
+
+    pub fn needle3_local_features(&self) -> &'static str {
+        self.pick([
+            "로컬 AI 기능 설치",
+            "Local AI features",
+            "ローカル AI 機能",
+            "本地 AI 功能",
+            "Funciones de IA locales",
+            "Lokale KI-Funktionen",
+        ])
+    }
+
+    pub fn dlg_new_folder(&self) -> &'static str {
+        self.pick([
+            "새 폴더",
+            "New folder",
+            "新しいフォルダー",
+            "新建文件夹",
+            "Nueva carpeta",
+            "Neuer Ordner",
+        ])
+    }
+
+    pub fn dlg_new_file(&self) -> &'static str {
+        self.pick([
+            "새 텍스트 파일",
+            "New text file",
+            "新しいテキストファイル",
+            "新建文本文件",
+            "Nuevo archivo de texto",
+            "Neue Textdatei",
+        ])
+    }
+
+    pub fn dlg_rename(&self) -> &'static str {
+        self.pick([
+            "이름 바꾸기",
+            "Rename",
+            "名前を変更",
+            "重命名",
+            "Cambiar nombre",
+            "Umbenennen",
+        ])
+    }
+
+    pub fn dlg_delete(&self) -> &'static str {
+        self.pick(["삭제", "Delete", "削除", "删除", "Eliminar", "Löschen"])
+    }
+
+    pub fn dlg_delete_button(&self) -> &'static str {
+        self.pick([
+            "영구 삭제",
+            "Delete permanently",
+            "完全に削除",
+            "永久删除",
+            "Eliminar para siempre",
+            "Endgültig löschen",
+        ])
+    }
+
+    pub fn dlg_create(&self) -> &'static str {
+        self.pick(["만들기", "Create", "作成", "创建", "Crear", "Erstellen"])
+    }
+
+    pub fn dlg_save(&self) -> &'static str {
+        self.pick(["저장", "Save", "保存", "保存", "Guardar", "Speichern"])
+    }
+
+    pub fn dlg_location(&self, dir: &str) -> String {
+        match self.lang {
+            Language::Korean => format!("위치: {dir}"),
+            Language::English => format!("In {dir}"),
+            Language::Japanese => format!("場所: {dir}"),
+            Language::ChineseSimplified => format!("位置: {dir}"),
+            Language::Spanish => format!("En {dir}"),
+            Language::German => format!("In {dir}"),
+        }
+    }
+
+    pub fn dlg_delete_question(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("항목 {n}개를 영구 삭제할까요? 되돌릴 수 없습니다."),
+            Language::English => format!("Delete {n} item(s) permanently? This cannot be undone."),
+            Language::Japanese => format!("{n} 件を完全に削除しますか? 元に戻せません。"),
+            Language::ChineseSimplified => format!("要永久删除 {n} 项吗? 此操作无法撤销。"),
+            Language::Spanish => {
+                format!("¿Eliminar {n} elemento(s) para siempre? No se puede deshacer.")
+            }
+            Language::German => {
+                format!("{n} Element(e) endgültig löschen? Das lässt sich nicht rückgängig machen.")
+            }
+        }
+    }
+
+    pub fn status_created(&self, path: &str) -> String {
+        match self.lang {
+            Language::Korean => format!("만들었습니다: {path}"),
+            Language::English => format!("Created {path}"),
+            Language::Japanese => format!("作成しました: {path}"),
+            Language::ChineseSimplified => format!("已创建: {path}"),
+            Language::Spanish => format!("Creado: {path}"),
+            Language::German => format!("Erstellt: {path}"),
+        }
+    }
+
+    pub fn status_deleted(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("항목 {n}개를 삭제했습니다"),
+            Language::English => format!("Deleted {n} item(s)"),
+            Language::Japanese => format!("{n} 件を削除しました"),
+            Language::ChineseSimplified => format!("已删除 {n} 项"),
+            Language::Spanish => format!("{n} elemento(s) eliminados"),
+            Language::German => format!("{n} Element(e) gelöscht"),
+        }
+    }
+
+    /// Why the rename dialog cannot use the name typed.
+    pub fn rename_error(&self, e: &crate::fs_engine::RenameError) -> String {
+        use crate::fs_engine::RenameError as E;
+        let text = match e {
+            E::EmptyName => [
+                "새 이름을 입력하세요.",
+                "Type a new name.",
+                "新しい名前を入力してください。",
+                "请输入新名称。",
+                "Escribe un nombre nuevo.",
+                "Geben Sie einen neuen Namen ein.",
+            ],
+            E::DotName => [
+                "'.'이나 '..'은 이름으로 쓸 수 없습니다.",
+                "'.' and '..' cannot be used as a name.",
+                "「.」や「..」は名前に使えません。",
+                "不能使用“.”或“..”作为名称。",
+                "'.' y '..' no se pueden usar como nombre.",
+                "„.“ und „..“ sind als Name nicht erlaubt.",
+            ],
+            E::HasSeparator => [
+                "이름에 / 나 \\ 를 넣을 수 없습니다.",
+                "A name cannot contain / or \\.",
+                "名前に / や \\ は使えません。",
+                "名称不能包含 / 或 \\。",
+                "Un nombre no puede contener / ni \\.",
+                "Ein Name darf weder / noch \\ enthalten.",
+            ],
+            E::Exists => [
+                "같은 이름의 항목이 이미 있습니다. 덮어쓰지 않습니다.",
+                "An item with this name already exists. It is not overwritten.",
+                "同じ名前の項目がすでにあります。上書きはしません。",
+                "已存在同名项目，不会覆盖。",
+                "Ya existe un elemento con ese nombre. No se sobrescribe.",
+                "Ein Element mit diesem Namen existiert bereits. Es wird nicht überschrieben.",
+            ],
+            E::Failed(msg) => {
+                let lead = self.pick([
+                    "이름을 바꾸지 못했습니다",
+                    "Could not rename",
+                    "名前を変更できませんでした",
+                    "无法重命名",
+                    "No se pudo cambiar el nombre",
+                    "Umbenennen fehlgeschlagen",
+                ]);
+                return format!("{lead}: {msg}");
+            }
+        };
+        self.pick(text).to_string()
+    }
+
+    pub fn common_close(&self) -> &'static str {
+        self.pick(["닫기", "Close", "閉じる", "关闭", "Cerrar", "Schließen"])
+    }
+
+    pub fn tool_checksums(&self) -> &'static str {
+        self.pick([
+            "체크섬 (SHA-256 · MD5)",
+            "Checksums (SHA-256 · MD5)",
+            "チェックサム (SHA-256 · MD5)",
+            "校验和 (SHA-256 · MD5)",
+            "Sumas de verificación (SHA-256 · MD5)",
+            "Prüfsummen (SHA-256 · MD5)",
+        ])
+    }
+
+    pub fn tool_compare(&self) -> &'static str {
+        self.pick([
+            "파일 비교",
+            "Compare files",
+            "ファイルの比較",
+            "比较文件",
+            "Comparar archivos",
+            "Dateien vergleichen",
+        ])
+    }
+
+    pub fn tool_left(&self) -> &'static str {
+        self.pick(["왼쪽", "Left", "左", "左侧", "Izquierda", "Links"])
+    }
+
+    pub fn tool_right(&self) -> &'static str {
+        self.pick(["오른쪽", "Right", "右", "右侧", "Derecha", "Rechts"])
+    }
+
+    pub fn tool_identical(&self) -> &'static str {
+        self.pick([
+            "두 파일이 같습니다 (SHA-256 일치)",
+            "The files are identical (SHA-256 match)",
+            "2 つのファイルは同一です (SHA-256 一致)",
+            "两个文件相同 (SHA-256 一致)",
+            "Los archivos son idénticos (SHA-256 coincide)",
+            "Die Dateien sind identisch (SHA-256 gleich)",
+        ])
+    }
+
+    pub fn tool_different(&self) -> &'static str {
+        self.pick([
+            "두 파일이 다릅니다",
+            "The files differ",
+            "2 つのファイルは異なります",
+            "两个文件不同",
+            "Los archivos son distintos",
+            "Die Dateien unterscheiden sich",
+        ])
+    }
+
+    pub fn tool_sync(&self) -> &'static str {
+        self.pick([
+            "폴더 비교 및 동기화",
+            "Compare and sync folders",
+            "フォルダーの比較と同期",
+            "比较并同步文件夹",
+            "Comparar y sincronizar carpetas",
+            "Ordner vergleichen und abgleichen",
+        ])
+    }
+
+    pub fn tool_sync_selected(&self) -> &'static str {
+        self.pick([
+            "선택한 항목 동기화",
+            "Sync the selected items",
+            "選択した項目を同期",
+            "同步所选项目",
+            "Sincronizar los elementos elegidos",
+            "Ausgewählte Elemente abgleichen",
+        ])
+    }
+
+    pub fn tool_search(&self) -> &'static str {
+        self.pick([
+            "파일·내용 검색",
+            "Search files and contents",
+            "ファイルと内容の検索",
+            "搜索文件和内容",
+            "Buscar archivos y contenido",
+            "Dateien und Inhalte suchen",
+        ])
+    }
+
+    pub fn tool_search_name(&self) -> &'static str {
+        self.pick([
+            "파일 이름",
+            "File name",
+            "ファイル名",
+            "文件名",
+            "Nombre de archivo",
+            "Dateiname",
+        ])
+    }
+
+    pub fn tool_search_content(&self) -> &'static str {
+        self.pick(["내용", "Contents", "内容", "内容", "Contenido", "Inhalt"])
+    }
+
+    pub fn tool_search_regex(&self) -> &'static str {
+        self.pick([
+            "정규식",
+            "Regex",
+            "正規表現",
+            "正则表达式",
+            "Regex",
+            "Regex",
+        ])
+    }
+
+    pub fn tool_search_now(&self) -> &'static str {
+        self.pick(["검색", "Search", "検索", "搜索", "Buscar", "Suchen"])
+    }
+
+    pub fn tool_search_go(&self) -> &'static str {
+        self.pick(["이동", "Go", "移動", "前往", "Ir", "Öffnen"])
+    }
+
+    pub fn tool_split(&self) -> &'static str {
+        self.pick([
+            "파일 분할",
+            "Split a file",
+            "ファイルの分割",
+            "拆分文件",
+            "Dividir un archivo",
+            "Datei aufteilen",
+        ])
+    }
+
+    pub fn tool_split_chunk(&self) -> &'static str {
+        self.pick([
+            "조각 크기 (KB)",
+            "Part size (KB)",
+            "分割サイズ (KB)",
+            "分块大小 (KB)",
+            "Tamaño de cada parte (KB)",
+            "Teilgröße (KB)",
+        ])
+    }
+
+    pub fn tool_split_button(&self) -> &'static str {
+        self.pick(["분할", "Split", "分割", "拆分", "Dividir", "Aufteilen"])
+    }
+
+    pub fn tool_size(&self, size: &str) -> String {
+        match self.lang {
+            Language::Korean => format!("크기: {size}"),
+            Language::English => format!("Size: {size}"),
+            Language::Japanese => format!("サイズ: {size}"),
+            Language::ChineseSimplified => format!("大小: {size}"),
+            Language::Spanish => format!("Tamaño: {size}"),
+            Language::German => format!("Größe: {size}"),
+        }
+    }
+
+    pub fn status_synced(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("파일 {n}개를 동기화했습니다"),
+            Language::English => format!("Synced {n} file(s)"),
+            Language::Japanese => format!("{n} 件のファイルを同期しました"),
+            Language::ChineseSimplified => format!("已同步 {n} 个文件"),
+            Language::Spanish => format!("{n} archivo(s) sincronizados"),
+            Language::German => format!("{n} Datei(en) abgeglichen"),
+        }
+    }
+
+    pub fn status_split(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("조각 {n}개를 만들었습니다"),
+            Language::English => format!("Created {n} part(s)"),
+            Language::Japanese => format!("{n} 個に分割しました"),
+            Language::ChineseSimplified => format!("已生成 {n} 个分块"),
+            Language::Spanish => format!("{n} parte(s) creadas"),
+            Language::German => format!("{n} Teil(e) erstellt"),
+        }
+    }
+
+    pub fn menu_detach_tab(&self) -> &'static str {
+        self.pick([
+            "이 탭을 새 창으로 분리",
+            "Move tab to a new window",
+            "このタブを新しいウィンドウへ",
+            "将此标签移到新窗口",
+            "Mover la pestaña a una ventana nueva",
+            "Tab in neues Fenster verschieben",
+        ])
+    }
+
+    pub fn menu_duplicate_tab(&self) -> &'static str {
+        self.pick([
+            "탭 복제",
+            "Duplicate tab",
+            "タブを複製",
+            "复制标签",
+            "Duplicar pestaña",
+            "Tab duplizieren",
+        ])
+    }
+
+    pub fn menu_lock_tab(&self) -> &'static str {
+        self.pick([
+            "탭 잠금",
+            "Lock tab",
+            "タブをロック",
+            "锁定标签",
+            "Bloquear pestaña",
+            "Tab sperren",
+        ])
+    }
+
+    pub fn menu_unlock_tab(&self) -> &'static str {
+        self.pick([
+            "탭 잠금 해제",
+            "Unlock tab",
+            "タブのロックを解除",
+            "解锁标签",
+            "Desbloquear pestaña",
+            "Tab entsperren",
+        ])
+    }
+
+    pub fn menu_close_tab(&self) -> &'static str {
+        self.pick([
+            "탭 닫기",
+            "Close tab",
+            "タブを閉じる",
+            "关闭标签",
+            "Cerrar pestaña",
+            "Tab schließen",
+        ])
+    }
+
+    pub fn menu_zip(&self) -> &'static str {
+        self.pick([
+            "ZIP으로 압축",
+            "Compress to ZIP",
+            "ZIP に圧縮",
+            "压缩为 ZIP",
+            "Comprimir en ZIP",
+            "Als ZIP komprimieren",
+        ])
+    }
+
+    pub fn menu_unzip(&self) -> &'static str {
+        self.pick([
+            "여기에 ZIP 압축 풀기",
+            "Extract ZIP here",
+            "ここに ZIP を展開",
+            "在此解压 ZIP",
+            "Extraer el ZIP aquí",
+            "ZIP hier entpacken",
+        ])
+    }
+
+    pub fn menu_combine(&self) -> &'static str {
+        self.pick([
+            "분할 파일 합치기 (.001)",
+            "Combine split parts (.001)",
+            "分割ファイルを結合 (.001)",
+            "合并分块文件 (.001)",
+            "Unir partes divididas (.001)",
+            "Geteilte Teile zusammenfügen (.001)",
+        ])
+    }
+
+    pub fn notices_menu(&self) -> &'static str {
+        self.pick([
+            "오픈소스 고지…",
+            "Open-source notices…",
+            "オープンソースに関する表示…",
+            "开源声明…",
+            "Avisos de código abierto…",
+            "Open-Source-Hinweise…",
+        ])
+    }
+
+    pub fn notices_title(&self) -> &'static str {
+        self.pick([
+            "오픈소스 고지",
+            "Open-source notices",
+            "オープンソースに関する表示",
+            "开源声明",
+            "Avisos de código abierto",
+            "Open-Source-Hinweise",
+        ])
+    }
+
+    pub fn notices_intro(&self) -> &'static str {
+        self.pick([
+            "이 프로그램에는 아래 오픈소스 글꼴, 아이콘, 라이브러리가 들어 있습니다. 각 항목은 해당 라이선스를 따릅니다.",
+            "This program includes the open-source fonts, icons and libraries below. Each one is used under its own licence.",
+            "このプログラムには以下のオープンソースのフォント、アイコン、ライブラリが含まれています。それぞれのライセンスに従って使用しています。",
+            "本程序包含以下开源字体、图标和库，各自按其许可证使用。",
+            "Este programa incluye las fuentes, iconos y bibliotecas de código abierto siguientes. Cada uno se usa según su propia licencia.",
+            "Dieses Programm enthält die folgenden Open-Source-Schriften, -Symbole und -Bibliotheken. Alle werden unter ihrer jeweiligen Lizenz verwendet.",
+        ])
+    }
+
+    /// What `notices::NOTICES[i]` is used for.
+    pub fn notices_used_for(&self, i: usize) -> &'static str {
+        match i {
+            0 => self.pick([
+                "화면 글꼴",
+                "Interface font",
+                "画面のフォント",
+                "界面字体",
+                "Fuente de la interfaz",
+                "Oberflächenschrift",
+            ]),
+            1 => self.pick([
+                "화면 아이콘",
+                "Interface icons",
+                "画面のアイコン",
+                "界面图标",
+                "Iconos de la interfaz",
+                "Oberflächensymbole",
+            ]),
+            _ => self.pick([
+                "고정폭 글자, 기호, 이모지",
+                "Monospace text, symbols and emoji",
+                "等幅文字・記号・絵文字",
+                "等宽文字、符号和表情",
+                "Texto monoespaciado, símbolos y emoji",
+                "Festbreitenschrift, Symbole und Emoji",
+            ]),
+        }
+    }
+
+    pub fn notices_full_text(&self) -> &'static str {
+        self.pick([
+            "라이선스 전문",
+            "Full licence text",
+            "ライセンス全文",
+            "许可证全文",
+            "Texto completo de la licencia",
+            "Vollständiger Lizenztext",
+        ])
+    }
+
+    pub fn notices_app_icon(&self) -> &'static str {
+        self.pick([
+            "앱 아이콘",
+            "App icon",
+            "アプリアイコン",
+            "应用图标",
+            "Icono de la aplicación",
+            "App-Symbol",
+        ])
+    }
+
+    pub fn notices_app_icon_line(&self) -> &'static str {
+        self.pick([
+            "이 프로젝트를 위해 직접 만든 디자인으로, 제3자 저작물이 아닙니다.",
+            "Original artwork made for this project; not third-party material.",
+            "このプロジェクトのために制作したオリジナルのデザインで、第三者の著作物ではありません。",
+            "为本项目原创设计，不属于第三方作品。",
+            "Diseño original creado para este proyecto; no es material de terceros.",
+            "Eigenes, für dieses Projekt gestaltetes Motiv; kein Material Dritter.",
+        ])
+    }
+
+    /// Points to `notices::RUST_LICENSES_FILE`.
+    pub fn notices_crates_line(&self) -> &'static str {
+        self.pick([
+            "전체 목록과 라이선스 전문: THIRD_PARTY_LICENSES_RUST.txt",
+            "Full list and licence texts: THIRD_PARTY_LICENSES_RUST.txt",
+            "全一覧とライセンス全文: THIRD_PARTY_LICENSES_RUST.txt",
+            "完整列表和许可证全文：THIRD_PARTY_LICENSES_RUST.txt",
+            "Lista completa y textos de las licencias: THIRD_PARTY_LICENSES_RUST.txt",
+            "Vollständige Liste und Lizenztexte: THIRD_PARTY_LICENSES_RUST.txt",
+        ])
+    }
+
+    pub fn notices_rust_title(&self) -> &'static str {
+        self.pick([
+            "Rust 라이브러리",
+            "Rust libraries",
+            "Rust ライブラリ",
+            "Rust 库",
+            "Bibliotecas de Rust",
+            "Rust-Bibliotheken",
+        ])
+    }
+
+    pub fn notices_rust_count(&self, crates: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("프로그램에 링크된 Rust 크레이트 {crates}개와 각 라이선스"),
+            Language::English => format!(
+                "The {crates} Rust crates linked into the program, each under its own licence"
+            ),
+            Language::Japanese => format!(
+                "プログラムにリンクされた Rust クレート {crates} 個と、それぞれのライセンス"
+            ),
+            Language::ChineseSimplified => {
+                format!("程序链接的 {crates} 个 Rust crate 及其各自的许可证")
+            }
+            Language::Spanish => format!(
+                "Los {crates} crates de Rust enlazados en el programa, cada uno con su licencia"
+            ),
+            Language::German => format!(
+                "Die {crates} in das Programm gelinkten Rust-Crates, jeweils unter eigener Lizenz"
+            ),
+        }
+    }
+
+    pub fn ai_panel_close(&self) -> &'static str {
+        self.pick([
+            "AI 패널 닫기",
+            "Close the AI panel",
+            "AI パネルを閉じる",
+            "关闭 AI 面板",
+            "Cerrar el panel de IA",
+            "KI-Bereich schließen",
+        ])
+    }
+
+    pub fn preview_pane(&self) -> &'static str {
+        self.pick([
+            "미리 보기",
+            "Preview",
+            "プレビュー",
+            "预览",
+            "Vista previa",
+            "Vorschau",
+        ])
+    }
+
+    pub fn preview_pane_toggle(&self) -> &'static str {
+        self.pick([
+            "미리 보기 창 보이기/숨기기",
+            "Show or hide the preview pane",
+            "プレビューウィンドウの表示/非表示",
+            "显示或隐藏预览窗格",
+            "Mostrar u ocultar la vista previa",
+            "Vorschaubereich ein-/ausblenden",
+        ])
+    }
+
+    pub fn preview_nothing(&self) -> &'static str {
+        self.pick([
+            "파일을 고르면 여기에 미리 보기가 나옵니다.",
+            "Select a file to preview it here.",
+            "ファイルを選ぶとここにプレビューが表示されます。",
+            "选择文件后会在这里显示预览。",
+            "Selecciona un archivo para verlo aquí.",
+            "Wählen Sie eine Datei, um sie hier zu sehen.",
+        ])
+    }
+
+    pub fn preview_open(&self) -> &'static str {
+        self.pick(["열기", "Open", "開く", "打开", "Abrir", "Öffnen"])
+    }
+
+    pub fn preview_quick_look(&self) -> &'static str {
+        self.pick([
+            "크게 보기",
+            "Quick Look",
+            "クイックルック",
+            "快速查看",
+            "Vista rápida",
+            "Schnellansicht",
+        ])
+    }
+
+    pub fn preview_copy_path(&self) -> &'static str {
+        self.pick([
+            "경로 복사",
+            "Copy path",
+            "パスをコピー",
+            "复制路径",
+            "Copiar ruta",
+            "Pfad kopieren",
+        ])
+    }
+
+    pub fn preview_path_copied(&self) -> &'static str {
+        self.pick([
+            "경로를 복사했습니다",
+            "Path copied",
+            "パスをコピーしました",
+            "已复制路径",
+            "Ruta copiada",
+            "Pfad kopiert",
+        ])
+    }
+
+    pub fn preview_info(&self) -> &'static str {
+        self.pick(["정보", "Details", "情報", "信息", "Detalles", "Details"])
+    }
+
+    pub fn preview_modified(&self) -> &'static str {
+        self.pick([
+            "수정한 날짜",
+            "Modified",
+            "更新日時",
+            "修改日期",
+            "Modificado",
+            "Geändert",
+        ])
+    }
+
+    pub fn preview_location(&self) -> &'static str {
+        self.pick(["위치", "Location", "場所", "位置", "Ubicación", "Ort"])
+    }
+
+    pub fn preview_kind(&self) -> &'static str {
+        self.pick(["종류", "Kind", "種類", "类型", "Tipo", "Art"])
+    }
+
+    pub fn preview_size(&self) -> &'static str {
+        self.pick(["크기", "Size", "サイズ", "大小", "Tamaño", "Größe"])
+    }
+
+    pub fn search_in_folder(&self) -> &'static str {
+        self.pick([
+            "이 폴더에서 찾기",
+            "Search this folder",
+            "このフォルダーを検索",
+            "在此文件夹中搜索",
+            "Buscar en esta carpeta",
+            "Diesen Ordner durchsuchen",
+        ])
+    }
+
+    pub fn status_items(&self) -> &'static str {
+        self.pick(["항목", "Items", "項目", "项目", "Elementos", "Elemente"])
+    }
+
+    pub fn status_selected(&self) -> &'static str {
+        self.pick([
+            "선택",
+            "Selected",
+            "選択",
+            "已选",
+            "Seleccionados",
+            "Ausgewählt",
+        ])
+    }
+
+    pub fn mode_explorer(&self) -> &'static str {
+        self.pick([
+            "탐색기",
+            "Explorer",
+            "エクスプローラー",
+            "资源管理器",
+            "Explorador",
+            "Explorer",
+        ])
+    }
+
+    pub fn mode_commander(&self) -> &'static str {
+        self.pick([
+            "커맨더 (2창)",
+            "Commander (2 panes)",
+            "コマンダー (2 画面)",
+            "双栏 (2 窗格)",
+            "Comandante (2 paneles)",
+            "Commander (2 Bereiche)",
+        ])
+    }
+
+    pub fn mode_commander3(&self) -> &'static str {
+        self.pick([
+            "커맨더 (3창)",
+            "Commander (3 panes)",
+            "コマンダー (3 画面)",
+            "三栏 (3 窗格)",
+            "Comandante (3 paneles)",
+            "Commander (3 Bereiche)",
+        ])
+    }
+
+    pub fn theme_light(&self) -> &'static str {
+        self.pick([
+            "밝은 테마",
+            "Light theme",
+            "ライトテーマ",
+            "浅色主题",
+            "Tema claro",
+            "Helles Design",
+        ])
+    }
+
+    pub fn theme_dark(&self) -> &'static str {
+        self.pick([
+            "어두운 테마",
+            "Dark theme",
+            "ダークテーマ",
+            "深色主题",
+            "Tema oscuro",
+            "Dunkles Design",
+        ])
+    }
+
+    pub fn theme_toggle(&self) -> &'static str {
+        self.pick([
+            "밝은/어두운 테마 바꾸기",
+            "Switch light/dark theme",
+            "ライト/ダークを切り替え",
+            "切换浅色/深色主题",
+            "Cambiar tema claro/oscuro",
+            "Hell/Dunkel umschalten",
+        ])
+    }
+
+    pub fn theme_follow_system(&self) -> &'static str {
+        self.pick([
+            "시스템 설정 따르기",
+            "Follow the system setting",
+            "システム設定に従う",
+            "跟随系统设置",
+            "Seguir la configuración del sistema",
+            "Systemeinstellung folgen",
+        ])
+    }
+
+    // Font setting (U2)
+    pub fn font_section(&self) -> &'static str {
+        self.pick(["글꼴", "Font", "フォント", "字体", "Fuente", "Schrift"])
+    }
+
+    pub fn font_default_note(&self) -> &'static str {
+        self.pick([
+            "기본 글꼴은 앱에 들어 있는 Pretendard입니다. 다른 글꼴 파일을 고르면 그 글꼴로 표시하고, 그 글꼴에 없는 글자는 Pretendard로 표시합니다.",
+            "The default font is Pretendard, built into the app. If you pick another font file, the app uses it and shows characters it lacks in Pretendard.",
+            "既定のフォントはアプリに内蔵の Pretendard です。別のフォントファイルを選ぶとそのフォントで表示し、含まれない文字は Pretendard で表示します。",
+            "默认字体是应用内置的 Pretendard。选择其他字体文件后将使用该字体，其中没有的字符用 Pretendard 显示。",
+            "La fuente predeterminada es Pretendard, incluida en la aplicación. Si eliges otro archivo de fuente, se usa ese y los caracteres que le falten se muestran con Pretendard.",
+            "Die Standardschrift ist das in die App eingebaute Pretendard. Wählen Sie eine andere Schriftdatei, nutzt die App diese und zeigt fehlende Zeichen in Pretendard.",
+        ])
+    }
+
+    pub fn font_in_use(&self) -> &'static str {
+        self.pick([
+            "지금 쓰는 글꼴",
+            "Font in use",
+            "使用中のフォント",
+            "当前字体",
+            "Fuente en uso",
+            "Verwendete Schrift",
+        ])
+    }
+
+    pub fn font_builtin(&self) -> &'static str {
+        self.pick([
+            "Pretendard (내장)",
+            "Pretendard (built in)",
+            "Pretendard (内蔵)",
+            "Pretendard (内置)",
+            "Pretendard (incluida)",
+            "Pretendard (eingebaut)",
+        ])
+    }
+
+    pub fn font_path_hint(&self) -> &'static str {
+        self.pick([
+            "글꼴 파일 경로 (.ttf, .otf, .ttc)",
+            "Font file path (.ttf, .otf, .ttc)",
+            "フォントファイルのパス (.ttf, .otf, .ttc)",
+            "字体文件路径 (.ttf, .otf, .ttc)",
+            "Ruta del archivo de fuente (.ttf, .otf, .ttc)",
+            "Pfad der Schriftdatei (.ttf, .otf, .ttc)",
+        ])
+    }
+
+    pub fn font_apply(&self) -> &'static str {
+        self.pick(["적용", "Apply", "適用", "应用", "Aplicar", "Anwenden"])
+    }
+
+    pub fn font_use_selected(&self) -> &'static str {
+        self.pick([
+            "탐색기에서 고른 파일 쓰기",
+            "Use the file selected in the explorer",
+            "エクスプローラーで選んだファイルを使う",
+            "使用在浏览器中选中的文件",
+            "Usar el archivo seleccionado en el explorador",
+            "Im Explorer gewählte Datei verwenden",
+        ])
+    }
+
+    pub fn font_no_selection(&self) -> &'static str {
+        self.pick([
+            "탐색기에서 .ttf, .otf, .ttc 파일을 먼저 고르세요",
+            "Select a .ttf, .otf or .ttc file in the explorer first",
+            "先にエクスプローラーで .ttf、.otf、.ttc ファイルを選んでください",
+            "请先在浏览器中选择 .ttf、.otf 或 .ttc 文件",
+            "Primero selecciona un archivo .ttf, .otf o .ttc en el explorador",
+            "Wählen Sie zuerst im Explorer eine .ttf-, .otf- oder .ttc-Datei",
+        ])
+    }
+
+    pub fn font_reset(&self) -> &'static str {
+        self.pick([
+            "기본 글꼴로 되돌리기",
+            "Back to the default font",
+            "既定のフォントに戻す",
+            "恢复默认字体",
+            "Volver a la fuente predeterminada",
+            "Zurück zur Standardschrift",
+        ])
+    }
+
+    pub fn font_applied(&self) -> &'static str {
+        self.pick([
+            "글꼴을 바꿨습니다",
+            "Font changed",
+            "フォントを変更しました",
+            "已更改字体",
+            "Fuente cambiada",
+            "Schrift geändert",
+        ])
+    }
+
+    pub fn font_failed(&self) -> &'static str {
+        self.pick([
+            "이 글꼴은 쓸 수 없어 기본 글꼴(Pretendard)로 표시합니다",
+            "This font cannot be used, so the default font (Pretendard) is shown",
+            "このフォントは使えないため、既定のフォント (Pretendard) で表示します",
+            "无法使用此字体，因此显示默认字体 (Pretendard)",
+            "Esta fuente no se puede usar, así que se muestra la predeterminada (Pretendard)",
+            "Diese Schrift ist nicht nutzbar, daher wird die Standardschrift (Pretendard) gezeigt",
+        ])
+    }
+}
+
+#[cfg(test)]
+mod u2_tests {
+    use super::*;
+
+    const ALL: [Language; 6] = [
+        Language::Korean,
+        Language::English,
+        Language::Japanese,
+        Language::ChineseSimplified,
+        Language::Spanish,
+        Language::German,
+    ];
+
+    #[test]
+    fn pick_follows_the_language_order() {
+        let texts = ["ko", "en", "ja", "zh", "es", "de"];
+        let got: Vec<_> = ALL.iter().map(|l| I18n::new(*l).pick(texts)).collect();
+        assert_eq!(got, texts);
+    }
+
+    #[test]
+    fn ai_panel_lines_carry_their_numbers_in_every_language() {
+        for lang in ALL {
+            let i = I18n::new(lang);
+            let line = i.ai_context_line("/tmp/zz", 7);
+            assert!(
+                line.contains("/tmp/zz") && line.contains('7'),
+                "{lang:?}: {line}"
+            );
+            assert!(i.ai_disconnected(42).contains("42"), "{lang:?}");
+            assert!(i.dlg_delete_question(3).contains('3'), "{lang:?}");
+            assert!(i.status_deleted(5).contains('5'), "{lang:?}");
+            assert!(i.status_created("/a/b").contains("/a/b"), "{lang:?}");
+            assert!(i.dlg_location("/a").contains("/a"), "{lang:?}");
+            assert!(i.status_synced(4).contains('4') && i.status_split(6).contains('6'));
+            assert!(i.tool_size("9 KB").contains("9 KB"), "{lang:?}");
+        }
+    }
+
+    #[test]
+    fn file_kinds_are_in_six_languages() {
+        use crate::fs_engine::FileCategory as C;
+        let all = [
+            C::ParentDir,
+            C::Directory,
+            C::Image,
+            C::Video,
+            C::Audio,
+            C::Pdf,
+            C::Document,
+            C::Text,
+            C::Code,
+            C::Archive,
+            C::Executable,
+            C::Binary,
+        ];
+        for c in all {
+            let ko = I18n::new(Language::Korean).file_kind(c);
+            assert_ne!(ko, I18n::new(Language::English).file_kind(c), "{c:?}");
+            for lang in ALL {
+                assert!(!I18n::new(lang).file_kind(c).is_empty());
+            }
+        }
+        assert_eq!(
+            I18n::new(Language::German).file_kind(C::Directory),
+            "Ordner"
+        );
+    }
+
+    #[test]
+    fn notices_lines_name_libraries_and_the_rust_licence_file() {
+        let libraries = [
+            "라이브러리",
+            "libraries",
+            "ライブラリ",
+            "库",
+            "bibliotecas",
+            "Bibliotheken",
+        ];
+        for (lang, word) in ALL.into_iter().zip(libraries) {
+            let i = I18n::new(lang);
+            assert!(i.notices_intro().contains(word), "{lang:?}");
+            assert!(
+                i.notices_crates_line()
+                    .ends_with(crate::notices::RUST_LICENSES_FILE),
+                "{lang:?}"
+            );
+            assert!(i.notices_rust_count(339).contains("339"), "{lang:?}");
+        }
+    }
+
+    /// Every rename refusal is told in all six languages.
+    #[test]
+    fn rename_errors_are_in_six_languages() {
+        use crate::fs_engine::RenameError as E;
+        for e in [
+            E::EmptyName,
+            E::DotName,
+            E::HasSeparator,
+            E::Exists,
+            E::Failed("denied".into()),
+        ] {
+            let texts: Vec<_> = ALL.iter().map(|l| I18n::new(*l).rename_error(&e)).collect();
+            for (i, a) in texts.iter().enumerate() {
+                assert!(!a.trim().is_empty());
+                for b in &texts[i + 1..] {
+                    assert_ne!(a, b, "{e:?}");
+                }
+            }
+        }
+    }
+
+    /// Every U2 string exists in all six languages and is translated.
+    #[test]
+    fn u2_strings_are_in_six_languages() {
+        let all: &[fn(&I18n) -> &'static str] = &[
+            I18n::font_section,
+            I18n::font_default_note,
+            I18n::font_in_use,
+            I18n::font_builtin,
+            I18n::font_path_hint,
+            I18n::font_apply,
+            I18n::font_use_selected,
+            I18n::font_no_selection,
+            I18n::font_reset,
+            I18n::font_applied,
+            I18n::font_failed,
+            I18n::nav_quick_access,
+            I18n::nav_home,
+            I18n::nav_desktop,
+            I18n::nav_downloads,
+            I18n::nav_documents,
+            I18n::nav_pictures,
+            I18n::nav_drives,
+            I18n::nav_bookmarks,
+            I18n::nav_no_bookmarks,
+            I18n::nav_ai_tasks,
+            I18n::ai_task_classify,
+            I18n::ai_task_rename,
+            I18n::ai_task_duplicates,
+            I18n::ai_task_script,
+            I18n::ai_panel_close,
+            I18n::preview_pane,
+            I18n::preview_pane_toggle,
+            I18n::preview_nothing,
+            I18n::preview_open,
+            I18n::preview_quick_look,
+            I18n::preview_copy_path,
+            I18n::preview_path_copied,
+            I18n::preview_info,
+            I18n::preview_modified,
+            I18n::preview_location,
+            I18n::preview_kind,
+            I18n::preview_size,
+            I18n::search_in_folder,
+            I18n::status_items,
+            I18n::status_selected,
+            I18n::mode_explorer,
+            I18n::mode_commander,
+            I18n::mode_commander3,
+            I18n::theme_light,
+            I18n::theme_dark,
+            I18n::theme_toggle,
+            I18n::theme_follow_system,
+            I18n::notices_rust_title,
+        ];
+        for f in all {
+            let texts: Vec<_> = ALL.iter().map(|l| f(&I18n::new(*l))).collect();
+            assert!(texts.iter().all(|t| !t.trim().is_empty()), "{texts:?}");
+            assert_ne!(texts[0], texts[1], "{texts:?}");
+        }
+    }
+
+    /// The body of `fn name` in `src`: from its line to the next item at the same indent.
+    fn fn_body<'a>(src: &'a str, name: &str) -> &'a str {
+        let start = src
+            .find(&format!("fn {name}("))
+            .unwrap_or_else(|| panic!("fn {name} not found"));
+        let line = src[..start].rfind('\n').map_or(0, |i| i + 1);
+        let indent = &src[line..start];
+        let indent = &indent[..indent.len() - indent.trim_start().len()];
+        let end = src[start..]
+            .find(&format!("\n{indent}}}\n"))
+            .map_or(src.len(), |i| start + i);
+        &src[start..end]
+    }
+
+    /// The screens Elektro asked for in six languages (menu bar, theme editor, the
+    /// classify window's tabs and the AI panel's review) keep no Korean/English-only
+    /// labels: a new one has to go through `pick` too.
+    #[test]
+    fn the_translated_screens_have_no_korean_english_only_labels() {
+        // A Korean/English pair written inline, a pair picked by a `match` on
+        // `is_ko`, or a menu, strategy or template name asked for in two languages.
+        let only_two = regex::Regex::new(concat!(
+            r#"if is_ko \{\s*("|format!|tpl\.)"#,
+            r#"|match \([^)]*is_ko\)"#,
+            r#"|\b(section|action|new_menu_builtin_action|act|strat|mode|dec|source)\.(label|description)\(is_ko\)"#,
+            r#"|route_label\([^)]*is_ko\)"#,
+            r#"|\btr\("#,
+        ))
+        .unwrap();
+        let screens: &[(&str, &str, &[&str])] = &[
+            (
+                "app.rs",
+                include_str!("app.rs"),
+                &["render_top_menu_and_toolbar"],
+            ),
+            (
+                "theme.rs",
+                include_str!("theme.rs"),
+                &[
+                    "render_window",
+                    "render_theme_tab",
+                    "render_layout_tab",
+                    "render_menubar_customizer_tab",
+                    "render_json_tab",
+                ],
+            ),
+            (
+                "ai_needle3.rs",
+                include_str!("ai_needle3.rs"),
+                &[
+                    "render_organize_tab",
+                    "render_rename_tab",
+                    "render_conflict_tab",
+                    "render_image_names_bar",
+                ],
+            ),
+            (
+                "ai_runtime.rs",
+                include_str!("ai_runtime.rs"),
+                &[
+                    "render_job",
+                    "render_consent",
+                    "render_remove",
+                    "render_card",
+                ],
+            ),
+            (
+                "ai_agent.rs",
+                include_str!("ai_agent.rs"),
+                &["render_panel"],
+            ),
+        ];
+        for (file, src, names) in screens {
+            for name in *names {
+                let body = fn_body(src, name);
+                assert!(body.contains("i18n.pick(["), "{file} {name}: no pick");
+                let left: Vec<_> = only_two.find_iter(body).map(|m| m.start()).collect();
+                assert!(left.is_empty(), "{file} {name}: {} left", left.len());
+            }
+        }
+    }
+
+    #[test]
+    fn menu_items_strategies_and_templates_are_named_in_six_languages() {
+        use crate::ai_needle3::{ConflictDecision, OrganizeStrategy, SmartRenameMode};
+        use crate::ai_runtime::{
+            builtin_agent_prompt_templates, builtin_conflict_templates, builtin_organize_templates,
+            builtin_rename_templates,
+        };
+        use crate::config::{BuiltInMenuSection, ToolbarActionKind};
+
+        let by_lang = |f: &dyn Fn(&I18n) -> Vec<&'static str>| -> Vec<Vec<&'static str>> {
+            Language::all().iter().map(|l| f(&I18n::new(*l))).collect()
+        };
+        let sections = [
+            BuiltInMenuSection::File,
+            BuiltInMenuSection::Edit,
+            BuiltInMenuSection::View,
+            BuiltInMenuSection::Tools,
+            BuiltInMenuSection::AiAgents,
+            BuiltInMenuSection::Bookmarks,
+            BuiltInMenuSection::Terminal,
+            BuiltInMenuSection::Settings,
+        ];
+        let tables = [
+            by_lang(&|i| {
+                sections
+                    .iter()
+                    .flat_map(|s| [s.name(i), s.describe(i)])
+                    .collect()
+            }),
+            by_lang(&|i| {
+                ToolbarActionKind::all()
+                    .iter()
+                    .flat_map(|k| [k.name(i), k.describe(i)])
+                    .collect()
+            }),
+            by_lang(&|i| {
+                [
+                    OrganizeStrategy::TemplateRules,
+                    OrganizeStrategy::ByFileCategory,
+                    OrganizeStrategy::ByModifiedYearMonth,
+                    OrganizeStrategy::ByProjectPrefix,
+                ]
+                .iter()
+                .map(|s| s.name(i))
+                .chain(
+                    [
+                        SmartRenameMode::AutoClean,
+                        SmartRenameMode::DateTaggedClean,
+                        SmartRenameMode::SequentialNumbered,
+                        SmartRenameMode::ImageContent,
+                    ]
+                    .iter()
+                    .map(|m| m.name(i)),
+                )
+                .chain(
+                    [
+                        ConflictDecision::Skip,
+                        ConflictDecision::OverwriteWithSource,
+                        ConflictDecision::KeepBothWithSuffix,
+                    ]
+                    .iter()
+                    .map(|d| d.name(i)),
+                )
+                .collect()
+            }),
+            by_lang(&|i| {
+                let mut v = Vec::new();
+                for t in builtin_organize_templates() {
+                    v.extend([t.name(i), t.desc(i)]);
+                }
+                for t in builtin_rename_templates() {
+                    v.extend([t.name(i), t.desc(i)]);
+                }
+                for t in builtin_conflict_templates() {
+                    v.extend([t.name(i), t.desc(i)]);
+                }
+                for t in builtin_agent_prompt_templates() {
+                    v.extend([t.badge(i), t.prompt(i)]);
+                }
+                v
+            }),
+        ];
+        // Order of Language::all(): Korean, English, then the four others.
+        for table in &tables {
+            let (ko, en) = (&table[0], &table[1]);
+            for other in &table[2..] {
+                assert_eq!(other.len(), en.len());
+                for ((o, e), k) in other.iter().zip(en).zip(ko) {
+                    assert!(!o.trim().is_empty());
+                    assert!(o != k || *e == "AI", "{e:?} shows Korean");
+                }
+            }
+            // Japanese and Chinese never fall back to the English text.
+            for lang in &table[2..4] {
+                for (o, e) in lang.iter().zip(en) {
+                    assert!(o != e || *e == "AI", "{e:?} is not translated");
+                }
+            }
         }
     }
 }

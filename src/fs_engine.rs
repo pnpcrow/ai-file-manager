@@ -1,5 +1,4 @@
 use chrono::{DateTime, Local};
-use eframe::egui;
 use md5::Md5;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -126,151 +125,19 @@ impl FileCategory {
         }
     }
 
-    pub fn badge_color(&self) -> egui::Color32 {
+    /// The design's colour kind of this category, as the file list colours its icons.
+    /// Video and audio have no colour of their own there, and executables share the
+    /// archive colour.
+    pub fn file_kind(&self) -> crate::ui_kit::FileKind {
+        use crate::ui_kit::FileKind;
         match self {
-            Self::ParentDir => egui::Color32::from_rgb(148, 163, 184),
-            Self::Directory => egui::Color32::from_rgb(250, 204, 21),
-            Self::Image => egui::Color32::from_rgb(52, 211, 153),
-            Self::Video => egui::Color32::from_rgb(192, 132, 252),
-            Self::Audio => egui::Color32::from_rgb(244, 114, 182),
-            Self::Pdf => egui::Color32::from_rgb(248, 113, 113),
-            Self::Document => egui::Color32::from_rgb(96, 165, 250),
-            Self::Text => egui::Color32::from_rgb(125, 211, 252),
-            Self::Code => egui::Color32::from_rgb(56, 189, 248),
-            Self::Archive => egui::Color32::from_rgb(251, 146, 60),
-            Self::Executable => egui::Color32::from_rgb(253, 224, 71),
-            Self::Binary => egui::Color32::from_rgb(156, 163, 175),
-        }
-    }
-}
-
-pub fn render_file_icon_badge(ui: &mut egui::Ui, category: FileCategory, scale: f32) {
-    let color = category.badge_color();
-    let w = (22.0 * scale).clamp(18.0, 36.0);
-    let h = (20.0 * scale).clamp(16.0, 32.0);
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
-    let _ = resp.on_hover_text(category.label(true));
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-
-    let painter = ui.painter();
-    let rounding = egui::Rounding::same(4.5 * scale.clamp(0.8, 1.4));
-    // Subtle soft tint without any border box
-    painter.rect_filled(
-        rect,
-        rounding,
-        egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 24),
-    );
-
-    let c = rect.center();
-    let stroke = egui::Stroke::new(1.45_f32 * scale.clamp(0.85, 1.3), color);
-
-    match category {
-        FileCategory::ParentDir => {
-            // Vector Up-Return Arrow
-            let top = egui::pos2(c.x, c.y - 4.5);
-            let bot = egui::pos2(c.x, c.y + 4.0);
-            painter.line_segment([top, bot], stroke);
-            painter.line_segment([top, egui::pos2(c.x - 3.5, c.y - 1.0)], stroke);
-            painter.line_segment([top, egui::pos2(c.x + 3.5, c.y - 1.0)], stroke);
-            painter.line_segment([bot, egui::pos2(c.x + 4.0, c.y + 4.0)], stroke);
-        }
-        FileCategory::Directory => {
-            // Material Vector Folder (Tab + Body)
-            let body = egui::Rect::from_center_size(egui::pos2(c.x, c.y + 1.0), egui::vec2(13.0, 8.5));
-            let tab = egui::Rect::from_min_max(
-                egui::pos2(body.left(), body.top() - 2.5),
-                egui::pos2(body.left() + 5.8, body.top() + 1.0),
-            );
-            painter.rect_filled(tab, egui::Rounding::same(1.5), color);
-            painter.rect_filled(body, egui::Rounding::same(2.0), color);
-        }
-        FileCategory::Image => {
-            // Material Image Landscape Frame + Sun + Mountain
-            let frame = egui::Rect::from_center_size(c, egui::vec2(12.5, 9.5));
-            painter.rect_stroke(frame, egui::Rounding::same(1.8), stroke);
-            painter.circle_filled(egui::pos2(frame.left() + 3.4, frame.top() + 3.2), 1.3, color);
-            painter.line_segment(
-                [
-                    egui::pos2(frame.left() + 2.0, frame.bottom() - 1.5),
-                    egui::pos2(frame.center().x + 0.5, frame.top() + 4.2),
-                ],
-                stroke,
-            );
-            painter.line_segment(
-                [
-                    egui::pos2(frame.center().x + 0.5, frame.top() + 4.2),
-                    egui::pos2(frame.right() - 1.8, frame.bottom() - 1.5),
-                ],
-                stroke,
-            );
-        }
-        FileCategory::Video => {
-            // Material Play Triangle
-            let pts = vec![
-                egui::pos2(c.x - 3.2, c.y - 4.2),
-                egui::pos2(c.x + 4.4, c.y),
-                egui::pos2(c.x - 3.2, c.y + 4.2),
-            ];
-            painter.add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
-        }
-        FileCategory::Audio => {
-            // Material Equalizer / Audio Wave Bars
-            for (dx, half_h) in [(-4.0_f32, 2.5_f32), (-1.3, 4.8), (1.4, 3.2), (4.0, 4.2)] {
-                painter.line_segment(
-                    [egui::pos2(c.x + dx, c.y - half_h), egui::pos2(c.x + dx, c.y + half_h)],
-                    egui::Stroke::new(1.7_f32, color),
-                );
-            }
-        }
-        FileCategory::Pdf | FileCategory::Document | FileCategory::Text => {
-            // Material Document Page + Lines
-            let page = egui::Rect::from_center_size(c, egui::vec2(10.5, 12.0));
-            painter.rect_stroke(page, egui::Rounding::same(1.5), stroke);
-            for dy in [-2.5_f32, 0.2, 2.8] {
-                painter.line_segment(
-                    [
-                        egui::pos2(page.left() + 2.2, c.y + dy),
-                        egui::pos2(page.right() - 2.2, c.y + dy),
-                    ],
-                    egui::Stroke::new(1.1_f32, color),
-                );
-            }
-        }
-        FileCategory::Code => {
-            // Material Code Brackets < >
-            painter.line_segment(
-                [egui::pos2(c.x - 2.0, c.y - 3.8), egui::pos2(c.x - 5.2, c.y)],
-                stroke,
-            );
-            painter.line_segment(
-                [egui::pos2(c.x - 5.2, c.y), egui::pos2(c.x - 2.0, c.y + 3.8)],
-                stroke,
-            );
-            painter.line_segment(
-                [egui::pos2(c.x + 2.0, c.y - 3.8), egui::pos2(c.x + 5.2, c.y)],
-                stroke,
-            );
-            painter.line_segment(
-                [egui::pos2(c.x + 5.2, c.y), egui::pos2(c.x + 2.0, c.y + 3.8)],
-                stroke,
-            );
-        }
-        FileCategory::Archive => {
-            // Material Archive Box + Zipper
-            let box_r = egui::Rect::from_center_size(c, egui::vec2(12.0, 10.0));
-            painter.rect_stroke(box_r, egui::Rounding::same(1.8), stroke);
-            painter.line_segment(
-                [egui::pos2(c.x, box_r.top() + 1.5), egui::pos2(c.x, box_r.bottom() - 1.5)],
-                egui::Stroke::new(1.6_f32, color),
-            );
-        }
-        FileCategory::Executable | FileCategory::Binary => {
-            // Material Terminal / Binary Grid
-            let term = egui::Rect::from_center_size(c, egui::vec2(12.0, 9.5));
-            painter.rect_stroke(term, egui::Rounding::same(1.8), stroke);
-            painter.circle_filled(c, 2.0, color);
+            Self::Directory => FileKind::Folder,
+            Self::Image => FileKind::Image,
+            Self::Pdf => FileKind::Pdf,
+            Self::Document | Self::Text => FileKind::Document,
+            Self::Code => FileKind::Code,
+            Self::Archive | Self::Executable => FileKind::Archive,
+            Self::ParentDir | Self::Video | Self::Audio | Self::Binary => FileKind::Other,
         }
     }
 }
@@ -381,7 +248,6 @@ pub fn format_bytes(bytes: u64) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SortColumn {
     Name,
-    Extension,
     Category,
     Size,
     Modified,
@@ -435,11 +301,6 @@ pub fn read_directory_entries(
         }
         let ord = match sort.column {
             SortColumn::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-            SortColumn::Extension => a
-                .extension
-                .to_lowercase()
-                .cmp(&b.extension.to_lowercase())
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
             SortColumn::Category => a
                 .category
                 .cmp(&b.category)
@@ -522,6 +383,107 @@ pub fn move_path(src: &Path, dst: &Path) -> Result<(), String> {
     // Fallback for cross-volume moves
     copy_path_recursive(src, dst)?;
     delete_path(src)
+}
+
+/// Why the rename dialog cannot use a new name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenameError {
+    /// Empty or only spaces.
+    EmptyName,
+    /// `.` or `..`, which name the folder itself or its parent.
+    DotName,
+    /// Has `/` or `\`, which would move the item elsewhere.
+    HasSeparator,
+    /// Something else already has the name; nothing is ever overwritten.
+    Exists,
+    /// The file system refused (the message of the error).
+    Failed(String),
+}
+
+/// The new name typed into the rename dialog, trimmed, if it names an item in the
+/// same folder.
+pub fn check_new_name(name: &str) -> Result<&str, RenameError> {
+    let name = name.trim();
+    if name.is_empty() {
+        Err(RenameError::EmptyName)
+    } else if name == "." || name == ".." {
+        Err(RenameError::DotName)
+    } else if name.contains(['/', '\\']) {
+        Err(RenameError::HasSeparator)
+    } else {
+        Ok(name)
+    }
+}
+
+/// Renames `target` to `new_name` in the same folder. Refuses a name that is empty,
+/// `.`/`..` or has a path separator, and never replaces an existing item. Returns the
+/// new path, or `None` when the name did not change.
+pub fn rename_entry(target: &Path, new_name: &str) -> Result<Option<PathBuf>, RenameError> {
+    let name = check_new_name(new_name)?;
+    let failed = |e: std::io::Error| RenameError::Failed(e.to_string());
+    let parent = target
+        .parent()
+        .ok_or_else(|| RenameError::Failed(format!("no parent folder: {}", target.display())))?;
+    if target.file_name().is_some_and(|n| n == name) {
+        return Ok(None);
+    }
+    let dst = parent.join(name);
+    if same_entry(target, &dst) {
+        // Only the case of the letters changes, on a file system that ignores it.
+        fs::rename(target, &dst).map_err(failed)?;
+    } else {
+        crate::action_plan::rename_new(target, &dst).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                RenameError::Exists
+            } else {
+                failed(e)
+            }
+        })?;
+    }
+    Ok(Some(dst))
+}
+
+/// Why `new_name` cannot be used for `target` right now, checked while the name is
+/// typed so the dialog can warn before anything is tried: an empty, `.`/`..` or
+/// separator name, or a name another item in the folder already has. `None` when the
+/// name is unchanged or free. Changing only the case of the letters is not a clash.
+pub fn rename_problem(target: &Path, new_name: &str) -> Option<RenameError> {
+    let name = match check_new_name(new_name) {
+        Ok(name) => name,
+        Err(e) => return Some(e),
+    };
+    let current = target.file_name()?;
+    if current == name {
+        return None;
+    }
+    let dst = target.parent()?.join(name);
+    // Unix compares the entries themselves (a.txt and A.txt can be two files there);
+    // Windows names ignore case, so a case-only change names the item itself.
+    let case_only = cfg!(not(unix)) && differs_only_in_case(&current.to_string_lossy(), name);
+    let taken = fs::symlink_metadata(&dst).is_ok() && !same_entry(target, &dst) && !case_only;
+    taken.then_some(RenameError::Exists)
+}
+
+/// Whether two names differ only in the case of their letters.
+fn differs_only_in_case(a: &str, b: &str) -> bool {
+    a != b && a.to_lowercase() == b.to_lowercase()
+}
+
+/// Whether `a` and `b` are the same directory entry (e.g. `a.txt` and `A.txt` on a
+/// file system that ignores case). Symlinks are not followed.
+#[cfg(unix)]
+fn same_entry(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+/// Windows renames `a.txt` to `A.txt` without replacing, so no check is needed.
+#[cfg(not(unix))]
+fn same_entry(_: &Path, _: &Path) -> bool {
+    false
 }
 
 pub fn delete_path(target: &Path) -> Result<(), String> {
@@ -968,4 +930,139 @@ pub fn combine_file_parts(first_part: &Path, output_path: &Path) -> Result<u64, 
     }
 
     Ok(total_written)
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+
+    #[test]
+    fn names_that_leave_the_folder_are_refused() {
+        for (name, e) in [
+            ("", RenameError::EmptyName),
+            ("   ", RenameError::EmptyName),
+            (".", RenameError::DotName),
+            (" .. ", RenameError::DotName),
+            ("a/b", RenameError::HasSeparator),
+            ("a\\b", RenameError::HasSeparator),
+            ("../x", RenameError::HasSeparator),
+        ] {
+            assert_eq!(check_new_name(name), Err(e), "{name:?}");
+        }
+        assert_eq!(check_new_name("  new.txt "), Ok("new.txt"));
+        assert_eq!(check_new_name("...x"), Ok("...x"));
+    }
+
+    /// A folder renamed to an empty name stays as it is, with its files; before,
+    /// it was merged into its parent and deleted.
+    #[test]
+    fn a_bad_name_leaves_the_folder_and_its_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("sub");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("inner.txt"), "in").unwrap();
+        fs::write(tmp.path().join("inner.txt"), "out").unwrap();
+        for name in ["", " ", ".", "..", "x/y"] {
+            assert!(rename_entry(&dir, name).is_err(), "{name:?}");
+            assert_eq!(fs::read_to_string(dir.join("inner.txt")).unwrap(), "in");
+            assert_eq!(
+                fs::read_to_string(tmp.path().join("inner.txt")).unwrap(),
+                "out"
+            );
+        }
+    }
+
+    #[test]
+    fn an_existing_name_is_never_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a.txt");
+        let b = tmp.path().join("b.txt");
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        assert_eq!(rename_entry(&a, "b.txt"), Err(RenameError::Exists));
+        assert_eq!(fs::read_to_string(&a).unwrap(), "a");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "b");
+        // A folder with the name is not replaced either.
+        let d = tmp.path().join("d");
+        fs::create_dir(&d).unwrap();
+        fs::write(d.join("keep"), "k").unwrap();
+        let e = tmp.path().join("e");
+        fs::create_dir(&e).unwrap();
+        assert_eq!(rename_entry(&e, "d"), Err(RenameError::Exists));
+        assert_eq!(fs::read_to_string(d.join("keep")).unwrap(), "k");
+        assert!(e.is_dir());
+    }
+
+    #[test]
+    fn a_good_name_renames_in_the_same_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a.txt");
+        fs::write(&a, "a").unwrap();
+        assert_eq!(rename_entry(&a, "a.txt"), Ok(None));
+        let new = tmp.path().join("new name.txt");
+        assert_eq!(rename_entry(&a, " new name.txt "), Ok(Some(new.clone())));
+        assert!(!a.exists());
+        assert_eq!(fs::read_to_string(&new).unwrap(), "a");
+    }
+
+    /// The dialog warns while the name is typed: empty, dot and separator names,
+    /// and a name another item has; an unchanged, free or case-only name is fine.
+    #[test]
+    fn a_taken_or_empty_name_is_warned_about_before_renaming() {
+        use RenameError as E;
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a.txt");
+        fs::write(&a, "a").unwrap();
+        fs::write(tmp.path().join("b.txt"), "b").unwrap();
+        fs::create_dir(tmp.path().join("dir")).unwrap();
+        for (name, want) in [
+            ("", Some(E::EmptyName)),
+            ("   ", Some(E::EmptyName)),
+            ("..", Some(E::DotName)),
+            ("x/y", Some(E::HasSeparator)),
+            ("b.txt", Some(E::Exists)),
+            (" b.txt ", Some(E::Exists)),
+            ("dir", Some(E::Exists)),
+            ("a.txt", None),
+            ("c.txt", None),
+        ] {
+            assert_eq!(rename_problem(&a, name), want, "{name:?}");
+        }
+        // A case-only change is not a clash, unless (on unix) another file has
+        // that name.
+        if !same_entry(&a, &tmp.path().join("A.txt")) {
+            assert_eq!(rename_problem(&a, "A.txt"), None);
+            #[cfg(unix)]
+            {
+                fs::write(tmp.path().join("A.txt"), "A").unwrap();
+                assert_eq!(rename_problem(&a, "A.txt"), Some(E::Exists));
+            }
+        }
+        assert!(differs_only_in_case("a.txt", "A.TXT"));
+        assert!(!differs_only_in_case("a.txt", "a.txt"));
+        assert!(!differs_only_in_case("a.txt", "b.txt"));
+        assert_eq!(fs::read_to_string(&a).unwrap(), "a");
+        assert_eq!(fs::read_to_string(tmp.path().join("b.txt")).unwrap(), "b");
+    }
+}
+
+#[cfg(test)]
+mod category_colour_tests {
+    use super::*;
+    use crate::ui_kit::FileKind;
+
+    #[test]
+    fn a_listed_file_has_the_colour_of_its_icon_in_the_file_list() {
+        for name in [
+            "a.png", "b.pdf", "c.docx", "d.txt", "e.md", "f.rs", "g.zip", "h.exe", "i.mp4",
+            "j.mp3", "k.dat", "README",
+        ] {
+            let category = FileCategory::from_path(Path::new(name), false);
+            assert_eq!(category.file_kind(), FileKind::of(name, false), "{name}");
+        }
+        assert_eq!(
+            FileCategory::from_path(Path::new("photos.jpg"), true).file_kind(),
+            FileKind::Folder
+        );
+    }
 }

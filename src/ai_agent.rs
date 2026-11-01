@@ -13,6 +13,8 @@ use crate::llm::store::Layout;
 use crate::llm::supervisor::{self, RuntimeError};
 use crate::script_runs;
 use crate::script_safety::{self, ChangeKind, Plan, Shell};
+use crate::ui_icons::VectorIcon;
+use crate::ui_kit::Tone;
 use eframe::egui;
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -39,25 +41,49 @@ pub enum SecurityRiskLevel {
 }
 
 impl SecurityRiskLevel {
-    pub fn badge_text(&self, is_ko: bool) -> &'static str {
-        match (self, is_ko) {
-            (Self::LowSafe, true) => "🟢 안전 (LOW RISK - 읽기/생성/복사)",
-            (Self::LowSafe, false) => "🟢 LOW RISK (Safe Read/Create/Copy)",
-            (Self::MediumCaution, true) => "🟡 주의 (MEDIUM RISK - 파일 이동/변경)",
-            (Self::MediumCaution, false) => "🟡 MEDIUM RISK (File Move/Modify)",
-            (Self::HighWarning, true) => "🟠 위험 (HIGH RISK - 파일 삭제/외부 네트워크)",
-            (Self::HighWarning, false) => "🟠 HIGH RISK (Deletion / Network Access)",
-            (Self::CriticalDanger, true) => "🔴 치명적 위험 (CRITICAL - 강제 하위삭제/시스템 변경)",
-            (Self::CriticalDanger, false) => "🔴 CRITICAL RISK (Recursive Delete / System Mod)",
-        }
+    pub fn badge_text(&self, i18n: &I18n) -> &'static str {
+        i18n.pick(match self {
+            Self::LowSafe => [
+                "🟢 안전 (LOW RISK - 읽기/생성/복사)",
+                "🟢 LOW RISK (Safe Read/Create/Copy)",
+                "🟢 低リスク (読み取り/作成/コピー)",
+                "🟢 低风险 (读取/创建/复制)",
+                "🟢 RIESGO BAJO (leer/crear/copiar)",
+                "🟢 GERINGES RISIKO (Lesen/Erstellen/Kopieren)",
+            ],
+            Self::MediumCaution => [
+                "🟡 주의 (MEDIUM RISK - 파일 이동/변경)",
+                "🟡 MEDIUM RISK (File Move/Modify)",
+                "🟡 中リスク (ファイルの移動/変更)",
+                "🟡 中风险 (移动/修改文件)",
+                "🟡 RIESGO MEDIO (mover/modificar archivos)",
+                "🟡 MITTLERES RISIKO (Dateien verschieben/ändern)",
+            ],
+            Self::HighWarning => [
+                "🟠 위험 (HIGH RISK - 파일 삭제/외부 네트워크)",
+                "🟠 HIGH RISK (Deletion / Network Access)",
+                "🟠 高リスク (削除/ネットワーク接続)",
+                "🟠 高风险 (删除/网络访问)",
+                "🟠 RIESGO ALTO (borrado/acceso a red)",
+                "🟠 HOHES RISIKO (Löschen/Netzwerkzugriff)",
+            ],
+            Self::CriticalDanger => [
+                "🔴 치명적 위험 (CRITICAL - 강제 하위삭제/시스템 변경)",
+                "🔴 CRITICAL RISK (Recursive Delete / System Mod)",
+                "🔴 重大リスク (再帰削除/システム変更)",
+                "🔴 严重风险 (递归删除/系统修改)",
+                "🔴 RIESGO CRÍTICO (borrado recursivo/cambios del sistema)",
+                "🔴 KRITISCHES RISIKO (rekursives Löschen/Systemänderung)",
+            ],
+        })
     }
 
-    pub fn color(&self) -> egui::Color32 {
+    /// The colour of this level in the theme's palette `p`.
+    pub fn color(&self, p: &crate::ui_kit::Palette) -> egui::Color32 {
         match self {
-            Self::LowSafe => egui::Color32::from_rgb(52, 211, 153),
-            Self::MediumCaution => egui::Color32::from_rgb(250, 204, 21),
-            Self::HighWarning => egui::Color32::from_rgb(251, 146, 60),
-            Self::CriticalDanger => egui::Color32::from_rgb(248, 113, 113),
+            Self::LowSafe => p.success,
+            Self::MediumCaution | Self::HighWarning => p.warning,
+            Self::CriticalDanger => p.danger,
         }
     }
 }
@@ -1225,7 +1251,7 @@ impl LargeAiAgent {
     /// its result. Returns whether it started.
     pub fn approve_and_execute_pending(&mut self, is_ko: bool) -> bool {
         if !self.execution_enabled {
-            self.status_message = Some(format!("⛔ {}", experimental_note(is_ko)));
+            self.status_message = Some(format!("⛔ {}", experimental_note(&I18n::ko_or_en(is_ko))));
             return false;
         }
         if self.is_running() {
@@ -1518,8 +1544,8 @@ impl LargeAiAgent {
         selected_paths: &[PathBuf],
         entries: &[FileEntry],
         i18n: &I18n,
-        is_ko: bool,
     ) -> bool {
+        let is_ko = i18n.is_ko();
         let mut executed = false;
         self.execution_enabled = ai_cfg.script_execution_experimental;
         self.runtime_layout = hub.layout.clone();
@@ -1531,19 +1557,7 @@ impl LargeAiAgent {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
 
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(format!("🤖 {}", i18n.large_ai_panel_title()));
-            if ui
-                .small_button(if is_ko {
-                    "⚙ AI 연결 설정"
-                } else {
-                    "⚙ AI Connections"
-                })
-                .clicked()
-            {
-                self.show_settings_panel = true;
-            }
-        });
+        let p = crate::ui_kit::Palette::of(ui);
 
         // Where scripts go.
         let script_conn = match &ai_cfg.routes.script {
@@ -1555,92 +1569,94 @@ impl LargeAiAgent {
         // Local without a usable model: no input, an install button instead.
         let controls = prompt_controls(local.as_ref(), self.is_busy(), self.can_retry);
         let blocked = !controls.input;
-        match script_conn {
-            Some(c) => {
-                let badge = if c.is_external() {
-                    if is_ko {
-                        "🌐 외부 전송"
-                    } else {
-                        "🌐 External"
+        // Where the request goes, in a card with the connection settings at its side.
+        crate::ui_kit::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                crate::explorer_ui::section_title(ui, i18n.ai_route_heading());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if crate::ui_icons::icon(ui, VectorIcon::Settings, 16.0, p.text_2)
+                        .interact(egui::Sense::click())
+                        .on_hover_text(i18n.ai_connections_button())
+                        .clicked()
+                    {
+                        self.show_settings_panel = true;
                     }
-                } else if is_ko {
-                    "🖥 내 PC의 서버"
-                } else {
-                    "🖥 Server on this PC"
-                };
-                ui.small(format!("{}: {} ({})", badge, c.name, c.model));
-                if let Some(left) = self
-                    .health
-                    .disconnected_for(&c.id, std::time::Instant::now())
-                {
+                });
+            });
+            match script_conn {
+                Some(c) => {
                     ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(248, 113, 113),
-                            if is_ko {
-                                format!("끊김 ({}초 뒤 다시 시도)", left.as_secs())
-                            } else {
-                                format!("Disconnected (retrying in {} s)", left.as_secs())
-                            },
+                        if c.is_external() {
+                            crate::ui_kit::chip(ui, i18n.ai_route_external(), Tone::Warning);
+                        } else {
+                            crate::ui_kit::chip(ui, i18n.ai_route_this_pc(), Tone::Accent);
+                        }
+                        ui.label(
+                            egui::RichText::new(format!("{} · {}", c.name, c.model))
+                                .small()
+                                .color(p.text_2),
                         );
-                        if ui
-                            .small_button(if is_ko { "다시 연결" } else { "Reconnect" })
-                            .clicked()
-                        {
-                            self.health.reconnect(&c.id);
-                        }
                     });
+                    if let Some(left) = self
+                        .health
+                        .disconnected_for(&c.id, std::time::Instant::now())
+                    {
+                        ui.horizontal_wrapped(|ui| {
+                            crate::ui_kit::toned(
+                                ui,
+                                i18n.ai_disconnected(left.as_secs()),
+                                Tone::Danger,
+                            );
+                            if ui.small_button(i18n.ai_reconnect()).clicked() {
+                                self.health.reconnect(&c.id);
+                            }
+                        });
+                    }
                 }
-            }
-            None if local.is_some() => {
-                let line = local.as_ref().expect("checked above");
-                ui.horizontal_wrapped(|ui| {
-                    ui.small(if is_ko {
-                        "🖥 로컬 모델 (내 PC에서 실행)"
-                    } else {
-                        "🖥 Local model (runs on this PC)"
-                    });
-                    let (tone, text) = line.chip(is_ko);
-                    crate::ui_kit::chip(ui, text, tone);
-                });
-                if blocked {
+                None if local.is_some() => {
+                    let line = local.as_ref().expect("checked above");
                     ui.horizontal_wrapped(|ui| {
-                        ui.small(line.detail(is_ko));
-                        if line.can_install()
-                            && ui
-                                .button(if is_ko {
-                                    "로컬 스크립트 모델 설치…"
-                                } else {
-                                    "Install the local script model…"
-                                })
-                                .clicked()
-                        {
-                            hub.ask_install(Feature::Script);
-                        }
+                        crate::ui_kit::chip(ui, i18n.ai_route_local(), Tone::Accent);
+                        let (tone, text) = line.chip(is_ko);
+                        crate::ui_kit::chip(ui, text, tone);
+                    });
+                    if blocked {
+                        ui.horizontal_wrapped(|ui| {
+                            crate::ui_kit::hint(ui, line.detail(is_ko));
+                            if line.can_install()
+                                && ui.button(i18n.ai_install_script_model()).clicked()
+                            {
+                                hub.ask_install(Feature::Script);
+                            }
+                        });
+                    }
+                }
+                None => {
+                    ui.horizontal_wrapped(|ui| {
+                        crate::ui_kit::chip(ui, i18n.ai_route_rules(), Tone::Neutral);
+                        crate::ui_kit::hint(ui, i18n.ai_route_rules_hint());
                     });
                 }
             }
-            None => {
-                ui.small(if is_ko {
-                    "AI 연결 없음: 규칙 템플릿 스크립트를 만듭니다."
-                } else {
-                    "No AI connection: rule template scripts."
-                });
-            }
-        }
+            ui.horizontal(|ui| {
+                crate::ui_icons::icon(ui, VectorIcon::Folder, 14.0, p.text_3);
+                crate::ui_kit::hint(
+                    ui,
+                    i18n.ai_context_line(&active_dir.display().to_string(), selected_paths.len()),
+                );
+            });
+        });
+        ui.add_space(6.0);
 
-        // Workspace Context Badge
-        ui.small(format!(
-            "📂 CWD: {} | Selected: {} items",
-            active_dir.display(),
-            selected_paths.len()
-        ));
-
-        // Quick Prompt Preset Chips (Built-in Agent Templates)
+        // Built-in prompt templates.
         ui.horizontal_wrapped(|ui| {
             for tpl in crate::ai_runtime::builtin_agent_prompt_templates() {
-                let chip = if is_ko { tpl.badge_ko } else { tpl.badge_en };
-                let full_prompt = if is_ko { tpl.prompt_ko } else { tpl.prompt_en };
-                if ui.small_button(chip).clicked() {
+                let chip = tpl.badge(i18n);
+                let full_prompt = tpl.prompt(i18n);
+                if ui
+                    .add(egui::Button::new(egui::RichText::new(chip).small()).rounding(10.0))
+                    .clicked()
+                {
                     self.prompt_input = full_prompt.to_string();
                 }
             }
@@ -1657,33 +1673,19 @@ impl LargeAiAgent {
 
         let mut generate = false;
         ui.horizontal_wrapped(|ui| {
-            let button = egui::Button::new(
-                egui::RichText::new(format!("🚀 {}", i18n.ai_generate_script_btn()))
-                    .strong()
-                    .color(egui::Color32::from_rgb(56, 189, 248)),
-            );
-            if ui.add_enabled(controls.generate, button).clicked() {
+            if crate::ui_kit::primary_button(ui, controls.generate, i18n.ai_generate_script_btn())
+                .clicked()
+            {
                 generate = true;
             }
             if self.is_busy() {
                 ui.spinner();
             }
             if self.is_preparing() {
-                ui.small(if is_ko {
-                    "로컬 스크립트 모델 준비 중…"
-                } else {
-                    "Getting the local script model ready…"
-                });
+                crate::ui_kit::hint(ui, i18n.ai_preparing_script_model());
             }
             if script_conn.is_some() {
-                ui.toggle_value(
-                    &mut self.show_preview,
-                    if is_ko {
-                        "보낼 내용 미리보기"
-                    } else {
-                        "Preview what is sent"
-                    },
-                );
+                ui.toggle_value(&mut self.show_preview, i18n.ai_preview_sent());
             }
         });
         if self.show_preview && script_conn.is_some() {
@@ -1704,13 +1706,9 @@ impl LargeAiAgent {
         }
 
         if let Some(msg) = &self.status_message {
-            ui.small(msg);
+            crate::ui_kit::hint(ui, msg.as_str());
         }
-        if controls.retry
-            && ui
-                .small_button(if is_ko { "다시 시도" } else { "Try again" })
-                .clicked()
-        {
+        if controls.retry && ui.small_button(i18n.ai_try_again()).clicked() {
             generate = true;
         }
 
@@ -1719,11 +1717,14 @@ impl LargeAiAgent {
             if let Some(conn) = ai_cfg.connection(&req.connection_id) {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.label(consent_text(conn, req.feature, is_ko));
-                    egui::CollapsingHeader::new(if is_ko {
-                        "보낼 내용 미리보기"
-                    } else {
-                        "Preview what is sent"
-                    })
+                    egui::CollapsingHeader::new(i18n.pick([
+                        "보낼 내용 미리보기",
+                        "Preview what is sent",
+                        "送信内容のプレビュー",
+                        "预览将发送的内容",
+                        "Ver lo que se enviará",
+                        "Vorschau des Gesendeten",
+                    ]))
                     .id_salt("ai_consent_preview")
                     .show(ui, |ui| {
                         ui.monospace(
@@ -1737,23 +1738,39 @@ impl LargeAiAgent {
                             .preview(),
                         );
                     });
-                    ui.small(if is_ko {
-                        "동의는 [AI 연결 설정]에서 언제든 거둘 수 있습니다."
-                    } else {
-                        "You can take this back any time in [AI Connection Settings]."
-                    });
+                    ui.small(i18n.pick([
+                        "동의는 [AI 연결 설정]에서 언제든 거둘 수 있습니다.",
+                        "You can take this back any time in [AI Connection Settings].",
+                        "同意は [AI 接続設定] でいつでも取り消せます。",
+                        "可随时在 [AI 连接设置] 中撤回同意。",
+                        "Puedes retirar el permiso cuando quieras en [Ajustes de conexión de IA].",
+                        "Du kannst das jederzeit in [KI-Verbindungseinstellungen] zurücknehmen.",
+                    ]));
                     ui.horizontal(|ui| {
                         if ui
-                            .button(if is_ko {
-                                "동의하고 보내기"
-                            } else {
-                                "Agree and send"
-                            })
+                            .button(i18n.pick([
+                                "동의하고 보내기",
+                                "Agree and send",
+                                "同意して送信",
+                                "同意并发送",
+                                "Aceptar y enviar",
+                                "Zustimmen und senden",
+                            ]))
                             .clicked()
                         {
                             answer = Some(true);
                         }
-                        if ui.button(if is_ko { "취소" } else { "Cancel" }).clicked() {
+                        if ui
+                            .button(i18n.pick([
+                                "취소",
+                                "Cancel",
+                                "キャンセル",
+                                "取消",
+                                "Cancelar",
+                                "Abbrechen",
+                            ]))
+                            .clicked()
+                        {
                             answer = Some(false);
                         }
                     });
@@ -1788,34 +1805,26 @@ impl LargeAiAgent {
 
             if let Some(review) = &mut self.pending_review {
                 egui::Frame::group(ui.style())
-                    .stroke(egui::Stroke::new(1.5_f32, review.audit.overall_risk.color()))
+                    .stroke(egui::Stroke::new(1.5_f32, review.audit.overall_risk.color(&crate::ui_kit::Palette::of(ui))))
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.strong(if is_ko {
-                                "🛡 스크립트 보안 검토 게이트 (실행 전 필수 검토)"
-                            } else {
-                                "🛡 Script Security Review Gate (Mandatory Pre-Execution Check)"
-                            });
+                            ui.strong(i18n.pick(["스크립트 보안 검토 게이트 (실행 전 필수 검토)", "Script Security Review Gate (Mandatory Pre-Execution Check)", "スクリプト安全レビュー (実行前に必須)", "脚本安全审查 (执行前必查)", "Revisión de seguridad del script (obligatoria antes de ejecutar)", "Sicherheitsprüfung des Skripts (vor dem Ausführen Pflicht)"]));
                             ui.small(format!("[{}]", review.provider_used));
                         });
 
                         ui.colored_label(
-                            review.audit.overall_risk.color(),
-                            review.audit.overall_risk.badge_text(is_ko),
+                            review.audit.overall_risk.color(&crate::ui_kit::Palette::of(ui)),
+                            review.audit.overall_risk.badge_text(i18n),
                         );
 
                         ui.label(&review.explanation);
 
                         if !review.audit.findings.is_empty() {
                             ui.separator();
-                            ui.strong(if is_ko {
-                                "🔍 정적 보안 분석 탐지 내역:"
-                            } else {
-                                "🔍 Static Security Audit Findings:"
-                            });
+                            ui.strong(i18n.pick(["정적 보안 분석 탐지 내역:", "Static Security Audit Findings:", "静的セキュリティ分析の検出内容:", "静态安全分析发现:", "Hallazgos del análisis estático de seguridad:", "Ergebnisse der statischen Sicherheitsprüfung:"]));
                             for f in &review.audit.findings {
                                 ui.colored_label(
-                                    f.severity.color(),
+                                    f.severity.color(&crate::ui_kit::Palette::of(ui)),
                                     format!(
                                         "• [Line {} | {}] {}",
                                         f.line_number, f.rule_name, f.description
@@ -1825,17 +1834,9 @@ impl LargeAiAgent {
                         }
 
                         ui.separator();
-                        ui.strong(if is_ko {
-                            "📋 실행하면 바뀌는 것:"
-                        } else {
-                            "📋 What running it changes:"
-                        });
+                        ui.strong(i18n.pick(["실행하면 바뀌는 것:", "What running it changes:", "実行すると変わるもの:", "执行后会改变的内容:", "Qué cambia al ejecutarlo:", "Was das Ausführen ändert:"]));
                         if review.plan.changes.is_empty() && review.plan.can_run() {
-                            ui.label(if is_ko {
-                                "• 파일을 바꾸지 않습니다 (읽기 전용)."
-                            } else {
-                                "• Changes no files (read-only)."
-                            });
+                            ui.label(i18n.pick(["• 파일을 바꾸지 않습니다 (읽기 전용).", "• Changes no files (read-only).", "• ファイルは変更しません (読み取り専用)。", "• 不更改任何文件 (只读)。", "• No cambia ningún archivo (solo lectura).", "• Ändert keine Dateien (nur lesen)."]));
                         }
                         let changes = &review.plan.changes;
                         for (i, c) in changes.iter().enumerate() {
@@ -1843,28 +1844,24 @@ impl LargeAiAgent {
                             let (dir, code) = (&review.working_dir, &review.script_code);
                             match exec_risk(c, &changes[..i], code, dir) {
                                 Some(why) => ui.colored_label(
-                                    SecurityRiskLevel::HighWarning.color(),
+                                    SecurityRiskLevel::HighWarning.color(&crate::ui_kit::Palette::of(ui)),
                                     format!("{line}  🟠 HIGH: {}", why.text(is_ko)),
                                 ),
                                 None => ui.label(line),
                             };
                         }
                         if let Some(why) = review.shell_mismatch(is_ko) {
-                            ui.colored_label(egui::Color32::from_rgb(248, 113, 113), why);
+                            ui.colored_label(crate::ui_kit::Palette::of(ui).danger, why);
                         }
                         for p in &review.plan.problems {
                             ui.colored_label(
-                                egui::Color32::from_rgb(248, 113, 113),
+                                crate::ui_kit::Palette::of(ui).danger,
                                 format!("⛔ {}", p.message(is_ko)),
                             );
                         }
 
                         ui.separator();
-                        ui.label(if is_ko {
-                            "📝 실행할 스크립트 코드 (직접 수정 가능):"
-                        } else {
-                            "📝 Generated Script Code (Editable before execution):"
-                        });
+                        ui.label(i18n.pick(["실행할 스크립트 코드 (직접 수정 가능):", "Generated Script Code (Editable before execution):", "実行するスクリプト (直接編集できます):", "将执行的脚本代码 (可直接编辑):", "Código del script (editable antes de ejecutar):", "Skriptcode (vor dem Ausführen bearbeitbar):"]));
                         if ui
                             .add(
                                 egui::TextEdit::multiline(&mut review.script_code)
@@ -1884,16 +1881,12 @@ impl LargeAiAgent {
                         if needs_high_risk_ack {
                             ui.checkbox(
                                 &mut review.user_confirmed_high_risk,
-                                if is_ko {
-                                    "위험 요소(파일 삭제/시스템/외부 접근)를 직접 확인했으며 실행에 동의합니다."
-                                } else {
-                                    "I have reviewed the high-risk operations and authorize execution."
-                                },
+                                i18n.pick(["위험 요소(파일 삭제/시스템/외부 접근)를 직접 확인했으며 실행에 동의합니다.", "I have reviewed the high-risk operations and authorize execution.", "危険な操作 (ファイル削除・システム・外部アクセス) を確認し、実行に同意します。", "我已确认高风险操作 (删除文件/系统/外部访问) 并同意执行。", "He revisado las operaciones de riesgo y autorizo la ejecución.", "Ich habe die riskanten Vorgänge geprüft und erlaube die Ausführung."]),
                             );
                         }
 
                         if !execution_enabled {
-                            ui.colored_label(egui::Color32::from_rgb(251, 191, 36), experimental_note(is_ko));
+                            ui.colored_label(crate::ui_kit::Palette::of(ui).warning, experimental_note(i18n));
                         }
                         let can_execute = execution_enabled && review.can_approve();
 
@@ -1901,9 +1894,9 @@ impl LargeAiAgent {
                             ui.add_enabled_ui(can_execute, |ui| {
                                 if ui
                                     .button(
-                                        egui::RichText::new(approve_label(&review.plan, is_ko))
+                                        egui::RichText::new(approve_label(&review.plan, i18n))
                                             .strong()
-                                            .color(egui::Color32::from_rgb(52, 211, 153)),
+                                            .color(crate::ui_kit::Palette::of(ui).success),
                                     )
                                     .clicked()
                                 {
@@ -1914,7 +1907,7 @@ impl LargeAiAgent {
                             if ui
                                 .button(
                                     egui::RichText::new(i18n.ai_reject_btn())
-                                        .color(egui::Color32::from_rgb(248, 113, 113)),
+                                        .color(crate::ui_kit::Palette::of(ui).danger),
                                 )
                                 .clicked()
                             {
@@ -1934,40 +1927,28 @@ impl LargeAiAgent {
                     SecurityRiskLevel::CriticalDanger
                 };
                 egui::Frame::group(ui.style())
-                    .stroke(egui::Stroke::new(1.5_f32, tone.color()))
+                    .stroke(egui::Stroke::new(1.5_f32, tone.color(&crate::ui_kit::Palette::of(ui))))
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.strong(if is_ko {
-                                "🛡 작업 계획 검토 (실행 전 필수)"
-                            } else {
-                                "🛡 Plan review (required before it runs)"
-                            });
+                            ui.strong(i18n.pick(["작업 계획 검토 (실행 전 필수)", "Plan review (required before it runs)", "作業計画のレビュー (実行前に必須)", "审查操作计划 (执行前必需)", "Revisión del plan (obligatoria antes de ejecutar)", "Planprüfung (vor dem Ausführen Pflicht)"]));
                             ui.small(format!("[{}]", review.provider_used));
                         });
                         ui.label(&review.explanation);
                         ui.separator();
-                        ui.strong(if is_ko {
-                            "📋 실행하면 바뀌는 것 (이 목록 그대로만 실행):"
-                        } else {
-                            "📋 What running it changes (exactly this list):"
-                        });
+                        ui.strong(i18n.pick(["실행하면 바뀌는 것 (이 목록 그대로만 실행):", "What running it changes (exactly this list):", "実行すると変わるもの (この一覧どおりに実行):", "执行后会改变的内容 (严格按此列表执行):", "Qué cambia al ejecutarlo (exactamente esta lista):", "Was das Ausführen ändert (genau diese Liste):"]));
                         for c in review.checked.changes() {
                             ui.label(format!("• {}", c.describe(&review.working_dir, is_ko)));
                         }
                         for p in &review.checked.problems {
                             ui.colored_label(
-                                egui::Color32::from_rgb(248, 113, 113),
+                                crate::ui_kit::Palette::of(ui).danger,
                                 format!("⛔ {}", p.message(is_ko)),
                             );
                         }
                         for note in review.checked.notes(is_ko) {
                             ui.weak(note);
                         }
-                        egui::CollapsingHeader::new(if is_ko {
-                            "모델이 쓴 계획 (JSON, 읽기 전용)"
-                        } else {
-                            "The plan as written (JSON, read only)"
-                        })
+                        egui::CollapsingHeader::new(i18n.pick(["모델이 쓴 계획 (JSON, 읽기 전용)", "The plan as written (JSON, read only)", "モデルが書いた計画 (JSON、読み取り専用)", "模型编写的计划 (JSON，只读)", "El plan tal como se escribió (JSON, solo lectura)", "Der Plan im Wortlaut (JSON, nur lesen)"]))
                         .id_salt("ai_plan_json")
                         .show(ui, |ui| {
                             ui.monospace(&review.answer);
@@ -1975,27 +1956,20 @@ impl LargeAiAgent {
                         if review.has_trash() {
                             ui.checkbox(
                                 &mut review.user_confirmed_trash,
-                                if is_ko {
-                                    "목록의 파일을 앱 휴지통으로 옮기는 것을 확인했습니다 (되돌리기로 복구 가능)."
-                                } else {
-                                    "I checked the files it moves to the app trash (undo brings them back)."
-                                },
+                                i18n.pick(["목록의 파일을 앱 휴지통으로 옮기는 것을 확인했습니다 (되돌리기로 복구 가능).", "I checked the files it moves to the app trash (undo brings them back).", "一覧のファイルをアプリのごみ箱へ移すことを確認しました (元に戻すで復元できます)。", "我已确认列表中的文件会移到应用回收站 (可通过撤销恢复)。", "He revisado los archivos que se moverán a la papelera de la app (deshacer los recupera).", "Ich habe die Dateien geprüft, die in den App-Papierkorb wandern (Rückgängig holt sie zurück)."]),
                             );
                         }
                         ui.horizontal_wrapped(|ui| {
                             let n = review.checked.steps.len();
-                            let label = if is_ko {
-                                format!("✅ 변경 {n}건 승인 및 실행")
-                            } else {
-                                format!("✅ Approve {n} change(s) and run")
-                            };
+                            let label = i18n.pick(["변경 {n}건 승인 및 실행", "Approve {n} change(s) and run", "{n} 件の変更を承認して実行", "批准 {n} 项更改并运行", "Aprobar {n} cambio(s) y ejecutar", "{n} Änderung(en) genehmigen und ausführen"])
+                                .replace("{n}", &n.to_string());
                             if ui
                                 .add_enabled(
                                     review.can_approve(),
                                     egui::Button::new(
                                         egui::RichText::new(label)
                                             .strong()
-                                            .color(egui::Color32::from_rgb(52, 211, 153)),
+                                            .color(crate::ui_kit::Palette::of(ui).success),
                                     ),
                                 )
                                 .clicked()
@@ -2005,7 +1979,7 @@ impl LargeAiAgent {
                             if ui
                                 .button(
                                     egui::RichText::new(i18n.ai_reject_btn())
-                                        .color(egui::Color32::from_rgb(248, 113, 113)),
+                                        .color(crate::ui_kit::Palette::of(ui).danger),
                                 )
                                 .clicked()
                             {
@@ -2016,11 +1990,7 @@ impl LargeAiAgent {
             }
             if reject_plan {
                 self.plan_review = None;
-                self.status_message = Some(if is_ko {
-                    "✖ 작업 계획을 버렸습니다.".to_string()
-                } else {
-                    "✖ Plan rejected and discarded.".to_string()
-                });
+                self.status_message = Some(i18n.pick(["✖ 작업 계획을 버렸습니다.", "✖ Plan rejected and discarded.", "✖ 作業計画を破棄しました。", "✖ 已放弃该操作计划。", "✖ Plan rechazado y descartado.", "✖ Plan abgelehnt und verworfen."]).to_string());
             }
             if approve_plan {
                 self.approve_plan(is_ko);
@@ -2030,13 +2000,12 @@ impl LargeAiAgent {
                 let mut stop = false;
                 ui.horizontal_wrapped(|ui| {
                     ui.spinner();
-                    ui.label(if is_ko {
-                        format!("작업 계획 실행 중… {secs}초")
-                    } else {
-                        format!("Running the plan… {secs} s")
-                    });
+                    ui.label(
+                        i18n.pick(["작업 계획 실행 중… {secs}초", "Running the plan… {secs} s", "計画を実行中… {secs} 秒", "正在执行计划… {secs} 秒", "Ejecutando el plan… {secs} s", "Plan wird ausgeführt… {secs} s"])
+                            .replace("{secs}", &secs.to_string()),
+                    );
                     stop = ui
-                        .button(if is_ko { "⏹ 중지" } else { "⏹ Stop" })
+                        .button(i18n.pick(["중지", "Stop", "停止", "停止", "Detener", "Stopp"]))
                         .clicked();
                 });
                 if stop {
@@ -2049,11 +2018,7 @@ impl LargeAiAgent {
             }
             if trigger_reject {
                 self.pending_review = None;
-                self.status_message = Some(if is_ko {
-                    "✖ 스크립트 실행이 취소 및 폐기되었습니다.".to_string()
-                } else {
-                    "✖ Script rejected and discarded.".to_string()
-                });
+                self.status_message = Some(i18n.pick(["✖ 스크립트 실행이 취소 및 폐기되었습니다.", "✖ Script rejected and discarded.", "✖ スクリプトの実行を取り消し、破棄しました。", "✖ 已取消并放弃脚本执行。", "✖ Script rechazado y descartado.", "✖ Skript abgelehnt und verworfen."]).to_string());
             }
             if trigger_execute {
                 self.approve_and_execute_pending(is_ko);
@@ -2063,13 +2028,12 @@ impl LargeAiAgent {
                 let mut stop = false;
                 ui.horizontal_wrapped(|ui| {
                     ui.spinner();
-                    ui.label(if is_ko {
-                        format!("스크립트 실행 중… {secs}초")
-                    } else {
-                        format!("Running the script… {secs} s")
-                    });
+                    ui.label(
+                        i18n.pick(["스크립트 실행 중… {secs}초", "Running the script… {secs} s", "スクリプトを実行中… {secs} 秒", "正在运行脚本… {secs} 秒", "Ejecutando el script… {secs} s", "Skript läuft… {secs} s"])
+                            .replace("{secs}", &secs.to_string()),
+                    );
                     stop = ui
-                        .button(if is_ko { "⏹ 중지" } else { "⏹ Stop" })
+                        .button(i18n.pick(["중지", "Stop", "停止", "停止", "Detener", "Stopp"]))
                         .clicked();
                 });
                 if stop {
@@ -2080,11 +2044,7 @@ impl LargeAiAgent {
             // Execution History Log
             if !self.execution_history.is_empty() {
                 ui.add_space(8.0);
-                ui.strong(if is_ko {
-                    "📜 최근 승인 및 실행된 스크립트 결과 로그"
-                } else {
-                    "📜 Executed Script Audit Log"
-                });
+                ui.strong(i18n.pick(["최근 승인 및 실행된 스크립트 결과 로그", "Executed Script Audit Log", "最近承認・実行したスクリプトのログ", "最近批准并执行的脚本日志", "Registro de scripts ejecutados", "Protokoll ausgeführter Skripte"]));
                 let mut undo = None;
                 for (i, rec) in self.execution_history.iter().enumerate() {
                     egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -2092,11 +2052,10 @@ impl LargeAiAgent {
                             ui.strong(format!("[{}] Exit: {}", rec.timestamp, rec.exit_code));
                             ui.small(&rec.prompt);
                             if rec.run_dir.is_some() && !rec.changes.is_empty() {
-                                let label = match (rec.undone, is_ko) {
-                                    (false, true) => "↩ 되돌리기",
-                                    (false, false) => "↩ Undo",
-                                    (true, true) => "되돌림",
-                                    (true, false) => "Undone",
+                                let label = if rec.undone {
+                                    i18n.pick(["되돌림", "Undone", "元に戻し済み", "已撤销", "Deshecho", "Rückgängig gemacht"])
+                                } else {
+                                    i18n.pick(["되돌리기", "Undo", "元に戻す", "撤销", "Deshacer", "Rückgängig"])
                                 };
                                 if ui.add_enabled(!rec.undone, egui::Button::new(label)).clicked() {
                                     undo = Some(i);
@@ -2107,14 +2066,14 @@ impl LargeAiAgent {
                             ui.small(format!("• {c}"));
                         }
                         for n in &rec.notes {
-                            ui.colored_label(egui::Color32::from_rgb(251, 191, 36), n);
+                            ui.colored_label(crate::ui_kit::Palette::of(ui).warning, n);
                         }
                         if !rec.stdout.trim().is_empty() {
                             ui.monospace(rec.stdout.trim());
                         }
                         if !rec.stderr.trim().is_empty() {
                             ui.colored_label(
-                                egui::Color32::from_rgb(248, 113, 113),
+                                crate::ui_kit::Palette::of(ui).danger,
                                 rec.stderr.trim(),
                             );
                         }
@@ -2356,12 +2315,15 @@ impl PendingScriptReview {
 }
 
 /// Why the approve button is off while script execution is not turned on.
-fn experimental_note(is_ko: bool) -> &'static str {
-    if is_ko {
-        "스크립트 실행은 실험 기능이라 꺼져 있습니다. 생성과 미리 보기만 됩니다 (설정 > AI에서 켤 수 있음)."
-    } else {
-        "Running scripts is experimental and off. Scripts are only generated and previewed (turn it on in Settings > AI)."
-    }
+fn experimental_note(i18n: &I18n) -> &'static str {
+    i18n.pick([
+        "스크립트 실행은 실험 기능이라 꺼져 있습니다. 생성과 미리 보기만 됩니다 (설정 > AI에서 켤 수 있음).",
+        "Running scripts is experimental and off. Scripts are only generated and previewed (turn it on in Settings > AI).",
+        "スクリプトの実行は試験機能のためオフです。生成とプレビューのみ行います (設定 > AI でオンにできます)。",
+        "运行脚本是实验功能，目前已关闭。只会生成和预览脚本 (可在 设置 > AI 中开启)。",
+        "Ejecutar scripts es experimental y está desactivado. Solo se generan y previsualizan (actívalo en Ajustes > IA).",
+        "Skripte auszuführen ist experimentell und aus. Sie werden nur erzeugt und angezeigt (in Einstellungen > KI einschalten).",
+    ])
 }
 
 fn shell_name(shell: Shell) -> &'static str {
@@ -2372,12 +2334,28 @@ fn shell_name(shell: Shell) -> &'static str {
 }
 
 /// The approve button: how many changes the user agrees to.
-fn approve_label(plan: &Plan, is_ko: bool) -> String {
-    match (plan.changes.len(), is_ko) {
-        (0, true) => "✅ 읽기 전용 스크립트 실행".to_string(),
-        (0, false) => "✅ Run the read-only script".to_string(),
-        (n, true) => format!("✅ 변경 {n}건 승인 및 실행"),
-        (n, false) => format!("✅ Approve {n} change(s) and run"),
+fn approve_label(plan: &Plan, i18n: &I18n) -> String {
+    match plan.changes.len() {
+        0 => i18n
+            .pick([
+                "✅ 읽기 전용 스크립트 실행",
+                "✅ Run the read-only script",
+                "✅ 読み取り専用のスクリプトを実行",
+                "✅ 运行只读脚本",
+                "✅ Ejecutar el script de solo lectura",
+                "✅ Nur-Lese-Skript ausführen",
+            ])
+            .to_string(),
+        n => i18n
+            .pick([
+                "✅ 변경 {n}건 승인 및 실행",
+                "✅ Approve {n} change(s) and run",
+                "✅ {n} 件の変更を承認して実行",
+                "✅ 批准 {n} 项更改并运行",
+                "✅ Aprobar {n} cambio(s) y ejecutar",
+                "✅ {n} Änderung(en) genehmigen und ausführen",
+            ])
+            .replace("{n}", &n.to_string()),
     }
 }
 
@@ -3945,7 +3923,7 @@ mod tests {
         let review = agent.pending_review.as_ref().unwrap();
         assert_eq!(review.plan.changes.len(), 2);
         assert_eq!(
-            approve_label(&review.plan, true),
+            approve_label(&review.plan, &I18n::ko_or_en(true)),
             "✅ 변경 2건 승인 및 실행"
         );
         assert!(run(&mut agent));

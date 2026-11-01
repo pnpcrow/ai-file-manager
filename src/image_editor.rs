@@ -354,13 +354,12 @@ pub fn render_preview_image_overlay(
         .order(egui::Order::Foreground)
         .interactable(true)
         .show(ctx, |ui| {
+            let p = crate::ui_kit::Palette::of(ui);
             let pill_frame = egui::Frame::none()
-                .fill(egui::Color32::from_rgba_unmultiplied(15, 19, 28, 224))
+                .fill(p.bg_elevated)
                 .rounding(egui::Rounding::same(22.0))
-                .stroke(egui::Stroke::new(
-                    1.0_f32,
-                    egui::Color32::from_rgba_unmultiplied(99, 102, 241, 140),
-                ))
+                .stroke(egui::Stroke::new(1.0_f32, p.border_strong))
+                .shadow(ui.style().visuals.popup_shadow)
                 .inner_margin(egui::Margin::symmetric(12.0, 6.0));
 
             pill_frame.show(ui, |ui| {
@@ -390,7 +389,7 @@ pub fn render_preview_image_overlay(
                     if !state.show_overlay_tools {
                         ui.small(
                             egui::RichText::new(format!("{}×{}", img_w, img_h))
-                                .color(egui::Color32::from_rgb(148, 163, 184)),
+                                .color(crate::ui_kit::Palette::of(ui).text_3),
                         );
                         return;
                     }
@@ -608,7 +607,7 @@ pub fn render_preview_image_overlay(
 
                     ui.small(
                         egui::RichText::new(format!("{}×{}", img_w, img_h))
-                            .color(egui::Color32::from_rgb(148, 163, 184)),
+                            .color(crate::ui_kit::Palette::of(ui).text_3),
                     );
                 });
             });

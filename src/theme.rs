@@ -1,127 +1,169 @@
 use crate::config::{
-    AppConfig, CustomMenuCommandType, CustomMenuEntry, DockPosition, Language, LayoutConfig,
-    MenuBarConfig, PaneOrientation, ThemeColors, ToolbarActionKind,
+    AppConfig, CustomMenuCommandType, CustomMenuEntry, DockPosition, LayoutConfig, MenuBarConfig,
+    PaneOrientation, ThemeColors, ToolbarActionKind,
 };
+use crate::i18n::I18n;
 use eframe::egui;
 
 pub struct ThemeEngine;
+
+/// The theme to switch to when `config` follows the system theme and `system` (the
+/// operating system's setting, if known) asks for the other built-in theme.
+pub fn system_theme_change(config: &AppConfig, system: Option<egui::Theme>) -> Option<ThemeColors> {
+    if !config.theme_follows_system {
+        return None;
+    }
+    let wanted = match system? {
+        egui::Theme::Dark => ThemeColors::default_dark(),
+        egui::Theme::Light => ThemeColors::default_light(),
+    };
+    (config.theme.name != wanted.name || config.theme.is_dark != wanted.is_dark).then_some(wanted)
+}
+
+/// A theme picked or edited in the theme editor is the user's choice: stop following
+/// the system's light or dark setting when `config.theme` differs from `before` (its
+/// JSON when the editor's frame began). Layout or menu edits keep following.
+fn stop_following_if_theme_changed(config: &mut AppConfig, before: Option<&serde_json::Value>) {
+    if serde_json::to_value(&config.theme).ok().as_ref() != before {
+        config.theme_follows_system = false;
+    }
+}
 
 impl ThemeEngine {
     pub fn to_color32(rgb: [u8; 3]) -> egui::Color32 {
         egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2])
     }
 
+    /// Sets egui's style from `theme` through the design system's palette (see
+    /// [`crate::ui_kit::Palette::from_theme`]), so every screen, also the ones the
+    /// mockups do not show, gets the same colours, radii and spacing.
     pub fn apply_theme(ctx: &egui::Context, theme: &ThemeColors) {
+        let p = crate::ui_kit::Palette::from_theme(theme);
+        crate::ui_kit::install(ctx, p);
         let mut style = (*ctx.style()).clone();
-        let mut visuals = if theme.is_dark {
+        style.visuals = Self::visuals(theme, &p);
+
+        let s = &mut style.spacing;
+        // A 4 px grid: 6 between items, 8 between an icon and its label.
+        s.item_spacing = egui::vec2(theme.item_spacing + 2.0, theme.item_spacing);
+        s.button_padding = egui::vec2(10.0, 4.0);
+        s.interact_size.y = 26.0;
+        s.icon_spacing = 8.0;
+        s.window_margin = egui::Margin::same(14.0);
+        s.menu_margin = egui::Margin::same(6.0);
+        s.indent = 16.0;
+        s.combo_height = 260.0;
+
+        let base = theme.font_size.clamp(10.0, 24.0);
+        let strong = crate::fonts::strong(ctx);
+        let prop = egui::FontFamily::Proportional;
+        let styles = [
+            (egui::TextStyle::Body, base, prop.clone()),
+            (egui::TextStyle::Button, base - 0.5, prop.clone()),
+            (egui::TextStyle::Small, (base - 1.5).max(9.0), prop),
+            (
+                egui::TextStyle::Monospace,
+                (base - 1.0).max(10.0),
+                egui::FontFamily::Monospace,
+            ),
+            (egui::TextStyle::Heading, base + 3.0, strong),
+        ];
+        for (text_style, size, family) in styles {
+            style
+                .text_styles
+                .insert(text_style, egui::FontId::new(size, family));
+        }
+        // egui keeps a light and a dark style and picks one by its theme setting,
+        // which follows the system by default; pinning it to the theme's kind keeps
+        // this style when the system's setting changes.
+        ctx.set_theme(if theme.is_dark {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        });
+        ctx.set_style(style);
+    }
+
+    /// egui's colours for `theme`, whose design palette is `p`.
+    fn visuals(theme: &ThemeColors, p: &crate::ui_kit::Palette) -> egui::Visuals {
+        let mut v = if theme.is_dark {
             egui::Visuals::dark()
         } else {
             egui::Visuals::light()
         };
+        v.panel_fill = p.bg_surface;
+        v.window_fill = p.bg_elevated;
+        v.extreme_bg_color = p.bg_subtle;
+        v.faint_bg_color = p.bg_subtle;
+        v.code_bg_color = p.bg_subtle;
+        v.override_text_color = Some(p.text);
+        v.hyperlink_color = p.accent_text;
+        v.warn_fg_color = p.warning;
+        v.error_fg_color = p.danger;
 
-        let bg_primary = Self::to_color32(theme.bg_primary);
-        let bg_secondary = Self::to_color32(theme.bg_secondary);
-        let bg_panel = Self::to_color32(theme.bg_panel);
-        let bg_selected = Self::to_color32(theme.bg_selected);
-        let bg_hover = Self::to_color32(theme.bg_hover);
-        let text_primary = Self::to_color32(theme.text_primary);
-        let text_secondary = Self::to_color32(theme.text_secondary);
-        let accent = Self::to_color32(theme.accent);
-        let border = Self::to_color32(theme.border);
-
-        visuals.panel_fill = bg_panel;
-        visuals.window_fill = bg_primary;
-        visuals.extreme_bg_color = bg_secondary;
-        visuals.faint_bg_color = bg_secondary;
-        visuals.override_text_color = Some(text_primary);
-        visuals.hyperlink_color = accent;
-        visuals.warn_fg_color = Self::to_color32(theme.warning);
-        visuals.error_fg_color = Self::to_color32(theme.danger);
-
-        let rounding = egui::Rounding::same(theme.corner_radius);
-        let card_rounding = egui::Rounding::same((theme.corner_radius + 3.0).min(16.0));
-        visuals.window_rounding = card_rounding;
-        visuals.menu_rounding = rounding;
-        visuals.window_stroke = egui::Stroke::new(1.0_f32, border);
-
-        // Material Design 3 Elevation Shadows
-        let shadow_alpha = if theme.is_dark { 110 } else { 40 };
-        visuals.window_shadow = egui::epaint::Shadow {
-            offset: egui::vec2(0.0, 4.0),
-            blur: 14.0,
-            spread: 1.0,
-            color: egui::Color32::from_black_alpha(shadow_alpha),
+        let r = theme.corner_radius.clamp(0.0, 14.0);
+        v.window_rounding = egui::Rounding::same((r + 5.0).min(16.0));
+        v.menu_rounding = egui::Rounding::same((r + 1.0).min(14.0));
+        v.window_stroke = egui::Stroke::new(1.0_f32, p.border);
+        // Modal shadow of the notes: light y12 blur32 14 %, dark y16 blur40 50 %.
+        let (y, blur, alpha) = if theme.is_dark {
+            (16.0, 40.0, 128)
+        } else {
+            (12.0, 32.0, 36)
         };
-        visuals.popup_shadow = egui::epaint::Shadow {
-            offset: egui::vec2(0.0, 3.0),
-            blur: 10.0,
-            spread: 0.5,
-            color: egui::Color32::from_black_alpha(shadow_alpha),
+        v.window_shadow = egui::epaint::Shadow {
+            offset: egui::vec2(0.0, y),
+            blur,
+            spread: 0.0,
+            color: egui::Color32::from_black_alpha(alpha),
+        };
+        v.popup_shadow = egui::epaint::Shadow {
+            offset: egui::vec2(0.0, 6.0),
+            blur: 18.0,
+            spread: 0.0,
+            color: egui::Color32::from_black_alpha(alpha / 2),
         };
 
-        visuals.selection.bg_fill = bg_selected;
-        visuals.selection.stroke = egui::Stroke::new(1.0_f32, accent);
+        // A selected row is bg-selected without a border; the text cursor is accent.
+        v.selection.bg_fill = p.bg_selected;
+        v.selection.stroke = egui::Stroke::new(1.0_f32, p.accent);
+        v.text_cursor.stroke = egui::Stroke::new(1.5_f32, p.accent);
 
-        visuals.widgets.noninteractive.bg_fill = bg_primary;
-        visuals.widgets.noninteractive.weak_bg_fill = bg_secondary;
-        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(0.6_f32, border);
-        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, text_secondary);
-        visuals.widgets.noninteractive.rounding = rounding;
+        let rounding = egui::Rounding::same(r);
+        let w = &mut v.widgets;
+        w.noninteractive.bg_fill = p.bg_surface;
+        w.noninteractive.weak_bg_fill = p.bg_subtle;
+        w.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
+        w.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, p.text_2);
+        w.noninteractive.rounding = rounding;
 
-        // Modern Explorer Borderless Ghost Button Styling (no box outline when idle)
-        visuals.widgets.inactive.bg_fill = bg_secondary;
-        visuals.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
-        visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
-        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, text_primary);
-        visuals.widgets.inactive.rounding = rounding;
+        // Buttons and inputs: a surface with the strong border; text in `text`.
+        w.inactive.bg_fill = p.bg_subtle;
+        w.inactive.weak_bg_fill = p.bg_elevated;
+        w.inactive.bg_stroke = egui::Stroke::new(1.0_f32, p.border_strong);
+        w.inactive.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
+        w.inactive.rounding = rounding;
 
-        visuals.widgets.hovered.bg_fill = bg_hover;
-        visuals.widgets.hovered.weak_bg_fill = bg_hover;
-        visuals.widgets.hovered.bg_stroke = egui::Stroke::NONE;
-        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.1_f32, text_primary);
-        visuals.widgets.hovered.rounding = rounding;
+        w.hovered.bg_fill = p.bg_hover;
+        w.hovered.weak_bg_fill = p.bg_hover;
+        w.hovered.bg_stroke = egui::Stroke::new(1.0_f32, p.border_strong);
+        w.hovered.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
+        w.hovered.rounding = rounding;
+        w.hovered.expansion = 0.0;
 
-        visuals.widgets.active.bg_fill = bg_selected;
-        visuals.widgets.active.weak_bg_fill = bg_selected;
-        visuals.widgets.active.bg_stroke = egui::Stroke::NONE;
-        visuals.widgets.active.fg_stroke = egui::Stroke::new(1.2_f32, text_primary);
-        visuals.widgets.active.rounding = rounding;
+        w.active.bg_fill = p.bg_selected;
+        w.active.weak_bg_fill = p.bg_selected;
+        w.active.bg_stroke = egui::Stroke::new(1.0_f32, p.accent);
+        w.active.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
+        w.active.rounding = rounding;
+        w.active.expansion = 0.0;
 
-        visuals.widgets.open.bg_fill = bg_selected;
-        visuals.widgets.open.weak_bg_fill = bg_selected;
-        visuals.widgets.open.bg_stroke = egui::Stroke::NONE;
-        visuals.widgets.open.fg_stroke = egui::Stroke::new(1.1_f32, text_primary);
-        visuals.widgets.open.rounding = rounding;
-
-        style.visuals = visuals;
-        style.spacing.item_spacing = egui::vec2(theme.item_spacing * 1.3, theme.item_spacing);
-        style.spacing.button_padding = egui::vec2(8.0, 4.0);
-        style.spacing.window_margin = egui::Margin::same(12.0);
-        style.spacing.menu_margin = egui::Margin::same(8.0);
-
-        let base_size = theme.font_size.clamp(10.0, 24.0);
-        style.text_styles.insert(
-            egui::TextStyle::Body,
-            egui::FontId::new(base_size, egui::FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            egui::TextStyle::Button,
-            egui::FontId::new(base_size, egui::FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            egui::TextStyle::Monospace,
-            egui::FontId::new((base_size - 0.5).max(10.0), egui::FontFamily::Monospace),
-        );
-        style.text_styles.insert(
-            egui::TextStyle::Small,
-            egui::FontId::new((base_size - 2.0).max(9.0), egui::FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            egui::TextStyle::Heading,
-            egui::FontId::new(base_size + 4.0, egui::FontFamily::Proportional),
-        );
-
-        ctx.set_style(style);
+        w.open.bg_fill = p.bg_hover;
+        w.open.weak_bg_fill = p.bg_hover;
+        w.open.bg_stroke = egui::Stroke::new(1.0_f32, p.border_strong);
+        w.open.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
+        w.open.rounding = rounding;
+        v
     }
 
     /// Draws a subtle outer border and handles 8-direction edge/corner resizing for chromeless windows (`with_decorations(false)`).
@@ -200,6 +242,13 @@ impl ThemeEngine {
     }
 }
 
+/// Whether `path` is named like a font file egui can read.
+pub fn is_font_file_name(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| ["ttf", "otf", "ttc"].contains(&e.to_ascii_lowercase().as_str()))
+}
+
 pub struct ThemeLayoutEditorState {
     pub open: bool,
     pub active_tab: usize, // 0: Theme Editor, 1: Layout Editor, 2: Menu Bar & Toolbar Customizer, 3: JSON Import/Export
@@ -214,6 +263,12 @@ pub struct ThemeLayoutEditorState {
     pub new_menu_cmd_kind: usize, // 0: BuiltInAction, 1: NavigateToPath, 2: ShellCommand
     pub new_menu_builtin_action: ToolbarActionKind,
     pub new_menu_param: String,
+    /// The path typed in the font setting.
+    pub font_path_input: String,
+    /// A font change the app applies after this frame: `Some(None)` is Pretendard.
+    pub font_request: Option<Option<std::path::PathBuf>>,
+    /// The file selected in the explorer, set by the app before drawing.
+    pub selected_file: Option<std::path::PathBuf>,
 }
 
 impl Default for ThemeLayoutEditorState {
@@ -231,6 +286,9 @@ impl Default for ThemeLayoutEditorState {
             new_menu_cmd_kind: 0,
             new_menu_builtin_action: ToolbarActionKind::DirectorySync,
             new_menu_param: String::new(),
+            font_path_input: String::new(),
+            font_request: None,
+            selected_file: None,
         }
     }
 }
@@ -247,12 +305,16 @@ impl ThemeLayoutEditorState {
         }
 
         let mut changed = false;
-        let is_ko = config.language == Language::Korean;
-        let win_title = if is_ko {
-            "🎛 인터페이스 · 메뉴바 · 테마 편집 스튜디오 (UI & Menu Customizer)"
-        } else {
-            "🎛 UI, Menu Bar & Theme Studio"
-        };
+        let theme_before = serde_json::to_value(&config.theme).ok();
+        let i18n = &I18n::new(config.language);
+        let win_title = i18n.pick([
+            "🎛 인터페이스 · 메뉴바 · 테마 편집 스튜디오 (UI & Menu Customizer)",
+            "🎛 UI, Menu Bar & Theme Studio",
+            "🎛 UI・メニューバー・テーマ スタジオ",
+            "🎛 界面、菜单栏与主题工作室",
+            "🎛 Estudio de interfaz, menús y tema",
+            "🎛 Oberflächen-, Menü- und Design-Studio",
+        ]);
 
         let mut open = self.open;
         egui::Window::new(win_title)
@@ -265,11 +327,14 @@ impl ThemeLayoutEditorState {
                     if ui
                         .selectable_label(
                             self.active_tab == 0,
-                            if is_ko {
-                                "🎨 테마 & 스타일"
-                            } else {
-                                "🎨 Theme & Style"
-                            },
+                            i18n.pick([
+                                "🎨 테마 & 스타일",
+                                "🎨 Theme & Style",
+                                "🎨 テーマとスタイル",
+                                "🎨 主题与样式",
+                                "🎨 Tema y estilo",
+                                "🎨 Design und Stil",
+                            ]),
                         )
                         .clicked()
                     {
@@ -278,11 +343,14 @@ impl ThemeLayoutEditorState {
                     if ui
                         .selectable_label(
                             self.active_tab == 1,
-                            if is_ko {
-                                "📐 레이아웃 & 버튼 디자인"
-                            } else {
-                                "📐 Layout & Button Style"
-                            },
+                            i18n.pick([
+                                "📐 레이아웃 & 버튼 디자인",
+                                "📐 Layout & Button Style",
+                                "📐 レイアウトとボタンスタイル",
+                                "📐 布局与按钮样式",
+                                "📐 Diseño y estilo de botones",
+                                "📐 Layout und Schaltflächenstil",
+                            ]),
                         )
                         .clicked()
                     {
@@ -291,11 +359,14 @@ impl ThemeLayoutEditorState {
                     if ui
                         .selectable_label(
                             self.active_tab == 2,
-                            if is_ko {
-                                "🎛 메뉴바 & 툴바 구성 편집"
-                            } else {
-                                "🎛 Customize Menu Bar & Toolbar"
-                            },
+                            i18n.pick([
+                                "🎛 메뉴바 & 툴바 구성 편집",
+                                "🎛 Customize Menu Bar & Toolbar",
+                                "🎛 メニューバーとツールバーを編集",
+                                "🎛 自定义菜单栏和工具栏",
+                                "🎛 Personalizar barra de menús y herramientas",
+                                "🎛 Menü- und Symbolleiste anpassen",
+                            ]),
                         )
                         .clicked()
                     {
@@ -304,11 +375,14 @@ impl ThemeLayoutEditorState {
                     if ui
                         .selectable_label(
                             self.active_tab == 3,
-                            if is_ko {
-                                "💾 JSON 내보내기/가져오기"
-                            } else {
-                                "💾 JSON Export/Import"
-                            },
+                            i18n.pick([
+                                "💾 JSON 내보내기/가져오기",
+                                "💾 JSON Export/Import",
+                                "💾 JSON エクスポート/インポート",
+                                "💾 JSON 导出/导入",
+                                "💾 Exportar/importar JSON",
+                                "💾 JSON-Export/-Import",
+                            ]),
                         )
                         .clicked()
                     {
@@ -323,22 +397,22 @@ impl ThemeLayoutEditorState {
 
                 egui::ScrollArea::vertical().show(ui, |ui| match self.active_tab {
                     0 => {
-                        if self.render_theme_tab(ui, config, is_ko) {
+                        if self.render_theme_tab(ui, config, i18n) {
                             changed = true;
                         }
                     }
                     1 => {
-                        if self.render_layout_tab(ui, &mut config.layout, is_ko) {
+                        if self.render_layout_tab(ui, &mut config.layout, i18n) {
                             changed = true;
                         }
                     }
                     2 => {
-                        if self.render_menubar_customizer_tab(ui, config, is_ko) {
+                        if self.render_menubar_customizer_tab(ui, config, i18n) {
                             changed = true;
                         }
                     }
                     3 => {
-                        if self.render_json_tab(ui, config, is_ko) {
+                        if self.render_json_tab(ui, config, i18n) {
                             changed = true;
                         }
                     }
@@ -356,20 +430,81 @@ impl ThemeLayoutEditorState {
 
         self.open = open;
         if changed {
+            stop_following_if_theme_changed(config, theme_before.as_ref());
             ThemeEngine::apply_theme(ctx, &config.theme);
             let _ = config.save();
         }
         changed
     }
 
-    fn render_theme_tab(&mut self, ui: &mut egui::Ui, config: &mut AppConfig, is_ko: bool) -> bool {
-        let mut changed = false;
-
-        ui.label(if is_ko {
-            "프리셋 테마 선택:"
-        } else {
-            "Select Theme Preset:"
+    /// The font setting: the font in use, a path to type or the file selected in the
+    /// explorer, and the way back to Pretendard. The app applies the request after this
+    /// frame (see `AiCommanderApp::apply_fonts`) and checks the file before using it.
+    fn render_font_section(&mut self, ui: &mut egui::Ui, config: &AppConfig) {
+        let i18n = crate::i18n::I18n::new(config.language);
+        crate::ui_kit::title(ui, i18n.font_section(), Some(i18n.font_default_note()));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(i18n.font_in_use());
+            let current = match &config.ui_font {
+                Some(p) => p.display().to_string(),
+                None => i18n.font_builtin().to_string(),
+            };
+            ui.label(egui::RichText::new(current).monospace());
         });
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.font_path_input)
+                    .hint_text(i18n.font_path_hint())
+                    .desired_width(320.0),
+            );
+            let typed = self.font_path_input.trim();
+            if crate::ui_kit::primary_button(ui, !typed.is_empty(), i18n.font_apply()).clicked() {
+                self.font_request = Some(Some(std::path::PathBuf::from(typed)));
+            }
+        });
+        ui.horizontal(|ui| {
+            let font = self.selected_file.clone().filter(|p| is_font_file_name(p));
+            let r = ui.add_enabled(font.is_some(), egui::Button::new(i18n.font_use_selected()));
+            let r = r.on_disabled_hover_text(i18n.font_no_selection());
+            if r.clicked() {
+                if let Some(p) = font {
+                    self.font_path_input = p.display().to_string();
+                    self.font_request = Some(Some(p));
+                }
+            }
+            if ui
+                .add_enabled(
+                    config.ui_font.is_some(),
+                    egui::Button::new(i18n.font_reset()),
+                )
+                .clicked()
+            {
+                self.font_request = Some(None);
+            }
+        });
+    }
+
+    fn render_theme_tab(&mut self, ui: &mut egui::Ui, config: &mut AppConfig, i18n: &I18n) -> bool {
+        let mut changed = false;
+        self.render_font_section(ui, config);
+        ui.separator();
+
+        if ui
+            .checkbox(&mut config.theme_follows_system, i18n.theme_follow_system())
+            .changed()
+        {
+            changed = true;
+        }
+
+        ui.label(i18n.pick([
+            "프리셋 테마 선택:",
+            "Select Theme Preset:",
+            "テーマのプリセットを選択:",
+            "选择主题预设:",
+            "Elegir tema predefinido:",
+            "Design-Vorlage wählen:",
+        ]));
         ui.horizontal_wrapped(|ui| {
             for preset in ThemeColors::presets() {
                 let selected = config.theme.name == preset.name;
@@ -391,57 +526,182 @@ impl ThemeLayoutEditorState {
         });
 
         ui.separator();
-        ui.heading(if is_ko {
-            "세부 색상 및 크기 실시간 편집"
-        } else {
-            "Live Color & Dimension Editor"
-        });
+        ui.heading(i18n.pick([
+            "세부 색상 및 크기 실시간 편집",
+            "Live Color & Dimension Editor",
+            "色とサイズのライブ編集",
+            "实时编辑颜色和尺寸",
+            "Editor en vivo de colores y medidas",
+            "Farben und Maße live bearbeiten",
+        ]));
 
         egui::Grid::new("theme_color_grid")
             .num_columns(4)
             .spacing([16.0, 8.0])
             .striped(true)
             .show(ui, |ui| {
-                ui.label(if is_ko { "테마 이름" } else { "Theme Name" });
+                ui.label(i18n.pick([
+                    "테마 이름",
+                    "Theme Name",
+                    "テーマ名",
+                    "主题名称",
+                    "Nombre del tema",
+                    "Designname",
+                ]));
                 changed |= ui.text_edit_singleline(&mut config.theme.name).changed();
-                ui.label(if is_ko { "다크 모드 기반" } else { "Dark Mode Base" });
+                ui.label(i18n.pick([
+                    "다크 모드 기반",
+                    "Dark Mode Base",
+                    "ダークモードベース",
+                    "基于深色模式",
+                    "Base de modo oscuro",
+                    "Dunkler Modus als Basis",
+                ]));
                 changed |= ui.checkbox(&mut config.theme.is_dark, "").changed();
                 ui.end_row();
 
-                ui.label(if is_ko { "기본 배경색" } else { "Primary BG" });
-                changed |= ui.color_edit_button_srgb(&mut config.theme.bg_primary).changed();
-                ui.label(if is_ko { "보조 배경색" } else { "Secondary BG" });
-                changed |= ui.color_edit_button_srgb(&mut config.theme.bg_secondary).changed();
+                ui.label(i18n.pick([
+                    "기본 배경색",
+                    "Primary BG",
+                    "メイン背景色",
+                    "主背景色",
+                    "Fondo principal",
+                    "Haupthintergrund",
+                ]));
+                changed |= ui
+                    .color_edit_button_srgb(&mut config.theme.bg_primary)
+                    .changed();
+                ui.label(i18n.pick([
+                    "보조 배경색",
+                    "Secondary BG",
+                    "サブ背景色",
+                    "次背景色",
+                    "Fondo secundario",
+                    "Zweiter Hintergrund",
+                ]));
+                changed |= ui
+                    .color_edit_button_srgb(&mut config.theme.bg_secondary)
+                    .changed();
                 ui.end_row();
 
-                ui.label(if is_ko { "패널 배경색" } else { "Panel BG" });
-                changed |= ui.color_edit_button_srgb(&mut config.theme.bg_panel).changed();
-                ui.label(if is_ko { "선택 항목 배경" } else { "Selected BG" });
-                changed |= ui.color_edit_button_srgb(&mut config.theme.bg_selected).changed();
+                ui.label(i18n.pick([
+                    "패널 배경색",
+                    "Panel BG",
+                    "パネル背景色",
+                    "面板背景色",
+                    "Fondo del panel",
+                    "Bereichshintergrund",
+                ]));
+                changed |= ui
+                    .color_edit_button_srgb(&mut config.theme.bg_panel)
+                    .changed();
+                ui.label(i18n.pick([
+                    "선택 항목 배경",
+                    "Selected BG",
+                    "選択項目の背景",
+                    "选中项背景",
+                    "Fondo seleccionado",
+                    "Auswahlhintergrund",
+                ]));
+                changed |= ui
+                    .color_edit_button_srgb(&mut config.theme.bg_selected)
+                    .changed();
                 ui.end_row();
 
-                ui.label(if is_ko { "마우스 오버 배경" } else { "Hover BG" });
-                changed |= ui.color_edit_button_srgb(&mut config.theme.bg_hover).changed();
-                ui.label(if is_ko { "강조색 (Accent)" } else { "Accent Color" });
-                changed |= ui.color_edit_button_srgb(&mut config.theme.accent).changed();
+                ui.label(i18n.pick([
+                    "마우스 오버 배경",
+                    "Hover BG",
+                    "ホバー時の背景",
+                    "悬停背景",
+                    "Fondo al pasar el ratón",
+                    "Hintergrund beim Überfahren",
+                ]));
+                changed |= ui
+                    .color_edit_button_srgb(&mut config.theme.bg_hover)
+                    .changed();
+                ui.label(i18n.pick([
+                    "강조색 (Accent)",
+                    "Accent Color",
+                    "アクセントカラー",
+                    "强调色",
+                    "Color de acento",
+                    "Akzentfarbe",
+                ]));
+                changed |= ui
+                    .color_edit_button_srgb(&mut config.theme.accent)
+                    .changed();
                 ui.end_row();
 
-                ui.label(if is_ko { "기본 텍스트 색상" } else { "Primary Text" });
-                changed |= ui.color_edit_button_srgb(&mut config.theme.text_primary).changed();
-                ui.label(if is_ko { "보조 텍스트 색상" } else { "Secondary Text" });
-                changed |= ui.color_edit_button_srgb(&mut config.theme.text_secondary).changed();
+                ui.label(i18n.pick([
+                    "기본 텍스트 색상",
+                    "Primary Text",
+                    "メインテキスト色",
+                    "主文字颜色",
+                    "Texto principal",
+                    "Haupttext",
+                ]));
+                changed |= ui
+                    .color_edit_button_srgb(&mut config.theme.text_primary)
+                    .changed();
+                ui.label(i18n.pick([
+                    "보조 텍스트 색상",
+                    "Secondary Text",
+                    "サブテキスト色",
+                    "次文字颜色",
+                    "Texto secundario",
+                    "Nebentext",
+                ]));
+                changed |= ui
+                    .color_edit_button_srgb(&mut config.theme.text_secondary)
+                    .changed();
                 ui.end_row();
 
-                ui.label(if is_ko { "테두리 색상" } else { "Border Color" });
-                changed |= ui.color_edit_button_srgb(&mut config.theme.border).changed();
-                ui.label(if is_ko { "성공 표시 색상" } else { "Success Color" });
-                changed |= ui.color_edit_button_srgb(&mut config.theme.success).changed();
+                ui.label(i18n.pick([
+                    "테두리 색상",
+                    "Border Color",
+                    "枠線の色",
+                    "边框颜色",
+                    "Color del borde",
+                    "Rahmenfarbe",
+                ]));
+                changed |= ui
+                    .color_edit_button_srgb(&mut config.theme.border)
+                    .changed();
+                ui.label(i18n.pick([
+                    "성공 표시 색상",
+                    "Success Color",
+                    "成功の色",
+                    "成功颜色",
+                    "Color de éxito",
+                    "Erfolgsfarbe",
+                ]));
+                changed |= ui
+                    .color_edit_button_srgb(&mut config.theme.success)
+                    .changed();
                 ui.end_row();
 
-                ui.label(if is_ko { "경고 표시 색상" } else { "Warning Color" });
-                changed |= ui.color_edit_button_srgb(&mut config.theme.warning).changed();
-                ui.label(if is_ko { "위험/오류 색상" } else { "Danger Color" });
-                changed |= ui.color_edit_button_srgb(&mut config.theme.danger).changed();
+                ui.label(i18n.pick([
+                    "경고 표시 색상",
+                    "Warning Color",
+                    "警告の色",
+                    "警告颜色",
+                    "Color de advertencia",
+                    "Warnfarbe",
+                ]));
+                changed |= ui
+                    .color_edit_button_srgb(&mut config.theme.warning)
+                    .changed();
+                ui.label(i18n.pick([
+                    "위험/오류 색상",
+                    "Danger Color",
+                    "危険・エラーの色",
+                    "危险/错误颜色",
+                    "Color de peligro",
+                    "Gefahrenfarbe",
+                ]));
+                changed |= ui
+                    .color_edit_button_srgb(&mut config.theme.danger)
+                    .changed();
                 ui.end_row();
             });
 
@@ -450,31 +710,66 @@ impl ThemeLayoutEditorState {
             .num_columns(2)
             .spacing([16.0, 8.0])
             .show(ui, |ui| {
-                ui.label(if is_ko { "기본 글꼴 크기 (px)" } else { "Font Size (px)" });
+                ui.label(i18n.pick([
+                    "기본 글꼴 크기 (px)",
+                    "Font Size (px)",
+                    "フォントサイズ (px)",
+                    "字体大小 (px)",
+                    "Tamaño de letra (px)",
+                    "Schriftgröße (px)",
+                ]));
                 changed |= ui
                     .add(egui::Slider::new(&mut config.theme.font_size, 11.0..=22.0))
                     .changed();
                 ui.end_row();
 
-                ui.label(if is_ko { "파일 행 높이 (px)" } else { "File Row Height (px)" });
+                ui.label(i18n.pick([
+                    "파일 행 높이 (px)",
+                    "File Row Height (px)",
+                    "ファイル行の高さ (px)",
+                    "文件行高 (px)",
+                    "Altura de fila (px)",
+                    "Zeilenhöhe (px)",
+                ]));
                 changed |= ui
                     .add(egui::Slider::new(&mut config.theme.row_height, 18.0..=40.0))
                     .changed();
                 ui.end_row();
 
-                ui.label(if is_ko { "아이콘 크기 배율" } else { "Icon Scale" });
+                ui.label(i18n.pick([
+                    "아이콘 크기 배율",
+                    "Icon Scale",
+                    "アイコンの倍率",
+                    "图标缩放",
+                    "Escala de iconos",
+                    "Symbolgröße",
+                ]));
                 changed |= ui
                     .add(egui::Slider::new(&mut config.theme.icon_scale, 0.8..=1.8))
                     .changed();
                 ui.end_row();
 
-                ui.label(if is_ko { "모서리 둥글기 (Radius)" } else { "Corner Radius" });
+                ui.label(i18n.pick([
+                    "모서리 둥글기 (Radius)",
+                    "Corner Radius",
+                    "角の丸み",
+                    "圆角半径",
+                    "Radio de esquinas",
+                    "Eckenradius",
+                ]));
                 changed |= ui
                     .add(egui::Slider::new(&mut config.theme.corner_radius, 0.0..=14.0))
                     .changed();
                 ui.end_row();
 
-                ui.label(if is_ko { "요소 간격 (Spacing)" } else { "Item Spacing" });
+                ui.label(i18n.pick([
+                    "요소 간격 (Spacing)",
+                    "Item Spacing",
+                    "要素の間隔",
+                    "元素间距",
+                    "Espaciado",
+                    "Abstand",
+                ]));
                 changed |= ui
                     .add(egui::Slider::new(&mut config.theme.item_spacing, 1.0..=10.0))
                     .changed();
@@ -483,14 +778,24 @@ impl ThemeLayoutEditorState {
 
         ui.separator();
         ui.horizontal(|ui| {
-            ui.label(if is_ko {
-                "커스텀 테마로 저장:"
-            } else {
-                "Save as Custom Theme:"
-            });
+            ui.label(i18n.pick([
+                "커스텀 테마로 저장:",
+                "Save as Custom Theme:",
+                "カスタムテーマとして保存:",
+                "另存为自定义主题:",
+                "Guardar como tema propio:",
+                "Als eigenes Design speichern:",
+            ]));
             ui.text_edit_singleline(&mut self.custom_theme_name_input);
             if ui
-                .button(if is_ko { "💾 테마 저장" } else { "💾 Save Theme" })
+                .button(i18n.pick([
+                    "💾 테마 저장",
+                    "💾 Save Theme",
+                    "💾 テーマを保存",
+                    "💾 保存主题",
+                    "💾 Guardar tema",
+                    "💾 Design speichern",
+                ]))
                 .clicked()
             {
                 let name = if self.custom_theme_name_input.trim().is_empty() {
@@ -515,154 +820,208 @@ impl ThemeLayoutEditorState {
         &mut self,
         ui: &mut egui::Ui,
         layout: &mut LayoutConfig,
-        is_ko: bool,
+        i18n: &I18n,
     ) -> bool {
         let mut changed = false;
 
-        ui.heading(if is_ko {
-            "탐색기 패널 분할 방식 (Commander Pane Mode)"
-        } else {
-            "Commander Pane Orientation"
-        });
+        ui.heading(i18n.pick([
+            "탐색기 패널 분할 방식 (Commander Pane Mode)",
+            "Commander Pane Orientation",
+            "コマンダーのペイン分割",
+            "指挥官窗格布局",
+            "Disposición de paneles Commander",
+            "Commander-Bereichsaufteilung",
+        ]));
         ui.horizontal_wrapped(|ui| {
             changed |= ui
                 .radio_value(
                     &mut layout.pane_orientation,
                     PaneOrientation::HorizontalDual,
-                    if is_ko {
-                        "◫ 좌/우 2분할 (기본 Commander)"
-                    } else {
-                        "◫ Left/Right Dual Pane"
-                    },
+                    i18n.pick([
+                        "◫ 좌/우 2분할 (기본 Commander)",
+                        "◫ Left/Right Dual Pane",
+                        "◫ 左右 2 分割",
+                        "◫ 左右双窗格",
+                        "◫ Dos paneles izquierda/derecha",
+                        "◫ Zwei Bereiche links/rechts",
+                    ]),
                 )
                 .changed();
             changed |= ui
                 .radio_value(
                     &mut layout.pane_orientation,
                     PaneOrientation::VerticalDual,
-                    if is_ko {
-                        "⬒ 상/하 2분할"
-                    } else {
-                        "⬒ Top/Bottom Dual Pane"
-                    },
+                    i18n.pick([
+                        "⬒ 상/하 2분할",
+                        "⬒ Top/Bottom Dual Pane",
+                        "⬒ 上下 2 分割",
+                        "⬒ 上下双窗格",
+                        "⬒ Dos paneles arriba/abajo",
+                        "⬒ Zwei Bereiche oben/unten",
+                    ]),
                 )
                 .changed();
             changed |= ui
                 .radio_value(
                     &mut layout.pane_orientation,
                     PaneOrientation::SinglePane,
-                    if is_ko {
-                        "⬜ 단일 패널 (Single)"
-                    } else {
-                        "⬜ Single Pane"
-                    },
+                    i18n.pick([
+                        "⬜ 단일 패널 (Single)",
+                        "⬜ Single Pane",
+                        "⬜ シングルペイン",
+                        "⬜ 单窗格",
+                        "⬜ Un panel",
+                        "⬜ Ein Bereich",
+                    ]),
                 )
                 .changed();
             changed |= ui
                 .radio_value(
                     &mut layout.pane_orientation,
                     PaneOrientation::TriplePane,
-                    if is_ko {
-                        "⫼ 3분할 패널 (Triple Commander)"
-                    } else {
-                        "⫼ Triple Pane"
-                    },
+                    i18n.pick([
+                        "⫼ 3분할 패널 (Triple Commander)",
+                        "⫼ Triple Pane",
+                        "⫼ 3 分割",
+                        "⫼ 三窗格",
+                        "⫼ Tres paneles",
+                        "⫼ Drei Bereiche",
+                    ]),
                 )
                 .changed();
         });
 
         ui.separator();
-        ui.heading(if is_ko {
-            "AI 에이전트 프롬프트 영역 및 내장 터미널(TTY) 위치"
-        } else {
-            "AI Agent Sidebar & Built-in TTY Dock Position"
+        ui.heading(i18n.pick([
+            "탐색기 패널 및 내장 터미널(TTY) 위치",
+            "Explorer Panels & Built-in TTY Dock Position",
+            "エクスプローラーのパネルと内蔵ターミナルの位置",
+            "资源管理器面板和内置终端位置",
+            "Paneles del explorador y posición del terminal",
+            "Explorer-Bereiche und Terminalposition",
+        ]));
+        ui.horizontal_wrapped(|ui| {
+            changed |= ui
+                .checkbox(
+                    &mut layout.show_nav_sidebar,
+                    i18n.pick([
+                        "탐색 사이드바",
+                        "Navigation sidebar",
+                        "ナビゲーション サイドバー",
+                        "导航侧栏",
+                        "Barra lateral de navegación",
+                        "Navigationsleiste",
+                    ]),
+                )
+                .changed();
+            changed |= ui
+                .checkbox(
+                    &mut layout.show_preview_pane,
+                    i18n.pick([
+                        "미리 보기 창",
+                        "Preview pane",
+                        "プレビューペイン",
+                        "预览窗格",
+                        "Panel de vista previa",
+                        "Vorschaubereich",
+                    ]),
+                )
+                .changed();
         });
 
         egui::Grid::new("dock_positions_grid")
             .num_columns(2)
             .spacing([16.0, 10.0])
             .show(ui, |ui| {
-                ui.label(if is_ko {
-                    "AI 에이전트 프롬프트 위치:"
-                } else {
-                    "AI Prompt Panel Position:"
-                });
-                ui.horizontal(|ui| {
-                    changed |= ui
-                        .selectable_value(
-                            &mut layout.ai_sidebar_position,
-                            DockPosition::Right,
-                            if is_ko { "우측 도킹" } else { "Right Dock" },
-                        )
-                        .changed();
-                    changed |= ui
-                        .selectable_value(
-                            &mut layout.ai_sidebar_position,
-                            DockPosition::Left,
-                            if is_ko { "좌측 도킹" } else { "Left Dock" },
-                        )
-                        .changed();
-                    changed |= ui
-                        .selectable_value(
-                            &mut layout.ai_sidebar_position,
-                            DockPosition::Floating,
-                            if is_ko { "독립 창" } else { "Floating" },
-                        )
-                        .changed();
-                    changed |= ui
-                        .selectable_value(
-                            &mut layout.ai_sidebar_position,
-                            DockPosition::Hidden,
-                            if is_ko { "숨김" } else { "Hidden" },
-                        )
-                        .changed();
-                });
-                ui.end_row();
-
-                ui.label(if is_ko {
-                    "내장 TTY 터미널 위치:"
-                } else {
-                    "Built-in TTY Terminal Position:"
-                });
+                ui.label(i18n.pick([
+                    "내장 TTY 터미널 위치:",
+                    "Built-in TTY Terminal Position:",
+                    "内蔵ターミナルの位置:",
+                    "内置终端位置:",
+                    "Posición del terminal integrado:",
+                    "Position des integrierten Terminals:",
+                ]));
                 ui.horizontal(|ui| {
                     changed |= ui
                         .selectable_value(
                             &mut layout.tty_position,
                             DockPosition::Bottom,
-                            if is_ko { "하단 도킹" } else { "Bottom Dock" },
+                            i18n.pick([
+                                "하단 도킹",
+                                "Bottom Dock",
+                                "下にドッキング",
+                                "停靠底部",
+                                "Acoplado abajo",
+                                "Unten angedockt",
+                            ]),
                         )
                         .changed();
                     changed |= ui
                         .selectable_value(
                             &mut layout.tty_position,
                             DockPosition::Top,
-                            if is_ko { "상단 도킹" } else { "Top Dock" },
+                            i18n.pick([
+                                "상단 도킹",
+                                "Top Dock",
+                                "上にドッキング",
+                                "停靠顶部",
+                                "Acoplado arriba",
+                                "Oben angedockt",
+                            ]),
                         )
                         .changed();
                     changed |= ui
                         .selectable_value(
                             &mut layout.tty_position,
                             DockPosition::Floating,
-                            if is_ko { "독립 창" } else { "Floating" },
+                            i18n.pick([
+                                "독립 창",
+                                "Floating",
+                                "独立ウィンドウ",
+                                "独立窗口",
+                                "Ventana flotante",
+                                "Eigenes Fenster",
+                            ]),
                         )
                         .changed();
                     changed |= ui
                         .selectable_value(
                             &mut layout.tty_position,
                             DockPosition::Hidden,
-                            if is_ko { "숨김" } else { "Hidden" },
+                            i18n.pick([
+                                "숨김",
+                                "Hidden",
+                                "非表示",
+                                "隐藏",
+                                "Oculto",
+                                "Ausgeblendet",
+                            ]),
                         )
                         .changed();
                 });
                 ui.end_row();
 
-                ui.label(if is_ko { "AI 사이드바 너비" } else { "AI Sidebar Width" });
+                ui.label(i18n.pick([
+                    "AI 패널 너비",
+                    "AI Panel Width",
+                    "AI パネルの幅",
+                    "AI 面板宽度",
+                    "Ancho del panel de IA",
+                    "Breite der KI-Leiste",
+                ]));
                 changed |= ui
                     .add(egui::Slider::new(&mut layout.ai_sidebar_width, 260.0..=620.0))
                     .changed();
                 ui.end_row();
 
-                ui.label(if is_ko { "내장 터미널 높이" } else { "TTY Dock Height" });
+                ui.label(i18n.pick([
+                    "내장 터미널 높이",
+                    "TTY Dock Height",
+                    "ターミナルの高さ",
+                    "终端高度",
+                    "Altura del terminal",
+                    "Terminalhöhe",
+                ]));
                 changed |= ui
                     .add(egui::Slider::new(&mut layout.tty_height, 120.0..=500.0))
                     .changed();
@@ -670,80 +1029,116 @@ impl ThemeLayoutEditorState {
             });
 
         ui.separator();
-        ui.heading(if is_ko {
-            "버튼 디자인 및 아이콘 라벨 표시 설정"
-        } else {
-            "Button Style & Icon Label Options"
-        });
+        ui.heading(i18n.pick([
+            "버튼 디자인 및 아이콘 라벨 표시 설정",
+            "Button Style & Icon Label Options",
+            "ボタンのスタイルとアイコンラベル",
+            "按钮样式与图标标签",
+            "Estilo de botones y etiquetas de iconos",
+            "Schaltflächenstil und Symbolbeschriftung",
+        ]));
         ui.horizontal_wrapped(|ui| {
             changed |= ui
                 .checkbox(
                     &mut layout.borderless_buttons,
-                    if is_ko {
-                        "✨ 버튼 테두리 숨김 (모던 탐색기 플랫 버튼 디자인)"
-                    } else {
-                        "✨ Borderless Flat Explorer Buttons"
-                    },
+                    i18n.pick(["✨ 버튼 테두리 숨김 (모던 탐색기 플랫 버튼 디자인)", "✨ Borderless Flat Explorer Buttons", "✨ 枠なしのフラットボタン", "✨ 无边框扁平按钮", "✨ Botones planos sin borde", "✨ Flache Schaltflächen ohne Rahmen"]),
                 )
                 .changed();
             changed |= ui
                 .checkbox(
                     &mut layout.show_button_labels,
-                    if is_ko {
-                        "🏷 아이콘 옆에 텍스트 라벨 함께 표시 (해제 시 아이콘만 표시하고 마우스 오버 시 툴팁 표시)"
-                    } else {
-                        "🏷 Show Text Labels Next to Icons (Uncheck for compact icon-only + hover tooltips)"
-                    },
+                    i18n.pick(["🏷 아이콘 옆에 텍스트 라벨 함께 표시 (해제 시 아이콘만 표시하고 마우스 오버 시 툴팁 표시)", "🏷 Show Text Labels Next to Icons (Uncheck for compact icon-only + hover tooltips)", "🏷 アイコン横にテキストラベルを表示 (オフでアイコンのみ、ホバーでツールチップ)", "🏷 在图标旁显示文字标签 (取消勾选则仅显示图标并在悬停时提示)", "🏷 Mostrar texto junto a los iconos (desmarca para solo iconos con ayuda emergente)", "🏷 Text neben Symbolen anzeigen (aus: nur Symbole mit Tooltips)"]),
                 )
                 .changed();
         });
 
         ui.separator();
-        ui.heading(if is_ko {
-            "UI 구성 요소 및 컬럼 표시 설정"
-        } else {
-            "UI Chrome & File List Columns"
-        });
+        ui.heading(i18n.pick([
+            "UI 구성 요소 및 컬럼 표시 설정",
+            "UI Chrome & File List Columns",
+            "UI 要素とファイル一覧の列",
+            "界面元素与文件列表列",
+            "Elementos de la interfaz y columnas",
+            "Oberflächenelemente und Spalten",
+        ]));
 
         ui.horizontal_wrapped(|ui| {
             changed |= ui
                 .checkbox(
                     &mut layout.show_toolbar,
-                    if is_ko { "상단 툴바 표시" } else { "Show Toolbar" },
+                    i18n.pick([
+                        "상단 툴바 표시",
+                        "Show Toolbar",
+                        "ツールバーを表示",
+                        "显示工具栏",
+                        "Mostrar barra de herramientas",
+                        "Symbolleiste anzeigen",
+                    ]),
                 )
                 .changed();
             changed |= ui
                 .checkbox(
                     &mut layout.show_drive_bar,
-                    if is_ko { "드라이브 바 표시" } else { "Show Drive Bar" },
+                    i18n.pick([
+                        "드라이브 바 표시",
+                        "Show Drive Bar",
+                        "ドライブバーを表示",
+                        "显示驱动器栏",
+                        "Mostrar barra de unidades",
+                        "Laufwerksleiste anzeigen",
+                    ]),
                 )
                 .changed();
             changed |= ui
                 .checkbox(
                     &mut layout.show_breadcrumbs,
-                    if is_ko { "경로 탐색 바 표시" } else { "Show Breadcrumbs" },
+                    i18n.pick([
+                        "경로 탐색 바 표시",
+                        "Show Breadcrumbs",
+                        "パンくずリストを表示",
+                        "显示路径导航",
+                        "Mostrar ruta de navegación",
+                        "Pfadleiste anzeigen",
+                    ]),
                 )
                 .changed();
             changed |= ui
                 .checkbox(
                     &mut layout.show_function_key_bar,
-                    if is_ko {
-                        "하단 기능키 바 (F3~F8) 표시"
-                    } else {
-                        "Show Function Key Bar (F3-F8)"
-                    },
+                    i18n.pick([
+                        "하단 기능키 바 (F3~F8) 표시",
+                        "Show Function Key Bar (F3-F8)",
+                        "ファンクションキーバーを表示 (F3-F8)",
+                        "显示功能键栏 (F3-F8)",
+                        "Mostrar barra de teclas de función (F3-F8)",
+                        "Funktionstastenleiste anzeigen (F3-F8)",
+                    ]),
                 )
                 .changed();
             changed |= ui
                 .checkbox(
                     &mut layout.show_status_bar,
-                    if is_ko { "상태 표시줄" } else { "Show Status Bar" },
+                    i18n.pick([
+                        "상태 표시줄",
+                        "Show Status Bar",
+                        "ステータスバーを表示",
+                        "显示状态栏",
+                        "Mostrar barra de estado",
+                        "Statusleiste anzeigen",
+                    ]),
                 )
                 .changed();
             changed |= ui
                 .checkbox(
                     &mut layout.show_hidden_files,
-                    if is_ko { "숨김 파일 표시" } else { "Show Hidden Files" },
+                    i18n.pick([
+                        "숨김 파일 표시",
+                        "Show Hidden Files",
+                        "隠しファイルを表示",
+                        "显示隐藏文件",
+                        "Mostrar archivos ocultos",
+                        "Versteckte Dateien anzeigen",
+                    ]),
                 )
                 .changed();
         });
@@ -751,26 +1146,41 @@ impl ThemeLayoutEditorState {
         ui.horizontal_wrapped(|ui| {
             changed |= ui
                 .checkbox(
-                    &mut layout.show_ext_column,
-                    if is_ko { "확장자 컬럼" } else { "Extension Column" },
-                )
-                .changed();
-            changed |= ui
-                .checkbox(
                     &mut layout.show_category_column,
-                    if is_ko { "종류 컬럼" } else { "Category Column" },
+                    i18n.pick([
+                        "종류 컬럼",
+                        "Category Column",
+                        "種類の列",
+                        "类型列",
+                        "Columna de tipo",
+                        "Spalte Art",
+                    ]),
                 )
                 .changed();
             changed |= ui
                 .checkbox(
                     &mut layout.show_size_column,
-                    if is_ko { "크기 컬럼" } else { "Size Column" },
+                    i18n.pick([
+                        "크기 컬럼",
+                        "Size Column",
+                        "サイズの列",
+                        "大小列",
+                        "Columna de tamaño",
+                        "Spalte Größe",
+                    ]),
                 )
                 .changed();
             changed |= ui
                 .checkbox(
                     &mut layout.show_date_column,
-                    if is_ko { "수정일 컬럼" } else { "Modified Date Column" },
+                    i18n.pick([
+                        "수정일 컬럼",
+                        "Modified Date Column",
+                        "更新日の列",
+                        "修改日期列",
+                        "Columna de fecha de modificación",
+                        "Spalte Änderungsdatum",
+                    ]),
                 )
                 .changed();
         });
@@ -782,26 +1192,18 @@ impl ThemeLayoutEditorState {
         &mut self,
         ui: &mut egui::Ui,
         config: &mut AppConfig,
-        is_ko: bool,
+        i18n: &I18n,
     ) -> bool {
         let mut changed = false;
 
         // 1. Quick Button & Label Display Mode
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.strong(if is_ko {
-                "🔘 버튼 스타일 및 아이콘 라벨 옵션"
-            } else {
-                "🔘 Button Visual Style & Icon Labels"
-            });
+            ui.strong(i18n.pick(["🔘 버튼 스타일 및 아이콘 라벨 옵션", "🔘 Button Visual Style & Icon Labels", "🔘 ボタンのスタイルとアイコンラベル", "🔘 按钮样式与图标标签", "🔘 Estilo de botones y etiquetas", "🔘 Schaltflächenstil und Beschriftung"]));
             ui.horizontal_wrapped(|ui| {
                 changed |= ui
                     .checkbox(
                         &mut config.layout.borderless_buttons,
-                        if is_ko {
-                            "버튼 테두리 제거 (평소에는 테두리 없이 깔끔하게 표시, 마우스 오버 시 하이라이트)"
-                        } else {
-                            "Borderless Buttons (Flat explorer style, highlight on hover)"
-                        },
+                        i18n.pick(["버튼 테두리 제거 (평소에는 테두리 없이 깔끔하게 표시, 마우스 오버 시 하이라이트)", "Borderless Buttons (Flat explorer style, highlight on hover)", "枠なしボタン (フラット表示、ホバーで強調)", "无边框按钮 (扁平样式，悬停高亮)", "Botones sin borde (planos, resaltados al pasar el ratón)", "Schaltflächen ohne Rahmen (flach, Hervorhebung beim Überfahren)"]),
                     )
                     .changed();
             });
@@ -809,11 +1211,7 @@ impl ThemeLayoutEditorState {
                 changed |= ui
                     .checkbox(
                         &mut config.layout.show_button_labels,
-                        if is_ko {
-                            "툴바 아이콘에 텍스트 라벨 함께 표시 (체크 해제 시 아이콘만 컴팩트하게 표시하며, 마우스를 올리면 툴팁으로 기능 이름과 단축키를 안내)"
-                        } else {
-                            "Show text labels next to toolbar icons (Uncheck for compact icon-only mode with hover tooltips)"
-                        },
+                        i18n.pick(["툴바 아이콘에 텍스트 라벨 함께 표시 (체크 해제 시 아이콘만 컴팩트하게 표시하며, 마우스를 올리면 툴팁으로 기능 이름과 단축키를 안내)", "Show text labels next to toolbar icons (Uncheck for compact icon-only mode with hover tooltips)", "ツールバーのアイコン横にテキストを表示 (オフでアイコンのみ、ホバーでツールチップ)", "在工具栏图标旁显示文字 (取消勾选则仅显示图标并在悬停时提示)", "Mostrar texto junto a los iconos de la barra (desmarca para solo iconos con ayuda emergente)", "Text neben Symbolleisten-Symbolen anzeigen (aus: nur Symbole mit Tooltips)"]),
                     )
                     .changed();
             });
@@ -824,28 +1222,16 @@ impl ThemeLayoutEditorState {
         // 2. Top Menu Bar Sections (Show/Hide & Reorder)
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.strong(if is_ko {
-                    "📋 상단 메뉴바 항목 구성 (표시/숨기기 및 순서 변경)"
-                } else {
-                    "📋 Top Menu Bar Sections (Show/Hide & Reorder)"
-                });
+                ui.strong(i18n.pick(["📋 상단 메뉴바 항목 구성 (표시/숨기기 및 순서 변경)", "📋 Top Menu Bar Sections (Show/Hide & Reorder)", "📋 上部メニューバーの項目 (表示/非表示・並べ替え)", "📋 顶部菜单栏项目 (显示/隐藏与排序)", "📋 Menús de la barra superior (mostrar/ocultar y ordenar)", "📋 Menüs der oberen Leiste (ein-/ausblenden, sortieren)"]));
                 if ui
-                    .small_button(if is_ko {
-                        "↺ 기본 메뉴바 복원"
-                    } else {
-                        "↺ Reset Menu Bar"
-                    })
+                    .small_button(i18n.pick(["↺ 기본 메뉴바 복원", "↺ Reset Menu Bar", "↺ メニューバーを元に戻す", "↺ 恢复默认菜单栏", "↺ Restablecer barra de menús", "↺ Menüleiste zurücksetzen"]))
                     .clicked()
                 {
                     config.menubar.sections = MenuBarConfig::default().sections;
                     changed = true;
                 }
             });
-            ui.small(if is_ko {
-                "필요하지 않은 메뉴는 체크를 해제해 숨기거나, ▲/▼ 버튼으로 상단 메뉴바의 순서를 자유롭게 변경할 수 있습니다."
-            } else {
-                "Uncheck menus to hide them from the top bar, or use ▲/▼ to reorder them."
-            });
+            ui.small(i18n.pick(["필요하지 않은 메뉴는 체크를 해제해 숨기거나, ▲/▼ 버튼으로 상단 메뉴바의 순서를 자유롭게 변경할 수 있습니다.", "Uncheck menus to hide them from the top bar, or use ▲/▼ to reorder them.", "チェックを外すとメニューが非表示になります。▲/▼ で並べ替えできます。", "取消勾选可隐藏菜单，使用 ▲/▼ 调整顺序。", "Desmarca un menú para ocultarlo, o usa ▲/▼ para reordenarlos.", "Deaktivierte Menüs werden ausgeblendet; mit ▲/▼ änderst du die Reihenfolge."]));
 
             let mut swap_sec: Option<(usize, usize)> = None;
             let sec_len = config.menubar.sections.len();
@@ -858,24 +1244,24 @@ impl ThemeLayoutEditorState {
                         if ui.checkbox(&mut item.visible, "").changed() {
                             changed = true;
                         }
-                        ui.strong(item.section.label(is_ko));
+                        ui.strong(item.section.name(i18n));
                         ui.horizontal(|ui| {
                             if ui
                                 .add_enabled(idx > 0, egui::Button::new("▲").small())
-                                .on_hover_text(if is_ko { "위로 이동" } else { "Move Up" })
+                                .on_hover_text(i18n.pick(["위로 이동", "Move Up", "上へ移動", "上移", "Subir", "Nach oben"]))
                                 .clicked()
                             {
                                 swap_sec = Some((idx, idx - 1));
                             }
                             if ui
                                 .add_enabled(idx + 1 < sec_len, egui::Button::new("▼").small())
-                                .on_hover_text(if is_ko { "아래로 이동" } else { "Move Down" })
+                                .on_hover_text(i18n.pick(["아래로 이동", "Move Down", "下へ移動", "下移", "Bajar", "Nach unten"]))
                                 .clicked()
                             {
                                 swap_sec = Some((idx, idx + 1));
                             }
                         });
-                        ui.small(item.section.description(is_ko));
+                        ui.small(item.section.describe(i18n));
                         ui.end_row();
                     }
                 });
@@ -890,17 +1276,23 @@ impl ThemeLayoutEditorState {
         // 3. Action Toolbar Icons (Show/Hide & Reorder)
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.strong(if is_ko {
-                    "🛠 상단 빠른 실행 툴바 아이콘 구성 (추가/숨기기 및 순서 변경)"
-                } else {
-                    "🛠 Quick Action Toolbar Buttons (Add/Hide & Reorder)"
-                });
+                ui.strong(i18n.pick([
+                    "🛠 상단 빠른 실행 툴바 아이콘 구성 (추가/숨기기 및 순서 변경)",
+                    "🛠 Quick Action Toolbar Buttons (Add/Hide & Reorder)",
+                    "🛠 クイック操作ツールバーのボタン (追加/非表示・並べ替え)",
+                    "🛠 快速操作工具栏按钮 (添加/隐藏与排序)",
+                    "🛠 Botones de acción rápida (añadir/ocultar y ordenar)",
+                    "🛠 Schnellaktions-Schaltflächen (hinzufügen/ausblenden, sortieren)",
+                ]));
                 if ui
-                    .small_button(if is_ko {
-                        "↺ 기본 툴바 복원"
-                    } else {
-                        "↺ Reset Toolbar"
-                    })
+                    .small_button(i18n.pick([
+                        "↺ 기본 툴바 복원",
+                        "↺ Reset Toolbar",
+                        "↺ ツールバーを元に戻す",
+                        "↺ 恢复默认工具栏",
+                        "↺ Restablecer barra de herramientas",
+                        "↺ Symbolleiste zurücksetzen",
+                    ]))
                     .clicked()
                 {
                     config.menubar.toolbar_items = MenuBarConfig::default().toolbar_items;
@@ -919,11 +1311,8 @@ impl ThemeLayoutEditorState {
                         if ui.checkbox(&mut item.visible, "").changed() {
                             changed = true;
                         }
-                        ui.strong(item.action.label(is_ko));
-                        ui.colored_label(
-                            ui.visuals().hyperlink_color,
-                            item.action.shortcut(),
-                        );
+                        ui.strong(item.action.name(i18n));
+                        ui.colored_label(ui.visuals().hyperlink_color, item.action.shortcut());
                         ui.horizontal(|ui| {
                             if ui
                                 .add_enabled(idx > 0, egui::Button::new("▲").small())
@@ -938,7 +1327,7 @@ impl ThemeLayoutEditorState {
                                 swap_tb = Some((idx, idx + 1));
                             }
                         });
-                        ui.small(item.action.description(is_ko));
+                        ui.small(item.action.describe(i18n));
                         ui.end_row();
                     }
                 });
@@ -952,60 +1341,48 @@ impl ThemeLayoutEditorState {
 
         // 4. User Custom Menu & Toolbar Item Creator
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.strong(if is_ko {
-                "➕ 사용자 정의 메뉴 / 툴바 버튼 직접 추가"
-            } else {
-                "➕ Add Custom Menu or Toolbar Item"
-            });
-            ui.small(if is_ko {
-                "자주 쓰는 내장 기능, 특정 폴더 이동, 또는 사용자 셸 명령을 상단 메뉴바나 툴바에 직접 추가할 수 있습니다."
-            } else {
-                "Add custom built-in commands, folder shortcuts, or shell scripts to the Menu Bar or Toolbar."
-            });
+            ui.strong(i18n.pick(["➕ 사용자 정의 메뉴 / 툴바 버튼 직접 추가", "➕ Add Custom Menu or Toolbar Item", "➕ カスタムメニュー・ツールバー項目を追加", "➕ 添加自定义菜单或工具栏项", "➕ Añadir elemento propio al menú o la barra", "➕ Eigenen Menü- oder Symbolleisteneintrag hinzufügen"]));
+            ui.small(i18n.pick(["자주 쓰는 내장 기능, 특정 폴더 이동, 또는 사용자 셸 명령을 상단 메뉴바나 툴바에 직접 추가할 수 있습니다.", "Add custom built-in commands, folder shortcuts, or shell scripts to the Menu Bar or Toolbar.", "よく使う内蔵機能、フォルダーへの移動、シェルコマンドをメニューバーやツールバーに追加できます。", "可将常用内置功能、文件夹快捷方式或 Shell 命令添加到菜单栏或工具栏。", "Añade comandos integrados, accesos a carpetas o comandos de shell a la barra de menús o de herramientas.", "Füge eingebaute Befehle, Ordnerverknüpfungen oder Shell-Befehle zur Menü- oder Symbolleiste hinzu."]));
 
             ui.horizontal_wrapped(|ui| {
-                ui.label(if is_ko { "이름:" } else { "Label:" });
+                ui.label(i18n.pick(["이름:", "Label:", "名前:", "名称:", "Nombre:", "Name:"]));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_menu_label)
                         .desired_width(120.0)
-                        .hint_text(if is_ko { "예: 코드 열기" } else { "e.g. Open Code" }),
+                        .hint_text(i18n.pick(["예: 코드 열기", "e.g. Open Code", "例: コードを開く", "例如: 打开代码", "p. ej. Abrir código", "z. B. Code öffnen"])),
                 );
-                ui.label(if is_ko { "툴팁 설명:" } else { "Tooltip:" });
+                ui.label(i18n.pick(["툴팁 설명:", "Tooltip:", "ツールチップ:", "提示说明:", "Ayuda emergente:", "Tooltip:"]));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_menu_tooltip)
                         .desired_width(180.0)
-                        .hint_text(if is_ko {
-                            "마우스 오버 시 표시될 설명"
-                        } else {
-                            "Hover description"
-                        }),
+                        .hint_text(i18n.pick(["마우스 오버 시 표시될 설명", "Hover description", "ホバー時に表示する説明", "悬停时显示的说明", "Descripción al pasar el ratón", "Beschreibung beim Überfahren"])),
                 );
                 ui.checkbox(
                     &mut self.new_menu_in_menubar,
-                    if is_ko { "메뉴바에 표시" } else { "In Menu Bar" },
+                    i18n.pick(["메뉴바에 표시", "In Menu Bar", "メニューバーに表示", "在菜单栏显示", "En la barra de menús", "In der Menüleiste"]),
                 );
                 ui.checkbox(
                     &mut self.new_menu_in_toolbar,
-                    if is_ko { "툴바에 표시" } else { "In Toolbar" },
+                    i18n.pick(["툴바에 표시", "In Toolbar", "ツールバーに表示", "在工具栏显示", "En la barra de herramientas", "In der Symbolleiste"]),
                 );
             });
 
             ui.horizontal_wrapped(|ui| {
-                ui.label(if is_ko { "동작 유형:" } else { "Action Type:" });
+                ui.label(i18n.pick(["동작 유형:", "Action Type:", "動作の種類:", "操作类型:", "Tipo de acción:", "Aktionsart:"]));
                 ui.selectable_value(
                     &mut self.new_menu_cmd_kind,
                     0,
-                    if is_ko { "내장 기능 실행" } else { "Built-in Command" },
+                    i18n.pick(["내장 기능 실행", "Built-in Command", "内蔵機能を実行", "执行内置功能", "Comando integrado", "Eingebauter Befehl"]),
                 );
                 ui.selectable_value(
                     &mut self.new_menu_cmd_kind,
                     1,
-                    if is_ko { "특정 폴더로 이동" } else { "Open Folder Path" },
+                    i18n.pick(["특정 폴더로 이동", "Open Folder Path", "フォルダーへ移動", "打开文件夹路径", "Abrir carpeta", "Ordner öffnen"]),
                 );
                 ui.selectable_value(
                     &mut self.new_menu_cmd_kind,
                     2,
-                    if is_ko { "셸 명령 실행 (TTY)" } else { "Run Shell Command" },
+                    i18n.pick(["셸 명령 실행 (TTY)", "Run Shell Command", "シェルコマンドを実行", "运行 Shell 命令", "Ejecutar comando de shell", "Shell-Befehl ausführen"]),
                 );
             });
 
@@ -1013,19 +1390,19 @@ impl ThemeLayoutEditorState {
                 match self.new_menu_cmd_kind {
                     0 => {
                         egui::ComboBox::from_id_salt("custom_menu_builtin_combo")
-                            .selected_text(self.new_menu_builtin_action.label(is_ko))
+                            .selected_text(self.new_menu_builtin_action.name(i18n))
                             .show_ui(ui, |ui| {
                                 for &act in ToolbarActionKind::all() {
                                     ui.selectable_value(
                                         &mut self.new_menu_builtin_action,
                                         act,
-                                        format!("{} ({})", act.label(is_ko), act.description(is_ko)),
+                                        format!("{} ({})", act.name(i18n), act.describe(i18n)),
                                     );
                                 }
                             });
                     }
                     1 => {
-                        ui.label(if is_ko { "폴더 경로:" } else { "Folder Path:" });
+                        ui.label(i18n.pick(["폴더 경로:", "Folder Path:", "フォルダーのパス:", "文件夹路径:", "Ruta de carpeta:", "Ordnerpfad:"]));
                         ui.add(
                             egui::TextEdit::singleline(&mut self.new_menu_param)
                                 .desired_width(240.0)
@@ -1033,7 +1410,7 @@ impl ThemeLayoutEditorState {
                         );
                     }
                     _ => {
-                        ui.label(if is_ko { "셸 명령어:" } else { "Command:" });
+                        ui.label(i18n.pick(["셸 명령어:", "Command:", "コマンド:", "命令:", "Comando:", "Befehl:"]));
                         ui.add(
                             egui::TextEdit::singleline(&mut self.new_menu_param)
                                 .desired_width(240.0)
@@ -1044,18 +1421,14 @@ impl ThemeLayoutEditorState {
 
                 if ui
                     .button(
-                        egui::RichText::new(if is_ko {
-                            "➕ 메뉴/버튼 추가"
-                        } else {
-                            "➕ Add Item"
-                        })
+                        egui::RichText::new(i18n.pick(["➕ 메뉴/버튼 추가", "➕ Add Item", "➕ 項目を追加", "➕ 添加项目", "➕ Añadir elemento", "➕ Eintrag hinzufügen"]))
                         .strong(),
                     )
                     .clicked()
                 {
                     let label = if self.new_menu_label.trim().is_empty() {
                         if self.new_menu_cmd_kind == 0 {
-                            self.new_menu_builtin_action.label(is_ko).to_string()
+                            self.new_menu_builtin_action.name(i18n).to_string()
                         } else {
                             "Custom Action".to_string()
                         }
@@ -1064,7 +1437,7 @@ impl ThemeLayoutEditorState {
                     };
                     let tooltip = if self.new_menu_tooltip.trim().is_empty() {
                         if self.new_menu_cmd_kind == 0 {
-                            self.new_menu_builtin_action.description(is_ko).to_string()
+                            self.new_menu_builtin_action.describe(i18n).to_string()
                         } else {
                             self.new_menu_param.trim().to_string()
                         }
@@ -1101,18 +1474,18 @@ impl ThemeLayoutEditorState {
                         changed |= ui
                             .checkbox(
                                 &mut entry.show_in_menubar,
-                                if is_ko { "메뉴바" } else { "Menu Bar" },
+                                i18n.pick(["메뉴바", "Menu Bar", "メニューバー", "菜单栏", "Barra de menús", "Menüleiste"]),
                             )
                             .changed();
                         changed |= ui
                             .checkbox(
                                 &mut entry.show_in_toolbar,
-                                if is_ko { "툴바" } else { "Toolbar" },
+                                i18n.pick(["툴바", "Toolbar", "ツールバー", "工具栏", "Barra de herramientas", "Symbolleiste"]),
                             )
                             .changed();
                         if ui
                             .small_button("🗑")
-                            .on_hover_text(if is_ko { "삭제" } else { "Delete" })
+                            .on_hover_text(i18n.pick(["삭제", "Delete", "削除", "删除", "Eliminar", "Löschen"]))
                             .clicked()
                         {
                             remove_idx = Some(idx);
@@ -1129,35 +1502,46 @@ impl ThemeLayoutEditorState {
         changed
     }
 
-    fn render_json_tab(&mut self, ui: &mut egui::Ui, config: &mut AppConfig, is_ko: bool) -> bool {
+    fn render_json_tab(&mut self, ui: &mut egui::Ui, config: &mut AppConfig, i18n: &I18n) -> bool {
         let mut changed = false;
         ui.horizontal(|ui| {
             if ui
-                .button(if is_ko {
-                    "현재 테마 JSON 새로고침"
-                } else {
-                    "Refresh Current Theme JSON"
-                })
+                .button(i18n.pick([
+                    "현재 테마 JSON 새로고침",
+                    "Refresh Current Theme JSON",
+                    "現在のテーマ JSON を更新",
+                    "刷新当前主题 JSON",
+                    "Actualizar el JSON del tema actual",
+                    "JSON des aktuellen Designs aktualisieren",
+                ]))
                 .clicked()
             {
                 self.json_buffer = serde_json::to_string_pretty(&config.theme).unwrap_or_default();
             }
             if ui
-                .button(if is_ko {
-                    "JSON에서 테마 적용"
-                } else {
-                    "Apply Theme from JSON"
-                })
+                .button(i18n.pick([
+                    "JSON에서 테마 적용",
+                    "Apply Theme from JSON",
+                    "JSON からテーマを適用",
+                    "从 JSON 应用主题",
+                    "Aplicar tema desde JSON",
+                    "Design aus JSON übernehmen",
+                ]))
                 .clicked()
             {
                 match serde_json::from_str::<ThemeColors>(&self.json_buffer) {
                     Ok(parsed) => {
                         config.theme = parsed;
-                        self.status_message = if is_ko {
-                            "JSON 테마가 성공적으로 적용되었습니다.".to_string()
-                        } else {
-                            "Theme applied from JSON successfully.".to_string()
-                        };
+                        self.status_message = i18n
+                            .pick([
+                                "JSON 테마가 성공적으로 적용되었습니다.",
+                                "Theme applied from JSON successfully.",
+                                "JSON からテーマを適用しました。",
+                                "已从 JSON 应用主题。",
+                                "Tema aplicado desde JSON.",
+                                "Design aus JSON übernommen.",
+                            ])
+                            .to_string();
                         changed = true;
                     }
                     Err(e) => {
@@ -1173,5 +1557,58 @@ impl ThemeLayoutEditorState {
                 .desired_width(f32::INFINITY),
         );
         changed
+    }
+}
+
+#[cfg(test)]
+mod system_theme_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_following_config_switches_and_only_when_needed() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.theme_follows_system);
+        let dark = system_theme_change(&cfg, Some(egui::Theme::Dark)).unwrap();
+        assert_eq!(dark.name, ThemeColors::default_dark().name);
+        assert!(system_theme_change(&cfg, Some(egui::Theme::Light)).is_none());
+        assert!(system_theme_change(&cfg, None).is_none());
+        // A preset that is not the built-in pair is replaced too while following.
+        cfg.theme = ThemeColors::presets()
+            .into_iter()
+            .find(|t| !t.is_dark && t.name != ThemeColors::default_light().name)
+            .unwrap_or_else(ThemeColors::default_dark);
+        assert!(system_theme_change(&cfg, Some(egui::Theme::Light)).is_some());
+        cfg.theme_follows_system = false;
+        assert!(system_theme_change(&cfg, Some(egui::Theme::Dark)).is_none());
+    }
+
+    #[test]
+    fn applying_a_theme_pins_eguis_light_or_dark_setting() {
+        let ctx = egui::Context::default();
+        ThemeEngine::apply_theme(&ctx, &ThemeColors::default_dark());
+        assert_eq!(
+            ctx.options(|o| o.theme_preference),
+            egui::ThemePreference::Dark
+        );
+        ThemeEngine::apply_theme(&ctx, &ThemeColors::default_light());
+        assert_eq!(
+            ctx.options(|o| o.theme_preference),
+            egui::ThemePreference::Light
+        );
+    }
+
+    /// A theme picked in the editor stops following the system; a frame that changed
+    /// something else (layout, menus) keeps following.
+    #[test]
+    fn an_edited_theme_stops_following_the_system() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.theme_follows_system);
+        let before = serde_json::to_value(&cfg.theme).unwrap();
+        cfg.layout.show_preview_pane = !cfg.layout.show_preview_pane;
+        stop_following_if_theme_changed(&mut cfg, Some(&before));
+        assert!(cfg.theme_follows_system, "a layout edit keeps following");
+        cfg.theme = ThemeColors::default_dark();
+        stop_following_if_theme_changed(&mut cfg, Some(&before));
+        assert!(!cfg.theme_follows_system, "a picked theme stops following");
     }
 }

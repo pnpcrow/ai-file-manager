@@ -1,5 +1,6 @@
 use crate::ai_connection::{AiEndpoint, ChatRequest};
 use crate::fs_engine::FileCategory;
+use crate::i18n::I18n;
 use crate::llm::fetch::{self, Fetcher};
 use crate::llm::installer::{self, FeatureStatus, InstallJob, InstallOutcome, InstallPlan};
 use crate::llm::launch::Role;
@@ -50,6 +51,92 @@ pub struct BuiltInConflictTemplate {
     pub desc_ko: &'static str,
     pub desc_en: &'static str,
     pub policy: &'static str, // "smart_lossless", "strict_dedup", "newer_wins", "keep_all_safe"
+}
+
+/// The Japanese, Chinese, Spanish and German text of a built-in template's
+/// name or description, looked up by its English text.
+fn template_other_languages(en: &str) -> Option<[&'static str; 4]> {
+    Some(match en {
+        "Cleans up messy Downloads directories into Installers, Archives, PDFs, Media, and Temp files." => ["散らかったダウンロードフォルダーをインストーラー、圧縮ファイル、PDF/文書、画像、一時ファイルにすっきり分けます。", "将杂乱的下载文件夹整理为安装程序、压缩包、PDF/文档、图像和临时文件。", "Ordena la carpeta de Descargas en instaladores, archivos comprimidos, PDF, multimedia y temporales.", "Räumt den Download-Ordner in Installer, Archive, PDFs, Medien und Temporäres auf."],
+        "Converts to lowercase snake_case with clean underscore separators." => ["英字をすべて小文字にし、空白とハイフンをアンダースコア (_) にそろえます。", "将英文全部转为小写，并将空格和连字符统一为下划线 (_)。", "Convierte a minúsculas snake_case con guiones bajos.", "Wandelt in kleingeschriebenes snake_case mit Unterstrichen um."],
+        "Organizes invoices, contracts, proposals, meeting notes, and spreadsheets into business folders." => ["請求書・領収書、契約書・法務、企画書・報告書、議事録・メモ、データシートを業務用のフォルダーに分類します。", "将发票/收据、合同/法务、方案/报告、会议记录/笔记和数据表自动分类到业务文件夹。", "Ordena facturas, contratos, propuestas, actas y hojas de cálculo en carpetas de trabajo.", "Ordnet Rechnungen, Verträge, Angebote, Protokolle und Tabellen in Geschäftsordner."],
+        "Organizes source code, configuration manifests, markdown docs, and test datasets." => ["ソースコード、設定ファイル (JSON/TOML/YAML)、Markdown 文書、テスト/データセットを役割別に分類します。", "按用途分类源代码、配置文件 (JSON/TOML/YAML)、Markdown 文档和测试/数据集。", "Ordena código fuente, archivos de configuración, documentos Markdown y datos de prueba.", "Ordnet Quellcode, Konfigurationsdateien, Markdown-Dokumente und Testdaten."],
+        "Overwrites destination only when source has a newer modification timestamp." => ["元のファイルの更新日時が新しいときだけ上書きします。", "仅当源文件的修改时间较新时才覆盖目标。", "Sobrescribe el destino solo si el origen es más reciente.", "Überschreibt das Ziel nur, wenn die Quelle neuer ist."],
+        "Picks subfolders by filename keyword and file type rules." => ["ファイル名のキーワードと種類 (画像/文書/財務/コード/圧縮/インストーラー) のルールでサブフォルダーを決めます。", "按文件名关键词和类型 (图像/文档/财务/代码/压缩包/安装程序) 规则确定子文件夹。", "Elige subcarpetas según palabras del nombre y reglas de tipo de archivo.", "Wählt Unterordner nach Stichwörtern im Namen und Regeln zur Dateiart."],
+        "Prefixes a tag picked by filename keyword and file type rules ([Finance], [Contract], [Report], [Screenshot], [Photo], [Code]). Tagging with the local d1 model is planned." => ["ファイル名のキーワードと種類のルールで選んだ [Finance]、[Contract]、[Report]、[Screenshot]、[Photo]、[Code] などのタグを先頭に付けます。(ローカルモデル d1 でのタグ選びは予定)", "按文件名关键词和类型规则选出 [Finance]、[Contract]、[Report]、[Screenshot]、[Photo]、[Code] 等标签并加在开头。(使用本地模型 d1 选择标签计划中)", "Antepone una etiqueta elegida por palabras del nombre y reglas de tipo ([Finance], [Contract], [Report], [Screenshot], [Photo], [Code]). El etiquetado con el modelo local d1 está previsto.", "Stellt einen Tag nach Namensstichwörtern und Dateiart voran ([Finance], [Contract], [Report], [Screenshot], [Photo], [Code]). Tags mit dem lokalen Modell d1 sind geplant."],
+        "Prepends modification date (YYYY-MM-DD) and cleans filename tokens." => ["更新日 (YYYY-MM-DD) を先頭に付け、不要な語を除いて時系列に並ぶようにします。", "在开头加上修改日期 (YYYY-MM-DD) 并去除多余标记，保证按时间排序。", "Antepone la fecha de modificación (AAAA-MM-DD) y limpia el nombre.", "Stellt das Änderungsdatum (JJJJ-MM-TT) voran und bereinigt den Namen."],
+        "Prepends the modification date and a keyword-rule tag for date-ordered archives." => ["更新日とキーワードルールのタグを付け、日付順に保管しやすい名前にします。", "同时加上修改日期和关键词规则标签，生成便于按日期归档的文件名。", "Antepone la fecha de modificación y una etiqueta por palabras clave para archivar por fecha.", "Stellt Änderungsdatum und Stichwort-Tag voran, für nach Datum geordnete Archive."],
+        "Renames batch into clean sequential numbers (001, 002...)." => ["ファイルの種類と 3 桁の連番 (001, 002...) を付けてまとめて整理します。", "为文件加上类型和三位序号 (001, 002...) 批量整理。", "Renombra el lote con números secuenciales (001, 002...).", "Benennt den Stapel fortlaufend nummeriert um (001, 002...)."],
+        "Separates camera rolls, screen captures, design mockups, video clips, and audio tracks." => ["カメラの写真、画面キャプチャ、デザイン案・ロゴ、編集動画、音声トラックをクリエイター向けのフォルダー構成に分けます。", "将相机照片、屏幕截图、设计稿/标志、剪辑视频和音轨分类到创作者文件夹结构。", "Separa fotos de cámara, capturas de pantalla, maquetas, vídeos y pistas de audio.", "Trennt Kamerafotos, Bildschirmfotos, Entwürfe, Videos und Audiospuren."],
+        "Skips all identical or high-similarity (>=85%) files to prevent duplicates." => ["同一または類似度の高い (85% 以上) ファイルはすべてスキップして重複を防ぎます。", "跳过所有相同或高相似度 (>=85%) 的文件，防止重复。", "Omite todos los archivos idénticos o muy similares (>=85 %) para evitar duplicados.", "Überspringt alle gleichen oder sehr ähnlichen (>=85 %) Dateien, um Duplikate zu vermeiden."],
+        "Skips exact SHA-256 matches, overwrites if high similarity & newer, keeps both if distinct." => ["SHA-256 が同じファイルは [スキップ]、類似度 80% 以上で新しいものは [上書き]、異なるファイルは [両方残す] に自動で決めます。", "SHA-256 相同的文件 [跳过]，相似度 80% 以上且较新的 [覆盖]，不同的文件 [两者都保留]。", "Omite coincidencias SHA-256 exactas, sobrescribe si es muy similar y más nuevo, y conserva ambos si son distintos.", "Überspringt exakte SHA-256-Treffer, überschreibt bei hoher Ähnlichkeit und neuerem Stand, behält sonst beide."],
+        "Skips only 100% SHA-256 matches and renames all other colliding files so zero data is overwritten." => ["SHA-256 が完全に一致するものだけをスキップし、他の衝突ファイルはすべて名前を変えて、何も上書きしません。", "仅跳过 SHA-256 完全一致的文件，其余冲突文件全部重命名，不覆盖任何数据。", "Omite solo coincidencias SHA-256 exactas y renombra el resto para no sobrescribir nada.", "Überspringt nur exakte SHA-256-Treffer und benennt alle anderen um, sodass nichts überschrieben wird."],
+        "Strips 'Copy of', '(1)', '[Final]' noise tokens and normalizes spacing." => ["'Copy of'、'(1)'、'[最終]' などの不要な重複表記を除き、空白を整えます。", "去除 'Copy of'、'(1)'、'[最终]' 等多余的重复标记并整理空格。", "Quita marcas como 'Copy of', '(1)' o '[Final]' y normaliza los espacios.", "Entfernt Marken wie 'Copy of', '(1)' oder '[Final]' und vereinheitlicht Leerzeichen."],
+        "⚖ Hash & Similarity Rule Policy (Recommended)" => ["⚖ ハッシュ・類似度ルール (おすすめ)", "⚖ 哈希与相似度规则策略 (推荐)", "⚖ Política de hash y similitud (recomendada)", "⚖ Hash- und Ähnlichkeitsregel (empfohlen)"],
+        "✨ Clean Copy & Noise Tags (Default)" => ["✨ コピー表記・不要タグを自動で整理 (基本)", "✨ 自动清理副本与杂乱标记 (默认)", "✨ Quitar marcas de copia y ruido (predeterminado)", "✨ Kopie- und Störmarken entfernen (Standard)"],
+        "🏷 Keyword Tag ([Tag]_name)" => ["🏷 キーワードタグを付ける ([タグ]_name)", "🏷 添加关键词标签 ([标签]_name)", "🏷 Etiqueta por palabra clave ([Etiqueta]_nombre)", "🏷 Stichwort-Tag ([Tag]_name)"],
+        "🐍 Developer snake_case Normalization" => ["🐍 開発向けスネークケース (snake_case)", "🐍 开发规范蛇形命名 (snake_case)", "🐍 Normalización snake_case", "🐍 snake_case-Vereinheitlichung"],
+        "💻 Developer Source, Config & Docs Template" => ["💻 開発者向け ソース・設定・文書テンプレート", "💻 开发者源码、配置与文档模板", "💻 Plantilla de código, configuración y documentación", "💻 Vorlage für Quellcode, Konfiguration und Doku"],
+        "💼 Business, Finance & Contracts Template" => ["💼 業務・財務・契約書向けテンプレート", "💼 业务、财务与合同文档模板", "💼 Plantilla de negocio, finanzas y contratos", "💼 Vorlage für Geschäft, Finanzen und Verträge"],
+        "📁 Standard All-in-One Rule Organize" => ["📁 標準のルール分類 (基本)", "📁 标准一体化规则分类 (默认)", "📁 Organización estándar por reglas", "📁 Standard-Ordnung nach Regeln"],
+        "📅 Date-Prefixed Standard (YYYY-MM-DD_name)" => ["📅 日付の接頭辞で標準化 (YYYY-MM-DD_name)", "📅 日期前缀标准化 (YYYY-MM-DD_name)", "📅 Prefijo de fecha estándar (AAAA-MM-DD_nombre)", "📅 Datumspräfix-Standard (JJJJ-MM-TT_name)"],
+        "📸 Photos, Screenshots & Media Assets Template" => ["📸 写真・スクリーンショット・メディア素材テンプレート", "📸 照片、截图与媒体素材模板", "📸 Plantilla de fotos, capturas y multimedia", "📸 Vorlage für Fotos, Screenshots und Medien"],
+        "🔢 Category + Sequential Numbering (001, 002...)" => ["🔢 種類 + 連番 (item_001, 002...)", "🔢 类别 + 序号 (item_001, 002...)", "🔢 Tipo + numeración (001, 002...)", "🔢 Art + fortlaufende Nummer (001, 002...)"],
+        "🕒 Newer Timestamp Wins Sync Policy" => ["🕒 新しいほうを優先する同期", "🕒 较新时间优先同步策略", "🕒 Gana la fecha más reciente", "🕒 Neuerer Zeitstempel gewinnt"],
+        "🗂 Date + Keyword Tag (YYYY-MM-DD_[Tag]_name)" => ["🗂 日付 + キーワードタグ (YYYY-MM-DD_[タグ]_name)", "🗂 日期 + 关键词标签 (YYYY-MM-DD_[标签]_name)", "🗂 Fecha + etiqueta (AAAA-MM-DD_[Etiqueta]_nombre)", "🗂 Datum + Stichwort-Tag (JJJJ-MM-TT_[Tag]_name)"],
+        "🛡 100% Safe Preservation (Keep Both)" => ["🛡 100% 安全に保存 (両方残す)", "🛡 100% 安全保留 (两者都保留)", "🛡 Conservación 100 % segura (conservar ambos)", "🛡 100 % sicher bewahren (beide behalten)"],
+        "🧹 Downloads Folder Declutter Template" => ["🧹 ダウンロードフォルダー整理テンプレート", "🧹 下载文件夹清理模板", "🧹 Plantilla para ordenar Descargas", "🧹 Vorlage zum Aufräumen von Downloads"],
+        "🧹 Strict Deduplication Policy" => ["🧹 厳格な重複排除", "🧹 严格去重策略", "🧹 Política estricta contra duplicados", "🧹 Strenge Duplikatvermeidung"],
+        "Stats by Extension" => ["拡張子別の容量統計", "按扩展名统计容量", "Estadísticas por extensión", "Statistik nach Endung"],
+        "Backup by Date" => ["日付別にバックアップコピー", "按日期备份复制", "Copia de seguridad por fecha", "Sicherung nach Datum"],
+        "Top 10 Largest" => ["大きいファイル TOP 10", "最大文件 TOP 10", "Los 10 más grandes", "Die 10 größten"],
+        "Find SHA-256 Duplicates" => ["SHA-256 で重複を探す", "查找 SHA-256 重复文件", "Buscar duplicados SHA-256", "SHA-256-Duplikate finden"],
+        "Find Empty/Temp" => ["空フォルダー/一時ファイルを探す", "查找空文件夹/临时文件", "Buscar vacíos/temporales", "Leere/temporäre finden"],
+        "Export File Inventory CSV" => ["ファイル一覧を CSV に書き出す", "导出文件清单 CSV", "Exportar inventario CSV", "Dateiliste als CSV exportieren"],
+        "Group files in current folder by extension and print count and total size table" => ["現在のフォルダーのファイルを拡張子ごとにまとめ、件数と合計サイズ (KB) を表で出力して", "将当前文件夹的文件按扩展名分组，并以表格输出数量和总大小 (KB)", "Agrupa los archivos de la carpeta actual por extensión y muestra una tabla con el número y el tamaño total", "Gruppiere die Dateien im aktuellen Ordner nach Endung und gib Anzahl und Gesamtgröße als Tabelle aus"],
+        "Copy files into YYYY-MM-DD subfolders based on modified date" => ["現在のフォルダーのファイルを更新日 (YYYY-MM-DD) ごとのサブフォルダーに安全にコピーして", "将当前文件夹的文件按修改日期 (YYYY-MM-DD) 安全复制到子文件夹", "Copia los archivos en subcarpetas AAAA-MM-DD según la fecha de modificación", "Kopiere die Dateien nach Änderungsdatum in Unterordner JJJJ-MM-TT"],
+        "Find the top 10 largest files in current directory and subdirectories" => ["現在のフォルダーとサブフォルダーで最も大きいファイル 10 個の名前とサイズを探して", "在当前文件夹及子文件夹中找出最大的 10 个文件的名称和大小", "Encuentra los 10 archivos más grandes de la carpeta actual y sus subcarpetas", "Finde die 10 größten Dateien im aktuellen Ordner und seinen Unterordnern"],
+        "Find duplicate files with identical SHA-256 hashes in the current directory" => ["現在のフォルダーで SHA-256 ハッシュが同じ重複ファイルを探してグループごとに表示して", "在当前文件夹中查找 SHA-256 哈希相同的重复文件并按组显示", "Busca archivos duplicados con el mismo hash SHA-256 en la carpeta actual", "Finde Duplikate mit gleichem SHA-256-Hash im aktuellen Ordner"],
+        "List empty folders and .tmp / .bak / .log temporary files in current directory" => ["現在のフォルダーの空のサブフォルダーと .tmp / .bak / .log 一時ファイルを一覧にして", "列出当前文件夹中的空子文件夹和 .tmp / .bak / .log 临时文件", "Lista las carpetas vacías y los archivos temporales .tmp / .bak / .log de la carpeta actual", "Liste leere Ordner und temporäre Dateien .tmp / .bak / .log im aktuellen Ordner auf"],
+        "Export all filenames, extensions, sizes, and modified dates in current folder to file_inventory.csv" => ["現在のフォルダーのすべてのファイル名・拡張子・サイズ・更新日を file_inventory.csv に保存して", "将当前文件夹所有文件的名称、扩展名、大小和修改日期保存到 file_inventory.csv", "Exporta nombres, extensiones, tamaños y fechas de modificación de la carpeta actual a file_inventory.csv", "Exportiere Namen, Endungen, Größen und Änderungsdaten im aktuellen Ordner nach file_inventory.csv"],
+        _ => return None,
+    })
+}
+
+/// A built-in template's name or description in the UI language.
+pub fn template_text(i18n: &I18n, ko: &'static str, en: &'static str) -> &'static str {
+    let [ja, zh, es, de] = template_other_languages(en).unwrap_or([en; 4]);
+    i18n.pick([ko, en, ja, zh, es, de])
+}
+
+macro_rules! template_text_methods {
+    ($($t:ty),*) => {$(
+        impl $t {
+            pub fn name(&self, i18n: &I18n) -> &'static str {
+                template_text(i18n, self.name_ko, self.name_en)
+            }
+
+            pub fn desc(&self, i18n: &I18n) -> &'static str {
+                template_text(i18n, self.desc_ko, self.desc_en)
+            }
+        }
+    )*};
+}
+
+template_text_methods!(
+    BuiltInOrganizeTemplate,
+    BuiltInRenameTemplate,
+    BuiltInConflictTemplate
+);
+
+impl BuiltInAgentPromptTemplate {
+    pub fn badge(&self, i18n: &I18n) -> &'static str {
+        template_text(i18n, self.badge_ko, self.badge_en)
+    }
+
+    pub fn prompt(&self, i18n: &I18n) -> &'static str {
+        template_text(i18n, self.prompt_ko, self.prompt_en)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -254,43 +341,43 @@ pub fn builtin_agent_prompt_templates() -> Vec<BuiltInAgentPromptTemplate> {
     vec![
         BuiltInAgentPromptTemplate {
             id: "tpl_agt_ext_stats",
-            badge_ko: "📊 확장자별 용량 통계",
-            badge_en: "📊 Stats by Extension",
+            badge_ko: "확장자별 용량 통계",
+            badge_en: "Stats by Extension",
             prompt_ko: "현재 폴더의 파일들을 확장자별로 그룹화해서 개수와 총 용량(KB) 통계를 표로 출력해줘",
             prompt_en: "Group files in current folder by extension and print count and total size table",
         },
         BuiltInAgentPromptTemplate {
             id: "tpl_agt_date_backup",
-            badge_ko: "🗂 날짜별 백업 폴더 복사",
-            badge_en: "🗂 Backup by Date",
+            badge_ko: "날짜별 백업 폴더 복사",
+            badge_en: "Backup by Date",
             prompt_ko: "현재 폴더의 모든 파일을 수정일(YYYY-MM-DD) 기준 하위 폴더를 만들어 안전하게 복사해줘",
             prompt_en: "Copy files into YYYY-MM-DD subfolders based on modified date",
         },
         BuiltInAgentPromptTemplate {
             id: "tpl_agt_top_large",
-            badge_ko: "🔎 대용량 파일 TOP 10",
-            badge_en: "🔎 Top 10 Largest",
+            badge_ko: "대용량 파일 TOP 10",
+            badge_en: "Top 10 Largest",
             prompt_ko: "현재 폴더 및 하위 폴더에서 가장 용량이 큰 상위 10개 파일의 이름과 크기를 찾아줘",
             prompt_en: "Find the top 10 largest files in current directory and subdirectories",
         },
         BuiltInAgentPromptTemplate {
             id: "tpl_agt_sha256_dups",
-            badge_ko: "🔐 SHA-256 중복 파일 탐색",
-            badge_en: "🔐 Find SHA-256 Duplicates",
+            badge_ko: "SHA-256 중복 파일 탐색",
+            badge_en: "Find SHA-256 Duplicates",
             prompt_ko: "현재 폴더에서 SHA-256 해시가 동일한 중복 파일들을 찾아서 그룹별로 보여줘",
             prompt_en: "Find duplicate files with identical SHA-256 hashes in the current directory",
         },
         BuiltInAgentPromptTemplate {
             id: "tpl_agt_empty_temp",
-            badge_ko: "🧹 빈 폴더/임시파일 탐색",
-            badge_en: "🧹 Find Empty/Temp",
+            badge_ko: "빈 폴더/임시파일 탐색",
+            badge_en: "Find Empty/Temp",
             prompt_ko: "현재 폴더에서 비어있는 하위 폴더나 .tmp, .bak, .log 임시 파일 목록을 조회해줘",
             prompt_en: "List empty folders and .tmp / .bak / .log temporary files in current directory",
         },
         BuiltInAgentPromptTemplate {
             id: "tpl_agt_csv_inventory",
-            badge_ko: "📋 파일 목록 CSV 내보내기",
-            badge_en: "📋 Export File Inventory CSV",
+            badge_ko: "파일 목록 CSV 내보내기",
+            badge_en: "Export File Inventory CSV",
             prompt_ko: "현재 폴더의 모든 파일 이름, 확장자, 크기, 수정일을 file_inventory.csv 파일로 저장해줘",
             prompt_en: "Export all filenames, extensions, sizes, and modified dates in current folder to file_inventory.csv",
         },
@@ -1059,7 +1146,8 @@ impl ModelInstallerHub {
     }
 
     /// Renders the tab.
-    pub fn render(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, is_ko: bool) {
+    pub fn render(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, i18n: &I18n) {
+        let is_ko = i18n.is_ko();
         if self.start_once() {
             ctx.request_repaint_after(STATUS_TTL);
         }
@@ -1067,34 +1155,33 @@ impl ModelInstallerHub {
         self.poll_change(is_ko);
 
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.small(if is_ko {
-                "기능을 켤 때 그 기능에 필요한 파일(llama.cpp 서버와 LFM 모델)만 받습니다. 받기 전에 크기와 라이선스를 보여 주고 동의를 묻습니다. 설치한 모델은 쓸 때 이 컴퓨터 안에서만(127.0.0.1) 실행되고, 한 번에 하나만 올려 두며 15분 동안 쓰지 않으면 내립니다. 기능별 연결은 다음 버전에서 이루어지며, 지금 파일 분류는 규칙으로 동작합니다."
-            } else {
-                "Each feature downloads only the files it needs (the llama.cpp server and an LFM model), after showing sizes and the license and asking you. Installed models run only on this computer (127.0.0.1) when used, one at a time, and are unloaded after 15 minutes unused. Features are connected to them in the next version; file classification uses rules for now."
-            });
+            ui.small(i18n.pick(["기능을 켤 때 그 기능에 필요한 파일(llama.cpp 서버와 LFM 모델)만 받습니다. 받기 전에 크기와 라이선스를 보여 주고 동의를 묻습니다. 설치한 모델은 쓸 때 이 컴퓨터 안에서만(127.0.0.1) 실행되고, 한 번에 하나만 올려 두며 15분 동안 쓰지 않으면 내립니다. 기능별 연결은 다음 버전에서 이루어지며, 지금 파일 분류는 규칙으로 동작합니다.", "Each feature downloads only the files it needs (the llama.cpp server and an LFM model), after showing sizes and the license and asking you. Installed models run only on this computer (127.0.0.1) when used, one at a time, and are unloaded after 15 minutes unused. Features are connected to them in the next version; file classification uses rules for now.", "機能をオンにすると、その機能に必要なファイル (llama.cpp サーバーと LFM モデル) だけを受け取ります。受け取る前にサイズとライセンスを示し、同意を求めます。インストールしたモデルは使うときにこのコンピューター内 (127.0.0.1) でのみ動き、一度に 1 つだけ読み込み、15 分使わないと解放します。機能との接続は次のバージョンで行い、今のファイル分類はルールで動きます。", "开启功能时，只下载该功能所需的文件 (llama.cpp 服务器和 LFM 模型)。下载前会显示大小和许可证并征求同意。已安装的模型仅在使用时于本机 (127.0.0.1) 运行，一次只加载一个，15 分钟未使用即卸载。与各功能的连接将在下一版本实现，目前文件分类按规则进行。", "Cada función descarga solo los archivos que necesita (el servidor llama.cpp y un modelo LFM), tras mostrar tamaños y licencia y pedirte permiso. Los modelos instalados se ejecutan solo en este equipo (127.0.0.1) al usarlos, de uno en uno, y se descargan de la memoria tras 15 minutos sin uso. Las funciones se conectarán a ellos en la próxima versión; por ahora la clasificación usa reglas.", "Jede Funktion lädt nur die Dateien, die sie braucht (den llama.cpp-Server und ein LFM-Modell), nachdem Größe und Lizenz angezeigt und du gefragt wurdest. Installierte Modelle laufen nur auf diesem Computer (127.0.0.1), wenn sie gebraucht werden, eines zur Zeit, und werden nach 15 Minuten ohne Nutzung entladen. Die Funktionen werden in der nächsten Version angebunden; die Dateiklassifizierung nutzt bis dahin Regeln."]));
         });
 
         if let Some(found) = &self.legacy {
             if let Some(text) = legacy::notice(found, is_ko) {
-                ui.colored_label(egui::Color32::from_rgb(250, 204, 21), text);
+                ui.colored_label(crate::ui_kit::Palette::of(ui).warning, text);
             }
         }
         if let Some(banner) = &self.banner {
-            ui.colored_label(egui::Color32::from_rgb(56, 189, 248), banner);
+            ui.colored_label(crate::ui_kit::Palette::of(ui).accent_text, banner);
         }
         if self.change.is_some() {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(if is_ko {
-                    "로컬 AI를 멈추고 파일을 바꾸는 중…"
-                } else {
-                    "Stopping the local AI and changing files…"
-                });
+                ui.label(i18n.pick([
+                    "로컬 AI를 멈추고 파일을 바꾸는 중…",
+                    "Stopping the local AI and changing files…",
+                    "ローカル AI を停止してファイルを変更中…",
+                    "正在停止本地 AI 并更改文件…",
+                    "Deteniendo la IA local y cambiando archivos…",
+                    "Lokale KI wird gestoppt und Dateien werden geändert…",
+                ]));
             });
         }
         let Some(layout) = self.layout.clone() else {
             ui.colored_label(
-                egui::Color32::from_rgb(248, 113, 113),
+                crate::ui_kit::Palette::of(ui).danger,
                 match installer::local_ai_off() {
                     Some(why) => emergency_message(why, is_ko),
                     None if is_ko => {
@@ -1109,21 +1196,23 @@ impl ModelInstallerHub {
         let state = self.state();
         if let Err(e) = &state {
             ui.colored_label(
-                egui::Color32::from_rgb(248, 113, 113),
-                format!("❌ {}", installer::Blocked::StateUnreadable.message(is_ko)),
+                crate::ui_kit::Palette::of(ui).danger,
+                installer::Blocked::StateUnreadable
+                    .message(is_ko)
+                    .to_string(),
             );
             ui.small(e);
         }
 
-        self.render_job(ui, ctx, is_ko);
-        self.render_runtime(ui, ctx, &layout, is_ko);
+        self.render_job(ui, ctx, i18n);
+        self.render_runtime(ui, ctx, &layout, i18n);
 
         egui::ScrollArea::vertical()
             .max_height(320.0)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for feature in Feature::ALL {
-                    self.render_card(ui, ctx, &layout, &state, feature, is_ko);
+                    self.render_card(ui, ctx, &layout, &state, feature, i18n);
                     ui.add_space(3.0);
                 }
             });
@@ -1147,18 +1236,19 @@ impl ModelInstallerHub {
                         )
                     });
                     if ui
-                        .small_button(if is_ko {
-                            "🧹 받다 만 파일 정리"
-                        } else {
-                            "🧹 Clean unfinished downloads"
-                        })
+                        .small_button(i18n.pick([
+                            "받다 만 파일 정리",
+                            "Clean unfinished downloads",
+                            "途中のダウンロードを片付ける",
+                            "清理未完成的下载",
+                            "Limpiar descargas incompletas",
+                            "Unfertige Downloads aufräumen",
+                        ]))
                         .clicked()
                     {
                         match installer::clear_partial_downloads(&layout) {
                             Ok(_) => self.paused = None,
-                            Err(e) => {
-                                self.banner = Some(format!("❌ {}", lock::localize(&e, is_ko)))
-                            }
+                            Err(e) => self.banner = Some(lock::localize(&e, is_ko).to_string()),
                         }
                         self.refresh();
                     }
@@ -1170,7 +1260,8 @@ impl ModelInstallerHub {
     /// Collects finished work and draws the open dialog as a modal over the whole
     /// window. Called every frame, so an install asked for from any screen (the AI
     /// settings or this tab) gets its consent screen.
-    pub fn render_dialogs(&mut self, ctx: &egui::Context, is_ko: bool) {
+    pub fn render_dialogs(&mut self, ctx: &egui::Context, i18n: &I18n) {
+        let is_ko = i18n.is_ko();
         self.poll_job(is_ko);
         self.poll_change(is_ko);
         let Some(dialog) = self.dialog.clone() else {
@@ -1178,7 +1269,7 @@ impl ModelInstallerHub {
         };
         let shown = match dialog {
             HubDialog::Consent(plan) => ui_kit::modal(ctx, "ai_install_consent", 640.0, |ui| {
-                self.render_consent(ui, ctx, &plan, is_ko)
+                self.render_consent(ui, ctx, &plan, i18n)
             }),
             HubDialog::Remove { feature, freed } => {
                 let Some(layout) = self.layout.clone() else {
@@ -1186,7 +1277,7 @@ impl ModelInstallerHub {
                     return;
                 };
                 ui_kit::modal(ctx, "ai_remove_files", 460.0, |ui| {
-                    self.render_remove(ui, &layout, feature, freed, is_ko)
+                    self.render_remove(ui, &layout, feature, freed, i18n)
                 })
             }
         };
@@ -1195,7 +1286,8 @@ impl ModelInstallerHub {
         }
     }
 
-    fn render_job(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, is_ko: bool) {
+    fn render_job(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, i18n: &I18n) {
+        let is_ko = i18n.is_ko();
         let Some(job) = &self.job else {
             return;
         };
@@ -1210,11 +1302,17 @@ impl ModelInstallerHub {
         let stopping = job.control.stop_requested();
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.strong(if is_ko {
-                    format!("⬇ {} 설치 중", job.feature.label(true))
-                } else {
-                    format!("⬇ Installing {}", job.feature.label(false))
-                });
+                ui.strong(
+                    i18n.pick([
+                        "{} 설치 중",
+                        "Installing {}",
+                        "{} をインストール中",
+                        "正在安装 {}",
+                        "Instalando {}",
+                        "{} wird installiert",
+                    ])
+                    .replace("{}", job.feature.label(is_ko)),
+                );
                 ui.label(format!(
                     "{:.1} MB / {:.1} MB",
                     dl as f64 / 1e6,
@@ -1222,24 +1320,37 @@ impl ModelInstallerHub {
                 ));
                 if stopping {
                     // A stalled connection is noticed only when its read times out.
-                    ui.label(if is_ko {
-                        "⏳ 멈추는 중… (연결이 멈춰 있으면 최대 15초)"
-                    } else {
-                        "⏳ Stopping… (up to 15 s if the connection is stalled)"
-                    });
+                    ui.label(i18n.pick([
+                        "멈추는 중… (연결이 멈춰 있으면 최대 15초)",
+                        "Stopping… (up to 15 s if the connection is stalled)",
+                        "停止中… (接続が止まっている場合は最大 15 秒)",
+                        "正在停止… (连接卡住时最多 15 秒)",
+                        "Deteniendo… (hasta 15 s si la conexión está bloqueada)",
+                        "Wird gestoppt… (bis zu 15 s, wenn die Verbindung hängt)",
+                    ]));
                 } else if ui
-                    .small_button(if is_ko {
-                        "⏸ 일시 중지"
-                    } else {
-                        "⏸ Pause"
-                    })
+                    .small_button(i18n.pick([
+                        "⏸ 일시 중지",
+                        "⏸ Pause",
+                        "⏸ 一時停止",
+                        "⏸ 暂停",
+                        "⏸ Pausar",
+                        "⏸ Pause",
+                    ]))
                     .clicked()
                 {
                     stop = Some(fetch::PAUSE);
                 }
                 if !stopping
                     && ui
-                        .small_button(if is_ko { "✖ 취소" } else { "✖ Cancel" })
+                        .small_button(i18n.pick([
+                            "✖ 취소",
+                            "✖ Cancel",
+                            "✖ キャンセル",
+                            "✖ 取消",
+                            "✖ Cancelar",
+                            "✖ Abbrechen",
+                        ]))
                         .clicked()
                 {
                     stop = Some(fetch::CANCEL);
@@ -1260,13 +1371,14 @@ impl ModelInstallerHub {
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         layout: &Layout,
-        is_ko: bool,
+        i18n: &I18n,
     ) {
+        let is_ko = i18n.is_ko();
         let sup = supervisor::existing(&layout.root);
         let status = sup.as_ref().map(|s| s.status());
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.strong(if is_ko { "로컬 AI 서버" } else { "Local AI server" });
+                ui.strong(i18n.pick(["로컬 AI 서버", "Local AI server", "ローカル AI サーバー", "本地 AI 服务器", "Servidor de IA local", "Lokaler KI-Server"]));
                 let state = status.as_ref().map_or(RuntimeState::Stopped, |s| s.state.clone());
                 let (tone, text) = runtime_badge(&state, is_ko);
                 ui_kit::chip(ui, text, tone);
@@ -1285,23 +1397,15 @@ impl ModelInstallerHub {
                 if let Some(sup) = &sup {
                     if !matches!(state, RuntimeState::Stopped | RuntimeState::Failed(_))
                         && ui
-                            .small_button(if is_ko {
-                                "⏏ 지금 모두 내리기"
-                            } else {
-                                "⏏ Unload all now"
-                            })
-                            .on_hover_text(if is_ko {
-                                "실행 중이거나 올리는 중인 모델을 메모리에서 내립니다. 처리 중인 요청과 모델을 기다리던 요청은 실패합니다. 다음에 쓸 때 다시 올립니다."
-                            } else {
-                                "Unloads the running or loading model from memory. Running requests, and those waiting for the model, fail. It is loaded again when next used."
-                            })
+                            .small_button(i18n.pick(["⏏ 지금 모두 내리기", "⏏ Unload all now", "⏏ 今すぐすべて解放", "⏏ 立即全部卸载", "⏏ Descargar todo ahora", "⏏ Jetzt alle entladen"]))
+                            .on_hover_text(i18n.pick(["실행 중이거나 올리는 중인 모델을 메모리에서 내립니다. 처리 중인 요청과 모델을 기다리던 요청은 실패합니다. 다음에 쓸 때 다시 올립니다.", "Unloads the running or loading model from memory. Running requests, and those waiting for the model, fail. It is loaded again when next used.", "実行中または読み込み中のモデルをメモリから解放します。処理中のリクエストとモデルを待っているリクエストは失敗します。次に使うときに再び読み込みます。", "从内存中卸载正在运行或加载中的模型。正在处理及等待该模型的请求会失败。下次使用时会重新加载。", "Quita de la memoria el modelo en ejecución o en carga. Las peticiones en curso y las que esperan al modelo fallan. Se vuelve a cargar al usarlo de nuevo.", "Entlädt das laufende oder ladende Modell aus dem Speicher. Laufende und auf das Modell wartende Anfragen schlagen fehl. Beim nächsten Gebrauch wird es neu geladen."]))
                             .clicked()
                     {
                         sup.stop_all();
                     }
                     if let RuntimeState::Failed(r) = state {
                         if ui
-                            .small_button(if is_ko { "↻ 다시 시도" } else { "↻ Retry" })
+                            .small_button(i18n.pick(["↻ 다시 시도", "↻ Retry", "↻ 再試行", "↻ 重试", "↻ Reintentar", "↻ Erneut versuchen"]))
                             .clicked()
                         {
                             sup.retry(r);
@@ -1314,17 +1418,13 @@ impl ModelInstallerHub {
                     ui.small(e.message(is_ko));
                 }
                 if let Some(n) = &s.notice {
-                    ui.colored_label(egui::Color32::from_rgb(250, 204, 21), n.message(is_ko));
+                    ui.colored_label(crate::ui_kit::Palette::of(ui).warning, n.message(is_ko));
                 }
             }
-            self.render_trial(ui, ctx, layout, is_ko);
+            self.render_trial(ui, ctx, layout, i18n);
             if let Some(s) = &status {
                 if !s.log_tail.is_empty() {
-                    egui::CollapsingHeader::new(if is_ko {
-                        "서버 기록 (마지막 줄들)"
-                    } else {
-                        "Server log (last lines)"
-                    })
+                    egui::CollapsingHeader::new(i18n.pick(["서버 기록 (마지막 줄들)", "Server log (last lines)", "サーバーログ (最後の数行)", "服务器日志 (最后几行)", "Registro del servidor (últimas líneas)", "Serverprotokoll (letzte Zeilen)"]))
                     .id_salt("aifm-runtime-log")
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical()
@@ -1354,22 +1454,33 @@ impl ModelInstallerHub {
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         layout: &Layout,
-        is_ko: bool,
+        i18n: &I18n,
     ) {
+        let is_ko = i18n.is_ko();
         let running = self
             .trial
             .as_ref()
             .is_some_and(|t| t.result.lock().unwrap_or_else(|e| e.into_inner()).is_none());
         ui.horizontal_wrapped(|ui| {
-            ui.small(if is_ko { "시험 실행:" } else { "Try it:" });
+            ui.small(i18n.pick([
+                "시험 실행:",
+                "Try it:",
+                "試しに実行:",
+                "试运行:",
+                "Probar:",
+                "Ausprobieren:",
+            ]));
             for role in Role::ALL {
                 if ui
                     .add_enabled(!running, egui::Button::new(role.label(is_ko)).small())
-                    .on_hover_text(if is_ko {
-                        "설치한 모델을 올려 짧은 답을 받아 봅니다."
-                    } else {
-                        "Loads the installed model and asks it for a short answer."
-                    })
+                    .on_hover_text(i18n.pick([
+                        "설치한 모델을 올려 짧은 답을 받아 봅니다.",
+                        "Loads the installed model and asks it for a short answer.",
+                        "インストールしたモデルを読み込み、短い答えを受け取ります。",
+                        "加载已安装的模型并获取一个简短回答。",
+                        "Carga el modelo instalado y le pide una respuesta corta.",
+                        "Lädt das installierte Modell und bittet um eine kurze Antwort.",
+                    ]))
                     .clicked()
                 {
                     let result = Arc::new(Mutex::new(None));
@@ -1411,27 +1522,27 @@ impl ModelInstallerHub {
                 // The model may take minutes to load; say so rather than "asking".
                 None if preparing(t.role) => {
                     ui.small(if is_ko {
-                        format!("⏳ {} 모델 준비 중…", label)
+                        format!("{} 모델 준비 중…", label)
                     } else {
-                        format!("⏳ Getting the {} model ready…", label)
+                        format!("Getting the {} model ready…", label)
                     });
                 }
                 None => {
                     ui.small(if is_ko {
-                        format!("⏳ {} 모델에 묻는 중…", label)
+                        format!("{} 모델에 묻는 중…", label)
                     } else {
-                        format!("⏳ Asking the {} model…", label)
+                        format!("Asking the {} model…", label)
                     });
                 }
                 Some(Ok(answer)) => {
                     ui.small(if is_ko {
-                        format!("✅ {} 모델 답: {}", label, answer.trim())
+                        format!("{} 모델 답: {}", label, answer.trim())
                     } else {
-                        format!("✅ The {} model answered: {}", label, answer.trim())
+                        format!("The {} model answered: {}", label, answer.trim())
                     });
                 }
                 Some(Err(e)) => {
-                    ui.colored_label(egui::Color32::from_rgb(248, 113, 113), format!("❌ {}", e));
+                    ui.colored_label(crate::ui_kit::Palette::of(ui).danger, e.to_string());
                 }
             }
         }
@@ -1442,8 +1553,9 @@ impl ModelInstallerHub {
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         plan: &InstallPlan,
-        is_ko: bool,
+        i18n: &I18n,
     ) {
+        let is_ko = i18n.is_ko();
         let p = ui_kit::Palette::of(ui);
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -1473,9 +1585,25 @@ impl ModelInstallerHub {
                         let head = |ui: &mut egui::Ui, t: &str| {
                             ui.label(egui::RichText::new(t).small().color(p.text_3));
                         };
-                        head(ui, if is_ko { "받을 파일" } else { "File" });
-                        head(ui, if is_ko { "용도" } else { "Purpose" });
-                        head(ui, if is_ko { "크기" } else { "Size" });
+                        head(
+                            ui,
+                            i18n.pick([
+                                "받을 파일",
+                                "File",
+                                "受け取るファイル",
+                                "下载的文件",
+                                "Archivo",
+                                "Datei",
+                            ]),
+                        );
+                        head(
+                            ui,
+                            i18n.pick(["용도", "Purpose", "用途", "用途", "Uso", "Zweck"]),
+                        );
+                        head(
+                            ui,
+                            i18n.pick(["크기", "Size", "サイズ", "大小", "Tamaño", "Größe"]),
+                        );
                         ui.end_row();
                         for row in consent_rows(plan, is_ko) {
                             ui.label(egui::RichText::new(row.name).monospace().color(p.text));
@@ -1492,18 +1620,24 @@ impl ModelInstallerHub {
                         ui.label(egui::RichText::new(Feature::ClassifyImages.label(is_ko)).small());
                         ui_kit::hint(
                             ui,
-                            if is_ko {
-                                "선택 · 따로 동의"
-                            } else {
-                                "optional · asked separately"
-                            },
+                            i18n.pick([
+                                "선택 · 따로 동의",
+                                "optional · asked separately",
+                                "任意 · 別に同意",
+                                "可选 · 单独征求同意",
+                                "opcional · se pregunta aparte",
+                                "optional · wird separat gefragt",
+                            ]),
                         );
                         if ui
-                            .small_button(if is_ko {
-                                "그것도 설치…"
-                            } else {
-                                "Install that…"
-                            })
+                            .small_button(i18n.pick([
+                                "그것도 설치…",
+                                "Install that…",
+                                "それもインストール…",
+                                "也安装它…",
+                                "Instalar también…",
+                                "Auch installieren…",
+                            ]))
                             .clicked()
                         {
                             self.ask_install(Feature::ClassifyImages);
@@ -1536,11 +1670,14 @@ impl ModelInstallerHub {
                 ui.painter().rect_filled(dot, 2.0, p.accent);
                 ui_kit::hint(
                     ui,
-                    if is_ko {
-                        "이번 설치가 남은 공간에서 차지하는 몫"
-                    } else {
-                        "The share of the free space this install takes"
-                    },
+                    i18n.pick([
+                        "이번 설치가 남은 공간에서 차지하는 몫",
+                        "The share of the free space this install takes",
+                        "このインストールが空き容量に占める割合",
+                        "本次安装占用剩余空间的比例",
+                        "Parte del espacio libre que ocupa esta instalación",
+                        "Anteil des freien Speichers, den diese Installation belegt",
+                    ]),
                 );
             });
         }
@@ -1549,7 +1686,14 @@ impl ModelInstallerHub {
                 ui,
                 format!(
                     "{} {}",
-                    if is_ko { "저장 위치" } else { "Saved in" },
+                    i18n.pick([
+                        "저장 위치",
+                        "Saved in",
+                        "保存先",
+                        "保存位置",
+                        "Se guarda en",
+                        "Gespeichert in"
+                    ]),
                     layout.root.display()
                 ),
             );
@@ -1567,7 +1711,14 @@ impl ModelInstallerHub {
                 {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.hyperlink_to(
-                            if is_ko { "전문 보기" } else { "Full text" },
+                            i18n.pick([
+                                "전문 보기",
+                                "Full text",
+                                "全文を見る",
+                                "查看全文",
+                                "Texto completo",
+                                "Volltext",
+                            ]),
                             &license.url,
                         );
                     });
@@ -1584,11 +1735,7 @@ impl ModelInstallerHub {
         ui.horizontal(|ui| {
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new(if is_ko {
-                        "설치를 누르기 전에는 아무것도 받지 않습니다. 받은 파일은 크기와 SHA-256이 맞을 때만 설치합니다."
-                    } else {
-                        "Nothing is downloaded before you press Install. Files are installed only if their size and SHA-256 match."
-                    })
+                    egui::RichText::new(i18n.pick(["설치를 누르기 전에는 아무것도 받지 않습니다. 받은 파일은 크기와 SHA-256이 맞을 때만 설치합니다.", "Nothing is downloaded before you press Install. Files are installed only if their size and SHA-256 match.", "インストールを押すまで何も受け取りません。受け取ったファイルはサイズと SHA-256 が一致した場合にのみインストールします。", "在点击安装之前不会下载任何内容。下载的文件只有在大小和 SHA-256 一致时才会安装。", "No se descarga nada hasta que pulses Instalar. Los archivos solo se instalan si su tamaño y SHA-256 coinciden.", "Vor dem Klick auf Installieren wird nichts geladen. Dateien werden nur installiert, wenn Größe und SHA-256 stimmen."]))
                     .small()
                     .color(p.text_2),
                 )
@@ -1597,16 +1744,39 @@ impl ModelInstallerHub {
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let can = plan.blocked.is_none() && !self.busy();
-            let install = match (plan.is_update, is_ko) {
-                (true, true) => "업데이트",
-                (true, false) => "Update",
-                (false, true) => "설치",
-                (false, false) => "Install",
+            let install = if plan.is_update {
+                i18n.pick([
+                    "업데이트",
+                    "Update",
+                    "アップデート",
+                    "更新",
+                    "Actualizar",
+                    "Aktualisieren",
+                ])
+            } else {
+                i18n.pick([
+                    "설치",
+                    "Install",
+                    "インストール",
+                    "安装",
+                    "Instalar",
+                    "Installieren",
+                ])
             };
             if ui_kit::primary_button(ui, can, install).clicked() {
                 self.start_install(plan.feature, ctx);
             }
-            if ui.button(if is_ko { "취소" } else { "Cancel" }).clicked() {
+            if ui
+                .button(i18n.pick([
+                    "취소",
+                    "Cancel",
+                    "キャンセル",
+                    "取消",
+                    "Cancelar",
+                    "Abbrechen",
+                ]))
+                .clicked()
+            {
                 self.dialog = None;
             }
         });
@@ -1618,57 +1788,68 @@ impl ModelInstallerHub {
         layout: &Layout,
         feature: Feature,
         freed: u64,
-        is_ko: bool,
+        i18n: &I18n,
     ) {
-        ui.strong(if is_ko {
-            format!(
-                "{}을(를) 끕니다. 모델 파일도 지울까요? ({})",
-                feature.label(true),
-                installer::gb(freed)
-            )
-        } else {
-            format!(
-                "Turn off {}. Delete its model files too? ({})",
-                feature.label(false),
-                installer::gb(freed)
-            )
-        });
-        ui.small(if is_ko {
-            "다른 기능이 쓰는 파일과 런타임은 남겨 둡니다."
-        } else {
-            "Files and the runtime that another feature uses are kept."
-        });
+        let is_ko = i18n.is_ko();
+        ui.strong(
+            i18n.pick([
+                "{}을(를) 끕니다. 모델 파일도 지울까요? (GB)",
+                "Turn off {}. Delete its model files too? (GB)",
+                "{} をオフにします。モデルファイルも削除しますか? (GB)",
+                "将关闭 {}。是否同时删除模型文件? (GB)",
+                "Se desactivará {}. ¿Borrar también sus archivos de modelo? (GB)",
+                "{} wird ausgeschaltet. Auch die Modelldateien löschen? (GB)",
+            ])
+            .replace("{}", feature.label(is_ko))
+            .replace("GB", &installer::gb(freed)),
+        );
+        ui.small(i18n.pick([
+            "다른 기능이 쓰는 파일과 런타임은 남겨 둡니다.",
+            "Files and the runtime that another feature uses are kept.",
+            "他の機能が使うファイルとランタイムは残します。",
+            "其他功能使用的文件和运行时会保留。",
+            "Se conservan los archivos y el entorno que usa otra función.",
+            "Dateien und Laufzeit, die eine andere Funktion nutzt, bleiben erhalten.",
+        ]));
+        // Close comes first (also the first Tab stop) and holds the focus when the
+        // dialog opens; turning off and deleting answer only a pointer click, so no key
+        // press can remove model files.
         let mut choice = None;
         ui.horizontal(|ui| {
-            let idle = !self.busy();
-            if ui
-                .add_enabled(
-                    idle,
-                    egui::Button::new(if is_ko {
-                        "끄고 파일도 지우기"
-                    } else {
-                        "Turn off and delete files"
-                    }),
-                )
-                .clicked()
-            {
-                choice = Some(true);
+            let close =
+                ui.button(i18n.pick(["닫기", "Close", "閉じる", "关闭", "Cerrar", "Schließen"]));
+            ui_kit::focus_by_default(&close, "ai_remove_files");
+            if close.clicked() {
+                self.dialog = None;
             }
-            if ui
-                .add_enabled(
-                    idle,
-                    egui::Button::new(if is_ko {
-                        "끄기만 하기"
-                    } else {
-                        "Only turn off"
-                    }),
-                )
-                .clicked()
-            {
+            let idle = !self.busy();
+            let only_off = ui.add_enabled(
+                idle,
+                egui::Button::new(i18n.pick([
+                    "끄기만 하기",
+                    "Only turn off",
+                    "オフにするだけ",
+                    "仅关闭",
+                    "Solo desactivar",
+                    "Nur ausschalten",
+                ])),
+            );
+            if ui_kit::pointer_clicked(&only_off) {
                 choice = Some(false);
             }
-            if ui.button(if is_ko { "닫기" } else { "Close" }).clicked() {
-                self.dialog = None;
+            let delete = ui.add_enabled(
+                idle,
+                egui::Button::new(i18n.pick([
+                    "끄고 파일도 지우기",
+                    "Turn off and delete files",
+                    "オフにしてファイルも削除",
+                    "关闭并删除文件",
+                    "Desactivar y borrar archivos",
+                    "Ausschalten und Dateien löschen",
+                ])),
+            );
+            if ui_kit::pointer_clicked(&delete) {
+                choice = Some(true);
             }
         });
         if let Some(delete) = choice {
@@ -1684,8 +1865,9 @@ impl ModelInstallerHub {
         layout: &Layout,
         state: &Result<InstalledState, String>,
         feature: Feature,
-        is_ko: bool,
+        i18n: &I18n,
     ) {
+        let is_ko = i18n.is_ko();
         let status = match state {
             Ok(st) => installer::feature_status(layout, &self.manifest, st, feature),
             Err(_) => FeatureStatus::NotInstalled,
@@ -1699,33 +1881,27 @@ impl ModelInstallerHub {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(feature.label(is_ko));
-                let (color, text) = match (&status, is_ko) {
-                    (FeatureStatus::NotInstalled, true) => (egui::Color32::GRAY, "설치 안 됨".to_string()),
-                    (FeatureStatus::NotInstalled, false) => (egui::Color32::GRAY, "Not installed".to_string()),
-                    (FeatureStatus::Installed, true) => (egui::Color32::from_rgb(52, 211, 153), "✔ 설치됨".to_string()),
-                    (FeatureStatus::Installed, false) => (egui::Color32::from_rgb(52, 211, 153), "✔ Installed".to_string()),
-                    (FeatureStatus::UpdateAvailable, true) => (egui::Color32::from_rgb(250, 204, 21), "업데이트 있음".to_string()),
-                    (FeatureStatus::UpdateAvailable, false) => (egui::Color32::from_rgb(250, 204, 21), "Update available".to_string()),
-                    (FeatureStatus::Damaged(f), true) => (egui::Color32::from_rgb(248, 113, 113), format!("⚠ 손상됨: {}", f)),
-                    (FeatureStatus::Damaged(f), false) => (egui::Color32::from_rgb(248, 113, 113), format!("⚠ Damaged: {}", f)),
+                let p = crate::ui_kit::Palette::of(ui);
+                let (color, text) = match &status {
+                    FeatureStatus::NotInstalled => (p.text_3, i18n.pick(["설치 안 됨", "Not installed", "未インストール", "未安装", "No instalado", "Nicht installiert"]).to_string()),
+                    FeatureStatus::Installed => (p.success, i18n.pick(["설치됨", "Installed", "インストール済み", "已安装", "Instalado", "Installiert"]).to_string()),
+                    FeatureStatus::UpdateAvailable => (p.warning, i18n.pick(["업데이트 있음", "Update available", "アップデートあり", "有可用更新", "Actualización disponible", "Update verfügbar"]).to_string()),
+                    FeatureStatus::Damaged(f) => (p.danger, format!("{}: {}", i18n.pick(["손상됨", "Damaged", "破損", "已损坏", "Dañado", "Beschädigt"]), f)),
                 };
                 ui.colored_label(color, text);
             });
             ui.horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(idle, |ui| {
                     if self.paused == Some(feature)
-                        && ui.button(if is_ko { "▶ 이어 받기" } else { "▶ Resume" }).clicked()
+                        && ui.button(i18n.pick(["이어 받기", "Resume", "再開", "继续下载", "Reanudar", "Fortsetzen"])).clicked()
                     {
                         self.start_install(feature, ctx);
                     }
-                    let install_label = match (&status, is_ko) {
-                        (FeatureStatus::NotInstalled, true) => Some("⬇ 설치…"),
-                        (FeatureStatus::NotInstalled, false) => Some("⬇ Install…"),
-                        (FeatureStatus::UpdateAvailable, true) => Some("⬆ 업데이트…"),
-                        (FeatureStatus::UpdateAvailable, false) => Some("⬆ Update…"),
-                        (FeatureStatus::Damaged(_), true) => Some("⬇ 다시 설치…"),
-                        (FeatureStatus::Damaged(_), false) => Some("⬇ Reinstall…"),
-                        (FeatureStatus::Installed, _) => None,
+                    let install_label = match &status {
+                        FeatureStatus::NotInstalled => Some(i18n.pick(["설치…", "Install…", "インストール…", "安装…", "Instalar…", "Installieren…"])),
+                        FeatureStatus::UpdateAvailable => Some(i18n.pick(["⬆ 업데이트…", "⬆ Update…", "⬆ アップデート…", "⬆ 更新…", "⬆ Actualizar…", "⬆ Aktualisieren…"])),
+                        FeatureStatus::Damaged(_) => Some(i18n.pick(["다시 설치…", "Reinstall…", "再インストール…", "重新安装…", "Reinstalar…", "Neu installieren…"])),
+                        FeatureStatus::Installed => None,
                     };
                     if let Some(l) = install_label {
                         if ui.button(l).clicked() {
@@ -1733,19 +1909,15 @@ impl ModelInstallerHub {
                         }
                     }
                     if status != FeatureStatus::NotInstalled {
-                        if ui.button(if is_ko { "🗑 제거…" } else { "🗑 Remove…" }).clicked() {
+                        if ui.button(i18n.pick(["제거…", "Remove…", "削除…", "移除…", "Quitar…", "Entfernen…"])).clicked() {
                             if let Ok(st) = state {
                                 let freed = installer::bytes_freed_by_removing(layout, &self.manifest, st, feature);
                                 self.dialog = Some(HubDialog::Remove { feature, freed });
                             }
                         }
                         if ui
-                            .button(if is_ko { "🔍 다시 검증" } else { "🔍 Verify again" })
-                            .on_hover_text(if is_ko {
-                                "모든 파일의 SHA-256을 다시 계산합니다. 큰 파일은 시간이 걸립니다. 맞지 않는 파일은 지웁니다."
-                            } else {
-                                "Recomputes the SHA-256 of every file. Large files take a while. Files that do not match are deleted."
-                            })
+                            .button(i18n.pick(["다시 검증", "Verify again", "再検証", "重新验证", "Verificar de nuevo", "Erneut prüfen"]))
+                            .on_hover_text(i18n.pick(["모든 파일의 SHA-256을 다시 계산합니다. 큰 파일은 시간이 걸립니다. 맞지 않는 파일은 지웁니다.", "Recomputes the SHA-256 of every file. Large files take a while. Files that do not match are deleted.", "すべてのファイルの SHA-256 を再計算します。大きなファイルは時間がかかります。一致しないファイルは削除します。", "重新计算所有文件的 SHA-256。大文件需要一些时间。不匹配的文件会被删除。", "Vuelve a calcular el SHA-256 de cada archivo. Los grandes tardan un poco. Los que no coinciden se borran.", "Berechnet die SHA-256 aller Dateien neu. Große Dateien dauern etwas. Nicht passende Dateien werden gelöscht."]))
                             .clicked()
                         {
                             if let Ok(st) = state {
@@ -1755,7 +1927,7 @@ impl ModelInstallerHub {
                         }
                     }
                     if has_previous
-                        && ui.button(if is_ko { "↩ 이전 버전으로" } else { "↩ Roll back" }).clicked()
+                        && ui.button(i18n.pick(["이전 버전으로", "Roll back", "前のバージョンへ", "回退到上一版本", "Volver a la versión anterior", "Zur vorigen Version"])).clicked()
                     {
                         self.begin_change(layout, FileChange::RollBack(feature), ctx);
                     }
@@ -1976,6 +2148,98 @@ mod tests {
             (LocalModel::Unavailable, false),
         ] {
             assert_eq!(line(model.clone()).is_ready(), ready, "{:?}", model);
+        }
+    }
+
+    fn keys_frame(hub: &mut ModelInstallerHub, ctx: &egui::Context, keys: &[egui::Key]) {
+        let events = keys
+            .iter()
+            .map(|&key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .collect();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            predicted_dt: 1.0,
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            hub.render_dialogs(ctx, &I18n::new(crate::config::Language::Korean))
+        });
+    }
+
+    /// No key sequence turns a feature off or deletes its model files: Close is the
+    /// first Tab stop and the other two buttons answer only a pointer click.
+    #[test]
+    fn tab_then_enter_or_space_does_not_remove_model_files() {
+        use egui::Key::{Enter, Space, Tab};
+        let mut sequences: Vec<Vec<Vec<egui::Key>>> = vec![
+            vec![vec![Tab, Enter]],
+            vec![vec![Tab, Space]],
+            vec![
+                vec![Tab],
+                vec![Tab],
+                vec![Enter],
+                vec![Tab],
+                vec![Tab],
+                vec![Tab],
+                vec![Space],
+            ],
+        ];
+        // Each of the first four Tab stops, then Enter or Space in its own frame.
+        for tabs in 1..=4 {
+            for press in [Enter, Space] {
+                let mut frames = vec![vec![Tab]; tabs];
+                frames.push(vec![press]);
+                sequences.push(frames);
+            }
+        }
+        for frames in sequences {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut hub = ModelInstallerHub::new(Some(Layout::new(tmp.path().join("data"))));
+            hub.dialog = Some(HubDialog::Remove {
+                feature: Feature::Classify,
+                freed: 1,
+            });
+            let ctx = egui::Context::default();
+            keys_frame(&mut hub, &ctx, &[]);
+            for keys in &frames {
+                keys_frame(&mut hub, &ctx, keys);
+            }
+            assert!(hub.change.is_none(), "{frames:?}");
+        }
+    }
+
+    /// The remove-model dialog opens with Close focused: Enter or Space right away
+    /// closes it and nothing is turned off or deleted.
+    #[test]
+    fn the_remove_model_dialog_opens_with_close_focused() {
+        for press in [egui::Key::Enter, egui::Key::Space] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut hub = ModelInstallerHub::new(Some(Layout::new(tmp.path().join("data"))));
+            hub.dialog = Some(HubDialog::Remove {
+                feature: Feature::Classify,
+                freed: 1,
+            });
+            let ctx = egui::Context::default();
+            keys_frame(&mut hub, &ctx, &[]);
+            keys_frame(&mut hub, &ctx, &[]);
+            let focused = ctx.memory(|m| m.focused());
+            assert!(focused.is_some());
+            assert_ne!(focused, Some(ui_kit::modal_focus_anchor("ai_remove_files")));
+            // Only Close answers a key, so Enter or Space closing the dialog shows that
+            // Close has the focus.
+            keys_frame(&mut hub, &ctx, &[press]);
+            assert!(hub.dialog.is_none(), "{press:?}");
+            assert!(hub.change.is_none());
         }
     }
 
