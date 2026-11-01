@@ -12,9 +12,11 @@ use crate::config::{AppConfig, FeatureRoute};
 use crate::i18n::I18n;
 use crate::llm::manifest::Feature;
 use crate::llm::store::Layout;
+use crate::search::chips::{self, DatePreset, Edit, Field, SIZE_PRESETS};
 use crate::search::engine::{self, Answer, Engine, Meaning, Models, Phase, Settings, Status};
 use crate::search::kodic;
 use crate::search::models::{EmbedModel, QWEN3_ID};
+use crate::search::query::{SortKey, KIND_ALIASES};
 use crate::ui_kit::{self, Tone};
 
 /// Folders kept indexed at once; the one used least recently is closed first.
@@ -77,8 +79,27 @@ pub struct TabSearch {
     pub question: String,
     /// The folder searched: where the search was turned on.
     pub root: PathBuf,
-    waiting: Option<u64>,
+    /// The last search sent; answers to older ones are dropped.
+    current: Option<u64>,
+    /// No answer to `current` yet.
+    searching: bool,
     answer: Option<Answer>,
+    /// The condition being changed under the chips.
+    editing: Option<Pick>,
+    /// The word typed to leave out.
+    word: String,
+}
+
+/// A kind of condition to set by hand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pick {
+    /// Choosing which kind to add.
+    Add,
+    Date,
+    Size,
+    Kind,
+    Sort,
+    Exclude,
 }
 
 /// What the pane should do after drawing the search panel.
@@ -123,8 +144,9 @@ impl ContentSearch {
         }
         for (_, e) in &self.engines {
             while let Some(a) = e.take_answer() {
-                if let Some(t) = self.tabs.values_mut().find(|t| t.waiting == Some(a.id)) {
-                    t.waiting = None;
+                // The rules' answer and then the reader's come with the same id.
+                if let Some(t) = self.tabs.values_mut().find(|t| t.current == Some(a.id)) {
+                    t.searching = false;
                     t.answer = Some(a);
                 }
             }
@@ -241,7 +263,34 @@ impl ContentSearch {
         if let Some(e) = self.engine(&root, ctx) {
             e.search(id, &question);
             if let Some(t) = self.tabs.get_mut(&tab) {
-                t.waiting = Some(id);
+                t.current = Some(id);
+                t.searching = true;
+                t.editing = None;
+            }
+        }
+    }
+
+    /// Searches the tab's reading again as the user changed it; no question reader.
+    fn search_edited(&mut self, tab: u64, ctx: &egui::Context) {
+        let Some(t) = self.tabs.get(&tab) else {
+            return;
+        };
+        let Some(a) = &t.answer else {
+            return;
+        };
+        let (root, question, intent, by) = (
+            t.root.clone(),
+            a.question.clone(),
+            a.intent.clone(),
+            a.by_model,
+        );
+        self.next_id += 1;
+        let id = self.next_id;
+        if let Some(e) = self.engine(&root, ctx) {
+            e.search_for(id, &question, intent, by);
+            if let Some(t) = self.tabs.get_mut(&tab) {
+                t.current = Some(id);
+                t.searching = true;
             }
         }
     }
@@ -258,6 +307,7 @@ impl ContentSearch {
         let status = self.engine(&root, ui.ctx()).map(Engine::status);
         let meaning_on = self.want.model.is_some();
         let mut action = None;
+        let mut edited = false;
         let t = self.tabs.get_mut(&tab)?;
         ui_kit::card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -265,7 +315,9 @@ impl ContentSearch {
                 if dir != root && ui.small_button(i18n.cs_use_this_folder()).clicked() {
                     t.root = dir.to_path_buf();
                     t.answer = None;
-                    t.waiting = None;
+                    t.current = None;
+                    t.searching = false;
+                    t.editing = None;
                 }
                 if ui.small_button(i18n.cs_close()).clicked() {
                     t.on = false;
@@ -285,10 +337,28 @@ impl ContentSearch {
                     }
                 });
             }
-            if t.waiting.is_some() {
+            if let Some(a) = &mut t.answer {
+                if let Some(edit) = conditions(ui, a, &mut t.editing, &mut t.word, i18n) {
+                    chips::apply(
+                        &mut a.intent,
+                        &mut a.by_model,
+                        edit,
+                        crate::search::query::today(),
+                    );
+                    // The reader's answer to the old search no longer counts.
+                    a.reading = false;
+                    edited = true;
+                }
+            }
+            if t.searching {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new());
                     ui_kit::hint(ui, i18n.cs_searching());
+                });
+            } else if t.answer.as_ref().is_some_and(|a| a.reading) {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new());
+                    ui_kit::hint(ui, i18n.cs_reading_question());
                 });
             }
             if let Some(a) = &t.answer {
@@ -297,8 +367,209 @@ impl ContentSearch {
                 }
             }
         });
+        if edited {
+            self.search_edited(tab, ui.ctx());
+        }
         action
     }
+}
+
+/// The reading's conditions as chips, an editor for the one picked, and the change made.
+fn conditions(
+    ui: &mut egui::Ui,
+    a: &Answer,
+    editing: &mut Option<Pick>,
+    word: &mut String,
+    i18n: &I18n,
+) -> Option<Edit> {
+    let mut edit = None;
+    ui.horizontal_wrapped(|ui| {
+        for c in chips::chips(&a.intent, a.by_model) {
+            let i = &a.intent;
+            let (text, pick) = match c.field {
+                Field::Date => (
+                    i.modified
+                        .as_ref()
+                        .map(chips::date_text)
+                        .unwrap_or_default(),
+                    Pick::Date,
+                ),
+                Field::Size => (
+                    i.size.as_ref().map(chips::size_text).unwrap_or_default(),
+                    Pick::Size,
+                ),
+                Field::Kind => (chips::kind_text(&i.extensions), Pick::Kind),
+                Field::Sort => (
+                    i.sort
+                        .map(|s| sort_text(s, i18n))
+                        .unwrap_or_default()
+                        .into(),
+                    Pick::Sort,
+                ),
+                Field::Exclude(n) => (format!("−{}", i.exclude[n]), Pick::Exclude),
+            };
+            let (open, remove) = condition_chip(ui, text, c.by_model, i18n);
+            if open {
+                *editing = (*editing != Some(pick)).then_some(pick);
+            }
+            if remove {
+                edit = Some(Edit::Remove(c.field));
+            }
+        }
+        if ui.small_button(i18n.cs_add_condition()).clicked() {
+            *editing = (*editing != Some(Pick::Add)).then_some(Pick::Add);
+        }
+    });
+    if let Some(pick) = *editing {
+        ui.horizontal_wrapped(|ui| {
+            if let Some(e) = editor(ui, pick, editing, word, i18n) {
+                edit = Some(e);
+            }
+            if ui
+                .small_button("✕")
+                .on_hover_text(i18n.cs_close())
+                .clicked()
+            {
+                *editing = None;
+            }
+        });
+    }
+    if edit.is_some() && *editing != Some(Pick::Exclude) {
+        *editing = None;
+    }
+    edit
+}
+
+/// A condition: its text to change it, and × to remove it. Ones the reader filled
+/// are marked "AI" in the accent colour.
+fn condition_chip(ui: &mut egui::Ui, text: String, by_model: bool, i18n: &I18n) -> (bool, bool) {
+    let tone = if by_model {
+        Tone::Accent
+    } else {
+        Tone::Neutral
+    };
+    let (fg, bg) = ui_kit::Palette::of(ui).tone(tone);
+    let (text, tip) = if by_model {
+        (format!("AI · {text}"), i18n.cs_chip_by_model())
+    } else {
+        (text, i18n.cs_chip_edit())
+    };
+    egui::Frame::none()
+        .fill(bg)
+        .rounding(10.0)
+        .inner_margin(egui::Margin::symmetric(6.0, 1.0))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let small = |t: String| {
+                egui::Button::new(egui::RichText::new(t).small().color(fg)).frame(false)
+            };
+            let open = ui.add(small(text)).on_hover_text(tip).clicked();
+            let remove = ui
+                .add(small("×".into()))
+                .on_hover_text(i18n.cs_chip_remove())
+                .clicked();
+            (open, remove)
+        })
+        .inner
+}
+
+fn sort_text(s: SortKey, i18n: &I18n) -> &'static str {
+    match s {
+        SortKey::Newest => i18n.cs_sort_newest(),
+        SortKey::Oldest => i18n.cs_sort_oldest(),
+        SortKey::Largest => i18n.cs_sort_largest(),
+    }
+}
+
+fn date_label(p: DatePreset, i18n: &I18n) -> &'static str {
+    match p {
+        DatePreset::Today => i18n.cs_date_today(),
+        DatePreset::Last7Days => i18n.cs_date_last7(),
+        DatePreset::ThisMonth => i18n.cs_date_this_month(),
+        DatePreset::LastMonth => i18n.cs_date_last_month(),
+        DatePreset::ThisYear => i18n.cs_date_this_year(),
+        DatePreset::LastYear => i18n.cs_date_last_year(),
+    }
+}
+
+/// The choices for one kind of condition; the one taken.
+fn editor(
+    ui: &mut egui::Ui,
+    pick: Pick,
+    editing: &mut Option<Pick>,
+    word: &mut String,
+    i18n: &I18n,
+) -> Option<Edit> {
+    let mut out = None;
+    match pick {
+        Pick::Add => {
+            for (p, label) in [
+                (Pick::Date, i18n.cs_cond_date()),
+                (Pick::Size, i18n.cs_cond_size()),
+                (Pick::Kind, i18n.cs_cond_kind()),
+                (Pick::Sort, i18n.cs_cond_sort()),
+                (Pick::Exclude, i18n.cs_cond_exclude()),
+            ] {
+                if ui.small_button(label).clicked() {
+                    *editing = Some(p);
+                }
+            }
+        }
+        Pick::Date => {
+            ui_kit::hint(ui, i18n.cs_cond_date());
+            for p in DatePreset::ALL {
+                if ui.small_button(date_label(p, i18n)).clicked() {
+                    out = Some(Edit::Date(p));
+                }
+            }
+        }
+        Pick::Size => {
+            ui_kit::hint(ui, i18n.cs_cond_size());
+            for r in SIZE_PRESETS {
+                if ui.small_button(chips::size_text(&r)).clicked() {
+                    out = Some(Edit::Size(r));
+                }
+            }
+        }
+        Pick::Kind => {
+            ui_kit::hint(ui, i18n.cs_cond_kind());
+            for (n, (_, exts)) in KIND_ALIASES.iter().enumerate() {
+                let all: Vec<String> = exts.iter().map(|e| e.to_string()).collect();
+                let short = chips::kind_text(&all[..all.len().min(2)]);
+                let label = if all.len() > 2 {
+                    format!("{short} …")
+                } else {
+                    short
+                };
+                if ui
+                    .small_button(label)
+                    .on_hover_text(chips::kind_text(&all))
+                    .clicked()
+                {
+                    out = Some(Edit::Kind(n));
+                }
+            }
+        }
+        Pick::Sort => {
+            ui_kit::hint(ui, i18n.cs_cond_sort());
+            for s in [SortKey::Newest, SortKey::Oldest, SortKey::Largest] {
+                if ui.small_button(sort_text(s, i18n)).clicked() {
+                    out = Some(Edit::Sort(s));
+                }
+            }
+        }
+        Pick::Exclude => {
+            ui_kit::hint(ui, i18n.cs_cond_exclude());
+            let r = ui.add(egui::TextEdit::singleline(word).desired_width(120.0));
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if (ui.small_button(i18n.cs_exclude_add()).clicked() || enter)
+                && !word.trim().is_empty()
+            {
+                out = Some(Edit::Exclude(std::mem::take(word)));
+            }
+        }
+    }
+    out
 }
 
 fn status_lines(ui: &mut egui::Ui, s: &Status, i18n: &I18n) {
@@ -484,15 +755,28 @@ impl SearchSettings {
         ui.separator();
         self.dictionary_ui(ui, hub.layout.clone(), i18n);
         ui.separator();
+        ui.label(egui::RichText::new(i18n.cs_read_questions()).strong());
+        changed |= ui
+            .radio_value(
+                &mut cfg.search.read_questions_with_model,
+                false,
+                i18n.cs_reader_none(),
+            )
+            .changed();
         ui.horizontal_wrapped(|ui| {
             changed |= ui
-                .checkbox(
+                .radio_value(
                     &mut cfg.search.read_questions_with_model,
-                    i18n.cs_read_questions(),
+                    true,
+                    "Qwen3-4B-Instruct-2507 (Q4_K_M)",
                 )
                 .changed();
             let line = hub.local_model_line(Feature::QueryQwen3);
             let ready = line.is_ready();
+            ui_kit::chip(ui, "Apache-2.0", Tone::Neutral).on_hover_text(
+                crate::llm::manifest::license_of(Feature::QueryQwen3, i18n.is_ko()).1,
+            );
+            ui_kit::chip(ui, crate::llm::installer::gb(line.size), Tone::Neutral);
             ui_kit::chip(
                 ui,
                 if ready {
