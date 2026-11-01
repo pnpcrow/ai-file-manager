@@ -81,4 +81,7 @@ cargo build --release
 
 ## 오픈소스 고지
 
-프로그램에 포함된 글꼴(Pretendard, egui 기본 글꼴)과 아이콘(Lucide)의 라이선스는 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)에 정리되어 있으며, 앱의 **설정 → 오픈소스 고지** 메뉴에서도 볼 수 있습니다. 앱 아이콘은 이 프로젝트의 자체 디자인입니다(`assets/icon/`).
+프로그램에 포함된 글꼴(Pretendard, egui 기본 글꼴)과 아이콘(Lucide)의 라이선스는 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)에, 링크된 Rust 라이브러리 전체 목록과 라이선스 전문은 [`THIRD_PARTY_LICENSES_RUST.txt`](THIRD_PARTY_LICENSES_RUST.txt)에 있습니다. 둘 다 실행 파일에 들어 있어 앱의 **설정 → 오픈소스 고지** 메뉴에서도 볼 수 있습니다. 앱 아이콘은 이 프로젝트의 자체 디자인입니다(`assets/icon/`).
+
+- `Cargo.lock`이 바뀌면 `python3 scripts/gen-rust-licenses.py`로 Rust 라이선스 파일을 다시 만드세요(`--check`는 최신인지 확인만 합니다). 파일이 낡으면 테스트가 실패합니다.
+- zip이나 설치 파일로 배포할 때는 실행 파일과 함께 `THIRD_PARTY_NOTICES.md`, `THIRD_PARTY_LICENSES_RUST.txt`, `assets/fonts/OFL.txt`, `assets/icons/lucide/LICENSE`, `assets/licenses/`를 넣으세요.

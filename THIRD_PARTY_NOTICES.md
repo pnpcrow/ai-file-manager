@@ -30,9 +30,11 @@ also shown in the app under **Settings → Open-source notices**.
 The egui toolkit embeds these fonts; the app uses them as fallbacks behind Pretendard.
 Full texts: `assets/licenses/egui_default_fonts/`.
 
-- Hack: Copyright 2018 Source Foundry Authors, MIT License; based on Bitstream Vera
+- Hack: Copyright 2018 Source Foundry Authors, MIT License; based on DejaVu Sans
+  Mono, whose changes were committed to the public domain, and on Bitstream Vera
   Sans Mono, Copyright 2003 Bitstream, Inc., Bitstream Vera License
-  (`Hack-Regular.txt`)
+  (`Hack-Regular.txt`: Hack's upstream licence file, with the MIT text, the DejaVu
+  public-domain notice and the full Bitstream Vera License)
 - Ubuntu Light: Ubuntu Font Licence 1.0 (`UFL.txt`)
 - Noto Emoji: SIL Open Font License 1.1 (`OFL.txt`)
 - emoji-icon-font: Copyright (c) 2014 John Slegers, MIT License
@@ -45,5 +47,20 @@ original artwork made for this project. It is not third-party material.
 
 ## Rust libraries
 
-The program is built from Rust crates listed in `Cargo.lock`. Each crate's licence
-is in its own source package.
+The program links the Rust crates (libraries) listed in
+`THIRD_PARTY_LICENSES_RUST.txt`, which gives each crate's name, version and licence
+expression followed by the full licence texts and NOTICE files from its source
+package. `scripts/gen-rust-licenses.py` regenerates it from `Cargo.lock` for the
+Windows, macOS and Linux release targets; a test fails when it is out of date.
+
+Copyleft: option-ext 0.2.0 (used by `dirs`) is under the Mozilla Public License 2.0.
+It is used unmodified; its source code is at https://github.com/soc/option-ext and
+https://crates.io/crates/option-ext/0.2.0. No GPL, LGPL or AGPL crate is linked.
+
+## Shipping
+
+The licence texts above are compiled into the program and shown under
+Settings → Open-source notices, so the single executable carries them. A zip or
+installer must also include `THIRD_PARTY_NOTICES.md`, `THIRD_PARTY_LICENSES_RUST.txt`
+and the `assets/` licence files (`assets/fonts/OFL.txt`,
+`assets/icons/lucide/LICENSE`, `assets/licenses/`).

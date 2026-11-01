@@ -135,6 +135,23 @@ mod tests {
     }
 
     #[test]
+    fn the_notices_file_points_to_the_rust_licences_and_names_copyleft_crates() {
+        assert!(NOTICES_FILE.contains(RUST_LICENSES_FILE));
+        let copyleft = RUST_LICENSES
+            .split("Copyleft-licensed crates")
+            .nth(1)
+            .and_then(|s| s.split("\n\n").next())
+            .unwrap_or_default();
+        for line in copyleft.lines().filter(|l| l.starts_with("- ")) {
+            let name_ver = line[2..].split(" (").next().unwrap_or_default();
+            assert!(
+                NOTICES_FILE.contains(name_ver),
+                "THIRD_PARTY_NOTICES.md does not mention copyleft crate {name_ver}"
+            );
+        }
+    }
+
+    #[test]
     fn the_notices_file_names_every_shipped_asset_and_licence_file() {
         for needle in [
             "Pretendard",
