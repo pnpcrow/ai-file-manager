@@ -381,7 +381,6 @@ pub fn format_bytes(bytes: u64) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SortColumn {
     Name,
-    Extension,
     Category,
     Size,
     Modified,
@@ -435,11 +434,6 @@ pub fn read_directory_entries(
         }
         let ord = match sort.column {
             SortColumn::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-            SortColumn::Extension => a
-                .extension
-                .to_lowercase()
-                .cmp(&b.extension.to_lowercase())
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
             SortColumn::Category => a
                 .category
                 .cmp(&b.category)

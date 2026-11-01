@@ -852,12 +852,6 @@ impl ThemeLayoutEditorState {
         ui.horizontal_wrapped(|ui| {
             changed |= ui
                 .checkbox(
-                    &mut layout.show_ext_column,
-                    if is_ko { "확장자 컬럼" } else { "Extension Column" },
-                )
-                .changed();
-            changed |= ui
-                .checkbox(
                     &mut layout.show_category_column,
                     if is_ko { "종류 컬럼" } else { "Category Column" },
                 )

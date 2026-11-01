@@ -104,7 +104,6 @@ pub struct LayoutConfig {
     pub show_function_key_bar: bool,
     pub show_status_bar: bool,
     pub show_hidden_files: bool,
-    pub show_ext_column: bool,
     pub show_size_column: bool,
     pub show_date_column: bool,
     pub show_category_column: bool,
@@ -133,7 +132,6 @@ impl Default for LayoutConfig {
             show_function_key_bar: false,
             show_status_bar: true,
             show_hidden_files: false,
-            show_ext_column: true,
             show_size_column: true,
             show_date_column: true,
             show_category_column: true,
@@ -3111,6 +3109,43 @@ mod tests {
             let back: AppConfig =
                 serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
             assert_eq!(back.theme_follows_system, follows);
+        }
+    }
+
+    /// A whole config file saved before the explorer redesign still loads through
+    /// the real loader, keeps its settings, and drops the removed AI sidebar position
+    /// and extension column when saved again.
+    #[test]
+    fn an_old_config_file_still_loads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        let old = r#"{
+            "language": "English",
+            "layout": {
+                "pane_orientation": "HorizontalDual",
+                "ai_sidebar_position": "Left",
+                "ai_sidebar_width": 420.0,
+                "tty_position": "Bottom",
+                "show_ext_column": false,
+                "show_size_column": false
+            },
+            "bookmarks": ["/tmp"]
+        }"#;
+        std::fs::write(&path, old).unwrap();
+        let cfg = AppConfig::load_from(&path);
+        assert!(cfg.save_blocked_for.is_none());
+        assert_eq!(cfg.language, Language::English);
+        assert_eq!(cfg.layout.pane_orientation, PaneOrientation::HorizontalDual);
+        assert_eq!(cfg.layout.tty_position, DockPosition::Bottom);
+        assert_eq!(cfg.layout.ai_sidebar_width, 420.0);
+        assert!(!cfg.layout.show_size_column);
+        assert_eq!(cfg.bookmarks, vec![PathBuf::from("/tmp")]);
+        assert!(!cfg.theme_follows_system, "an old file keeps its theme");
+        let again = tmp.path().join("again.json");
+        cfg.save_to(&again).unwrap();
+        let saved = std::fs::read_to_string(&again).unwrap();
+        for gone in ["ai_sidebar_position", "show_ext_column"] {
+            assert!(!saved.contains(gone), "{gone}: {saved}");
         }
     }
 
