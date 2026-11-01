@@ -62,6 +62,7 @@ pub enum ModalDialog {
         source_file: PathBuf,
         chunk_kb: u64,
     },
+    OpenSourceNotices,
 }
 
 #[derive(Debug, Clone)]
@@ -1399,6 +1400,11 @@ impl AiCommanderApp {
                                     }
                                 }
                             });
+                            ui.separator();
+                            if ui.button(i18n.notices_menu()).clicked() {
+                                self.modal = ModalDialog::OpenSourceNotices;
+                                ui.close_menu();
+                            }
                         });
                     }
                 }
@@ -3064,6 +3070,64 @@ impl AiCommanderApp {
                     close_modal = true;
                 }
             }
+            ModalDialog::OpenSourceNotices => {
+                let shown = crate::ui_kit::modal(ctx, "open_source_notices", 600.0, |ui| {
+                    let p = crate::ui_kit::Palette::of(ui);
+                    ui.horizontal(|ui| {
+                        crate::ui_icons::icon(ui, VectorIcon::Info, 18.0, p.accent_text);
+                        crate::ui_kit::title(ui, i18n.notices_title(), None);
+                    });
+                    crate::ui_kit::hint(ui, i18n.notices_intro());
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(420.0)
+                        .show(ui, |ui| {
+                            for (i, notice) in crate::notices::NOTICES.iter().enumerate() {
+                                crate::ui_kit::card(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.strong(notice.name);
+                                        crate::ui_kit::chip(
+                                            ui,
+                                            notice.license,
+                                            crate::ui_kit::Tone::Neutral,
+                                        );
+                                    });
+                                    crate::ui_kit::hint(ui, i18n.notices_used_for(i));
+                                    ui.label(
+                                        egui::RichText::new(notice.copyright)
+                                            .small()
+                                            .color(p.text_2),
+                                    );
+                                    ui.hyperlink(notice.url);
+                                    egui::CollapsingHeader::new(i18n.notices_full_text())
+                                        .id_salt(("notice_text", notice.name))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(notice.text)
+                                                    .monospace()
+                                                    .small(),
+                                            );
+                                        });
+                                });
+                                ui.add_space(6.0);
+                            }
+                            crate::ui_kit::card(ui, |ui| {
+                                ui.strong(i18n.notices_app_icon());
+                                crate::ui_kit::hint(ui, i18n.notices_app_icon_line());
+                            });
+                            ui.add_space(6.0);
+                            crate::ui_kit::hint(ui, i18n.notices_crates_line());
+                        });
+                    ui.add_space(10.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        crate::ui_kit::primary_button(ui, true, i18n.common_close()).clicked()
+                    })
+                    .inner
+                });
+                if shown.inner == Some(true) || shown.dismissed {
+                    close_modal = true;
+                }
+            }
             ModalDialog::ChecksumsView { items } => {
                 egui::Window::new(i18n.tool_checksums())
                     .default_size([620.0, 320.0])
@@ -4440,6 +4504,21 @@ mod modal_focus_tests {
         run(&mut app, &ctx, &[egui::Key::Escape]);
         assert!(matches!(app.modal, super::ModalDialog::None));
         assert!(file.exists());
+    }
+
+    /// The open-source notices window stays until Escape and keeps the screen inert.
+    #[test]
+    fn escape_closes_the_open_source_notices() {
+        let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        app.modal = super::ModalDialog::OpenSourceNotices;
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        run(&mut app, &ctx, &[]);
+        assert!(matches!(app.modal, super::ModalDialog::OpenSourceNotices));
+        assert!(app.modal_open());
+        run(&mut app, &ctx, &[egui::Key::Escape]);
+        assert!(matches!(app.modal, super::ModalDialog::None));
     }
 
     /// Enter in the new-folder dialog makes the folder and closes the dialog.

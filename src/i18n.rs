@@ -1321,6 +1321,113 @@ impl I18n {
         ])
     }
 
+    pub fn notices_menu(&self) -> &'static str {
+        self.pick([
+            "오픈소스 고지…",
+            "Open-source notices…",
+            "オープンソースに関する表示…",
+            "开源声明…",
+            "Avisos de código abierto…",
+            "Open-Source-Hinweise…",
+        ])
+    }
+
+    pub fn notices_title(&self) -> &'static str {
+        self.pick([
+            "오픈소스 고지",
+            "Open-source notices",
+            "オープンソースに関する表示",
+            "开源声明",
+            "Avisos de código abierto",
+            "Open-Source-Hinweise",
+        ])
+    }
+
+    pub fn notices_intro(&self) -> &'static str {
+        self.pick([
+            "이 프로그램에는 아래 오픈소스 글꼴과 아이콘이 들어 있습니다. 각 항목은 해당 라이선스를 따릅니다.",
+            "This program includes the open-source fonts and icons below. Each one is used under its own licence.",
+            "このプログラムには以下のオープンソースのフォントとアイコンが含まれています。それぞれのライセンスに従って使用しています。",
+            "本程序包含以下开源字体和图标，各自按其许可证使用。",
+            "Este programa incluye las fuentes e iconos de código abierto siguientes. Cada uno se usa según su propia licencia.",
+            "Dieses Programm enthält die folgenden Open-Source-Schriften und -Symbole. Jede wird unter ihrer eigenen Lizenz verwendet.",
+        ])
+    }
+
+    /// What `notices::NOTICES[i]` is used for.
+    pub fn notices_used_for(&self, i: usize) -> &'static str {
+        match i {
+            0 => self.pick([
+                "화면 글꼴",
+                "Interface font",
+                "画面のフォント",
+                "界面字体",
+                "Fuente de la interfaz",
+                "Oberflächenschrift",
+            ]),
+            1 => self.pick([
+                "화면 아이콘",
+                "Interface icons",
+                "画面のアイコン",
+                "界面图标",
+                "Iconos de la interfaz",
+                "Oberflächensymbole",
+            ]),
+            _ => self.pick([
+                "고정폭 글자, 기호, 이모지",
+                "Monospace text, symbols and emoji",
+                "等幅文字・記号・絵文字",
+                "等宽文字、符号和表情",
+                "Texto monoespaciado, símbolos y emoji",
+                "Festbreitenschrift, Symbole und Emoji",
+            ]),
+        }
+    }
+
+    pub fn notices_full_text(&self) -> &'static str {
+        self.pick([
+            "라이선스 전문",
+            "Full licence text",
+            "ライセンス全文",
+            "许可证全文",
+            "Texto completo de la licencia",
+            "Vollständiger Lizenztext",
+        ])
+    }
+
+    pub fn notices_app_icon(&self) -> &'static str {
+        self.pick([
+            "앱 아이콘",
+            "App icon",
+            "アプリアイコン",
+            "应用图标",
+            "Icono de la aplicación",
+            "App-Symbol",
+        ])
+    }
+
+    pub fn notices_app_icon_line(&self) -> &'static str {
+        self.pick([
+            "이 프로젝트를 위해 직접 만든 디자인으로, 제3자 저작물이 아닙니다.",
+            "Original artwork made for this project; not third-party material.",
+            "このプロジェクトのために制作したオリジナルのデザインで、第三者の著作物ではありません。",
+            "为本项目原创设计，不属于第三方作品。",
+            "Diseño original creado para este proyecto; no es material de terceros.",
+            "Eigenes, für dieses Projekt gestaltetes Motiv; kein Material Dritter.",
+        ])
+    }
+
+    pub fn notices_crates_line(&self) -> &'static str {
+        self.pick([
+            "프로그램은 Cargo.lock에 적힌 Rust 라이브러리로 빌드되며, 각 라이브러리의 라이선스는 해당 소스 패키지에 들어 있습니다. 전체 목록: THIRD_PARTY_NOTICES.md",
+            "The program is built from the Rust libraries listed in Cargo.lock; each library's licence is in its source package. Full list: THIRD_PARTY_NOTICES.md",
+            "このプログラムは Cargo.lock に記載された Rust ライブラリでビルドされています。各ライブラリのライセンスはそれぞれのソースパッケージにあります。一覧: THIRD_PARTY_NOTICES.md",
+            "本程序由 Cargo.lock 中列出的 Rust 库构建，各库的许可证见其源码包。完整列表：THIRD_PARTY_NOTICES.md",
+            "El programa se compila con las bibliotecas de Rust de Cargo.lock; la licencia de cada una está en su paquete de código fuente. Lista completa: THIRD_PARTY_NOTICES.md",
+            "Das Programm wird aus den in Cargo.lock aufgeführten Rust-Bibliotheken gebaut; die Lizenz jeder Bibliothek liegt in ihrem Quellpaket. Vollständige Liste: THIRD_PARTY_NOTICES.md",
+        ])
+    }
+
     pub fn ai_panel_close(&self) -> &'static str {
         self.pick([
             "AI 패널 닫기",

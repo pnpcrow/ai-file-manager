@@ -78,3 +78,7 @@ cargo build --release
 ```
 
 빌드된 단일 실행 파일은 `target/release/ai-file-manager.exe` (및 `dist/ai-file-manager.exe`)에 생성됩니다.
+
+## 오픈소스 고지
+
+프로그램에 포함된 글꼴(Pretendard, egui 기본 글꼴)과 아이콘(Lucide)의 라이선스는 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)에 정리되어 있으며, 앱의 **설정 → 오픈소스 고지** 메뉴에서도 볼 수 있습니다. 앱 아이콘은 이 프로젝트의 자체 디자인입니다(`assets/icon/`).
