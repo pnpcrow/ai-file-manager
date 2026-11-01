@@ -942,6 +942,31 @@ mod tests {
     }
 
     #[test]
+    fn a_file_is_current_until_its_size_or_time_changes() {
+        let t = setup(&[("a.txt", "four")]);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        assert!(ix.is_current("a.txt"));
+        assert!(!ix.is_current("missing.txt"));
+        let p = t.root.join("a.txt");
+        let then = fs::metadata(&p).unwrap().modified().unwrap();
+        let set_time = |time| {
+            let f = fs::OpenOptions::new().write(true).open(&p).unwrap();
+            f.set_modified(time).unwrap();
+        };
+        // Same time, other size.
+        fs::write(&p, "five!").unwrap();
+        set_time(then);
+        assert!(!ix.is_current("a.txt"));
+        // Same size, other time.
+        fs::write(&p, "four").unwrap();
+        set_time(then + std::time::Duration::from_secs(5));
+        assert!(!ix.is_current("a.txt"));
+        set_time(then);
+        assert!(ix.is_current("a.txt"));
+    }
+
+    #[test]
     fn filters_alone_list_matching_files_newest_first() {
         let t = setup(&[("a.pdf", "x"), ("b.txt", "y"), ("c.txt", "zz")]);
         let set = |name: &str, day: u64| {

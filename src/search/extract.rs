@@ -1759,6 +1759,9 @@ pub(crate) mod tests {
             "/Filter /FlateDecode /DecodeParms << /Predictor 10 /Columns 1048577 /Colors 4 >>",
             "/Filter /FlateDecode /DecodeParms << /Predictor 11 /Columns 262145 \
              /BitsPerComponent 128 >>",
+            // Fewer than 8 bits are read as 8.
+            "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 4194305 \
+             /BitsPerComponent 1 >>",
             "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 2 \
              /Colors 4611686018427387904 /BitsPerComponent 8 >>",
         ] {
@@ -1987,6 +1990,17 @@ pub(crate) mod tests {
             content: &fan,
         };
         refused(forms_pdf(&fan, &[("X", 2)], &[leaf, mid, top]), "fan");
+        // An empty form drawn 400 x 400 times: little to read, but too many draws.
+        let empty = FormSpec {
+            own: None,
+            content: b"",
+        };
+        let mid = FormSpec {
+            own: Some(&[("E", 0)]),
+            content: &b"/E Do ".repeat(400),
+        };
+        let page = b"/M Do ".repeat(400);
+        refused(forms_pdf(&page, &[("M", 1)], &[empty, mid]), "many draws");
         // Too many words on one page.
         let words = b"0 ".repeat(MAX_PDF_WORDS as usize + 1);
         refused(forms_pdf(&words, &[], &[]), "words");
