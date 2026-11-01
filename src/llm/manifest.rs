@@ -22,8 +22,8 @@ pub enum Feature {
     EmbedQwen3,
     /// Meaning search with LFM2.5-Embedding-350M.
     EmbedLfm,
-    /// Reading search questions into filters with LFM2-350M-Extract.
-    QueryExtract,
+    /// Reading search questions into filters with Qwen3-4B-Instruct-2507 (Apache-2.0).
+    QueryQwen3,
 }
 
 impl Feature {
@@ -34,7 +34,7 @@ impl Feature {
         Feature::Script,
         Feature::EmbedQwen3,
         Feature::EmbedLfm,
-        Feature::QueryExtract,
+        Feature::QueryQwen3,
     ];
 
     /// Stable id used in `installed.json`.
@@ -46,7 +46,7 @@ impl Feature {
             Feature::Script => "script",
             Feature::EmbedQwen3 => "embed-qwen3",
             Feature::EmbedLfm => "embed-lfm",
-            Feature::QueryExtract => "query-extract",
+            Feature::QueryQwen3 => "query-qwen3-4b",
         }
     }
 
@@ -68,15 +68,15 @@ impl Feature {
             (Feature::EmbedQwen3, false) => "Meaning search (Qwen3-Embedding 0.6B)",
             (Feature::EmbedLfm, true) => "의미 검색 (LFM2.5-Embedding 350M)",
             (Feature::EmbedLfm, false) => "Meaning search (LFM2.5-Embedding 350M)",
-            (Feature::QueryExtract, true) => "검색 질문 이해 (LFM2-350M-Extract)",
-            (Feature::QueryExtract, false) => "Search question reading (LFM2-350M-Extract)",
+            (Feature::QueryQwen3, true) => "검색 질문 이해 (Qwen3-4B-Instruct-2507)",
+            (Feature::QueryQwen3, false) => "Search question reading (Qwen3-4B-Instruct-2507)",
         }
     }
 
     /// Whether the model is under the LFM Open License (commercial use limited);
     /// otherwise Apache-2.0.
     pub fn is_lfm_licensed(self) -> bool {
-        !matches!(self, Feature::EmbedQwen3)
+        !matches!(self, Feature::EmbedQwen3 | Feature::QueryQwen3)
     }
 }
 
@@ -261,10 +261,11 @@ const QWEN_EMBED_REPO: &str = "Qwen/Qwen3-Embedding-0.6B-GGUF";
 const QWEN_EMBED_REV: &str = "370f27d7550e0def9b39c1f16d3fbaa13aa67728";
 const LFM_EMBED_REPO: &str = "LiquidAI/LFM2.5-Embedding-350M-GGUF";
 const LFM_EMBED_REV: &str = "a80de9c5b941d429104f0038292a0ef5a860e486";
-const EXTRACT_REPO: &str = "LiquidAI/LFM2-350M-Extract-GGUF";
-const EXTRACT_REV: &str = "b8f758b9ff37b0cad9bedfc5223cb71e31aebe9c";
-/// SHA-256 and git blob id of the LFM Open License v1.0 text shared by the d1, LFM3,
-/// LFM2.5-Embedding and LFM2-Extract repositories.
+/// Unsloth's GGUF of Qwen3-4B-Instruct-2507 (the Qwen team has none for this model).
+const QUERY_REPO: &str = "unsloth/Qwen3-4B-Instruct-2507-GGUF";
+const QUERY_REV: &str = "a06e946bb6b655725eafa393f4a9745d460374c9";
+/// SHA-256 and git blob id of the LFM Open License v1.0 text shared by the d1, LFM3
+/// and LFM2.5-Embedding repositories.
 const LFM_LICENSE_SHA256: &str = "4d28ca14dedc0b3d0fcc2b3339f0e79931faa33874f3d24f522183a8fc70068c";
 const LFM_LICENSE_OID: &str = "25e731c697c4fe4c52ee654cedf7106a827748d2";
 
@@ -381,18 +382,14 @@ fn pinned_features() -> Vec<FeatureSpec> {
         LFM_LICENSE_SHA256,
         LFM_LICENSE_OID,
     );
-    let extract = hf_model(
-        EXTRACT_REPO,
-        EXTRACT_REV,
-        "LFM2-350M-Extract-Q8_0.gguf",
-        379_215_488,
-        "5ef1940b784d25378b6c140a2678b453ee517d727307d05df8a761562b79df78",
-    );
-    let extract_license = hf_license(
-        EXTRACT_REPO,
-        EXTRACT_REV,
-        LFM_LICENSE_SHA256,
-        LFM_LICENSE_OID,
+    // Picked in the extract benchmark (7/7 and 11/16 questions read right). The
+    // repository has no LICENSE file; the model card says Apache-2.0.
+    let query = hf_model(
+        QUERY_REPO,
+        QUERY_REV,
+        "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+        2_497_281_120,
+        "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597",
     );
     vec![
         FeatureSpec {
@@ -420,8 +417,8 @@ fn pinned_features() -> Vec<FeatureSpec> {
             files: vec![lfm_embed, lfm_embed_license],
         },
         FeatureSpec {
-            feature: Feature::QueryExtract,
-            files: vec![extract, extract_license],
+            feature: Feature::QueryQwen3,
+            files: vec![query],
         },
     ]
 }

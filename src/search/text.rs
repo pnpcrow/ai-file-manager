@@ -452,12 +452,12 @@ impl I18n {
     }
     pub fn cs_read_questions(&self) -> &'static str {
         self.pick([
-            "질문 해석 모델 사용 (LFM2-350M-Extract, 실험 기능)",
-            "Use the question reader (LFM2-350M-Extract, experimental)",
-            "質問解析モデルを使う (LFM2-350M-Extract、試験機能)",
-            "使用问题解析模型 (LFM2-350M-Extract,实验功能)",
-            "Usar el lector de preguntas (LFM2-350M-Extract, experimental)",
-            "Frageleser verwenden (LFM2-350M-Extract, experimentell)",
+            "질문 해석 모델 사용 (Qwen3-4B-Instruct-2507)",
+            "Use the question reader (Qwen3-4B-Instruct-2507)",
+            "質問解析モデルを使う (Qwen3-4B-Instruct-2507)",
+            "使用问题解析模型 (Qwen3-4B-Instruct-2507)",
+            "Usar el lector de preguntas (Qwen3-4B-Instruct-2507)",
+            "Frageleser verwenden (Qwen3-4B-Instruct-2507)",
         ])
     }
     pub fn cs_read_questions_note(&self) -> &'static str {

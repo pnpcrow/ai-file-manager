@@ -109,10 +109,7 @@ fn world(features: &[Feature]) -> World {
                 ("LFM2.5-Embedding-350M-Q8_0.gguf", b"lfm-embed"),
                 ("LICENSE", b"lic"),
             ],
-            Feature::QueryExtract => vec![
-                ("LFM2-350M-Extract-Q8_0.gguf", b"extract"),
-                ("LICENSE", b"lic"),
-            ],
+            Feature::QueryQwen3 => vec![("Qwen3-4B-Instruct-2507-Q4_K_M.gguf", b"query")],
         };
         let s = set(&layout, &files);
         state.set_current(*f, s);
@@ -279,11 +276,7 @@ fn the_command_line_names_the_role_files_and_never_the_key() {
 
 #[test]
 fn the_meaning_search_model_is_the_one_picked_with_its_settings() {
-    let w = world(&[
-        Feature::EmbedQwen3,
-        Feature::EmbedLfm,
-        Feature::QueryExtract,
-    ]);
+    let w = world(&[Feature::EmbedQwen3, Feature::EmbedLfm, Feature::QueryQwen3]);
     let state = InstalledState::load(&w.layout).unwrap();
     // Without a choice, the first installed pinned model with the default settings.
     let l = plan_launch(&w.layout, &state, Role::Embed).unwrap();
@@ -306,7 +299,7 @@ fn the_meaning_search_model_is_the_one_picked_with_its_settings() {
         .contains("--embeddings -c 1024 -b 1024 -ub 1024 --host"));
     // The choice only matters for Embed.
     let l = plan_launch_with(&w.layout, &state, Role::Extract, Some(&lfm)).unwrap();
-    assert_eq!(l.feature, Some(Feature::QueryExtract));
+    assert_eq!(l.feature, Some(Feature::QueryQwen3));
     assert!(l.args(1, 5).join(" ").contains("-c 4096 --jinja"));
     // A model file of the user's, with pooling; the context is kept in range and an
     // unknown pooling left out.

@@ -112,7 +112,7 @@ fn each_feature_needs_its_model_and_a_license() {
     }
     assert_eq!(models(Feature::EmbedQwen3), 1);
     assert_eq!(models(Feature::EmbedLfm), 1);
-    assert_eq!(models(Feature::QueryExtract), 1);
+    assert_eq!(models(Feature::QueryQwen3), 1);
     assert_eq!(models(Feature::Classify), 1);
     assert_eq!(models(Feature::ClassifyImages), 2);
     assert_eq!(models(Feature::Vision), 2);

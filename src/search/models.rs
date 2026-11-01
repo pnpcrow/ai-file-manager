@@ -194,8 +194,9 @@ pub struct SearchConfig {
     pub embed_models: Vec<EmbedModel>,
     /// [`EmbedModel::id`] of the picked model; empty when none is picked.
     pub embed_model: String,
-    /// Read questions with the downloaded LFM2-350M-Extract when it is installed. Off
-    /// by default: in the Korean benchmark it added wrong dates to 4 of 7 questions.
+    /// Read what the rules could not with the downloaded question reader
+    /// ([`crate::llm::manifest::Feature::QueryQwen3`]) when it is installed. Off until
+    /// the user picks it, since it is a 2.5 GB download.
     pub read_questions_with_model: bool,
 }
 
