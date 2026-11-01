@@ -1,8 +1,9 @@
-use eframe::egui::{self, Color32, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
-use std::f32::consts::TAU;
+use crate::lucide;
+use eframe::egui::{self, Color32, Pos2, Rounding, Sense, Vec2};
 
-/// Crisp geometric vector icons painted directly via `egui::Painter` so every button
-/// has an unmistakable, resolution-independent modern File Explorer icon.
+/// Icons the app draws. Each one is a Lucide icon (ISC licence) shipped in
+/// `assets/icons/lucide` and painted by [`lucide::paint`], so every screen
+/// uses the same 24-grid, round-capped line style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VectorIcon {
     Back,
@@ -40,9 +41,232 @@ pub enum VectorIcon {
     CloseX,
     Plus,
     CustomBolt,
+    TriplePane,
+    PanelLeft,
+    Home,
+    Download,
+    Desktop,
+    Folder,
+    FolderOpen,
+    File,
+    FileText,
+    FileCode,
+    FileSearch,
+    Sheet,
+    Image,
+    Music,
+    Film,
+    Archive,
+    Package,
+    Sparkles,
+    Settings,
+    ChevronLeft,
+    ChevronRight,
+    ChevronDown,
+    ChevronUp,
+    Check,
+    CircleCheck,
+    CircleX,
+    CircleMinus,
+    Info,
+    Alert,
+    Plug,
+    Shield,
+    Key,
+    Lock,
+    More,
+    Undo,
+    Cloud,
+    Pencil,
+    ExternalLink,
+    Grid,
+    List,
+    Sun,
+    Moon,
+    Bot,
+    Script,
+    ScanText,
+    Minus,
+    Brain,
 }
 
-/// Paints a crisp 2D vector icon inside a square of side `size` centered at `center`.
+impl VectorIcon {
+    /// Every icon, for tests and the notices screen.
+    pub const ALL: &'static [VectorIcon] = &[
+        VectorIcon::Back,
+        VectorIcon::Forward,
+        VectorIcon::UpDir,
+        VectorIcon::Refresh,
+        VectorIcon::NewFolder,
+        VectorIcon::NewFile,
+        VectorIcon::Copy,
+        VectorIcon::Move,
+        VectorIcon::Rename,
+        VectorIcon::Delete,
+        VectorIcon::PreviewEye,
+        VectorIcon::Search,
+        VectorIcon::SyncDirs,
+        VectorIcon::CompareDiff,
+        VectorIcon::ChecksumHash,
+        VectorIcon::ArchiveZip,
+        VectorIcon::AiOrganize,
+        VectorIcon::AiRename,
+        VectorIcon::AiConflict,
+        VectorIcon::AiModelHub,
+        VectorIcon::AiSidebar,
+        VectorIcon::Terminal,
+        VectorIcon::NewWindow,
+        VectorIcon::SinglePane,
+        VectorIcon::DualPane,
+        VectorIcon::LabelsToggle,
+        VectorIcon::CustomizeSliders,
+        VectorIcon::ThemePalette,
+        VectorIcon::BookmarkStar,
+        VectorIcon::DriveDisk,
+        VectorIcon::PinLock,
+        VectorIcon::PinUnlock,
+        VectorIcon::CloseX,
+        VectorIcon::Plus,
+        VectorIcon::CustomBolt,
+        VectorIcon::TriplePane,
+        VectorIcon::PanelLeft,
+        VectorIcon::Home,
+        VectorIcon::Download,
+        VectorIcon::Desktop,
+        VectorIcon::Folder,
+        VectorIcon::FolderOpen,
+        VectorIcon::File,
+        VectorIcon::FileText,
+        VectorIcon::FileCode,
+        VectorIcon::FileSearch,
+        VectorIcon::Sheet,
+        VectorIcon::Image,
+        VectorIcon::Music,
+        VectorIcon::Film,
+        VectorIcon::Archive,
+        VectorIcon::Package,
+        VectorIcon::Sparkles,
+        VectorIcon::Settings,
+        VectorIcon::ChevronLeft,
+        VectorIcon::ChevronRight,
+        VectorIcon::ChevronDown,
+        VectorIcon::ChevronUp,
+        VectorIcon::Check,
+        VectorIcon::CircleCheck,
+        VectorIcon::CircleX,
+        VectorIcon::CircleMinus,
+        VectorIcon::Info,
+        VectorIcon::Alert,
+        VectorIcon::Plug,
+        VectorIcon::Shield,
+        VectorIcon::Key,
+        VectorIcon::Lock,
+        VectorIcon::More,
+        VectorIcon::Undo,
+        VectorIcon::Cloud,
+        VectorIcon::Pencil,
+        VectorIcon::ExternalLink,
+        VectorIcon::Grid,
+        VectorIcon::List,
+        VectorIcon::Sun,
+        VectorIcon::Moon,
+        VectorIcon::Bot,
+        VectorIcon::Script,
+        VectorIcon::ScanText,
+        VectorIcon::Minus,
+        VectorIcon::Brain,
+    ];
+
+    /// Name of the Lucide file this icon is drawn from.
+    pub fn lucide_name(self) -> &'static str {
+        match self {
+            VectorIcon::Back => "arrow-left",
+            VectorIcon::Forward => "arrow-right",
+            VectorIcon::UpDir => "arrow-up",
+            VectorIcon::Refresh => "refresh-cw",
+            VectorIcon::NewFolder => "folder-plus",
+            VectorIcon::NewFile => "file-plus",
+            VectorIcon::Copy => "copy",
+            VectorIcon::Move => "folder-input",
+            VectorIcon::Rename => "pencil-line",
+            VectorIcon::Delete => "trash-2",
+            VectorIcon::PreviewEye => "eye",
+            VectorIcon::Search => "search",
+            VectorIcon::SyncDirs => "folder-sync",
+            VectorIcon::CompareDiff => "git-compare",
+            VectorIcon::ChecksumHash => "hash",
+            VectorIcon::ArchiveZip => "file-archive",
+            VectorIcon::AiOrganize => "wand-sparkles",
+            VectorIcon::AiRename => "text-cursor-input",
+            VectorIcon::AiConflict => "files",
+            VectorIcon::AiModelHub => "cpu",
+            VectorIcon::AiSidebar => "panel-right",
+            VectorIcon::Terminal => "square-terminal",
+            VectorIcon::NewWindow => "app-window",
+            VectorIcon::SinglePane => "square",
+            VectorIcon::DualPane => "columns-2",
+            VectorIcon::LabelsToggle => "tag",
+            VectorIcon::CustomizeSliders => "sliders-horizontal",
+            VectorIcon::ThemePalette => "palette",
+            VectorIcon::BookmarkStar => "star",
+            VectorIcon::DriveDisk => "hard-drive",
+            VectorIcon::PinLock => "pin",
+            VectorIcon::PinUnlock => "pin-off",
+            VectorIcon::CloseX => "x",
+            VectorIcon::Plus => "plus",
+            VectorIcon::CustomBolt => "zap",
+            VectorIcon::TriplePane => "columns-3",
+            VectorIcon::PanelLeft => "panel-left",
+            VectorIcon::Home => "house",
+            VectorIcon::Download => "download",
+            VectorIcon::Desktop => "monitor",
+            VectorIcon::Folder => "folder",
+            VectorIcon::FolderOpen => "folder-open",
+            VectorIcon::File => "file",
+            VectorIcon::FileText => "file-text",
+            VectorIcon::FileCode => "file-code",
+            VectorIcon::FileSearch => "file-search",
+            VectorIcon::Sheet => "sheet",
+            VectorIcon::Image => "image",
+            VectorIcon::Music => "music",
+            VectorIcon::Film => "film",
+            VectorIcon::Archive => "archive",
+            VectorIcon::Package => "package",
+            VectorIcon::Sparkles => "sparkles",
+            VectorIcon::Settings => "settings",
+            VectorIcon::ChevronLeft => "chevron-left",
+            VectorIcon::ChevronRight => "chevron-right",
+            VectorIcon::ChevronDown => "chevron-down",
+            VectorIcon::ChevronUp => "chevron-up",
+            VectorIcon::Check => "check",
+            VectorIcon::CircleCheck => "circle-check",
+            VectorIcon::CircleX => "circle-x",
+            VectorIcon::CircleMinus => "circle-minus",
+            VectorIcon::Info => "info",
+            VectorIcon::Alert => "triangle-alert",
+            VectorIcon::Plug => "plug",
+            VectorIcon::Shield => "shield",
+            VectorIcon::Key => "key-round",
+            VectorIcon::Lock => "lock",
+            VectorIcon::More => "ellipsis",
+            VectorIcon::Undo => "undo-2",
+            VectorIcon::Cloud => "cloud",
+            VectorIcon::Pencil => "pencil",
+            VectorIcon::ExternalLink => "external-link",
+            VectorIcon::Grid => "layout-grid",
+            VectorIcon::List => "list",
+            VectorIcon::Sun => "sun",
+            VectorIcon::Moon => "moon",
+            VectorIcon::Bot => "bot",
+            VectorIcon::Script => "scroll-text",
+            VectorIcon::ScanText => "scan-text",
+            VectorIcon::Minus => "minus",
+            VectorIcon::Brain => "brain-circuit",
+        }
+    }
+}
+
+/// Paints `icon` inside a square of side `size` centered at `center`.
 pub fn paint_vector_icon(
     painter: &egui::Painter,
     center: Pos2,
@@ -50,431 +274,16 @@ pub fn paint_vector_icon(
     icon: VectorIcon,
     color: Color32,
 ) {
-    let s = size * 0.5;
-    let sw = (size * 0.105).clamp(1.3, 2.2);
-    let stroke = Stroke::new(sw, color);
-    let thin_stroke = Stroke::new((sw * 0.82).max(1.1), color);
+    lucide::paint(painter, center, size, icon.lucide_name(), color);
+}
 
-    match icon {
-        VectorIcon::Back => {
-            let p1 = Pos2::new(center.x + s * 0.25, center.y - s * 0.55);
-            let p2 = Pos2::new(center.x - s * 0.35, center.y);
-            let p3 = Pos2::new(center.x + s * 0.25, center.y + s * 0.55);
-            painter.line_segment([p1, p2], stroke);
-            painter.line_segment([p2, p3], stroke);
-            painter.line_segment(
-                [Pos2::new(center.x - s * 0.30, center.y), Pos2::new(center.x + s * 0.60, center.y)],
-                 stroke,
-            );
-        }
-        VectorIcon::Forward => {
-            let p1 = Pos2::new(center.x - s * 0.25, center.y - s * 0.55);
-            let p2 = Pos2::new(center.x + s * 0.35, center.y);
-            let p3 = Pos2::new(center.x - s * 0.25, center.y + s * 0.55);
-            painter.line_segment([p1, p2], stroke);
-            painter.line_segment([p2, p3], stroke);
-            painter.line_segment(
-                [Pos2::new(center.x - s * 0.60, center.y), Pos2::new(center.x + s * 0.30, center.y)],
-                stroke,
-            );
-        }
-        VectorIcon::UpDir => {
-            let top = Pos2::new(center.x, center.y - s * 0.60);
-            let bot = Pos2::new(center.x, center.y + s * 0.60);
-            let l = Pos2::new(center.x - s * 0.48, center.y - s * 0.12);
-            let r = Pos2::new(center.x + s * 0.48, center.y - s * 0.12);
-            painter.line_segment([top, bot], stroke);
-            painter.line_segment([top, l], stroke);
-            painter.line_segment([top, r], stroke);
-        }
-        VectorIcon::Refresh => {
-            let r = s * 0.58;
-            let steps = 18;
-            let start_ang = -0.35 * TAU;
-            let end_ang = 0.42 * TAU;
-            let mut pts = Vec::with_capacity(steps + 1);
-            for i in 0..=steps {
-                let t = i as f32 / steps as f32;
-                let a = start_ang + t * (end_ang - start_ang);
-                pts.push(Pos2::new(center.x + r * a.cos(), center.y + r * a.sin()));
-            }
-            for w in pts.windows(2) {
-                painter.line_segment([w[0], w[1]], stroke);
-            }
-            if let Some(&tip) = pts.last() {
-                painter.line_segment([tip, Pos2::new(tip.x - s * 0.34, tip.y - s * 0.18)], stroke);
-                painter.line_segment([tip, Pos2::new(tip.x + s * 0.08, tip.y - s * 0.36)], stroke);
-            }
-        }
-        VectorIcon::NewFolder => {
-            draw_folder_outline(painter, Pos2::new(center.x - s * 0.08, center.y + s * 0.06), s * 0.85, stroke);
-            // Plus badge at top-right
-            let pc = Pos2::new(center.x + s * 0.48, center.y - s * 0.36);
-            let pr = s * 0.28;
-            painter.line_segment([Pos2::new(pc.x - pr, pc.y), Pos2::new(pc.x + pr, pc.y)], stroke);
-            painter.line_segment([Pos2::new(pc.x, pc.y - pr), Pos2::new(pc.x, pc.y + pr)], stroke);
-        }
-        VectorIcon::NewFile => {
-            let rect = Rect::from_center_size(Pos2::new(center.x - s * 0.08, center.y), Vec2::new(s * 1.0, s * 1.3));
-            painter.rect_stroke(rect, Rounding::same(2.0), stroke);
-            let pc = Pos2::new(center.x + s * 0.50, center.y - s * 0.36);
-            let pr = s * 0.26;
-            painter.line_segment([Pos2::new(pc.x - pr, pc.y), Pos2::new(pc.x + pr, pc.y)], stroke);
-            painter.line_segment([Pos2::new(pc.x, pc.y - pr), Pos2::new(pc.x, pc.y + pr)], stroke);
-        }
-        VectorIcon::Copy => {
-            let back_rect = Rect::from_center_size(
-                Pos2::new(center.x - s * 0.18, center.y - s * 0.18),
-                Vec2::new(s * 0.92, s * 1.08),
-            );
-            let front_rect = Rect::from_center_size(
-                Pos2::new(center.x + s * 0.18, center.y + s * 0.18),
-                Vec2::new(s * 0.92, s * 1.08),
-            );
-            painter.rect_stroke(back_rect, Rounding::same(2.0), thin_stroke);
-            painter.rect_stroke(front_rect, Rounding::same(2.0), stroke);
-        }
-        VectorIcon::Move => {
-            draw_folder_outline(painter, Pos2::new(center.x - s * 0.18, center.y), s * 0.78, thin_stroke);
-            let a_start = Pos2::new(center.x - s * 0.10, center.y + s * 0.05);
-            let a_end = Pos2::new(center.x + s * 0.68, center.y + s * 0.05);
-            painter.line_segment([a_start, a_end], stroke);
-            painter.line_segment([a_end, Pos2::new(a_end.x - s * 0.28, a_end.y - s * 0.26)], stroke);
-            painter.line_segment([a_end, Pos2::new(a_end.x - s * 0.28, a_end.y + s * 0.26)], stroke);
-        }
-        VectorIcon::Rename => {
-            let box_rect = Rect::from_center_size(center, Vec2::new(s * 1.45, s * 0.82));
-            painter.rect_stroke(box_rect, Rounding::same(2.5), thin_stroke);
-            // I-beam cursor on right side
-            let cx = center.x + s * 0.26;
-            let top = center.y - s * 0.56;
-            let bot = center.y + s * 0.56;
-            painter.line_segment([Pos2::new(cx, top), Pos2::new(cx, bot)], stroke);
-            painter.line_segment([Pos2::new(cx - s * 0.22, top), Pos2::new(cx + s * 0.22, top)], stroke);
-            painter.line_segment([Pos2::new(cx - s * 0.22, bot), Pos2::new(cx + s * 0.22, bot)], stroke);
-        }
-        VectorIcon::Delete => {
-            // Lid
-            painter.line_segment(
-                [Pos2::new(center.x - s * 0.62, center.y - s * 0.42), Pos2::new(center.x + s * 0.62, center.y - s * 0.42)],
-                stroke,
-            );
-            painter.line_segment(
-                [Pos2::new(center.x - s * 0.22, center.y - s * 0.60), Pos2::new(center.x + s * 0.22, center.y - s * 0.60)],
-                stroke,
-            );
-            // Can body
-            let body = Rect::from_min_max(
-                Pos2::new(center.x - s * 0.46, center.y - s * 0.38),
-                Pos2::new(center.x + s * 0.46, center.y + s * 0.64),
-            );
-            painter.rect_stroke(body, Rounding::same(2.0), stroke);
-            painter.line_segment(
-                [Pos2::new(center.x - s * 0.14, center.y - s * 0.14), Pos2::new(center.x - s * 0.14, center.y + s * 0.42)],
-                thin_stroke,
-            );
-            painter.line_segment(
-                [Pos2::new(center.x + s * 0.14, center.y - s * 0.14), Pos2::new(center.x + s * 0.14, center.y + s * 0.42)],
-                thin_stroke,
-            );
-        }
-        VectorIcon::PreviewEye => {
-            let l = Pos2::new(center.x - s * 0.72, center.y);
-            let r = Pos2::new(center.x + s * 0.72, center.y);
-            let top = Pos2::new(center.x, center.y - s * 0.46);
-            let bot = Pos2::new(center.x, center.y + s * 0.46);
-            painter.line_segment([l, top], stroke);
-            painter.line_segment([top, r], stroke);
-            painter.line_segment([l, bot], stroke);
-            painter.line_segment([bot, r], stroke);
-            painter.circle_stroke(center, s * 0.24, stroke);
-            painter.circle_filled(center, s * 0.10, color);
-        }
-        VectorIcon::Search => {
-            let c = Pos2::new(center.x - s * 0.12, center.y - s * 0.12);
-            let r = s * 0.46;
-            painter.circle_stroke(c, r, stroke);
-            painter.line_segment(
-                [
-                    Pos2::new(c.x + r * 0.70, c.y + r * 0.70),
-                    Pos2::new(center.x + s * 0.64, center.y + s * 0.64),
-                ],
-                Stroke::new(sw * 1.25, color),
-            );
-        }
-        VectorIcon::SyncDirs => {
-            // Top right-pointing arrow
-            let y1 = center.y - s * 0.28;
-            painter.line_segment(
-                [Pos2::new(center.x - s * 0.60, y1), Pos2::new(center.x + s * 0.58, y1)],
-                stroke,
-            );
-            painter.line_segment(
-                [Pos2::new(center.x + s * 0.58, y1), Pos2::new(center.x + s * 0.26, y1 - s * 0.26)],
-                stroke,
-            );
-            painter.line_segment(
-                [Pos2::new(center.x + s * 0.58, y1), Pos2::new(center.x + s * 0.26, y1 + s * 0.26)],
-                stroke,
-            );
-            // Bottom left-pointing arrow
-            let y2 = center.y + s * 0.28;
-            painter.line_segment(
-                [Pos2::new(center.x + s * 0.60, y2), Pos2::new(center.x - s * 0.58, y2)],
-                stroke,
-            );
-            painter.line_segment(
-                [Pos2::new(center.x - s * 0.58, y2), Pos2::new(center.x - s * 0.26, y2 - s * 0.26)],
-                stroke,
-            );
-            painter.line_segment(
-                [Pos2::new(center.x - s * 0.58, y2), Pos2::new(center.x - s * 0.26, y2 + s * 0.26)],
-                stroke,
-            );
-        }
-        VectorIcon::CompareDiff => {
-            let l_rect = Rect::from_center_size(
-                Pos2::new(center.x - s * 0.34, center.y),
-                Vec2::new(s * 0.56, s * 1.22),
-            );
-            let r_rect = Rect::from_center_size(
-                Pos2::new(center.x + s * 0.34, center.y),
-                Vec2::new(s * 0.56, s * 1.22),
-            );
-            painter.rect_stroke(l_rect, Rounding::same(2.0), stroke);
-            painter.rect_stroke(r_rect, Rounding::same(2.0), stroke);
-        }
-        VectorIcon::ChecksumHash => {
-            let d = s * 0.26;
-            let len = s * 0.58;
-            painter.line_segment([Pos2::new(center.x - d, center.y - len), Pos2::new(center.x - d, center.y + len)], stroke);
-            painter.line_segment([Pos2::new(center.x + d, center.y - len), Pos2::new(center.x + d, center.y + len)], stroke);
-            painter.line_segment([Pos2::new(center.x - len, center.y - d), Pos2::new(center.x + len, center.y - d)], stroke);
-            painter.line_segment([Pos2::new(center.x - len, center.y + d), Pos2::new(center.x + len, center.y + d)], stroke);
-        }
-        VectorIcon::ArchiveZip => {
-            let box_rect = Rect::from_center_size(center, Vec2::new(s * 1.28, s * 1.22));
-            painter.rect_stroke(box_rect, Rounding::same(2.5), stroke);
-            painter.line_segment(
-                [Pos2::new(center.x, box_rect.top()), Pos2::new(center.x, box_rect.bottom())],
-                thin_stroke,
-            );
-            for i in -1..=1 {
-                let y = center.y + (i as f32) * s * 0.28;
-                painter.line_segment(
-                    [Pos2::new(center.x - s * 0.18, y), Pos2::new(center.x + s * 0.18, y)],
-                    stroke,
-                );
-            }
-        }
-        VectorIcon::AiOrganize => {
-            draw_folder_outline(painter, Pos2::new(center.x - s * 0.10, center.y + s * 0.08), s * 0.82, stroke);
-            draw_sparkle(painter, Pos2::new(center.x + s * 0.46, center.y - s * 0.36), s * 0.34, stroke);
-        }
-        VectorIcon::AiRename => {
-            draw_sparkle(painter, Pos2::new(center.x - s * 0.30, center.y - s * 0.22), s * 0.42, stroke);
-            draw_sparkle(painter, Pos2::new(center.x + s * 0.34, center.y + s * 0.22), s * 0.28, thin_stroke);
-            painter.line_segment(
-                [Pos2::new(center.x - s * 0.55, center.y + s * 0.56), Pos2::new(center.x + s * 0.55, center.y + s * 0.56)],
-                stroke,
-            );
-        }
-        VectorIcon::AiConflict => {
-            // Balance / intersection nodes
-            let l = Pos2::new(center.x - s * 0.42, center.y + s * 0.18);
-            let r = Pos2::new(center.x + s * 0.42, center.y + s * 0.18);
-            let top = Pos2::new(center.x, center.y - s * 0.48);
-            painter.line_segment([top, l], stroke);
-            painter.line_segment([top, r], stroke);
-            painter.line_segment([l, r], thin_stroke);
-            painter.circle_filled(top, s * 0.16, color);
-            painter.circle_filled(l, s * 0.16, color);
-            painter.circle_filled(r, s * 0.16, color);
-        }
-        VectorIcon::AiModelHub => {
-            // Chip square with pins
-            let chip = Rect::from_center_size(center, Vec2::new(s * 0.92, s * 0.92));
-            painter.rect_stroke(chip, Rounding::same(2.0), stroke);
-            painter.circle_filled(center, s * 0.16, color);
-            for off in [-s * 0.24, s * 0.24] {
-                painter.line_segment([Pos2::new(center.x + off, chip.top() - s * 0.22), Pos2::new(center.x + off, chip.top())], thin_stroke);
-                painter.line_segment([Pos2::new(center.x + off, chip.bottom()), Pos2::new(center.x + off, chip.bottom() + s * 0.22)], thin_stroke);
-                painter.line_segment([Pos2::new(chip.left() - s * 0.22, center.y + off), Pos2::new(chip.left(), center.y + off)], thin_stroke);
-                painter.line_segment([Pos2::new(chip.right(), center.y + off), Pos2::new(chip.right() + s * 0.22, center.y + off)], thin_stroke);
-            }
-        }
-        VectorIcon::AiSidebar => {
-            let rect = Rect::from_center_size(center, Vec2::new(s * 1.36, s * 1.14));
-            painter.rect_stroke(rect, Rounding::same(2.5), stroke);
-            let split_x = rect.right() - s * 0.44;
-            painter.line_segment(
-                [Pos2::new(split_x, rect.top()), Pos2::new(split_x, rect.bottom())],
-                stroke,
-            );
-            draw_sparkle(painter, Pos2::new( center.x - s * 0.22, center.y), s * 0.28, thin_stroke);
-        }
-        VectorIcon::Terminal => {
-            let rect = Rect::from_center_size(center, Vec2::new(s * 1.38, s * 1.14));
-            painter.rect_stroke(rect, Rounding::same(2.5), stroke);
-            // `>_` prompt inside
-            let p1 = Pos2::new(center.x - s * 0.38, center.y - s * 0.22);
-            let p2 = Pos2::new(center.x - s * 0.10, center.y);
-            let p3 = Pos2::new(center.x - s * 0.38, center.y + s * 0.22);
-            painter.line_segment([p1, p2], stroke);
-            painter.line_segment([p2, p3], stroke);
-            painter.line_segment(
-                [Pos2::new(center.x + s * 0.02, center.y + s * 0.22), Pos2::new(center.x + s * 0.36, center.y + s * 0.22)],
-                stroke,
-            );
-        }
-        VectorIcon::NewWindow => {
-            let rect = Rect::from_center_size(Pos2::new(center.x - s * 0.08, center.y + s * 0.06), Vec2::new(s * 1.18, s * 1.0));
-            painter.rect_stroke(rect, Rounding::same(2.0), stroke);
-            painter.line_segment(
-                [Pos2::new(rect.left(), rect.top() + s * 0.26), Pos2::new(rect.right(), rect.top() + s * 0.26)],
-                thin_stroke,
-            );
-            let pc = Pos2::new(center.x + s * 0.48, center.y - s * 0.40);
-            let pr = s * 0.24;
-            painter.line_segment([Pos2::new(pc.x - pr, pc.y), Pos2::new(pc.x + pr, pc.y)], stroke);
-            painter.line_segment([Pos2::new(pc.x, pc.y - pr), Pos2::new(pc.x, pc.y + pr)], stroke);
-        }
-        VectorIcon::SinglePane => {
-            let rect = Rect::from_center_size(center, Vec2::new(s * 1.34, s * 1.10));
-            painter.rect_stroke(rect, Rounding::same(2.5), stroke);
-        }
-        VectorIcon::DualPane => {
-            let rect = Rect::from_center_size(center, Vec2::new(s * 1.38, s * 1.12));
-            painter.rect_stroke(rect, Rounding::same(2.5), stroke);
-            painter.line_segment(
-                [Pos2::new(center.x, rect.top()), Pos2::new(center.x, rect.bottom())],
-                stroke,
-            );
-        }
-        VectorIcon::LabelsToggle => {
-            // Tag / Text-T symbol
-            let top_y = center.y - s * 0.46;
-            let bot_y = center.y + s * 0.52;
-            painter.line_segment(
-                [Pos2::new(center.x - s * 0.48, top_y), Pos2::new(center.x + s * 0.48, top_y)],
-                stroke,
-            );
-            painter.line_segment(
-                [Pos2::new(center.x, top_y), Pos2::new(center.x, bot_y)],
-                stroke,
-            );
-        }
-        VectorIcon::CustomizeSliders => {
-            for (idx, knob_x) in [-0.26_f32, 0.28_f32, -0.12_f32].iter().enumerate() {
-                let y = center.y + (idx as f32 - 1.0) * s * 0.44;
-                painter.line_segment(
-                    [Pos2::new(center.x - s * 0.62, y), Pos2::new(center.x + s * 0.62, y)],
-                    thin_stroke,
-                );
-                painter.circle_filled(Pos2::new(center.x + knob_x * s, y), s * 0.16, color);
-            }
-        }
-        VectorIcon::ThemePalette => {
-            painter.circle_stroke(center, s * 0.60, stroke);
-            painter.circle_filled(Pos2::new(center.x - s * 0.22, center.y - s * 0.18), s * 0.11, color);
-            painter.circle_filled(Pos2::new(center.x + s * 0.22, center.y - s * 0.18), s * 0.11, color);
-            painter.circle_filled(Pos2::new(center.x, center.y + s * 0.24), s * 0.13, color);
-        }
-        VectorIcon::BookmarkStar => {
-            let outer = s * 0.62;
-            let inner = s * 0.28;
-            let mut pts = Vec::with_capacity(11);
-            for i in 0..=10 {
-                let r = if i % 2 == 0 { outer } else { inner };
-                let a = -0.25 * TAU + (i as f32) * (TAU / 10.0);
-                pts.push(Pos2::new(center.x + r * a.cos(), center.y + r * a.sin()));
-            }
-            for w in pts.windows(2) {
-                painter.line_segment([w[0], w[1]], thin_stroke);
-            }
-        }
-        VectorIcon::DriveDisk => {
-            let rect = Rect::from_center_size(center, Vec2::new(s * 1.36, s * 0.86));
-            painter.rect_stroke(rect, Rounding::same(2.5), stroke);
-            painter.circle_filled(Pos2::new(rect.right() - s * 0.28, center.y), s * 0.11, color);
-            painter.line_segment(
-                [Pos2::new(rect.left() + s * 0.22, center.y), Pos2::new(rect.left() + s * 0.68, center.y)],
-                thin_stroke,
-            );
-        }
-        VectorIcon::PinLock => {
-            let body = Rect::from_min_max(
-                Pos2::new(center.x - s * 0.44, center.y - s * 0.05),
-                Pos2::new(center.x + s * 0.44, center.y + s * 0.58),
-            );
-            painter.rect_stroke(body, Rounding::same(2.0), stroke);
-            let shackle = Rect::from_min_max(
-                Pos2::new(center.x - s * 0.26, center.y - s * 0.52),
-                Pos2::new(center.x + s * 0.26, center.y - s * 0.05),
-            );
-            painter.rect_stroke(shackle, Rounding::same(3.0), thin_stroke);
-        }
-        VectorIcon::PinUnlock => {
-            let body = Rect::from_min_max(
-                Pos2::new(center.x - s * 0.44, center.y - s * 0.05),
-                Pos2::new(center.x + s * 0.44, center.y + s * 0.58),
-            );
-            painter.rect_stroke(body, Rounding::same(2.0), stroke);
-            painter.line_segment(
-                [Pos2::new(center.x - s * 0.26, center.y - s * 0.05), Pos2::new(center.x - s * 0.26, center.y - s * 0.48)],
-                thin_stroke,
-            );
-            painter.line_segment(
-                [Pos2::new(center.x - s * 0.26, center.y - s * 0.48), Pos2::new(center.x + s * 0.22, center.y - s * 0.48)],
-                thin_stroke,
-            );
-        }
-        VectorIcon::CloseX => {
-            let d = s * 0.42;
-            painter.line_segment([Pos2::new(center.x - d, center.y - d), Pos2::new(center.x + d, center.y + d)], stroke);
-            painter.line_segment([Pos2::new(center.x + d, center.y - d), Pos2::new(center.x - d, center.y + d)], stroke);
-        }
-        VectorIcon::Plus => {
-            let d = s * 0.52;
-            painter.line_segment([Pos2::new(center.x - d, center.y), Pos2::new(center.x + d, center.y)], stroke);
-            painter.line_segment([Pos2::new(center.x, center.y - d), Pos2::new(center.x, center.y + d)], stroke);
-        }
-        VectorIcon::CustomBolt => {
-            let p1 = Pos2::new(center.x + s * 0.10, center.y - s * 0.62);
-            let p2 = Pos2::new(center.x - s * 0.36, center.y + s * 0.04);
-            let p3 = Pos2::new(center.x + s * 0.06, center.y + s * 0.04);
-            let p4 = Pos2::new(center.x - s * 0.12, center.y + s * 0.62);
-            let p5 = Pos2::new(center.x + s * 0.36, center.y - s * 0.04);
-            painter.line_segment([p1, p2], stroke);
-            painter.line_segment([p2, p3], stroke);
-            painter.line_segment([p3, p4], stroke);
-            painter.line_segment([p4, p5], stroke);
-        }
+/// Allocates a `size` square in the layout and paints `icon` in it.
+pub fn icon(ui: &mut egui::Ui, icon: VectorIcon, size: f32, color: Color32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        paint_vector_icon(ui.painter(), rect.center(), size, icon, color);
     }
-}
-
-fn draw_folder_outline(painter: &egui::Painter, center: Pos2, s: f32, stroke: Stroke) {
-    let left = center.x - s * 0.72;
-    let right = center.x + s * 0.72;
-    let top_tab = center.y - s * 0.56;
-    let top_body = center.y - s * 0.32;
-    let bottom = center.y + s * 0.56;
-    let tab_mid = center.x - s * 0.10;
-
-    painter.line_segment([Pos2::new(left, top_tab), Pos2::new(tab_mid, top_tab)], stroke);
-    painter.line_segment([Pos2::new(tab_mid, top_tab), Pos2::new(tab_mid + s * 0.18, top_body)], stroke);
-    painter.line_segment([Pos2::new(tab_mid + s * 0.18, top_body), Pos2::new(right, top_body)], stroke);
-    painter.line_segment([Pos2::new(left, top_tab), Pos2::new(left, bottom)], stroke);
-    painter.line_segment([Pos2::new(right, top_body), Pos2::new(right, bottom)], stroke);
-    painter.line_segment([Pos2::new(left, bottom), Pos2::new(right, bottom)], stroke);
-}
-
-fn draw_sparkle(painter: &egui::Painter, center: Pos2, r: f32, stroke: Stroke) {
-    painter.line_segment([Pos2::new(center.x - r, center.y), Pos2::new(center.x + r, center.y)], stroke);
-    painter.line_segment([Pos2::new(center.x, center.y - r), Pos2::new(center.x, center.y + r)], stroke);
-    let d = r * 0.55;
-    painter.line_segment([Pos2::new(center.x - d, center.y - d), Pos2::new(center.x + d, center.y + d)], stroke);
-    painter.line_segment([Pos2::new(center.x + d, center.y - d), Pos2::new(center.x - d, center.y + d)], stroke);
+    response
 }
 
 /// Renders a modern File Explorer button:
@@ -557,4 +366,20 @@ pub fn explorer_action_button(
             ui.small(description);
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_icon_has_a_shipped_lucide_file() {
+        let mut names = std::collections::HashSet::new();
+        for icon in VectorIcon::ALL {
+            assert!(lucide::lines(icon.lucide_name()).is_some(), "{icon:?}");
+            assert!(names.insert(icon.lucide_name()), "{icon:?} shares a file");
+        }
+        // Every shipped file is used, so the assets hold nothing dead.
+        assert_eq!(names.len(), lucide::ICONS.len());
+    }
 }

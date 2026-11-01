@@ -14,6 +14,7 @@ pub mod icon;
 pub mod image_editor;
 pub mod instance;
 pub mod llm;
+pub mod lucide;
 pub mod model_download;
 pub mod open_documents;
 pub mod preview;
