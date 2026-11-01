@@ -47,7 +47,9 @@ pub type Embed<'a> = dyn FnMut(&[String]) -> Result<Vec<Vec<f32>>, String> + 'a;
 
 /// Where the index of `root` lives inside `search_root` (`<data folder>/search`).
 pub fn folder_dir(search_root: &Path, root: &Path) -> PathBuf {
-    let digest = Sha256::digest(root.to_string_lossy().as_bytes());
+    // The path's own bytes: two names that differ only in bytes that are not UTF-8
+    // must not share an index.
+    let digest = Sha256::digest(root.as_os_str().as_encoded_bytes());
     search_root.join(&hex::encode(digest)[..24])
 }
 
@@ -250,13 +252,15 @@ impl FolderIndex {
         self.state.files.values().map(|f| f.text_bytes).sum()
     }
 
-    /// The path inside the folder, with `/`, when `path` is in it.
+    /// The path inside the folder, with `/`, when `path` is in it. None for a name
+    /// that is not valid Unicode: it could not be found again from its text, so such
+    /// files (and folders) are left out of search.
     pub fn rel(&self, path: &Path) -> Option<String> {
         let rel = path.strip_prefix(&self.root).ok()?;
-        let parts: Vec<String> = rel
+        let parts: Vec<&str> = rel
             .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect();
+            .map(|c| c.as_os_str().to_str())
+            .collect::<Option<_>>()?;
         (!parts.is_empty()).then(|| parts.join("/"))
     }
 
@@ -1219,6 +1223,31 @@ mod tests {
         ix.set_model(Some(&m)).unwrap();
         assert_eq!(ix.embed_file("link/deep/secret.txt", &m, &mut fake), Ok(0));
         assert_eq!(ix.vector_count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn names_that_are_not_unicode_are_left_out_and_not_read_again() {
+        use std::os::unix::ffi::OsStrExt;
+        let t = setup(&[("a.txt", "x")]);
+        let odd = |b: &[u8]| t.root.join(std::ffi::OsStr::from_bytes(b));
+        fs::write(odd(b"\xff.txt"), "y").unwrap();
+        fs::create_dir(odd(b"d\xfe")).unwrap();
+        fs::write(odd(b"d\xfe/in.txt"), "z").unwrap();
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        assert_eq!(ix.rel(&odd(b"\xff.txt")), None);
+        assert_eq!(index_all(&mut ix).changed, ["a.txt"]);
+        assert_eq!(ix.scan(), Changes::default());
+        assert_ne!(
+            folder_dir(
+                Path::new("/s"),
+                &PathBuf::from(std::ffi::OsStr::from_bytes(b"/x/\xff"))
+            ),
+            folder_dir(
+                Path::new("/s"),
+                &PathBuf::from(std::ffi::OsStr::from_bytes(b"/x/\xfe"))
+            )
+        );
     }
 
     #[test]
