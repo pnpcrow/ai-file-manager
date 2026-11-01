@@ -10,3 +10,4 @@ pub mod fuse;
 pub mod models;
 pub mod kodic;
 pub mod index;
+pub mod intent;
