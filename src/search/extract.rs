@@ -364,7 +364,7 @@ impl PdfParser<'_> {
                 }
                 if self.space().is_ok() && self.peek() == Some(b'R') {
                     let after = self.b.get(self.i + 1).copied();
-                    if after.map_or(true, |c| pdf_white(c) || pdf_delimiter(c)) {
+                    if after.is_none_or(|c| pdf_white(c) || pdf_delimiter(c)) {
                         self.step()?;
                         return Ok(PdfValue::Other);
                     }
