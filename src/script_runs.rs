@@ -1204,7 +1204,7 @@ mod tests {
         };
         let u = undo_in(&run_dir, &mut log, true);
         assert_eq!((u.restored, u.complete), (0, false), "{u:?}");
-        assert_eq!(read(outside), "x");
+        assert_eq!(fs::read_to_string(outside).unwrap(), "x");
     }
 
     #[cfg(unix)]
