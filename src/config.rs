@@ -2319,7 +2319,8 @@ impl AppConfig {
             cfg.in_place_backup_left = in_place_backup_left(path, &dir);
         }
         let key_moved = cfg.attach_api_keys();
-        if (migrated || key_moved) && cfg.save_blocked_for.is_none() {
+        let adopted = cfg.finish_parked_key_adoption();
+        if (migrated || key_moved || adopted) && cfg.save_blocked_for.is_none() {
             let _ = cfg.save_to(path);
         }
         cfg
@@ -2374,6 +2375,7 @@ impl AppConfig {
                 );
             }
         }
+        self.resume_parked_key_adoption();
 
         for c in &self.ai.connections {
             if !c.stale_key_in_store {
@@ -2383,6 +2385,19 @@ impl AppConfig {
         let (added, removed) = Self::list_changes(&before, &pending);
         self.update_pending_deletes(&added, &removed);
         rewrite
+    }
+
+    /// An adoption the last run did not finish ([`AiConfig::parked_key_adopted_by`]):
+    /// if the adopting connection has no key now, it gets the parked key again, so the
+    /// next save stores it. Then [`Self::finish_parked_key_adoption`] decides.
+    fn resume_parked_key_adoption(&mut self) {
+        let Some(id) = self.ai.parked_key_adopted_by.clone() else {
+            return;
+        };
+        let parked = self.ai.key(LEGACY_CONNECTION_ID);
+        if self.ai.connection(&id).is_some() && self.ai.key(&id).is_empty() && !parked.is_empty() {
+            *self.ai.key_mut(&id) = parked;
+        }
     }
 
     /// [`Self::attach_api_keys`] for one connection.

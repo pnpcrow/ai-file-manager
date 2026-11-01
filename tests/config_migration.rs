@@ -624,6 +624,43 @@ fn adopted_parked_key_is_deleted_only_after_key_and_config_are_saved() {
 }
 
 #[test]
+fn an_unfinished_adoption_is_finished_after_a_restart() {
+    // The key store failed on the save, so only config.json was written. The next run
+    // gives the parked key to the connection again and stores it on the next save.
+    let store = Arc::new(MemoryKeyStore::new());
+    let (_dir, path, mut cfg, id) = adopted(&store);
+    store.set_failing(true);
+    cfg.save_with_key_store(&path).unwrap();
+    store.set_failing(false);
+    let mut next = load(&path, &store);
+    assert_eq!(next.ai.key(&id).expose(), KEY, "adopted key not given back");
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID).as_deref(), Some(KEY));
+    next.save_with_key_store(&path).unwrap();
+    assert_eq!(store.peek(&id).as_deref(), Some(KEY));
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID), None);
+
+    // The app stopped after the save but before the parked entry was deleted: the
+    // next start deletes it and rewrites config.json.
+    let store = Arc::new(MemoryKeyStore::new());
+    let (_dir, path, mut cfg, id) = adopted(&store);
+    store.set(&id, &KEY.into()).unwrap();
+    cfg.ai
+        .connections
+        .iter_mut()
+        .for_each(|c| c.has_api_key = true);
+    cfg.save_to(&path).unwrap();
+    assert!(fs::read_to_string(&path)
+        .unwrap()
+        .contains("parked_key_adopted_by"));
+    let next = load(&path, &store);
+    assert_eq!(next.ai.key(&id).expose(), KEY);
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID), None);
+    assert!(!next.ai.legacy_key_parked);
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("legacy_key_parked") && !text.contains("parked_key_adopted_by"));
+}
+
+#[test]
 fn a_different_key_typed_after_adopting_keeps_the_parked_key() {
     let store = Arc::new(MemoryKeyStore::new());
     let (_dir, path, mut cfg, id) = adopted(&store);
