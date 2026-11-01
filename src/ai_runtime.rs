@@ -1638,37 +1638,35 @@ impl ModelInstallerHub {
         } else {
             "Files and the runtime that another feature uses are kept."
         });
+        // Close comes first (also the first Tab stop); turning off and deleting answer
+        // only a pointer click, so no key press can remove model files.
         let mut choice = None;
         ui.horizontal(|ui| {
-            let idle = !self.busy();
-            if ui
-                .add_enabled(
-                    idle,
-                    egui::Button::new(if is_ko {
-                        "끄고 파일도 지우기"
-                    } else {
-                        "Turn off and delete files"
-                    }),
-                )
-                .clicked()
-            {
-                choice = Some(true);
-            }
-            if ui
-                .add_enabled(
-                    idle,
-                    egui::Button::new(if is_ko {
-                        "끄기만 하기"
-                    } else {
-                        "Only turn off"
-                    }),
-                )
-                .clicked()
-            {
-                choice = Some(false);
-            }
             if ui.button(if is_ko { "닫기" } else { "Close" }).clicked() {
                 self.dialog = None;
+            }
+            let idle = !self.busy();
+            let only_off = ui.add_enabled(
+                idle,
+                egui::Button::new(if is_ko {
+                    "끄기만 하기"
+                } else {
+                    "Only turn off"
+                }),
+            );
+            if ui_kit::pointer_clicked(&only_off) {
+                choice = Some(false);
+            }
+            let delete = ui.add_enabled(
+                idle,
+                egui::Button::new(if is_ko {
+                    "끄고 파일도 지우기"
+                } else {
+                    "Turn off and delete files"
+                }),
+            );
+            if ui_kit::pointer_clicked(&delete) {
+                choice = Some(true);
             }
         });
         if let Some(delete) = choice {
@@ -1976,6 +1974,57 @@ mod tests {
             (LocalModel::Unavailable, false),
         ] {
             assert_eq!(line(model.clone()).is_ready(), ready, "{:?}", model);
+        }
+    }
+
+    fn keys_frame(hub: &mut ModelInstallerHub, ctx: &egui::Context, keys: &[egui::Key]) {
+        let events = keys
+            .iter()
+            .map(|&key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .collect();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            predicted_dt: 1.0,
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| hub.render_dialogs(ctx, true));
+    }
+
+    /// No key sequence turns a feature off or deletes its model files: Close is the
+    /// first Tab stop and the other two buttons answer only a pointer click.
+    #[test]
+    fn tab_then_enter_or_space_does_not_remove_model_files() {
+        use egui::Key::{Enter, Space, Tab};
+        let sequences: [&[&[egui::Key]]; 5] = [
+            &[&[Tab], &[Enter]],
+            &[&[Tab], &[Space]],
+            &[&[Tab, Enter]],
+            &[&[Tab, Space]],
+            &[&[Tab], &[Tab], &[Enter], &[Tab], &[Tab], &[Tab], &[Space]],
+        ];
+        for frames in sequences {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut hub = ModelInstallerHub::new(Some(Layout::new(tmp.path().join("data"))));
+            hub.dialog = Some(HubDialog::Remove {
+                feature: Feature::Classify,
+                freed: 1,
+            });
+            let ctx = egui::Context::default();
+            keys_frame(&mut hub, &ctx, &[]);
+            for keys in frames {
+                keys_frame(&mut hub, &ctx, keys);
+            }
+            assert!(hub.change.is_none(), "{frames:?}");
         }
     }
 

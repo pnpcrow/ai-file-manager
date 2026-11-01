@@ -3555,8 +3555,11 @@ enum DialogChoice {
     Cancel,
 }
 
-/// The right-aligned button row of a file dialog: Cancel and the main action, which
-/// is red when `danger` (deleting).
+/// The right-aligned button row of a file dialog: the main action, which is red when
+/// `danger` (deleting), and Cancel at the right end.
+///
+/// Cancel is made first, so it is also the first Tab stop. A danger button answers
+/// only a pointer click: Tab, Enter or Space can never confirm a delete.
 fn dialog_buttons(
     ui: &mut egui::Ui,
     confirm: &str,
@@ -3566,19 +3569,6 @@ fn dialog_buttons(
     let p = crate::ui_kit::Palette::of(ui);
     let mut choice = None;
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let main = if danger {
-            ui.add(
-                egui::Button::new(egui::RichText::new(confirm).color(egui::Color32::WHITE))
-                    .fill(p.danger)
-                    .rounding(7.0)
-                    .min_size(egui::vec2(0.0, 26.0)),
-            )
-        } else {
-            crate::ui_kit::primary_button(ui, true, confirm)
-        };
-        if main.clicked() {
-            choice = Some(DialogChoice::Confirm);
-        }
         if ui
             .add(
                 egui::Button::new(cancel)
@@ -3588,6 +3578,20 @@ fn dialog_buttons(
             .clicked()
         {
             choice = Some(DialogChoice::Cancel);
+        }
+        let confirmed = if danger {
+            let main = ui.add(
+                egui::Button::new(egui::RichText::new(confirm).color(egui::Color32::WHITE))
+                    .fill(p.danger)
+                    .rounding(7.0)
+                    .min_size(egui::vec2(0.0, 26.0)),
+            );
+            crate::ui_kit::pointer_clicked(&main)
+        } else {
+            crate::ui_kit::primary_button(ui, true, confirm).clicked()
+        };
+        if confirmed {
+            choice = Some(DialogChoice::Confirm);
         }
     });
     choice
@@ -4536,6 +4540,34 @@ mod modal_focus_tests {
         run(&mut app, &ctx, &[egui::Key::Escape]);
         assert!(matches!(app.modal, super::ModalDialog::None));
         assert!(file.exists());
+    }
+
+    /// No key sequence confirms a delete: Tab reaches Cancel first, and the red
+    /// button answers only a pointer click. Tried as separate frames and in one frame.
+    #[test]
+    fn tab_then_enter_or_space_does_not_delete() {
+        use egui::Key::{Enter, Space, Tab};
+        let sequences: [&[&[egui::Key]]; 5] = [
+            &[&[Tab], &[Enter]],
+            &[&[Tab], &[Space]],
+            &[&[Tab, Enter]],
+            &[&[Tab, Space]],
+            &[&[Tab], &[Tab], &[Enter], &[Tab], &[Tab], &[Space]],
+        ];
+        for frames in sequences {
+            let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+            app.ai_settings.open = false;
+            let file = tmp.path().join("files").join("a.txt");
+            app.modal = super::ModalDialog::ConfirmDelete {
+                targets: vec![file.clone()],
+            };
+            let ctx = egui::Context::default();
+            run(&mut app, &ctx, &[]);
+            for keys in frames {
+                run(&mut app, &ctx, keys);
+            }
+            assert!(file.exists(), "{frames:?}");
+        }
     }
 
     /// The open-source notices window stays until Escape and keeps the screen inert.

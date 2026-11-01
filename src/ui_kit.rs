@@ -259,6 +259,12 @@ pub enum Tone {
     Danger,
 }
 
+/// True when `r` was clicked with the pointer, not activated from the keyboard (a
+/// focused button also "clicks" on Enter or Space). For buttons that destroy data.
+pub fn pointer_clicked(r: &egui::Response) -> bool {
+    r.clicked_by(egui::PointerButton::Primary) && !r.fake_primary_click
+}
+
 /// A rounded box with a border, the "card" of the mockups.
 pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let p = Palette::of(ui);
