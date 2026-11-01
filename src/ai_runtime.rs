@@ -53,6 +53,92 @@ pub struct BuiltInConflictTemplate {
     pub policy: &'static str, // "smart_lossless", "strict_dedup", "newer_wins", "keep_all_safe"
 }
 
+/// The Japanese, Chinese, Spanish and German text of a built-in template's
+/// name or description, looked up by its English text.
+fn template_other_languages(en: &str) -> Option<[&'static str; 4]> {
+    Some(match en {
+        "Cleans up messy Downloads directories into Installers, Archives, PDFs, Media, and Temp files." => ["散らかったダウンロードフォルダーをインストーラー、圧縮ファイル、PDF/文書、画像、一時ファイルにすっきり分けます。", "将杂乱的下载文件夹整理为安装程序、压缩包、PDF/文档、图像和临时文件。", "Ordena la carpeta de Descargas en instaladores, archivos comprimidos, PDF, multimedia y temporales.", "Räumt den Download-Ordner in Installer, Archive, PDFs, Medien und Temporäres auf."],
+        "Converts to lowercase snake_case with clean underscore separators." => ["英字をすべて小文字にし、空白とハイフンをアンダースコア (_) にそろえます。", "将英文全部转为小写，并将空格和连字符统一为下划线 (_)。", "Convierte a minúsculas snake_case con guiones bajos.", "Wandelt in kleingeschriebenes snake_case mit Unterstrichen um."],
+        "Organizes invoices, contracts, proposals, meeting notes, and spreadsheets into business folders." => ["請求書・領収書、契約書・法務、企画書・報告書、議事録・メモ、データシートを業務用のフォルダーに分類します。", "将发票/收据、合同/法务、方案/报告、会议记录/笔记和数据表自动分类到业务文件夹。", "Ordena facturas, contratos, propuestas, actas y hojas de cálculo en carpetas de trabajo.", "Ordnet Rechnungen, Verträge, Angebote, Protokolle und Tabellen in Geschäftsordner."],
+        "Organizes source code, configuration manifests, markdown docs, and test datasets." => ["ソースコード、設定ファイル (JSON/TOML/YAML)、Markdown 文書、テスト/データセットを役割別に分類します。", "按用途分类源代码、配置文件 (JSON/TOML/YAML)、Markdown 文档和测试/数据集。", "Ordena código fuente, archivos de configuración, documentos Markdown y datos de prueba.", "Ordnet Quellcode, Konfigurationsdateien, Markdown-Dokumente und Testdaten."],
+        "Overwrites destination only when source has a newer modification timestamp." => ["元のファイルの更新日時が新しいときだけ上書きします。", "仅当源文件的修改时间较新时才覆盖目标。", "Sobrescribe el destino solo si el origen es más reciente.", "Überschreibt das Ziel nur, wenn die Quelle neuer ist."],
+        "Picks subfolders by filename keyword and file type rules." => ["ファイル名のキーワードと種類 (画像/文書/財務/コード/圧縮/インストーラー) のルールでサブフォルダーを決めます。", "按文件名关键词和类型 (图像/文档/财务/代码/压缩包/安装程序) 规则确定子文件夹。", "Elige subcarpetas según palabras del nombre y reglas de tipo de archivo.", "Wählt Unterordner nach Stichwörtern im Namen und Regeln zur Dateiart."],
+        "Prefixes a tag picked by filename keyword and file type rules ([Finance], [Contract], [Report], [Screenshot], [Photo], [Code]). Tagging with the local d1 model is planned." => ["ファイル名のキーワードと種類のルールで選んだ [Finance]、[Contract]、[Report]、[Screenshot]、[Photo]、[Code] などのタグを先頭に付けます。(ローカルモデル d1 でのタグ選びは予定)", "按文件名关键词和类型规则选出 [Finance]、[Contract]、[Report]、[Screenshot]、[Photo]、[Code] 等标签并加在开头。(使用本地模型 d1 选择标签计划中)", "Antepone una etiqueta elegida por palabras del nombre y reglas de tipo ([Finance], [Contract], [Report], [Screenshot], [Photo], [Code]). El etiquetado con el modelo local d1 está previsto.", "Stellt einen Tag nach Namensstichwörtern und Dateiart voran ([Finance], [Contract], [Report], [Screenshot], [Photo], [Code]). Tags mit dem lokalen Modell d1 sind geplant."],
+        "Prepends modification date (YYYY-MM-DD) and cleans filename tokens." => ["更新日 (YYYY-MM-DD) を先頭に付け、不要な語を除いて時系列に並ぶようにします。", "在开头加上修改日期 (YYYY-MM-DD) 并去除多余标记，保证按时间排序。", "Antepone la fecha de modificación (AAAA-MM-DD) y limpia el nombre.", "Stellt das Änderungsdatum (JJJJ-MM-TT) voran und bereinigt den Namen."],
+        "Prepends the modification date and a keyword-rule tag for date-ordered archives." => ["更新日とキーワードルールのタグを付け、日付順に保管しやすい名前にします。", "同时加上修改日期和关键词规则标签，生成便于按日期归档的文件名。", "Antepone la fecha de modificación y una etiqueta por palabras clave para archivar por fecha.", "Stellt Änderungsdatum und Stichwort-Tag voran, für nach Datum geordnete Archive."],
+        "Renames batch into clean sequential numbers (001, 002...)." => ["ファイルの種類と 3 桁の連番 (001, 002...) を付けてまとめて整理します。", "为文件加上类型和三位序号 (001, 002...) 批量整理。", "Renombra el lote con números secuenciales (001, 002...).", "Benennt den Stapel fortlaufend nummeriert um (001, 002...)."],
+        "Separates camera rolls, screen captures, design mockups, video clips, and audio tracks." => ["カメラの写真、画面キャプチャ、デザイン案・ロゴ、編集動画、音声トラックをクリエイター向けのフォルダー構成に分けます。", "将相机照片、屏幕截图、设计稿/标志、剪辑视频和音轨分类到创作者文件夹结构。", "Separa fotos de cámara, capturas de pantalla, maquetas, vídeos y pistas de audio.", "Trennt Kamerafotos, Bildschirmfotos, Entwürfe, Videos und Audiospuren."],
+        "Skips all identical or high-similarity (>=85%) files to prevent duplicates." => ["同一または類似度の高い (85% 以上) ファイルはすべてスキップして重複を防ぎます。", "跳过所有相同或高相似度 (>=85%) 的文件，防止重复。", "Omite todos los archivos idénticos o muy similares (>=85 %) para evitar duplicados.", "Überspringt alle gleichen oder sehr ähnlichen (>=85 %) Dateien, um Duplikate zu vermeiden."],
+        "Skips exact SHA-256 matches, overwrites if high similarity & newer, keeps both if distinct." => ["SHA-256 が同じファイルは [スキップ]、類似度 80% 以上で新しいものは [上書き]、異なるファイルは [両方残す] に自動で決めます。", "SHA-256 相同的文件 [跳过]，相似度 80% 以上且较新的 [覆盖]，不同的文件 [两者都保留]。", "Omite coincidencias SHA-256 exactas, sobrescribe si es muy similar y más nuevo, y conserva ambos si son distintos.", "Überspringt exakte SHA-256-Treffer, überschreibt bei hoher Ähnlichkeit und neuerem Stand, behält sonst beide."],
+        "Skips only 100% SHA-256 matches and renames all other colliding files so zero data is overwritten." => ["SHA-256 が完全に一致するものだけをスキップし、他の衝突ファイルはすべて名前を変えて、何も上書きしません。", "仅跳过 SHA-256 完全一致的文件，其余冲突文件全部重命名，不覆盖任何数据。", "Omite solo coincidencias SHA-256 exactas y renombra el resto para no sobrescribir nada.", "Überspringt nur exakte SHA-256-Treffer und benennt alle anderen um, sodass nichts überschrieben wird."],
+        "Strips 'Copy of', '(1)', '[Final]' noise tokens and normalizes spacing." => ["'Copy of'、'(1)'、'[最終]' などの不要な重複表記を除き、空白を整えます。", "去除 'Copy of'、'(1)'、'[最终]' 等多余的重复标记并整理空格。", "Quita marcas como 'Copy of', '(1)' o '[Final]' y normaliza los espacios.", "Entfernt Marken wie 'Copy of', '(1)' oder '[Final]' und vereinheitlicht Leerzeichen."],
+        "⚖ Hash & Similarity Rule Policy (Recommended)" => ["⚖ ハッシュ・類似度ルール (おすすめ)", "⚖ 哈希与相似度规则策略 (推荐)", "⚖ Política de hash y similitud (recomendada)", "⚖ Hash- und Ähnlichkeitsregel (empfohlen)"],
+        "✨ Clean Copy & Noise Tags (Default)" => ["✨ コピー表記・不要タグを自動で整理 (基本)", "✨ 自动清理副本与杂乱标记 (默认)", "✨ Quitar marcas de copia y ruido (predeterminado)", "✨ Kopie- und Störmarken entfernen (Standard)"],
+        "🏷 Keyword Tag ([Tag]_name)" => ["🏷 キーワードタグを付ける ([タグ]_name)", "🏷 添加关键词标签 ([标签]_name)", "🏷 Etiqueta por palabra clave ([Etiqueta]_nombre)", "🏷 Stichwort-Tag ([Tag]_name)"],
+        "🐍 Developer snake_case Normalization" => ["🐍 開発向けスネークケース (snake_case)", "🐍 开发规范蛇形命名 (snake_case)", "🐍 Normalización snake_case", "🐍 snake_case-Vereinheitlichung"],
+        "💻 Developer Source, Config & Docs Template" => ["💻 開発者向け ソース・設定・文書テンプレート", "💻 开发者源码、配置与文档模板", "💻 Plantilla de código, configuración y documentación", "💻 Vorlage für Quellcode, Konfiguration und Doku"],
+        "💼 Business, Finance & Contracts Template" => ["💼 業務・財務・契約書向けテンプレート", "💼 业务、财务与合同文档模板", "💼 Plantilla de negocio, finanzas y contratos", "💼 Vorlage für Geschäft, Finanzen und Verträge"],
+        "📁 Standard All-in-One Rule Organize" => ["📁 標準のルール分類 (基本)", "📁 标准一体化规则分类 (默认)", "📁 Organización estándar por reglas", "📁 Standard-Ordnung nach Regeln"],
+        "📅 Date-Prefixed Standard (YYYY-MM-DD_name)" => ["📅 日付の接頭辞で標準化 (YYYY-MM-DD_name)", "📅 日期前缀标准化 (YYYY-MM-DD_name)", "📅 Prefijo de fecha estándar (AAAA-MM-DD_nombre)", "📅 Datumspräfix-Standard (JJJJ-MM-TT_name)"],
+        "📸 Photos, Screenshots & Media Assets Template" => ["📸 写真・スクリーンショット・メディア素材テンプレート", "📸 照片、截图与媒体素材模板", "📸 Plantilla de fotos, capturas y multimedia", "📸 Vorlage für Fotos, Screenshots und Medien"],
+        "🔢 Category + Sequential Numbering (001, 002...)" => ["🔢 種類 + 連番 (item_001, 002...)", "🔢 类别 + 序号 (item_001, 002...)", "🔢 Tipo + numeración (001, 002...)", "🔢 Art + fortlaufende Nummer (001, 002...)"],
+        "🕒 Newer Timestamp Wins Sync Policy" => ["🕒 新しいほうを優先する同期", "🕒 较新时间优先同步策略", "🕒 Gana la fecha más reciente", "🕒 Neuerer Zeitstempel gewinnt"],
+        "🗂 Date + Keyword Tag (YYYY-MM-DD_[Tag]_name)" => ["🗂 日付 + キーワードタグ (YYYY-MM-DD_[タグ]_name)", "🗂 日期 + 关键词标签 (YYYY-MM-DD_[标签]_name)", "🗂 Fecha + etiqueta (AAAA-MM-DD_[Etiqueta]_nombre)", "🗂 Datum + Stichwort-Tag (JJJJ-MM-TT_[Tag]_name)"],
+        "🛡 100% Safe Preservation (Keep Both)" => ["🛡 100% 安全に保存 (両方残す)", "🛡 100% 安全保留 (两者都保留)", "🛡 Conservación 100 % segura (conservar ambos)", "🛡 100 % sicher bewahren (beide behalten)"],
+        "🧹 Downloads Folder Declutter Template" => ["🧹 ダウンロードフォルダー整理テンプレート", "🧹 下载文件夹清理模板", "🧹 Plantilla para ordenar Descargas", "🧹 Vorlage zum Aufräumen von Downloads"],
+        "🧹 Strict Deduplication Policy" => ["🧹 厳格な重複排除", "🧹 严格去重策略", "🧹 Política estricta contra duplicados", "🧹 Strenge Duplikatvermeidung"],
+        "Stats by Extension" => ["拡張子別の容量統計", "按扩展名统计容量", "Estadísticas por extensión", "Statistik nach Endung"],
+        "Backup by Date" => ["日付別にバックアップコピー", "按日期备份复制", "Copia de seguridad por fecha", "Sicherung nach Datum"],
+        "Top 10 Largest" => ["大きいファイル TOP 10", "最大文件 TOP 10", "Los 10 más grandes", "Die 10 größten"],
+        "Find SHA-256 Duplicates" => ["SHA-256 で重複を探す", "查找 SHA-256 重复文件", "Buscar duplicados SHA-256", "SHA-256-Duplikate finden"],
+        "Find Empty/Temp" => ["空フォルダー/一時ファイルを探す", "查找空文件夹/临时文件", "Buscar vacíos/temporales", "Leere/temporäre finden"],
+        "Export File Inventory CSV" => ["ファイル一覧を CSV に書き出す", "导出文件清单 CSV", "Exportar inventario CSV", "Dateiliste als CSV exportieren"],
+        "Group files in current folder by extension and print count and total size table" => ["現在のフォルダーのファイルを拡張子ごとにまとめ、件数と合計サイズ (KB) を表で出力して", "将当前文件夹的文件按扩展名分组，并以表格输出数量和总大小 (KB)", "Agrupa los archivos de la carpeta actual por extensión y muestra una tabla con el número y el tamaño total", "Gruppiere die Dateien im aktuellen Ordner nach Endung und gib Anzahl und Gesamtgröße als Tabelle aus"],
+        "Copy files into YYYY-MM-DD subfolders based on modified date" => ["現在のフォルダーのファイルを更新日 (YYYY-MM-DD) ごとのサブフォルダーに安全にコピーして", "将当前文件夹的文件按修改日期 (YYYY-MM-DD) 安全复制到子文件夹", "Copia los archivos en subcarpetas AAAA-MM-DD según la fecha de modificación", "Kopiere die Dateien nach Änderungsdatum in Unterordner JJJJ-MM-TT"],
+        "Find the top 10 largest files in current directory and subdirectories" => ["現在のフォルダーとサブフォルダーで最も大きいファイル 10 個の名前とサイズを探して", "在当前文件夹及子文件夹中找出最大的 10 个文件的名称和大小", "Encuentra los 10 archivos más grandes de la carpeta actual y sus subcarpetas", "Finde die 10 größten Dateien im aktuellen Ordner und seinen Unterordnern"],
+        "Find duplicate files with identical SHA-256 hashes in the current directory" => ["現在のフォルダーで SHA-256 ハッシュが同じ重複ファイルを探してグループごとに表示して", "在当前文件夹中查找 SHA-256 哈希相同的重复文件并按组显示", "Busca archivos duplicados con el mismo hash SHA-256 en la carpeta actual", "Finde Duplikate mit gleichem SHA-256-Hash im aktuellen Ordner"],
+        "List empty folders and .tmp / .bak / .log temporary files in current directory" => ["現在のフォルダーの空のサブフォルダーと .tmp / .bak / .log 一時ファイルを一覧にして", "列出当前文件夹中的空子文件夹和 .tmp / .bak / .log 临时文件", "Lista las carpetas vacías y los archivos temporales .tmp / .bak / .log de la carpeta actual", "Liste leere Ordner und temporäre Dateien .tmp / .bak / .log im aktuellen Ordner auf"],
+        "Export all filenames, extensions, sizes, and modified dates in current folder to file_inventory.csv" => ["現在のフォルダーのすべてのファイル名・拡張子・サイズ・更新日を file_inventory.csv に保存して", "将当前文件夹所有文件的名称、扩展名、大小和修改日期保存到 file_inventory.csv", "Exporta nombres, extensiones, tamaños y fechas de modificación de la carpeta actual a file_inventory.csv", "Exportiere Namen, Endungen, Größen und Änderungsdaten im aktuellen Ordner nach file_inventory.csv"],
+        _ => return None,
+    })
+}
+
+/// A built-in template's name or description in the UI language.
+pub fn template_text(i18n: &I18n, ko: &'static str, en: &'static str) -> &'static str {
+    let [ja, zh, es, de] = template_other_languages(en).unwrap_or([en; 4]);
+    i18n.pick([ko, en, ja, zh, es, de])
+}
+
+macro_rules! template_text_methods {
+    ($($t:ty),*) => {$(
+        impl $t {
+            pub fn name(&self, i18n: &I18n) -> &'static str {
+                template_text(i18n, self.name_ko, self.name_en)
+            }
+
+            pub fn desc(&self, i18n: &I18n) -> &'static str {
+                template_text(i18n, self.desc_ko, self.desc_en)
+            }
+        }
+    )*};
+}
+
+template_text_methods!(
+    BuiltInOrganizeTemplate,
+    BuiltInRenameTemplate,
+    BuiltInConflictTemplate
+);
+
+impl BuiltInAgentPromptTemplate {
+    pub fn badge(&self, i18n: &I18n) -> &'static str {
+        template_text(i18n, self.badge_ko, self.badge_en)
+    }
+
+    pub fn prompt(&self, i18n: &I18n) -> &'static str {
+        template_text(i18n, self.prompt_ko, self.prompt_en)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BuiltInAgentPromptTemplate {
     pub id: &'static str,
@@ -1216,11 +1302,17 @@ impl ModelInstallerHub {
         let stopping = job.control.stop_requested();
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.strong(if is_ko {
-                    format!("{} 설치 중", job.feature.label(true))
-                } else {
-                    format!("Installing {}", job.feature.label(false))
-                });
+                ui.strong(
+                    i18n.pick([
+                        "{} 설치 중",
+                        "Installing {}",
+                        "{} をインストール中",
+                        "正在安装 {}",
+                        "Instalando {}",
+                        "{} wird installiert",
+                    ])
+                    .replace("{}", job.feature.label(is_ko)),
+                );
                 ui.label(format!(
                     "{:.1} MB / {:.1} MB",
                     dl as f64 / 1e6,
@@ -1652,11 +1744,24 @@ impl ModelInstallerHub {
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let can = plan.blocked.is_none() && !self.busy();
-            let install = match (plan.is_update, is_ko) {
-                (true, true) => "업데이트",
-                (true, false) => "Update",
-                (false, true) => "설치",
-                (false, false) => "Install",
+            let install = if plan.is_update {
+                i18n.pick([
+                    "업데이트",
+                    "Update",
+                    "アップデート",
+                    "更新",
+                    "Actualizar",
+                    "Aktualisieren",
+                ])
+            } else {
+                i18n.pick([
+                    "설치",
+                    "Install",
+                    "インストール",
+                    "安装",
+                    "Instalar",
+                    "Installieren",
+                ])
             };
             if ui_kit::primary_button(ui, can, install).clicked() {
                 self.start_install(plan.feature, ctx);
@@ -1686,19 +1791,18 @@ impl ModelInstallerHub {
         i18n: &I18n,
     ) {
         let is_ko = i18n.is_ko();
-        ui.strong(if is_ko {
-            format!(
-                "{}을(를) 끕니다. 모델 파일도 지울까요? ({})",
-                feature.label(true),
-                installer::gb(freed)
-            )
-        } else {
-            format!(
-                "Turn off {}. Delete its model files too? ({})",
-                feature.label(false),
-                installer::gb(freed)
-            )
-        });
+        ui.strong(
+            i18n.pick([
+                "{}을(를) 끕니다. 모델 파일도 지울까요? (GB)",
+                "Turn off {}. Delete its model files too? (GB)",
+                "{} をオフにします。モデルファイルも削除しますか? (GB)",
+                "将关闭 {}。是否同时删除模型文件? (GB)",
+                "Se desactivará {}. ¿Borrar también sus archivos de modelo? (GB)",
+                "{} wird ausgeschaltet. Auch die Modelldateien löschen? (GB)",
+            ])
+            .replace("{}", feature.label(is_ko))
+            .replace("GB", &installer::gb(freed)),
+        );
         ui.small(i18n.pick([
             "다른 기능이 쓰는 파일과 런타임은 남겨 둡니다.",
             "Files and the runtime that another feature uses are kept.",
@@ -1776,15 +1880,12 @@ impl ModelInstallerHub {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(feature.label(is_ko));
-                let (color, text) = match (&status, is_ko) {
-                    (FeatureStatus::NotInstalled, true) => (crate::ui_kit::Palette::of(ui).text_3, "설치 안 됨".to_string()),
-                    (FeatureStatus::NotInstalled, false) => (crate::ui_kit::Palette::of(ui).text_3, "Not installed".to_string()),
-                    (FeatureStatus::Installed, true) => (crate::ui_kit::Palette::of(ui).success, "설치됨".to_string()),
-                    (FeatureStatus::Installed, false) => (crate::ui_kit::Palette::of(ui).success, "Installed".to_string()),
-                    (FeatureStatus::UpdateAvailable, true) => (crate::ui_kit::Palette::of(ui).warning, "업데이트 있음".to_string()),
-                    (FeatureStatus::UpdateAvailable, false) => (crate::ui_kit::Palette::of(ui).warning, "Update available".to_string()),
-                    (FeatureStatus::Damaged(f), true) => (crate::ui_kit::Palette::of(ui).danger, format!("손상됨: {}", f)),
-                    (FeatureStatus::Damaged(f), false) => (crate::ui_kit::Palette::of(ui).danger, format!("Damaged: {}", f)),
+                let p = crate::ui_kit::Palette::of(ui);
+                let (color, text) = match &status {
+                    FeatureStatus::NotInstalled => (p.text_3, i18n.pick(["설치 안 됨", "Not installed", "未インストール", "未安装", "No instalado", "Nicht installiert"]).to_string()),
+                    FeatureStatus::Installed => (p.success, i18n.pick(["설치됨", "Installed", "インストール済み", "已安装", "Instalado", "Installiert"]).to_string()),
+                    FeatureStatus::UpdateAvailable => (p.warning, i18n.pick(["업데이트 있음", "Update available", "アップデートあり", "有可用更新", "Actualización disponible", "Update verfügbar"]).to_string()),
+                    FeatureStatus::Damaged(f) => (p.danger, format!("{}: {}", i18n.pick(["손상됨", "Damaged", "破損", "已损坏", "Dañado", "Beschädigt"]), f)),
                 };
                 ui.colored_label(color, text);
             });
@@ -1795,14 +1896,11 @@ impl ModelInstallerHub {
                     {
                         self.start_install(feature, ctx);
                     }
-                    let install_label = match (&status, is_ko) {
-                        (FeatureStatus::NotInstalled, true) => Some("설치…"),
-                        (FeatureStatus::NotInstalled, false) => Some("Install…"),
-                        (FeatureStatus::UpdateAvailable, true) => Some("⬆ 업데이트…"),
-                        (FeatureStatus::UpdateAvailable, false) => Some("⬆ Update…"),
-                        (FeatureStatus::Damaged(_), true) => Some("다시 설치…"),
-                        (FeatureStatus::Damaged(_), false) => Some("Reinstall…"),
-                        (FeatureStatus::Installed, _) => None,
+                    let install_label = match &status {
+                        FeatureStatus::NotInstalled => Some(i18n.pick(["설치…", "Install…", "インストール…", "安装…", "Instalar…", "Installieren…"])),
+                        FeatureStatus::UpdateAvailable => Some(i18n.pick(["⬆ 업데이트…", "⬆ Update…", "⬆ アップデート…", "⬆ 更新…", "⬆ Actualizar…", "⬆ Aktualisieren…"])),
+                        FeatureStatus::Damaged(_) => Some(i18n.pick(["다시 설치…", "Reinstall…", "再インストール…", "重新安装…", "Reinstalar…", "Neu installieren…"])),
+                        FeatureStatus::Installed => None,
                     };
                     if let Some(l) = install_label {
                         if ui.button(l).clicked() {

@@ -903,7 +903,6 @@ impl AiCommanderApp {
         win_idx: usize,
     ) {
         let i18n = I18n::new(self.config.language);
-        let is_ko = self.config.language == Language::Korean;
         let show_hidden = self.config.layout.show_hidden_files;
         let sections_snapshot = self.config.menubar.sections.clone();
         let custom_entries_snapshot = self.config.menubar.custom_entries.clone();
@@ -931,7 +930,7 @@ impl AiCommanderApp {
                 }
                 match sec_item.section {
                     BuiltInMenuSection::File => {
-                        ui.menu_button(sec_item.section.label(is_ko), |ui| {
+                        ui.menu_button(sec_item.section.name(&i18n), |ui| {
                             ui.set_min_width(210.0);
                             if ui.button(i18n.menu_new_tab()).clicked() {
                                 let dir = self.active_dir(win_idx);
@@ -981,7 +980,7 @@ impl AiCommanderApp {
                         });
                     }
                     BuiltInMenuSection::Edit => {
-                        ui.menu_button(sec_item.section.label(is_ko), |ui| {
+                        ui.menu_button(sec_item.section.name(&i18n), |ui| {
                             ui.set_min_width(210.0);
                             if ui.button(i18n.fn_f5_copy()).clicked() {
                                 pending_builtin_action = Some(ToolbarActionKind::Copy);
@@ -1033,7 +1032,7 @@ impl AiCommanderApp {
                         });
                     }
                     BuiltInMenuSection::View => {
-                        ui.menu_button(sec_item.section.label(is_ko), |ui| {
+                        ui.menu_button(sec_item.section.name(&i18n), |ui| {
                             ui.set_min_width(240.0);
                             if ui
                                 .button(i18n.pick([
@@ -1204,7 +1203,7 @@ impl AiCommanderApp {
                         });
                     }
                     BuiltInMenuSection::Tools => {
-                        ui.menu_button(sec_item.section.label(is_ko), |ui| {
+                        ui.menu_button(sec_item.section.name(&i18n), |ui| {
                             ui.set_min_width(230.0);
                             if ui
                                 .button(i18n.pick([
@@ -1294,7 +1293,7 @@ impl AiCommanderApp {
                         });
                     }
                     BuiltInMenuSection::AiAgents => {
-                        ui.menu_button(sec_item.section.label(is_ko), |ui| {
+                        ui.menu_button(sec_item.section.name(&i18n), |ui| {
                             ui.set_min_width(250.0);
                             ui.small(i18n.pick(["규칙 기반 정리 (로컬 모델 분류는 예정)", "Rule-based tools (local model classification planned)", "ルールベースのツール (ローカルモデル分類は予定)", "基于规则的工具 (本地模型分类计划中)", "Herramientas por reglas (clasificación con modelo local prevista)", "Regelbasierte Werkzeuge (Klassifizierung mit lokalem Modell geplant)"]));
                             if ui.button(i18n.needle3_auto_organize()).clicked() {
@@ -1335,7 +1334,7 @@ impl AiCommanderApp {
                         });
                     }
                     BuiltInMenuSection::Bookmarks => {
-                        ui.menu_button(sec_item.section.label(is_ko), |ui| {
+                        ui.menu_button(sec_item.section.name(&i18n), |ui| {
                             ui.set_min_width(210.0);
                             let cur_dir = self.active_dir(win_idx);
                             let already = self.config.bookmarks.contains(&cur_dir);
@@ -1383,7 +1382,7 @@ impl AiCommanderApp {
                         });
                     }
                     BuiltInMenuSection::Terminal => {
-                        ui.menu_button(sec_item.section.label(is_ko), |ui| {
+                        ui.menu_button(sec_item.section.name(&i18n), |ui| {
                             ui.set_min_width(210.0);
                             if ui.button(i18n.tty_new_in_current_dir()).clicked() {
                                 let dir = self.active_dir(win_idx);
@@ -1415,7 +1414,7 @@ impl AiCommanderApp {
                         });
                     }
                     BuiltInMenuSection::Settings => {
-                        ui.menu_button(sec_item.section.label(is_ko), |ui| {
+                        ui.menu_button(sec_item.section.name(&i18n), |ui| {
                             ui.set_min_width(230.0);
                             if ui
                                 .button(i18n.pick([
@@ -1634,9 +1633,9 @@ impl AiCommanderApp {
                     if explorer_action_button(
                         ui,
                         icon,
-                        item.action.label(is_ko),
+                        item.action.name(&i18n),
                         item.action.shortcut(),
-                        item.action.description(is_ko),
+                        item.action.describe(&i18n),
                         show_labels,
                         borderless,
                         active,

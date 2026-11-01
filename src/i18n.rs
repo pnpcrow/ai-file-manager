@@ -15,6 +15,15 @@ impl I18n {
         self.lang == Language::Korean
     }
 
+    /// Korean or English, for callers that still pass `is_ko`.
+    pub fn ko_or_en(is_ko: bool) -> Self {
+        Self::new(if is_ko {
+            Language::Korean
+        } else {
+            Language::English
+        })
+    }
+
     pub fn app_title(&self) -> &'static str {
         match self.lang {
             Language::Korean => "AI 커맨더 파일 매니저",
@@ -2029,7 +2038,15 @@ mod u2_tests {
     /// labels: a new one has to go through `pick` too.
     #[test]
     fn the_translated_screens_have_no_korean_english_only_labels() {
-        let only_two = regex::Regex::new(r#"if is_ko \{\s*""#).unwrap();
+        // A Korean/English pair written inline, a pair picked by a `match` on
+        // `is_ko`, or a menu, strategy or template name asked for in two languages.
+        let only_two = regex::Regex::new(concat!(
+            r#"if is_ko \{\s*("|format!|tpl\.)"#,
+            r#"|match \([^)]*is_ko\)"#,
+            r#"|\b(section|action|new_menu_builtin_action|act|strat|mode|dec)\.(label|description)\(is_ko\)"#,
+            r#"|\btr\("#,
+        ))
+        .unwrap();
         let screens: &[(&str, &str, &[&str])] = &[
             (
                 "app.rs",
@@ -2054,6 +2071,7 @@ mod u2_tests {
                     "render_organize_tab",
                     "render_rename_tab",
                     "render_conflict_tab",
+                    "render_image_names_bar",
                 ],
             ),
             (
@@ -2078,6 +2096,107 @@ mod u2_tests {
                 assert!(body.contains("i18n.pick(["), "{file} {name}: no pick");
                 let left: Vec<_> = only_two.find_iter(body).map(|m| m.start()).collect();
                 assert!(left.is_empty(), "{file} {name}: {} left", left.len());
+            }
+        }
+    }
+
+    #[test]
+    fn menu_items_strategies_and_templates_are_named_in_six_languages() {
+        use crate::ai_needle3::{ConflictDecision, OrganizeStrategy, SmartRenameMode};
+        use crate::ai_runtime::{
+            builtin_agent_prompt_templates, builtin_conflict_templates, builtin_organize_templates,
+            builtin_rename_templates,
+        };
+        use crate::config::{BuiltInMenuSection, ToolbarActionKind};
+
+        let by_lang = |f: &dyn Fn(&I18n) -> Vec<&'static str>| -> Vec<Vec<&'static str>> {
+            Language::all().iter().map(|l| f(&I18n::new(*l))).collect()
+        };
+        let sections = [
+            BuiltInMenuSection::File,
+            BuiltInMenuSection::Edit,
+            BuiltInMenuSection::View,
+            BuiltInMenuSection::Tools,
+            BuiltInMenuSection::AiAgents,
+            BuiltInMenuSection::Bookmarks,
+            BuiltInMenuSection::Terminal,
+            BuiltInMenuSection::Settings,
+        ];
+        let tables = [
+            by_lang(&|i| {
+                sections
+                    .iter()
+                    .flat_map(|s| [s.name(i), s.describe(i)])
+                    .collect()
+            }),
+            by_lang(&|i| {
+                ToolbarActionKind::all()
+                    .iter()
+                    .flat_map(|k| [k.name(i), k.describe(i)])
+                    .collect()
+            }),
+            by_lang(&|i| {
+                [
+                    OrganizeStrategy::TemplateRules,
+                    OrganizeStrategy::ByFileCategory,
+                    OrganizeStrategy::ByModifiedYearMonth,
+                    OrganizeStrategy::ByProjectPrefix,
+                ]
+                .iter()
+                .map(|s| s.name(i))
+                .chain(
+                    [
+                        SmartRenameMode::AutoClean,
+                        SmartRenameMode::DateTaggedClean,
+                        SmartRenameMode::SequentialNumbered,
+                        SmartRenameMode::ImageContent,
+                    ]
+                    .iter()
+                    .map(|m| m.name(i)),
+                )
+                .chain(
+                    [
+                        ConflictDecision::Skip,
+                        ConflictDecision::OverwriteWithSource,
+                        ConflictDecision::KeepBothWithSuffix,
+                    ]
+                    .iter()
+                    .map(|d| d.name(i)),
+                )
+                .collect()
+            }),
+            by_lang(&|i| {
+                let mut v = Vec::new();
+                for t in builtin_organize_templates() {
+                    v.extend([t.name(i), t.desc(i)]);
+                }
+                for t in builtin_rename_templates() {
+                    v.extend([t.name(i), t.desc(i)]);
+                }
+                for t in builtin_conflict_templates() {
+                    v.extend([t.name(i), t.desc(i)]);
+                }
+                for t in builtin_agent_prompt_templates() {
+                    v.extend([t.badge(i), t.prompt(i)]);
+                }
+                v
+            }),
+        ];
+        // Order of Language::all(): Korean, English, then the four others.
+        for table in &tables {
+            let (ko, en) = (&table[0], &table[1]);
+            for other in &table[2..] {
+                assert_eq!(other.len(), en.len());
+                for ((o, e), k) in other.iter().zip(en).zip(ko) {
+                    assert!(!o.trim().is_empty());
+                    assert!(o != k || *e == "AI", "{e:?} shows Korean");
+                }
+            }
+            // Japanese and Chinese never fall back to the English text.
+            for lang in &table[2..4] {
+                for (o, e) in lang.iter().zip(en) {
+                    assert!(o != e || *e == "AI", "{e:?} is not translated");
+                }
             }
         }
     }

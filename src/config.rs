@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::ai_connection::{AiFeature, Capabilities, ConnectionTarget, ThinkingOff};
+use crate::i18n::I18n;
 use crate::secrets::{
     env_key, env_var_name, KeyStore, KeyStoreError, KeyStoreHandle, SecretString,
 };
@@ -156,45 +157,121 @@ pub enum BuiltInMenuSection {
 
 impl BuiltInMenuSection {
     pub fn label(&self, is_ko: bool) -> &'static str {
-        match (self, is_ko) {
-            (Self::File, true) => "파일",
-            (Self::File, false) => "File",
-            (Self::Edit, true) => "편집",
-            (Self::Edit, false) => "Edit",
-            (Self::View, true) => "보기",
-            (Self::View, false) => "View",
-            (Self::Tools, true) => "도구",
-            (Self::Tools, false) => "Tools",
-            (Self::AiAgents, true) => "AI",
-            (Self::AiAgents, false) => "AI",
-            (Self::Bookmarks, true) => "즐겨찾기",
-            (Self::Bookmarks, false) => "Bookmarks",
-            (Self::Terminal, true) => "터미널",
-            (Self::Terminal, false) => "Terminal",
-            (Self::Settings, true) => "설정",
-            (Self::Settings, false) => "Settings",
-        }
+        self.name(&I18n::ko_or_en(is_ko))
+    }
+
+    pub fn name(&self, i18n: &I18n) -> &'static str {
+        i18n.pick(match self {
+            Self::File => ["파일", "File", "ファイル", "文件", "Archivo", "Datei"],
+            Self::Edit => ["편집", "Edit", "編集", "编辑", "Editar", "Bearbeiten"],
+            Self::View => ["보기", "View", "表示", "查看", "Ver", "Ansicht"],
+            Self::Tools => [
+                "도구",
+                "Tools",
+                "ツール",
+                "工具",
+                "Herramientas",
+                "Werkzeuge",
+            ],
+            Self::AiAgents => ["AI", "AI", "AI", "AI", "IA", "KI"],
+            Self::Bookmarks => [
+                "즐겨찾기",
+                "Bookmarks",
+                "ブックマーク",
+                "收藏夹",
+                "Marcadores",
+                "Lesezeichen",
+            ],
+            Self::Terminal => [
+                "터미널",
+                "Terminal",
+                "ターミナル",
+                "终端",
+                "Terminal",
+                "Terminal",
+            ],
+            Self::Settings => [
+                "설정",
+                "Settings",
+                "設定",
+                "设置",
+                "Ajustes",
+                "Einstellungen",
+            ],
+        })
     }
 
     pub fn description(&self, is_ko: bool) -> &'static str {
-        match (self, is_ko) {
-            (Self::File, true) => "새 탭, 새 창, 새 파일/폴더 만들기, 새로고침",
-            (Self::File, false) => "New tab, new window, new file/folder, refresh",
-            (Self::Edit, true) => "복사(F5), 이동/이름변경(F6), 삭제(F8), 전체 선택, 선택 반전",
-            (Self::Edit, false) => "Copy (F5), Move/Rename (F6), Delete (F8), Select All, Invert",
-            (Self::View, true) => "미리보기(Space), 단일/듀얼 패널 전환, 버튼 라벨/테두리 옵션, 표시 줄 설정",
-            (Self::View, false) => "Quick Look (Space), Single/Dual pane, button label/border options, bars",
-            (Self::Tools, true) => "검색(Alt+F7), 폴더 동기화, 파일 비교(Diff), 체크섬(SHA-256), ZIP 압축/해제, 분할/병합",
-            (Self::Tools, false) => "Find files, Directory Sync, File Diff, SHA-256 Checksum, ZIP, Split/Combine",
-            (Self::AiAgents, true) => "규칙 기반 자동 분류·이름 정리·충돌 해결, 모델 다운로드, 대형 AI 프롬프트",
-            (Self::AiAgents, false) => "Rule-based Organize, Batch Rename, Conflict Resolver, Model Downloads, Large AI",
-            (Self::Bookmarks, true) => "자주 쓰는 폴더 및 드라이브 빠른 이동",
-            (Self::Bookmarks, false) => "Quick navigation to bookmarked folders and drives",
-            (Self::Terminal, true) => "현재 폴더 내장 터미널(TTY) 열기, 경로 동기화, 도킹 토글",
-            (Self::Terminal, false) => "Built-in TTY session in current directory, sync path, toggle dock",
-            (Self::Settings, true) => "테마/레이아웃 스튜디오, 메뉴바 사용자 지정, 다국어(Language) 변경",
-            (Self::Settings, false) => "Theme/Layout Studio, Menu Bar Customizer, Language selection",
-        }
+        self.describe(&I18n::ko_or_en(is_ko))
+    }
+
+    pub fn describe(&self, i18n: &I18n) -> &'static str {
+        i18n.pick(match self {
+            Self::File => [
+                "새 탭, 새 창, 새 파일/폴더 만들기, 새로고침",
+                "New tab, new window, new file/folder, refresh",
+                "新しいタブ、新しいウィンドウ、新しいファイル/フォルダー、更新",
+                "新标签页、新窗口、新建文件/文件夹、刷新",
+                "Nueva pestaña, nueva ventana, nuevo archivo/carpeta, actualizar",
+                "Neuer Tab, neues Fenster, neue Datei/neuer Ordner, aktualisieren",
+            ],
+            Self::Edit => [
+                "복사(F5), 이동/이름변경(F6), 삭제(F8), 전체 선택, 선택 반전",
+                "Copy (F5), Move/Rename (F6), Delete (F8), Select All, Invert",
+                "コピー (F5)、移動/名前変更 (F6)、削除 (F8)、すべて選択、選択反転",
+                "复制 (F5)、移动/重命名 (F6)、删除 (F8)、全选、反选",
+                "Copiar (F5), mover/renombrar (F6), eliminar (F8), seleccionar todo, invertir",
+                "Kopieren (F5), Verschieben/Umbenennen (F6), Löschen (F8), Alles auswählen, Umkehren",
+            ],
+            Self::View => [
+                "미리보기(Space), 단일/듀얼 패널 전환, 버튼 라벨/테두리 옵션, 표시 줄 설정",
+                "Quick Look (Space), Single/Dual pane, button label/border options, bars",
+                "クイックルック (Space)、シングル/デュアルペイン、ボタンのラベル/枠、各バー",
+                "快速查看 (Space)、单/双窗格、按钮标签/边框选项、各栏",
+                "Vista rápida (Espacio), uno/dos paneles, etiquetas y bordes de botones, barras",
+                "Schnellansicht (Leertaste), ein/zwei Bereiche, Beschriftung/Rahmen, Leisten",
+            ],
+            Self::Tools => [
+                "검색(Alt+F7), 폴더 동기화, 파일 비교(Diff), 체크섬(SHA-256), ZIP 압축/해제, 분할/병합",
+                "Find files, Directory Sync, File Diff, SHA-256 Checksum, ZIP, Split/Combine",
+                "ファイル検索、フォルダー同期、ファイル比較、SHA-256 チェックサム、ZIP、分割/結合",
+                "查找文件、文件夹同步、文件比较、SHA-256 校验和、ZIP、分割/合并",
+                "Buscar archivos, sincronizar carpetas, comparar archivos, suma SHA-256, ZIP, dividir/unir",
+                "Dateisuche, Ordnerabgleich, Dateivergleich, SHA-256-Prüfsumme, ZIP, Teilen/Zusammenfügen",
+            ],
+            Self::AiAgents => [
+                "규칙 기반 자동 분류·이름 정리·충돌 해결, 모델 다운로드, 대형 AI 프롬프트",
+                "Rule-based Organize, Batch Rename, Conflict Resolver, Model Downloads, Large AI",
+                "ルールベースの分類、一括名前変更、衝突解決、モデルのダウンロード、大規模 AI",
+                "基于规则的分类、批量重命名、冲突处理、模型下载、大型 AI",
+                "Organizar por reglas, renombrado por lotes, conflictos, descarga de modelos, IA grande",
+                "Regelbasiertes Ordnen, Stapelumbenennung, Konfliktlösung, Modell-Downloads, große KI",
+            ],
+            Self::Bookmarks => [
+                "자주 쓰는 폴더 및 드라이브 빠른 이동",
+                "Quick navigation to bookmarked folders and drives",
+                "よく使うフォルダーとドライブへすばやく移動",
+                "快速前往收藏的文件夹和驱动器",
+                "Acceso rápido a carpetas y unidades marcadas",
+                "Schnell zu gemerkten Ordnern und Laufwerken",
+            ],
+            Self::Terminal => [
+                "현재 폴더 내장 터미널(TTY) 열기, 경로 동기화, 도킹 토글",
+                "Built-in TTY session in current directory, sync path, toggle dock",
+                "現在のフォルダーで内蔵ターミナルを開く、パス同期、ドッキング切替",
+                "在当前文件夹打开内置终端、同步路径、切换停靠",
+                "Terminal integrado en la carpeta actual, sincronizar ruta, acoplar",
+                "Integriertes Terminal im aktuellen Ordner, Pfad abgleichen, Andocken umschalten",
+            ],
+            Self::Settings => [
+                "테마/레이아웃 스튜디오, 메뉴바 사용자 지정, 다국어(Language) 변경",
+                "Theme/Layout Studio, Menu Bar Customizer, Language selection",
+                "テーマ/レイアウト スタジオ、メニューバーの編集、言語の選択",
+                "主题/布局工作室、自定义菜单栏、语言选择",
+                "Estudio de tema y diseño, personalizar menús, idioma",
+                "Design-/Layout-Studio, Menüleiste anpassen, Sprache",
+            ],
+        })
     }
 }
 
@@ -253,46 +330,136 @@ impl ToolbarActionKind {
     }
 
     pub fn label(&self, is_ko: bool) -> &'static str {
-        match (self, is_ko) {
-            (Self::NewFolder, true) => "새 폴더",
-            (Self::NewFolder, false) => "New Folder",
-            (Self::NewFile, true) => "새 파일",
-            (Self::NewFile, false) => "New File",
-            (Self::Copy, true) => "복사",
-            (Self::Copy, false) => "Copy",
-            (Self::Move, true) => "이동",
-            (Self::Move, false) => "Move",
-            (Self::Delete, true) => "삭제",
-            (Self::Delete, false) => "Delete",
-            (Self::QuickPreview, true) => "미리보기",
-            (Self::QuickPreview, false) => "Preview",
-            (Self::SearchFiles, true) => "검색",
-            (Self::SearchFiles, false) => "Search",
-            (Self::PackZip, true) => "ZIP 압축",
-            (Self::PackZip, false) => "Pack ZIP",
-            (Self::DirectorySync, true) => "폴더 동기화",
-            (Self::DirectorySync, false) => "Sync Dirs",
-            (Self::FileCompare, true) => "파일 비교",
-            (Self::FileCompare, false) => "Compare",
-            (Self::Checksum, true) => "해시/체크섬",
-            (Self::Checksum, false) => "Checksum",
-            (Self::AiOrganize, true) => "자동 분류",
-            (Self::AiOrganize, false) => "Auto Organize",
-            (Self::AiRename, true) => "이름 정리",
-            (Self::AiRename, false) => "Batch Rename",
-            (Self::AiConflict, true) => "충돌 해결",
-            (Self::AiConflict, false) => "Conflicts",
-            (Self::AiModelHub, true) => "모델 다운로드",
-            (Self::AiModelHub, false) => "Model Downloads",
-            (Self::AiSidebarToggle, true) => "AI 에이전트",
-            (Self::AiSidebarToggle, false) => "AI Sidebar",
-            (Self::OpenTerminal, true) => "터미널",
-            (Self::OpenTerminal, false) => "Terminal",
-            (Self::PaneModeToggle, true) => "패널 전환",
-            (Self::PaneModeToggle, false) => "Pane Mode",
-            (Self::NewWindow, true) => "새 창",
-            (Self::NewWindow, false) => "New Window",
-        }
+        self.name(&I18n::ko_or_en(is_ko))
+    }
+
+    pub fn name(&self, i18n: &I18n) -> &'static str {
+        i18n.pick(match self {
+            Self::NewFolder => [
+                "새 폴더",
+                "New Folder",
+                "新しいフォルダー",
+                "新建文件夹",
+                "Nueva carpeta",
+                "Neuer Ordner",
+            ],
+            Self::NewFile => [
+                "새 파일",
+                "New File",
+                "新しいファイル",
+                "新建文件",
+                "Nuevo archivo",
+                "Neue Datei",
+            ],
+            Self::Copy => ["복사", "Copy", "コピー", "复制", "Copiar", "Kopieren"],
+            Self::Move => ["이동", "Move", "移動", "移动", "Mover", "Verschieben"],
+            Self::Delete => ["삭제", "Delete", "削除", "删除", "Eliminar", "Löschen"],
+            Self::QuickPreview => [
+                "미리보기",
+                "Preview",
+                "プレビュー",
+                "预览",
+                "Vista previa",
+                "Vorschau",
+            ],
+            Self::SearchFiles => ["검색", "Search", "検索", "搜索", "Buscar", "Suchen"],
+            Self::PackZip => [
+                "ZIP 압축",
+                "Pack ZIP",
+                "ZIP 圧縮",
+                "ZIP 压缩",
+                "Comprimir ZIP",
+                "ZIP packen",
+            ],
+            Self::DirectorySync => [
+                "폴더 동기화",
+                "Sync Dirs",
+                "フォルダー同期",
+                "文件夹同步",
+                "Sincronizar",
+                "Ordner abgleichen",
+            ],
+            Self::FileCompare => [
+                "파일 비교",
+                "Compare",
+                "ファイル比較",
+                "文件比较",
+                "Comparar",
+                "Vergleichen",
+            ],
+            Self::Checksum => [
+                "해시/체크섬",
+                "Checksum",
+                "チェックサム",
+                "校验和",
+                "Suma de control",
+                "Prüfsumme",
+            ],
+            Self::AiOrganize => [
+                "자동 분류",
+                "Auto Organize",
+                "自動分類",
+                "自动分类",
+                "Organizar",
+                "Automatisch ordnen",
+            ],
+            Self::AiRename => [
+                "이름 정리",
+                "Batch Rename",
+                "名前の整理",
+                "批量重命名",
+                "Renombrar por lotes",
+                "Stapelumbenennung",
+            ],
+            Self::AiConflict => [
+                "충돌 해결",
+                "Conflicts",
+                "衝突解決",
+                "冲突处理",
+                "Conflictos",
+                "Konflikte",
+            ],
+            Self::AiModelHub => [
+                "모델 다운로드",
+                "Model Downloads",
+                "モデルのダウンロード",
+                "模型下载",
+                "Descarga de modelos",
+                "Modell-Downloads",
+            ],
+            Self::AiSidebarToggle => [
+                "AI 에이전트",
+                "AI Sidebar",
+                "AI エージェント",
+                "AI 代理",
+                "Barra de IA",
+                "KI-Leiste",
+            ],
+            Self::OpenTerminal => [
+                "터미널",
+                "Terminal",
+                "ターミナル",
+                "终端",
+                "Terminal",
+                "Terminal",
+            ],
+            Self::PaneModeToggle => [
+                "패널 전환",
+                "Pane Mode",
+                "ペイン切替",
+                "窗格切换",
+                "Modo de paneles",
+                "Bereichsmodus",
+            ],
+            Self::NewWindow => [
+                "새 창",
+                "New Window",
+                "新しいウィンドウ",
+                "新窗口",
+                "Nueva ventana",
+                "Neues Fenster",
+            ],
+        })
     }
 
     pub fn shortcut(&self) -> &'static str {
@@ -320,46 +487,164 @@ impl ToolbarActionKind {
     }
 
     pub fn description(&self, is_ko: bool) -> &'static str {
-        match (self, is_ko) {
-            (Self::NewFolder, true) => "현재 폴더에 새 하위 폴더를 생성합니다",
-            (Self::NewFolder, false) => "Create a new folder in the active directory",
-            (Self::NewFile, true) => "현재 폴더에 새 텍스트/문서 파일을 생성합니다",
-            (Self::NewFile, false) => "Create a new text file in the active directory",
-            (Self::Copy, true) => "선택한 파일/폴더를 반대쪽 패널로 복사합니다",
-            (Self::Copy, false) => "Copy selected items to the target pane",
-            (Self::Move, true) => "선택한 파일/폴더를 이동하거나 이름을 변경합니다",
-            (Self::Move, false) => "Move or rename selected items",
-            (Self::Delete, true) => "선택한 파일/폴더를 삭제합니다",
-            (Self::Delete, false) => "Delete selected items",
-            (Self::QuickPreview, true) => "선택한 파일을 Quick Look 미리보기 창에서 즉시 확인합니다",
-            (Self::QuickPreview, false) => "Open selected item in Quick Look Preview window",
-            (Self::SearchFiles, true) => "파일 이름 및 본문 내용(정규식 지원)으로 하위 폴더를 검색합니다",
-            (Self::SearchFiles, false) => "Search files by name and content recursively",
-            (Self::PackZip, true) => "선택한 항목들을 ZIP 아카이브로 압축합니다",
-            (Self::PackZip, false) => "Compress selected items into a ZIP archive",
-            (Self::DirectorySync, true) => "좌/우 패널 폴더를 비교하고 동기화합니다",
-            (Self::DirectorySync, false) => "Compare and synchronize left and right directories",
-            (Self::FileCompare, true) => "좌/우 선택된 두 파일의 SHA-256 해시 및 라인별 Diff를 비교합니다",
-            (Self::FileCompare, false) => "Compare selected left and right files line-by-line",
-            (Self::Checksum, true) => "선택한 파일들의 SHA-256 및 MD5 체크섬을 계산합니다",
-            (Self::Checksum, false) => "Calculate SHA-256 and MD5 checksums for selected files",
-            (Self::AiOrganize, true) => "템플릿 규칙(이름 키워드·파일 종류·확장자)으로 현재 폴더의 파일을 분류합니다",
-            (Self::AiOrganize, false) => "Classify files in the current folder with template rules (name keywords, type, extension)",
-            (Self::AiRename, true) => "규칙으로 파일 이름을 일괄 정규화·정리합니다",
-            (Self::AiRename, false) => "Batch clean and standardize filenames with rules",
-            (Self::AiConflict, true) => "중복/충돌 파일을 해시·유사도 규칙으로 분석하고 템플릿 정책으로 해결합니다",
-            (Self::AiConflict, false) => "Scan and resolve duplicate or colliding files with hash and similarity rules",
-            (Self::AiModelHub, true) => "경량 모델(.gguf) 파일을 받아 크기·SHA-256을 검증합니다",
-            (Self::AiModelHub, false) => "Download .gguf model files and verify size and SHA-256",
-            (Self::AiSidebarToggle, true) => "대형 AI 프롬프트 입력 및 보안 스크립트 검토 패널을 여닫습니다",
-            (Self::AiSidebarToggle, false) => "Toggle Large AI prompt & script security review sidebar",
-            (Self::OpenTerminal, true) => "현재 디렉토리 경로에서 즉시 내장 터미널(TTY)을 엽니다",
-            (Self::OpenTerminal, false) => "Open or toggle built-in terminal in current directory",
-            (Self::PaneModeToggle, true) => "일반 탐색기(단일 패널) 모드와 듀얼 커맨더(2패널) 모드를 전환합니다",
-            (Self::PaneModeToggle, false) => "Switch between Single-Pane Explorer and Dual-Pane Commander mode",
-            (Self::NewWindow, true) => "새로운 탐색기 윈도우를 추가로 엽니다",
-            (Self::NewWindow, false) => "Open a new file manager window",
-        }
+        self.describe(&I18n::ko_or_en(is_ko))
+    }
+
+    pub fn describe(&self, i18n: &I18n) -> &'static str {
+        i18n.pick(match self {
+            Self::NewFolder => [
+                "현재 폴더에 새 하위 폴더를 생성합니다",
+                "Create a new folder in the active directory",
+                "現在のフォルダーに新しいフォルダーを作成します",
+                "在当前文件夹中新建子文件夹",
+                "Crea una carpeta en la carpeta actual",
+                "Erstellt einen neuen Ordner im aktuellen Ordner",
+            ],
+            Self::NewFile => [
+                "현재 폴더에 새 텍스트/문서 파일을 생성합니다",
+                "Create a new text file in the active directory",
+                "現在のフォルダーに新しいテキストファイルを作成します",
+                "在当前文件夹中新建文本文件",
+                "Crea un archivo de texto en la carpeta actual",
+                "Erstellt eine neue Textdatei im aktuellen Ordner",
+            ],
+            Self::Copy => [
+                "선택한 파일/폴더를 반대쪽 패널로 복사합니다",
+                "Copy selected items to the target pane",
+                "選択した項目を反対側のペインへコピーします",
+                "将所选项复制到另一侧窗格",
+                "Copia la selección al otro panel",
+                "Kopiert die Auswahl in den anderen Bereich",
+            ],
+            Self::Move => [
+                "선택한 파일/폴더를 이동하거나 이름을 변경합니다",
+                "Move or rename selected items",
+                "選択した項目を移動または名前変更します",
+                "移动或重命名所选项",
+                "Mueve o renombra la selección",
+                "Verschiebt oder benennt die Auswahl um",
+            ],
+            Self::Delete => [
+                "선택한 파일/폴더를 삭제합니다",
+                "Delete selected items",
+                "選択した項目を削除します",
+                "删除所选项",
+                "Elimina la selección",
+                "Löscht die Auswahl",
+            ],
+            Self::QuickPreview => [
+                "선택한 파일을 Quick Look 미리보기 창에서 즉시 확인합니다",
+                "Open selected item in Quick Look Preview window",
+                "選択したファイルをクイックルックで表示します",
+                "在快速查看窗口中打开所选文件",
+                "Abre la selección en la vista rápida",
+                "Öffnet die Auswahl in der Schnellansicht",
+            ],
+            Self::SearchFiles => [
+                "파일 이름 및 본문 내용(정규식 지원)으로 하위 폴더를 검색합니다",
+                "Search files by name and content recursively",
+                "ファイル名と内容 (正規表現対応) でサブフォルダーまで検索します",
+                "按文件名和内容 (支持正则) 递归搜索",
+                "Busca archivos por nombre y contenido en subcarpetas",
+                "Sucht Dateien nach Name und Inhalt in Unterordnern",
+            ],
+            Self::PackZip => [
+                "선택한 항목들을 ZIP 아카이브로 압축합니다",
+                "Compress selected items into a ZIP archive",
+                "選択した項目を ZIP アーカイブに圧縮します",
+                "将所选项压缩为 ZIP 归档",
+                "Comprime la selección en un archivo ZIP",
+                "Packt die Auswahl in ein ZIP-Archiv",
+            ],
+            Self::DirectorySync => [
+                "좌/우 패널 폴더를 비교하고 동기화합니다",
+                "Compare and synchronize left and right directories",
+                "左右のフォルダーを比較して同期します",
+                "比较并同步左右文件夹",
+                "Compara y sincroniza las carpetas izquierda y derecha",
+                "Vergleicht und gleicht linken und rechten Ordner ab",
+            ],
+            Self::FileCompare => [
+                "좌/우 선택된 두 파일의 SHA-256 해시 및 라인별 Diff를 비교합니다",
+                "Compare selected left and right files line-by-line",
+                "左右で選択した 2 つのファイルを行ごとに比較します",
+                "逐行比较左右所选的两个文件",
+                "Compara línea a línea los archivos de izquierda y derecha",
+                "Vergleicht die linke und rechte Datei Zeile für Zeile",
+            ],
+            Self::Checksum => [
+                "선택한 파일들의 SHA-256 및 MD5 체크섬을 계산합니다",
+                "Calculate SHA-256 and MD5 checksums for selected files",
+                "選択したファイルの SHA-256 と MD5 を計算します",
+                "计算所选文件的 SHA-256 和 MD5",
+                "Calcula SHA-256 y MD5 de los archivos seleccionados",
+                "Berechnet SHA-256 und MD5 der ausgewählten Dateien",
+            ],
+            Self::AiOrganize => [
+                "템플릿 규칙(이름 키워드·파일 종류·확장자)으로 현재 폴더의 파일을 분류합니다",
+                "Classify files in the current folder with template rules (name keywords, type, extension)",
+                "テンプレートのルール (名前のキーワード・種類・拡張子) で現在のフォルダーのファイルを分類します",
+                "按模板规则 (名称关键词、类型、扩展名) 分类当前文件夹的文件",
+                "Clasifica los archivos de la carpeta con reglas de plantilla (palabras del nombre, tipo, extensión)",
+                "Ordnet Dateien im aktuellen Ordner nach Vorlagenregeln (Namensstichwörter, Art, Endung)",
+            ],
+            Self::AiRename => [
+                "규칙으로 파일 이름을 일괄 정규화·정리합니다",
+                "Batch clean and standardize filenames with rules",
+                "ルールでファイル名を一括で整理・標準化します",
+                "按规则批量整理和规范文件名",
+                "Limpia y normaliza nombres de archivo por lotes con reglas",
+                "Bereinigt und vereinheitlicht Dateinamen per Regel",
+            ],
+            Self::AiConflict => [
+                "중복/충돌 파일을 해시·유사도 규칙으로 분석하고 템플릿 정책으로 해결합니다",
+                "Scan and resolve duplicate or colliding files with hash and similarity rules",
+                "重複・衝突ファイルをハッシュと類似度のルールで分析して解決します",
+                "按哈希和相似度规则分析并处理重复或冲突文件",
+                "Analiza y resuelve duplicados o conflictos con reglas de hash y similitud",
+                "Findet und löst doppelte oder kollidierende Dateien per Hash- und Ähnlichkeitsregeln",
+            ],
+            Self::AiModelHub => [
+                "경량 모델(.gguf) 파일을 받아 크기·SHA-256을 검증합니다",
+                "Download .gguf model files and verify size and SHA-256",
+                ".gguf モデルを受け取り、サイズと SHA-256 を検証します",
+                "下载 .gguf 模型文件并验证大小和 SHA-256",
+                "Descarga modelos .gguf y verifica tamaño y SHA-256",
+                "Lädt .gguf-Modelle und prüft Größe und SHA-256",
+            ],
+            Self::AiSidebarToggle => [
+                "대형 AI 프롬프트 입력 및 보안 스크립트 검토 패널을 여닫습니다",
+                "Toggle Large AI prompt & script security review sidebar",
+                "AI プロンプトとスクリプト安全レビューのパネルを開閉します",
+                "打开或关闭 AI 提示与脚本安全审查面板",
+                "Abre o cierra la barra de IA y revisión de scripts",
+                "Öffnet oder schließt die KI- und Skriptprüfungsleiste",
+            ],
+            Self::OpenTerminal => [
+                "현재 디렉토리 경로에서 즉시 내장 터미널(TTY)을 엽니다",
+                "Open or toggle built-in terminal in current directory",
+                "現在のフォルダーで内蔵ターミナルを開きます",
+                "在当前文件夹打开或切换内置终端",
+                "Abre o alterna el terminal integrado en la carpeta actual",
+                "Öffnet das integrierte Terminal im aktuellen Ordner",
+            ],
+            Self::PaneModeToggle => [
+                "일반 탐색기(단일 패널) 모드와 듀얼 커맨더(2패널) 모드를 전환합니다",
+                "Switch between Single-Pane Explorer and Dual-Pane Commander mode",
+                "シングルペインのエクスプローラーとデュアルペインのコマンダーを切り替えます",
+                "在单窗格资源管理器和双窗格指挥官模式间切换",
+                "Cambia entre el explorador de un panel y el modo Commander de dos",
+                "Wechselt zwischen Explorer (ein Bereich) und Commander (zwei Bereiche)",
+            ],
+            Self::NewWindow => [
+                "새로운 탐색기 윈도우를 추가로 엽니다",
+                "Open a new file manager window",
+                "新しいエクスプローラーウィンドウを開きます",
+                "打开一个新的文件管理器窗口",
+                "Abre una nueva ventana del gestor",
+                "Öffnet ein neues Dateimanager-Fenster",
+            ],
+        })
     }
 }
 

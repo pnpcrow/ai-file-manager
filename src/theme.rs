@@ -1189,7 +1189,6 @@ impl ThemeLayoutEditorState {
         config: &mut AppConfig,
         i18n: &I18n,
     ) -> bool {
-        let is_ko = i18n.is_ko();
         let mut changed = false;
 
         // 1. Quick Button & Label Display Mode
@@ -1240,7 +1239,7 @@ impl ThemeLayoutEditorState {
                         if ui.checkbox(&mut item.visible, "").changed() {
                             changed = true;
                         }
-                        ui.strong(item.section.label(is_ko));
+                        ui.strong(item.section.name(i18n));
                         ui.horizontal(|ui| {
                             if ui
                                 .add_enabled(idx > 0, egui::Button::new("▲").small())
@@ -1257,7 +1256,7 @@ impl ThemeLayoutEditorState {
                                 swap_sec = Some((idx, idx + 1));
                             }
                         });
-                        ui.small(item.section.description(is_ko));
+                        ui.small(item.section.describe(i18n));
                         ui.end_row();
                     }
                 });
@@ -1307,11 +1306,8 @@ impl ThemeLayoutEditorState {
                         if ui.checkbox(&mut item.visible, "").changed() {
                             changed = true;
                         }
-                        ui.strong(item.action.label(is_ko));
-                        ui.colored_label(
-                            ui.visuals().hyperlink_color,
-                            item.action.shortcut(),
-                        );
+                        ui.strong(item.action.name(i18n));
+                        ui.colored_label(ui.visuals().hyperlink_color, item.action.shortcut());
                         ui.horizontal(|ui| {
                             if ui
                                 .add_enabled(idx > 0, egui::Button::new("▲").small())
@@ -1326,7 +1322,7 @@ impl ThemeLayoutEditorState {
                                 swap_tb = Some((idx, idx + 1));
                             }
                         });
-                        ui.small(item.action.description(is_ko));
+                        ui.small(item.action.describe(i18n));
                         ui.end_row();
                     }
                 });
@@ -1389,13 +1385,13 @@ impl ThemeLayoutEditorState {
                 match self.new_menu_cmd_kind {
                     0 => {
                         egui::ComboBox::from_id_salt("custom_menu_builtin_combo")
-                            .selected_text(self.new_menu_builtin_action.label(is_ko))
+                            .selected_text(self.new_menu_builtin_action.name(i18n))
                             .show_ui(ui, |ui| {
                                 for &act in ToolbarActionKind::all() {
                                     ui.selectable_value(
                                         &mut self.new_menu_builtin_action,
                                         act,
-                                        format!("{} ({})", act.label(is_ko), act.description(is_ko)),
+                                        format!("{} ({})", act.name(i18n), act.describe(i18n)),
                                     );
                                 }
                             });
@@ -1427,7 +1423,7 @@ impl ThemeLayoutEditorState {
                 {
                     let label = if self.new_menu_label.trim().is_empty() {
                         if self.new_menu_cmd_kind == 0 {
-                            self.new_menu_builtin_action.label(is_ko).to_string()
+                            self.new_menu_builtin_action.name(i18n).to_string()
                         } else {
                             "Custom Action".to_string()
                         }
@@ -1436,7 +1432,7 @@ impl ThemeLayoutEditorState {
                     };
                     let tooltip = if self.new_menu_tooltip.trim().is_empty() {
                         if self.new_menu_cmd_kind == 0 {
-                            self.new_menu_builtin_action.description(is_ko).to_string()
+                            self.new_menu_builtin_action.describe(i18n).to_string()
                         } else {
                             self.new_menu_param.trim().to_string()
                         }

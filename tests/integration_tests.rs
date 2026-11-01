@@ -1294,6 +1294,18 @@ fn test_user_visible_ai_text_makes_no_inflated_claims() {
             ]
             .map(String::from),
         );
+        for kind in ToolbarActionKind::all() {
+            texts.extend([kind.name(&i18n), kind.describe(&i18n)].map(String::from));
+        }
+        for t in builtin_organize_templates() {
+            texts.extend([t.name(&i18n), t.desc(&i18n)].map(String::from));
+        }
+        for t in builtin_rename_templates() {
+            texts.extend([t.name(&i18n), t.desc(&i18n)].map(String::from));
+        }
+        for t in builtin_conflict_templates() {
+            texts.extend([t.name(&i18n), t.desc(&i18n)].map(String::from));
+        }
     }
 
     let banned = [

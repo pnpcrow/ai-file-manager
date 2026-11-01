@@ -37,16 +37,44 @@ pub enum OrganizeStrategy {
 
 impl OrganizeStrategy {
     pub fn label(&self, is_ko: bool) -> &'static str {
-        match (self, is_ko) {
-            (Self::TemplateRules, true) => "🗂 템플릿 규칙 분류 (이름 키워드+종류)",
-            (Self::TemplateRules, false) => "🗂 Template Rule Classify (name keywords + type)",
-            (Self::ByFileCategory, true) => "📂 파일 종류별 분류 (이미지/문서/코드/미디어)",
-            (Self::ByFileCategory, false) => "📂 By File Category",
-            (Self::ByModifiedYearMonth, true) => "📅 수정 연월별 분류 (YYYY-MM)",
-            (Self::ByModifiedYearMonth, false) => "📅 By Modified Date (YYYY-MM)",
-            (Self::ByProjectPrefix, true) => "🏷 파일명 첫 단어(접두어)별 분류",
-            (Self::ByProjectPrefix, false) => "🏷 By Filename Prefix (first word)",
-        }
+        self.name(&I18n::ko_or_en(is_ko))
+    }
+
+    pub fn name(&self, i18n: &I18n) -> &'static str {
+        i18n.pick(match self {
+            Self::TemplateRules => [
+                "🗂 템플릿 규칙 분류 (이름 키워드+종류)",
+                "🗂 Template Rule Classify (name keywords + type)",
+                "🗂 テンプレートのルールで分類 (名前のキーワード+種類)",
+                "🗂 按模板规则分类 (名称关键词+类型)",
+                "🗂 Clasificar por plantilla (palabras del nombre + tipo)",
+                "🗂 Nach Vorlagenregeln (Namensstichwörter + Art)",
+            ],
+            Self::ByFileCategory => [
+                "📂 파일 종류별 분류 (이미지/문서/코드/미디어)",
+                "📂 By File Category",
+                "📂 ファイルの種類別",
+                "📂 按文件类型",
+                "📂 Por tipo de archivo",
+                "📂 Nach Dateiart",
+            ],
+            Self::ByModifiedYearMonth => [
+                "📅 수정 연월별 분류 (YYYY-MM)",
+                "📅 By Modified Date (YYYY-MM)",
+                "📅 更新年月別 (YYYY-MM)",
+                "📅 按修改年月 (YYYY-MM)",
+                "📅 Por fecha de modificación (AAAA-MM)",
+                "📅 Nach Änderungsmonat (JJJJ-MM)",
+            ],
+            Self::ByProjectPrefix => [
+                "🏷 파일명 첫 단어(접두어)별 분류",
+                "🏷 By Filename Prefix (first word)",
+                "🏷 ファイル名の最初の単語別",
+                "🏷 按文件名首词 (前缀)",
+                "🏷 Por prefijo del nombre (primera palabra)",
+                "🏷 Nach Namenspräfix (erstes Wort)",
+            ],
+        })
     }
 }
 
@@ -112,26 +140,84 @@ pub enum SmartRenameMode {
 
 impl SmartRenameMode {
     pub fn label(&self, is_ko: bool) -> &'static str {
-        match (self, is_ko) {
-            (Self::AutoClean, true) => "✨ 불필요 토큰 제거 & 표준화",
-            (Self::AutoClean, false) => "✨ Auto Clean & Normalize",
-            (Self::DatePrefixedClean, true) => "📅 날짜 접두어 + 클린 파일명 (YYYY-MM-DD_name)",
-            (Self::DatePrefixedClean, false) => "📅 Date-Prefixed Clean (YYYY-MM-DD_name)",
-            (Self::SemanticTaggedClean, true) => "🏷 키워드 태그 부여 ([분류]_파일명)",
-            (Self::SemanticTaggedClean, false) => "🏷 Keyword Tag ([Tag]_name)",
-            (Self::DateTaggedClean, true) => "🗂 날짜 + 키워드 태그 (YYYY-MM-DD_[분류]_파일명)",
-            (Self::DateTaggedClean, false) => "🗂 Date + Keyword Tag (YYYY-MM-DD_[Tag]_name)",
-            (Self::SnakeCase, true) => "🐍 스네이크 케이스 (snake_case)",
-            (Self::SnakeCase, false) => "🐍 snake_case",
-            (Self::KebabCase, true) => "🍢 케밥 케이스 (kebab-case)",
-            (Self::KebabCase, false) => "🍢 kebab-case",
-            (Self::TitleCase, true) => "🔤 타이틀 케이스 (Title Case)",
-            (Self::TitleCase, false) => "🔤 Title Case",
-            (Self::SequentialNumbered, true) => "🔢 일련번호 정렬 (prefix_001, 002...)",
-            (Self::SequentialNumbered, false) => "🔢 Sequential Numbered (prefix_001...)",
-            (Self::ImageContent, true) => "🖼 이미지 내용으로 이름 추천 (AI)",
-            (Self::ImageContent, false) => "🖼 Name from image content (AI)",
-        }
+        self.name(&I18n::ko_or_en(is_ko))
+    }
+
+    pub fn name(&self, i18n: &I18n) -> &'static str {
+        i18n.pick(match self {
+            Self::AutoClean => [
+                "✨ 불필요 토큰 제거 & 표준화",
+                "✨ Auto Clean & Normalize",
+                "✨ 不要な語を除いて標準化",
+                "✨ 去除多余标记并规范化",
+                "✨ Limpiar y normalizar",
+                "✨ Bereinigen und vereinheitlichen",
+            ],
+            Self::DatePrefixedClean => [
+                "📅 날짜 접두어 + 클린 파일명 (YYYY-MM-DD_name)",
+                "📅 Date-Prefixed Clean (YYYY-MM-DD_name)",
+                "📅 日付の接頭辞 + 整理した名前 (YYYY-MM-DD_name)",
+                "📅 日期前缀 + 整理后的名称 (YYYY-MM-DD_name)",
+                "📅 Prefijo de fecha + nombre limpio (AAAA-MM-DD_nombre)",
+                "📅 Datumspräfix + bereinigter Name (JJJJ-MM-TT_name)",
+            ],
+            Self::SemanticTaggedClean => [
+                "🏷 키워드 태그 부여 ([분류]_파일명)",
+                "🏷 Keyword Tag ([Tag]_name)",
+                "🏷 キーワードタグを付ける ([タグ]_name)",
+                "🏷 添加关键词标签 ([标签]_name)",
+                "🏷 Etiqueta por palabra clave ([Etiqueta]_nombre)",
+                "🏷 Stichwort-Tag ([Tag]_name)",
+            ],
+            Self::DateTaggedClean => [
+                "🗂 날짜 + 키워드 태그 (YYYY-MM-DD_[분류]_파일명)",
+                "🗂 Date + Keyword Tag (YYYY-MM-DD_[Tag]_name)",
+                "🗂 日付 + キーワードタグ (YYYY-MM-DD_[タグ]_name)",
+                "🗂 日期 + 关键词标签 (YYYY-MM-DD_[标签]_name)",
+                "🗂 Fecha + etiqueta (AAAA-MM-DD_[Etiqueta]_nombre)",
+                "🗂 Datum + Stichwort-Tag (JJJJ-MM-TT_[Tag]_name)",
+            ],
+            Self::SnakeCase => [
+                "🐍 스네이크 케이스 (snake_case)",
+                "🐍 snake_case",
+                "🐍 スネークケース (snake_case)",
+                "🐍 蛇形命名 (snake_case)",
+                "🐍 snake_case",
+                "🐍 snake_case",
+            ],
+            Self::KebabCase => [
+                "🍢 케밥 케이스 (kebab-case)",
+                "🍢 kebab-case",
+                "🍢 ケバブケース (kebab-case)",
+                "🍢 短横线命名 (kebab-case)",
+                "🍢 kebab-case",
+                "🍢 kebab-case",
+            ],
+            Self::TitleCase => [
+                "🔤 타이틀 케이스 (Title Case)",
+                "🔤 Title Case",
+                "🔤 タイトルケース (Title Case)",
+                "🔤 标题大小写 (Title Case)",
+                "🔤 Mayúsculas iniciales (Title Case)",
+                "🔤 Wortanfänge groß (Title Case)",
+            ],
+            Self::SequentialNumbered => [
+                "🔢 일련번호 정렬 (prefix_001, 002...)",
+                "🔢 Sequential Numbered (prefix_001...)",
+                "🔢 連番 (prefix_001, 002...)",
+                "🔢 序号排列 (prefix_001, 002...)",
+                "🔢 Numeración secuencial (prefijo_001...)",
+                "🔢 Fortlaufend nummeriert (präfix_001...)",
+            ],
+            Self::ImageContent => [
+                "🖼 이미지 내용으로 이름 추천 (AI)",
+                "🖼 Name from image content (AI)",
+                "🖼 画像の内容から名前を提案 (AI)",
+                "🖼 按图像内容推荐名称 (AI)",
+                "🖼 Nombre según el contenido de la imagen (IA)",
+                "🖼 Name aus dem Bildinhalt (KI)",
+            ],
+        })
     }
 }
 
@@ -161,14 +247,36 @@ pub enum ConflictDecision {
 
 impl ConflictDecision {
     pub fn label(&self, is_ko: bool) -> &'static str {
-        match (self, is_ko) {
-            (Self::Skip, true) => "⏭ 건너뛰기 (기존 파일 유지)",
-            (Self::Skip, false) => "⏭ Skip (Keep Existing)",
-            (Self::OverwriteWithSource, true) => "🔄 덮어쓰기 (원본 파일로 교체)",
-            (Self::OverwriteWithSource, false) => "🔄 Overwrite with Source",
-            (Self::KeepBothWithSuffix, true) => "📑 둘 다 유지 (새 이름으로 저장)",
-            (Self::KeepBothWithSuffix, false) => "📑 Keep Both (Auto-Rename)",
-        }
+        self.name(&I18n::ko_or_en(is_ko))
+    }
+
+    pub fn name(&self, i18n: &I18n) -> &'static str {
+        i18n.pick(match self {
+            Self::Skip => [
+                "⏭ 건너뛰기 (기존 파일 유지)",
+                "⏭ Skip (Keep Existing)",
+                "⏭ スキップ (既存のファイルを残す)",
+                "⏭ 跳过 (保留现有文件)",
+                "⏭ Omitir (conservar el existente)",
+                "⏭ Überspringen (vorhandene behalten)",
+            ],
+            Self::OverwriteWithSource => [
+                "🔄 덮어쓰기 (원본 파일로 교체)",
+                "🔄 Overwrite with Source",
+                "🔄 上書き (元のファイルで置き換え)",
+                "🔄 覆盖 (用源文件替换)",
+                "🔄 Sobrescribir con el origen",
+                "🔄 Mit Quelle überschreiben",
+            ],
+            Self::KeepBothWithSuffix => [
+                "📑 둘 다 유지 (새 이름으로 저장)",
+                "📑 Keep Both (Auto-Rename)",
+                "📑 両方残す (新しい名前で保存)",
+                "📑 两者都保留 (以新名称保存)",
+                "📑 Conservar ambos (renombrar)",
+                "📑 Beide behalten (umbenennen)",
+            ],
+        })
     }
 }
 
@@ -705,24 +813,44 @@ impl Needle3Engine {
     /// The bar of the image content mode: ask, progress, why it is off, install.
     fn render_image_names_bar(&mut self, ui: &mut egui::Ui, entries: &[FileEntry], i18n: &I18n) {
         let is_ko = i18n.is_ko();
-        let tr = |ko: &'static str, en: &'static str| if is_ko { ko } else { en };
         ui.horizontal_wrapped(|ui| {
             if let Some(job) = &self.image_names_job {
                 ui.spinner();
                 if job.preparing() {
-                    ui.label(tr(
+                    ui.label(i18n.pick([
                         "로컬 이미지 이해 모델을 준비하는 중…",
                         "Preparing the local image model…",
-                    ));
+                        "ローカル画像モデルを準備中…",
+                        "正在准备本地图像模型…",
+                        "Preparando el modelo local de imágenes…",
+                        "Lokales Bildmodell wird vorbereitet…",
+                    ]));
                 } else {
                     ui.label(format!(
                         "{} {} / {}",
-                        tr("이미지 이름 추천 중", "Naming images"),
+                        i18n.pick([
+                            "이미지 이름 추천 중",
+                            "Naming images",
+                            "画像の名前を提案中",
+                            "正在为图像命名",
+                            "Nombrando imágenes",
+                            "Bilder werden benannt"
+                        ]),
                         job.done(),
                         job.total
                     ));
                 }
-                if ui.small_button(tr("취소", "Cancel")).clicked() {
+                if ui
+                    .small_button(i18n.pick([
+                        "취소",
+                        "Cancel",
+                        "キャンセル",
+                        "取消",
+                        "Cancelar",
+                        "Abbrechen",
+                    ]))
+                    .clicked()
+                {
                     self.cancel_image_names();
                 }
                 return;
@@ -735,11 +863,32 @@ impl Needle3Engine {
                 .iter()
                 .any(|p| matches!(self.image_names.get(p), Some(Err(_))));
             let label = if all_named && !todo.is_empty() {
-                tr("🔁 모두 다시 받기", "🔁 Ask again for all")
+                i18n.pick([
+                    "🔁 모두 다시 받기",
+                    "🔁 Ask again for all",
+                    "🔁 すべて取り直す",
+                    "🔁 全部重新获取",
+                    "🔁 Pedir de nuevo para todas",
+                    "🔁 Für alle neu anfragen",
+                ])
             } else if failed {
-                tr("🔁 실패한 이미지 다시 시도", "🔁 Retry the failed images")
+                i18n.pick([
+                    "🔁 실패한 이미지 다시 시도",
+                    "🔁 Retry the failed images",
+                    "🔁 失敗した画像を再試行",
+                    "🔁 重试失败的图像",
+                    "🔁 Reintentar las fallidas",
+                    "🔁 Fehlgeschlagene erneut versuchen",
+                ])
             } else {
-                tr("🖼 AI 이름 추천 받기", "🖼 Get AI name suggestions")
+                i18n.pick([
+                    "🖼 AI 이름 추천 받기",
+                    "🖼 Get AI name suggestions",
+                    "🖼 AI に名前を提案してもらう",
+                    "🖼 获取 AI 命名建议",
+                    "🖼 Pedir nombres a la IA",
+                    "🖼 KI-Namensvorschläge holen",
+                ])
             };
             let enabled = self.image_names_blocked.is_none() && !todo.is_empty();
             if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
@@ -748,10 +897,14 @@ impl Needle3Engine {
             if let Some(why) = &self.image_names_blocked {
                 ui.small(why.message(is_ko));
             } else if todo.is_empty() {
-                ui.small(tr(
+                ui.small(i18n.pick([
                     "이 폴더에 이미지가 없습니다.",
                     "No images in this folder.",
-                ));
+                    "このフォルダーに画像はありません。",
+                    "此文件夹中没有图像。",
+                    "No hay imágenes en esta carpeta.",
+                    "Keine Bilder in diesem Ordner.",
+                ]));
             }
             let install = self
                 .image_names_blocked
@@ -759,7 +912,14 @@ impl Needle3Engine {
                 .is_some_and(Blocked::wants_install);
             if (install || self.image_names_install_hint)
                 && ui
-                    .small_button(tr("이미지 이해 설치…", "Install image understanding…"))
+                    .small_button(i18n.pick([
+                        "이미지 이해 설치…",
+                        "Install image understanding…",
+                        "画像理解をインストール…",
+                        "安装图像理解…",
+                        "Instalar comprensión de imágenes…",
+                        "Bildverständnis installieren…",
+                    ]))
                     .clicked()
             {
                 self.image_names_ask = ImageNamesAsk::Install;
@@ -768,10 +928,7 @@ impl Needle3Engine {
         if let Some(note) = &self.image_names_note {
             ui.colored_label(crate::ui_kit::Palette::of(ui).warning, note);
         }
-        ui.small(tr(
-            "AI가 지은 이름은 체크한 것만 바뀝니다. 이 모드에서는 접두어·찾기·바꾸기를 쓰지 않습니다.",
-            "Only the AI names you tick are applied. Prefix, find and replace are not used in this mode.",
-        ));
+        ui.small(i18n.pick(["AI가 지은 이름은 체크한 것만 바뀝니다. 이 모드에서는 접두어·찾기·바꾸기를 쓰지 않습니다.", "Only the AI names you tick are applied. Prefix, find and replace are not used in this mode.", "AI が付けた名前はチェックしたものだけ変わります。このモードでは接頭辞・検索・置換は使いません。", "仅应用已勾选的 AI 名称。此模式不使用前缀、查找和替换。", "Solo se aplican los nombres de la IA que marques. Prefijo, buscar y reemplazar no se usan en este modo.", "Nur angehakte KI-Namen werden übernommen. Präfix, Suchen und Ersetzen gelten in diesem Modus nicht."]));
     }
 
     pub fn execute_rename_plan(&mut self, is_ko: bool) -> usize {
@@ -1303,10 +1460,10 @@ impl Needle3Engine {
                 for (idx, tpl) in templates.iter().enumerate() {
                     let active = self.organize_strategy == OrganizeStrategy::TemplateRules
                         && self.active_organize_template_idx == idx;
-                    let label = if is_ko { tpl.name_ko } else { tpl.name_en };
+                    let label = tpl.name(i18n);
                     if ui
                         .selectable_label(active, label)
-                        .on_hover_text(if is_ko { tpl.desc_ko } else { tpl.desc_en })
+                        .on_hover_text(tpl.desc(i18n))
                         .clicked()
                     {
                         self.active_organize_template_idx = idx;
@@ -1318,7 +1475,7 @@ impl Needle3Engine {
             if self.organize_strategy == OrganizeStrategy::TemplateRules {
                 if let Some(tpl) = templates.get(self.active_organize_template_idx) {
                     ui.small(
-                        egui::RichText::new(if is_ko { tpl.desc_ko } else { tpl.desc_en })
+                        egui::RichText::new(tpl.desc(i18n))
                             .color(crate::ui_kit::Palette::of(ui).text_3),
                     );
                 }
@@ -1341,7 +1498,7 @@ impl Needle3Engine {
                 OrganizeStrategy::ByProjectPrefix,
             ] {
                 if ui
-                    .selectable_value(&mut self.organize_strategy, strat, strat.label(is_ko))
+                    .selectable_value(&mut self.organize_strategy, strat, strat.name(i18n))
                     .clicked()
                 {
                     self.generate_organize_plan(current_dir, entries, is_ko);
@@ -1592,10 +1749,10 @@ impl Needle3Engine {
                 ]));
                 for (idx, tpl) in rename_templates.iter().enumerate() {
                     let active = self.active_rename_template_idx == idx;
-                    let label = if is_ko { tpl.name_ko } else { tpl.name_en };
+                    let label = tpl.name(i18n);
                     if ui
                         .selectable_label(active, label)
-                        .on_hover_text(if is_ko { tpl.desc_ko } else { tpl.desc_en })
+                        .on_hover_text(tpl.desc(i18n))
                         .clicked()
                     {
                         self.active_rename_template_idx = idx;
@@ -1621,7 +1778,7 @@ impl Needle3Engine {
             });
             if let Some(tpl) = rename_templates.get(self.active_rename_template_idx) {
                 ui.small(
-                    egui::RichText::new(if is_ko { tpl.desc_ko } else { tpl.desc_en })
+                    egui::RichText::new(tpl.desc(i18n))
                         .color(crate::ui_kit::Palette::of(ui).text_3),
                 );
             }
@@ -1640,7 +1797,7 @@ impl Needle3Engine {
                 SmartRenameMode::ImageContent,
             ] {
                 if ui
-                    .selectable_value(&mut self.rename_mode, mode, mode.label(is_ko))
+                    .selectable_value(&mut self.rename_mode, mode, mode.name(i18n))
                     .clicked()
                 {
                     self.generate_rename_plan(entries, is_ko);
@@ -1832,10 +1989,10 @@ impl Needle3Engine {
                 ]));
                 for (idx, tpl) in conflict_templates.iter().enumerate() {
                     let active = self.active_conflict_template_idx == idx;
-                    let label = if is_ko { tpl.name_ko } else { tpl.name_en };
+                    let label = tpl.name(i18n);
                     if ui
                         .selectable_label(active, label)
-                        .on_hover_text(if is_ko { tpl.desc_ko } else { tpl.desc_en })
+                        .on_hover_text(tpl.desc(i18n))
                         .clicked()
                     {
                         self.apply_conflict_template(idx, is_ko);
@@ -1844,7 +2001,7 @@ impl Needle3Engine {
             });
             if let Some(tpl) = conflict_templates.get(self.active_conflict_template_idx) {
                 ui.small(
-                    egui::RichText::new(if is_ko { tpl.desc_ko } else { tpl.desc_en })
+                    egui::RichText::new(tpl.desc(i18n))
                         .color(crate::ui_kit::Palette::of(ui).text_3),
                 );
             }
@@ -1872,17 +2029,17 @@ impl Needle3Engine {
         }
 
         ui.horizontal_wrapped(|ui| {
-            ui.strong(if is_ko {
-                format!(
+            ui.strong(
+                i18n.pick([
                     "{}건의 파일 이름 충돌이 감지되었습니다. 분석 결과를 확인하고 처리 방법을 결정하세요:",
-                    self.pending_conflicts.len()
-                )
-            } else {
-                format!(
                     "{} filename conflicts detected. Review the analysis and confirm:",
-                    self.pending_conflicts.len()
-                )
-            });
+                    "ファイル名の衝突が {} 件見つかりました。分析結果を確認して処理方法を決めてください:",
+                    "检测到 {} 个文件名冲突。请查看分析结果并决定处理方式:",
+                    "Se detectaron {} conflictos de nombre. Revisa el análisis y confirma:",
+                    "{} Namenskonflikte gefunden. Prüfe die Analyse und bestätige:",
+                ])
+                .replace("{}", &self.pending_conflicts.len().to_string()),
+            );
 
             if ui
                 .button(i18n.pick(["모두 추천값으로 설정", "Set All to Recommendation", "すべておすすめに設定", "全部设为推荐", "Aplicar la recomendación a todos", "Alle auf Empfehlung setzen"]))
@@ -1965,9 +2122,20 @@ impl Needle3Engine {
                         ] {
                             let is_rec = dec == item.recommended_decision;
                             let text = if is_rec {
-                                format!("{} (추천)", dec.label(is_ko))
+                                format!(
+                                    "{}{}",
+                                    dec.name(i18n),
+                                    i18n.pick([
+                                        " (추천)",
+                                        " (recommended)",
+                                        " (おすすめ)",
+                                        " (推荐)",
+                                        " (recomendado)",
+                                        " (empfohlen)"
+                                    ])
+                                )
                             } else {
-                                dec.label(is_ko).to_string()
+                                dec.name(i18n).to_string()
                             };
                             ui.radio_value(&mut item.chosen_decision, dec, text);
                         }
