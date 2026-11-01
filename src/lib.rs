@@ -23,6 +23,7 @@ pub mod preview;
 pub mod script_runs;
 pub mod script_safety;
 pub mod search;
+pub mod search_ui;
 pub mod secrets;
 pub mod tabs_windows;
 pub mod theme;

@@ -1,0 +1,732 @@
+//! Content and meaning search in a pane, and its part of the AI settings.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::ai_connection::AiFeature;
+use crate::ai_connection::ChatRequest;
+use crate::ai_runtime::ModelInstallerHub;
+use crate::config::{AppConfig, FeatureRoute};
+use crate::i18n::I18n;
+use crate::llm::manifest::Feature;
+use crate::llm::store::Layout;
+use crate::search::engine::{self, Answer, Engine, Meaning, Models, Phase, Settings, Status};
+use crate::search::kodic;
+use crate::search::models::{EmbedModel, QWEN3_ID};
+use crate::ui_kit::{self, Tone};
+
+/// Folders kept indexed at once; the one used least recently is closed first.
+const MAX_ENGINES: usize = 3;
+/// How often installed models and the dictionary are looked up.
+const CHECK_EVERY: Duration = Duration::from_secs(1);
+
+/// What the search engines should use, from the settings and what is installed.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Want {
+    layout: Option<Layout>,
+    dictionary: Option<PathBuf>,
+    model: Option<EmbedModel>,
+    read_questions: bool,
+}
+
+impl Want {
+    fn of(cfg: &AppConfig, hub: &mut ModelInstallerHub) -> Want {
+        let layout = hub.layout.clone();
+        let dictionary = layout.as_ref().and_then(kodic::installed);
+        let model = match (cfg.ai.route(AiFeature::Embed), &layout) {
+            (FeatureRoute::Local, Some(_)) => cfg
+                .search
+                .selected()
+                .filter(|m| match m.pinned_feature() {
+                    Some(f) => hub.local_model_line(f).is_ready(),
+                    None => m.file.as_ref().is_some_and(|p| p.is_file()),
+                })
+                .cloned(),
+            _ => None,
+        };
+        let read_questions = layout.is_some()
+            && cfg.search.read_questions_with_model
+            && hub.local_model_line(Feature::QueryExtract).is_ready();
+        Want {
+            layout,
+            dictionary,
+            model,
+            read_questions,
+        }
+    }
+}
+
+/// Models for when the local AI is unavailable (emergency mode): words only.
+struct NoModels;
+
+impl Models for NoModels {
+    fn embed(&self, _: &[String], _: bool) -> Result<Vec<Vec<f32>>, String> {
+        Err("local AI is off".into())
+    }
+    fn read_question(&self, _: &ChatRequest) -> Result<String, String> {
+        Err("local AI is off".into())
+    }
+}
+
+/// One tab's search.
+#[derive(Default)]
+pub struct TabSearch {
+    pub on: bool,
+    pub question: String,
+    /// The folder searched: where the search was turned on.
+    pub root: PathBuf,
+    waiting: Option<u64>,
+    answer: Option<Answer>,
+}
+
+/// What the pane should do after drawing the search panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PanelAction {
+    /// Go to the file's folder and select it.
+    Reveal(PathBuf),
+    OpenSettings,
+}
+
+/// The app's content search: an engine per folder in use, a state per tab.
+#[derive(Default)]
+pub struct ContentSearch {
+    engines: Vec<(Instant, Engine)>,
+    tabs: HashMap<u64, TabSearch>,
+    next_id: u64,
+    want: Want,
+    checked: Option<Instant>,
+}
+
+/// `<data folder>/search`, where every folder's index lives.
+pub fn search_root() -> Option<PathBuf> {
+    crate::config::data_dir().map(|d| d.join("search"))
+}
+
+impl ContentSearch {
+    pub fn is_on(&self, tab: u64) -> bool {
+        self.tabs.get(&tab).is_some_and(|t| t.on)
+    }
+
+    /// Once a frame: follows the settings and installs, and collects answers.
+    pub fn sync(&mut self, cfg: &AppConfig, hub: &mut ModelInstallerHub) {
+        if !self.tabs.values().any(|t| t.on) && self.engines.is_empty() {
+            return;
+        }
+        if self.checked.is_none_or(|t| t.elapsed() >= CHECK_EVERY) {
+            self.checked = Some(Instant::now());
+            let want = Want::of(cfg, hub);
+            if want != self.want {
+                self.apply(want);
+            }
+        }
+        for (_, e) in &self.engines {
+            while let Some(a) = e.take_answer() {
+                if let Some(t) = self.tabs.values_mut().find(|t| t.waiting == Some(a.id)) {
+                    t.waiting = None;
+                    t.answer = Some(a);
+                }
+            }
+        }
+    }
+
+    fn apply(&mut self, want: Want) {
+        if want.layout != self.want.layout || want.dictionary != self.want.dictionary {
+            // A new dictionary makes a new word index: start again.
+            self.engines.clear();
+        }
+        if let Some(layout) = &want.layout {
+            crate::llm::supervisor::for_layout(layout)
+                .set_embed_choice(want.model.as_ref().and_then(EmbedModel::choice));
+        }
+        for (_, e) in &self.engines {
+            if want.model != self.want.model {
+                e.set_model(want.model.clone());
+            }
+            e.set_read_questions(want.read_questions);
+        }
+        self.want = want;
+    }
+
+    fn engine(&mut self, root: &Path, ctx: &egui::Context) -> Option<&Engine> {
+        if let Some(i) = self.engines.iter().position(|(_, e)| e.root() == root) {
+            self.engines[i].0 = Instant::now();
+            return Some(&self.engines[i].1);
+        }
+        let search_root = search_root()?;
+        while self.engines.len() >= MAX_ENGINES {
+            let oldest = (0..self.engines.len())
+                .min_by_key(|i| self.engines[*i].0)
+                .expect("not empty");
+            self.engines.remove(oldest);
+        }
+        let models: Arc<dyn Models> = match &self.want.layout {
+            Some(layout) => Arc::new(engine::LocalModels {
+                layout: layout.clone(),
+            }),
+            None => Arc::new(NoModels),
+        };
+        let ctx = ctx.clone();
+        let e = Engine::start(
+            Settings {
+                root: root.to_path_buf(),
+                search_root,
+                dictionary: self.want.dictionary.clone(),
+                model: self.want.model.clone(),
+                read_questions: self.want.read_questions,
+            },
+            models,
+            Arc::new(move || ctx.request_repaint()),
+        );
+        self.engines.push((Instant::now(), e));
+        self.engines.last().map(|(_, e)| e)
+    }
+
+    /// The "내용·의미" switch beside the filter box. True when it was switched.
+    pub fn toggle(&mut self, ui: &mut egui::Ui, tab: u64, dir: &Path, i18n: &I18n) -> bool {
+        let on = self.is_on(tab);
+        let r = ui
+            .selectable_label(on, i18n.cs_toggle())
+            .on_hover_text(i18n.cs_toggle_tip());
+        if !r.clicked() {
+            return false;
+        }
+        let t = self.tabs.entry(tab).or_default();
+        t.on = !on;
+        if t.on {
+            t.root = dir.to_path_buf();
+            // Start reading the folder now, so the first question is quick.
+            self.checked = None;
+            let root = dir.to_path_buf();
+            self.engine(&root, ui.ctx());
+        }
+        true
+    }
+
+    /// The question box, in place of the filter box while search is on.
+    pub fn field(
+        &mut self,
+        ui: &mut egui::Ui,
+        tab: u64,
+        width: f32,
+        i18n: &I18n,
+        hint: egui::Color32,
+    ) {
+        let Some(t) = self.tabs.get_mut(&tab) else {
+            return;
+        };
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut t.question)
+                .desired_width(width)
+                .min_size(egui::vec2(0.0, 26.0))
+                .hint_text(egui::RichText::new(i18n.cs_field_hint()).color(hint)),
+        );
+        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            self.ask(tab, ui.ctx());
+        }
+    }
+
+    fn ask(&mut self, tab: u64, ctx: &egui::Context) {
+        let Some(t) = self.tabs.get(&tab) else {
+            return;
+        };
+        let question = t.question.trim().to_string();
+        if question.is_empty() {
+            return;
+        }
+        let root = t.root.clone();
+        self.next_id += 1;
+        let id = self.next_id;
+        if let Some(e) = self.engine(&root, ctx) {
+            e.search(id, &question);
+            if let Some(t) = self.tabs.get_mut(&tab) {
+                t.waiting = Some(id);
+            }
+        }
+    }
+
+    /// Status, hints and results under the pane's path bar.
+    pub fn panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        tab: u64,
+        dir: &Path,
+        i18n: &I18n,
+    ) -> Option<PanelAction> {
+        let root = self.tabs.get(&tab)?.root.clone();
+        let status = self.engine(&root, ui.ctx()).map(Engine::status);
+        let meaning_on = self.want.model.is_some();
+        let mut action = None;
+        let t = self.tabs.get_mut(&tab)?;
+        ui_kit::card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(format!("📁 {}", root.display())).small());
+                if dir != root && ui.small_button(i18n.cs_use_this_folder()).clicked() {
+                    t.root = dir.to_path_buf();
+                    t.answer = None;
+                    t.waiting = None;
+                }
+                if ui.small_button(i18n.cs_close()).clicked() {
+                    t.on = false;
+                }
+            });
+            if let Some(s) = &status {
+                status_lines(ui, s, i18n);
+                if !s.has_dictionary {
+                    ui_kit::hint(ui, i18n.cs_no_dictionary());
+                }
+            }
+            if !meaning_on {
+                ui.horizontal_wrapped(|ui| {
+                    ui_kit::hint(ui, i18n.cs_no_model());
+                    if ui.link(i18n.cs_open_settings()).clicked() {
+                        action = Some(PanelAction::OpenSettings);
+                    }
+                });
+            }
+            if t.waiting.is_some() {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new());
+                    ui_kit::hint(ui, i18n.cs_searching());
+                });
+            }
+            if let Some(a) = &t.answer {
+                if let Some(path) = results(ui, a, &root, i18n) {
+                    action = Some(PanelAction::Reveal(path));
+                }
+            }
+        });
+        action
+    }
+}
+
+fn status_lines(ui: &mut egui::Ui, s: &Status, i18n: &I18n) {
+    ui.horizontal_wrapped(|ui| {
+        match &s.phase {
+            Phase::Opening => {
+                ui.add(egui::Spinner::new());
+                ui_kit::hint(ui, i18n.cs_opening());
+            }
+            Phase::Reading { done, total } => {
+                ui.add(egui::Spinner::new());
+                ui_kit::hint(ui, format!("{} {}/{}", i18n.cs_reading(), done, total));
+            }
+            Phase::Embedding { done, total } => {
+                ui.add(egui::Spinner::new());
+                ui_kit::hint(ui, format!("{} {}/{}", i18n.cs_embedding(), done, total));
+            }
+            Phase::Ready => {}
+            Phase::Failed(e) => {
+                ui_kit::toned(ui, format!("{}: {}", i18n.cs_failed(), e), Tone::Danger);
+            }
+        }
+        ui_kit::hint(ui, format!("{} {}", i18n.cs_files(), s.files));
+    });
+    for (on, text) in [
+        (s.truncated, i18n.cs_truncated()),
+        (s.vectors_full, i18n.cs_vectors_full()),
+    ] {
+        if on {
+            ui_kit::toned(ui, text, Tone::Warning);
+        }
+    }
+    if s.watch_error.is_some() {
+        ui_kit::hint(ui, i18n.cs_watch_failed());
+    }
+    if let Some(e) = &s.embed_error {
+        ui_kit::toned(
+            ui,
+            format!("{} ({})", i18n.cs_model_failed(), e),
+            Tone::Warning,
+        );
+    }
+}
+
+/// The answer's files; the one clicked.
+fn results(ui: &mut egui::Ui, a: &Answer, root: &Path, i18n: &I18n) -> Option<PathBuf> {
+    ui.horizontal_wrapped(|ui| {
+        ui_kit::hint(
+            ui,
+            format!(
+                "{} {} · {} ms",
+                i18n.cs_results(),
+                a.hits.len(),
+                a.took.as_millis()
+            ),
+        );
+        if let Meaning::Failed(_) = a.meaning {
+            ui_kit::toned(ui, i18n.cs_model_failed(), Tone::Warning);
+        }
+        if a.model_read {
+            ui_kit::hint(ui, i18n.cs_model_read());
+        }
+    });
+    if a.hits.is_empty() {
+        ui_kit::hint(ui, i18n.cs_no_results());
+        return None;
+    }
+    let mut picked = None;
+    egui::ScrollArea::vertical()
+        .id_salt(("aifm-content-results", a.id))
+        .max_height(220.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for hit in &a.hits {
+                ui.horizontal(|ui| {
+                    if hit.by_words {
+                        ui_kit::chip(ui, i18n.cs_by_words(), Tone::Neutral);
+                    }
+                    if hit.by_meaning {
+                        ui_kit::chip(ui, i18n.cs_by_meaning(), Tone::Accent);
+                    }
+                    let rel = hit.path.strip_prefix(root).unwrap_or(&hit.path);
+                    if ui
+                        .selectable_label(false, rel.display().to_string())
+                        .on_hover_text(i18n.cs_reveal_tip())
+                        .clicked()
+                    {
+                        picked = Some(hit.path.clone());
+                    }
+                });
+            }
+        });
+    picked
+}
+
+/// A dictionary download or removal running on its own thread.
+type Job = Arc<Mutex<Option<Result<(), String>>>>;
+
+/// The search part of the AI settings.
+#[derive(Default)]
+pub struct SearchSettings {
+    dict_job: Option<Job>,
+    message: Option<String>,
+    own: Option<EmbedModel>,
+}
+
+impl SearchSettings {
+    /// Under the meaning-search row of the AI settings. True when the settings changed.
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        cfg: &mut AppConfig,
+        hub: &mut ModelInstallerHub,
+        i18n: &I18n,
+    ) -> bool {
+        let mut changed = false;
+        cfg.search.ensure_builtins();
+        ui.label(egui::RichText::new(i18n.cs_model()).strong());
+        changed |= ui
+            .radio_value(
+                &mut cfg.search.embed_model,
+                String::new(),
+                i18n.cs_model_none(),
+            )
+            .changed();
+        let mut drop_own = None;
+        for m in cfg.search.embed_models.clone() {
+            ui.horizontal_wrapped(|ui| {
+                changed |= ui
+                    .radio_value(&mut cfg.search.embed_model, m.id.clone(), m.label.as_str())
+                    .changed();
+                if m.id == QWEN3_ID {
+                    ui_kit::chip(ui, i18n.cs_recommended(), Tone::Accent);
+                }
+                match m.pinned_feature() {
+                    Some(f) => {
+                        let line = hub.local_model_line(f);
+                        let ready = line.is_ready();
+                        ui_kit::chip(
+                            ui,
+                            if ready {
+                                i18n.cs_installed()
+                            } else {
+                                i18n.cs_not_installed()
+                            },
+                            if ready { Tone::Success } else { Tone::Neutral },
+                        );
+                        if line.can_install() && ui.link(i18n.cs_download()).clicked() {
+                            hub.ask_install(f);
+                        }
+                    }
+                    None => {
+                        let there = m.file.as_ref().is_some_and(|p| p.is_file());
+                        ui_kit::chip(
+                            ui,
+                            if there {
+                                i18n.cs_installed()
+                            } else {
+                                i18n.cs_not_installed()
+                            },
+                            if there { Tone::Success } else { Tone::Warning },
+                        );
+                        if ui.small_button(i18n.cs_remove()).clicked() {
+                            drop_own = Some(m.id.clone());
+                        }
+                    }
+                }
+            });
+            if let Some(p) = m.problem() {
+                ui_kit::toned(ui, p, Tone::Warning);
+            }
+        }
+        if let Some(id) = drop_own {
+            cfg.search.embed_models.retain(|m| m.id != id);
+            if cfg.search.embed_model == id {
+                cfg.search.embed_model.clear();
+            }
+            changed = true;
+        }
+        ui_kit::hint(ui, i18n.cs_lfm_note());
+        ui_kit::hint(ui, i18n.cs_rebuild_note());
+        changed |= self.own_model_ui(ui, cfg, i18n);
+        ui.separator();
+        self.dictionary_ui(ui, hub.layout.clone(), i18n);
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            changed |= ui
+                .checkbox(
+                    &mut cfg.search.read_questions_with_model,
+                    i18n.cs_read_questions(),
+                )
+                .changed();
+            let line = hub.local_model_line(Feature::QueryExtract);
+            let ready = line.is_ready();
+            ui_kit::chip(
+                ui,
+                if ready {
+                    i18n.cs_installed()
+                } else {
+                    i18n.cs_not_installed()
+                },
+                if ready { Tone::Success } else { Tone::Neutral },
+            );
+            if line.can_install() && ui.link(i18n.cs_download()).clicked() {
+                hub.ask_install(Feature::QueryExtract);
+            }
+        });
+        ui_kit::hint(ui, i18n.cs_read_questions_note());
+        ui.separator();
+        if let Some(root) = search_root() {
+            ui_kit::hint(ui, format!("{}: {}", i18n.cs_index_place(), root.display()));
+        }
+        ui_kit::hint(ui, i18n.cs_limits());
+        changed
+    }
+
+    fn own_model_ui(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig, i18n: &I18n) -> bool {
+        let mut changed = false;
+        egui::CollapsingHeader::new(i18n.cs_own_model())
+            .id_salt("aifm-own-embed-model")
+            .show(ui, |ui| {
+                ui_kit::hint(ui, i18n.cs_own_model_note());
+                let m = self.own.get_or_insert_with(|| EmbedModel {
+                    id: String::new(),
+                    file: Some(PathBuf::new()),
+                    ..EmbedModel::default()
+                });
+                egui::Grid::new("aifm-own-embed-grid")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        ui.label(i18n.cs_field_name());
+                        ui.text_edit_singleline(&mut m.label);
+                        ui.end_row();
+                        ui.label(i18n.cs_field_file());
+                        let mut path = m
+                            .file
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default();
+                        if ui.text_edit_singleline(&mut path).changed() {
+                            m.file = Some(PathBuf::from(path.trim()));
+                        }
+                        ui.end_row();
+                        ui.label(i18n.cs_field_query_prefix());
+                        ui.text_edit_singleline(&mut m.query_prefix);
+                        ui.end_row();
+                        ui.label(i18n.cs_field_document_prefix());
+                        ui.text_edit_singleline(&mut m.document_prefix);
+                        ui.end_row();
+                        ui.label(i18n.cs_field_context());
+                        ui.add(egui::DragValue::new(&mut m.context).range(
+                            crate::llm::launch::MIN_CONTEXT..=crate::llm::launch::MAX_CONTEXT,
+                        ));
+                        ui.end_row();
+                        ui.label(i18n.cs_field_dim());
+                        ui.add(egui::DragValue::new(&mut m.dim).range(1..=8192));
+                        ui.end_row();
+                        ui.label(i18n.cs_field_pooling());
+                        let shown = m.pooling.clone().unwrap_or_else(|| "-".into());
+                        egui::ComboBox::from_id_salt("aifm-own-embed-pooling")
+                            .selected_text(shown)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut m.pooling, None, "-");
+                                for p in crate::llm::launch::POOLINGS {
+                                    ui.selectable_value(&mut m.pooling, Some(p.to_string()), p);
+                                }
+                            });
+                        ui.end_row();
+                    });
+                m.id = own_id(&m.label, &cfg.search.embed_models);
+                let problem = m.problem().or_else(|| {
+                    m.label
+                        .trim()
+                        .is_empty()
+                        .then(|| i18n.cs_field_name().to_string())
+                });
+                let mut add = false;
+                ui.horizontal_wrapped(|ui| {
+                    add = ui
+                        .add_enabled(problem.is_none(), egui::Button::new(i18n.cs_add()))
+                        .clicked();
+                    if let Some(p) = &problem {
+                        ui_kit::hint(ui, p.as_str());
+                    }
+                });
+                if add {
+                    let mut m = m.clone();
+                    m.label = m.label.trim().to_string();
+                    cfg.search.embed_models.push(m);
+                    self.own = None;
+                    changed = true;
+                }
+            });
+        changed
+    }
+
+    fn dictionary_ui(&mut self, ui: &mut egui::Ui, layout: Option<Layout>, i18n: &I18n) {
+        if let Some(job) = &self.dict_job {
+            let done = job.lock().unwrap_or_else(|p| p.into_inner()).take();
+            if let Some(r) = done {
+                self.message = r.err();
+                self.dict_job = None;
+            }
+        }
+        let Some(layout) = layout else {
+            return;
+        };
+        let installed = kodic::installed(&layout).is_some();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(i18n.cs_dictionary()).strong());
+            ui_kit::chip(
+                ui,
+                if installed {
+                    i18n.cs_installed()
+                } else {
+                    i18n.cs_not_installed()
+                },
+                if installed {
+                    Tone::Success
+                } else {
+                    Tone::Neutral
+                },
+            );
+            if self.dict_job.is_some() {
+                ui.add(egui::Spinner::new());
+                ui_kit::hint(ui, i18n.cs_working());
+                ui.ctx().request_repaint_after(Duration::from_millis(250));
+            } else if installed {
+                if ui.small_button(i18n.cs_remove()).clicked() {
+                    self.start(layout.clone(), ui.ctx(), false);
+                }
+            } else if ui.small_button(i18n.cs_download()).clicked() {
+                self.start(layout.clone(), ui.ctx(), true);
+            }
+        });
+        ui_kit::hint(ui, i18n.cs_dictionary_note());
+        if let Some(m) = &self.message {
+            ui_kit::toned(ui, m.as_str(), Tone::Danger);
+        }
+    }
+
+    fn start(&mut self, layout: Layout, ctx: &egui::Context, install: bool) {
+        let job: Job = Arc::default();
+        self.dict_job = Some(job.clone());
+        self.message = None;
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let r = if install {
+                let fetcher = crate::llm::fetch::Fetcher::new();
+                kodic::install(&layout, &fetcher, &crate::llm::fetch::Control::default())
+                    .map(|_| ())
+            } else {
+                kodic::remove(&layout)
+            };
+            *job.lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
+            ctx.request_repaint();
+        });
+    }
+}
+
+/// An id for a model the user adds: from its name, unique in `models`.
+fn own_id(label: &str, models: &[EmbedModel]) -> String {
+    let base: String = label
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .take(40)
+        .collect();
+    let base = format!("own-{}", base.trim_matches('-'));
+    let mut id = base.clone();
+    let mut n = 2;
+    while models.iter().any(|m| m.id == id) {
+        id = format!("{base}-{n}");
+        n += 1;
+    }
+    id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_models_get_unique_ids_from_their_names() {
+        let mut models = crate::search::models::builtin_models();
+        assert_eq!(own_id(" My Model ", &models), "own-my-model");
+        models.push(EmbedModel {
+            id: "own-my-model".into(),
+            ..EmbedModel::default()
+        });
+        assert_eq!(own_id("my model", &models), "own-my-model-2");
+        assert_eq!(own_id("", &models), "own-");
+    }
+
+    #[test]
+    fn meaning_search_needs_the_local_route_and_an_installed_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut hub = ModelInstallerHub::new(Some(Layout::new(tmp.path().to_path_buf())));
+        let gguf = tmp.path().join("m.gguf");
+        std::fs::write(&gguf, b"x").unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.search.embed_models.push(EmbedModel {
+            id: "own-m".into(),
+            file: Some(gguf.clone()),
+            ..EmbedModel::default()
+        });
+        cfg.search.embed_model = "own-m".into();
+        // Off: nothing.
+        assert_eq!(Want::of(&cfg, &mut hub).model, None);
+        cfg.ai.set_route(AiFeature::Embed, FeatureRoute::Local);
+        assert_eq!(Want::of(&cfg, &mut hub).model.unwrap().id, "own-m");
+        // A pinned model that is not installed: nothing.
+        cfg.search.embed_model = QWEN3_ID.into();
+        assert_eq!(Want::of(&cfg, &mut hub).model, None);
+        // The question reader too needs its model.
+        assert!(!Want::of(&cfg, &mut hub).read_questions);
+        // A missing file: nothing.
+        cfg.search.embed_model = "own-m".into();
+        std::fs::remove_file(&gguf).unwrap();
+        assert_eq!(Want::of(&cfg, &mut hub).model, None);
+        // No local AI (emergency mode): nothing.
+        let mut none = ModelInstallerHub::new(None);
+        assert_eq!(Want::of(&cfg, &mut none).model, None);
+    }
+}
