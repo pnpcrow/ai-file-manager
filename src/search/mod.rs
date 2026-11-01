@@ -1,0 +1,4 @@
+//! Search in the open folder (PR 11): file names and the text of txt, md, PDF and
+//! docx files, kept in a local index that follows changes to the folder.
+
+pub mod extract;
