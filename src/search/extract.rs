@@ -957,10 +957,236 @@ fn pdf_text(bytes: Vec<u8>, timeout: Duration) -> Result<String, ExtractError> {
             ));
         }
     }
-    match on_reader_thread(timeout, move || pdf_extract::extract_text_from_mem(&bytes))? {
-        Ok(text) => Ok(text),
-        Err(e) => Err(ExtractError::Unreadable(e.to_string())),
+    on_reader_thread(timeout, move || -> Result<String, String> {
+        // As `pdf_extract::extract_text_from_mem`, with the drawing checked first.
+        let doc = pdf_extract::Document::load_mem(&bytes).map_err(|e| e.to_string())?;
+        pdf_drawing_fits(&doc)?;
+        let mut text = String::new();
+        let mut out = pdf_extract::PlainTextOutput::new(&mut text);
+        pdf_extract::output_doc(&doc, &mut out).map_err(|e| e.to_string())?;
+        Ok(text)
+    })?
+    .map_err(ExtractError::Unreadable)
+}
+
+/// Most `Do` (draw an object) steps the reader may take in a PDF, counted through
+/// every object drawn by one drawn.
+const MAX_PDF_DRAWS: u64 = 100_000;
+/// Deepest nesting of objects drawn by objects drawn: the reader goes one level
+/// deeper on its stack each time.
+const MAX_PDF_DRAW_DEPTH: usize = 32;
+/// Most bytes of drawing instructions the reader may go through, counting an object
+/// drawn many times each time: one big object drawn again and again takes time,
+/// though not memory.
+const MAX_PDF_DRAWN_BYTES: u64 = 4 * MAX_PDF_UNPACKED_BYTES;
+/// Most words (numbers, names, operators) in the drawing instructions the reader
+/// holds at once, a page's and those of the objects it is drawing. The reader keeps
+/// about 120 bytes for each.
+const MAX_PDF_WORDS: u64 = 2_000_000;
+/// Longest chain of `/Parent` links from a page that the reader follows.
+const MAX_PDF_PAGE_DEPTH: usize = 64;
+
+/// What the reader does with one piece of drawing instructions, roughly: its length,
+/// the words it parses them into, and the names it may draw (only when it has a
+/// `Do`), with how many times each appears.
+struct Drawing {
+    len: u64,
+    words: u64,
+    draws: std::collections::HashMap<Vec<u8>, u64>,
+}
+
+/// Counts the words in drawing instructions, and the names in them when a `Do` is
+/// among them. Strings are not told apart, so words and names in them count too:
+/// this counts more than the reader parses, never less.
+fn drawing(content: &[u8]) -> Drawing {
+    let mut words = 0u64;
+    let mut names: std::collections::HashMap<Vec<u8>, u64> = Default::default();
+    let mut does = false;
+    let mut i = 0;
+    while i < content.len() {
+        let c = content[i];
+        if pdf_white(c) {
+            i += 1;
+            continue;
+        }
+        words += 1;
+        if c == b'/' {
+            let start = i + 1;
+            i = start;
+            while i < content.len() && !pdf_white(content[i]) && !pdf_delimiter(content[i]) {
+                i += 1;
+            }
+            *names.entry(pdf_name(&content[start..i])).or_default() += 1;
+        } else if pdf_delimiter(c) {
+            i += 1;
+        } else {
+            let start = i;
+            while i < content.len() && !pdf_white(content[i]) && !pdf_delimiter(content[i]) {
+                i += 1;
+            }
+            does |= &content[start..i] == b"Do";
+        }
     }
+    if !does {
+        names.clear();
+    }
+    Drawing {
+        len: content.len() as u64,
+        words,
+        draws: names,
+    }
+}
+
+/// A name with its `#xx` escapes undone, as the reader reads it.
+fn pdf_name(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let hex = raw
+            .get(i + 1..i + 3)
+            .and_then(|h| std::str::from_utf8(h).ok());
+        match (raw[i], hex.and_then(|h| u8::from_str_radix(h, 16).ok())) {
+            (b'#', Some(b)) => {
+                out.push(b);
+                i += 3;
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Whether pdf-extract can draw the pages of `doc` without running out of stack,
+/// memory or time: it follows `/Parent` links up from each page and draws an object
+/// for each `Do` with no limit of its own, so a loop of either would never end and a
+/// big object drawn many times would take very long. Walks every page the way the
+/// reader will, counting more than it does where unsure.
+fn pdf_drawing_fits(doc: &pdf_extract::Document) -> Result<(), String> {
+    use pdf_extract::{Dictionary, Object, ObjectId};
+    let deref = |o: &'_ Object| -> Option<Object> {
+        match o {
+            Object::Reference(id) => doc.get_object(*id).ok().cloned(),
+            o => Some(o.clone()),
+        }
+    };
+    struct Walk<'a> {
+        doc: &'a pdf_extract::Document,
+        cache: std::collections::HashMap<ObjectId, std::rc::Rc<Drawing>>,
+        draws: u64,
+        bytes: u64,
+        stack: Vec<ObjectId>,
+        words: u64,
+    }
+    const TOO_COMPLEX: &str = "the PDF draws too much to read";
+    impl Walk<'_> {
+        fn draw(
+            &mut self,
+            d: &Drawing,
+            resources: &Dictionary,
+            times: u64,
+            deref: &dyn Fn(&Object) -> Option<Object>,
+        ) -> Result<(), String> {
+            self.bytes = self.bytes.saturating_add(d.len.saturating_mul(times));
+            self.words += d.words;
+            if self.bytes > MAX_PDF_DRAWN_BYTES || self.words > MAX_PDF_WORDS {
+                return Err(TOO_COMPLEX.into());
+            }
+            let xobjects = resources
+                .get(b"XObject")
+                .ok()
+                .and_then(deref)
+                .and_then(|x| x.as_dict().ok().cloned());
+            if let Some(xobjects) = xobjects.filter(|_| !d.draws.is_empty()) {
+                for (name, target) in xobjects.iter() {
+                    let Some(&n) = d.draws.get(name) else {
+                        continue;
+                    };
+                    let Object::Reference(id) = target else {
+                        continue;
+                    };
+                    let Ok(stream) = self.doc.get_object(*id).and_then(Object::as_stream) else {
+                        continue;
+                    };
+                    if self.stack.contains(id) || self.stack.len() >= MAX_PDF_DRAW_DEPTH {
+                        return Err(TOO_COMPLEX.into());
+                    }
+                    let times = times.saturating_mul(n);
+                    self.draws = self.draws.saturating_add(times);
+                    if self.draws > MAX_PDF_DRAWS {
+                        return Err(TOO_COMPLEX.into());
+                    }
+                    let inner = match self.cache.get(id) {
+                        Some(d) => d.clone(),
+                        None => {
+                            let content = if stream.filters().is_ok() {
+                                stream
+                                    .decompressed_content()
+                                    .unwrap_or_else(|_| stream.content.clone())
+                            } else {
+                                stream.content.clone()
+                            };
+                            let d = std::rc::Rc::new(drawing(&content));
+                            self.cache.insert(*id, d.clone());
+                            d
+                        }
+                    };
+                    let own = stream
+                        .dict
+                        .get(b"Resources")
+                        .ok()
+                        .and_then(deref)
+                        .and_then(|r| r.as_dict().ok().cloned());
+                    self.stack.push(*id);
+                    self.draw(&inner, own.as_ref().unwrap_or(resources), times, deref)?;
+                    self.stack.pop();
+                }
+            }
+            self.words -= d.words;
+            Ok(())
+        }
+    }
+    let mut walk = Walk {
+        doc,
+        cache: Default::default(),
+        draws: 0,
+        bytes: 0,
+        stack: Vec::new(),
+        words: 0,
+    };
+    let empty = Dictionary::new();
+    for (_, page) in doc.get_pages() {
+        // Up the `/Parent` links, as the reader looks for `/Resources` and `/MediaBox`.
+        let mut seen = vec![page];
+        let mut resources = None;
+        let mut at = doc.get_dictionary(page).ok();
+        while let Some(dict) = at {
+            if resources.is_none() {
+                resources = dict
+                    .get(b"Resources")
+                    .ok()
+                    .and_then(deref)
+                    .and_then(|r| r.as_dict().ok().cloned());
+            }
+            let parent = dict.get(b"Parent").and_then(Object::as_reference).ok();
+            if let Some(id) = parent {
+                if seen.contains(&id) || seen.len() > MAX_PDF_PAGE_DEPTH {
+                    return Err("the PDF's pages link in a loop".into());
+                }
+                seen.push(id);
+            }
+            at = parent.and_then(|id| doc.get_dictionary(id).ok());
+        }
+        let Ok(content) = doc.get_page_content(page) else {
+            continue;
+        };
+        let d = drawing(&content);
+        drop(content);
+        walk.draw(&d, resources.as_ref().unwrap_or(&empty), 1, &deref)?;
+    }
+    Ok(())
 }
 
 /// PDF reader threads still running: one that timed out goes on in the background
@@ -1621,6 +1847,190 @@ pub(crate) mod tests {
         assert_eq!(
             pdf_unpacked_size(&xref, u64::MAX),
             Err(Uncountable::Encrypted)
+        );
+    }
+
+    /// A one-page PDF whose page draws `page` with the forms in `forms`: name, own
+    /// form names (`None`: no resources of its own), and drawing instructions. Forms
+    /// are numbered from 10 in order; a form's own names point at forms by index.
+    fn forms_pdf(page: &[u8], page_forms: &[(&str, usize)], forms: &[FormSpec]) -> Vec<u8> {
+        use lopdf::{dictionary, Document, Object, Stream};
+        let mut doc = Document::with_version("1.5");
+        let ids: Vec<lopdf::ObjectId> = (0..forms.len()).map(|i| (10 + i as u32, 0)).collect();
+        doc.max_id = 10 + forms.len() as u32;
+        let names = |list: &[(&str, usize)]| {
+            let mut d = lopdf::Dictionary::new();
+            for (n, i) in list {
+                d.set(*n, Object::Reference(ids[*i]));
+            }
+            d
+        };
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        for (i, f) in forms.iter().enumerate() {
+            let mut dict = dictionary! {
+                "Type" => "XObject", "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            };
+            if let Some(own) = f.own {
+                dict.set(
+                    "Resources",
+                    dictionary! { "XObject" => names(own), "Font" => dictionary! { "F1" => font } },
+                );
+            }
+            doc.objects.insert(
+                ids[i],
+                Object::Stream(Stream::new(dict, f.content.to_vec())),
+            );
+        }
+        let pages = doc.new_object_id();
+        let content = doc.add_object(Stream::new(dictionary! {}, page.to_vec()));
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => content,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => font },
+                "XObject" => names(page_forms),
+            },
+        });
+        doc.objects.insert(
+            pages,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1,
+            }),
+        );
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", catalog);
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
+    struct FormSpec<'a> {
+        own: Option<&'a [(&'a str, usize)]>,
+        content: &'a [u8],
+    }
+
+    /// Drawing loops, deep nesting, one object drawn too often and too many words
+    /// are refused before the reader starts; forms drawn a few times, and names used
+    /// again inside a form for another form, are read.
+    #[test]
+    fn pdfs_that_draw_too_much_are_not_read() {
+        let text = b"BT /F1 12 Tf 72 700 Td (formmarker) Tj ET".as_slice();
+        let refused = |pdf: Vec<u8>, why: &str| {
+            let started = std::time::Instant::now();
+            let r = pdf_text(pdf, PDF_TIMEOUT);
+            assert!(
+                matches!(&r, Err(ExtractError::Unreadable(e)) if e.contains("draws too much")),
+                "{why}: {r:?}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(10), "{why}");
+        };
+        // A form drawing itself through the page's names, and two drawing each other.
+        let me = FormSpec {
+            own: None,
+            content: b"/Fm1 Do",
+        };
+        refused(forms_pdf(b"/Fm1 Do", &[("Fm1", 0)], &[me]), "itself");
+        let a = FormSpec {
+            own: Some(&[("B", 1)]),
+            content: b"/B Do",
+        };
+        let b = FormSpec {
+            own: Some(&[("A", 0)]),
+            content: b"/A Do",
+        };
+        refused(forms_pdf(b"/A Do", &[("A", 0)], &[a, b]), "each other");
+        // An escaped name is the same name.
+        let me = FormSpec {
+            own: Some(&[("Fm1", 0)]),
+            content: b"/F#6d1 Do",
+        };
+        refused(forms_pdf(b"/Fm1 Do", &[("Fm1", 0)], &[me]), "escaped");
+        // Forty forms each drawing the next.
+        let deep: Vec<(String, usize)> = (0..40).map(|i| (format!("N{}", i + 1), i + 1)).collect();
+        let own: Vec<Vec<(&str, usize)>> =
+            deep.iter().map(|(n, i)| vec![(n.as_str(), *i)]).collect();
+        let contents: Vec<String> = deep.iter().map(|(n, _)| format!("/{n} Do")).collect();
+        let mut forms: Vec<FormSpec> = (0..40)
+            .map(|i| FormSpec {
+                own: Some(&own[i]),
+                content: contents[i].as_bytes(),
+            })
+            .collect();
+        forms.push(FormSpec {
+            own: None,
+            content: text,
+        });
+        refused(forms_pdf(b"/N0 Do", &[("N0", 0)], &forms), "deep");
+        // One 1 MiB form drawn 600 times.
+        let big = vec![b' '; 1 << 20];
+        let page = b"/Big Do\n".repeat(600);
+        let f = FormSpec {
+            own: None,
+            content: &big,
+        };
+        refused(forms_pdf(&page, &[("Big", 0)], &[f]), "drawn often");
+        // Two forms drawing each other 400 times, three levels deep: 64 million draws.
+        let fan = b"/X Do ".repeat(400);
+        let leaf = FormSpec {
+            own: None,
+            content: text,
+        };
+        let mid = FormSpec {
+            own: Some(&[("X", 0)]),
+            content: &fan,
+        };
+        let top = FormSpec {
+            own: Some(&[("X", 1)]),
+            content: &fan,
+        };
+        refused(forms_pdf(&fan, &[("X", 2)], &[leaf, mid, top]), "fan");
+        // Too many words on one page.
+        let words = b"0 ".repeat(MAX_PDF_WORDS as usize + 1);
+        refused(forms_pdf(&words, &[], &[]), "words");
+
+        // Read: a form drawn three times, holding a form of its own under a name the
+        // page uses for it.
+        let outer = FormSpec {
+            own: Some(&[("Fm1", 1)]),
+            content: b"/Fm1 Do",
+        };
+        let inner = FormSpec {
+            own: Some(&[]),
+            content: text,
+        };
+        let pdf = forms_pdf(b"/Fm1 Do /Fm1 Do /Fm1 Do", &[("Fm1", 0)], &[outer, inner]);
+        let read = pdf_text(pdf, PDF_TIMEOUT).unwrap();
+        assert_eq!(read.matches("formmarker").count(), 3, "{read:?}");
+    }
+
+    /// Pages whose `/Parent` links loop: the reader would follow them for ever
+    /// looking for `/Resources`.
+    #[test]
+    fn pages_whose_parents_loop_are_not_read() {
+        use lopdf::{dictionary, Document, Object, Stream};
+        let mut doc = Document::with_version("1.5");
+        let pages = doc.new_object_id();
+        let content = doc.add_object(Stream::new(dictionary! {}, b"BT ET".to_vec()));
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => content,
+        });
+        doc.objects.insert(
+            pages,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1, "Parent" => pages,
+            }),
+        );
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", catalog);
+        let mut pdf = Vec::new();
+        doc.save_to(&mut pdf).unwrap();
+        let r = pdf_text(pdf, PDF_TIMEOUT);
+        assert!(
+            matches!(&r, Err(ExtractError::Unreadable(e)) if e.contains("loop")),
+            "{r:?}"
         );
     }
 
