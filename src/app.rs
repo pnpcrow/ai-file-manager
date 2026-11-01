@@ -1819,18 +1819,27 @@ impl AiCommanderApp {
                     self.render_nav_sidebar(ui, ctx, win_idx);
                 });
         }
-        if win_idx == 0 && ai_panel_shown(self.ai_panel_open, self.config.ai.large_ai_enabled) {
+        let ai_shown =
+            win_idx == 0 && ai_panel_shown(self.ai_panel_open, self.config.ai.large_ai_enabled);
+        if ai_shown {
             self.render_ai_panel(ctx, inert);
         }
+        // What the preview may take beside the AI panel, keeping the file list usable.
+        let room = ctx.available_rect().width() - crate::explorer_ui::LIST_MIN_WIDTH;
         if preview_pane_shown(
             self.config.layout.show_preview_pane,
             self.config.layout.pane_orientation,
-            win_idx == 0 && self.ai_panel_open,
+            ai_shown,
+            room,
         ) {
-            egui::SidePanel::right(format!("preview_{win_idx}"))
+            let mut panel = egui::SidePanel::right(format!("preview_{win_idx}"))
                 .resizable(!inert)
                 .default_width(crate::explorer_ui::PREVIEW_WIDTH)
-                .min_width(crate::explorer_ui::PREVIEW_MIN_WIDTH)
+                .min_width(crate::explorer_ui::PREVIEW_MIN_WIDTH);
+            if ai_shown {
+                panel = panel.max_width(room);
+            }
+            panel
                 .frame(
                     egui::Frame::none()
                         .fill(palette.bg_surface)
@@ -3576,10 +3585,13 @@ impl AiCommanderApp {
     }
 }
 
-/// The preview pane belongs to the explorer (one pane) and gives its room to the
-/// AI panel while that is open.
-fn preview_pane_shown(enabled: bool, panes: PaneOrientation, ai_panel_open: bool) -> bool {
-    enabled && panes == PaneOrientation::SinglePane && !ai_panel_open
+/// The preview pane belongs to the explorer (one pane). Beside the AI panel it shows
+/// while `room` (the width left after the navigation and AI panels, less the file
+/// list's minimum) fits its minimum width; in a narrower window the AI panel wins.
+fn preview_pane_shown(enabled: bool, panes: PaneOrientation, ai_shown: bool, room: f32) -> bool {
+    enabled
+        && panes == PaneOrientation::SinglePane
+        && (!ai_shown || room >= crate::explorer_ui::PREVIEW_MIN_WIDTH)
 }
 
 /// The button a file dialog's user pressed.
@@ -4376,6 +4388,11 @@ mod modal_focus_tests {
     }
 
     fn run(app: &mut AiCommanderApp, ctx: &egui::Context, keys: &[egui::Key]) {
+        run_at(app, ctx, keys, 1600.0);
+    }
+
+    /// [`run`] with a window `width` points wide.
+    fn run_at(app: &mut AiCommanderApp, ctx: &egui::Context, keys: &[egui::Key], width: f32) {
         let events = keys
             .iter()
             .map(|&key| egui::Event::Key {
@@ -4389,7 +4406,7 @@ mod modal_focus_tests {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(1600.0, 1000.0),
+                egui::vec2(width, 1000.0),
             )),
             // Long frames, so windows finish fading in (and take input) at once.
             predicted_dt: 1.0,
@@ -4533,8 +4550,8 @@ mod modal_focus_tests {
         let with_ai = egui::Context::default();
         run(&mut app, &with_ai, &[]);
         assert!(panel_shown(&with_ai, "ai_panel"));
-        // The preview gives its room to the AI panel.
-        assert!(!panel_shown(&with_ai, "preview_0"));
+        // A wide window shows the preview beside the AI panel.
+        assert!(panel_shown(&with_ai, "preview_0"));
         app.execute_toolbar_action(ToolbarActionKind::AiSidebarToggle, &ctx, 0);
         assert!(!app.ai_panel_open);
         let fresh = egui::Context::default();
@@ -4556,6 +4573,43 @@ mod modal_focus_tests {
         app.ai_panel_open = true;
         run(&mut app, &ctx, &[]);
         assert!(!panel_shown(&ctx, "ai_panel"));
+        // The preview follows the panel actually shown, not the open flag.
+        assert!(panel_shown(&ctx, "preview_0"));
+        let narrow = egui::Context::default();
+        run_at(&mut app, &narrow, &[], 1000.0);
+        assert!(panel_shown(&narrow, "preview_0"));
+    }
+
+    fn panel_width(ctx: &egui::Context, id: &str) -> Option<f32> {
+        egui::containers::panel::PanelState::load(ctx, egui::Id::new(id)).map(|s| s.rect.width())
+    }
+
+    /// The preview stays beside the AI panel while the file list keeps its minimum
+    /// width; in a narrow window only the AI panel is shown.
+    #[test]
+    fn the_preview_stays_beside_the_ai_panel_when_there_is_room() {
+        use crate::explorer_ui::{LIST_MIN_WIDTH, PREVIEW_MIN_WIDTH};
+        for (width, preview) in [
+            (1600.0, true),
+            (1280.0, true),
+            (1100.0, false),
+            (900.0, false),
+        ] {
+            let (_tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, true);
+            app.ai_settings.open = false;
+            let ctx = egui::Context::default();
+            run_at(&mut app, &ctx, &[], width);
+            run_at(&mut app, &ctx, &[], width);
+            assert!(panel_shown(&ctx, "ai_panel"), "{width}");
+            assert_eq!(panel_shown(&ctx, "preview_0"), preview, "{width}");
+            if preview {
+                let used = panel_width(&ctx, "nav_0").unwrap()
+                    + panel_width(&ctx, "ai_panel").unwrap()
+                    + panel_width(&ctx, "preview_0").unwrap();
+                assert!(used + LIST_MIN_WIDTH <= width + 1.0, "{width}: {used}");
+                assert!(panel_width(&ctx, "preview_0").unwrap() >= PREVIEW_MIN_WIDTH - 1.0);
+            }
+        }
     }
 
     /// Commander panes fill the window: no preview pane there.

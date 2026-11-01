@@ -16,6 +16,8 @@ pub const NAV_WIDTH: f32 = 232.0;
 pub const NAV_MIN_WIDTH: f32 = 200.0;
 pub const PREVIEW_WIDTH: f32 = 340.0;
 pub const PREVIEW_MIN_WIDTH: f32 = 280.0;
+/// The narrowest the file list gets beside the preview and AI panels.
+pub const LIST_MIN_WIDTH: f32 = 360.0;
 pub const NAV_ROW: f32 = 30.0;
 pub const HEADER_ROW: f32 = 28.0;
 pub const ICON: f32 = 16.0;
