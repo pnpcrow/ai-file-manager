@@ -242,14 +242,12 @@ struct Todo {
     last_commit: Option<Instant>,
 }
 
-/// Whether a watcher event can change a file: made, written, renamed or removed.
-/// Opening, reading and closing do not.
+/// Whether a watcher event can change a file. Opening, reading and closing do not;
+/// events of unknown kind (`Any`, `Other`: some watchers, macOS's when it lost
+/// track) may, and an unchanged file costs only a look at its size and times.
 fn changes_files(kind: &notify_debouncer_full::notify::EventKind) -> bool {
     use notify_debouncer_full::notify::EventKind;
-    matches!(
-        kind,
-        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-    )
+    !matches!(kind, EventKind::Access(_))
 }
 
 impl Worker {
@@ -736,7 +734,7 @@ mod tests {
     }
 
     /// Opening, reading and closing files are not changes; making, writing, renaming
-    /// and removing are.
+    /// and removing are, and so are events of unknown kind.
     #[test]
     fn only_changes_to_files_count() {
         use notify_debouncer_full::notify::event::{
@@ -749,7 +747,8 @@ mod tests {
         assert!(!changes_files(&EventKind::Access(AccessKind::Close(
             AccessMode::Read
         ))));
-        assert!(!changes_files(&EventKind::Any));
+        assert!(changes_files(&EventKind::Any));
+        assert!(changes_files(&EventKind::Other));
         assert!(changes_files(&EventKind::Create(CreateKind::File)));
         assert!(changes_files(&EventKind::Modify(ModifyKind::Any)));
         assert!(changes_files(&EventKind::Modify(ModifyKind::Name(
