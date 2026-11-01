@@ -1042,7 +1042,18 @@ fn drawing(content: &[u8]) -> Drawing {
             while i < content.len() && !pdf_white(content[i]) && !pdf_delimiter(content[i]) {
                 i += 1;
             }
-            does |= &content[start..i] == b"Do";
+            // The reader splits glued words, `0Do` or `0-0`, as below.
+            let run = &content[start..i];
+            let mut j = 0;
+            while j < run.len() {
+                let len = pdf_word_len(&run[j..]);
+                does |= &run[j..j + len] == b"Do";
+                j += len;
+                // The first word is counted above.
+                if j < run.len() {
+                    words += 1;
+                }
+            }
         }
     }
     if !does {
@@ -1052,6 +1063,20 @@ fn drawing(content: &[u8]) -> Drawing {
         len: content.len() as u64,
         words,
         draws: names,
+    }
+}
+
+/// Length of the word at the start of `run` (no space or delimiter in it), split as
+/// the reader splits: a number (`-1.5`), an operator (`Do`, `T*`) or one other byte.
+fn pdf_word_len(run: &[u8]) -> usize {
+    let operator = |c: u8| c.is_ascii_alphabetic() || matches!(c, b'*' | b'\'' | b'"');
+    let digit = |c: u8| c.is_ascii_digit() || c == b'.';
+    match run.first() {
+        None => 0,
+        Some(b'+' | b'-') => 1 + run[1..].iter().take_while(|&&c| digit(c)).count(),
+        Some(&c) if digit(c) => run.iter().take_while(|&&c| digit(c)).count(),
+        Some(&c) if operator(c) => run.iter().take_while(|&&c| operator(c)).count(),
+        Some(_) => 1,
     }
 }
 
@@ -1883,6 +1908,20 @@ pub(crate) mod tests {
         assert!(extract(&ok).unwrap().unwrap().contains("still reading"));
     }
 
+    /// Words are split where the reader splits them.
+    #[test]
+    fn glued_words_are_split_as_the_reader_splits_them() {
+        let d = drawing(b"0-0-.5 0q0q T*1.5Tc");
+        assert_eq!(d.words, 10);
+        assert!(d.draws.is_empty(), "no Do");
+        let d = drawing(b"/Fm1 0Do");
+        assert_eq!(d.words, 3);
+        assert_eq!(d.draws.get(b"Fm1".as_slice()), Some(&1));
+        let d = drawing(b"/Fm1 Do0");
+        assert_eq!(d.draws.get(b"Fm1".as_slice()), Some(&1));
+        assert!(drawing(b"/Fm1 Don").draws.is_empty(), "Don is not Do");
+    }
+
     struct FormSpec<'a> {
         own: Option<&'a [(&'a str, usize)]>,
         content: &'a [u8],
@@ -1977,6 +2016,16 @@ pub(crate) mod tests {
         // Too many words on one page.
         let words = b"0 ".repeat(MAX_PDF_WORDS as usize + 1);
         refused(forms_pdf(&words, &[], &[]), "words");
+        // Words glued together count one by one.
+        let glued = b"0-".repeat(MAX_PDF_WORDS as usize + 1);
+        refused(forms_pdf(&glued, &[], &[]), "glued numbers");
+        let glued = b"0q".repeat(MAX_PDF_WORDS as usize / 2 + 1);
+        refused(forms_pdf(&glued, &[], &[]), "glued operators");
+        let me = FormSpec {
+            own: Some(&[("Fm1", 0)]),
+            content: b"/Fm1 0Do",
+        };
+        refused(forms_pdf(b"/Fm1 0Do", &[("Fm1", 0)], &[me]), "glued draw");
 
         // Read: a form drawn three times, holding a form of its own under a name the
         // page uses for it.
