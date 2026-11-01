@@ -176,7 +176,8 @@ pub struct SearchConfig {
     pub embed_models: Vec<EmbedModel>,
     /// [`EmbedModel::id`] of the picked model; empty when none is picked.
     pub embed_model: String,
-    /// Read questions with the downloaded LFM2-350M-Extract when it is installed.
+    /// Read questions with the downloaded LFM2-350M-Extract when it is installed. Off
+    /// by default: in the Korean benchmark it added wrong dates to 4 of 7 questions.
     pub read_questions_with_model: bool,
 }
 
@@ -185,7 +186,7 @@ impl Default for SearchConfig {
         SearchConfig {
             embed_models: builtin_models(),
             embed_model: String::new(),
-            read_questions_with_model: true,
+            read_questions_with_model: false,
         }
     }
 }
@@ -286,7 +287,7 @@ mod tests {
         let ids: Vec<&str> = c.embed_models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, [QWEN3_ID, LFM_ID, "my-model"]);
         assert_eq!(c.selected().map(|m| m.id.as_str()), Some("my-model"));
-        assert!(c.read_questions_with_model);
+        assert!(!c.read_questions_with_model);
         c.ensure_builtins();
         assert_eq!(c.embed_models.len(), 3);
     }
