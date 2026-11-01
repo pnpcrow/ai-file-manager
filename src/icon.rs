@@ -75,6 +75,16 @@ mod tests {
         }
     }
 
+    /// Bytes that are not a PNG give the 1x1 transparent icon, not a panic.
+    #[test]
+    fn bad_bytes_give_a_blank_one_pixel_icon() {
+        for bad in [&b""[..], b"not a png", &APP_ICON_64_PNG[..40]] {
+            assert_eq!(decode(bad), (1, 1, vec![0, 0, 0, 0]));
+        }
+        // An ICO is a valid image but not a PNG: it is refused too.
+        assert_eq!(decode(APP_ICON_ICO), (1, 1, vec![0, 0, 0, 0]));
+    }
+
     #[test]
     fn the_windows_icon_has_every_size_explorer_asks_for() {
         assert_eq!(&APP_ICON_ICO[0..4], &[0, 0, 1, 0]);
