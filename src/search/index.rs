@@ -392,17 +392,18 @@ impl FolderIndex {
     /// Makes changes searchable and writes what is known to disk.
     pub fn commit(&mut self) -> Result<(), String> {
         self.text.commit()?;
-        write_atomic(
-            &self.dir.join(STATE_FILE),
-            &serde_json::to_vec(&self.state).map_err(|e| e.to_string())?,
-        )?;
+        // Vectors first: a changed file's old vectors are gone from disk before the
+        // file list says it was read, so a stop in between reads it again.
         if self.vectors_dirty {
             if let Some((key, v)) = &self.vectors {
                 v.save(&self.vectors_path(key))?;
             }
             self.vectors_dirty = false;
         }
-        Ok(())
+        write_atomic(
+            &self.dir.join(STATE_FILE),
+            &serde_json::to_vec(&self.state).map_err(|e| e.to_string())?,
+        )
     }
 
     fn vectors_dir(&self) -> PathBuf {
@@ -1028,6 +1029,37 @@ mod tests {
         assert!(e.contains("3 numbers, not 16"), "{e}");
         assert!(ix.pending_embeddings().is_empty());
         assert_eq!(ix.vector_count(), 0);
+    }
+
+    #[test]
+    fn a_stop_while_saving_leaves_no_old_vectors_for_a_changed_file() {
+        let t = setup(&[("a.txt", "aaaa")]);
+        let m = model(16);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        ix.set_model(Some(&m)).unwrap();
+        embed_all(&mut ix, &m);
+        let vf = t
+            .dir
+            .join("vectors")
+            .join(vectors::file_name(&m.index_key()));
+        let old = fs::read(&vf).unwrap();
+        // The file changes; saving its vectors fails (as if the app stopped there).
+        fs::write(t.root.join("a.txt"), "bbbb bbbb").unwrap();
+        ix.update("a.txt").unwrap();
+        fs::remove_file(&vf).unwrap();
+        fs::create_dir(&vf).unwrap();
+        assert!(ix.commit().is_err());
+        drop(ix);
+        fs::remove_dir(&vf).unwrap();
+        fs::write(&vf, &old).unwrap();
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        ix.set_model(Some(&m)).unwrap();
+        let c = ix.scan();
+        for r in &c.changed {
+            ix.update(r).unwrap();
+        }
+        assert_eq!(ix.pending_embeddings(), ["a.txt"], "embedded again");
     }
 
     #[test]
