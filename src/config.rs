@@ -2645,7 +2645,14 @@ impl AppConfig {
             // Unknown whether the parked key is still there: decide on a later start.
             return false;
         }
-        if parked.is_empty() || self.ai.key(&id) != parked {
+        if parked.is_empty() {
+            // The parked entry is gone (the app stopped after deleting it, before
+            // config.json was written again): nothing is parked any more.
+            self.ai.legacy_key_parked = false;
+            self.ai.parked_key_adopted_by = None;
+            return true;
+        }
+        if self.ai.key(&id) != parked {
             self.ai.parked_key_adopted_by = None;
             return true;
         }

@@ -1358,3 +1358,23 @@ fn an_empty_key_store_entry_never_leads_to_deleting_the_parked_key() {
     assert_eq!(store.peek(&id).as_deref(), Some(KEY));
     assert_eq!(store.peek(LEGACY_CONNECTION_ID), None);
 }
+
+#[test]
+fn a_parked_entry_deleted_before_the_last_save_clears_the_parked_flag() {
+    // Probes S3/S4: the parked entry was deleted, but config.json was not written
+    // again, so it still says an adoption is pending and a key is parked.
+    let store = Arc::new(MemoryKeyStore::new());
+    let (_dir, path, mut cfg, id) = adopted(&store);
+    store.set(&id, &KEY.into()).unwrap();
+    store.delete(LEGACY_CONNECTION_ID).unwrap();
+    cfg.ai
+        .connections
+        .iter_mut()
+        .for_each(|c| c.has_api_key = true);
+    cfg.save_to(&path).unwrap();
+    let next = load(&path, &store);
+    assert_eq!(next.ai.key(&id).expose(), KEY);
+    assert!(!next.ai.legacy_key_parked);
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("legacy_key_parked") && !text.contains("parked_key_adopted_by"));
+}
