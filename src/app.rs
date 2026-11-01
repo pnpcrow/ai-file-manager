@@ -3135,14 +3135,13 @@ impl AiCommanderApp {
                         ui.label(egui::RichText::new(i18n.rename_error(e)).color(p.danger));
                     }
                     ui.add_space(10.0);
-                    let choice = dialog_buttons(
+                    dialog_buttons(
                         ui,
                         i18n.dlg_rename(),
                         live.is_none(),
                         None,
                         i18n.common_cancel(),
-                    );
-                    choice
+                    )
                 });
                 let entered = ctx.input(|i| i.key_pressed(egui::Key::Enter));
                 let confirm = match shown.inner.flatten() {
