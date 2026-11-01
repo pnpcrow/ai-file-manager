@@ -509,7 +509,10 @@ impl FolderIndex {
             _ => Vec::new(),
         };
         let mut order: Vec<String> = if by_words.is_empty() && by_meaning.is_empty() {
-            if intent.has_text() || query_vector.is_some() || !intent.has_filters() {
+            if intent.has_text()
+                || query_vector.is_some()
+                || (!intent.has_filters() && intent.sort.is_none())
+            {
                 Vec::new()
             } else {
                 // Only filters ("지난주 PDF"): every file that passes.
@@ -726,6 +729,15 @@ mod tests {
         assert_eq!(
             names(&ix.search(&largest, None, 10).unwrap()),
             ["c.txt", "b.txt"]
+        );
+        // An order alone ("가장 큰 파일") lists the whole folder in that order.
+        let oldest = SearchIntent {
+            sort: Some(SortKey::Oldest),
+            ..SearchIntent::default()
+        };
+        assert_eq!(
+            names(&ix.search(&oldest, None, 10).unwrap()),
+            ["c.txt", "b.txt", "a.pdf"]
         );
         // No text and no filters: nothing, rather than the whole folder.
         assert!(ix
