@@ -464,10 +464,12 @@ impl Worker {
                     if ix.skipped(&rel) {
                         continue;
                     }
-                    if p.is_dir() {
+                    // Not `is_dir`: that follows a link out of the folder.
+                    if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
                         // A folder moved in: its files.
                         for e in walkdir::WalkDir::new(&p)
                             .follow_links(false)
+                            .follow_root_links(false)
                             .into_iter()
                             .flatten()
                             .filter(|e| e.file_type().is_file())
@@ -726,6 +728,38 @@ mod tests {
             assert!(Instant::now() < until, "{:?} {:?}", names(&a), names(&gone));
             std::thread::sleep(Duration::from_millis(200));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_folder_is_not_followed_out_of_the_folder() {
+        let s = setup();
+        let outside = s._tmp.path().join("outside");
+        std::fs::create_dir_all(outside.join("deep")).unwrap();
+        std::fs::write(outside.join("secret.txt"), "zebrasecret").unwrap();
+        std::fs::write(outside.join("deep/secret2.txt"), "quokkasecret").unwrap();
+        let e = start(&s, None, Fake::new("{}"), false);
+        wait(&e, "read", |s| s.phase == Phase::Ready && s.files == 3);
+        std::os::unix::fs::symlink(&outside, s.root.join("linkdir")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), s.root.join("link.txt")).unwrap();
+        // A file made after the links: once it is found, the links were seen too.
+        std::fs::write(s.root.join("later.txt"), "wombatmarker").unwrap();
+        let until = Instant::now() + Duration::from_secs(20);
+        while ask(&e, 1, "wombatmarker").hits.is_empty() {
+            assert!(Instant::now() < until, "the new file was not seen");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        for (id, q) in [(2, "zebrasecret"), (3, "quokkasecret")] {
+            assert!(ask(&e, id, q).hits.is_empty(), "{q} found through a link");
+        }
+        e.rescan();
+        std::thread::sleep(Duration::from_millis(500));
+        wait(&e, "rescan", |s| s.phase == Phase::Ready);
+        for (id, q) in [(4, "zebrasecret"), (5, "quokkasecret")] {
+            assert!(ask(&e, id, q).hits.is_empty(), "{q} found after a rescan");
+        }
+        assert_eq!(e.status().files, 4);
     }
 
     #[test]

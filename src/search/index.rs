@@ -201,6 +201,18 @@ impl FolderIndex {
             || self.full(rel).starts_with(&self.dir)
     }
 
+    /// Whether `rel` is reached through a link (or a folder no longer there): a
+    /// linked folder can point anywhere, so search never reads through one.
+    pub fn through_link(&self, rel: &str) -> bool {
+        let mut p = self.root.clone();
+        let mut parts: Vec<&str> = rel.split('/').collect();
+        parts.pop();
+        parts.into_iter().any(|part| {
+            p.push(part);
+            !fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir())
+        })
+    }
+
     /// Compares the folder with what was indexed: size and time, at app start.
     pub fn scan(&self) -> Changes {
         let mut seen = BTreeSet::new();
@@ -251,7 +263,7 @@ impl FolderIndex {
     pub fn update(&mut self, rel: &str) -> Result<(), String> {
         let path = self.full(rel);
         let meta = fs::symlink_metadata(&path).ok().filter(|m| m.is_file());
-        let Some(meta) = meta.filter(|_| !self.skipped(rel)) else {
+        let Some(meta) = meta.filter(|_| !self.skipped(rel) && !self.through_link(rel)) else {
             self.forget(rel);
             return Ok(());
         };
@@ -404,6 +416,10 @@ impl FolderIndex {
         embed: &mut Embed<'_>,
     ) -> Result<usize, String> {
         if self.vectors.is_none() {
+            return Ok(0);
+        }
+        if self.through_link(rel) {
+            self.embed_failed.insert(rel.to_string());
             return Ok(0);
         }
         let text = match extract::extract(&self.full(rel)) {
@@ -949,6 +965,34 @@ mod tests {
         let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
         ix.set_model(Some(&m)).unwrap();
         assert_eq!(ix.pending_embeddings(), ["a.txt"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_behind_a_linked_folder_are_not_read() {
+        let t = setup(&[("a.txt", "x")]);
+        let outside = t._tmp.path().join("outside");
+        fs::create_dir_all(outside.join("deep")).unwrap();
+        fs::write(outside.join("deep/secret.txt"), "zebrasecret").unwrap();
+        std::os::unix::fs::symlink(&outside, t.root.join("link")).unwrap();
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        assert!(ix.through_link("link/deep/secret.txt"));
+        assert!(ix.through_link("gone/b.txt"), "a folder no longer there");
+        assert!(!ix.through_link("a.txt"));
+        // As the watcher reports it, and as a rescan finds it gone.
+        for _ in 0..2 {
+            ix.update("link/deep/secret.txt").unwrap();
+            ix.commit().unwrap();
+            assert!(ix.entry("link/deep/secret.txt").is_none());
+            assert!(find(&ix, "zebrasecret").is_empty());
+            assert_eq!(ix.scan(), Changes::default());
+        }
+        // Nor embedded, should it be in the list from an older version.
+        let m = model(16);
+        ix.set_model(Some(&m)).unwrap();
+        assert_eq!(ix.embed_file("link/deep/secret.txt", &m, &mut fake), Ok(0));
+        assert_eq!(ix.vector_count(), 0);
     }
 
     #[test]
