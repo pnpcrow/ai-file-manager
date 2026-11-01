@@ -270,8 +270,18 @@ pub(crate) mod tests {
             std::process::abort();
         } else if what.starts_with(b"OOM") {
             // More than the child may use: the allocation fails and the child aborts.
-            let v = vec![1u8; (CHILD_MEMORY * 2) as usize];
-            std::hint::black_box(&v);
+            // Without the limit it would not (pages are only reserved): then answer.
+            let mut v: Vec<u8> = Vec::new();
+            if v.try_reserve_exact((CHILD_MEMORY + (1 << 30)) as usize)
+                .is_ok()
+            {
+                let mut out = std::io::stdout().lock();
+                let _ = out.write_all(ANSWER_MARK);
+                let _ = out.write_all(br#"{"Ok":"no memory limit"}"#);
+                let _ = out.flush();
+                std::process::exit(0);
+            }
+            std::alloc::handle_alloc_error(std::alloc::Layout::new::<[u8; 1 << 20]>());
         } else if what.starts_with(b"STACK") {
             fn deeper(n: u64) -> u64 {
                 if n == u64::MAX {
