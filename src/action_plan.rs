@@ -2803,6 +2803,97 @@ mod tests {
         assert_eq!(tree(&f.root), before);
     }
 
+    /// A copied folder is journaled file by file: undo takes back only the files
+    /// still as copied and the folders left empty, keeps what someone else put in
+    /// or changed, says so with the names, and finishes once those are gone.
+    #[test]
+    fn an_undo_takes_back_only_what_a_copy_made_as_it_made_it() {
+        let f = folder();
+        fs::create_dir(f.root.join("docs/sub")).unwrap();
+        fs::write(f.root.join("docs/sub/s.txt"), "s").unwrap();
+        fs::write(f.root.join("docs/e.txt"), "e").unwrap();
+        let c = check(&plan(r#"{"op":"copy","from":"docs","to":"d2"}"#), &f.root);
+        assert!(c.can_run(), "{:?}", c.problems);
+        let out = run(&f, &c);
+        assert!(out.error.is_none(), "{:?}", out.error);
+        let d2 = f.root.join("d2");
+        let journal = script_runs::read_log(&out.run_dir.join("log.json")).unwrap();
+        assert!(
+            journal.entries.contains(&Entry::Copied {
+                path: d2.join("sub/s.txt"),
+                len: 1,
+                sha256: hex::encode(Sha256::digest(b"s")),
+            }),
+            "{:?}",
+            journal.entries
+        );
+        fs::write(d2.join("sub/theirs.txt"), "theirs").unwrap();
+        // Same length, other contents.
+        fs::write(d2.join("e.txt"), "E").unwrap();
+        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        assert!(!u.complete, "{u:?}");
+        assert_eq!(tree(&d2), vec!["e.txt", "sub/", "sub/theirs.txt"]);
+        assert!(
+            u.skipped
+                .iter()
+                .any(|s| s.contains("e.txt'은(는) 복사한 뒤 내용이 바뀌어")),
+            "{u:?}"
+        );
+        assert!(
+            u.skipped
+                .iter()
+                .any(|s| s.contains("sub' 폴더는") && s.ends_with(": theirs.txt")),
+            "{u:?}"
+        );
+        fs::remove_file(d2.join("sub/theirs.txt")).unwrap();
+        fs::remove_file(d2.join("e.txt")).unwrap();
+        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        assert!(u.complete, "{u:?}");
+        assert!(!d2.exists());
+        assert_eq!(read(f.root.join("docs/sub/s.txt")), "s");
+    }
+
+    /// A copied file that grew or became a folder is not the copy either.
+    #[test]
+    fn an_undo_leaves_a_copied_name_that_is_no_longer_the_file() {
+        let f = folder();
+        let c = check(
+            &plan(
+                r#"{"op":"copy","from":"a.txt","to":"b.txt"},{"op":"copy","from":"a.txt","to":"c.txt"}"#,
+            ),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        let out = run(&f, &c);
+        assert!(out.error.is_none(), "{:?}", out.error);
+        fs::write(f.root.join("b.txt"), "ab").unwrap();
+        fs::remove_file(f.root.join("c.txt")).unwrap();
+        fs::create_dir(f.root.join("c.txt")).unwrap();
+        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        assert!(!u.complete && u.skipped.len() == 2, "{u:?}");
+        assert_eq!(read(f.root.join("b.txt")), "ab");
+        assert!(f.root.join("c.txt").is_dir());
+    }
+
+    /// The run's copies make no more files and folders than may be journaled.
+    #[test]
+    fn copies_stop_at_the_count_of_files_and_folders() {
+        let f = folder();
+        let go = AtomicBool::new(false);
+        let mut cp = Copying {
+            budget: COPY_LIMIT,
+            cancel: &go,
+            nonce: "",
+            entries: 2,
+        };
+        let made = copy_new(&f.root.join("docs"), &f.root.join("d2"), &mut cp).unwrap();
+        assert_eq!(made.len(), 2);
+        assert_eq!(cp.entries, 0);
+        let e = copy_new(&f.root.join("a.txt"), &f.root.join("d3"), &mut cp).unwrap_err();
+        assert!(e.to_string().contains("more than"), "{e}");
+        assert!(!f.root.join("d3").exists());
+    }
+
     /// Each run picks its own random nonce (64 bits) and writes a copy under a
     /// passing name that carries it, as the intent says.
     #[test]
