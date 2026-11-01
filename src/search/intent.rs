@@ -1,4 +1,4 @@
-//! Reading a search question with the downloaded LFM2-350M-Extract, after the rules.
+//! Reading a search question with the downloaded question reader, after the rules.
 //!
 //! The model only fills a JSON schema; it never computes a date. It names a relative
 //! date ("last_week", "days_ago" with n = 3, "month_of_year" with year and month),
@@ -162,43 +162,82 @@ fn kinds() -> Vec<&'static str> {
         .collect()
 }
 
+/// Every field is required, with 0, "none" or [] when unused: a small model then
+/// answers each field instead of stopping early.
 pub fn schema() -> Value {
     let words =
         |max: usize| json!({ "type": "array", "items": { "type": "string" }, "maxItems": max });
     json!({
         "type": "object",
         "properties": {
-            "exclude": words(4),
-            "kind": { "type": "string", "enum": kinds() },
             "date": { "type": "string", "enum": DATES },
             "n": { "type": "integer" },
-            "year": { "type": "integer" },
             "month": { "type": "integer" },
-            "sort": { "type": "string", "enum": SORTS }
+            "year": { "type": "integer" },
+            "kind": { "type": "string", "enum": kinds() },
+            "sort": { "type": "string", "enum": SORTS },
+            "exclude": words(4)
         },
-        "required": ["exclude", "kind", "date", "sort"],
+        "required": ["date", "n", "month", "year", "kind", "sort", "exclude"],
         "additionalProperties": false
     })
 }
 
-pub fn request(question: &str) -> ChatRequest {
+/// The question for the model, with today's date so it can tell "올해" and "작년"
+/// apart. The prompt is the one measured in the extract benchmark (v2).
+pub fn request(question: &str, today: Date) -> ChatRequest {
+    let none =
+        r#"{"date":"none","n":0,"month":0,"year":0,"kind":"none","sort":"none","exclude":[]}"#;
     ChatRequest {
         system: format!(
-            "Identify and extract information matching the following schema from a \
-             Korean file search request. Return data as a JSON object.\n\nSchema:\n\
-             - exclude: words after 빼고/제외/말고, copied exactly. Usually empty.\n\
-             - kind: file kind named in the request ({kinds}).\n\
-             - date: when the file was made or changed: {dates}. n goes with days_ago, \
-             weeks_ago, months_ago and last_n_days; month (and year if said) with \
-             month_of_year; year with year.\n\
-             - sort: newest, oldest, largest or none.",
+            "You turn a Korean file-search request into search filters. Today is {today} \
+             ({weekday}). Most requests only describe a topic and have NO filters; then \
+             answer date none, n 0, month 0, year 0, kind none, sort none, exclude [].\n\
+             Fill a filter only when the request says it about the FILE itself: when the \
+             file was made, saved, received or changed; the file type; the order of \
+             results; or words to leave out. Time or size words that are part of the \
+             topic (a comparison with another year, a future meeting, an old machine, a \
+             big customer) are not filters.\n\
+             - date: one of {dates}. n is the count for days_ago, weeks_ago, months_ago \
+             and last_n_days (그저께 = days_ago with n 2; 최근 2주 = last_n_days with n 14). \
+             month_of_year needs month, and year if a year is said (else 0). year needs \
+             year. Otherwise n, month and year are 0.\n\
+             - kind: one of {kinds}; only when the request names that type.\n\
+             - sort: newest, oldest, largest or none. Only when the request asks for an \
+             order (최신, 가장 오래된, 가장 큰, 용량 큰 순).\n\
+             - exclude: words right before 빼고, 제외 or 말고, copied exactly. Usually [].\n\
+             Examples:\n\
+             우리 회사 연간 비용 절감 방안 -> {none}\n\
+             4일 전에 받은 엑셀 -> {{\"date\":\"days_ago\",\"n\":4,\"month\":0,\"year\":0,\
+             \"kind\":\"엑셀\",\"sort\":\"none\",\"exclude\":[]}}\n\
+             최근 10일 동안 만든 파일 중 메모 말고 -> {{\"date\":\"last_n_days\",\"n\":10,\
+             \"month\":0,\"year\":0,\"kind\":\"none\",\"sort\":\"none\",\"exclude\":[\"메모\"]}}\n\
+             제일 무거운 피디에프 -> {{\"date\":\"none\",\"n\":0,\"month\":0,\"year\":0,\
+             \"kind\":\"pdf\",\"sort\":\"largest\",\"exclude\":[]}}\n\
+             2023년 5월 사진 -> {{\"date\":\"month_of_year\",\"n\":0,\"month\":5,\
+             \"year\":2023,\"kind\":\"사진\",\"sort\":\"none\",\"exclude\":[]}}",
+            weekday = weekday(today),
             kinds = kinds().join(", "),
             dates = DATES.join(", ")
         ),
         user: question.to_string(),
         image_data_url: None,
-        max_tokens: Some(256),
+        // An answer is about 60 tokens; a model stuck in a loop stops here.
+        max_tokens: Some(128),
         json_schema: Some(schema()),
+    }
+}
+
+fn weekday(d: Date) -> &'static str {
+    use jiff::civil::Weekday::*;
+    match d.weekday() {
+        Monday => "Monday",
+        Tuesday => "Tuesday",
+        Wednesday => "Wednesday",
+        Thursday => "Thursday",
+        Friday => "Friday",
+        Saturday => "Saturday",
+        Sunday => "Sunday",
     }
 }
 
@@ -392,7 +431,10 @@ mod tests {
     }
 
     fn answer(over: Value) -> String {
-        let mut v = json!({ "exclude": [], "kind": "none", "date": "none", "sort": "none" });
+        let mut v = json!({
+            "date": "none", "n": 0, "month": 0, "year": 0, "kind": "none", "sort": "none",
+            "exclude": []
+        });
         for (k, x) in over.as_object().unwrap() {
             v[k] = x.clone();
         }
@@ -526,10 +568,24 @@ mod tests {
 
     #[test]
     fn the_request_asks_for_the_schema() {
-        let r = request("지난주 사진");
+        let r = request("지난주 사진", today());
         assert_eq!(r.user, "지난주 사진");
+        assert!(
+            r.system.contains("Today is 2026-11-01 (Sunday)."),
+            "{}",
+            r.system
+        );
+        assert!(r
+            .system
+            .contains("2023년 5월 사진 -> {\"date\":\"month_of_year\",\"n\":0,"));
         let s = r.json_schema.unwrap();
-        assert_eq!(s["required"].as_array().unwrap().len(), 4);
+        let required = s["required"].as_array().unwrap();
+        let fields = s["properties"].as_object().unwrap();
+        assert_eq!(required.len(), 7);
+        assert!(required
+            .iter()
+            .all(|k| fields.contains_key(k.as_str().unwrap())));
+        assert_eq!(fields.len(), 7);
         assert!(s["properties"]["kind"]["enum"]
             .as_array()
             .unwrap()
