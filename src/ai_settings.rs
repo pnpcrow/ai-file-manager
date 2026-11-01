@@ -15,11 +15,20 @@ use std::collections::HashMap;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+/// A connection test in flight, with the settings it was started with. Its result
+/// only counts if the connection still has them when it arrives (issue #9).
+struct RunningTest {
+    rx: mpsc::Receiver<TestReport>,
+    base_url: String,
+    model: String,
+    is_ko: bool,
+}
+
 #[derive(Default)]
 pub struct AiSettingsWindow {
     pub open: bool,
     add_preset: Option<ConnectionPreset>,
-    running: HashMap<String, mpsc::Receiver<TestReport>>,
+    running: HashMap<String, RunningTest>,
     reports: HashMap<String, TestReport>,
     status: Option<String>,
     unsaved: bool,
@@ -43,22 +52,47 @@ impl AiSettingsWindow {
             return;
         }
         let (tx, rx) = mpsc::channel();
+        let started = RunningTest {
+            rx,
+            base_url: target.base_url.clone(),
+            model: target.model.clone(),
+            is_ko,
+        };
         std::thread::spawn(move || {
             let _ = tx.send(test_connection(&OpenAiCompatClient::new(target), is_ko));
         });
-        self.running.insert(id.to_string(), rx);
+        self.running.insert(id.to_string(), started);
     }
 
     /// Applies finished connection tests to the config. Returns `true` if it changed.
+    /// A result whose URL or model no longer matches the connection is dropped: it
+    /// says nothing about the settings the connection has now.
     pub fn poll_tests(&mut self, cfg: &mut AppConfig, health: &ConnectionHealth) -> bool {
         let done: Vec<(String, TestReport)> = self
             .running
             .iter()
-            .filter_map(|(id, rx)| rx.try_recv().ok().map(|r| (id.clone(), r)))
+            .filter_map(|(id, test)| test.rx.try_recv().ok().map(|r| (id.clone(), r)))
             .collect();
         let mut changed = false;
         for (id, report) in done {
-            self.running.remove(&id);
+            let Some(started) = self.running.remove(&id) else {
+                continue;
+            };
+            let now = cfg
+                .ai
+                .connection(&id)
+                .map(|c| (c.base_url.as_str(), c.model.as_str()));
+            if now != Some((started.base_url.as_str(), started.model.as_str())) {
+                self.reports.remove(&id);
+                self.status = Some(if started.is_ko {
+                    "시험하는 동안 URL이나 모델이 바뀌어 그 결과는 버렸습니다. 다시 시험하세요."
+                        .to_string()
+                } else {
+                    "The URL or model changed during the test, so its result was discarded. Test again."
+                        .to_string()
+                });
+                continue;
+            }
             if let Some(conn) = cfg.ai.connection_mut(&id) {
                 apply_report(conn, &report);
                 changed = true;
@@ -1141,7 +1175,123 @@ fn report_ui(ui: &mut egui::Ui, report: &TestReport, is_ko: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai_connection::TestStep;
     use crate::config::ConnectionProfile;
+
+    /// A window with a test of `id` in flight, started with the connection's settings.
+    fn testing(cfg: &AppConfig, id: &str) -> (AiSettingsWindow, mpsc::Sender<TestReport>) {
+        let conn = cfg.ai.connection(id).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut window = AiSettingsWindow::default();
+        window.running.insert(
+            id.to_string(),
+            RunningTest {
+                rx,
+                base_url: conn.base_url.clone(),
+                model: conn.model.clone(),
+                is_ko: true,
+            },
+        );
+        (window, tx)
+    }
+
+    fn passing_report() -> TestReport {
+        TestReport {
+            steps: vec![(TestStep::Chat, StepOutcome::Ok("ok".into()))],
+            caps: crate::ai_connection::Capabilities {
+                chat: true,
+                vision: true,
+                tested: true,
+                ..Default::default()
+            },
+            models: vec!["old-model".into()],
+            model_used: "old-model".into(),
+            auth_failed: false,
+        }
+    }
+
+    fn knocked_out(id: &str) -> ConnectionHealth {
+        let health = ConnectionHealth::default();
+        for _ in 0..crate::ai_connection::FAILURES_TO_DISCONNECT {
+            let _ = health.run(
+                id,
+                || Err::<(), _>(crate::ai_connection::AiError::Connect("down".into())),
+                |_| {},
+            );
+        }
+        assert!(health.disconnected_for(id, Instant::now()).is_some());
+        health
+    }
+
+    #[test]
+    fn a_test_result_counts_only_for_the_settings_it_tested() {
+        type Edit = fn(&mut ConnectionProfile);
+        let edits: [(&str, Edit); 3] = [
+            ("url", |c| {
+                c.base_url = "http://other.example:8080/v1".into()
+            }),
+            ("model", |c| c.model = "new-model".into()),
+            ("model cleared", |c| c.model.clear()),
+        ];
+        for (what, edit) in edits {
+            let mut cfg = AppConfig::default();
+            let id = cfg.ai.add_connection(ConnectionPreset::Custom);
+            {
+                let conn = cfg.ai.connection_mut(&id).unwrap();
+                conn.base_url = "http://first.example:8080/v1".into();
+                conn.model = "first-model".into();
+            }
+            let (mut window, tx) = testing(&cfg, &id);
+            edit(cfg.ai.connection_mut(&id).unwrap());
+            let before = cfg.ai.connection(&id).unwrap().clone();
+            let health = knocked_out(&id);
+            tx.send(passing_report()).unwrap();
+
+            assert!(!window.poll_tests(&mut cfg, &health), "{what}");
+            let after = cfg.ai.connection(&id).unwrap();
+            assert_eq!(after.caps, before.caps, "{what}");
+            assert_eq!(after.model, before.model, "{what}");
+            assert!(window.running.is_empty(), "{what}");
+            assert!(!window.reports.contains_key(&id), "{what}");
+            assert!(
+                health.disconnected_for(&id, Instant::now()).is_some(),
+                "{what}: a stale result must not reconnect"
+            );
+            assert!(
+                window.status.as_deref().unwrap().contains("버렸습니다"),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_test_result_for_unchanged_settings_is_applied() {
+        let mut cfg = AppConfig::default();
+        let id = cfg.ai.add_connection(ConnectionPreset::Custom);
+        cfg.ai.connection_mut(&id).unwrap().base_url = "http://first.example:8080/v1".into();
+        cfg.ai.connection_mut(&id).unwrap().model.clear();
+        let (mut window, tx) = testing(&cfg, &id);
+        let health = knocked_out(&id);
+        tx.send(passing_report()).unwrap();
+
+        assert!(window.poll_tests(&mut cfg, &health));
+        let conn = cfg.ai.connection(&id).unwrap();
+        assert!(conn.caps.chat && conn.caps.vision && conn.caps.tested);
+        assert_eq!(conn.model, "old-model");
+        assert!(window.reports.contains_key(&id));
+        assert!(window.running.is_empty());
+        assert!(window.status.is_none());
+        assert!(health.disconnected_for(&id, Instant::now()).is_none());
+    }
+
+    #[test]
+    fn a_test_still_running_changes_nothing() {
+        let mut cfg = AppConfig::default();
+        let id = cfg.ai.add_connection(ConnectionPreset::Custom);
+        let (mut window, _tx) = testing(&cfg, &id);
+        assert!(!window.poll_tests(&mut cfg, &ConnectionHealth::default()));
+        assert!(window.running.contains_key(&id));
+    }
 
     fn why(segments: &[Segment<'_, RouteKind>], kind: RouteKind) -> Option<String> {
         segments
