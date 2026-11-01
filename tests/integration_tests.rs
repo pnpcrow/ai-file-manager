@@ -594,6 +594,8 @@ fn script_connection_config(base: &str, consent: bool) -> AiConfig {
     use ai_file_manager::config::{ConnectionPreset, FeatureRoute};
 
     let mut ai = AppConfig::default().ai;
+    // These tests are about scripts; plans are the default without this.
+    ai.script_execution_experimental = true;
     let id = ai.add_connection(ConnectionPreset::Custom);
     let conn = ai.connection_mut(&id).unwrap();
     conn.base_url = base.to_string();
@@ -866,6 +868,35 @@ fn test_a_server_on_this_computer_is_used_without_a_consent_question() {
     agent.wait(&ai_cfg, false, std::time::Duration::from_secs(20));
     assert_eq!(count.load(Ordering::SeqCst), 1);
     assert!(agent.pending_review.is_some());
+}
+
+#[test]
+fn test_an_external_model_writes_a_plan_by_default() {
+    use std::sync::atomic::Ordering;
+
+    let tmp = tempdir().unwrap();
+    std::fs::write(tmp.path().join("a.pdf"), "pdf").unwrap();
+    let (base, count) = counting_server(
+        r#"{"choices":[{"message":{"role":"assistant","content":"{\"actions\": [{\"op\": \"mkdir\", \"path\": \"Documents\"}, {\"op\": \"move\", \"from\": \"a.pdf\", \"to\": \"Documents/a.pdf\"}]}"}}]}"#,
+    );
+    let mut ai_cfg = script_connection_config(&base, false);
+    ai_cfg.script_execution_experimental = false;
+    let mut agent = LargeAiAgent::default();
+    agent.prompt_input = "Move PDFs into Documents".to_string();
+    agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], false);
+    agent.wait(&ai_cfg, false, std::time::Duration::from_secs(20));
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert!(
+        agent.pending_review.is_none(),
+        "no script without the experiment"
+    );
+    let review = agent.plan_review.as_ref().expect("a plan for review");
+    assert!(review.can_approve());
+    assert_eq!(review.checked.steps.len(), 2);
+    assert!(
+        tmp.path().join("a.pdf").exists(),
+        "nothing runs before approval"
+    );
 }
 
 #[test]

@@ -36,6 +36,28 @@ pub enum Entry {
     },
     /// A path that was not there before the script ran.
     Created { path: PathBuf, dir: bool },
+    /// A folder the run made empty. Only what the journal names inside it is the
+    /// run's: its own entries, later in the journal, are taken back first, and the
+    /// folder is removed only once it is empty. Anything else in it keeps it.
+    MadeDir { path: PathBuf },
+    /// A new folder about to be made at `to`, or a copy about to be written under the
+    /// passing name `part` and renamed to `to`. Only `part` is the run's, and only
+    /// while its name carries the run's random `nonce` and it is no larger than the
+    /// source was (`src_len` bytes): `to` is the run's once a `Created` entry says
+    /// so. `src_hash` (SHA-256 of a copy's source) is a clue for finding a copy a
+    /// crash left at `to`, not a claim to it.
+    Intent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        part: Option<PathBuf>,
+        to: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        src_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        src_len: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nonce: Option<String>,
+        dir: bool,
+    },
     /// A path that was at `from` before the script ran, and is now at `to`.
     Moved {
         from: PathBuf,
@@ -75,19 +97,8 @@ impl Run {
 /// Makes the run's folder under `runs_root` and backs up what the script will
 /// overwrite.
 pub fn prepare(plan: &Plan, root: &Path, runs_root: &Path) -> io::Result<Run> {
-    fs::create_dir_all(runs_root)?;
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-    let mut dir = runs_root.join(&stamp);
-    let mut n = 1;
-    while let Err(e) = fs::create_dir(&dir) {
-        if e.kind() != io::ErrorKind::AlreadyExists {
-            return Err(e);
-        }
-        n += 1;
-        dir = runs_root.join(format!("{stamp}-{n}"));
-    }
     let mut run = Run {
-        dir,
+        dir: new_run_dir(runs_root)?,
         log: RunLog {
             root: root.to_path_buf(),
             entries: Vec::new(),
@@ -123,6 +134,22 @@ pub fn prepare(plan: &Plan, root: &Path, runs_root: &Path) -> io::Result<Run> {
     Ok(run)
 }
 
+/// A new folder for one run under `runs_root`, named after the time.
+pub(crate) fn new_run_dir(runs_root: &Path) -> io::Result<PathBuf> {
+    fs::create_dir_all(runs_root)?;
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let mut dir = runs_root.join(&stamp);
+    let mut n = 1;
+    while let Err(e) = fs::create_dir(&dir) {
+        if e.kind() != io::ErrorKind::AlreadyExists {
+            return Err(e);
+        }
+        n += 1;
+        dir = runs_root.join(format!("{stamp}-{n}"));
+    }
+    Ok(dir)
+}
+
 fn backed_up(log: &RunLog, p: &Path) -> bool {
     log.entries
         .iter()
@@ -130,7 +157,7 @@ fn backed_up(log: &RunLog, p: &Path) -> bool {
 }
 
 /// `<base>/<i>/<file name of p>`.
-fn slot(base: &Path, i: usize, p: &Path) -> PathBuf {
+pub(crate) fn slot(base: &Path, i: usize, p: &Path) -> PathBuf {
     let name = p
         .file_name()
         .map(|n| n.to_os_string())
@@ -193,11 +220,16 @@ pub fn finish(mut run: Run, plan: &Plan, ended_well: bool, is_ko: bool) -> RunLo
             }),
             Err(e) => run.log.notes.push(if is_ko {
                 format!(
-                    "'{}'을(를) 휴지통으로 옮기지 못했습니다: {e}",
-                    c.to.display()
+                    "'{}'을(를) 휴지통으로 옮기지 못했습니다: {}",
+                    c.to.display(),
+                    explain(&e, true)
                 )
             } else {
-                format!("Could not move '{}' to the trash: {e}", c.to.display())
+                format!(
+                    "Could not move '{}' to the trash: {}",
+                    c.to.display(),
+                    explain(&e, false)
+                )
             }),
         }
     }
@@ -297,6 +329,11 @@ fn tracks(plan: &Plan, existed: &[(bool, bool)]) -> Vec<Entry> {
     found.into_iter().map(|(_, e)| e).collect()
 }
 
+/// Something of that kind (folder or not, not a link) is at `p`.
+fn kind_is(p: &Path, dir: bool) -> bool {
+    fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir() == dir)
+}
+
 fn is_dir(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
 }
@@ -320,8 +357,10 @@ fn trash(p: &Path, stored: &Path, root: &Path) -> io::Result<()> {
     move_path(p, stored)
 }
 
-/// A rename, or a copy and remove across drives (links are not followed).
-fn move_path(from: &Path, to: &Path) -> io::Result<()> {
+/// A rename, and nothing else: links are not followed. Across volumes it fails and
+/// leaves `from` as it was. A copy and remove there could stop halfway, after part of
+/// `from` is gone and before the log holds where it went.
+pub(crate) fn move_path(from: &Path, to: &Path) -> io::Result<()> {
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -331,15 +370,83 @@ fn move_path(from: &Path, to: &Path) -> io::Result<()> {
             "already there",
         ));
     }
-    if fs::rename(from, to).is_ok() {
-        return Ok(());
+    fs::rename(from, to)
+}
+
+/// An error from moving or copying, in words for the user: the kind for the common
+/// cases, not the system's text and number.
+pub fn explain(e: &io::Error, is_ko: bool) -> String {
+    use io::ErrorKind as K;
+    let known = match (e.kind(), is_ko) {
+        // Either side may be a mount, inside the working folder or not.
+        (K::CrossesDevices, true) => {
+            "다른 드라이브(또는 마운트된 폴더)로 넘어가야 해서 옮길 수 없습니다. 같은 드라이브 안에서만 옮깁니다"
+        }
+        (K::CrossesDevices, false) => {
+            "it would cross to another drive (or a mounted folder); moves stay within one drive"
+        }
+        (K::AlreadyExists, true) => "같은 이름이 이미 있습니다",
+        (K::AlreadyExists, false) => "something with that name is already there",
+        (K::NotFound, true) => "찾을 수 없습니다",
+        (K::NotFound, false) => "it is not there",
+        (K::PermissionDenied, true) => "권한이 없습니다",
+        (K::PermissionDenied, false) => "permission denied",
+        (K::DirectoryNotEmpty, true) => "폴더가 비어 있지 않습니다",
+        (K::DirectoryNotEmpty, false) => "the folder is not empty",
+        // Also what renaming a folder another drive is mounted on gives (EBUSY).
+        (K::ResourceBusy, true) => "사용 중이거나 다른 드라이브가 연결된 폴더입니다",
+        (K::ResourceBusy, false) => "it is in use, or another drive is mounted on that folder",
+        (K::StorageFull, true) => "저장 공간이 부족합니다",
+        (K::StorageFull, false) => "the disk is full",
+        (K::Interrupted, true) => "멈춤",
+        (K::Interrupted, false) => "stopped",
+        _ => {
+            // The system's own words, without "(os error N)".
+            let text = e.to_string();
+            return match text.rfind(" (os error ") {
+                Some(i) if text.ends_with(')') => text[..i].to_string(),
+                _ => text,
+            };
+        }
+    };
+    known.to_string()
+}
+
+/// The deepest part of `p` that is there, resolved.
+fn existing(p: &Path) -> io::Result<PathBuf> {
+    let mut cur = p;
+    loop {
+        match dunce::canonicalize(cur) {
+            Ok(c) => return Ok(c),
+            Err(e) => cur = cur.parent().ok_or(e)?,
+        }
     }
-    let mut budget = u64::MAX;
-    copy_tree(from, to, &mut budget)?;
-    if fs::symlink_metadata(from)?.is_dir() {
-        fs::remove_dir_all(from)
-    } else {
-        fs::remove_file(from)
+}
+
+/// `a` and `b` (or the deepest parts of them that are there) are on one volume, so a
+/// rename moves between them. When it cannot tell, it says no.
+pub fn same_volume(a: &Path, b: &Path) -> bool {
+    let (Ok(a), Ok(b)) = (existing(a), existing(b)) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (fs::metadata(&a), fs::metadata(&b)) {
+            (Ok(x), Ok(y)) => x.dev() == y.dev(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // The drive or share: `C:`, `\\server\share`. A folder mounted inside a
+        // drive is missed here; the rename then fails and nothing moves.
+        let prefix = |p: &Path| {
+            p.components()
+                .next()
+                .map(|c| c.as_os_str().to_string_lossy().to_uppercase())
+        };
+        prefix(&a).is_some() && prefix(&a) == prefix(&b)
     }
 }
 
@@ -367,9 +474,50 @@ fn copy_tree(from: &Path, to: &Path, budget: &mut u64) -> io::Result<()> {
     fs::copy(from, to).map(|_| ())
 }
 
-fn write_log(path: &Path, log: &RunLog) -> io::Result<()> {
+#[cfg(test)]
+thread_local! {
+    /// The app is killed at the journal write after this many more: right before it,
+    /// or (`true`) right after it is on disk.
+    pub(crate) static KILL_AT_WRITE: std::cell::Cell<Option<(usize, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Writes the journal whole or not at all: under `log.json.tmp`, synced, then renamed
+/// over the old one and the folder synced. A write that fails or is cut short leaves
+/// the old journal as it was; a `.tmp` left behind is never read.
+pub(crate) fn write_log(path: &Path, log: &RunLog) -> io::Result<()> {
+    use io::Write;
+    #[cfg(test)]
+    let kill_after = KILL_AT_WRITE.with(|k| match k.get() {
+        Some((0, false)) => panic!("killed before a journal write"),
+        Some((0, true)) => true,
+        n => {
+            k.set(n.map(|(n, after)| (n - 1, after)));
+            false
+        }
+    });
     let json = serde_json::to_string_pretty(log).map_err(io::Error::other)?;
-    fs::write(path, json)
+    let tmp = path.with_extension("json.tmp");
+    let mut f = fs::File::create(&tmp)?;
+    f.write_all(json.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp, path)?;
+    sync_parent(path);
+    #[cfg(test)]
+    if kill_after {
+        panic!("killed right after a journal write");
+    }
+    Ok(())
+}
+
+/// Makes a rename in `p`'s folder last through a crash, where the system allows it.
+pub(crate) fn sync_parent(p: &Path) {
+    #[cfg(unix)]
+    if let Some(dir) = p.parent() {
+        let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+    }
+    #[cfg(not(unix))]
+    let _ = p;
 }
 
 pub fn read_log(path: &Path) -> io::Result<RunLog> {
@@ -385,6 +533,8 @@ pub struct Undone {
     pub skipped: Vec<String>,
     /// Every step of the run is undone now.
     pub complete: bool,
+    /// Of `skipped`, those that would have to cross drives: trying again does not help.
+    pub other_drive: usize,
 }
 
 /// Puts back what the run in `run_dir` changed, newest first. What the run created
@@ -399,6 +549,14 @@ pub fn undo(run_dir: &Path, is_ko: bool) -> io::Result<Undone> {
             "Already undone"
         }));
     }
+    let out = undo_in(run_dir, &mut log, is_ko);
+    write_log(&path, &log)?;
+    Ok(out)
+}
+
+/// [`undo`] of a log held in memory. The caller writes it back: a log that cannot be
+/// written does not keep what it did from being undone.
+pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
     let away = run_dir.join("undo");
     let root = log.root.clone();
     let mut out = Undone::default();
@@ -411,18 +569,66 @@ pub fn undo(run_dir: &Path, is_ko: bool) -> io::Result<Undone> {
         if log.done.contains(&i) {
             continue;
         }
+        // A rename that fails because it would cross drives is told apart.
+        let mut crossed = false;
+        // A made folder kept for what is left in it, and those names.
+        let mut kept: Option<Vec<String>> = None;
+        let mut mv = |from: &Path, to: &Path| match move_path(from, to) {
+            Ok(()) => true,
+            Err(e) => {
+                crossed |= e.kind() == io::ErrorKind::CrossesDevices;
+                false
+            }
+        };
+        // An intent with no passing name there (a folder's, or a copy's renamed or
+        // never made) is not a step of its own to count.
+        let quiet = matches!(e, Entry::Intent { part, .. }
+            if part.as_ref().is_none_or(|p| fs::symlink_metadata(p).is_err()));
         let done = match e {
             Entry::Trashed {
                 original,
                 stored,
                 dir,
-            } => is_dir(stored) == *dir && free(original) && move_path(stored, original).is_ok(),
+            } => {
+                // Journaled before the move: if it never happened, nothing is to undo.
+                let never = fs::symlink_metadata(stored).is_err() && kind_is(original, *dir);
+                never || (is_dir(stored) == *dir && free(original) && mv(stored, original))
+            }
             Entry::Moved { from, to, dir } => {
-                ours(to, *dir) && free(from) && move_path(to, from).is_ok()
+                let never = fs::symlink_metadata(to).is_err() && kind_is(from, *dir);
+                never || (ours(to, *dir) && free(from) && mv(to, from))
             }
             Entry::Created { path, dir } => match fs::symlink_metadata(path) {
                 Err(_) => true,
-                Ok(_) => ours(path, *dir) && move_path(path, &slot(&away, i, path)).is_ok(),
+                Ok(_) => ours(path, *dir) && mv(path, &slot(&away, i, path)),
+            },
+            Entry::Intent {
+                part: Some(path),
+                dir,
+                src_len,
+                nonce,
+                ..
+            } => match fs::symlink_metadata(path) {
+                Err(_) => true,
+                Ok(_) => {
+                    part_is_ours(run_dir, path, nonce.as_deref(), *src_len)
+                        && ours(path, *dir)
+                        && mv(path, &slot(&away, i, path))
+                }
+            },
+            // Whatever is at `to` is not the run's without a `Created` entry.
+            Entry::Intent { part: None, .. } => true,
+            // Removed only when empty: what is left in it is not the run's.
+            Entry::MadeDir { path } => match fs::symlink_metadata(path) {
+                Err(_) => true,
+                Ok(_) if !ours(path, true) => false,
+                Ok(_) => match fs::remove_dir(path) {
+                    Ok(()) => true,
+                    Err(_) => {
+                        kept = Some(left_in(path));
+                        false
+                    }
+                },
             },
             Entry::BackedUp {
                 original,
@@ -432,10 +638,9 @@ pub fn undo(run_dir: &Path, is_ko: bool) -> io::Result<Undone> {
                 let cleared = if free(original) {
                     true
                 } else {
-                    parent_inside(original, &root)
-                        && move_path(original, &slot(&away, i, original)).is_ok()
+                    parent_inside(original, &root) && mv(original, &slot(&away, i, original))
                 };
-                let mut budget = u64::MAX;
+                let mut budget = BACKUP_LIMIT;
                 is_dir(stored) == *dir
                     && cleared
                     && copy_tree(stored, original, &mut budget).is_ok()
@@ -444,11 +649,43 @@ pub fn undo(run_dir: &Path, is_ko: bool) -> io::Result<Undone> {
         let at = match e {
             Entry::Trashed { original, .. } | Entry::BackedUp { original, .. } => original,
             Entry::Moved { from, .. } => from,
-            Entry::Created { path, .. } => path,
+            Entry::Created { path, .. }
+            | Entry::MadeDir { path }
+            | Entry::Intent {
+                part: Some(path), ..
+            } => path,
+            Entry::Intent { to, .. } => to,
         };
         if done {
-            out.restored += 1;
+            out.restored += usize::from(!quiet);
             log.done.push(i);
+        } else if let Some(names) = kept {
+            out.skipped.push(if is_ko {
+                format!(
+                    "'{}' 폴더는 이번 작업이 기록하지 않은 항목이 들어 있어 그 위 폴더와 함께 남겨 두었습니다: {}",
+                    at.display(),
+                    names.join(", ")
+                )
+            } else {
+                format!(
+                    "Kept the folder '{}' and the folders above it: it holds what the run did not record: {}",
+                    at.display(),
+                    names.join(", ")
+                )
+            });
+        } else if crossed {
+            out.other_drive += 1;
+            out.skipped.push(if is_ko {
+                format!(
+                    "'{}'은(는) 되돌리기 보관 폴더와 다른 드라이브에 있어 옮길 수 없습니다. 다시 시도해도 같으니, 필요하면 직접 정리해 주세요",
+                    at.display()
+                )
+            } else {
+                format!(
+                    "'{}' is on another drive than the undo folder and cannot be moved there. Trying again will not help; tidy it up yourself if needed",
+                    at.display()
+                )
+            });
         } else {
             out.skipped.push(if is_ko {
                 format!(
@@ -465,13 +702,156 @@ pub fn undo(run_dir: &Path, is_ko: bool) -> io::Result<Undone> {
     }
     out.complete = log.done.len() == log.entries.len();
     log.undone = out.complete;
-    write_log(&path, &log)?;
-    Ok(out)
+    out
+}
+
+/// Bytes in the files under `p` (or of the file `p`), links not followed.
+pub(crate) fn tree_len(p: &Path) -> io::Result<u64> {
+    let meta = fs::symlink_metadata(p)?;
+    if !meta.is_dir() {
+        return Ok(meta.len());
+    }
+    let mut n = 0u64;
+    for e in fs::read_dir(p)? {
+        n = n.saturating_add(tree_len(&e?.path())?);
+    }
+    Ok(n)
+}
+
+/// The shortest random nonce a passing name is taken back with: 64 bits in hex.
+pub(crate) const NONCE_HEX: usize = 16;
+
+/// A copy's passing name is taken back only when its name is the run's exactly
+/// (`.aifm-copy-<run>-<step>-<nonce>.part`, with the journaled random nonce) and it
+/// is no larger than the source was: anything else there is not the copy the run
+/// started, and is left.
+fn part_is_ours(run_dir: &Path, part: &Path, nonce: Option<&str>, src_len: Option<u64>) -> bool {
+    let (Some(nonce), Some(src_len)) = (nonce, src_len) else {
+        return false;
+    };
+    let run = run_dir.file_name().unwrap_or_default().to_string_lossy();
+    let name = part.file_name().unwrap_or_default().to_string_lossy();
+    let step = name
+        .strip_prefix(&format!(".aifm-copy-{run}-"))
+        .and_then(|r| r.strip_suffix(&format!("-{nonce}.part")));
+    nonce.len() >= NONCE_HEX
+        && nonce.bytes().all(|b| b.is_ascii_hexdigit())
+        && step.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        && tree_len(part).is_ok_and(|n| n <= src_len)
+}
+
+/// The names left in a folder, a few of them and how many more.
+fn left_in(dir: &Path) -> Vec<String> {
+    const SHOWN: usize = 10;
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .map(|r| {
+            r.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    let more = names.len().saturating_sub(SHOWN);
+    names.truncate(SHOWN);
+    if more > 0 {
+        names.push(format!("+{more}"));
+    }
+    names
+}
+
+/// A folder on another volume than the system temp folder (`/dev/shm`), when there is
+/// one: for tests of what happens across drives.
+#[cfg(all(test, unix))]
+pub(crate) fn other_volume_dir() -> Option<tempfile::TempDir> {
+    let shm = Path::new("/dev/shm");
+    let tmp = tempfile::tempdir_in(shm).ok()?;
+    // Not by `same_volume`, which the tests that use this check.
+    use std::os::unix::fs::MetadataExt;
+    let dev = |p: &Path| fs::metadata(p).map(|m| m.dev()).ok();
+    (dev(tmp.path())? != dev(&std::env::temp_dir())?).then_some(tmp)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A copy's passing name is taken back only by its exact name (the run's id and
+    /// the journaled nonce) and while no larger than the source: any other is left.
+    #[test]
+    fn a_passing_name_is_taken_back_only_by_its_nonce_and_size() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("work");
+        let run_dir = tmp.path().join("runs/r1");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+        let n = "0123456789abcdef";
+        let intent = |name: &str, body: &str, len: u64, nonce: Option<&str>| {
+            let part = root.join(name);
+            fs::write(&part, body).unwrap();
+            Entry::Intent {
+                part: Some(part),
+                to: root.join("c.txt"),
+                src_hash: None,
+                src_len: Some(len),
+                nonce: nonce.map(str::to_string),
+                dir: false,
+            }
+        };
+        let entries = vec![
+            intent(&format!(".aifm-copy-r1-0-{n}.part"), "abc", 3, Some(n)),
+            intent(".aifm-copy-r1-1-fedcba9876543210.part", "abc", 3, Some(n)),
+            intent(&format!(".aifm-copy-r1-2-{n}.part"), "abcd", 3, Some(n)),
+            intent(&format!(".aifm-copy-r1-3-{n}.part"), "ab", 2, None),
+            intent(&format!(".aifm-copy-r2-4-{n}.part"), "ab", 2, Some(n)),
+            intent(".aifm-copy-r1-5-abcd.part", "ab", 2, Some("abcd")),
+            intent(&format!(".aifm-copy-r1-x-{n}.part"), "ab", 2, Some(n)),
+        ];
+        let mut log = RunLog {
+            root: root.clone(),
+            entries,
+            notes: Vec::new(),
+            undone: false,
+            done: Vec::new(),
+        };
+        let u = undo_in(&run_dir, &mut log, true);
+        assert_eq!((u.restored, u.skipped.len()), (1, 6), "{u:?}");
+        assert!(!root.join(format!(".aifm-copy-r1-0-{n}.part")).exists());
+        let mut left: Vec<String> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left.len(), 6, "{left:?}");
+    }
+
+    /// A journal write that fails leaves the old journal whole, and a `.tmp` left
+    /// behind is not what is read.
+    #[test]
+    fn a_failed_journal_write_leaves_the_old_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("log.json");
+        let mut log = RunLog {
+            root: tmp.path().to_path_buf(),
+            entries: Vec::new(),
+            notes: vec!["old".into()],
+            undone: false,
+            done: Vec::new(),
+        };
+        write_log(&path, &log).unwrap();
+        // Something in the way of the passing name: the write fails.
+        let stale = tmp.path().join("log.json.tmp");
+        fs::create_dir(&stale).unwrap();
+        log.notes = vec!["new".into()];
+        assert!(write_log(&path, &log).is_err());
+        assert_eq!(read_log(&path).unwrap().notes, vec!["old".to_string()]);
+        // A half-written one left behind is never read, and the next write replaces it.
+        fs::remove_dir(&stale).unwrap();
+        fs::write(&stale, "{\"cut").unwrap();
+        assert_eq!(read_log(&path).unwrap().notes, vec!["old".to_string()]);
+        write_log(&path, &log).unwrap();
+        assert_eq!(read_log(&path).unwrap().notes, vec!["new".to_string()]);
+        assert!(!stale.exists());
+    }
     use crate::script_safety::{plan, Shell};
 
     struct Folder {
@@ -551,6 +931,7 @@ mod tests {
                 restored: 1,
                 skipped: vec![],
                 complete: true,
+                other_drive: 0,
             }
         );
         assert_eq!(read(f.root.join("docs/b.txt")), "b");
@@ -754,6 +1135,136 @@ mod tests {
             log.notes
         );
         assert_eq!(read(away.join("b.txt")), "outside");
+    }
+
+    /// Hinata R06/R08/R09: the app data folder is on another drive and a folder inside
+    /// what is deleted cannot be emptied. The trash refuses, and nothing is lost.
+    #[cfg(unix)]
+    #[test]
+    fn the_trash_does_not_cross_drives_and_leaves_the_original_whole() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(other) = other_volume_dir() else {
+            eprintln!("no second volume; skipped");
+            return;
+        };
+        let f = folder();
+        let runs = other.path().join("runs");
+        let locked = f.root.join("docs/locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("c.txt"), "c").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(!same_volume(&f.root, &runs));
+        let p = plan("rm -r docs", &f.root, Shell::Sh);
+        let r = prepare(&p, &f.root, &runs).unwrap();
+        let dir = r.dir.clone();
+        let log = finish(r, &p, true, false);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(log.entries, vec![]);
+        assert!(log.notes[0].contains("another drive"), "{:?}", log.notes);
+        assert!(!log.notes[0].contains("app data"), "{:?}", log.notes);
+        assert_eq!(read(f.root.join("docs/b.txt")), "b");
+        assert_eq!(read(f.root.join("docs/locked/c.txt")), "c");
+        assert!(!dir.join("trash/0/docs").exists());
+    }
+
+    #[test]
+    fn same_volume_sees_drives_and_paths_not_made_yet() {
+        let f = folder();
+        assert!(same_volume(&f.root, &f.runs.join("not/yet")));
+        #[cfg(unix)]
+        if let Some(other) = other_volume_dir() {
+            assert!(!same_volume(&f.root, other.path()));
+            assert!(!same_volume(&f.root, &other.path().join("not/yet")));
+        }
+    }
+
+    /// Found whenever `/dev/shm` is another volume than the temp folder, so the
+    /// cross-drive tests do not pass by quietly skipping.
+    #[cfg(unix)]
+    #[test]
+    fn other_volume_dir_is_found_when_there_is_one() {
+        use std::os::unix::fs::MetadataExt;
+        let dev = |p: &Path| fs::metadata(p).map(|m| m.dev()).ok();
+        let tmp = std::env::temp_dir();
+        let shm = Path::new("/dev/shm");
+        let differs = dev(shm).is_some_and(|d| Some(d) != dev(&tmp));
+        let got = other_volume_dir();
+        assert_eq!(
+            got.is_some(),
+            differs,
+            "/dev/shm: {:?}, temp: {:?}",
+            dev(shm),
+            dev(&tmp)
+        );
+        if let Some(d) = got {
+            assert_ne!(dev(d.path()), dev(&tmp));
+            assert!(!same_volume(d.path(), &tmp));
+        }
+    }
+
+    #[test]
+    fn errors_are_put_in_words() {
+        let cross = io::Error::from(io::ErrorKind::CrossesDevices);
+        let ko = explain(&cross, true);
+        assert!(
+            ko.contains("다른 드라이브") && ko.contains("마운트"),
+            "{ko}"
+        );
+        // Not blamed on the app data folder: the mount may be in the working folder.
+        assert!(!ko.contains("앱 데이터"), "{ko}");
+        assert!(!explain(&cross, false).contains("app data"));
+        assert_eq!(
+            explain(&io::Error::from(io::ErrorKind::AlreadyExists), true),
+            "같은 이름이 이미 있습니다"
+        );
+        assert_eq!(
+            explain(&io::Error::from(io::ErrorKind::Interrupted), true),
+            "멈춤"
+        );
+        assert_eq!(
+            explain(&io::Error::from(io::ErrorKind::ResourceBusy), true),
+            "사용 중이거나 다른 드라이브가 연결된 폴더입니다"
+        );
+        // Others keep the system's words, without the number.
+        let other = explain(&io::Error::from_raw_os_error(5), false);
+        assert!(!other.contains("os error") && !other.is_empty(), "{other}");
+    }
+
+    /// A step journaled before it ran counts as undone only when the original is
+    /// still there as it was; if both places are empty, something is missing.
+    #[test]
+    fn a_journaled_step_with_nothing_on_either_side_is_not_undone() {
+        let f = folder();
+        let dir = f.runs.join("r");
+        fs::create_dir_all(&dir).unwrap();
+        for entry in [
+            Entry::Moved {
+                from: f.root.join("gone.txt"),
+                to: f.root.join("z.txt"),
+                dir: false,
+            },
+            Entry::Trashed {
+                original: f.root.join("gone.txt"),
+                stored: dir.join("trash/gone.txt"),
+                dir: false,
+            },
+            // The same name is there, but a folder where a file was.
+            Entry::Moved {
+                from: f.root.join("docs"),
+                to: f.root.join("z.txt"),
+                dir: false,
+            },
+        ] {
+            let mut log = RunLog {
+                root: f.root.clone(),
+                entries: vec![entry],
+                notes: Vec::new(),
+                undone: false,
+                done: Vec::new(),
+            };
+            let out = undo_in(&dir, &mut log, false);
+            assert!(!out.complete && out.skipped.len() == 1, "{:?}", log.entries);
+        }
     }
 
     #[cfg(unix)]

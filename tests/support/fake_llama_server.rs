@@ -75,6 +75,9 @@ pub const HEALTH_LOG_ENV: &str = "AIFM_FAKE_HEALTH_LOG";
 pub const REQUEST_LOG_ENV: &str = "AIFM_FAKE_REQUEST_LOG";
 pub const DECIDE_ENV: &str = "AIFM_FAKE_DECIDE";
 pub const CHAT_ENV: &str = "AIFM_FAKE_CHAT";
+/// With [`CHAT_ENV`]: the answer to a chat that sends a refused answer back (its
+/// body says "refused your previous answer").
+pub const CHAT_AGAIN_ENV: &str = "AIFM_FAKE_CHAT_AGAIN";
 pub const BODY_LOG_ENV: &str = "AIFM_FAKE_BODY_LOG";
 
 fn append(log_env: &str, line: &str) {
@@ -358,7 +361,11 @@ fn handle(stream: TcpStream, mode: &str, key: &str, alias: &str, ready: bool) {
             if let Some(ms) = mode.strip_prefix("slowchat:") {
                 std::thread::sleep(Duration::from_millis(ms.parse().unwrap()));
             }
-            let text = std::env::var(CHAT_ENV).unwrap();
+            let again = String::from_utf8_lossy(&body).contains("refused your previous answer");
+            let text = match std::env::var(CHAT_AGAIN_ENV) {
+                Ok(t) if again => t,
+                _ => std::env::var(CHAT_ENV).unwrap(),
+            };
             (
                 200,
                 serde_json::json!({"choices":[{"message":{"role":"assistant","content":text}}]})

@@ -93,6 +93,9 @@ pub enum Reason {
     /// A character PowerShell reads as a quote, dash or space although it does not
     /// look like one (`’`, `–`, a no-break space).
     LookAlike(char),
+    /// A command written as a path (`/bin/ls`, `./x`) or quoted or escaped (`\ls`,
+    /// `"ls"`): the reader could take it for another command than the one that runs.
+    CommandPath(String),
 }
 
 impl Reason {
@@ -191,6 +194,12 @@ impl Reason {
             (Self::LoopChange, false) => {
                 "A script that changes files cannot use loops; write one line per file".to_string()
             }
+            (Self::CommandPath(x), true) => format!(
+                "경로나 따옴표·이스케이프로 적은 명령은 실행하지 않습니다: {x}. 명령 이름만 적어 주세요 (예: /bin/ls나 \\ls가 아니라 ls)"
+            ),
+            (Self::CommandPath(x), false) => format!(
+                "A command written as a path, or with quotes or escapes, is not run: {x}. Write the bare command name instead (for example `ls`, not `/bin/ls` or `\\ls`)"
+            ),
         }
     }
 }
@@ -423,6 +432,9 @@ enum Word {
     Param(String),
     /// `(…)`, with its inner code.
     Group(String),
+    /// sh: a statement that is a `{ …; }` group or a `( … )` subshell, with its
+    /// inner code (read where it stands, not with the line's other nested code).
+    Block { inner: String, subshell: bool },
     /// Anything else: strings with expansion, member access, script blocks, globs.
     Expr(String),
     /// `,`, `=` and redirections.
@@ -436,6 +448,8 @@ impl Word {
             Word::Var(n) => format!("${n}"),
             Word::Param(p) => format!("-{p}"),
             Word::Group(g) => format!("({g})"),
+            Word::Block { inner, subshell } if *subshell => format!("({inner})"),
+            Word::Block { inner, .. } => format!("{{{inner}}}"),
         }
     }
 }
@@ -562,6 +576,18 @@ impl Lexer<'_> {
                 '{' => match self.matching(self.i) {
                     Some(end) => {
                         let inner: String = self.c[self.i + 1..end].iter().collect();
+                        // `{ ls; }`: a group needs the space and the `;` (else `{a,b}`
+                        // is a word).
+                        let group =
+                            inner.starts_with([' ', '\t']) && inner.trim_end().ends_with(';');
+                        if !self.shell.ps() && self.stmt.is_empty() && group {
+                            self.stmt.push(Word::Block {
+                                inner,
+                                subshell: false,
+                            });
+                            self.i = end + 1;
+                            continue;
+                        }
                         self.out.nested.push((inner.clone(), false));
                         self.stmt.push(Word::Expr(format!("{{{inner}}}")));
                         self.i = end + 1;
@@ -578,6 +604,14 @@ impl Lexer<'_> {
                 '(' => match self.matching(self.i) {
                     Some(end) => {
                         let inner: String = self.c[self.i + 1..end].iter().collect();
+                        if !self.shell.ps() && self.stmt.is_empty() {
+                            self.stmt.push(Word::Block {
+                                inner,
+                                subshell: true,
+                            });
+                            self.i = end + 1;
+                            continue;
+                        }
                         self.out.nested.push((inner.clone(), false));
                         self.stmt.push(Word::Group(inner));
                         self.i = end + 1;
@@ -1234,6 +1268,12 @@ fn odd_assignment_target(words: &[Word]) -> Option<String> {
 /// A PowerShell `++` or `--` whose operand is more than a variable:
 /// `$f.Attributes++`, `++$f.Attributes`, `(…).Attributes--`. Like `=`, it sets a
 /// property of the item. `$i++` and `--$i` are variables.
+/// `for(…)`, `while(…)`: a loop keyword with its parentheses, no space between.
+fn loop_head(t: &str) -> bool {
+    t.split_once('(')
+        .is_some_and(|(k, rest)| LOOPS.contains(&k.to_lowercase().as_str()) && rest.ends_with(')'))
+}
+
 fn odd_step(words: &[Word]) -> Option<String> {
     let plain = |t: &str| {
         let t = t
@@ -1260,6 +1300,11 @@ fn odd_step(words: &[Word]) -> Option<String> {
             _ => return None,
         };
         if !contains_unquoted(t, "++") && !contains_unquoted(t, "--") {
+            return None;
+        }
+        if i == 0 && loop_head(t) {
+            // `for($i=0;$i -lt 3;$i++)`: the keyword and its parentheses are one word;
+            // the code inside is read on its own (`nested`).
             return None;
         }
         if t == "++" || t == "--" {
@@ -2528,10 +2573,15 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
-        for (inner, hashtable) in lexed.nested {
-            if !hashtable {
-                self.count_sets(&inner);
-            }
+        let blocks = lexed.statements.iter().flatten().filter_map(|w| match w {
+            Word::Block { inner, .. } => Some(inner.clone()),
+            _ => None,
+        });
+        let inner: Vec<String> = blocks
+            .chain(lexed.nested.into_iter().filter(|n| !n.1).map(|n| n.0))
+            .collect();
+        for text in inner {
+            self.count_sets(&text);
         }
     }
 
@@ -2546,6 +2596,26 @@ impl<'a> Ctx<'a> {
         for (inner, hashtable) in &lexed.nested {
             self.nested(inner, *hashtable, line);
         }
+    }
+
+    /// `{ …; }` runs its statements here; `( … )` too, but what it sets and where it
+    /// `cd`s to end with it.
+    fn block(&mut self, words: &[Word], inner: &str, subshell: bool, line: usize) {
+        if self.pipe_in.is_some() || !strip_redirect_targets(words).is_empty() {
+            // `ls | ( … )`, `( … ) x`: what comes in, or a group taken for a name.
+            return self.problem(
+                line,
+                Reason::Dynamic(format!("command name {}", words[0].text())),
+            );
+        }
+        let kept = subshell.then(|| (self.vars.clone(), self.base.clone()));
+        self.nested(inner, false, line);
+        if let Some((vars, base)) = kept {
+            self.vars = vars;
+            self.base = base;
+        }
+        self.pipe_in = None;
+        self.pipe_out = false;
     }
 
     fn nested(&mut self, text: &str, hashtable: bool, line: usize) {
@@ -2658,10 +2728,13 @@ impl<'a> Ctx<'a> {
         let Some(first) = words.first() else {
             return;
         };
+        if let Word::Block { inner, subshell } = first {
+            return self.block(words, inner, *subshell, line);
+        }
         if let Some(why) = odd_command_word(first, self.shell) {
             // `"export" PATH=…`, `ex''port`, `\export`, `$cmd`, `docs/t/ls`: the reader
             // could take it for another command than the one that runs.
-            return self.problem(line, Reason::Dynamic(why));
+            return self.problem(line, why);
         }
         let name = match first {
             // `0, 16` in `.Substring(0, 16)`: a number starts an expression.
@@ -3561,21 +3634,16 @@ fn sh_protected_set(words: &[Word]) -> Option<String> {
 /// quotes, escapes or expansions, and not a path (`./x`, `docs/t/ls`, `/bin/ls`).
 /// In PowerShell a quoted or computed first word is a value, so only a path is
 /// checked (`.\docs\ls.ps1` runs that file, not `ls`).
-fn odd_command_word(first: &Word, shell: Shell) -> Option<String> {
+fn odd_command_word(first: &Word, shell: Shell) -> Option<Reason> {
     match first {
+        // Rewritten by the model as a bare name, it can be read (and is asked for once).
         Word::Lit { text, quoted } if !quoted || !shell.ps() => {
-            if text.contains(['/', '\\']) {
-                Some(format!("command path {text}"))
-            } else if *quoted {
-                Some(format!("quoted command name {text}"))
-            } else {
-                None
-            }
+            (*quoted || text.contains(['/', '\\'])).then(|| Reason::CommandPath(text.clone()))
         }
         Word::Op(_) => None,
         // `[ -f x ]`: read as a glob character, it is the test command.
         Word::Expr(t) if t == "[" || t == "[[" => None,
-        w if !shell.ps() => Some(format!("command name {}", w.text())),
+        w if !shell.ps() => Some(Reason::Dynamic(format!("command name {}", w.text()))),
         _ => None,
     }
 }
@@ -4336,6 +4404,72 @@ mod tests {
     }
 
     #[test]
+    fn sh_groups_and_subshells_are_read_inside() {
+        let (_t, root) = folder();
+        for script in [
+            "{ ls; }",
+            "( ls )",
+            "(ls docs)",
+            "( ( ls ) )",
+            "{ ls; } > out.txt",
+        ] {
+            let p = sh(script, &root);
+            assert!(p.can_run(), "{script}: {:?}", p.problems);
+        }
+        let p = sh("{ touch b.txt; mv a.txt docs/a.txt; }", &root);
+        assert!(p.can_run(), "{:?}", p.problems);
+        assert_eq!(
+            p.changes,
+            [
+                change(1, ChangeKind::Write, None, root.join("b.txt")),
+                change(
+                    1,
+                    ChangeKind::Move,
+                    Some(root.join("a.txt")),
+                    root.join("docs/a.txt")
+                ),
+            ]
+        );
+        let p = sh("(mv a.txt docs/)", &root);
+        assert!(p.can_run(), "{:?}", p.problems);
+        assert_eq!(p.changes[0].to, root.join("docs/a.txt"));
+        // Each rule still holds inside.
+        assert!(!sh("( rm -rf / )", &root).can_run());
+        assert_eq!(
+            reasons(&sh("{ rm a.txt; }", &root)),
+            [Reason::DeleteNotAlone]
+        );
+        assert!(!sh("( curl http://x )", &root).can_run());
+        // What a subshell sets ends with it; a group's goes on.
+        let p = sh("(X=docs/b.txt); cp a.txt \"$X\"", &root);
+        assert_eq!(reasons(&p), [Reason::UnknownPath("$X".into())]);
+        let p = sh("{ X=docs/b.txt; }; cp a.txt \"$X\"", &root);
+        assert!(p.can_run(), "{:?}", p.problems);
+        assert_eq!(p.changes[0].to, root.join("docs/b.txt"));
+        let p = sh("X=a.txt; (X=docs/b.txt); cp \"$X\" c.txt", &root);
+        assert!(!p.can_run(), "set twice: unknown");
+        let p = sh("( cd docs ); touch q", &root);
+        assert!(
+            p.changes.iter().any(|c| c.to == root.join("q")),
+            "{:?}",
+            p.changes
+        );
+        // Not a group: a word, piped input, more words, or after a keyword.
+        for script in [
+            "{ls}",
+            "{rm,a.txt}",
+            "ls | ( cat )",
+            "( ls ) x",
+            "X=1 ( ls )",
+            "if true; then ( ls ); fi",
+        ] {
+            assert!(!sh(script, &root).can_run(), "{script}");
+        }
+        // PowerShell is unchanged: `( … )` is a value, `{ … }` a script block.
+        assert!(ps("(Get-ChildItem docs)", &root).can_run());
+    }
+
+    #[test]
     fn a_command_word_is_a_plain_name() {
         let (_t, root) = folder();
         for script in [
@@ -4382,21 +4516,36 @@ mod tests {
             let p = sh(script, &root);
             assert!(!p.can_run(), "{script}");
         }
-        for script in [
-            "\"export\" X=1",
-            "X=1 'export'",
-            "\\export x=1",
-            "$C a.txt",
-            "docs/t/ls",
-            "/bin/ls docs",
+        // Written as a path, quoted or escaped: refused, with the bare name to use.
+        for (script, word) in [
+            ("\"export\" X=1", "export"),
+            ("X=1 'export'", "export"),
+            ("\\export x=1", "export"),
+            ("\\ls docs", "ls"),
+            ("docs/t/ls", "docs/t/ls"),
+            ("/bin/ls docs", "/bin/ls"),
         ] {
             let r = reasons(&sh(script, &root));
+            assert_eq!(r, [Reason::CommandPath(word.into())], "{script}");
+        }
+        for script in [".\\docs\\ls.ps1", "C:\\Windows\\System32\\cmd.exe /c x"] {
+            let r = reasons(&ps(script, &root));
             assert!(
-                r.iter()
-                    .any(|r| matches!(r, Reason::Dynamic(w) if w.contains("command"))),
+                r.iter().any(|r| matches!(r, Reason::CommandPath(_))),
                 "{script}: {r:?}"
             );
         }
+        let why = Reason::CommandPath("/bin/ls".into());
+        assert!(why.message(false).contains("bare command name"));
+        assert!(why.message(false).contains("`ls`"));
+        assert!(why.message(true).contains("명령 이름만"));
+        // A computed name is not a spelling the model can fix by writing `ls`.
+        let r = reasons(&sh("$C a.txt", &root));
+        assert!(
+            r.iter()
+                .any(|r| matches!(r, Reason::Dynamic(w) if w.contains("command name"))),
+            "{r:?}"
+        );
         for script in [
             ".\\docs\\ls.ps1",
             "./docs/ls.ps1 -x",
@@ -5037,6 +5186,28 @@ mod tests {
         assert!(sh("while read l; do echo \"$l\"; done < a.txt", &root).can_run());
         assert!(ps("Get-ChildItem | ForEach-Object { $_.Name }", &root).can_run());
         assert!(ps("foreach($i in 1..3){ $i }", &root).can_run());
+        // C-style `for(…)` without spaces, read only: as with spaces.
+        for script in [
+            "for($i=0;$i -lt 3;$i++){ 'x' }",
+            "FOR($i=3;$i -gt 0;$i--){ $i }",
+            "for ($i=0; $i -lt 3; $i++) { 'x' }",
+        ] {
+            let p = ps(script, &root);
+            assert!(p.can_run(), "{script}: {:?}", p.problems);
+        }
+        // What is inside is still read: a step on a property changes the file.
+        for script in [
+            "for($i=0;$i -lt 3;(Get-Item 'a.txt').Attributes++){ 'x' }",
+            "for($f=(Get-Item 'a.txt');$i -lt 1;$f.Attributes++){ 'x' }",
+            "x($i++)",
+            "while($f).Attributes++",
+        ] {
+            let r = reasons(&ps(script, &root));
+            assert!(
+                r.iter().any(|r| matches!(r, Reason::Dynamic(_))),
+                "{script}: {r:?}"
+            );
+        }
         assert!(ps(
             "Write-Output('x')\nNew-Item -ItemType File -Path 'x'",
             &root

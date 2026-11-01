@@ -1204,8 +1204,9 @@ pub struct AiConfig {
     pub model_name: String,
     pub require_script_review: bool,
     pub block_outside_workspace: bool,
-    /// Approved scripts may run (experimental). Off unless the user turns it on, also
-    /// for files written before it existed.
+    /// The AI writes scripts and approved scripts may run (experimental). Off unless
+    /// the user turns it on, also for files written before it existed; off, it writes
+    /// JSON action plans the app runs itself ([`crate::action_plan`]).
     pub script_execution_experimental: bool,
     pub temperature: f32,
 

@@ -1,3 +1,4 @@
+pub mod action_plan;
 pub mod ai_agent;
 pub mod ai_connection;
 pub mod ai_needle3;

@@ -212,6 +212,15 @@ impl AiSettingsWindow {
                     },
                 )
                 .changed();
+            ui.label(
+                egui::RichText::new(if is_ko {
+                    "끄면 AI가 JSON 작업 계획(폴더 만들기·이동·이름 바꾸기·복사·휴지통)을 쓰고 앱이 직접 실행합니다. 켜면 스크립트를 씁니다."
+                } else {
+                    "Off: the AI writes a JSON plan (make folder, move, rename, copy, trash) that the app runs itself. On: it writes scripts."
+                })
+                .small()
+                .weak(),
+            );
             // Until runs are put in a Windows job object, `taskkill /T` can miss
             // processes a script started detached.
             ui.label(
