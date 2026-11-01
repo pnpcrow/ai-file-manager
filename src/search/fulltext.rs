@@ -8,6 +8,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
 
+use tantivy::directory::error::LockError;
 use tantivy::query::{BooleanQuery, BoostQuery, Occur, PhraseQuery, Query, TermQuery};
 use tantivy::schema::{
     Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, STORED, STRING,
@@ -22,6 +23,9 @@ pub const SCHEMA_VERSION: u32 = 1;
 const VERSION_FILE: &str = "aifm-schema-version";
 const BIGRAM: &str = "aifm_bigram";
 const MORPH: &str = "aifm_morph";
+/// Waits for the index lock: [`LOCK_TRIES`] times [`LOCK_WAIT`].
+const LOCK_TRIES: u32 = 100;
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 /// Memory the writer may use before it flushes (tantivy's minimum is 15 MB).
 const WRITER_BYTES: usize = 32 * 1024 * 1024;
 
@@ -112,9 +116,20 @@ impl FullText {
                 .tokenizers()
                 .register(MORPH, TextAnalyzer::from(Nothing)),
         }
-        let writer = index
-            .writer_with_num_threads(1, WRITER_BYTES)
-            .map_err(|e| e.to_string())?;
+        // A writer just dropped (the folder opened again) can hold the lock a moment
+        // longer, while its threads end.
+        let mut tries = 0;
+        let writer = loop {
+            match index.writer_with_num_threads(1, WRITER_BYTES) {
+                Err(tantivy::TantivyError::LockFailure(LockError::LockBusy, _))
+                    if tries < LOCK_TRIES =>
+                {
+                    tries += 1;
+                    std::thread::sleep(LOCK_WAIT);
+                }
+                r => break r.map_err(|e| e.to_string())?,
+            }
+        };
         let reader = index
             .reader_builder()
             .reload_policy(tantivy::ReloadPolicy::Manual)
@@ -404,6 +419,20 @@ mod tests {
         ft.clear().unwrap();
         ft.commit().unwrap();
         assert_eq!(ft.doc_count(), 0);
+    }
+
+    #[test]
+    fn opening_waits_for_a_writer_that_is_going_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = dir.path().join("ft");
+        let first = sample(&idx, None);
+        let gone = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(first);
+        });
+        let again = FullText::open(&idx, None).unwrap();
+        assert_eq!(again.doc_count(), 3);
+        gone.join().unwrap();
     }
 
     #[test]
