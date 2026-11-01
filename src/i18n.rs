@@ -10,6 +10,11 @@ impl I18n {
         Self { lang }
     }
 
+    /// Whether the language is Korean, for text that has only Korean and English yet.
+    pub fn is_ko(&self) -> bool {
+        self.lang == Language::Korean
+    }
+
     pub fn app_title(&self) -> &'static str {
         match self.lang {
             Language::Korean => "AI 커맨더 파일 매니저",
@@ -2002,6 +2007,78 @@ mod u2_tests {
             let texts: Vec<_> = ALL.iter().map(|l| f(&I18n::new(*l))).collect();
             assert!(texts.iter().all(|t| !t.trim().is_empty()), "{texts:?}");
             assert_ne!(texts[0], texts[1], "{texts:?}");
+        }
+    }
+
+    /// The body of `fn name` in `src`: from its line to the next item at the same indent.
+    fn fn_body<'a>(src: &'a str, name: &str) -> &'a str {
+        let start = src
+            .find(&format!("fn {name}("))
+            .unwrap_or_else(|| panic!("fn {name} not found"));
+        let line = src[..start].rfind('\n').map_or(0, |i| i + 1);
+        let indent = &src[line..start];
+        let indent = &indent[..indent.len() - indent.trim_start().len()];
+        let end = src[start..]
+            .find(&format!("\n{indent}}}\n"))
+            .map_or(src.len(), |i| start + i);
+        &src[start..end]
+    }
+
+    /// The screens Elektro asked for in six languages (menu bar, theme editor, the
+    /// classify window's tabs and the AI panel's review) keep no Korean/English-only
+    /// labels: a new one has to go through `pick` too.
+    #[test]
+    fn the_translated_screens_have_no_korean_english_only_labels() {
+        let only_two = regex::Regex::new(r#"if is_ko \{\s*""#).unwrap();
+        let screens: &[(&str, &str, &[&str])] = &[
+            (
+                "app.rs",
+                include_str!("app.rs"),
+                &["render_top_menu_and_toolbar"],
+            ),
+            (
+                "theme.rs",
+                include_str!("theme.rs"),
+                &[
+                    "render_window",
+                    "render_theme_tab",
+                    "render_layout_tab",
+                    "render_menubar_customizer_tab",
+                    "render_json_tab",
+                ],
+            ),
+            (
+                "ai_needle3.rs",
+                include_str!("ai_needle3.rs"),
+                &[
+                    "render_organize_tab",
+                    "render_rename_tab",
+                    "render_conflict_tab",
+                ],
+            ),
+            (
+                "ai_runtime.rs",
+                include_str!("ai_runtime.rs"),
+                &[
+                    "render_job",
+                    "render_consent",
+                    "render_remove",
+                    "render_card",
+                ],
+            ),
+            (
+                "ai_agent.rs",
+                include_str!("ai_agent.rs"),
+                &["render_panel"],
+            ),
+        ];
+        for (file, src, names) in screens {
+            for name in *names {
+                let body = fn_body(src, name);
+                assert!(body.contains("i18n.pick(["), "{file} {name}: no pick");
+                let left: Vec<_> = only_two.find_iter(body).map(|m| m.start()).collect();
+                assert!(left.is_empty(), "{file} {name}: {} left", left.len());
+            }
         }
     }
 }

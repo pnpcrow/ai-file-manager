@@ -2,6 +2,8 @@
 //! environment, which would race with the tests in `integration_tests.rs`.
 
 use ai_file_manager::ai_runtime::{HubDialog, ModelInstallerHub};
+use ai_file_manager::config::Language;
+use ai_file_manager::i18n::I18n;
 use ai_file_manager::llm::manifest::Feature;
 use eframe::egui;
 use std::fs;
@@ -42,8 +44,8 @@ fn test_default_installer_hub_writes_nothing() {
     let draw = |hub: &mut ModelInstallerHub| {
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                hub.render(ui, ctx, true);
-                hub.render(ui, ctx, false);
+                hub.render(ui, ctx, &I18n::new(Language::Korean));
+                hub.render(ui, ctx, &I18n::new(Language::English));
             });
         });
     };

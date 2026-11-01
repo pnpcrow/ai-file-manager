@@ -437,7 +437,7 @@ fn the_panel_hands_the_hubs_data_folder_to_the_local_request() {
     let ctx = eframe::egui::Context::default();
     let _ = ctx.run(Default::default(), |ctx| {
         eframe::egui::CentralPanel::default().show(ctx, |ui| {
-            agent.render_panel(ui, &mut cfg, &mut hub, &dir, &dir, &[], &[], &i18n, true);
+            agent.render_panel(ui, &mut cfg, &mut hub, &dir, &dir, &[], &[], &i18n);
         });
     });
     assert_eq!(agent.runtime_layout, Some(w.layout.clone()));

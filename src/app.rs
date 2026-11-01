@@ -950,11 +950,14 @@ impl AiCommanderApp {
                                 ui.close_menu();
                             }
                             if ui
-                                .button(if is_ko {
-                                    "새 텍스트 파일 만들기 (Shift+F4)"
-                                } else {
-                                    "New Text File (Shift+F4)"
-                                })
+                                .button(i18n.pick([
+                                    "새 텍스트 파일 만들기 (Shift+F4)",
+                                    "New Text File (Shift+F4)",
+                                    "新しいテキストファイル (Shift+F4)",
+                                    "新建文本文件 (Shift+F4)",
+                                    "Nuevo archivo de texto (Shift+F4)",
+                                    "Neue Textdatei (Shift+F4)",
+                                ]))
                                 .clicked()
                             {
                                 pending_builtin_action = Some(ToolbarActionKind::NewFile);
@@ -962,11 +965,14 @@ impl AiCommanderApp {
                             }
                             ui.separator();
                             if ui
-                                .button(if is_ko {
-                                    "새로고침 (F2)"
-                                } else {
-                                    "Refresh All (F2)"
-                                })
+                                .button(i18n.pick([
+                                    "새로고침 (F2)",
+                                    "Refresh All (F2)",
+                                    "すべて更新 (F2)",
+                                    "全部刷新 (F2)",
+                                    "Actualizar todo (F2)",
+                                    "Alles aktualisieren (F2)",
+                                ]))
                                 .clicked()
                             {
                                 self.window_mgr.refresh_all_windows(show_hidden);
@@ -991,11 +997,14 @@ impl AiCommanderApp {
                             }
                             ui.separator();
                             if ui
-                                .button(if is_ko {
-                                    "전체 선택 (Ctrl+A)"
-                                } else {
-                                    "Select All (Ctrl+A)"
-                                })
+                                .button(i18n.pick([
+                                    "전체 선택 (Ctrl+A)",
+                                    "Select All (Ctrl+A)",
+                                    "すべて選択 (Ctrl+A)",
+                                    "全选 (Ctrl+A)",
+                                    "Seleccionar todo (Ctrl+A)",
+                                    "Alles auswählen (Strg+A)",
+                                ]))
                                 .clicked()
                             {
                                 self.window_mgr.windows[win_idx]
@@ -1005,11 +1014,14 @@ impl AiCommanderApp {
                                 ui.close_menu();
                             }
                             if ui
-                                .button(if is_ko {
-                                    "선택 반전 (Num*)"
-                                } else {
-                                    "Invert Selection (Num*)"
-                                })
+                                .button(i18n.pick([
+                                    "선택 반전 (Num*)",
+                                    "Invert Selection (Num*)",
+                                    "選択を反転 (Num*)",
+                                    "反向选择 (Num*)",
+                                    "Invertir selección (Num*)",
+                                    "Auswahl umkehren (Num*)",
+                                ]))
                                 .clicked()
                             {
                                 self.window_mgr.windows[win_idx]
@@ -1024,11 +1036,14 @@ impl AiCommanderApp {
                         ui.menu_button(sec_item.section.label(is_ko), |ui| {
                             ui.set_min_width(240.0);
                             if ui
-                                .button(if is_ko {
-                                    "Quick Look 미리보기 창 (Space)"
-                                } else {
-                                    "Quick Look Preview (Space)"
-                                })
+                                .button(i18n.pick([
+                                    "Quick Look 미리보기 창 (Space)",
+                                    "Quick Look Preview (Space)",
+                                    "クイックルック プレビュー (Space)",
+                                    "快速查看预览 (Space)",
+                                    "Vista rápida (Espacio)",
+                                    "Schnellansicht (Leertaste)",
+                                ]))
                                 .clicked()
                             {
                                 pending_builtin_action = Some(ToolbarActionKind::QuickPreview);
@@ -1040,11 +1055,14 @@ impl AiCommanderApp {
                             if ui
                                 .selectable_label(
                                     is_single,
-                                    if is_ko {
-                                        "일반 탐색기 모드 (단일 패널)"
-                                    } else {
-                                        "Standard Explorer (Single Pane)"
-                                    },
+                                    i18n.pick([
+                                        "일반 탐색기 모드 (단일 패널)",
+                                        "Standard Explorer (Single Pane)",
+                                        "標準エクスプローラー (シングルペイン)",
+                                        "标准资源管理器 (单窗格)",
+                                        "Explorador estándar (un panel)",
+                                        "Standard-Explorer (ein Bereich)",
+                                    ]),
                                 )
                                 .clicked()
                             {
@@ -1055,11 +1073,14 @@ impl AiCommanderApp {
                             if ui
                                 .selectable_label(
                                     !is_single,
-                                    if is_ko {
-                                        "듀얼 커맨더 모드 (좌/우 2패널)"
-                                    } else {
-                                        "Dual-Pane Commander Mode"
-                                    },
+                                    i18n.pick([
+                                        "듀얼 커맨더 모드 (좌/우 2패널)",
+                                        "Dual-Pane Commander Mode",
+                                        "デュアルペイン コマンダーモード",
+                                        "双窗格指挥官模式",
+                                        "Modo Commander de dos paneles",
+                                        "Zweifenster-Commander-Modus",
+                                    ]),
                                 )
                                 .clicked()
                             {
@@ -1072,11 +1093,14 @@ impl AiCommanderApp {
                             if ui
                                 .checkbox(
                                     &mut self.config.layout.show_button_labels,
-                                    if is_ko {
-                                        "아이콘 옆에 텍스트 라벨 표시"
-                                    } else {
-                                        "Show Button Text Labels"
-                                    },
+                                    i18n.pick([
+                                        "아이콘 옆에 텍스트 라벨 표시",
+                                        "Show Button Text Labels",
+                                        "ボタンにテキストラベルを表示",
+                                        "按钮显示文字标签",
+                                        "Mostrar etiquetas de texto en botones",
+                                        "Textbeschriftungen an Schaltflächen",
+                                    ]),
                                 )
                                 .changed()
                             {
@@ -1085,11 +1109,14 @@ impl AiCommanderApp {
                             if ui
                                 .checkbox(
                                     &mut self.config.layout.borderless_buttons,
-                                    if is_ko {
-                                        "버튼 테두리 제거 (모던 플랫 스타일)"
-                                    } else {
-                                        "Borderless Flat Buttons"
-                                    },
+                                    i18n.pick([
+                                        "버튼 테두리 제거 (모던 플랫 스타일)",
+                                        "Borderless Flat Buttons",
+                                        "枠なしフラットボタン",
+                                        "无边框扁平按钮",
+                                        "Botones planos sin borde",
+                                        "Flache Schaltflächen ohne Rahmen",
+                                    ]),
                                 )
                                 .changed()
                             {
@@ -1098,28 +1125,59 @@ impl AiCommanderApp {
                             ui.separator();
                             let _ = ui.checkbox(
                                 &mut self.config.layout.show_toolbar,
-                                if is_ko { "빠른 실행 툴바 표시" } else { "Show Action Toolbar" },
+                                i18n.pick([
+                                    "빠른 실행 툴바 표시",
+                                    "Show Action Toolbar",
+                                    "アクションツールバーを表示",
+                                    "显示操作工具栏",
+                                    "Mostrar barra de acciones",
+                                    "Aktionsleiste anzeigen",
+                                ]),
                             );
                             let _ = ui.checkbox(
                                 &mut self.config.layout.show_drive_bar,
-                                if is_ko { "드라이브/즐겨찾기 바 표시" } else { "Show Drive Bar" },
+                                i18n.pick([
+                                    "드라이브/즐겨찾기 바 표시",
+                                    "Show Drive Bar",
+                                    "ドライブバーを表示",
+                                    "显示驱动器栏",
+                                    "Mostrar barra de unidades",
+                                    "Laufwerksleiste anzeigen",
+                                ]),
                             );
                             let _ = ui.checkbox(
                                 &mut self.config.layout.show_breadcrumbs,
-                                if is_ko { "경로 브레드크럼 바 표시" } else { "Show Breadcrumbs" },
+                                i18n.pick([
+                                    "경로 브레드크럼 바 표시",
+                                    "Show Breadcrumbs",
+                                    "パンくずリストを表示",
+                                    "显示路径导航",
+                                    "Mostrar ruta de navegación",
+                                    "Pfadleiste anzeigen",
+                                ]),
                             );
                             let _ = ui.checkbox(
                                 &mut self.config.layout.show_function_key_bar,
-                                if is_ko {
-                                    "하단 기능키 바 (F3~F8) 표시"
-                                } else {
-                                    "Show Bottom Function Bar (F3-F8)"
-                                },
+                                i18n.pick([
+                                    "하단 기능키 바 (F3~F8) 표시",
+                                    "Show Bottom Function Bar (F3-F8)",
+                                    "下部ファンクションバーを表示 (F3-F8)",
+                                    "显示底部功能键栏 (F3-F8)",
+                                    "Mostrar barra de funciones inferior (F3-F8)",
+                                    "Untere Funktionsleiste anzeigen (F3-F8)",
+                                ]),
                             );
                             if ui
                                 .checkbox(
                                     &mut self.config.layout.show_hidden_files,
-                                    if is_ko { "숨김 파일 표시" } else { "Show Hidden Files" },
+                                    i18n.pick([
+                                        "숨김 파일 표시",
+                                        "Show Hidden Files",
+                                        "隠しファイルを表示",
+                                        "显示隐藏文件",
+                                        "Mostrar archivos ocultos",
+                                        "Versteckte Dateien anzeigen",
+                                    ]),
                                 )
                                 .changed()
                             {
@@ -1129,11 +1187,14 @@ impl AiCommanderApp {
                             }
                             ui.separator();
                             if ui
-                                .button(if is_ko {
-                                    "메뉴바 및 툴바 구성 편집..."
-                                } else {
-                                    "Customize Menu Bar & Toolbar..."
-                                })
+                                .button(i18n.pick([
+                                    "메뉴바 및 툴바 구성 편집...",
+                                    "Customize Menu Bar & Toolbar...",
+                                    "メニューバーとツールバーを編集...",
+                                    "自定义菜单栏和工具栏...",
+                                    "Personalizar barra de menús y herramientas...",
+                                    "Menü- und Symbolleiste anpassen...",
+                                ]))
                                 .clicked()
                             {
                                 self.theme_editor.open = true;
@@ -1146,44 +1207,56 @@ impl AiCommanderApp {
                         ui.menu_button(sec_item.section.label(is_ko), |ui| {
                             ui.set_min_width(230.0);
                             if ui
-                                .button(if is_ko {
-                                    "파일 및 본문 검색 (Alt+F7)"
-                                } else {
-                                    "Find Files & Content (Alt+F7)"
-                                })
+                                .button(i18n.pick([
+                                    "파일 및 본문 검색 (Alt+F7)",
+                                    "Find Files & Content (Alt+F7)",
+                                    "ファイルと内容を検索 (Alt+F7)",
+                                    "查找文件和内容 (Alt+F7)",
+                                    "Buscar archivos y contenido (Alt+F7)",
+                                    "Dateien und Inhalte suchen (Alt+F7)",
+                                ]))
                                 .clicked()
                             {
                                 pending_builtin_action = Some(ToolbarActionKind::SearchFiles);
                                 ui.close_menu();
                             }
                             if ui
-                                .button(if is_ko {
-                                    "좌/우 폴더 비교 및 동기화"
-                                } else {
-                                    "Compare & Sync Directories"
-                                })
+                                .button(i18n.pick([
+                                    "좌/우 폴더 비교 및 동기화",
+                                    "Compare & Sync Directories",
+                                    "フォルダーの比較と同期",
+                                    "比较并同步文件夹",
+                                    "Comparar y sincronizar carpetas",
+                                    "Ordner vergleichen und synchronisieren",
+                                ]))
                                 .clicked()
                             {
                                 pending_builtin_action = Some(ToolbarActionKind::DirectorySync);
                                 ui.close_menu();
                             }
                             if ui
-                                .button(if is_ko {
-                                    "좌/우 파일 상세 비교 (SHA-256 & Diff)"
-                                } else {
-                                    "Compare Left & Right File (Diff)"
-                                })
+                                .button(i18n.pick([
+                                    "좌/우 파일 상세 비교 (SHA-256 & Diff)",
+                                    "Compare Left & Right File (Diff)",
+                                    "左右のファイルを比較 (Diff)",
+                                    "比较左右文件 (Diff)",
+                                    "Comparar archivo izquierdo y derecho (Diff)",
+                                    "Linke und rechte Datei vergleichen (Diff)",
+                                ]))
                                 .clicked()
                             {
                                 pending_builtin_action = Some(ToolbarActionKind::FileCompare);
                                 ui.close_menu();
                             }
                             if ui
-                                .button(if is_ko {
-                                    "SHA-256 / MD5 체크섬 계산"
-                                } else {
-                                    "Calculate SHA-256 / MD5 Checksums"
-                                })
+                                .button(i18n.pick([
+                                    "SHA-256 / MD5 체크섬 계산",
+                                    "Calculate SHA-256 / MD5 Checksums",
+                                    "SHA-256 / MD5 チェックサムを計算",
+                                    "计算 SHA-256 / MD5 校验和",
+                                    "Calcular sumas SHA-256 / MD5",
+                                    "SHA-256-/MD5-Prüfsummen berechnen",
+                                ]))
                                 .clicked()
                             {
                                 pending_builtin_action = Some(ToolbarActionKind::Checksum);
@@ -1191,22 +1264,28 @@ impl AiCommanderApp {
                             }
                             ui.separator();
                             if ui
-                                .button(if is_ko {
-                                    "선택 항목 ZIP 압축 (Alt+F5)"
-                                } else {
-                                    "Pack Selected to ZIP (Alt+F5)"
-                                })
+                                .button(i18n.pick([
+                                    "선택 항목 ZIP 압축 (Alt+F5)",
+                                    "Pack Selected to ZIP (Alt+F5)",
+                                    "選択項目を ZIP に圧縮 (Alt+F5)",
+                                    "将所选项压缩为 ZIP (Alt+F5)",
+                                    "Comprimir selección en ZIP (Alt+F5)",
+                                    "Auswahl als ZIP packen (Alt+F5)",
+                                ]))
                                 .clicked()
                             {
                                 pending_builtin_action = Some(ToolbarActionKind::PackZip);
                                 ui.close_menu();
                             }
                             if ui
-                                .button(if is_ko {
-                                    "현재 폴더에서 내장 터미널 열기"
-                                } else {
-                                    "Open Built-in Terminal Here"
-                                })
+                                .button(i18n.pick([
+                                    "현재 폴더에서 내장 터미널 열기",
+                                    "Open Built-in Terminal Here",
+                                    "ここで内蔵ターミナルを開く",
+                                    "在此打开内置终端",
+                                    "Abrir terminal integrado aquí",
+                                    "Integriertes Terminal hier öffnen",
+                                ]))
                                 .clicked()
                             {
                                 pending_builtin_action = Some(ToolbarActionKind::OpenTerminal);
@@ -1217,11 +1296,7 @@ impl AiCommanderApp {
                     BuiltInMenuSection::AiAgents => {
                         ui.menu_button(sec_item.section.label(is_ko), |ui| {
                             ui.set_min_width(250.0);
-                            ui.small(if is_ko {
-                                "규칙 기반 정리 (로컬 모델 분류는 예정)"
-                            } else {
-                                "Rule-based tools (local model classification planned)"
-                            });
+                            ui.small(i18n.pick(["규칙 기반 정리 (로컬 모델 분류는 예정)", "Rule-based tools (local model classification planned)", "ルールベースのツール (ローカルモデル分類は予定)", "基于规则的工具 (本地模型分类计划中)", "Herramientas por reglas (clasificación con modelo local prevista)", "Regelbasierte Werkzeuge (Klassifizierung mit lokalem Modell geplant)"]));
                             if ui.button(i18n.needle3_auto_organize()).clicked() {
                                 pending_builtin_action = Some(ToolbarActionKind::AiOrganize);
                                 ui.close_menu();
@@ -1235,39 +1310,23 @@ impl AiCommanderApp {
                                 ui.close_menu();
                             }
                             if ui
-                                .button(if is_ko {
-                                    "로컬 AI 모델 다운로드 (실행은 예정)"
-                                } else {
-                                    "Local AI Model Downloads (running planned)"
-                                })
+                                .button(i18n.pick(["로컬 AI 모델 다운로드 (실행은 예정)", "Local AI Model Downloads (running planned)", "ローカル AI モデルのダウンロード (実行は予定)", "本地 AI 模型下载 (运行计划中)", "Descargas de modelos de IA local (ejecución prevista)", "Lokale KI-Modelle herunterladen (Ausführung geplant)"]))
                                 .clicked()
                             {
                                 pending_builtin_action = Some(ToolbarActionKind::AiModelHub);
                                 ui.close_menu();
                             }
                             ui.separator();
-                            ui.small(if is_ko {
-                                "대형 AI 에이전트 & 스크립트 보안 게이트"
-                            } else {
-                                "Large AI Agent & Script Security Gate"
-                            });
+                            ui.small(i18n.pick(["대형 AI 에이전트 & 스크립트 보안 게이트", "Large AI Agent & Script Security Gate", "大規模 AI エージェントとスクリプト安全ゲート", "大型 AI 代理与脚本安全关卡", "Agente de IA grande y control de seguridad de scripts", "Große KI und Skript-Sicherheitsprüfung"]));
                             if ui
-                                .button(if is_ko {
-                                    "AI 프롬프트 사이드바 표시/숨기기"
-                                } else {
-                                    "Toggle Large AI Prompt Sidebar"
-                                })
+                                .button(i18n.pick(["AI 프롬프트 사이드바 표시/숨기기", "Toggle Large AI Prompt Sidebar", "AI プロンプトサイドバーの表示切替", "显示/隐藏 AI 提示侧栏", "Mostrar u ocultar la barra lateral de IA", "KI-Seitenleiste ein-/ausblenden"]))
                                 .clicked()
                             {
                                 pending_builtin_action = Some(ToolbarActionKind::AiSidebarToggle);
                                 ui.close_menu();
                             }
                             if ui
-                                .button(if is_ko {
-                                    "AI 연결 설정..."
-                                } else {
-                                    "AI Connection Settings..."
-                                })
+                                .button(i18n.pick(["AI 연결 설정...", "AI Connection Settings...", "AI 接続設定...", "AI 连接设置...", "Ajustes de conexión de IA...", "KI-Verbindungseinstellungen..."]))
                                 .clicked()
                             {
                                 self.ai_settings.open = true;
@@ -1282,15 +1341,23 @@ impl AiCommanderApp {
                             let already = self.config.bookmarks.contains(&cur_dir);
                             if ui
                                 .button(if already {
-                                    if is_ko {
-                                        "현재 폴더 즐겨찾기 해제"
-                                    } else {
-                                        "Remove Current Folder Bookmark"
-                                    }
-                                } else if is_ko {
-                                    "+ 현재 폴더 즐겨찾기 추가"
+                                    i18n.pick([
+                                        "현재 폴더 즐겨찾기 해제",
+                                        "Remove Current Folder Bookmark",
+                                        "現在のフォルダーのブックマークを解除",
+                                        "取消收藏当前文件夹",
+                                        "Quitar marcador de la carpeta actual",
+                                        "Lesezeichen des aktuellen Ordners entfernen",
+                                    ])
                                 } else {
-                                    "+ Bookmark Current Folder"
+                                    i18n.pick([
+                                        "+ 현재 폴더 즐겨찾기 추가",
+                                        "+ Bookmark Current Folder",
+                                        "+ 現在のフォルダーをブックマーク",
+                                        "+ 收藏当前文件夹",
+                                        "+ Marcar la carpeta actual",
+                                        "+ Aktuellen Ordner merken",
+                                    ])
                                 })
                                 .clicked()
                             {
@@ -1332,11 +1399,14 @@ impl AiCommanderApp {
                                 ui.close_menu();
                             }
                             if ui
-                                .button(if is_ko {
-                                    "내장 터미널 표시/숨기기 토글"
-                                } else {
-                                    "Toggle Built-in TTY Dock"
-                                })
+                                .button(i18n.pick([
+                                    "내장 터미널 표시/숨기기 토글",
+                                    "Toggle Built-in TTY Dock",
+                                    "内蔵ターミナルの表示切替",
+                                    "显示/隐藏内置终端",
+                                    "Mostrar u ocultar el terminal integrado",
+                                    "Integriertes Terminal ein-/ausblenden",
+                                ]))
                                 .clicked()
                             {
                                 pending_builtin_action = Some(ToolbarActionKind::OpenTerminal);
@@ -1348,11 +1418,14 @@ impl AiCommanderApp {
                         ui.menu_button(sec_item.section.label(is_ko), |ui| {
                             ui.set_min_width(230.0);
                             if ui
-                                .button(if is_ko {
-                                    "메뉴바 및 툴바 구성 편집..."
-                                } else {
-                                    "Customize Menu Bar & Toolbar..."
-                                })
+                                .button(i18n.pick([
+                                    "메뉴바 및 툴바 구성 편집...",
+                                    "Customize Menu Bar & Toolbar...",
+                                    "メニューバーとツールバーを編集...",
+                                    "自定义菜单栏和工具栏...",
+                                    "Personalizar barra de menús y herramientas...",
+                                    "Menü- und Symbolleiste anpassen...",
+                                ]))
                                 .clicked()
                             {
                                 self.theme_editor.open = true;
@@ -1360,11 +1433,14 @@ impl AiCommanderApp {
                                 ui.close_menu();
                             }
                             if ui
-                                .button(if is_ko {
-                                    "테마 및 레이아웃 스튜디오..."
-                                } else {
-                                    "Theme & Layout Studio..."
-                                })
+                                .button(i18n.pick([
+                                    "테마 및 레이아웃 스튜디오...",
+                                    "Theme & Layout Studio...",
+                                    "テーマとレイアウト スタジオ...",
+                                    "主题与布局工作室...",
+                                    "Estudio de tema y diseño...",
+                                    "Design- und Layout-Studio...",
+                                ]))
                                 .clicked()
                             {
                                 self.theme_editor.open = true;
@@ -1373,7 +1449,14 @@ impl AiCommanderApp {
                             }
                             ui.separator();
                             ui.menu_button(
-                                if is_ko { "테마 프리셋 변경" } else { "Theme Presets" },
+                                i18n.pick([
+                                    "테마 프리셋 변경",
+                                    "Theme Presets",
+                                    "テーマのプリセット",
+                                    "主题预设",
+                                    "Temas predefinidos",
+                                    "Design-Vorlagen",
+                                ]),
                                 |ui| {
                                     if ui
                                         .selectable_label(
@@ -1447,17 +1530,23 @@ impl AiCommanderApp {
             if explorer_action_button(
                 ui,
                 VectorIcon::CustomizeSliders,
-                if is_ko {
-                    "메뉴바 및 툴바 편집"
-                } else {
-                    "Customize Menu Bar"
-                },
+                i18n.pick([
+                    "메뉴바 및 툴바 편집",
+                    "Customize Menu Bar",
+                    "メニューバーを編集",
+                    "自定义菜单栏",
+                    "Personalizar barra de menús",
+                    "Menüleiste anpassen",
+                ]),
                 "",
-                if is_ko {
-                    "상단 메뉴바의 메뉴와 툴바 아이콘을 추가·숨기기·순서 변경합니다"
-                } else {
-                    "Add, hide, or reorder top menus and toolbar icons"
-                },
+                i18n.pick([
+                    "상단 메뉴바의 메뉴와 툴바 아이콘을 추가·숨기기·순서 변경합니다",
+                    "Add, hide, or reorder top menus and toolbar icons",
+                    "上部メニューとツールバーのアイコンを追加・非表示・並べ替えします",
+                    "添加、隐藏或重新排序顶部菜单和工具栏图标",
+                    "Añade, oculta o reordena los menús y los iconos de la barra",
+                    "Menüs und Symbolleisten-Symbole hinzufügen, ausblenden oder umsortieren",
+                ]),
                 false,
                 true,
                 self.theme_editor.open && self.theme_editor.active_tab == 2,
@@ -1479,7 +1568,14 @@ impl AiCommanderApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .button(egui::RichText::new("✕").color(crate::ui_kit::Palette::of(ui).danger))
-                    .on_hover_text(if is_ko { "닫기" } else { "Close" })
+                    .on_hover_text(i18n.pick([
+                        "닫기",
+                        "Close",
+                        "閉じる",
+                        "关闭",
+                        "Cerrar",
+                        "Schließen",
+                    ]))
                     .clicked()
                 {
                     if win_idx == 0 {
@@ -1491,18 +1587,28 @@ impl AiCommanderApp {
                 let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
                 if ui
                     .button(if is_max { "❐" } else { "□" })
-                    .on_hover_text(if is_ko {
-                        "최대화 / 원래 크기로"
-                    } else {
-                        "Maximize / Restore"
-                    })
+                    .on_hover_text(i18n.pick([
+                        "최대화 / 원래 크기로",
+                        "Maximize / Restore",
+                        "最大化 / 元に戻す",
+                        "最大化 / 还原",
+                        "Maximizar / Restaurar",
+                        "Maximieren / Wiederherstellen",
+                    ]))
                     .clicked()
                 {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
                 }
                 if ui
                     .button("─")
-                    .on_hover_text(if is_ko { "최소화" } else { "Minimize" })
+                    .on_hover_text(i18n.pick([
+                        "최소화",
+                        "Minimize",
+                        "最小化",
+                        "最小化",
+                        "Minimizar",
+                        "Minimieren",
+                    ]))
                     .clicked()
                 {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
@@ -1571,13 +1677,9 @@ impl AiCommanderApp {
                     if explorer_action_button(
                         ui,
                         VectorIcon::ThemePalette,
-                        if is_ko { "테마 및 레이아웃" } else { "Theme & Layout" },
+                        i18n.pick(["테마 및 레이아웃", "Theme & Layout", "テーマとレイアウト", "主题与布局", "Tema y diseño", "Design und Layout"]),
                         "",
-                        if is_ko {
-                            "색상 테마, 폰트 크기, 패널 레이아웃을 편집합니다"
-                        } else {
-                            "Customize color theme, font size, and pane layout"
-                        },
+                        i18n.pick(["색상 테마, 폰트 크기, 패널 레이아웃을 편집합니다", "Customize color theme, font size, and pane layout", "カラーテーマ、フォントサイズ、ペインのレイアウトを編集します", "自定义颜色主题、字体大小和窗格布局", "Personaliza el tema de color, el tamaño de letra y los paneles", "Farbdesign, Schriftgröße und Bereichslayout anpassen"]),
                         show_labels,
                         borderless,
                         self.theme_editor.open && self.theme_editor.active_tab == 0,
@@ -1592,13 +1694,9 @@ impl AiCommanderApp {
                     if explorer_action_button(
                         ui,
                         VectorIcon::CustomizeSliders,
-                        if is_ko { "메뉴/툴바 편집" } else { "Customize UI" },
+                        i18n.pick(["메뉴/툴바 편집", "Customize UI", "UI を編集", "自定义界面", "Personalizar interfaz", "Oberfläche anpassen"]),
                         "",
-                        if is_ko {
-                            "메뉴바 및 툴바의 항목을 추가하거나 숨깁니다"
-                        } else {
-                            "Add or hide menu bar and toolbar buttons"
-                        },
+                        i18n.pick(["메뉴바 및 툴바의 항목을 추가하거나 숨깁니다", "Add or hide menu bar and toolbar buttons", "メニューバーとツールバーのボタンを追加・非表示にします", "添加或隐藏菜单栏和工具栏按钮", "Añade u oculta botones de la barra de menús y de herramientas", "Schaltflächen der Menü- und Symbolleiste hinzufügen oder ausblenden"]),
                         show_labels,
                         borderless,
                         self.theme_editor.open && self.theme_editor.active_tab == 2,
@@ -1613,13 +1711,9 @@ impl AiCommanderApp {
                     if explorer_action_button(
                         ui,
                         VectorIcon::LabelsToggle,
-                        if is_ko { "아이콘 라벨 표시" } else { "Button Labels" },
+                        i18n.pick(["아이콘 라벨 표시", "Button Labels", "ボタンラベル", "按钮标签", "Etiquetas de botones", "Schaltflächenbeschriftung"]),
                         "",
-                        if is_ko {
-                            "클릭하여 버튼의 텍스트 라벨을 숨기거나 표시합니다 (라벨 숨김 시 마우스 오버 툴팁으로 안내)"
-                        } else {
-                            "Toggle text labels next to icons (tooltips always shown on hover)"
-                        },
+                        i18n.pick(["클릭하여 버튼의 텍스트 라벨을 숨기거나 표시합니다 (라벨 숨김 시 마우스 오버 툴팁으로 안내)", "Toggle text labels next to icons (tooltips always shown on hover)", "アイコン横のテキストラベルを切り替えます (ツールチップは常に表示)", "切换图标旁的文字标签 (悬停时始终显示提示)", "Muestra u oculta el texto junto a los iconos (la ayuda emergente siempre aparece)", "Text neben Symbolen ein-/ausblenden (Tooltips erscheinen immer)"]),
                         show_labels,
                         borderless,
                         self.config.layout.show_button_labels,
@@ -1973,7 +2067,6 @@ impl AiCommanderApp {
     /// with its X. It replaces the always-on AI sidebars.
     fn render_ai_panel(&mut self, ctx: &egui::Context, inert: bool) {
         let i18n = I18n::new(self.config.language);
-        let is_ko = self.config.language == Language::Korean;
         let show_hidden = self.config.layout.show_hidden_files;
         let palette = crate::ui_kit::Palette::of_ctx(ctx);
         let active_dir = self.active_dir(0);
@@ -2022,7 +2115,6 @@ impl AiCommanderApp {
                     &selected_paths,
                     &entries,
                     &i18n,
-                    is_ko,
                 );
             });
         if close {
@@ -3829,13 +3921,12 @@ impl AiCommanderApp {
             &entries_snapshot,
             &mut self.config.ai,
             &i18n,
-            is_ko,
             inert,
         ) {
             self.window_mgr.refresh_all_windows(show_hidden);
         }
         // The local AI's install consent and remove dialogs, over the whole window.
-        self.needle3.runtime.render_dialogs(ctx, is_ko);
+        self.needle3.runtime.render_dialogs(ctx, &i18n);
 
         // Live Theme & Layout Editor Studio
         let prev_show_hidden = self.config.layout.show_hidden_files;

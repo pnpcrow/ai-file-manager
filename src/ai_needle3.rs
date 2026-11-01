@@ -703,7 +703,8 @@ impl Needle3Engine {
     }
 
     /// The bar of the image content mode: ask, progress, why it is off, install.
-    fn render_image_names_bar(&mut self, ui: &mut egui::Ui, entries: &[FileEntry], is_ko: bool) {
+    fn render_image_names_bar(&mut self, ui: &mut egui::Ui, entries: &[FileEntry], i18n: &I18n) {
+        let is_ko = i18n.is_ko();
         let tr = |ko: &'static str, en: &'static str| if is_ko { ko } else { en };
         ui.horizontal_wrapped(|ui| {
             if let Some(job) = &self.image_names_job {
@@ -1153,9 +1154,9 @@ impl Needle3Engine {
         entries: &[FileEntry],
         ai_cfg: &mut AiConfig,
         i18n: &I18n,
-        is_ko: bool,
         inert: bool,
     ) -> bool {
+        let is_ko = i18n.is_ko();
         if !self.open_modal {
             // Closed: a running classification is stale.
             self.cancel_organize_classify();
@@ -1244,22 +1245,22 @@ impl Needle3Engine {
 
                 match self.active_tab {
                     0 => {
-                        if self.render_organize_tab(ui, current_dir, entries, is_ko) {
+                        if self.render_organize_tab(ui, current_dir, entries, i18n) {
                             disk_changed = true;
                         }
                     }
                     1 => {
-                        if self.render_rename_tab(ui, entries, is_ko) {
+                        if self.render_rename_tab(ui, entries, i18n) {
                             disk_changed = true;
                         }
                     }
                     2 => {
-                        if self.render_conflict_tab(ui, entries, is_ko) {
+                        if self.render_conflict_tab(ui, entries, i18n) {
                             disk_changed = true;
                         }
                     }
                     3 => {
-                        self.runtime.render(ui, ctx, is_ko);
+                        self.runtime.render(ui, ctx, i18n);
                     }
                     _ => {}
                 }
@@ -1282,19 +1283,23 @@ impl Needle3Engine {
         ui: &mut egui::Ui,
         current_dir: &Path,
         entries: &[FileEntry],
-        is_ko: bool,
+        i18n: &I18n,
     ) -> bool {
+        let is_ko = i18n.is_ko();
         let mut changed = false;
 
         // Built-in Organize Templates Bar
         let templates = builtin_organize_templates();
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.strong(if is_ko {
-                    "내장 분류 템플릿:"
-                } else {
-                    "Built-in Organize Templates:"
-                });
+                ui.strong(i18n.pick([
+                    "내장 분류 템플릿:",
+                    "Built-in Organize Templates:",
+                    "内蔵の分類テンプレート:",
+                    "内置分类模板:",
+                    "Plantillas de organización:",
+                    "Eingebaute Ordnungsvorlagen:",
+                ]));
                 for (idx, tpl) in templates.iter().enumerate() {
                     let active = self.organize_strategy == OrganizeStrategy::TemplateRules
                         && self.active_organize_template_idx == idx;
@@ -1321,7 +1326,14 @@ impl Needle3Engine {
         });
 
         ui.horizontal_wrapped(|ui| {
-            ui.label(if is_ko { "분류 전략:" } else { "Strategy:" });
+            ui.label(i18n.pick([
+                "분류 전략:",
+                "Strategy:",
+                "分類方法:",
+                "分类策略:",
+                "Estrategia:",
+                "Strategie:",
+            ]));
             for strat in [
                 OrganizeStrategy::TemplateRules,
                 OrganizeStrategy::ByFileCategory,
@@ -1339,11 +1351,14 @@ impl Needle3Engine {
 
         ui.horizontal(|ui| {
             if ui
-                .button(if is_ko {
-                    "현재 폴더 분석 및 분류 계획 생성"
-                } else {
-                    "Analyze Current Folder & Propose Plan"
-                })
+                .button(i18n.pick([
+                    "현재 폴더 분석 및 분류 계획 생성",
+                    "Analyze Current Folder & Propose Plan",
+                    "現在のフォルダーを分析して分類案を作成",
+                    "分析当前文件夹并生成分类方案",
+                    "Analizar la carpeta y proponer un plan",
+                    "Ordner analysieren und Plan vorschlagen",
+                ]))
                 .clicked()
             {
                 self.generate_organize_plan(current_dir, entries, is_ko);
@@ -1354,11 +1369,14 @@ impl Needle3Engine {
                 && crate::ui_kit::primary_button(
                     ui,
                     !self.organize_classifying(),
-                    if is_ko {
-                        "선택한 파일 자동 폴더 분류 실행"
-                    } else {
-                        "Execute Auto Folder Classification"
-                    },
+                    i18n.pick([
+                        "선택한 파일 자동 폴더 분류 실행",
+                        "Execute Auto Folder Classification",
+                        "選択したファイルをフォルダーへ自動分類",
+                        "执行自动文件夹分类",
+                        "Clasificar en carpetas automáticamente",
+                        "Automatische Ordnerzuordnung ausführen",
+                    ]),
                 )
                 .clicked()
             {
@@ -1369,11 +1387,14 @@ impl Needle3Engine {
 
             if !self.organize_undo_stack.is_empty()
                 && ui
-                    .button(if is_ko {
-                        "이전 분류 실행 취소 (Undo)"
-                    } else {
-                        "Undo Last Organize"
-                    })
+                    .button(i18n.pick([
+                        "이전 분류 실행 취소 (Undo)",
+                        "Undo Last Organize",
+                        "前回の分類を元に戻す",
+                        "撤销上次分类",
+                        "Deshacer la última organización",
+                        "Letzte Ordnung rückgängig machen",
+                    ]))
                     .clicked()
             {
                 if self.undo_last_organize(is_ko) > 0 {
@@ -1382,7 +1403,7 @@ impl Needle3Engine {
             }
         });
 
-        self.render_organize_classify_status(ui, is_ko);
+        self.render_organize_classify_status(ui, i18n);
 
         ui.separator();
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1392,15 +1413,39 @@ impl Needle3Engine {
                 .spacing([12.0, 6.0])
                 .show(ui, |ui| {
                     ui.strong("✔");
-                    ui.strong(if is_ko { "원본 파일" } else { "File Name" });
-                    ui.strong(if is_ko {
-                        "이동할 대상 폴더"
-                    } else {
-                        "Target Folder"
-                    });
-                    ui.strong(if is_ko { "출처" } else { "Source" });
-                    ui.strong(if is_ko { "신뢰도" } else { "Confidence" });
-                    ui.strong(if is_ko { "분류 근거" } else { "Reason" });
+                    ui.strong(i18n.pick([
+                        "원본 파일",
+                        "File Name",
+                        "元のファイル",
+                        "原文件",
+                        "Archivo",
+                        "Datei",
+                    ]));
+                    ui.strong(i18n.pick([
+                        "이동할 대상 폴더",
+                        "Target Folder",
+                        "移動先フォルダー",
+                        "目标文件夹",
+                        "Carpeta de destino",
+                        "Zielordner",
+                    ]));
+                    ui.strong(i18n.pick(["출처", "Source", "出所", "来源", "Origen", "Quelle"]));
+                    ui.strong(i18n.pick([
+                        "신뢰도",
+                        "Confidence",
+                        "信頼度",
+                        "置信度",
+                        "Confianza",
+                        "Sicherheit",
+                    ]));
+                    ui.strong(i18n.pick([
+                        "분류 근거",
+                        "Reason",
+                        "根拠",
+                        "依据",
+                        "Motivo",
+                        "Begründung",
+                    ]));
                     ui.end_row();
 
                     for prop in &mut self.organize_proposals {
@@ -1418,12 +1463,29 @@ impl Needle3Engine {
                         ui.horizontal(|ui| {
                             chip(ui, prop.source.label(is_ko), tone);
                             if let Some(ai) = &prop.ai_conflict {
-                                chip(ui, if is_ko { "충돌" } else { "conflict" }, Tone::Danger)
-                                    .on_hover_text(if is_ko {
-                                        format!("AI 답: {ai}/")
-                                    } else {
-                                        format!("The AI's answer: {ai}/")
-                                    });
+                                chip(
+                                    ui,
+                                    i18n.pick([
+                                        "충돌",
+                                        "conflict",
+                                        "衝突",
+                                        "冲突",
+                                        "conflicto",
+                                        "Konflikt",
+                                    ]),
+                                    Tone::Danger,
+                                )
+                                .on_hover_text(format!(
+                                    "{}{ai}/",
+                                    i18n.pick([
+                                        "AI 답: ",
+                                        "The AI's answer: ",
+                                        "AI の答え: ",
+                                        "AI 的回答: ",
+                                        "Respuesta de la IA: ",
+                                        "Antwort der KI: ",
+                                    ])
+                                ));
                             }
                         });
                         if prop.source == Source::ExternalChat {
@@ -1442,17 +1504,21 @@ impl Needle3Engine {
     }
 
     /// The progress of the classification, or why the rules were used.
-    fn render_organize_classify_status(&mut self, ui: &mut egui::Ui, is_ko: bool) {
+    fn render_organize_classify_status(&mut self, ui: &mut egui::Ui, i18n: &I18n) {
+        let is_ko = i18n.is_ko();
         let mut cancel = false;
         if let Some(job) = &self.organize_job {
             ui.horizontal(|ui| {
                 ui.spinner();
                 if job.progress.preparing.load(Ordering::SeqCst) {
-                    ui.label(if is_ko {
-                        "로컬 분류 모델 준비 중…"
-                    } else {
-                        "Preparing the local classify model…"
-                    });
+                    ui.label(i18n.pick([
+                        "로컬 분류 모델 준비 중…",
+                        "Preparing the local classify model…",
+                        "ローカル分類モデルを準備中…",
+                        "正在准备本地分类模型…",
+                        "Preparando el modelo local de clasificación…",
+                        "Lokales Klassifizierungsmodell wird vorbereitet…",
+                    ]));
                 } else {
                     let done = job.progress.done.load(Ordering::SeqCst).min(job.total);
                     ui.label(if is_ko {
@@ -1461,18 +1527,30 @@ impl Needle3Engine {
                         format!("AI classifying… {done}/{}", job.total)
                     });
                 }
-                cancel = ui.button(if is_ko { "취소" } else { "Cancel" }).clicked();
+                cancel = ui
+                    .button(i18n.pick([
+                        "취소",
+                        "Cancel",
+                        "キャンセル",
+                        "取消",
+                        "Cancelar",
+                        "Abbrechen",
+                    ]))
+                    .clicked();
             });
         } else if let Some(note) = &self.organize_note {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(crate::ui_kit::Palette::of(ui).warning, note.to_string());
                 if self.organize_install_hint
                     && ui
-                        .button(if is_ko {
-                            "로컬 AI 기능 설치로 이동"
-                        } else {
-                            "Go to Local AI features"
-                        })
+                        .button(i18n.pick([
+                            "로컬 AI 기능 설치로 이동",
+                            "Go to Local AI features",
+                            "ローカル AI 機能のインストールへ",
+                            "前往本地 AI 功能安装",
+                            "Ir a las funciones de IA local",
+                            "Zu den lokalen KI-Funktionen",
+                        ]))
                         .clicked()
                 {
                     self.active_tab = 3;
@@ -1482,26 +1560,36 @@ impl Needle3Engine {
         if cancel {
             // The plan keeps its rule results.
             self.cancel_organize_classify();
-            self.organize_note = Some(if is_ko {
-                "AI 분류를 취소해 규칙으로 분류했습니다".to_string()
-            } else {
-                "AI classification cancelled; rules were used".to_string()
-            });
+            self.organize_note = Some(
+                i18n.pick([
+                    "AI 분류를 취소해 규칙으로 분류했습니다",
+                    "AI classification cancelled; rules were used",
+                    "AI 分類を取り消し、ルールで分類しました",
+                    "已取消 AI 分类，改用规则分类",
+                    "Clasificación con IA cancelada; se usaron reglas",
+                    "KI-Klassifizierung abgebrochen; Regeln wurden verwendet",
+                ])
+                .to_string(),
+            );
         }
     }
 
-    fn render_rename_tab(&mut self, ui: &mut egui::Ui, entries: &[FileEntry], is_ko: bool) -> bool {
+    fn render_rename_tab(&mut self, ui: &mut egui::Ui, entries: &[FileEntry], i18n: &I18n) -> bool {
+        let is_ko = i18n.is_ko();
         let mut changed = false;
 
         // Built-in Smart Rename Templates Bar
         let rename_templates = builtin_rename_templates();
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.strong(if is_ko {
-                    "내장 이름 정리 템플릿:"
-                } else {
-                    "Built-in Rename Templates:"
-                });
+                ui.strong(i18n.pick([
+                    "내장 이름 정리 템플릿:",
+                    "Built-in Rename Templates:",
+                    "内蔵の名前整理テンプレート:",
+                    "内置重命名模板:",
+                    "Plantillas de renombrado:",
+                    "Eingebaute Umbenennungsvorlagen:",
+                ]));
                 for (idx, tpl) in rename_templates.iter().enumerate() {
                     let active = self.active_rename_template_idx == idx;
                     let label = if is_ko { tpl.name_ko } else { tpl.name_en };
@@ -1561,25 +1649,39 @@ impl Needle3Engine {
         });
 
         if self.rename_mode == SmartRenameMode::ImageContent {
-            self.render_image_names_bar(ui, entries, is_ko);
+            self.render_image_names_bar(ui, entries, i18n);
         }
 
         ui.horizontal_wrapped(|ui| {
-            ui.label(if is_ko { "접두어:" } else { "Prefix:" });
+            ui.label(i18n.pick([
+                "접두어:",
+                "Prefix:",
+                "接頭辞:",
+                "前缀:",
+                "Prefijo:",
+                "Präfix:",
+            ]));
             if ui
                 .add(egui::TextEdit::singleline(&mut self.rename_custom_prefix).desired_width(90.0))
                 .changed()
             {
                 self.generate_rename_plan(entries, is_ko);
             }
-            ui.label(if is_ko { "찾기:" } else { "Find:" });
+            ui.label(i18n.pick(["찾기:", "Find:", "検索:", "查找:", "Buscar:", "Suchen:"]));
             if ui
                 .add(egui::TextEdit::singleline(&mut self.rename_custom_find).desired_width(90.0))
                 .changed()
             {
                 self.generate_rename_plan(entries, is_ko);
             }
-            ui.label(if is_ko { "바꾸기:" } else { "Replace:" });
+            ui.label(i18n.pick([
+                "바꾸기:",
+                "Replace:",
+                "置換:",
+                "替换:",
+                "Reemplazar:",
+                "Ersetzen:",
+            ]));
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut self.rename_custom_replace).desired_width(90.0),
@@ -1592,11 +1694,14 @@ impl Needle3Engine {
 
         ui.horizontal(|ui| {
             if ui
-                .button(if is_ko {
-                    "이름 변환 미리보기 생성"
-                } else {
-                    "Preview Rename"
-                })
+                .button(i18n.pick([
+                    "이름 변환 미리보기 생성",
+                    "Preview Rename",
+                    "名前変更をプレビュー",
+                    "预览重命名",
+                    "Previsualizar renombrado",
+                    "Umbenennung vorab anzeigen",
+                ]))
                 .clicked()
             {
                 self.generate_rename_plan(entries, is_ko);
@@ -1606,11 +1711,14 @@ impl Needle3Engine {
                 && crate::ui_kit::primary_button(
                     ui,
                     true,
-                    if is_ko {
-                        "일괄 이름 변환 적용"
-                    } else {
-                        "Apply Batch Rename"
-                    },
+                    i18n.pick([
+                        "일괄 이름 변환 적용",
+                        "Apply Batch Rename",
+                        "一括で名前を変更",
+                        "应用批量重命名",
+                        "Aplicar renombrado por lotes",
+                        "Stapelumbenennung anwenden",
+                    ]),
                 )
                 .clicked()
             {
@@ -1621,11 +1729,14 @@ impl Needle3Engine {
 
             if !self.rename_undo_stack.is_empty()
                 && ui
-                    .button(if is_ko {
-                        "이전 이름 변환 취소 (Undo)"
-                    } else {
-                        "Undo Last Rename"
-                    })
+                    .button(i18n.pick([
+                        "이전 이름 변환 취소 (Undo)",
+                        "Undo Last Rename",
+                        "前回の名前変更を元に戻す",
+                        "撤销上次重命名",
+                        "Deshacer el último renombrado",
+                        "Letzte Umbenennung rückgängig machen",
+                    ]))
                     .clicked()
             {
                 if self.undo_last_rename(is_ko) > 0 {
@@ -1642,14 +1753,38 @@ impl Needle3Engine {
                 .spacing([12.0, 6.0])
                 .show(ui, |ui| {
                     ui.strong("✔");
-                    ui.strong(if is_ko { "현재 이름" } else { "Current Name" });
-                    ui.strong(if is_ko {
-                        "정리 후 이름"
-                    } else {
-                        "Proposed Clean Name"
-                    });
-                    ui.strong(if is_ko { "신뢰도" } else { "Confidence" });
-                    ui.strong(if is_ko { "변환 설명" } else { "Reason" });
+                    ui.strong(i18n.pick([
+                        "현재 이름",
+                        "Current Name",
+                        "現在の名前",
+                        "当前名称",
+                        "Nombre actual",
+                        "Aktueller Name",
+                    ]));
+                    ui.strong(i18n.pick([
+                        "정리 후 이름",
+                        "Proposed Clean Name",
+                        "整理後の名前",
+                        "整理后的名称",
+                        "Nombre propuesto",
+                        "Vorgeschlagener Name",
+                    ]));
+                    ui.strong(i18n.pick([
+                        "신뢰도",
+                        "Confidence",
+                        "信頼度",
+                        "置信度",
+                        "Confianza",
+                        "Sicherheit",
+                    ]));
+                    ui.strong(i18n.pick([
+                        "변환 설명",
+                        "Reason",
+                        "根拠",
+                        "依据",
+                        "Motivo",
+                        "Begründung",
+                    ]));
                     ui.end_row();
 
                     for prop in &mut self.rename_proposals {
@@ -1678,19 +1813,23 @@ impl Needle3Engine {
         &mut self,
         ui: &mut egui::Ui,
         entries: &[FileEntry],
-        is_ko: bool,
+        i18n: &I18n,
     ) -> bool {
+        let is_ko = i18n.is_ko();
         let mut changed = false;
 
         // Built-in Conflict Resolution Templates Bar
         let conflict_templates = builtin_conflict_templates();
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.strong(if is_ko {
-                    "내장 충돌 해결 템플릿:"
-                } else {
-                    "Built-in Conflict Templates:"
-                });
+                ui.strong(i18n.pick([
+                    "내장 충돌 해결 템플릿:",
+                    "Built-in Conflict Templates:",
+                    "内蔵の衝突解決テンプレート:",
+                    "内置冲突处理模板:",
+                    "Plantillas de conflictos:",
+                    "Eingebaute Konfliktvorlagen:",
+                ]));
                 for (idx, tpl) in conflict_templates.iter().enumerate() {
                     let active = self.active_conflict_template_idx == idx;
                     let label = if is_ko { tpl.name_ko } else { tpl.name_en };
@@ -1713,11 +1852,14 @@ impl Needle3Engine {
 
         ui.horizontal_wrapped(|ui| {
             if ui
-                .button(if is_ko {
-                    "현재 폴더 내 중복/유사 충돌 파일 스캔"
-                } else {
-                    "Scan Current Folder for Duplicate/Colliding Files"
-                })
+                .button(i18n.pick([
+                    "현재 폴더 내 중복/유사 충돌 파일 스캔",
+                    "Scan Current Folder for Duplicate/Colliding Files",
+                    "現在のフォルダーで重複・衝突ファイルを検査",
+                    "扫描当前文件夹中的重复/冲突文件",
+                    "Buscar duplicados y conflictos en la carpeta",
+                    "Ordner nach doppelten oder kollidierenden Dateien durchsuchen",
+                ]))
                 .clicked()
             {
                 self.scan_folder_for_conflicts(entries, is_ko);
@@ -1725,11 +1867,7 @@ impl Needle3Engine {
         });
 
         if self.pending_conflicts.is_empty() {
-            ui.label(if is_ko {
-                "현재 대기 중인 파일 충돌이 없습니다. 파일 복사(F5)/이동(F6) 중 동일한 이름의 파일이 발견되면 SHA-256 해시, 이미지 지각 해시(aHash), 텍스트 단어 유사도(Jaccard), 수정 시각을 규칙으로 비교해 이곳에 처리 방법을 추천합니다. 위 버튼으로 현재 폴더 내 중복/복사본 충돌도 즉시 검사할 수 있습니다."
-            } else {
-                "No pending file conflicts. When a filename collision occurs during Copy (F5) or Move (F6), the app compares SHA-256, image average hash, text word overlap (Jaccard), and timestamps with fixed rules and recommends a resolution here. You can also click the button above to scan the current folder for duplicates."
-            });
+            ui.label(i18n.pick(["현재 대기 중인 파일 충돌이 없습니다. 파일 복사(F5)/이동(F6) 중 동일한 이름의 파일이 발견되면 SHA-256 해시, 이미지 지각 해시(aHash), 텍스트 단어 유사도(Jaccard), 수정 시각을 규칙으로 비교해 이곳에 처리 방법을 추천합니다. 위 버튼으로 현재 폴더 내 중복/복사본 충돌도 즉시 검사할 수 있습니다.", "No pending file conflicts. When a filename collision occurs during Copy (F5) or Move (F6), the app compares SHA-256, image average hash, text word overlap (Jaccard), and timestamps with fixed rules and recommends a resolution here. You can also click the button above to scan the current folder for duplicates.", "処理待ちの衝突はありません。コピー (F5) や移動 (F6) で同じ名前のファイルが見つかると、SHA-256、画像の平均ハッシュ、テキストの単語の重なり (Jaccard)、更新日時を決まったルールで比べ、ここで対処方法をおすすめします。上のボタンで現在のフォルダーの重複もすぐに検査できます。", "当前没有待处理的文件冲突。复制 (F5) 或移动 (F6) 时若发现同名文件，应用会按固定规则比较 SHA-256、图像平均哈希、文本词语重合度 (Jaccard) 和修改时间，并在此推荐处理方式。也可以点击上方按钮立即检查当前文件夹中的重复文件。", "No hay conflictos pendientes. Si al copiar (F5) o mover (F6) aparece un archivo con el mismo nombre, la aplicación compara SHA-256, el hash medio de la imagen, las palabras en común del texto (Jaccard) y las fechas con reglas fijas, y aquí recomienda qué hacer. También puedes usar el botón de arriba para buscar duplicados en la carpeta actual.", "Keine offenen Dateikonflikte. Stößt Kopieren (F5) oder Verschieben (F6) auf eine gleichnamige Datei, vergleicht die App SHA-256, den mittleren Bild-Hash, gemeinsame Wörter im Text (Jaccard) und Zeitstempel nach festen Regeln und empfiehlt hier eine Lösung. Mit der Schaltfläche oben kannst du den aktuellen Ordner auch gleich nach Duplikaten durchsuchen."]));
             return false;
         }
 
@@ -1747,11 +1885,7 @@ impl Needle3Engine {
             });
 
             if ui
-                .button(if is_ko {
-                    "모두 추천값으로 설정"
-                } else {
-                    "Set All to Recommendation"
-                })
+                .button(i18n.pick(["모두 추천값으로 설정", "Set All to Recommendation", "すべておすすめに設定", "全部设为推荐", "Aplicar la recomendación a todos", "Alle auf Empfehlung setzen"]))
                 .clicked()
             {
                 for item in &mut self.pending_conflicts {
@@ -1762,11 +1896,7 @@ impl Needle3Engine {
             if crate::ui_kit::primary_button(
                 ui,
                 true,
-                if is_ko {
-                    "결정 사항 일괄 적용 실행"
-                } else {
-                    "Apply All Decisions"
-                },
+                i18n.pick(["결정 사항 일괄 적용 실행", "Apply All Decisions", "決定をまとめて適用", "批量应用所有决定", "Aplicar todas las decisiones", "Alle Entscheidungen anwenden"]),
             )
             .clicked()
             {
@@ -1820,7 +1950,14 @@ impl Needle3Engine {
                     );
 
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(if is_ko { "결정 선택:" } else { "Decision:" });
+                        ui.label(i18n.pick([
+                            "결정 선택:",
+                            "Decision:",
+                            "決定:",
+                            "决定:",
+                            "Decisión:",
+                            "Entscheidung:",
+                        ]));
                         for dec in [
                             ConflictDecision::Skip,
                             ConflictDecision::OverwriteWithSource,
