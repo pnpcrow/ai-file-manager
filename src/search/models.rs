@@ -466,6 +466,35 @@ mod tests {
             ..ModelFile::of(&a).unwrap()
         };
         assert!(!own(&a).runs_on(None, Some(&same_size)));
+        // Another file put in its place with the same size and time (히나타, PR #35).
+        let running_a = ModelFile::of(&a).unwrap();
+        let time = running_a.modified.unwrap();
+        let c = dir.path().join("c.gguf");
+        std::fs::write(&c, b"model c, again").unwrap();
+        let set_time = |p: &std::path::Path| {
+            let f = std::fs::File::options().write(true).open(p).unwrap();
+            f.set_modified(time).unwrap();
+        };
+        set_time(&c);
+        std::fs::rename(&c, &a).unwrap();
+        let swapped = ModelFile::of(&a).unwrap();
+        assert_eq!(
+            (swapped.size, swapped.modified),
+            (running_a.size, running_a.modified)
+        );
+        #[cfg(unix)]
+        assert!(!own(&a).runs_on(None, Some(&running_a)));
+        // Rewritten in place, size and time put back: its change time is not.
+        #[cfg(unix)]
+        {
+            let running_a = ModelFile::of(&a).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::fs::write(&a, b"model d, again").unwrap();
+            set_time(&a);
+            let rewritten = ModelFile::of(&a).unwrap();
+            assert_eq!(rewritten.modified, running_a.modified);
+            assert!(!own(&a).runs_on(None, Some(&running_a)));
+        }
         // Gone: not this model.
         std::fs::remove_file(&a).unwrap();
         assert!(!own(&a).runs_on(None, Some(&running_a)));

@@ -173,13 +173,18 @@ pub enum EmbedSource {
     File(PathBuf),
 }
 
-/// A model file of the user's as a server was started with it: another path, size
-/// or time is another model, so its vectors would not fit.
+/// A model file of the user's as a server was started with it: another path, size,
+/// time or [`node`](Self::node) is another model, so its vectors would not fit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelFile {
     pub path: PathBuf,
     pub size: u64,
     pub modified: Option<std::time::SystemTime>,
+    /// Which file it is: on unix its device, inode and change time (seconds and
+    /// nanoseconds), so a file put in its place or rewritten with the same size and
+    /// time is told apart. On Windows only the creation time: std has no stable
+    /// file id there.
+    pub node: [i64; 4],
 }
 
 impl ModelFile {
@@ -190,8 +195,27 @@ impl ModelFile {
             path: path.to_path_buf(),
             size: m.len(),
             modified: m.modified().ok(),
+            node: node_of(&m),
         })
     }
+}
+
+#[cfg(unix)]
+fn node_of(m: &fs::Metadata) -> [i64; 4] {
+    use std::os::unix::fs::MetadataExt;
+    // Bits kept as they are: only compared.
+    [m.dev() as i64, m.ino() as i64, m.ctime(), m.ctime_nsec()]
+}
+
+#[cfg(windows)]
+fn node_of(m: &fs::Metadata) -> [i64; 4] {
+    use std::os::windows::fs::MetadataExt;
+    [m.creation_time() as i64, 0, 0, 0]
+}
+
+#[cfg(not(any(unix, windows)))]
+fn node_of(_: &fs::Metadata) -> [i64; 4] {
+    [0; 4]
 }
 
 pub const POOLINGS: [&str; 5] = ["none", "mean", "cls", "last", "rank"];
