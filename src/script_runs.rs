@@ -598,17 +598,17 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
         // would take away the place the later step goes back to.
         let holder = paths.iter().find_map(|p| {
             held.iter()
-                .find(|h| p.starts_with(h) || h.starts_with(p))
+                .find(|h| under(p, h, FOLD_CASE) || under(h, p, FOLD_CASE))
                 .cloned()
         });
         if let Some(h) = holder {
             held.extend(paths.iter().map(|p| p.to_path_buf()));
             out.left += 1;
             let at = paths[0];
-            if named.iter().any(|n| n == at) {
+            if named.iter().any(|n| same_path(n, at)) {
                 continue;
             }
-            if let Some(w) = waiting.iter_mut().find(|w| w.0 == h) {
+            if let Some(w) = waiting.iter_mut().find(|w| same_path(&w.0, &h)) {
                 w.2 += 1;
                 continue;
             }
@@ -877,6 +877,25 @@ fn maybe_left(log: &RunLog, root: &Path, is_ko: bool) -> Vec<String> {
 }
 
 /// The paths in the working folder an entry's undo acts on.
+/// Whether names differing only in case are one file: on Windows and macOS (as their
+/// usual file systems are set up), not on Linux. A file system set up the other way
+/// (a case-sensitive APFS volume, a case-insensitive folder on Linux) is not told.
+const FOLD_CASE: bool = cfg!(any(windows, target_os = "macos"));
+
+/// Whether `a` is `b` or inside it, without regard to case when `fold`.
+fn under(a: &Path, b: &Path, fold: bool) -> bool {
+    if !fold {
+        return a.starts_with(b);
+    }
+    let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    lower(a).starts_with(lower(b))
+}
+
+/// Whether `a` and `b` name the same path, as this system compares names.
+fn same_path(a: &Path, b: &Path) -> bool {
+    under(a, b, FOLD_CASE) && under(b, a, FOLD_CASE)
+}
+
 fn touched(e: &Entry) -> Vec<&Path> {
     match e {
         Entry::Trashed { original, .. } | Entry::BackedUp { original, .. } => vec![original],
@@ -1293,6 +1312,50 @@ mod tests {
         assert_eq!((u.restored, u.complete), (0, false), "{u:?}");
         assert!(!away.join("x").exists());
         assert_eq!(read(f.root.join("docs/x")), "a");
+    }
+
+    /// Paths are held as the system compares names: without regard to case on
+    /// Windows and macOS, exactly on Linux (#30).
+    #[test]
+    fn held_paths_compare_as_the_system_does() {
+        let (a, b) = (Path::new("/w/Docs/x.txt"), Path::new("/w/docs"));
+        assert!(under(a, b, true));
+        assert!(!under(a, b, false));
+        assert!(under(a, Path::new("/w/Docs"), false));
+        assert!(!under(Path::new("/w/docsx"), b, true));
+        assert_eq!(FOLD_CASE, cfg!(any(windows, target_os = "macos")));
+        assert_eq!(same_path(a, Path::new("/w/docs/X.TXT")), FOLD_CASE);
+    }
+
+    /// On Linux a copy named like a held one but for case is another file, and is
+    /// undone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_path_differing_in_case_is_not_held_on_linux() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("work");
+        let run_dir = tmp.path().join("runs/r1");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+        let (upper, lower) = (root.join("A.txt"), root.join("a.txt"));
+        fs::write(&upper, "x").unwrap();
+        fs::write(&lower, "y").unwrap();
+        let copied = |p: &Path| Entry::Copied {
+            path: p.to_path_buf(),
+            len: 1,
+            sha256: file_sha256(p).unwrap(),
+        };
+        let mut log = RunLog {
+            root,
+            entries: vec![copied(&upper), copied(&lower)],
+            notes: Vec::new(),
+            undone: false,
+            done: Vec::new(),
+        };
+        fs::write(&lower, "changed").unwrap();
+        let u = undo_in(&run_dir, &mut log, false);
+        assert!(!upper.exists(), "{u:?}");
+        assert_eq!(fs::read_to_string(&lower).unwrap(), "changed");
     }
 
     #[test]
