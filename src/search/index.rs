@@ -62,6 +62,9 @@ pub enum Text {
     Read(u64),
     /// Found by name only, and why.
     Skipped(String),
+    /// Found by name only for now, and why: reading failed for a reason that is not
+    /// the file's (the reader could not be started), so the next scan reads it again.
+    Later(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -370,7 +373,7 @@ impl FolderIndex {
             let Ok(meta) = e.metadata() else {
                 continue;
             };
-            if !same_file(known, &meta) {
+            if !same_file(known, &meta) || matches!(known.text, Text::Later(_)) {
                 out.changed.push(rel.clone());
             }
             seen.insert(rel);
@@ -410,6 +413,9 @@ impl FolderIndex {
         let read = self.read_text(rel);
         let (text, body) = match read {
             None => (Text::None, String::new()),
+            Some(Err(e @ extract::ExtractError::NoReader(_))) => {
+                (Text::Later(e.to_string()), String::new())
+            }
             Some(Err(e)) => (Text::Skipped(e.to_string()), String::new()),
             Some(Ok(t)) if t.len() as u64 > left => (
                 Text::Skipped("over the folder's text limit".into()),
@@ -1376,6 +1382,32 @@ mod tests {
         fs::write(t.root.join("c.pdf"), tiny_pdf("quokka")).unwrap();
         index_all(&mut ix);
         assert_eq!(find(&ix, "quokka"), ["c.pdf"]);
+    }
+
+    /// A reader that cannot be started (the app's file gone and no other way to
+    /// start it) says nothing about the file: it is found by name and read again at
+    /// the next scan, once a reader starts.
+    #[test]
+    fn a_reader_that_cannot_start_leaves_the_file_for_later() {
+        use crate::search::extract::tests::tiny_pdf;
+        use crate::search::worker::tests::PROGRAM;
+        let t = setup(&[("a.txt", "zebratext")]);
+        fs::write(t.root.join("b.pdf"), tiny_pdf("zebrabudget")).unwrap();
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        PROGRAM.set(Some(t._tmp.path().join("gone")));
+        index_all(&mut ix);
+        PROGRAM.set(None);
+        assert_eq!(find(&ix, "zebratext"), ["a.txt"]);
+        assert!(find(&ix, "zebrabudget").is_empty());
+        let e = ix.entry("b.pdf").unwrap().clone();
+        assert!(matches!(e.text, Text::Later(_)), "{e:?}");
+        assert_eq!(find(&ix, "b.pdf"), ["b.pdf"], "found by name");
+        drop(ix);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        assert_eq!(ix.scan().changed, ["b.pdf"], "read again");
+        index_all(&mut ix);
+        assert_eq!(find(&ix, "zebrabudget"), ["b.pdf"]);
+        assert_eq!(ix.scan(), Changes::default());
     }
 
     #[cfg(unix)]

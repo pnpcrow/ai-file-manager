@@ -59,6 +59,9 @@ pub enum ExtractError {
     TimedOut,
     /// The PDF's compressed streams unpack to more than this many bytes.
     UnpacksTooLarge(u64),
+    /// The child process that reads PDF and docx text could not be started: says
+    /// nothing about the file, so it is read again later.
+    NoReader(String),
 }
 
 impl std::fmt::Display for ExtractError {
@@ -71,6 +74,7 @@ impl std::fmt::Display for ExtractError {
             ExtractError::UnpacksTooLarge(n) => {
                 write!(f, "the file unpacks to more than {n} bytes")
             }
+            ExtractError::NoReader(e) => write!(f, "cannot start the reader: {e}"),
         }
     }
 }

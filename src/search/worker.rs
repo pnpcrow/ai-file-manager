@@ -84,10 +84,27 @@ fn serve() {
     let _ = out.flush();
 }
 
+/// The program to start as a reader: this one. On Linux `/proc/self/exe`, which
+/// still starts it after its file was deleted or replaced (an update while the app
+/// runs), where [`std::env::current_exe`] names a path that is gone.
+fn program() -> std::io::Result<std::path::PathBuf> {
+    #[cfg(test)]
+    if let Some(p) = tests::PROGRAM.with_borrow(|p| p.clone()) {
+        return Ok(p);
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let me = std::path::Path::new("/proc/self/exe");
+        if me.exists() {
+            return Ok(me.into());
+        }
+    }
+    std::env::current_exe()
+}
+
 /// The command that starts a child reader.
 fn child_command() -> std::io::Result<Command> {
-    let exe = std::env::current_exe()?;
-    let mut cmd = Command::new(exe);
+    let mut cmd = Command::new(program()?);
     #[cfg(not(test))]
     cmd.arg(WORKER_ARG);
     // Tests run in the test program: its test `child_entry` serves.
@@ -140,14 +157,17 @@ pub fn read_in_child(
     bytes: Vec<u8>,
     timeout: Duration,
 ) -> Result<String, ExtractError> {
-    let io = |e: std::io::Error| ExtractError::Io(format!("cannot start the reader: {e}"));
-    let mut child = child_command().map_err(io)?.spawn().map_err(io)?;
+    let no_reader = |e: std::io::Error| ExtractError::NoReader(e.to_string());
+    let mut child = child_command()
+        .map_err(no_reader)?
+        .spawn()
+        .map_err(no_reader)?;
     #[cfg(windows)]
     let _job = win::limit(&child);
     let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(ExtractError::Io("cannot start the reader".into()));
+        return Err(ExtractError::NoReader("no pipe to the reader".into()));
     };
     let writer = std::thread::spawn(move || {
         // A child that stopped reading makes this fail; its answer tells why.
@@ -249,6 +269,14 @@ pub(crate) mod tests {
 
     /// Set for a test program started as a child reader.
     pub const CHILD_ENV: &str = "AIFM_EXTRACT_CHILD";
+    /// Set (to its own path) for a test program that deletes itself, then reads.
+    const DELETED_ENV: &str = "AIFM_EXTRACT_DELETED";
+
+    thread_local! {
+        /// The program [`read_in_child`] starts on this thread, when a test sets one.
+        pub static PROGRAM: std::cell::RefCell<Option<std::path::PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
 
     /// The child side of [`read_in_child`] in tests: the test program started again
     /// runs only this test.
@@ -331,6 +359,64 @@ pub(crate) mod tests {
         assert!(text.contains("child budget"), "{text:?}");
         let r = read_in_child(Kind::Docx, b"not a zip".to_vec(), Duration::from_secs(20));
         assert!(matches!(r, Err(ExtractError::Unreadable(_))), "{r:?}");
+    }
+
+    #[test]
+    fn a_program_that_cannot_start_is_no_reader() {
+        PROGRAM.set(Some("/nonexistent/aifm-reader".into()));
+        let r = read(b"%PDF-1.4");
+        PROGRAM.set(None);
+        assert!(matches!(r, Err(ExtractError::NoReader(_))), "{r:?}");
+    }
+
+    /// The app's file deleted or replaced while it runs (an update): readers still
+    /// start. The test program, linked under another name, deletes that name and
+    /// reads a PDF.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_deleted_program_still_starts_readers() {
+        let exe = std::env::current_exe().unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix(".aifm-deleted-")
+            .tempdir_in(exe.parent().unwrap())
+            .unwrap();
+        let copy = dir.path().join("aifm-deleted");
+        if std::fs::hard_link(&exe, &copy).is_err() {
+            std::fs::copy(&exe, &copy).unwrap();
+        }
+        let out = Command::new(&copy)
+            .args([
+                "search::worker::tests::deleted_entry",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+                "-q",
+            ])
+            .env(DELETED_ENV, &copy)
+            .stderr(Stdio::inherit())
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.contains("DELETED-READ Ok(") && out.contains("child budget"),
+            "{out}"
+        );
+    }
+
+    /// The other side of [`a_deleted_program_still_starts_readers`].
+    #[test]
+    #[ignore = "run by a_deleted_program_still_starts_readers"]
+    fn deleted_entry() {
+        let Some(me) = std::env::var_os(DELETED_ENV) else {
+            return;
+        };
+        std::fs::remove_file(&me).unwrap();
+        let named = std::env::current_exe().unwrap();
+        assert!(!named.exists(), "{named:?}");
+        let pdf = super::super::extract::tests::tiny_pdf("child budget");
+        let r = read_in_child(Kind::Pdf, pdf, Duration::from_secs(20));
+        println!("DELETED-READ {r:?}");
     }
 
     #[test]
