@@ -27,6 +27,9 @@ const COMMIT_AFTER: Duration = Duration::from_secs(2);
 const EMBED_BACKOFF: Duration = Duration::from_secs(60);
 /// The wait before embedding again while the model is being changed.
 const MODEL_CHANGE_WAIT: Duration = Duration::from_millis(500);
+/// How long the model may be "being changed" before it counts as failing: a server
+/// that never catches up is waited for like one that is down.
+const MODEL_CHANGE_CAP: Duration = Duration::from_secs(30);
 /// How often files that could not be read yet ([`super::index::Text::Later`]) are
 /// tried again while the engine runs; a scan tries them too.
 const LATER_EVERY: Duration = Duration::from_secs(10 * 60);
@@ -341,6 +344,8 @@ struct Todo {
     embed: Vec<String>,
     embed_total: usize,
     embed_after: Option<Instant>,
+    /// Since when every embedding was answered [`MODEL_CHANGING`].
+    changing_since: Option<Instant>,
     uncommitted: usize,
     last_commit: Option<Instant>,
     /// The file a child process is reading, on a thread of its own that sends
@@ -571,14 +576,27 @@ impl Worker {
         let models = self.models.clone();
         let mut embed = |t: &[String]| models.embed(&model, t, false);
         match ix.embed_file(&rel, &model, &mut embed) {
-            Ok(_) => self.set_status(|s| s.embed_error = None),
+            Ok(_) => {
+                todo.changing_since = None;
+                self.set_status(|s| s.embed_error = None);
+            }
             // Not the model failing: the file is embedded once the new one runs.
-            Err(e) if e == MODEL_CHANGING => {
+            // Nothing changed, so nothing is written.
+            Err(e)
+                if e == MODEL_CHANGING
+                    && todo
+                        .changing_since
+                        .get_or_insert_with(Instant::now)
+                        .elapsed()
+                        < MODEL_CHANGE_CAP =>
+            {
                 todo.embed.push(rel);
                 self.follow_model_file(ix, todo);
                 todo.embed_after = Some(Instant::now() + MODEL_CHANGE_WAIT);
+                return true;
             }
             Err(e) => {
+                todo.changing_since = None;
                 todo.embed_after = Some(Instant::now() + EMBED_BACKOFF);
                 // Try the rest later; the failed file waits until it changes.
                 todo.embed = ix.pending_embeddings();
@@ -675,6 +693,7 @@ impl Worker {
             }
             Cmd::SetModel(m) => {
                 self.settings.model = m;
+                todo.changing_since = None;
                 self.use_model(ix, todo);
             }
             Cmd::ReadQuestions(on) => self.settings.read_questions = on,
@@ -1370,6 +1389,47 @@ mod tests {
         let st = wait(&e, "vectors", |s| s.phase == Phase::Ready && s.vectors == 3);
         assert_eq!(st.embed_error, None);
         assert_eq!(*fake.changing.lock().unwrap(), 0);
+    }
+
+    /// A model that stays "being changed" is waited for without writing anything,
+    /// up to [`MODEL_CHANGE_CAP`]; then it is an error, and waited for like one
+    /// (히나타, PR #36).
+    #[test]
+    fn a_model_changing_for_too_long_is_an_error() {
+        let s = setup();
+        let (mut w, rx) = worker(&s.root, s.data.clone());
+        let fake = Fake::new("");
+        w.models = fake.clone();
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        w.handle(Cmd::SetModel(Some(model())), &mut ix, &mut todo);
+        *fake.changing.lock().unwrap() = 1000;
+        w.rescan(&mut ix, &mut todo);
+        drain(&mut w, &mut ix, &mut todo, &rx);
+        let error = |w: &Worker| w.shared.lock().unwrap().status.embed_error.clone();
+        for _ in 0..40 {
+            todo.embed_after = None;
+            assert!(w.step(&mut ix, &mut todo));
+            assert_eq!((todo.uncommitted, todo.embed.len()), (0, 3));
+            assert_eq!(error(&w), None);
+            assert!(todo.embed_after.unwrap() <= Instant::now() + MODEL_CHANGE_WAIT);
+        }
+        let since = Instant::now() - MODEL_CHANGE_CAP;
+        todo.changing_since = Some(since);
+        todo.embed_after = None;
+        assert!(w.step(&mut ix, &mut todo));
+        assert_eq!(error(&w), Some(MODEL_CHANGING.to_string()));
+        assert!(todo.embed_after.unwrap() > Instant::now() + EMBED_BACKOFF / 2);
+        assert_eq!(todo.changing_since, None);
+        // Picking a model, or the model answering, starts the count again.
+        todo.changing_since = Some(since);
+        w.handle(Cmd::SetModel(Some(model())), &mut ix, &mut todo);
+        assert_eq!(todo.changing_since, None);
+        *fake.changing.lock().unwrap() = 0;
+        todo.changing_since = Some(Instant::now());
+        drain(&mut w, &mut ix, &mut todo, &rx);
+        assert_eq!(ix.vector_count(), 3);
+        assert_eq!((todo.changing_since, error(&w)), (None, None));
     }
 
     /// The vector files under `data`.
