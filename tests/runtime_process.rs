@@ -1499,6 +1499,35 @@ fn a_slow_first_answer_after_an_update_is_still_preparing() {
     );
 }
 
+/// A check whose answer trickles in, a byte at a time within each read's time limit,
+/// still ends after `check_timeout` (#16): the server is kept as "still preparing"
+/// (it answers `/health`), and the request does not hold it.
+#[test]
+fn a_trickling_check_answer_does_not_outlast_check_timeout() {
+    let _one = serial();
+    let w = updated_world();
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["tricklechat:300"], &seen);
+    cfg.check_timeout = Duration::from_millis(2500);
+    let sup = RuntimeSupervisor::new(cfg);
+    let s = sup.clone();
+    let t = Instant::now();
+    let asker = std::thread::spawn(move || s.endpoint(Role::Script).map(drop));
+    assert!(
+        eventually(15, || asker.is_finished()),
+        "still checking after {:?}",
+        t.elapsed()
+    );
+    assert_eq!(asker.join().unwrap(), Ok(()));
+    assert_eq!(
+        sup.take_notice(),
+        Some(Notice::UpdateStillPreparing(Feature::Script))
+    );
+    assert_eq!(current_sha(&w.layout), sha(b"lfm3-new"));
+    assert!(!w.layout.update_checks_file().exists());
+    sup.shutdown();
+}
+
 /// "Unload all now" during the check does not wait for the check to end, the request
 /// waiting for it ends as unloaded, closing then is quick, and an unfinished check is
 /// not recorded as passed.

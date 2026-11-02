@@ -1623,6 +1623,9 @@ impl Worker {
         conn: &CheckConn,
     ) -> Option<Result<(), CheckFail>> {
         let mut last_sign: Option<Instant> = None;
+        // The request's own time limit is per read, so an answer that trickles in could
+        // outlast it; this one is for the whole check (#16).
+        let deadline = Instant::now() + self.cfg().check_timeout + self.cfg().poll;
         let mut log_seen = self.shared.lock().log_seq;
         let mut asked_health = Instant::now();
         // A health request runs on its own thread, so a stuck server cannot hold this up.
@@ -1631,20 +1634,28 @@ impl Worker {
             if self.shared.cancelled() {
                 return None;
             }
-            match rx.recv_timeout(self.cfg().poll) {
-                Ok(answer) => {
-                    // Recent signs only: a server that froze on the request may still
-                    // have answered `/health` around the time it got it.
-                    let recent = self.cfg().check_timeout / 2;
-                    let working = last_sign.is_some_and(|t| t.elapsed() < recent);
-                    return Some(judge_answer(answer, working));
+            let answer = match rx.recv_timeout(self.cfg().poll) {
+                Ok(answer) => Some(answer),
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
+                    let timeout = self.cfg().check_timeout;
+                    Some(CheckAnswer::TimedOut(format!(
+                        "no whole answer within {:?}",
+                        timeout
+                    )))
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Some(Err(CheckFail::Failed(
                         "the check ended without an answer".into(),
                     )))
                 }
+            };
+            if let Some(answer) = answer {
+                // Recent signs only: a server that froze on the request may still have
+                // answered `/health` around the time it got it.
+                let recent = self.cfg().check_timeout / 2;
+                let working = last_sign.is_some_and(|t| t.elapsed() < recent);
+                return Some(judge_answer(answer, working));
             }
             let sent = conn.sent_at();
             let seq = self.shared.lock().log_seq;

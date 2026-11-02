@@ -17,6 +17,8 @@
 //! - `dieonmodels`: answers `/health`, then exits when asked for `/v1/models`.
 //! - `badchat`: chat requests fail with 500.
 //! - `slowchat:<ms>`: chat requests answer after that long.
+//! - `tricklechat:<ms>`: chat requests get a reply head, then one byte every `<ms>`,
+//!   never ending (a client must give up on its own).
 //! - `oneslot:<ms>`: like llama-server with `--parallel 1`: chat requests are answered
 //!   one at a time, and the first takes that long, unless its client goes away (the
 //!   task is then dropped and the slot freed).
@@ -349,6 +351,15 @@ fn handle(stream: TcpStream, mode: &str, key: &str, alias: &str, ready: bool) {
         },
         ("POST", "/v1/chat/completions") if classify_chat(&body).is_some() => {
             (200, classify_chat(&body).unwrap())
+        }
+        ("POST", "/v1/chat/completions") if mode.starts_with("tricklechat:") => {
+            let ms: u64 = mode["tricklechat:".len()..].parse().unwrap();
+            let mut out = stream;
+            let _ = write!(out, "HTTP/1.1 200 X\r\nContent-Type: application/json\r\n");
+            while out.write_all(b" ").and_then(|()| out.flush()).is_ok() {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            return;
         }
         ("POST", "/v1/chat/completions") if mode == "badchat" => {
             (500, r#"{"error":{"message":"broken"}}"#.to_string())
