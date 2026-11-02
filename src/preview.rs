@@ -545,7 +545,9 @@ impl QuickLookPreview {
                 if is_ko { "경로" } else { "Path" },
                 entry.path.display()
             );
-            ui.small_button("ℹ").on_hover_text(info_tooltip);
+            let info_name = if is_ko { "파일 정보" } else { "File info" };
+            let info = ui.small_button("ℹ").on_hover_text(info_tooltip);
+            let _ = crate::ui_kit::named(info, egui::WidgetType::Button, info_name, None);
 
             if let Some(banner) = &self.status_banner {
                 ui.colored_label(crate::ui_kit::Palette::of(ui).success, banner);
@@ -558,33 +560,40 @@ impl QuickLookPreview {
             crate::theme::ThemeEngine::handle_titlebar_drag(ctx, &drag_resp);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .small_button("✕")
-                    .on_hover_text("Close (Space / Esc)")
-                    .clicked()
+                let close_name = "Close (Space / Esc)";
+                let close = ui.small_button("✕").on_hover_text(close_name);
+                if crate::ui_kit::named(close, egui::WidgetType::Button, close_name, None).clicked()
                 {
                     *win_open = false;
                 }
                 let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                if ui
+                let max_name = if is_ko {
+                    "최대화/복원"
+                } else {
+                    "Maximize"
+                };
+                let max = ui
                     .small_button(if is_max { "❐" } else { "□" })
-                    .on_hover_text(if is_ko { "최대화/복원" } else { "Maximize" })
-                    .clicked()
-                {
+                    .on_hover_text(max_name);
+                if crate::ui_kit::named(max, egui::WidgetType::Button, max_name, None).clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
                 }
-                if ui
-                    .small_button("▶")
-                    .on_hover_text(if is_ko { "다음 항목 (↓)" } else { "Next (↓)" })
-                    .clicked()
-                {
+                let next_name = if is_ko {
+                    "다음 항목 (↓)"
+                } else {
+                    "Next (↓)"
+                };
+                let next = ui.small_button("▶").on_hover_text(next_name);
+                if crate::ui_kit::named(next, egui::WidgetType::Button, next_name, None).clicked() {
                     self.pending_cursor_delta = 1;
                 }
-                if ui
-                    .small_button("◀")
-                    .on_hover_text(if is_ko { "이전 항목 (↑)" } else { "Prev (↑)" })
-                    .clicked()
-                {
+                let prev_name = if is_ko {
+                    "이전 항목 (↑)"
+                } else {
+                    "Prev (↑)"
+                };
+                let prev = ui.small_button("◀").on_hover_text(prev_name);
+                if crate::ui_kit::named(prev, egui::WidgetType::Button, prev_name, None).clicked() {
                     self.pending_cursor_delta = -1;
                 }
             });
@@ -706,7 +715,16 @@ impl QuickLookPreview {
                 ui.horizontal(|ui| {
                     ui.small(format!("📕 PDF v{}", version));
                     ui.separator();
-                    if ui.small_button("◀").clicked() && *current_page > 0 {
+                    let prev_page = if is_ko {
+                        "이전 페이지"
+                    } else {
+                        "Previous page"
+                    };
+                    let prev = ui.small_button("◀");
+                    if crate::ui_kit::named(prev, egui::WidgetType::Button, prev_page, None)
+                        .clicked()
+                        && *current_page > 0
+                    {
                         *current_page -= 1;
                     }
                     ui.small(format!(
@@ -714,7 +732,16 @@ impl QuickLookPreview {
                         (*current_page + 1).min((*page_count).max(1)),
                         (*page_count).max(1)
                     ));
-                    if ui.small_button("▶").clicked() && *current_page + 1 < pages_text.len() {
+                    let next_page = if is_ko {
+                        "다음 페이지"
+                    } else {
+                        "Next page"
+                    };
+                    let next = ui.small_button("▶");
+                    if crate::ui_kit::named(next, egui::WidgetType::Button, next_page, None)
+                        .clicked()
+                        && *current_page + 1 < pages_text.len()
+                    {
                         *current_page += 1;
                     }
                 });
@@ -809,16 +836,33 @@ impl QuickLookPreview {
                 let max_dur = (*estimated_duration_secs).max(1.0);
                 ui.horizontal(|ui| {
                     let btn_text = if self.media_playing { "⏸" } else { "▶" };
-                    if ui.button(btn_text).clicked() {
+                    let play_name = if self.media_playing {
+                        if is_ko {
+                            "일시정지"
+                        } else {
+                            "Pause"
+                        }
+                    } else if is_ko {
+                        "재생"
+                    } else {
+                        "Play"
+                    };
+                    let play = ui.button(btn_text);
+                    if crate::ui_kit::named(play, egui::WidgetType::Button, play_name, None)
+                        .clicked()
+                    {
                         self.media_playing = !self.media_playing;
                     }
-                    if ui.button("⏹").clicked() {
+                    let stop_name = if is_ko { "정지" } else { "Stop" };
+                    let stop = ui.button("⏹");
+                    if crate::ui_kit::named(stop, egui::WidgetType::Button, stop_name, None)
+                        .clicked()
+                    {
                         self.media_playing = false;
                         self.media_position_secs = 0.0;
                     }
                     ui.add(
-                        egui::Slider::new(&mut self.media_position_secs, 0.0..=max_dur)
-                            .suffix("s"),
+                        egui::Slider::new(&mut self.media_position_secs, 0.0..=max_dur).suffix("s"),
                     );
                     if ui
                         .small_button(if is_ko {

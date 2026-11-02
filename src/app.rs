@@ -1566,19 +1566,15 @@ impl AiCommanderApp {
                 ui.allocate_exact_size(egui::vec2(drag_w, 24.0), egui::Sense::click_and_drag());
             ThemeEngine::handle_titlebar_drag(ctx, &drag_resp);
 
-            // Chromeless Window Controls (Minimize, Maximize/Restore, Close)
+            // Chromeless Window Controls (Minimize, Maximize/Restore, Close).
+            // The glyph is the face; the tooltip is the name a screen reader hears.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
+                let close_name =
+                    i18n.pick(["닫기", "Close", "閉じる", "关闭", "Cerrar", "Schließen"]);
+                let close = ui
                     .button(egui::RichText::new("✕").color(crate::ui_kit::Palette::of(ui).danger))
-                    .on_hover_text(i18n.pick([
-                        "닫기",
-                        "Close",
-                        "閉じる",
-                        "关闭",
-                        "Cerrar",
-                        "Schließen",
-                    ]))
-                    .clicked()
+                    .on_hover_text(close_name);
+                if crate::ui_kit::named(close, egui::WidgetType::Button, close_name, None).clicked()
                 {
                     if win_idx == 0 {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1587,32 +1583,30 @@ impl AiCommanderApp {
                     }
                 }
                 let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                if ui
+                let max_name = i18n.pick([
+                    "최대화 / 원래 크기로",
+                    "Maximize / Restore",
+                    "最大化 / 元に戻す",
+                    "最大化 / 还原",
+                    "Maximizar / Restaurar",
+                    "Maximieren / Wiederherstellen",
+                ]);
+                let max = ui
                     .button(if is_max { "❐" } else { "□" })
-                    .on_hover_text(i18n.pick([
-                        "최대화 / 원래 크기로",
-                        "Maximize / Restore",
-                        "最大化 / 元に戻す",
-                        "最大化 / 还原",
-                        "Maximizar / Restaurar",
-                        "Maximieren / Wiederherstellen",
-                    ]))
-                    .clicked()
-                {
+                    .on_hover_text(max_name);
+                if crate::ui_kit::named(max, egui::WidgetType::Button, max_name, None).clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
                 }
-                if ui
-                    .button("─")
-                    .on_hover_text(i18n.pick([
-                        "최소화",
-                        "Minimize",
-                        "最小化",
-                        "最小化",
-                        "Minimizar",
-                        "Minimieren",
-                    ]))
-                    .clicked()
-                {
+                let min_name = i18n.pick([
+                    "최소화",
+                    "Minimize",
+                    "最小化",
+                    "最小化",
+                    "Minimizar",
+                    "Minimieren",
+                ]);
+                let min = ui.button("─").on_hover_text(min_name);
+                if crate::ui_kit::named(min, egui::WidgetType::Button, min_name, None).clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
             });
@@ -2712,7 +2706,16 @@ impl AiCommanderApp {
                             if commander {
                                 if entry.category != FileCategory::ParentDir {
                                     let mut marked = is_marked;
-                                    if ui.checkbox(&mut marked, "").changed() {
+                                    let mark = ui.checkbox(&mut marked, "");
+                                    // The box is drawn with no caption; the file name is the caption.
+                                    if crate::ui_kit::named(
+                                        mark,
+                                        egui::WidgetType::Checkbox,
+                                        &entry.name,
+                                        Some(marked),
+                                    )
+                                    .changed()
+                                    {
                                         if marked {
                                             tab.marked_paths.insert(entry.path.clone());
                                         } else {
@@ -3494,7 +3497,13 @@ impl AiCommanderApp {
                             .show(ui, |ui| {
                                 for item in entries.iter_mut() {
                                     ui.horizontal(|ui| {
-                                        ui.checkbox(&mut item.selected_for_sync, "");
+                                        let pick = ui.checkbox(&mut item.selected_for_sync, "");
+                                        let _ = crate::ui_kit::named(
+                                            pick,
+                                            egui::WidgetType::Checkbox,
+                                            &item.file_name,
+                                            Some(item.selected_for_sync),
+                                        );
                                         ui.monospace(format!("{:<28}", item.file_name));
                                         ui.label(format!("{:?}", item.status));
                                     });
@@ -5138,6 +5147,41 @@ mod modal_focus_tests {
             app.needle3.runtime.dialog,
             Some(HubDialog::Consent(_))
         ));
+    }
+
+    /// One frame of the running app: painted rows, the icon toolbar, blank mark
+    /// boxes, window glyphs and the terminal's size buttons all have names.
+    #[test]
+    fn one_frame_names_the_explorer_for_a_screen_reader() {
+        use egui::accesskit::Role;
+        let (_tmp, mut app) = app();
+        let ctx = egui::Context::default();
+        run_at(&mut app, &ctx, &[], 1280.0);
+        run_at(&mut app, &ctx, &[], 1280.0);
+        let heard = ui_kit::heard(&ctx, |ctx| app.frame(ctx));
+        let has = |role: Role, name: &str| {
+            assert!(
+                heard.iter().any(|(r, n, _)| *r == role && n == name),
+                "{name} ({role:?}) missing: {heard:?}"
+            );
+        };
+        has(Role::Button, "a.txt");
+        has(Role::CheckBox, "a.txt");
+        has(Role::Button, "복사");
+        has(Role::Button, "밝은/어두운 테마 바꾸기");
+        has(Role::Button, "AI 패널 닫기");
+        has(Role::Button, "AI 연결 설정");
+        has(Role::Button, "닫기");
+        has(Role::Button, "최소화");
+        has(Role::Button, "최대화 / 원래 크기로");
+        has(Role::Button, "터미널 높이 축소");
+        has(Role::Button, "터미널 높이 확대");
+        assert!(
+            heard
+                .iter()
+                .any(|(r, n, _)| *r == Role::Button && n.starts_with("이름")),
+            "column header: {heard:?}"
+        );
     }
 }
 

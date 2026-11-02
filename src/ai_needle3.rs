@@ -1630,7 +1630,13 @@ impl Needle3Engine {
                     ui.end_row();
 
                     for prop in &mut self.organize_proposals {
-                        ui.checkbox(&mut prop.selected, "");
+                        let pick = ui.checkbox(&mut prop.selected, "");
+                        let _ = crate::ui_kit::named(
+                            pick,
+                            egui::WidgetType::Checkbox,
+                            &prop.file_name,
+                            Some(prop.selected),
+                        );
                         ui.monospace(&prop.file_name);
                         ui.colored_label(
                             crate::ui_kit::Palette::of(ui).warning,
@@ -1969,7 +1975,13 @@ impl Needle3Engine {
                     ui.end_row();
 
                     for prop in &mut self.rename_proposals {
-                        ui.checkbox(&mut prop.selected, "");
+                        let pick = ui.checkbox(&mut prop.selected, "");
+                        let _ = crate::ui_kit::named(
+                            pick,
+                            egui::WidgetType::Checkbox,
+                            &prop.original_name,
+                            Some(prop.selected),
+                        );
                         ui.monospace(&prop.original_name);
                         ui.colored_label(
                             crate::ui_kit::Palette::of(ui).accent_text,

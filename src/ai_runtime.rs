@@ -1581,7 +1581,10 @@ impl ModelInstallerHub {
                 ui_kit::hint(ui, consent_intro(plan.feature, is_ko));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                if ui.small_button("✖").clicked() {
+                let close = ui.small_button("✖");
+                if ui_kit::named(close, egui::WidgetType::Button, i18n.common_close(), None)
+                    .clicked()
+                {
                     self.dialog = None;
                 }
             });

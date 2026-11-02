@@ -374,13 +374,13 @@ pub fn render_preview_image_overlay(
                     } else {
                         "🎨 Edit/Zoom"
                     };
-                    if ui
-                        .small_button(toggle_label)
-                        .on_hover_text(if is_ko {
-                            "오버레이 편집 바 접기/펼치기"
-                        } else {
-                            "Toggle Overlay Edit Bar"
-                        })
+                    let toggle_tip = if is_ko {
+                        "오버레이 편집 바 접기/펼치기"
+                    } else {
+                        "Toggle Overlay Edit Bar"
+                    };
+                    let toggle = ui.small_button(toggle_label).on_hover_text(toggle_tip);
+                    if crate::ui_kit::named(toggle, egui::WidgetType::Button, toggle_tip, None)
                         .clicked()
                     {
                         state.show_overlay_tools = !state.show_overlay_tools;
@@ -397,10 +397,9 @@ pub fn render_preview_image_overlay(
                     ui.separator();
 
                     // 1-Click Rotate & Flip Icon Buttons
-                    if ui
-                        .button("↺")
-                        .on_hover_text(i18n.rotate_ccw())
-                        .clicked()
+                    let ccw = i18n.rotate_ccw();
+                    let ccw_btn = ui.button("↺").on_hover_text(ccw);
+                    if crate::ui_kit::named(ccw_btn, egui::WidgetType::Button, ccw, None).clicked()
                     {
                         triggered = Some(apply_image_operation(
                             image_path,
@@ -408,20 +407,18 @@ pub fn render_preview_image_overlay(
                             state.save_mode,
                         ));
                     }
-                    if ui
-                        .button("↻")
-                        .on_hover_text(i18n.rotate_cw())
-                        .clicked()
-                    {
+                    let cw = i18n.rotate_cw();
+                    let cw_btn = ui.button("↻").on_hover_text(cw);
+                    if crate::ui_kit::named(cw_btn, egui::WidgetType::Button, cw, None).clicked() {
                         triggered = Some(apply_image_operation(
                             image_path,
                             &ImageEditOp::Rotate90Cw,
                             state.save_mode,
                         ));
                     }
-                    if ui
-                        .button("↔")
-                        .on_hover_text(i18n.flip_horizontal())
+                    let flip_h = i18n.flip_horizontal();
+                    let flip_h_btn = ui.button("↔").on_hover_text(flip_h);
+                    if crate::ui_kit::named(flip_h_btn, egui::WidgetType::Button, flip_h, None)
                         .clicked()
                     {
                         triggered = Some(apply_image_operation(
@@ -430,9 +427,9 @@ pub fn render_preview_image_overlay(
                             state.save_mode,
                         ));
                     }
-                    if ui
-                        .button("↕")
-                        .on_hover_text(i18n.flip_vertical())
+                    let flip_v = i18n.flip_vertical();
+                    let flip_v_btn = ui.button("↕").on_hover_text(flip_v);
+                    if crate::ui_kit::named(flip_v_btn, egui::WidgetType::Button, flip_v, None)
                         .clicked()
                     {
                         triggered = Some(apply_image_operation(
@@ -590,7 +587,11 @@ pub fn render_preview_image_overlay(
                         *fit_to_window = !*fit_to_window;
                     }
                     if !*fit_to_window {
-                        if ui.small_button("➖").clicked() {
+                        let zoom_out = if is_ko { "줌 축소" } else { "Zoom out" };
+                        let out = ui.small_button("➖");
+                        if crate::ui_kit::named(out, egui::WidgetType::Button, zoom_out, None)
+                            .clicked()
+                        {
                             *image_zoom = (*image_zoom - 0.25).clamp(0.1, 5.0);
                         }
                         if ui
@@ -600,7 +601,11 @@ pub fn render_preview_image_overlay(
                         {
                             *image_zoom = 1.0;
                         }
-                        if ui.small_button("➕").clicked() {
+                        let zoom_in = if is_ko { "줌 확대" } else { "Zoom in" };
+                        let inn = ui.small_button("➕");
+                        if crate::ui_kit::named(inn, egui::WidgetType::Button, zoom_in, None)
+                            .clicked()
+                        {
                             *image_zoom = (*image_zoom + 0.25).clamp(0.1, 5.0);
                         }
                     }
@@ -614,4 +619,50 @@ pub fn render_preview_image_overlay(
         });
 
     triggered
+}
+
+#[cfg(test)]
+mod screen_reader_tests {
+    use super::*;
+    use crate::config::Language;
+    use egui::accesskit::Role;
+
+    /// Rotate, flip and zoom controls are named from their tooltips, not the glyphs.
+    #[test]
+    fn image_tools_are_named_for_a_screen_reader() {
+        let ctx = egui::Context::default();
+        let mut fit = false;
+        let mut zoom = 1.0;
+        let mut state = ImageQuickEditState::default();
+        let i18n = I18n::new(Language::English);
+        let heard = crate::ui_kit::heard(&ctx, |ctx| {
+            let _ = render_preview_image_overlay(
+                ctx,
+                Path::new("picture.png"),
+                32,
+                32,
+                &mut fit,
+                &mut zoom,
+                &mut state,
+                &i18n,
+                false,
+            );
+        });
+        for name in [
+            i18n.rotate_ccw(),
+            i18n.rotate_cw(),
+            i18n.flip_horizontal(),
+            i18n.flip_vertical(),
+            "Zoom out",
+            "Zoom in",
+            "Toggle Overlay Edit Bar",
+        ] {
+            assert!(
+                heard
+                    .iter()
+                    .any(|(r, n, _)| *r == Role::Button && n == name),
+                "{name}: {heard:?}"
+            );
+        }
+    }
 }
