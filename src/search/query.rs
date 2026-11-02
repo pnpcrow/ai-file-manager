@@ -191,10 +191,15 @@ const PARTICLES: &[&str] = &[
 ];
 
 /// `word` without a particle at its end, if a stem of at least two characters is left.
+/// 이/가, 은/는, 을/를 and 과/와 are taken off only when they fit the syllable
+/// ([`particle_fits`]); the others are not paired that way.
 pub fn strip_particle(word: &str) -> &str {
     for p in PARTICLES {
         if let Some(stem) = word.strip_suffix(p) {
-            if stem.chars().count() >= 2 && stem.chars().last().is_some_and(|c| !c.is_ascii()) {
+            if stem.chars().count() >= 2
+                && stem.chars().last().is_some_and(|c| !c.is_ascii())
+                && particle_fits(stem, p)
+            {
                 return stem;
             }
         }
@@ -402,16 +407,15 @@ pub fn parse(query: &str, today: Date) -> SearchIntent {
         rest.push_str(&current);
     }
 
-    // "pdf말고" is "pdf 말고"; "잊지말고" is a word.
-    let mut words: Vec<&str> = Vec::new();
+    // "pdf말고" and "pdf파일말고" are "pdf 말고"; "잊지말고" is a word.
+    let mut words: Vec<String> = Vec::new();
     for word in rest.split_whitespace() {
-        match ATTACHED_EXCLUDE
-            .iter()
-            .find_map(|x| Some((word.strip_suffix(x)?, *x)))
-            .filter(|(stem, _)| names_a_kind(stem))
-        {
-            Some((stem, x)) => words.extend([stem, x]),
-            None => words.push(word),
+        match split_glued_exclude(word) {
+            Some((stem, x)) => {
+                words.push(stem);
+                words.push(x.to_string());
+            }
+            None => words.push(word.to_string()),
         }
     }
     let mut semantic: Vec<&str> = Vec::new();
@@ -419,9 +423,9 @@ pub fn parse(query: &str, today: Date) -> SearchIntent {
     let mut kind_word: Option<(usize, Vec<String>)> = None;
     let mut i = 0;
     while i < words.len() {
-        let raw = words[i];
+        let raw = words[i].as_str();
         let w = strip_particle(raw);
-        let next = words.get(i + 1).map(|n| strip_particle(n));
+        let next = words.get(i + 1).map(|n| strip_particle(n.as_str()));
         // "pdf는", ".md를": the kind, its particle taken off.
         let lower = kind_without_particle(&w.to_lowercase()).unwrap_or_else(|| w.to_lowercase());
 
@@ -521,7 +525,7 @@ pub fn parse(query: &str, today: Date) -> SearchIntent {
                 i += 2;
                 if words
                     .get(i)
-                    .is_some_and(|x| matches!(*x, "순" | "순서" | "순으로" | "순서로"))
+                    .is_some_and(|x| matches!(x.as_str(), "순" | "순서" | "순으로" | "순서로"))
                 {
                     i += 1;
                 }
@@ -722,11 +726,108 @@ fn kind_of(word: &str) -> Option<&'static (&'static [&'static str], &'static [&'
 
 /// `word` without a particle when what is left is a kind or an extension: "pdf는",
 /// ".md를". [`strip_particle`] keeps the particle on a word ending in a Latin letter.
+/// 이/가, 은/는, 을/를 and 과/와 count only when they fit the syllable before them,
+/// so "사진가" (받침 ㄴ, so 이, not 가) is not "사진".
 fn kind_without_particle(word: &str) -> Option<String> {
+    let (stem, _) = matching_particle(word)?;
+    (ext_word(stem).is_some() || kind_of(stem).is_some()).then(|| stem.to_string())
+}
+
+/// One particle at the end of `word`, when it is allowed there. The pair
+/// 이/가, 은/는, 을/를, 과/와 follows the batchim: the first after a final
+/// consonant, the second after none. A stem that does not end in a Hangul
+/// syllable has no batchim to check ("pdf는", "zip이").
+fn matching_particle(word: &str) -> Option<(&str, &str)> {
     PARTICLES.iter().find_map(|p| {
         let stem = word.strip_suffix(p)?;
-        (ext_word(stem).is_some() || kind_of(stem).is_some()).then(|| stem.to_string())
+        particle_fits(stem, p).then_some((stem, *p))
     })
+}
+
+/// See [`matching_particle`].
+fn particle_fits(stem: &str, particle: &str) -> bool {
+    let paired = match particle {
+        "이" | "가" => Some(("이", "가")),
+        "은" | "는" => Some(("은", "는")),
+        "을" | "를" => Some(("을", "를")),
+        "과" | "와" => Some(("과", "와")),
+        _ => None,
+    };
+    let Some((with_batchim, without)) = paired else {
+        return true;
+    };
+    match stem.chars().next_back().and_then(has_batchim) {
+        Some(true) => particle == with_batchim,
+        Some(false) => particle == without,
+        None => true,
+    }
+}
+
+/// Whether `c` is a Hangul syllable with a final consonant.
+fn has_batchim(c: char) -> Option<bool> {
+    let n = u32::from(c);
+    if (0xAC00..=0xD7A3).contains(&n) {
+        Some((n - 0xAC00) % 28 != 0)
+    } else {
+        None
+    }
+}
+
+/// "pdf파일은" left as "pdf": particles that fit, then "파일", then "들".
+fn peel_kind_tail(word: &str) -> String {
+    let mut s = word.to_lowercase();
+    while let Some(next) = peel_one(&s) {
+        s = next;
+    }
+    s
+}
+
+fn peel_one(word: &str) -> Option<String> {
+    if let Some((stem, _)) = matching_particle(word) {
+        if !stem.is_empty() {
+            return Some(stem.to_string());
+        }
+    }
+    for tail in ["파일", "들"] {
+        if let Some(stem) = word.strip_suffix(tail) {
+            if !stem.is_empty() {
+                return Some(stem.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// An extension named by a kind ("jpg", "hwpx"), with no dot.
+fn listed_extension(word: &str) -> bool {
+    !word.is_empty()
+        && word.len() <= 8
+        && word.bytes().all(|b| b.is_ascii_alphanumeric())
+        && KIND_ALIASES.iter().any(|(_, exts)| exts.contains(&word))
+}
+
+/// "pdf말고", "pdf파일말고", "사진들은빼고", "jpg말고" as the kind and the
+/// exclude word. "잊지말고" is none: what is left is not a kind.
+fn split_glued_exclude(word: &str) -> Option<(String, &'static str)> {
+    let (stem, suffix) = ATTACHED_EXCLUDE.iter().find_map(|x| {
+        let stem = word.strip_suffix(x)?;
+        (!stem.is_empty()).then_some((stem, *x))
+    })?;
+    let peeled = peel_kind_tail(stem);
+    if peeled.is_empty() {
+        return None;
+    }
+    if names_a_kind(&peeled) {
+        return Some((peeled, suffix));
+    }
+    if listed_extension(&peeled) {
+        return Some((format!(".{peeled}"), suffix));
+    }
+    // "문서들말고" is "문서 말고": 들 came off a filler, not a kind.
+    if peeled != stem.to_lowercase() && FILLER.contains(&peeled.as_str()) {
+        return Some((peeled, suffix));
+    }
+    None
 }
 
 /// Whether `word`, maybe with a particle, is a kind or an extension: "pdf는", "사진은".
@@ -1170,6 +1271,93 @@ mod tests {
         // Nothing after the dot is no extension.
         let i = p("보고서 .는 말고");
         assert!(i.extensions.is_empty() && i.exclude_extensions.is_empty());
+    }
+
+    /// 이/가, 은/는, 을/를, 과/와 only when they fit the syllable's batchim.
+    /// "사진" ends in ㄴ, so "가" is not the particle and "사진가말고" does not
+    /// leave images out (히나타, PR #36).
+    #[test]
+    fn a_particle_counts_only_when_it_fits_the_batchim() {
+        let i = p("사진가말고 화가");
+        assert!(
+            i.exclude_extensions.is_empty() && i.extensions.is_empty(),
+            "{i:?}"
+        );
+        assert_eq!(i.keywords, ["사진가말고", "화가"]);
+        assert!(p("사진가").extensions.is_empty(), "사진가 is not 사진");
+        assert!(p("사진가 인터뷰").extensions.is_empty());
+        // The particle that does fit still leaves the kind out.
+        let images = p("사진 말고").exclude_extensions;
+        let i = p("사진은말고 화가");
+        assert_eq!(i.exclude_extensions, images);
+        assert!(i.extensions.is_empty());
+        assert_eq!(i.keywords, ["화가"]);
+        assert_eq!(p("영상이").extensions, p("영상").extensions);
+        assert_eq!(p("음악과").extensions, p("음악").extensions);
+        // No batchim on the last syllable: 는/를/와, not 은/을/과.
+        assert_eq!(p("비디오는").extensions, p("비디오").extensions);
+        assert!(p("비디오은").extensions.is_empty(), "은 needs a batchim");
+        assert!(p("음악와").extensions.is_empty(), "와 needs no batchim");
+        // Not a Hangul syllable: both forms stay, as before.
+        assert_eq!(p("pdf는").extensions, ["pdf"]);
+        assert_eq!(p("zip이").extensions, p("zip").extensions);
+        assert_eq!(p("word를").extensions, p("word").extensions);
+        assert_eq!(p("hwp와 pdf").extensions, p("hwp pdf").extensions);
+    }
+
+    /// "pdf파일말고", "사진들말고", "jpg말고": 파일, 들 and a particle come off
+    /// before the kind is checked. A bare extension counts too (히나타, PR #36).
+    #[test]
+    fn file_plural_and_a_bare_extension_glued_to_malgo_leave_the_kind_out() {
+        for q in [
+            "보고서 pdf파일말고",
+            "보고서 pdf파일은말고",
+            "보고서 PDF파일말고",
+        ] {
+            let i = p(q);
+            assert_eq!(i.exclude_extensions, ["pdf"], "{q}: {i:?}");
+            assert_eq!(i.keywords, ["보고서"], "{q}");
+            assert!(
+                i.extensions.is_empty() && i.exclude.is_empty(),
+                "{q}: {i:?}"
+            );
+        }
+        let images = p("사진 말고").exclude_extensions;
+        for q in ["사진파일말고", "사진들말고", "사진들은빼고"] {
+            let i = p(q);
+            assert_eq!(i.exclude_extensions, images, "{q}: {i:?}");
+            assert!(
+                i.keywords.is_empty() && i.extensions.is_empty() && i.exclude.is_empty(),
+                "{q}: {i:?}"
+            );
+        }
+        let i = p("엑셀파일은빼고 보고서");
+        assert_eq!(i.exclude_extensions, ["xlsx", "xls", "csv"]);
+        assert_eq!(i.keywords, ["보고서"]);
+        assert!(i.extensions.is_empty() && i.exclude.is_empty());
+        let i = p("jpg말고");
+        assert_eq!(i.exclude_extensions, ["jpg"]);
+        assert!(i.extensions.is_empty() && i.keywords.is_empty() && i.exclude.is_empty());
+        let i = p("png말고 보고서");
+        assert_eq!(
+            (i.exclude_extensions, i.keywords),
+            (vec!["png".into()], vec!["보고서".into()])
+        );
+        let i = p("hwpx말고");
+        assert_eq!(i.exclude_extensions, ["hwpx"]);
+        // 문서 is not a kind. "문서들말고" is "문서 말고": nothing left out, and
+        // the glued word is not what is searched for.
+        let i = p("문서들말고 보고서");
+        assert!(
+            i.exclude_extensions.is_empty() && i.exclude.is_empty(),
+            "{i:?}"
+        );
+        assert_eq!(i.keywords, ["보고서"]);
+        assert_eq!(p("문서들말고").keywords, Vec::<String>::new());
+        // Still one word when what is left is not a kind.
+        assert_eq!(p("잊지말고").keywords, ["잊지말고"]);
+        assert_eq!(p("회의록말고").keywords, ["회의록말고"]);
+        assert_eq!(p("회의록은말고").keywords, ["회의록은말고"]);
     }
 
     #[test]
