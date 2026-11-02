@@ -30,7 +30,8 @@ struct Want {
     layout: Option<Layout>,
     dictionary: Option<PathBuf>,
     model: Option<EmbedModel>,
-    read_questions: bool,
+    /// The question reader, when it is picked and installed.
+    reader: Option<Feature>,
 }
 
 impl Want {
@@ -48,14 +49,15 @@ impl Want {
                 .cloned(),
             _ => None,
         };
-        let read_questions = layout.is_some()
-            && cfg.search.read_questions_with_model
-            && hub.local_model_line(Feature::QueryQwen3).is_ready();
+        let reader = cfg
+            .search
+            .reader()
+            .filter(|&f| layout.is_some() && hub.local_model_line(f).is_ready());
         Want {
             layout,
             dictionary,
             model,
-            read_questions,
+            reader,
         }
     }
 }
@@ -159,14 +161,15 @@ impl ContentSearch {
             self.engines.clear();
         }
         if let Some(layout) = &want.layout {
-            crate::llm::supervisor::for_layout(layout)
-                .set_embed_choice(want.model.as_ref().and_then(EmbedModel::choice));
+            let supervisor = crate::llm::supervisor::for_layout(layout);
+            supervisor.set_embed_choice(want.model.as_ref().and_then(EmbedModel::choice));
+            supervisor.set_reader_choice(want.reader);
         }
         for (_, e) in &self.engines {
             if want.model != self.want.model {
                 e.set_model(want.model.clone());
             }
-            e.set_read_questions(want.read_questions);
+            e.set_read_questions(want.reader.is_some());
         }
         self.want = want;
     }
@@ -196,7 +199,7 @@ impl ContentSearch {
                 search_root,
                 dictionary: self.want.dictionary.clone(),
                 model: self.want.model.clone(),
-                read_questions: self.want.read_questions,
+                read_questions: self.want.reader.is_some(),
             },
             models,
             Arc::new(move || ctx.request_repaint()),
@@ -756,40 +759,44 @@ impl SearchSettings {
         self.dictionary_ui(ui, hub.layout.clone(), i18n);
         ui.separator();
         ui.label(egui::RichText::new(i18n.cs_read_questions()).strong());
-        changed |= ui
-            .radio_value(
-                &mut cfg.search.read_questions_with_model,
-                false,
-                i18n.cs_reader_none(),
-            )
+        let mut reader = cfg.search.reader();
+        let mut picked = ui
+            .radio_value(&mut reader, None, i18n.cs_reader_none())
             .changed();
-        ui.horizontal_wrapped(|ui| {
-            changed |= ui
-                .radio_value(
-                    &mut cfg.search.read_questions_with_model,
-                    true,
-                    "Qwen3-4B-Instruct-2507 (Q4_K_M)",
-                )
-                .changed();
-            let line = hub.local_model_line(Feature::QueryQwen3);
-            let ready = line.is_ready();
-            ui_kit::chip(ui, "Apache-2.0", Tone::Neutral).on_hover_text(
-                crate::llm::manifest::license_of(Feature::QueryQwen3, i18n.is_ko()).1,
-            );
-            ui_kit::chip(ui, crate::llm::installer::gb(line.size), Tone::Neutral);
-            ui_kit::chip(
-                ui,
-                if ready {
-                    i18n.cs_installed()
-                } else {
-                    i18n.cs_not_installed()
-                },
-                if ready { Tone::Success } else { Tone::Neutral },
-            );
-            if line.can_install() && ui.link(i18n.cs_download()).clicked() {
-                hub.ask_install(Feature::QueryQwen3);
+        for &f in crate::llm::launch::Role::Extract.features() {
+            ui.horizontal_wrapped(|ui| {
+                picked |= ui
+                    .radio_value(&mut reader, Some(f), reader_label(f))
+                    .changed();
+                if f == Feature::QueryQwen3 {
+                    ui_kit::chip(ui, i18n.cs_recommended(), Tone::Accent);
+                }
+                let line = hub.local_model_line(f);
+                let ready = line.is_ready();
+                ui_kit::chip(ui, "Apache-2.0", Tone::Neutral)
+                    .on_hover_text(crate::llm::manifest::license_of(f, i18n.is_ko()).1);
+                ui_kit::chip(ui, crate::llm::installer::gb(line.size), Tone::Neutral);
+                ui_kit::chip(
+                    ui,
+                    if ready {
+                        i18n.cs_installed()
+                    } else {
+                        i18n.cs_not_installed()
+                    },
+                    if ready { Tone::Success } else { Tone::Neutral },
+                );
+                if line.can_install() && ui.link(i18n.cs_download()).clicked() {
+                    hub.ask_install(f);
+                }
+            });
+            if f == Feature::QueryGemma4 {
+                ui_kit::hint(ui, i18n.cs_reader_gemma_note());
             }
-        });
+        }
+        if picked {
+            cfg.search.set_reader(reader);
+            changed = true;
+        }
         ui_kit::hint(ui, i18n.cs_read_questions_note());
         ui.separator();
         if let Some(root) = search_root() {
@@ -967,6 +974,14 @@ fn own_id(label: &str, models: &[EmbedModel]) -> String {
     id
 }
 
+/// The name of a question reader in the settings.
+fn reader_label(f: Feature) -> &'static str {
+    match f {
+        Feature::QueryGemma4 => "Gemma 4 E4B (Q4_K_M)",
+        _ => "Qwen3-4B-Instruct-2507 (Q4_K_M)",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1004,7 +1019,8 @@ mod tests {
         cfg.search.embed_model = QWEN3_ID.into();
         assert_eq!(Want::of(&cfg, &mut hub).model, None);
         // The question reader too needs its model.
-        assert!(!Want::of(&cfg, &mut hub).read_questions);
+        cfg.search.set_reader(Some(Feature::QueryGemma4));
+        assert_eq!(Want::of(&cfg, &mut hub).reader, None);
         // A missing file: nothing.
         cfg.search.embed_model = "own-m".into();
         std::fs::remove_file(&gguf).unwrap();

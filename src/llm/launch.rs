@@ -65,7 +65,7 @@ impl Role {
             Role::Vision => &[Feature::Vision],
             Role::Script => &[Feature::Script],
             Role::Embed => &[Feature::EmbedQwen3, Feature::EmbedLfm],
-            Role::Extract => &[Feature::QueryQwen3],
+            Role::Extract => &[Feature::QueryQwen3, Feature::QueryGemma4],
         }
     }
 
@@ -202,6 +202,32 @@ pub fn plan_launch_with(
     role: Role,
     embed: Option<&EmbedChoice>,
 ) -> Result<ServerLaunch, NotReady> {
+    plan_launch_for(layout, state, role, embed, None)
+}
+
+/// Like [`plan_launch_with`], with the question reader picked by the user for
+/// [`Role::Extract`]. Without a pick, Extract uses the first installed reader.
+pub fn plan_launch_for(
+    layout: &Layout,
+    state: &InstalledState,
+    role: Role,
+    embed: Option<&EmbedChoice>,
+    reader: Option<Feature>,
+) -> Result<ServerLaunch, NotReady> {
+    if let Some(f) = reader.filter(|_| role == Role::Extract) {
+        if !Role::Extract.features().contains(&f) {
+            return Err(NotReady::Broken(format!(
+                "{} is not a question reader",
+                f.id()
+            )));
+        }
+        let set = &state
+            .features
+            .get(f.id())
+            .ok_or(NotReady::NotInstalled)?
+            .current;
+        return launch_for(layout, state, role, f, set);
+    }
     let Some(choice) = embed.filter(|_| role == Role::Embed) else {
         return plan_launch(layout, state, role);
     };

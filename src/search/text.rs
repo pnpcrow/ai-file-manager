@@ -470,6 +470,16 @@ impl I18n {
             "Die Regeln lesen die Frage und suchen sofort. Nur Datum, Art, Sortierung und Ausschlüsse, die sie nicht verstehen, gehen an das Modell; das Datum rechnet die App. Vom Modell gefüllte Bedingungen stehen mit AI markiert unter dem Suchfeld und lassen sich entfernen oder ändern. Vor dem Download oder bei „Keines“: nur Regeln.",
         ])
     }
+    pub fn cs_reader_gemma_note(&self) -> &'static str {
+        self.pick([
+            "Gemma 4 E4B는 생각 모드를 끄고 씁니다. Qwen3-4B보다 크고(약 5 GB, 메모리 약 8 GiB) 두 배쯤 느립니다.",
+            "Gemma 4 E4B runs with thinking off. It is larger than Qwen3-4B (about 5 GB, about 8 GiB of memory) and about twice as slow.",
+            "Gemma 4 E4B は思考モードをオフにして使います。Qwen3-4B より大きく (約 5 GB、メモリ約 8 GiB)、2 倍ほど遅くなります。",
+            "Gemma 4 E4B 在关闭思考模式下使用。它比 Qwen3-4B 大(约 5 GB,内存约 8 GiB),速度约慢一倍。",
+            "Gemma 4 E4B se usa con el modo de pensamiento desactivado. Es más grande que Qwen3-4B (unos 5 GB, unos 8 GiB de memoria) y casi el doble de lento.",
+            "Gemma 4 E4B läuft ohne Denkmodus. Es ist größer als Qwen3-4B (etwa 5 GB, etwa 8 GiB Speicher) und etwa halb so schnell.",
+        ])
+    }
     pub fn cs_reading_question(&self) -> &'static str {
         self.pick([
             "질문을 더 읽는 중…",
@@ -722,7 +732,7 @@ mod tests {
             I18n::cs_dictionary,
             I18n::cs_dictionary_note,
         ];
-        let more: [fn(&I18n) -> &'static str; 27] = [
+        let more: [fn(&I18n) -> &'static str; 28] = [
             I18n::cs_reader_none,
             I18n::cs_reading_question,
             I18n::cs_chip_by_model,
@@ -747,6 +757,7 @@ mod tests {
             I18n::cs_working,
             I18n::cs_read_questions,
             I18n::cs_read_questions_note,
+            I18n::cs_reader_gemma_note,
             I18n::cs_index_place,
             I18n::cs_limits,
             I18n::cs_use_this_folder,

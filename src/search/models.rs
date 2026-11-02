@@ -195,9 +195,12 @@ pub struct SearchConfig {
     /// [`EmbedModel::id`] of the picked model; empty when none is picked.
     pub embed_model: String,
     /// Read what the rules could not with the downloaded question reader
-    /// ([`crate::llm::manifest::Feature::QueryQwen3`]) when it is installed. Off until
-    /// the user picks it, since it is a 2.5 GB download.
+    /// ([`SearchConfig::question_reader`]) when it is installed. Off until the user
+    /// picks it, since it is a download of 2.5 GB or more.
     pub read_questions_with_model: bool,
+    /// [`Feature::id`] of the question reader: Qwen3-4B-Instruct-2507 unless the user
+    /// picks Gemma 4 E4B.
+    pub question_reader: String,
 }
 
 impl Default for SearchConfig {
@@ -206,6 +209,7 @@ impl Default for SearchConfig {
             embed_models: builtin_models(),
             embed_model: String::new(),
             read_questions_with_model: false,
+            question_reader: Feature::QueryQwen3.id().into(),
         }
     }
 }
@@ -218,6 +222,26 @@ impl SearchConfig {
             if !self.embed_models.iter().any(|m| m.id == b.id) {
                 self.embed_models.insert(i.min(self.embed_models.len()), b);
             }
+        }
+    }
+
+    /// The question reader to use, `None` when reading questions is off. An unknown
+    /// or non-reader id (a file edited by hand) reads as the default, Qwen3-4B.
+    pub fn reader(&self) -> Option<Feature> {
+        let readers = crate::llm::launch::Role::Extract.features();
+        self.read_questions_with_model.then(|| {
+            Feature::from_id(&self.question_reader)
+                .filter(|f| readers.contains(f))
+                .unwrap_or(Feature::QueryQwen3)
+        })
+    }
+
+    /// Picks the question reader; `None` turns reading questions off and keeps the
+    /// last reader for the next time it is turned on.
+    pub fn set_reader(&mut self, reader: Option<Feature>) {
+        self.read_questions_with_model = reader.is_some();
+        if let Some(f) = reader {
+            self.question_reader = f.id().into();
         }
     }
 
@@ -313,6 +337,33 @@ mod tests {
     }
 
     #[test]
+    fn the_question_reader_is_qwen_unless_gemma_is_picked() {
+        let mut c = SearchConfig::default();
+        assert_eq!(c.reader(), None, "off until the user picks a reader");
+        c.read_questions_with_model = true;
+        assert_eq!(c.reader(), Some(Feature::QueryQwen3));
+        c.set_reader(Some(Feature::QueryGemma4));
+        assert_eq!(c.reader(), Some(Feature::QueryGemma4));
+        c.set_reader(None);
+        assert_eq!(c.reader(), None);
+        assert_eq!(
+            c.question_reader,
+            Feature::QueryGemma4.id(),
+            "kept for next time"
+        );
+        c.set_reader(Some(Feature::QueryGemma4));
+        // A file edited by hand: an unknown id or a model that is not a reader.
+        for id in ["no-such-model", Feature::EmbedQwen3.id()] {
+            c.question_reader = id.into();
+            assert_eq!(c.reader(), Some(Feature::QueryQwen3), "{id}");
+        }
+        // A file from before the reader could be picked.
+        let old: SearchConfig =
+            serde_json::from_str(r#"{"read_questions_with_model":true}"#).unwrap();
+        assert_eq!(old.reader(), Some(Feature::QueryQwen3));
+    }
+
+    #[test]
     fn a_saved_list_gets_missing_built_ins_back_and_keeps_own_entries() {
         let own = EmbedModel {
             id: "my-model".into(),
@@ -403,7 +454,7 @@ mod tests {
             let c = SearchConfig {
                 embed_models: vec![m.clone()],
                 embed_model: m.id.clone(),
-                read_questions_with_model: false,
+                ..SearchConfig::default()
             };
             assert!(c.selected().is_none());
         }

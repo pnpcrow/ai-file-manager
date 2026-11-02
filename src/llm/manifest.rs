@@ -24,10 +24,12 @@ pub enum Feature {
     EmbedLfm,
     /// Reading search questions into filters with Qwen3-4B-Instruct-2507 (Apache-2.0).
     QueryQwen3,
+    /// The same with Gemma 4 E4B (Apache-2.0): larger and slower, run with thinking off.
+    QueryGemma4,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 7] = [
+    pub const ALL: [Feature; 8] = [
         Feature::Classify,
         Feature::ClassifyImages,
         Feature::Vision,
@@ -35,6 +37,7 @@ impl Feature {
         Feature::EmbedQwen3,
         Feature::EmbedLfm,
         Feature::QueryQwen3,
+        Feature::QueryGemma4,
     ];
 
     /// Stable id used in `installed.json`.
@@ -47,6 +50,7 @@ impl Feature {
             Feature::EmbedQwen3 => "embed-qwen3",
             Feature::EmbedLfm => "embed-lfm",
             Feature::QueryQwen3 => "query-qwen3-4b",
+            Feature::QueryGemma4 => "query-gemma4-e4b",
         }
     }
 
@@ -70,13 +74,18 @@ impl Feature {
             (Feature::EmbedLfm, false) => "Meaning search (LFM2.5-Embedding 350M)",
             (Feature::QueryQwen3, true) => "검색 질문 이해 (Qwen3-4B-Instruct-2507)",
             (Feature::QueryQwen3, false) => "Search question reading (Qwen3-4B-Instruct-2507)",
+            (Feature::QueryGemma4, true) => "검색 질문 이해 (Gemma 4 E4B)",
+            (Feature::QueryGemma4, false) => "Search question reading (Gemma 4 E4B)",
         }
     }
 
     /// Whether the model is under the LFM Open License (commercial use limited);
     /// otherwise Apache-2.0.
     pub fn is_lfm_licensed(self) -> bool {
-        !matches!(self, Feature::EmbedQwen3 | Feature::QueryQwen3)
+        !matches!(
+            self,
+            Feature::EmbedQwen3 | Feature::QueryQwen3 | Feature::QueryGemma4
+        )
     }
 }
 
@@ -264,6 +273,9 @@ const LFM_EMBED_REV: &str = "a80de9c5b941d429104f0038292a0ef5a860e486";
 /// Unsloth's GGUF of Qwen3-4B-Instruct-2507 (the Qwen team has none for this model).
 const QUERY_REPO: &str = "unsloth/Qwen3-4B-Instruct-2507-GGUF";
 const QUERY_REV: &str = "a06e946bb6b655725eafa393f4a9745d460374c9";
+/// Unsloth's GGUF of Gemma 4 E4B instruct, read from the Hugging Face API on 2026-11-02.
+const GEMMA4_REPO: &str = "unsloth/gemma-4-E4B-it-GGUF";
+const GEMMA4_REV: &str = "bfc15c382204943c3a8fff0c750b94ae2364d7a3";
 /// SHA-256 and git blob id of the LFM Open License v1.0 text shared by the d1, LFM3
 /// and LFM2.5-Embedding repositories.
 const LFM_LICENSE_SHA256: &str = "4d28ca14dedc0b3d0fcc2b3339f0e79931faa33874f3d24f522183a8fc70068c";
@@ -391,6 +403,15 @@ fn pinned_features() -> Vec<FeatureSpec> {
         2_497_281_120,
         "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597",
     );
+    // The second reader in the extract benchmark (7/7 and 16/16 through the app, about
+    // twice as slow). No LICENSE file either; the model card says Apache-2.0.
+    let gemma4 = hf_model(
+        GEMMA4_REPO,
+        GEMMA4_REV,
+        "gemma-4-E4B-it-Q4_K_M.gguf",
+        4_977_171_584,
+        "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87",
+    );
     vec![
         FeatureSpec {
             feature: Feature::Classify,
@@ -419,6 +440,10 @@ fn pinned_features() -> Vec<FeatureSpec> {
         FeatureSpec {
             feature: Feature::QueryQwen3,
             files: vec![query],
+        },
+        FeatureSpec {
+            feature: Feature::QueryGemma4,
+            files: vec![gemma4],
         },
     ]
 }
