@@ -173,6 +173,27 @@ pub enum EmbedSource {
     File(PathBuf),
 }
 
+/// A model file of the user's as a server was started with it: another path, size
+/// or time is another model, so its vectors would not fit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelFile {
+    pub path: PathBuf,
+    pub size: u64,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+impl ModelFile {
+    /// `path` as it is now; `None` when it cannot be read.
+    pub fn of(path: &std::path::Path) -> Option<ModelFile> {
+        let m = fs::metadata(path).ok()?;
+        Some(ModelFile {
+            path: path.to_path_buf(),
+            size: m.len(),
+            modified: m.modified().ok(),
+        })
+    }
+}
+
 pub const POOLINGS: [&str; 5] = ["none", "mean", "cls", "last", "rank"];
 pub const MIN_CONTEXT: u32 = 256;
 pub const MAX_CONTEXT: u32 = 32_768;

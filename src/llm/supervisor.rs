@@ -36,7 +36,7 @@ use crate::secrets::SecretString;
 
 use super::child::{self, PidRecord};
 use super::installer;
-use super::launch::{self, EmbedChoice, NotReady, Role, ServerLaunch};
+use super::launch::{self, EmbedChoice, ModelFile, NotReady, Role, ServerLaunch};
 use super::lock::{RuntimeLock, RUNTIME_BUSY};
 use super::manifest::Feature;
 use super::store::{FileSet, InstalledState, Layout};
@@ -378,6 +378,8 @@ struct Ready {
     role: Role,
     /// The installed feature it runs; `None` for a model file of the user's.
     feature: Option<Feature>,
+    /// The model file of the user's it runs.
+    file: Option<ModelFile>,
     port: u16,
     key: SecretString,
     caps: Capabilities,
@@ -571,6 +573,7 @@ impl RuntimeSupervisor {
             if !g.swapping && !g.stop_waiting() {
                 if let Some(r) = g.ready.as_ref().filter(|r| r.role == role) {
                     let feature = r.feature;
+                    let file = r.file.clone();
                     let target = target(role, feature, r.port, r.key.clone(), r.caps.clone(), cfg);
                     g.in_flight += 1;
                     g.last_used = Instant::now();
@@ -578,6 +581,7 @@ impl RuntimeSupervisor {
                         client: OpenAiCompatClient::new(target),
                         role,
                         feature,
+                        file,
                         shared: sh.clone(),
                     });
                 }
@@ -905,6 +909,7 @@ pub struct LocalRuntimeEndpoint {
     client: OpenAiCompatClient,
     role: Role,
     feature: Option<Feature>,
+    file: Option<ModelFile>,
     shared: Arc<Shared>,
 }
 
@@ -916,6 +921,11 @@ impl LocalRuntimeEndpoint {
     /// The installed feature the server runs; `None` for a model file of the user's.
     pub fn feature(&self) -> Option<Feature> {
         self.feature
+    }
+
+    /// The model file of the user's the server runs, as it was when it started.
+    pub fn model_file(&self) -> Option<&ModelFile> {
+        self.file.as_ref()
     }
 
     pub fn base_url(&self) -> &str {
@@ -981,6 +991,7 @@ impl AiEndpoint for LocalRuntimeEndpoint {
 struct Running {
     role: Role,
     feature: Option<Feature>,
+    file: Option<ModelFile>,
     port: u16,
     key: SecretString,
     caps: Capabilities,
@@ -1508,6 +1519,7 @@ impl Worker {
         g.ready = Some(Ready {
             role: r.role,
             feature: r.feature,
+            file: r.file.clone(),
             port: r.port,
             key: r.key.clone(),
             caps: r.caps.clone(),
@@ -1718,6 +1730,13 @@ impl Worker {
     fn spawn_and_wait(&mut self, launch: &ServerLaunch) -> Result<Running, StartFail> {
         let port = free_port().map_err(|e| StartFail::Other(format!("no free port: {}", e)))?;
         let key = SecretString::new(random_key().map_err(StartFail::Other)?);
+        // Read before the start, so a file replaced while it loads is not taken
+        // for the one loaded.
+        let file = launch
+            .feature
+            .is_none()
+            .then(|| ModelFile::of(&launch.model))
+            .flatten();
         let args = launch.args(port, self.cfg().sleep_idle_secs);
         let mut cmd = (self.cfg().launcher)(launch, &args);
         cmd.env("LLAMA_API_KEY", key.expose())
@@ -1749,6 +1768,7 @@ impl Worker {
             Ok(()) => Ok(Running {
                 role: launch.role,
                 feature: launch.feature,
+                file,
                 port,
                 key,
                 caps: caps_for(launch),

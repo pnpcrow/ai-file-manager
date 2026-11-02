@@ -409,6 +409,10 @@ fn conditions(
                         .into(),
                     Pick::Sort,
                 ),
+                Field::ExcludeKind => (
+                    format!("−{}", chips::kind_text(&i.exclude_extensions)),
+                    Pick::Kind,
+                ),
                 Field::Exclude(n) => (format!("−{}", i.exclude[n]), Pick::Exclude),
             };
             let (open, remove) = condition_chip(ui, text, c.by_model, i18n);

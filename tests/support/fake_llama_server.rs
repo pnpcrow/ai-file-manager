@@ -396,6 +396,10 @@ fn handle(stream: TcpStream, mode: &str, key: &str, alias: &str, ready: bool) {
                 ),
             )
         }
+        ("POST", "/v1/embeddings") => (
+            200,
+            r#"{"data":[{"index":0,"embedding":[1.0,0.0]}]}"#.to_string(),
+        ),
         _ => (404, "{}".to_string()),
     };
     answer(stream, status, &text);

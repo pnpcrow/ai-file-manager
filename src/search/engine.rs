@@ -72,7 +72,7 @@ impl Models for LocalModels {
             sup.endpoint(Role::Embed)
         }
         .map_err(|e| e.message(true))?;
-        if !model.runs_on(ep.feature()) {
+        if !model.runs_on(ep.feature(), ep.model_file()) {
             return Err("the meaning-search model is still being changed".into());
         }
         ep.embeddings(texts).map_err(|e| e.to_string())

@@ -864,11 +864,14 @@ impl FolderIndex {
         let Some(f) = self.state.files.get(rel) else {
             return false;
         };
-        if !intent.extensions.is_empty() {
-            let ext = rel.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-            if !ext.is_some_and(|e| intent.extensions.contains(&e)) {
-                return false;
-            }
+        let ext = rel.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+        if !intent.extensions.is_empty()
+            && !ext.as_ref().is_some_and(|e| intent.extensions.contains(e))
+        {
+            return false;
+        }
+        if ext.is_some_and(|e| intent.exclude_extensions.contains(&e)) {
+            return false;
         }
         if let Some(r) = &intent.size {
             if !r.contains(f.size) {
@@ -1204,6 +1207,23 @@ mod tests {
         }
         // A file system whose change time never repeats has nothing to check here.
         println!("{same_ctime} renames kept the change time");
+    }
+
+    #[test]
+    fn a_kind_left_out_drops_its_files_not_the_word() {
+        let t = setup(&[
+            ("a.pdf", "report"),
+            ("b.txt", "report pdf"),
+            ("c.PDF", "report"),
+        ]);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        let mut no_pdf = parse("report pdf 말고", today());
+        assert_eq!(no_pdf.exclude_extensions, ["pdf"]);
+        assert_eq!(names(&ix.search(&no_pdf, None, 10).unwrap()), ["b.txt"]);
+        // Only that: every other file.
+        no_pdf.keywords.clear();
+        assert_eq!(names(&ix.search(&no_pdf, None, 10).unwrap()), ["b.txt"]);
     }
 
     #[test]

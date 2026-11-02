@@ -2431,20 +2431,27 @@ fn without_noise(stem: &str) -> String {
     cleaned
 }
 
-/// `name` starts with a whole date: `YYYY-MM-DD`, also written with `_` or `.`,
-/// then nothing or a separator.
+/// `name` starts with a whole, real date: `YYYY-MM-DD`, also written with `_`
+/// or `.` (the same one twice), then nothing or a separator.
 fn starts_with_date(name: &str) -> bool {
     let Some(head) = name.get(..10) else {
         return false;
     };
-    let date = head.char_indices().all(|(i, c)| {
+    let sep = head.as_bytes()[4];
+    let shape = head.char_indices().all(|(i, c)| {
         if i == 4 || i == 7 {
-            matches!(c, '-' | '_' | '.')
+            matches!(c, '-' | '_' | '.') && c == char::from(sep)
         } else {
             c.is_ascii_digit()
         }
     });
-    date && (name.len() == 10 || name[10..].starts_with(['_', '-', '.', ' ']))
+    let real = || {
+        let part = |r: std::ops::Range<usize>| head[r].parse::<u32>().ok();
+        let (y, m, d) = (part(0..4), part(5..7), part(8..10));
+        matches!((y, m, d), (Some(y), Some(m), Some(d))
+            if chrono::NaiveDate::from_ymd_opt(y as i32, m, d).is_some())
+    };
+    shape && real() && (name.len() == 10 || name[10..].starts_with(['_', '-', '.', ' ']))
 }
 
 /// `YYYY-MM-DD`, digits and hyphens only.
@@ -2462,6 +2469,8 @@ fn is_iso_date(s: &str) -> bool {
 /// `name` without a leading `date` (`YYYY-MM-DD`, written with `-`, `_` or `.`
 /// between its parts) and the separators after it, when something is left.
 fn strip_date<'a>(name: &'a str, date: &str) -> Option<&'a str> {
+    // A bracketed tag taken out before the date leaves a space in front of it.
+    let name = name.trim_start_matches(['_', '-', '.', ' ']);
     let head = name.get(..10)?;
     let same = head
         .chars()
@@ -2945,6 +2954,7 @@ mod tests {
                 "2026.10.28 notes.txt",
                 "2025-01-05_notes.txt",
                 "2026-10-28.txt",
+                "2024-02-29_leap.txt",
                 "Copy of 2025-01-05_notes.txt",
                 "2025-01-05 notes (1).txt",
                 "2025-01-05_notes - 복사본.txt",
@@ -2956,6 +2966,23 @@ mod tests {
                 assert!(why.contains("날짜"), "{why}");
             }
         }
+    }
+
+    #[test]
+    fn a_tag_in_front_of_the_date_does_not_double_it() {
+        for mode in DATED {
+            for name in ["[1080p] 2026-10-28 clip.mp4", "[1080p]_2026-10-28_clip.mp4"] {
+                let renamed = rename(name, "2026-10-28 09:00", mode);
+                assert_eq!(renamed.matches("2026").count(), 1, "{renamed}");
+                assert!(renamed.starts_with("2026-10-28_"), "{renamed}");
+                assert!(renamed.ends_with("clip.mp4"), "{renamed}");
+                assert_eq!(rename(&renamed, "2026-10-28 09:00", mode), renamed);
+            }
+        }
+        assert_eq!(
+            rename("[1080p] 2026-10-28 clip.mp4", "2026-10-28 09:00", DATED[0]),
+            "2026-10-28_clip.mp4"
+        );
     }
 
     #[test]
@@ -2973,9 +3000,16 @@ mod tests {
             ("2026-10-281_notes.txt", "2026-10-28_2026_10_281_notes.txt"),
             ("2_26-10-28_x.txt", "2026-10-28_2_26_10_28_x.txt"),
             ("20261028_x.txt", "2026-10-28_20261028_x.txt"),
+            ("2026-99-99_x.txt", "2026-10-28_2026_99_99_x.txt"),
+            ("2026-02-30_x.txt", "2026-10-28_2026_02_30_x.txt"),
         ] {
             assert_eq!(rename(name, "2026-10-28 09:00", DATED[0]), renamed);
         }
+        // Mixed separators are not skipped; the file's own date is not doubled.
+        let mixed = rename("2026-10_28_x.txt", "2026-10-28 09:00", DATED[0]);
+        assert_eq!(mixed, "2026-10-28_x.txt");
+        let other = rename("2025-01_05_x.txt", "2026-10-28 09:00", DATED[0]);
+        assert_eq!(other, "2026-10-28_2025_01_05_x.txt");
     }
 
     #[test]

@@ -876,7 +876,6 @@ fn maybe_left(log: &RunLog, root: &Path, is_ko: bool) -> Vec<String> {
     lines
 }
 
-/// The paths in the working folder an entry's undo acts on.
 /// Whether names differing only in case are one file: on Windows and macOS (as their
 /// usual file systems are set up), not on Linux. A file system set up the other way
 /// (a case-sensitive APFS volume, a case-insensitive folder on Linux) is not told.
@@ -896,6 +895,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
     under(a, b, FOLD_CASE) && under(b, a, FOLD_CASE)
 }
 
+/// The paths in the working folder an entry's undo acts on.
 fn touched(e: &Entry) -> Vec<&Path> {
     match e {
         Entry::Trashed { original, .. } | Entry::BackedUp { original, .. } => vec![original],
