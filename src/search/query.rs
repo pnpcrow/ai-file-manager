@@ -52,6 +52,8 @@ pub struct SearchIntent {
     pub exclude: Vec<String>,
     /// Lower case, no dot.
     pub extensions: Vec<String>,
+    /// Extensions left out ("pdf 말고"), lower case, no dot.
+    pub exclude_extensions: Vec<String>,
     pub modified: Option<DateRange>,
     pub size: Option<SizeRange>,
     pub sort: Option<SortKey>,
@@ -61,7 +63,10 @@ pub struct SearchIntent {
 
 impl SearchIntent {
     pub fn has_filters(&self) -> bool {
-        !self.extensions.is_empty() || self.modified.is_some() || self.size.is_some()
+        !self.extensions.is_empty()
+            || !self.exclude_extensions.is_empty()
+            || self.modified.is_some()
+            || self.size.is_some()
     }
     pub fn has_text(&self) -> bool {
         !self.keywords.is_empty() || !self.phrases.is_empty()
@@ -396,8 +401,9 @@ pub fn parse(query: &str, today: Date) -> SearchIntent {
 
     let words: Vec<&str> = rest.split_whitespace().collect();
     let mut semantic: Vec<&str> = Vec::new();
-    // The last kind word ("메모"): its place and the extensions it added.
-    let mut kind_word: Option<(usize, String, Vec<String>)> = None;
+    // The last kind word ("메모") or extension: its place, the extensions it names
+    // and the ones it added.
+    let mut kind_word: Option<(usize, Vec<String>, Vec<String>)> = None;
     let mut i = 0;
     while i < words.len() {
         let raw = words[i];
@@ -416,11 +422,14 @@ pub fn parse(query: &str, today: Date) -> SearchIntent {
         }
         // "word 빼고" excludes the word before.
         if EXCLUDE_AFTER.contains(&w) {
-            // "보고서 메모 말고": the kind word right before is the one left out, not
-            // a kind to look for. The chips can change it.
-            if let Some((_, word, added)) = kind_word.take().filter(|(at, ..)| *at + 1 == i) {
+            // "보고서 pdf 말고": the kind right before is left out, not looked for;
+            // its extensions are, not files with the word in them. The chips can
+            // change it.
+            if let Some((_, exts, added)) = kind_word.take().filter(|(at, ..)| *at + 1 == i) {
                 intent.extensions.retain(|e| !added.contains(e));
-                intent.exclude.push(word);
+                for e in &exts {
+                    push_unique(&mut intent.exclude_extensions, e);
+                }
             } else if let Some(last) = intent.keywords.pop() {
                 semantic.pop();
                 intent.exclude.push(last);
@@ -650,19 +659,16 @@ pub fn parse(query: &str, today: Date) -> SearchIntent {
         if let Some(e) = ext.filter(|e| {
             !e.is_empty() && e.len() <= 8 && e.bytes().all(|b| b.is_ascii_alphanumeric())
         }) {
-            push_unique(&mut intent.extensions, e);
+            let exts = vec![e.to_string()];
+            let added = look_for(&mut intent, &exts);
+            kind_word = Some((i, exts, added));
             i += 1;
             continue;
         }
         if let Some((_, exts)) = kind_of(&lower) {
-            let mut added = Vec::new();
-            for e in *exts {
-                if !intent.extensions.iter().any(|x| x == e) {
-                    added.push(e.to_string());
-                }
-                push_unique(&mut intent.extensions, e);
-            }
-            kind_word = Some((i, lower.clone(), added));
+            let exts: Vec<String> = exts.iter().map(|e| e.to_string()).collect();
+            let added = look_for(&mut intent, &exts);
+            kind_word = Some((i, exts, added));
             i += 1;
             continue;
         }
@@ -701,6 +707,21 @@ fn kind_of(word: &str) -> Option<&'static (&'static [&'static str], &'static [&'
             .filter(|stem| stem.chars().count() >= 2)
             .and_then(find)
     })
+}
+
+/// Looks for `exts` too, and no longer leaves them out: a later word wins. The ones
+/// not looked for before.
+fn look_for(intent: &mut SearchIntent, exts: &[String]) -> Vec<String> {
+    intent.exclude_extensions.retain(|e| !exts.contains(e));
+    let added: Vec<String> = exts
+        .iter()
+        .filter(|e| !intent.extensions.contains(e))
+        .cloned()
+        .collect();
+    for e in exts {
+        push_unique(&mut intent.extensions, e);
+    }
+    added
 }
 
 fn push_unique(v: &mut Vec<String>, s: &str) {
@@ -1017,16 +1038,17 @@ mod tests {
         assert_eq!(p("-5").exclude, Vec::<String>::new());
     }
 
-    /// A kind word right before "말고" is the word left out, not a kind to look for
+    /// A kind word right before "말고" is the kind left out, not one to look for
     /// (Elektro, PR #33 question 3); a kind named elsewhere stays.
     #[test]
     fn a_kind_word_before_malgo_is_left_out() {
         let i = p("보고서 메모 말고");
         assert_eq!(i.keywords, ["보고서"]);
-        assert_eq!(i.exclude, ["메모"]);
+        assert!(i.exclude.is_empty(), "{:?}", i.exclude);
+        assert_eq!(i.exclude_extensions, ["txt", "md"]);
         assert!(i.extensions.is_empty(), "{:?}", i.extensions);
         let i = p("엑셀 보고서 메모 빼고");
-        assert_eq!(i.exclude, ["메모"]);
+        assert_eq!(i.exclude_extensions, ["txt", "md"]);
         assert_eq!(i.extensions, p("엑셀").extensions);
         // An extension named on its own stays.
         assert_eq!(p(".md 보고서 메모 말고").extensions, ["md"]);
@@ -1034,6 +1056,33 @@ mod tests {
         let i = p("메모 보고서 말고");
         assert_eq!(i.exclude, ["보고서"]);
         assert!(!i.extensions.is_empty());
+        assert!(i.exclude_extensions.is_empty());
+    }
+
+    /// "pdf 말고" leaves PDFs out, not files with "pdf" in them (히나타, PR #34).
+    #[test]
+    fn a_kind_left_out_is_an_extension_left_out() {
+        let i = p("보고서 pdf 말고");
+        assert_eq!(
+            (i.keywords, i.exclude),
+            (vec!["보고서".to_string()], vec![])
+        );
+        assert_eq!(i.exclude_extensions, ["pdf"]);
+        assert!(i.extensions.is_empty());
+        let i = p("엑셀 말고 보고서");
+        assert_eq!(i.exclude_extensions, ["xlsx", "xls", "csv"]);
+        assert_eq!(i.keywords, ["보고서"]);
+        let i = p("보고서 .hwpx 말고");
+        assert_eq!(
+            (i.keywords, i.exclude_extensions),
+            (vec!["보고서".to_string()], vec!["hwpx".to_string()])
+        );
+        // Only filters: every file but those.
+        assert!(p("pdf 말고").has_filters());
+        // Named again later: looked for, no longer left out.
+        let i = p("보고서 메모 말고 메모");
+        assert_eq!(i.extensions, ["txt", "md"]);
+        assert!(i.exclude_extensions.is_empty());
     }
 
     #[test]

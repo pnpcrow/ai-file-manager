@@ -16,6 +16,8 @@ pub enum Field {
     Sort,
     /// The n-th word left out.
     Exclude(usize),
+    /// The extensions left out.
+    ExcludeKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,7 +27,8 @@ pub struct Chip {
     pub by_model: bool,
 }
 
-/// The chips of a reading, in the order date, size, kind, order, left-out words.
+/// The chips of a reading, in the order date, size, kind, order, left-out kinds and
+/// words.
 pub fn chips(intent: &SearchIntent, by: Filled) -> Vec<Chip> {
     let mut out = Vec::new();
     let mut add = |field, on: bool, by_model: bool| {
@@ -37,6 +40,11 @@ pub fn chips(intent: &SearchIntent, by: Filled) -> Vec<Chip> {
     add(Field::Size, intent.size.is_some(), false);
     add(Field::Kind, !intent.extensions.is_empty(), by.kind);
     add(Field::Sort, intent.sort.is_some(), by.sort);
+    add(
+        Field::ExcludeKind,
+        !intent.exclude_extensions.is_empty(),
+        false,
+    );
     for i in 0..intent.exclude.len() {
         add(Field::Exclude(i), true, i < by.exclude_words);
     }
@@ -136,6 +144,7 @@ pub fn apply(intent: &mut SearchIntent, by: &mut Filled, edit: Edit, today: Date
             intent.sort = None;
             by.sort = false;
         }
+        Edit::Remove(Field::ExcludeKind) => intent.exclude_extensions.clear(),
         Edit::Remove(Field::Exclude(i)) => {
             if i < intent.exclude.len() {
                 let w = intent.exclude.remove(i);
@@ -156,6 +165,9 @@ pub fn apply(intent: &mut SearchIntent, by: &mut Filled, edit: Edit, today: Date
         Edit::Kind(i) => {
             if let Some((_, exts)) = KIND_ALIASES.get(i) {
                 intent.extensions = exts.iter().map(|e| e.to_string()).collect();
+                intent
+                    .exclude_extensions
+                    .retain(|e| !exts.contains(&e.as_str()));
                 by.kind = false;
             }
         }
@@ -300,6 +312,24 @@ mod tests {
         // Out of range: nothing happens.
         apply(&mut i, &mut by, Edit::Remove(Field::Exclude(3)), today());
         assert!(i.exclude.is_empty());
+    }
+
+    #[test]
+    fn a_kind_left_out_is_a_chip_the_user_can_change() {
+        let mut i = parse("보고서 pdf 말고", today());
+        let mut by = Filled::default();
+        let fields: Vec<_> = chips(&i, by).iter().map(|c| c.field).collect();
+        assert_eq!(fields, [Field::ExcludeKind]);
+        assert_eq!(kind_text(&i.exclude_extensions), ".pdf");
+        // Picking that kind looks for it, and no longer leaves it out.
+        let pdf = KIND_ALIASES.iter().position(|(n, _)| n.contains(&"pdf"));
+        apply(&mut i, &mut by, Edit::Kind(pdf.unwrap()), today());
+        assert_eq!(i.extensions, ["pdf"]);
+        assert!(i.exclude_extensions.is_empty());
+        let mut i = parse("보고서 pdf 말고", today());
+        apply(&mut i, &mut by, Edit::Remove(Field::ExcludeKind), today());
+        assert!(i.exclude_extensions.is_empty());
+        assert!(chips(&i, by).is_empty());
     }
 
     #[test]

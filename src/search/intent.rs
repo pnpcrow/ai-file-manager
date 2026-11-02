@@ -157,7 +157,9 @@ pub struct Reading {
 /// [`merge`] checks.
 pub fn open_fields(rules: &SearchIntent, question: &str) -> Filled {
     Filled {
-        exclude: rules.exclude.is_empty() && has_cue(question, EXCLUDE_CUES),
+        exclude: rules.exclude.is_empty()
+            && rules.exclude_extensions.is_empty()
+            && has_cue(question, EXCLUDE_CUES),
         kind: rules.extensions.is_empty(),
         date: rules.modified.is_none() && has_time_cue(question),
         sort: rules.sort.is_none() && has_sort_cue(rules, question),
@@ -407,6 +409,11 @@ pub fn merge(
         out.exclude = exclude;
         by_model.exclude = true;
     }
+    // A kind the question leaves out is not looked for.
+    let exts: Vec<String> = exts
+        .into_iter()
+        .filter(|e| !rules.exclude_extensions.contains(e))
+        .collect();
     if open.kind && !exts.is_empty() {
         out.extensions = exts;
         by_model.kind = true;
@@ -495,6 +502,24 @@ mod tests {
 
     fn read(q: &str, over: Value) -> Result<SearchIntent, String> {
         merge(&parse(q, today()), &answer(over), q, today()).map(|r| r.intent)
+    }
+
+    /// A kind the question leaves out is not looked for or left out as a word by
+    /// the model.
+    #[test]
+    fn the_model_does_not_look_for_a_kind_left_out() {
+        let q = "보고서 pdf 말고";
+        let got = read(q, json!({"kind": "pdf", "exclude": ["pdf"]})).unwrap();
+        assert!(got.extensions.is_empty(), "{:?}", got.extensions);
+        assert!(got.exclude.is_empty(), "{:?}", got.exclude);
+        assert_eq!(got.exclude_extensions, ["pdf"]);
+        // The rules found what is left out, as with a word left out: the model
+        // does not change it.
+        let got = read(q, json!({"kind": "none", "exclude": ["보고서"]})).unwrap();
+        assert_eq!(
+            (got.keywords, got.exclude),
+            (vec!["보고서".to_string()], vec![])
+        );
     }
 
     /// A question too long for the model is read by the rules only.
