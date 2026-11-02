@@ -19,6 +19,12 @@ use sha2::{Digest, Sha256};
 use super::extract;
 use super::fulltext::{FullText, TextQuery};
 use super::fuse;
+
+#[cfg(all(test, unix))]
+thread_local! {
+    /// Makes opening a file fail with this OS error code on this thread.
+    static OPEN_FAILS: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
 use super::models::{chunks, EmbedModel};
 use super::query::{local_date, SearchIntent, SortKey};
 use super::tokenize::Morph;
@@ -303,7 +309,7 @@ impl FolderIndex {
         extract::kind_of(&path)?;
         Some(match self.open_inside(rel) {
             Ok(file) => extract::start_file(file, &path)?,
-            Err(e) => extract::Reading::Done(Err(extract::ExtractError::Io(e))),
+            Err(e) => extract::Reading::Done(Err(e)),
         })
     }
 
@@ -315,16 +321,27 @@ impl FolderIndex {
     /// Windows the file opened is checked to be a plain file, but a folder swapped
     /// for a link after [`Self::update`] checked it is not caught (a known limit).
     #[cfg(unix)]
-    fn open_inside(&self, rel: &str) -> Result<fs::File, String> {
+    fn open_inside(&self, rel: &str) -> Result<fs::File, extract::ExtractError> {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         use std::os::unix::ffi::OsStrExt;
-        let at = |dir: Option<&OwnedFd>, name: &[u8], flags| -> Result<OwnedFd, String> {
-            let name = std::ffi::CString::new(name).map_err(|e| e.to_string())?;
+        let fail = |e: &str| extract::ExtractError::Io(e.to_string());
+        let at = |dir: Option<&OwnedFd>, name: &[u8], flags| {
+            let name = std::ffi::CString::new(name).map_err(|e| fail(&e.to_string()))?;
             let dir = dir.map_or(libc::AT_FDCWD, |d| d.as_raw_fd());
             // SAFETY: `name` is a C string that outlives the call; `dir` is open.
             let fd = unsafe { libc::openat(dir, name.as_ptr(), flags | libc::O_CLOEXEC) };
+            let error = std::io::Error::last_os_error();
+            #[cfg(test)]
+            let (fd, error) = match OPEN_FAILS.get() {
+                Some(code) => {
+                    // SAFETY: `fd` was just opened here, or is -1 (an error, ignored).
+                    unsafe { libc::close(fd) };
+                    (-1, std::io::Error::from_raw_os_error(code))
+                }
+                None => (fd, error),
+            };
             if fd < 0 {
-                return Err(std::io::Error::last_os_error().to_string());
+                return Err(extract::io_error(&error));
             }
             // SAFETY: `fd` was just opened and nothing else owns it.
             Ok(unsafe { OwnedFd::from_raw_fd(fd) })
@@ -339,10 +356,10 @@ impl FolderIndex {
         const FOLDER: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY;
         let parts: Vec<&str> = rel.split('/').collect();
         let Some((name, folders)) = parts.split_last() else {
-            return Err("no file name".into());
+            return Err(fail("no file name"));
         };
         if parts.iter().any(|p| matches!(*p, "" | "." | "..")) {
-            return Err("not a path inside the folder".into());
+            return Err(fail("not a path inside the folder"));
         }
         let mut dir = at(None, self.root.as_os_str().as_bytes(), FOLDER)?;
         for folder in folders {
@@ -350,17 +367,25 @@ impl FolderIndex {
         }
         let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
         let file = fs::File::from(at(Some(&dir), name.as_bytes(), flags)?);
-        if !file.metadata().map_err(|e| e.to_string())?.is_file() {
-            return Err("not a plain file".into());
+        if !file
+            .metadata()
+            .map_err(|e| extract::io_error(&e))?
+            .is_file()
+        {
+            return Err(fail("not a plain file"));
         }
         Ok(file)
     }
 
     #[cfg(not(unix))]
-    fn open_inside(&self, rel: &str) -> Result<fs::File, String> {
-        let file = fs::File::open(self.full(rel)).map_err(|e| e.to_string())?;
-        if !file.metadata().map_err(|e| e.to_string())?.is_file() {
-            return Err("not a plain file".into());
+    fn open_inside(&self, rel: &str) -> Result<fs::File, extract::ExtractError> {
+        let file = fs::File::open(self.full(rel)).map_err(|e| extract::io_error(&e))?;
+        if !file
+            .metadata()
+            .map_err(|e| extract::io_error(&e))?
+            .is_file()
+        {
+            return Err(extract::ExtractError::Io("not a plain file".into()));
         }
         Ok(file)
     }
@@ -586,7 +611,9 @@ impl FolderIndex {
         let name = rel.rsplit('/').next().unwrap_or(rel).to_string();
         let (text, body) = match read {
             None => (Text::None, String::new()),
-            Some(Err(e @ extract::ExtractError::NoReader(_))) => {
+            Some(Err(
+                e @ (extract::ExtractError::NoReader(_) | extract::ExtractError::NoHandles(_)),
+            )) => {
                 let why = e.to_string();
                 (Text::Later { why, timeouts }, String::new())
             }
@@ -1703,6 +1730,38 @@ mod tests {
         }
         ix.update("f.pdf").unwrap();
         assert_eq!(timeouts(&ix), None, "given up after three");
+    }
+
+    /// A file that cannot be opened because too many files are open is read again
+    /// later, not marked unreadable (#32 Q2).
+    #[cfg(unix)]
+    #[test]
+    fn too_many_open_files_leaves_the_file_for_later() {
+        let t = setup(&[("a.txt", "zebratext")]);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        for code in [libc::EMFILE, libc::ENFILE] {
+            OPEN_FAILS.set(Some(code));
+            index_all(&mut ix);
+            OPEN_FAILS.set(None);
+            let e = ix.entry("a.txt").unwrap().clone();
+            assert!(matches!(e.text, Text::Later { .. }), "{e:?}");
+        }
+        OPEN_FAILS.set(Some(libc::EACCES));
+        ix.update("a.txt").unwrap();
+        OPEN_FAILS.set(None);
+        let e = ix.entry("a.txt").unwrap().clone();
+        assert!(matches!(e.text, Text::Skipped(_)), "{e:?}");
+        drop(ix);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        OPEN_FAILS.set(Some(libc::EMFILE));
+        ix.update("a.txt").unwrap();
+        OPEN_FAILS.set(None);
+        ix.commit().unwrap();
+        drop(ix);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        assert_eq!(ix.scan().changed, ["a.txt"], "read again");
+        index_all(&mut ix);
+        assert_eq!(find(&ix, "zebratext"), ["a.txt"]);
     }
 
     /// The text of a file deleted while a child read it is not kept.

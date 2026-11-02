@@ -62,6 +62,9 @@ pub enum ExtractError {
     /// The child process that reads PDF and docx text could not be started: says
     /// nothing about the file, so it is read again later.
     NoReader(String),
+    /// The system ran out of open files: says nothing about the file either, so it
+    /// is read again later.
+    NoHandles(String),
 }
 
 impl std::fmt::Display for ExtractError {
@@ -75,7 +78,25 @@ impl std::fmt::Display for ExtractError {
                 write!(f, "the file unpacks to more than {n} bytes")
             }
             ExtractError::NoReader(e) => write!(f, "cannot start the reader: {e}"),
+            ExtractError::NoHandles(e) => write!(f, "too many files open: {e}"),
         }
+    }
+}
+
+/// The error for `e`, met opening or reading a file: [`ExtractError::NoHandles`] when
+/// the process or the system has too many files open, else [`ExtractError::Io`].
+pub fn io_error(e: &std::io::Error) -> ExtractError {
+    #[cfg(unix)]
+    let out = matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE));
+    #[cfg(windows)]
+    let out =
+        e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_TOO_MANY_OPEN_FILES as i32);
+    #[cfg(not(any(unix, windows)))]
+    let out = false;
+    if out {
+        ExtractError::NoHandles(e.to_string())
+    } else {
+        ExtractError::Io(e.to_string())
     }
 }
 
@@ -85,7 +106,7 @@ pub fn extract(path: &Path) -> Option<Result<String, ExtractError>> {
     let kind = kind_of(path)?;
     Some(
         fs::File::open(path)
-            .map_err(|e| ExtractError::Io(e.to_string()))
+            .map_err(|e| io_error(&e))
             .and_then(|f| extract_kind(f, kind)),
     )
 }
@@ -158,10 +179,7 @@ fn load(file: fs::File, kind: Kind) -> Result<Vec<u8>, ExtractError> {
         Kind::Text => MAX_TEXT_BYTES,
         Kind::Pdf | Kind::Docx => MAX_DOC_BYTES,
     };
-    let len = file
-        .metadata()
-        .map_err(|e| ExtractError::Io(e.to_string()))?
-        .len();
+    let len = file.metadata().map_err(|e| io_error(&e))?.len();
     if len > limit {
         return Err(ExtractError::TooLarge(len));
     }
@@ -192,7 +210,7 @@ fn read_at_most(f: fs::File, limit: u64) -> Result<Vec<u8>, ExtractError> {
     let mut bytes = Vec::new();
     f.take(limit + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| ExtractError::Io(e.to_string()))?;
+        .map_err(|e| io_error(&e))?;
     if bytes.len() as u64 > limit {
         return Err(ExtractError::TooLarge(bytes.len() as u64));
     }
@@ -1351,6 +1369,22 @@ fn docx_xml_text(xml: &[u8]) -> Result<String, quick_xml::Error> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// Too many open files is told apart from other errors on each system.
+    #[test]
+    fn too_many_open_files_is_its_own_error() {
+        use std::io::Error;
+        #[cfg(unix)]
+        let codes = [libc::EMFILE, libc::ENFILE];
+        #[cfg(windows)]
+        let codes = [windows_sys::Win32::Foundation::ERROR_TOO_MANY_OPEN_FILES as i32];
+        for code in codes {
+            let e = io_error(&Error::from_raw_os_error(code));
+            assert!(matches!(e, ExtractError::NoHandles(_)), "{e:?}");
+        }
+        let e = io_error(&Error::from(std::io::ErrorKind::PermissionDenied));
+        assert!(matches!(e, ExtractError::Io(_)), "{e:?}");
+    }
+
     use super::*;
     use std::io::Write;
 
