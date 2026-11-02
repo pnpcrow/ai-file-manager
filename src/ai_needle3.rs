@@ -951,6 +951,10 @@ impl Needle3Engine {
         ui.small(i18n.pick(["AI가 지은 이름은 체크한 것만 바뀝니다. 이 모드에서는 접두어·찾기·바꾸기를 쓰지 않습니다.", "Only the AI names you tick are applied. Prefix, find and replace are not used in this mode.", "AI が付けた名前はチェックしたものだけ変わります。このモードでは接頭辞・検索・置換は使いません。", "仅应用已勾选的 AI 名称。此模式不使用前缀、查找和替换。", "Solo se aplican los nombres de la IA que marques. Prefijo, buscar y reemplazar no se usan en este modo.", "Nur angehakte KI-Namen werden übernommen. Präfix, Suchen und Ersetzen gelten in diesem Modus nicht."]));
     }
 
+    /// Renames the ticked proposals; the number renamed. A rename keeps the file's
+    /// modified time and, where the file system keeps one, its birth (creation) time.
+    /// On Unix the system sets the change time (ctime) on every rename, and no
+    /// program can set it back, so ctime is not kept.
     pub fn execute_rename_plan(&mut self, is_ko: bool) -> usize {
         let mut undo_pairs = Vec::new();
         let mut count = 0usize;
