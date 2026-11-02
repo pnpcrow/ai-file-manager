@@ -85,6 +85,9 @@ pub enum Why {
     BadName(String),
     Missing(String),
     Link(String),
+    /// A copy source (or something in it) that is neither a file nor a folder: a FIFO,
+    /// a socket or a device. Reading one could wait forever (#27).
+    Special(String),
     /// Something is already at the destination: nothing is overwritten.
     Exists(String),
     /// Two names that differ only in case (or Unicode form).
@@ -164,6 +167,12 @@ impl Why {
             (Self::Link(p), false) => {
                 format!("Links (symlinks, junctions) are neither followed nor changed: {p}")
             }
+            (Self::Special(p), true) => format!(
+                "일반 파일이나 폴더가 아닌 것(파이프·소켓·장치 파일)은 복사하지 않습니다: {p}"
+            ),
+            (Self::Special(p), false) => format!(
+                "Only files and folders are copied, not pipes, sockets or device files: {p}"
+            ),
             (Self::Exists(p), true) => {
                 format!("이미 있는 곳에는 덮어쓰지 않습니다. 계획 전체를 실행하지 않습니다: {p}")
             }
@@ -603,6 +612,9 @@ impl Sim<'_> {
                     if meta.file_type().is_symlink() {
                         return Err(Why::Link(disk.display().to_string()));
                     }
+                    if !meta.is_dir() && !meta.is_file() {
+                        return Err(Why::Special(shown(&at)));
+                    }
                     if !meta.is_dir() {
                         #[cfg(unix)]
                         if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0
@@ -1035,7 +1047,7 @@ fn copy_in(
         }
         return Ok(());
     }
-    let mut src = fs::File::open(from)?.take(cp.budget + 1);
+    let mut src = open_file(from)?.take(cp.budget + 1);
     let mut dst = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1082,6 +1094,28 @@ fn run_nonce() -> io::Result<String> {
     Ok(hex::encode(b))
 }
 
+/// Opens `p` for reading only if it is a plain file. A FIFO, socket or device put
+/// there after the check is refused instead of read: on Unix the open does not wait
+/// for a FIFO's writer, and the kind is checked on the opened file (#27).
+fn open_file(p: &Path) -> io::Result<fs::File> {
+    let mut o = fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Reads of a plain file are not changed by it.
+        o.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let f = o.open(p)?;
+    if !f.metadata()?.is_file() {
+        return Err(io::Error::other(format!(
+            "not a file or folder (a pipe, socket or device): {}",
+            p.display()
+        )));
+    }
+    Ok(f)
+}
+
 /// SHA-256 of a file's contents, or of a folder's names, kinds and contents in name
 /// order: a clue for finding a copy left by a crash, not a proof of anything.
 fn tree_hash(p: &Path, cp: &Copying) -> io::Result<String> {
@@ -1111,7 +1145,7 @@ fn tree_hash(p: &Path, cp: &Copying) -> io::Result<String> {
                 h.update(meta.len().to_le_bytes());
             }
             // In chunks, like a copy, so a stop is seen inside a large file too.
-            let mut f = fs::File::open(p)?;
+            let mut f = open_file(p)?;
             while io::copy(&mut (&mut f).take(COPY_CHUNK), h)? > 0 {
                 if cp.cancel.load(Ordering::SeqCst) {
                     return Err(stopped());
@@ -2281,6 +2315,94 @@ mod tests {
         assert!(out.error.is_none());
     }
 
+    #[cfg(unix)]
+    fn fifo(p: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path that lives across the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
+    }
+
+    /// #27: pipes, sockets and devices are refused by the check, with the reason,
+    /// whether they are the copy source or inside it. Moving one is still fine.
+    #[cfg(unix)]
+    #[test]
+    fn pipes_sockets_and_devices_are_not_copied() {
+        let f = folder();
+        fifo(&f.root.join("pipe"));
+        fifo(&f.root.join("docs/deep_pipe"));
+        let _sock = std::os::unix::net::UnixListener::bind(f.root.join("sock")).unwrap();
+        for (a, why) in [
+            (
+                r#"{"op":"copy","from":"pipe","to":"p2"}"#,
+                Why::Special("pipe".into()),
+            ),
+            (
+                r#"{"op":"copy","from":"docs","to":"d2"}"#,
+                Why::Special("docs/deep_pipe".into()),
+            ),
+            (
+                r#"{"op":"copy","from":"sock","to":"s2"}"#,
+                Why::Special("sock".into()),
+            ),
+        ] {
+            assert_eq!(whys(&check(&plan(a), &f.root)), vec![why], "{a}");
+        }
+        assert!(Why::Special("p".into()).message(true).contains("파이프"));
+        assert!(Why::Special("p".into()).message(false).contains("pipes"));
+        let c = check(&plan(r#"{"op":"move","from":"pipe","to":"p3"}"#), &f.root);
+        assert!(c.can_run(), "{:?}", c.problems);
+    }
+
+    /// #27: a pipe put in a checked copy source afterwards is not waited for (no writer
+    /// ever comes): the copy fails, is taken back, and the pipe is left alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_put_there_after_the_check_is_not_waited_for() {
+        use std::os::unix::fs::FileTypeExt;
+        let f = folder();
+        let c = check(&plan(r#"{"op":"copy","from":"docs","to":"d2"}"#), &f.root);
+        assert!(c.can_run());
+        fifo(&f.root.join("docs/late"));
+        let root = f.root.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let out = run(&f, &c);
+            let _ = tx.send((out.error.is_some(), f));
+        });
+        let (failed, _f) = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the copy waits for the pipe");
+        assert!(failed);
+        assert!(!root.join("d2").exists());
+        assert!(fs::symlink_metadata(root.join("docs/late"))
+            .unwrap()
+            .file_type()
+            .is_fifo());
+
+        // Each place that reads a file refuses one the same way.
+        let pipe = root.join("docs/late");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let go = AtomicBool::new(false);
+            let cp = Copying {
+                budget: 10,
+                cancel: &go,
+                nonce: "",
+                entries: COPY_ENTRY_LIMIT,
+            };
+            let hashed = tree_hash(&pipe, &cp).is_err();
+            let mut cp = cp;
+            let copied = copy_new(&pipe, &pipe.with_extension("c"), &mut cp).is_err();
+            let _ = tx.send((hashed, copied, open_file(&pipe).is_err()));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("a read waits for the pipe");
+        assert_eq!(got, (true, true, true));
+        assert!(!root.join("docs/late.c").exists());
+    }
+
     #[test]
     fn copies_keep_contents_and_do_not_overwrite() {
         let f = folder();
@@ -2329,6 +2451,7 @@ mod tests {
             Why::BadName("p".into()),
             Why::Missing("p".into()),
             Why::Link("p".into()),
+            Why::Special("p".into()),
             Why::Exists("p".into()),
             Why::CaseClash("p".into(), "q".into()),
             Why::NotAFolder("p".into()),
