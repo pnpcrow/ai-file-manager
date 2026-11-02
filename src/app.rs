@@ -1872,8 +1872,14 @@ impl AiCommanderApp {
                         14.0,
                         p.text_2,
                     )
-                    .interact(egui::Sense::click())
-                    .on_hover_text(i18n.theme_toggle());
+                    .interact(egui::Sense::click());
+                    crate::ui_kit::speak_as(
+                        &toggle,
+                        egui::WidgetType::Button,
+                        i18n.theme_toggle(),
+                        None,
+                    );
+                    let toggle = toggle.on_hover_text(i18n.theme_toggle());
                     if toggle.clicked() {
                         self.toggle_theme(ctx);
                     }
@@ -2098,11 +2104,15 @@ impl AiCommanderApp {
                             .color(palette.text),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if crate::ui_icons::icon(ui, VectorIcon::CloseX, 16.0, palette.text_2)
-                            .interact(egui::Sense::click())
-                            .on_hover_text(i18n.ai_panel_close())
-                            .clicked()
-                        {
+                        let x = crate::ui_icons::icon(ui, VectorIcon::CloseX, 16.0, palette.text_2)
+                            .interact(egui::Sense::click());
+                        crate::ui_kit::speak_as(
+                            &x,
+                            egui::WidgetType::Button,
+                            i18n.ai_panel_close(),
+                            None,
+                        );
+                        if x.on_hover_text(i18n.ai_panel_close()).clicked() {
                             close = true;
                         }
                     });

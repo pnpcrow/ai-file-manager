@@ -124,6 +124,12 @@ pub fn nav_item(
     let p = Palette::of(ui);
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, NAV_ROW), Sense::click());
+    crate::ui_kit::speak_as(
+        &response,
+        egui::WidgetType::SelectableLabel,
+        label,
+        Some(active),
+    );
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         if active {
@@ -302,6 +308,7 @@ pub fn header(
             label.to_string()
         };
         clipped_text(ui.painter(), cell, align, &text, small.clone(), color);
+        crate::ui_kit::speak_as(&response, egui::WidgetType::Button, &text, None);
         if response.clicked() {
             clicked = Some(column);
         }
@@ -330,6 +337,12 @@ pub fn file_row(ui: &mut egui::Ui, columns: Columns, height: f32, row: &Row<'_>)
     let p = Palette::of(ui);
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    crate::ui_kit::speak_as(
+        &response,
+        egui::WidgetType::SelectableLabel,
+        &row.entry.name,
+        Some(row.selected),
+    );
     if !ui.is_rect_visible(rect) {
         return response;
     }
@@ -433,6 +446,13 @@ pub fn path_bar(
         .allocate_exact_size(Vec2::new(width, height), Sense::hover())
         .0;
     let response = ui.interact(rect, id, Sense::click());
+    // Pressing the box beside the folders lets the path be typed.
+    crate::ui_kit::speak_as(
+        &response,
+        egui::WidgetType::Button,
+        &path.display().to_string(),
+        None,
+    );
     let painter = ui.painter().clone();
     painter.rect(rect, 7.0, p.bg_surface, Stroke::new(1.0_f32, p.border));
     paint_vector_icon(
@@ -487,6 +507,7 @@ pub fn path_bar(
         )
         .intersect(rect);
         let r = ui.interact(seg, id.with(i), Sense::click());
+        crate::ui_kit::speak_as(&r, egui::WidgetType::Button, name, None);
         if r.hovered() {
             painter.rect_filled(seg, 5.0, p.bg_hover);
         }
@@ -609,6 +630,7 @@ pub fn icon_button(ui: &mut egui::Ui, icon: VectorIcon, text: &str) -> egui::Res
     let galley = ui.fonts(|f| f.layout_no_wrap(text.to_string(), body, p.text));
     let size = Vec2::new(galley.size().x + ICON + 26.0, 28.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    crate::ui_kit::speak_as(&response, egui::WidgetType::Button, text, None);
     if ui.is_rect_visible(rect) {
         let fill = if response.hovered() {
             p.bg_hover
@@ -778,6 +800,67 @@ mod tests {
             modified: None,
             modified_str: String::new(),
         }
+    }
+
+    /// The painted controls of the explorer reach a screen reader by name, as
+    /// egui's own buttons do.
+    #[test]
+    fn painted_controls_have_names_for_a_screen_reader() {
+        use egui::accesskit::{Role, Toggled};
+        let ctx = egui::Context::default();
+        let heard = crate::ui_kit::heard(&ctx, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                nav_item(ui, VectorIcon::Folder, "문서", true, Some("3"));
+                nav_item(ui, VectorIcon::Folder, "사진", false, None);
+                icon_button(ui, VectorIcon::Copy, "경로 복사");
+                path_bar(ui, "p", Path::new("/home/me/docs"), 600.0);
+                let columns = Columns {
+                    kind: true,
+                    size: true,
+                    date: true,
+                };
+                let sort = SortSpec {
+                    column: SortColumn::Name,
+                    ascending: true,
+                };
+                header(ui, "h", columns, sort, ["이름", "종류", "크기", "날짜"]);
+                let e = entry("report.pdf", false);
+                let row = |selected| Row {
+                    entry: &e,
+                    kind_label: "PDF",
+                    size: "1 B".into(),
+                    selected,
+                    marked: false,
+                    focused: true,
+                };
+                file_row(ui, columns, 24.0, &row(true));
+                let other = entry("notes.txt", false);
+                file_row(
+                    ui,
+                    columns,
+                    24.0,
+                    &Row {
+                        entry: &other,
+                        ..row(false)
+                    },
+                );
+            });
+        });
+        let has = |role: Role, name: &str, toggled: Option<Toggled>| {
+            assert!(
+                heard.contains(&(role, name.to_string(), toggled)),
+                "{name}: {heard:?}"
+            );
+        };
+        has(Role::Button, "문서", Some(Toggled::True));
+        has(Role::Button, "사진", Some(Toggled::False));
+        has(Role::Button, "경로 복사", None);
+        has(Role::Button, "/home/me/docs", None);
+        has(Role::Button, "docs", None);
+        has(Role::Button, "이름 ↑", None);
+        has(Role::Button, "크기", None);
+        has(Role::Button, "report.pdf", Some(Toggled::True));
+        has(Role::Button, "notes.txt", Some(Toggled::False));
     }
 
     #[test]

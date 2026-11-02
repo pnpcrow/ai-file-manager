@@ -452,6 +452,22 @@ pub fn modal_focus_anchor(id: &str) -> egui::Id {
     egui::Id::new((id, "focus"))
 }
 
+/// Tells a screen reader what a painted control is, as egui's own widgets do:
+/// `label` is its name (in the AccessKit tree and in the focus and click events),
+/// and `selected`, when given, says whether it is the chosen one.
+pub fn speak_as(
+    response: &egui::Response,
+    typ: egui::WidgetType,
+    label: &str,
+    selected: Option<bool>,
+) {
+    response.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(typ, response.enabled(), label);
+        info.selected = selected;
+        info
+    });
+}
+
 /// Gives `button` the keyboard focus while the [`modal`] `modal_id` has no focused
 /// widget of its own (it has just opened, or Tab left its last widget), so that a
 /// dialog that destroys something opens with its safe answer focused.
@@ -540,6 +556,37 @@ pub fn modal<R>(
         inner,
         dismissed: backdrop_clicked || escape,
     }
+}
+
+/// What a screen reader is given in one frame of `run`, with AccessKit on: the
+/// role, name and toggled state of each named node.
+#[cfg(test)]
+pub(crate) fn heard(
+    ctx: &egui::Context,
+    run: impl FnMut(&egui::Context),
+) -> Vec<(
+    egui::accesskit::Role,
+    String,
+    Option<egui::accesskit::Toggled>,
+)> {
+    ctx.enable_accesskit();
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 800.0),
+        )),
+        ..Default::default()
+    };
+    let out = ctx.run(input, run);
+    let update = out
+        .platform_output
+        .accesskit_update
+        .expect("AccessKit is on");
+    update
+        .nodes
+        .iter()
+        .filter_map(|(_, n)| Some((n.role(), n.name()?.to_string(), n.toggled())))
+        .collect()
 }
 
 #[cfg(test)]

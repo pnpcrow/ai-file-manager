@@ -2198,6 +2198,31 @@ mod tests {
         })
     }
 
+    /// The dialog's buttons (#28) reach a screen reader through AccessKit by their
+    /// labels.
+    #[test]
+    fn the_remove_dialog_buttons_are_named_in_accesskit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut hub = ModelInstallerHub::new(Some(Layout::new(tmp.path().join("data"))));
+        hub.dialog = Some(HubDialog::Remove {
+            feature: Feature::Classify,
+            freed: 1,
+        });
+        let ctx = egui::Context::default();
+        keys_frame(&mut hub, &ctx, &[]);
+        let heard = crate::ui_kit::heard(&ctx, |ctx| {
+            hub.render_dialogs(ctx, &I18n::new(crate::config::Language::Korean))
+        });
+        for name in ["끄기만 하기", "끄고 파일도 지우기"] {
+            assert!(
+                heard
+                    .iter()
+                    .any(|(role, n, _)| *role == egui::accesskit::Role::Button && n == name),
+                "{name}: {heard:?}"
+            );
+        }
+    }
+
     /// Turning a model off and deleting its files work from the keyboard (#28): Tab
     /// reaches each of the two buttons, which tells a screen reader its label, and
     /// Enter or Space on it answers.
