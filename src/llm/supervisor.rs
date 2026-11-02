@@ -665,9 +665,10 @@ impl RuntimeSupervisor {
         self.model_changed(Role::Extract);
     }
 
-    /// After `role`'s model was changed: a running or starting server of the role is
-    /// ended, and failures of the previous model do not count against the new one.
-    fn model_changed(&self, role: Role) {
+    /// After `role`'s model was changed (or its file replaced under the same name): a
+    /// running or starting server of the role is ended, and failures of the previous
+    /// model do not count against the new one.
+    pub fn model_changed(&self, role: Role) {
         let (running, failed) = {
             let g = self.shared.lock();
             (

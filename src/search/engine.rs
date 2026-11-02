@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use super::extract::ExtractError;
 use super::index::{FolderIndex, Hit, PendingRead, Update};
-use super::models::EmbedModel;
+use super::models::{EmbedModel, MODEL_CHANGING};
 use super::query::{parse, today};
 use super::tokenize::Morph;
 use super::{
@@ -25,6 +25,8 @@ const COMMIT_EVERY: usize = 64;
 const COMMIT_AFTER: Duration = Duration::from_secs(2);
 /// After the model fails, embedding waits this long before trying again.
 const EMBED_BACKOFF: Duration = Duration::from_secs(60);
+/// The wait before embedding again while the model is being changed.
+const MODEL_CHANGE_WAIT: Duration = Duration::from_millis(500);
 /// How often files that could not be read yet ([`super::index::Text::Later`]) are
 /// tried again while the engine runs; a scan tries them too.
 const LATER_EVERY: Duration = Duration::from_secs(10 * 60);
@@ -73,7 +75,18 @@ impl Models for LocalModels {
         }
         .map_err(|e| e.message(true))?;
         if !model.runs_on(ep.feature(), ep.model_file()) {
-            return Err("the meaning-search model is still being changed".into());
+            // The user's file was replaced under the same name: the server still
+            // runs the old one, so it is started again on the file as it is now.
+            let replaced = ep.feature().is_none()
+                && model
+                    .file
+                    .as_deref()
+                    .is_some_and(|p| ep.model_file().is_some_and(|f| f.path == p));
+            drop(ep);
+            if replaced {
+                sup.model_changed(Role::Embed);
+            }
+            return Err(MODEL_CHANGING.into());
         }
         ep.embeddings(texts).map_err(|e| e.to_string())
     }
@@ -555,6 +568,11 @@ impl Worker {
         let mut embed = |t: &[String]| models.embed(&model, t, false);
         match ix.embed_file(&rel, &model, &mut embed) {
             Ok(_) => self.set_status(|s| s.embed_error = None),
+            // Not the model failing: the file is embedded once the new one runs.
+            Err(e) if e == MODEL_CHANGING => {
+                todo.embed.push(rel);
+                todo.embed_after = Some(Instant::now() + MODEL_CHANGE_WAIT);
+            }
             Err(e) => {
                 todo.embed_after = Some(Instant::now() + EMBED_BACKOFF);
                 // Try the rest later; the failed file waits until it changes.
@@ -795,6 +813,8 @@ mod tests {
         embed_ms: AtomicU64,
         /// Every text embedded, and whether it was a question.
         texts: Mutex<Vec<(String, bool)>>,
+        /// How many more embeds answer that the model is being changed.
+        changing: AtomicUsize,
     }
 
     impl Fake {
@@ -807,6 +827,7 @@ mod tests {
                 read_ms: AtomicU64::new(0),
                 embed_ms: AtomicU64::new(0),
                 texts: Mutex::new(Vec::new()),
+                changing: AtomicUsize::new(0),
             })
         }
     }
@@ -825,6 +846,14 @@ mod tests {
             std::thread::sleep(Duration::from_millis(self.embed_ms.load(Ordering::SeqCst)));
             if self.fail.load(Ordering::SeqCst) {
                 return Err("model down".into());
+            }
+            let changing = |n: usize| n.checked_sub(1);
+            if self
+                .changing
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, changing)
+                .is_ok()
+            {
+                return Err(MODEL_CHANGING.into());
             }
             Ok(texts
                 .iter()
@@ -1293,6 +1322,19 @@ mod tests {
         let a = ask(&e, 2, "고양이");
         assert!(matches!(a.meaning, Meaning::Failed(_)), "{:?}", a.meaning);
         assert_eq!(names(&a), vec!["pets.txt"]);
+    }
+
+    /// While the model is being changed, files wait a moment, not the failure
+    /// backoff, and none is left out (히나타, PR #35).
+    #[test]
+    fn a_model_being_changed_is_waited_for_not_failed() {
+        let s = setup();
+        let fake = Fake::new("{}");
+        fake.changing.store(4, Ordering::SeqCst);
+        let e = start(&s, Some(model()), fake.clone(), false);
+        let st = wait(&e, "vectors", |s| s.phase == Phase::Ready && s.vectors == 3);
+        assert_eq!(st.embed_error, None);
+        assert_eq!(fake.changing.load(Ordering::SeqCst), 0);
     }
 
     #[test]

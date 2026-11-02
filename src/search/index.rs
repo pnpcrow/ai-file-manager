@@ -25,7 +25,7 @@ thread_local! {
     /// Makes opening a file fail with this OS error code on this thread.
     static OPEN_FAILS: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 }
-use super::models::{chunks, EmbedModel};
+use super::models::{chunks, EmbedModel, MODEL_CHANGING};
 use super::query::{local_date, SearchIntent, SortKey};
 use super::tokenize::Morph;
 use super::vectors::{self, LoadError, VectorFile};
@@ -831,6 +831,8 @@ impl FolderIndex {
                     self.embed_failed.insert(rel.to_string());
                     return Err(format!("{} vectors for {} pieces", v.len(), batch.len()));
                 }
+                // The model is being changed: not a try of this file.
+                Err(e) if e == MODEL_CHANGING => return Err(e),
                 Err(e) => {
                     // Kept for a second try (after the engine's wait) the first time.
                     if !self.embed_retry.insert(rel.to_string()) {
@@ -1598,6 +1600,30 @@ mod tests {
         assert_eq!(ix.pending_embeddings(), ["a.txt"]);
         embed_all(&mut ix, &m);
         assert!(ix.pending_embeddings().is_empty());
+        assert!(ix.vector_count() > 0);
+    }
+
+    /// While the model is being changed (its file replaced, say), a file is not
+    /// tried, so it is not left out for the session (히나타, PR #35).
+    #[test]
+    fn a_model_being_changed_does_not_count_against_a_file() {
+        let t = setup(&[("a.txt", "aaaa")]);
+        let m = model(16);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        ix.set_model(Some(&m)).unwrap();
+        let mut changing =
+            |_: &[String]| -> Result<Vec<Vec<f32>>, String> { Err(MODEL_CHANGING.into()) };
+        for _ in 0..3 {
+            let e = ix.embed_file("a.txt", &m, &mut changing).unwrap_err();
+            assert_eq!(e, MODEL_CHANGING);
+            assert_eq!(ix.pending_embeddings(), ["a.txt"]);
+        }
+        // Its own retry is still there: one cut-off later, it is still tried.
+        let mut cut = |_: &[String]| -> Result<Vec<Vec<f32>>, String> { Err("reset".into()) };
+        assert!(ix.embed_file("a.txt", &m, &mut cut).is_err());
+        assert_eq!(ix.pending_embeddings(), ["a.txt"]);
+        embed_all(&mut ix, &m);
         assert!(ix.vector_count() > 0);
     }
 

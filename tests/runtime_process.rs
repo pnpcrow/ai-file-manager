@@ -1966,14 +1966,18 @@ fn meaning_search_asks_only_the_server_running_its_own_file() {
     // The server still runs a.gguf: b.gguf's vectors are not asked of it.
     let err = models.embed(&own(&b), &texts, false).unwrap_err();
     assert!(err.contains("still being changed"), "{err}");
-    // Nor of a.gguf replaced under the same name.
-    fs::write(&a, b"model a, again").unwrap();
-    assert!(models.embed(&own(&a), &texts, false).is_err());
     assert_eq!(seen.count(), 1);
+    // Nor of a.gguf replaced under the same name: the server is started again on
+    // the new file, and the next request is answered (히나타, PR #35).
+    fs::write(&a, b"model a, again").unwrap();
+    let err = models.embed(&own(&a), &texts, false).unwrap_err();
+    assert!(err.contains("still being changed"), "{err}");
+    assert_eq!(models.embed(&own(&a), &texts, false).unwrap().len(), 1);
+    assert_eq!(seen.count(), 2);
     // Picking b.gguf starts it.
     sup.set_embed_choice(own(&b).choice());
     assert_eq!(models.embed(&own(&b), &texts, false).unwrap().len(), 1);
-    assert_eq!(seen.count(), 2);
+    assert_eq!(seen.count(), 3);
     sup.shutdown();
 }
 

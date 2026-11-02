@@ -17,6 +17,9 @@ pub const EGEMMA2_ID: &str = "embeddinggemma-2";
 pub const QWEN3_ID: &str = "qwen3-embedding-0.6b";
 pub const LFM_ID: &str = "lfm2.5-embedding-350m";
 pub const DEFAULT_CONTEXT: u32 = 2048;
+/// The error while the server runs another model than the one asked for (it is
+/// being changed): not the model failing, so nothing is counted against it.
+pub const MODEL_CHANGING: &str = "the meaning-search model is still being changed";
 /// Characters per piece of a document embedded on its own, and how much two pieces
 /// share, so a sentence cut at a boundary is whole in one of them.
 pub const CHUNK_CHARS: usize = 800;
