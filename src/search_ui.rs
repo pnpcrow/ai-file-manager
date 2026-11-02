@@ -705,9 +705,16 @@ impl SearchSettings {
         let mut drop_own = None;
         for m in cfg.search.embed_models.clone() {
             ui.horizontal_wrapped(|ui| {
-                changed |= ui
-                    .radio_value(&mut cfg.search.embed_model, m.id.clone(), m.label.as_str())
-                    .changed();
+                let was = cfg.search.embed_model == m.id;
+                let r = ui.radio_value(&mut cfg.search.embed_model, m.id.clone(), m.label.as_str());
+                changed |= r.changed();
+                // Picked again: a model that failed to start is tried again.
+                if was && r.clicked() {
+                    if let Some(layout) = &hub.layout {
+                        crate::llm::supervisor::for_layout(layout)
+                            .retry_if_failed(crate::llm::launch::Role::Embed);
+                    }
+                }
                 if m.id == EGEMMA2_ID {
                     ui_kit::chip(ui, i18n.cs_recommended(), Tone::Accent);
                 }
