@@ -680,7 +680,7 @@ mod tests {
     }
 
     /// A PDF that hangs its reader costs only its timeout: the other files are read,
-    /// and it is found by name only and not read again until it changes.
+    /// and it is found by name only until a later scan tries it again.
     #[test]
     fn a_slow_pdf_does_not_hold_back_other_files() {
         let tmp = tempfile::tempdir().unwrap();
@@ -705,13 +705,13 @@ mod tests {
             );
         }
         let slow = ix.entry("0-slow.pdf").unwrap();
-        assert_eq!(
-            slow.text,
-            super::super::index::Text::Skipped(
-                super::super::extract::ExtractError::TimedOut.to_string()
-            )
+        assert!(
+            matches!(
+                slow.text,
+                super::super::index::Text::Later { timeouts: 1, .. }
+            ),
+            "{slow:?}"
         );
-        assert!(ix.scan().changed.is_empty());
     }
 
     /// A watcher event for a file the index has as it is (a read, say) reads nothing.

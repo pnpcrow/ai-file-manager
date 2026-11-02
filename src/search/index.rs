@@ -62,10 +62,16 @@ pub enum Text {
     Read(u64),
     /// Found by name only, and why.
     Skipped(String),
-    /// Found by name only for now, and why: reading failed for a reason that is not
-    /// the file's (the reader could not be started), so the next scan reads it again.
-    Later(String),
+    /// Found by name only for now, and why: reading failed for a reason that may
+    /// not hold next time (the reader could not be started, or took too long on a
+    /// busy machine), so the next scan reads it again. `timeouts` counts the
+    /// readings of this same file that took too long; at [`MAX_TIMEOUTS`] it is
+    /// skipped until it changes.
+    Later { why: String, timeouts: u32 },
 }
+
+/// Readings of one unchanged file that may take too long before it is skipped.
+pub const MAX_TIMEOUTS: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileEntry {
@@ -373,7 +379,7 @@ impl FolderIndex {
             let Ok(meta) = e.metadata() else {
                 continue;
             };
-            if !same_file(known, &meta) || matches!(known.text, Text::Later(_)) {
+            if !same_file(known, &meta) || matches!(known.text, Text::Later { .. }) {
                 out.changed.push(rel.clone());
             }
             seen.insert(rel);
@@ -410,11 +416,24 @@ impl FolderIndex {
         let old_bytes = self.state.files.get(rel).map_or(0, |f| f.text_bytes);
         let left = TEXT_BUDGET.saturating_sub(self.text_bytes() - old_bytes);
         let name = rel.rsplit('/').next().unwrap_or(rel).to_string();
+        let timeouts = match self.state.files.get(rel) {
+            Some(k) if same_file(k, &meta) => match k.text {
+                Text::Later { timeouts, .. } => timeouts,
+                _ => 0,
+            },
+            _ => 0,
+        };
         let read = self.read_text(rel);
         let (text, body) = match read {
             None => (Text::None, String::new()),
             Some(Err(e @ extract::ExtractError::NoReader(_))) => {
-                (Text::Later(e.to_string()), String::new())
+                let why = e.to_string();
+                (Text::Later { why, timeouts }, String::new())
+            }
+            Some(Err(e @ extract::ExtractError::TimedOut)) if timeouts + 1 < MAX_TIMEOUTS => {
+                let why = e.to_string();
+                let timeouts = timeouts + 1;
+                (Text::Later { why, timeouts }, String::new())
             }
             Some(Err(e)) => (Text::Skipped(e.to_string()), String::new()),
             Some(Ok(t)) if t.len() as u64 > left => (
@@ -1345,7 +1364,8 @@ mod tests {
 
     /// A PDF or docx that crashes the reader, runs it out of memory or stack, or
     /// hangs it, ends only the child process reading it: the file is found by name
-    /// only, the other files are read, and it is not read again until it changes.
+    /// only, the other files are read, and it is not read again until it changes
+    /// (one that hangs only after MAX_TIMEOUTS scans).
     #[test]
     fn a_file_that_breaks_the_reader_is_found_by_name_only() {
         use crate::search::extract::tests::tiny_pdf;
@@ -1372,6 +1392,18 @@ mod tests {
         index_all(&mut ix);
         assert_eq!(find(&ix, "zebratext"), ["a.txt"]);
         assert_eq!(find(&ix, "zebrabudget"), ["b.pdf"]);
+        // One that took too long is tried again at the next scans (a busy machine
+        // can be the cause), up to MAX_TIMEOUTS times.
+        for n in 1..MAX_TIMEOUTS {
+            let e = ix.entry("f.pdf").unwrap().clone();
+            let later = Text::Later {
+                why: "reading the text took too long".into(),
+                timeouts: n,
+            };
+            assert_eq!(e.text, later);
+            assert_eq!(find(&ix, "f.pdf"), ["f.pdf"], "found by name meanwhile");
+            assert_eq!(index_all(&mut ix).changed, ["f.pdf"]);
+        }
         for (name, _) in &bad {
             let e = ix.entry(name).unwrap().clone();
             assert!(matches!(e.text, Text::Skipped(_)), "{name}: {e:?}");
@@ -1380,8 +1412,12 @@ mod tests {
         assert_eq!(ix.scan(), Changes::default(), "not read again");
         // Once it changes, it is read again.
         fs::write(t.root.join("c.pdf"), tiny_pdf("quokka")).unwrap();
+        // A changed file starts its count again.
+        fs::write(t.root.join("f.pdf"), "%TEST-HANG again").unwrap();
         index_all(&mut ix);
         assert_eq!(find(&ix, "quokka"), ["c.pdf"]);
+        let e = ix.entry("f.pdf").unwrap().clone();
+        assert!(matches!(e.text, Text::Later { timeouts: 1, .. }), "{e:?}");
     }
 
     /// A reader that cannot be started (the app's file gone and no other way to
@@ -1400,7 +1436,7 @@ mod tests {
         assert_eq!(find(&ix, "zebratext"), ["a.txt"]);
         assert!(find(&ix, "zebrabudget").is_empty());
         let e = ix.entry("b.pdf").unwrap().clone();
-        assert!(matches!(e.text, Text::Later(_)), "{e:?}");
+        assert!(matches!(e.text, Text::Later { .. }), "{e:?}");
         assert_eq!(find(&ix, "b.pdf"), ["b.pdf"], "found by name");
         drop(ix);
         let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
