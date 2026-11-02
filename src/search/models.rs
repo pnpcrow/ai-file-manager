@@ -17,6 +17,9 @@ pub const EGEMMA2_ID: &str = "embeddinggemma-2";
 pub const QWEN3_ID: &str = "qwen3-embedding-0.6b";
 pub const LFM_ID: &str = "lfm2.5-embedding-350m";
 pub const DEFAULT_CONTEXT: u32 = 2048;
+/// The error while the server runs another model than the one asked for (it is
+/// being changed): not the model failing, so nothing is counted against it.
+pub const MODEL_CHANGING: &str = "the meaning-search model is still being changed";
 /// Characters per piece of a document embedded on its own, and how much two pieces
 /// share, so a sentence cut at a boundary is whole in one of them.
 pub const CHUNK_CHARS: usize = 800;
@@ -113,7 +116,8 @@ impl EmbedModel {
         match (&self.feature, &self.file) {
             (Some(_), None) => running.is_some() && running == self.pinned_feature(),
             (None, Some(p)) => {
-                running.is_none() && file.is_some() && ModelFile::of(p).as_ref() == file
+                running.is_none()
+                    && file.is_some_and(|f| ModelFile::of(p).is_some_and(|cur| cur.same_as(f)))
             }
             _ => false,
         }
@@ -162,7 +166,9 @@ impl EmbedModel {
     /// header names the model): a new file under the same name is another model,
     /// even with the same size and time. A pinned model counts with the checksum of
     /// its pinned file, so pinning another file under the same id makes it again.
-    pub fn index_key(&self) -> String {
+    /// `None` when that file cannot be read: the key already in use stays, instead
+    /// of a different key built from nothing.
+    pub fn index_key(&self) -> Option<String> {
         let sha = self.pinned_feature().map(|f| {
             let m = crate::llm::manifest::Manifest::pinned();
             m.feature(f)
@@ -177,21 +183,30 @@ impl EmbedModel {
     }
 
     /// [`index_key`](Self::index_key) with `model_sha`, the pinned file's checksum.
-    fn key_with(&self, model_sha: &str) -> String {
-        let file = self.file.as_ref().map(|p| {
+    /// `None` when the user's file cannot be read.
+    fn key_with(&self, model_sha: &str) -> Option<String> {
+        let file = if let Some(p) = &self.file {
             let meta = std::fs::metadata(p).ok();
+            let ends = ends_of(p);
+            // There, but not readable (chmod 000): not a new key. A missing file
+            // still counts as size 0 and no ends, as it always has.
+            if meta.is_some() && ends.is_none() {
+                return None;
+            }
             let size = meta.as_ref().map_or(0, |m| m.len());
             let time = meta
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_nanos());
-            (
+            Some((
                 p.as_os_str().as_encoded_bytes().to_vec(),
                 size,
                 time,
-                ends_of(p),
-            )
-        });
+                ends.unwrap_or_default(),
+            ))
+        } else {
+            None
+        };
         let mut h = Sha256::new();
         for part in [
             self.feature.clone().unwrap_or_default().into_bytes(),
@@ -205,11 +220,11 @@ impl EmbedModel {
             h.update(&part);
             h.update([0]);
         }
-        if let Some((_, size, time, ends)) = file {
+        if let Some((_, size, time, ends)) = &file {
             h.update(format!("{size}:{time}").as_bytes());
             h.update(ends);
         }
-        format!("{}@{}", self.id, &hex::encode(h.finalize())[..12])
+        Some(format!("{}@{}", self.id, &hex::encode(h.finalize())[..12]))
     }
 
     pub fn choice(&self) -> Option<EmbedChoice> {
@@ -332,8 +347,9 @@ pub fn chunks(text: &str) -> Vec<String> {
     out
 }
 
-/// Hash of a file's first and last MiB; empty when it cannot be read.
-fn ends_of(path: &std::path::Path) -> Vec<u8> {
+/// Hash of a file's first and last MiB. `None` when it cannot be read, so the
+/// caller keeps the key it already has.
+fn ends_of(path: &std::path::Path) -> Option<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
     const PART: u64 = 1 << 20;
     let read = || -> std::io::Result<Vec<u8>> {
@@ -351,7 +367,7 @@ fn ends_of(path: &std::path::Path) -> Vec<u8> {
         }
         Ok(h.finalize().to_vec())
     };
-    read().unwrap_or_default()
+    read().ok()
 }
 
 #[cfg(test)]
@@ -463,6 +479,43 @@ mod tests {
             ..ModelFile::of(&a).unwrap()
         };
         assert!(!own(&a).runs_on(None, Some(&same_size)));
+        // Another file put in its place with the same size and time (히나타, PR #35).
+        let running_a = ModelFile::of(&a).unwrap();
+        let time = running_a.modified.unwrap();
+        let c = dir.path().join("c.gguf");
+        std::fs::write(&c, b"model c, again").unwrap();
+        let set_time = |p: &std::path::Path| {
+            let f = std::fs::File::options().write(true).open(p).unwrap();
+            f.set_modified(time).unwrap();
+        };
+        set_time(&c);
+        std::fs::rename(&c, &a).unwrap();
+        let swapped = ModelFile::of(&a).unwrap();
+        assert_eq!(
+            (swapped.size, swapped.modified),
+            (running_a.size, running_a.modified)
+        );
+        #[cfg(any(unix, windows))]
+        assert!(!own(&a).runs_on(None, Some(&running_a)));
+        // Rewritten in place, size and time put back: its change time is not.
+        #[cfg(any(unix, windows))]
+        {
+            let running_a = ModelFile::of(&a).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::fs::write(&a, b"model d, again").unwrap();
+            set_time(&a);
+            let rewritten = ModelFile::of(&a).unwrap();
+            assert_eq!(rewritten.modified, running_a.modified);
+            assert!(!own(&a).runs_on(None, Some(&running_a)));
+        }
+        // An id that could not be read is not a different file, so a failed open
+        // does not by itself restart the server. A different size still does.
+        let mut unknown = ModelFile::of(&a).unwrap();
+        unknown.node = [9; 4];
+        unknown.node_known = false;
+        assert!(own(&a).runs_on(None, Some(&unknown)));
+        unknown.size = unknown.size.saturating_add(1);
+        assert!(!own(&a).runs_on(None, Some(&unknown)));
         // Gone: not this model.
         std::fs::remove_file(&a).unwrap();
         assert!(!own(&a).runs_on(None, Some(&running_a)));
@@ -575,14 +628,14 @@ mod tests {
     #[test]
     fn the_index_key_changes_with_what_the_vectors_depend_on() {
         let base = builtin_models().remove(0);
-        let key = base.index_key();
+        let key = base.index_key().unwrap();
         assert!(key.starts_with("embeddinggemma-2@"));
         // The question prefix does not change stored vectors.
         let q = EmbedModel {
             query_prefix: "other".into(),
             ..base.clone()
         };
-        assert_eq!(q.index_key(), key);
+        assert_eq!(q.index_key().unwrap(), key);
         for changed in [
             EmbedModel {
                 document_prefix: "d: ".into(),
@@ -609,7 +662,7 @@ mod tests {
                 ..base.clone()
             },
         ] {
-            assert_ne!(changed.index_key(), key, "{changed:?}");
+            assert_ne!(changed.index_key().unwrap(), key, "{changed:?}");
         }
         // The pinned file's checksum counts (Elektro, PR #33 question 2): a file
         // pinned again under the same id makes the vectors again.
@@ -621,8 +674,8 @@ mod tests {
             .find(|a| a.kind == crate::llm::manifest::ArtifactKind::Model)
             .unwrap()
             .sha256;
-        assert_eq!(base.key_with(sha), key);
-        assert_ne!(base.key_with("0123"), key);
+        assert_eq!(base.key_with(sha).unwrap(), key);
+        assert_ne!(base.key_with("0123").unwrap(), key);
     }
 
     #[test]
@@ -635,16 +688,16 @@ mod tests {
             file: Some(p.clone()),
             ..builtin_models().remove(0)
         };
-        let key = own.index_key();
-        assert_eq!(own.index_key(), key, "the same file, the same key");
+        let key = own.index_key().unwrap();
+        assert_eq!(own.index_key().unwrap(), key, "the same file, the same key");
         std::fs::write(&p, b"GGUF other model").unwrap();
-        let bigger = own.index_key();
+        let bigger = own.index_key().unwrap();
         assert_ne!(bigger, key);
         // Same size, another time.
         let f = std::fs::File::options().write(true).open(&p).unwrap();
         f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(86_400))
             .unwrap();
-        assert_ne!(own.index_key(), bigger);
+        assert_ne!(own.index_key().unwrap(), bigger);
         // Another model with the same size and time, at the start or the end.
         let big = |at: Option<usize>| {
             let mut b = vec![7u8; 3 << 20];
@@ -655,12 +708,22 @@ mod tests {
             let f = std::fs::File::options().write(true).open(&p).unwrap();
             f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(86_400))
                 .unwrap();
-            own.index_key()
+            own.index_key().unwrap()
         };
         let same = big(None);
         assert_eq!(big(None), same);
         assert_ne!(big(Some(1)), same);
         assert_ne!(big(Some((3 << 20) - 1)), same);
+        // There, but not readable: not a new key. Restored, it is this file's key again.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let current = own.index_key().unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+            assert_eq!(own.index_key(), None);
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(own.index_key().unwrap(), current);
+        }
     }
 
     #[test]

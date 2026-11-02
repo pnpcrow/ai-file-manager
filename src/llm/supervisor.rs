@@ -641,10 +641,13 @@ impl RuntimeSupervisor {
     }
 
     /// Sets the meaning-search model. When it differs from the one in use, a running
-    /// meaning-search server is ended so the next request starts the new one.
+    /// meaning-search server is ended so the next request starts the new one; the
+    /// same one picked again is tried again when it had failed for good.
     pub fn set_embed_choice(&self, choice: Option<EmbedChoice>) {
         let mut cur = self.shared.embed.lock().unwrap_or_else(|e| e.into_inner());
         if *cur == choice {
+            drop(cur);
+            self.retry_if_failed(Role::Embed);
             return;
         }
         *cur = choice;
@@ -665,9 +668,18 @@ impl RuntimeSupervisor {
         self.model_changed(Role::Extract);
     }
 
-    /// After `role`'s model was changed: a running or starting server of the role is
-    /// ended, and failures of the previous model do not count against the new one.
-    fn model_changed(&self, role: Role) {
+    /// Tries `role` again when it failed for good, for example after it was started on
+    /// a model file still being copied (히나타, PR #36).
+    pub fn retry_if_failed(&self, role: Role) {
+        if self.shared.lock().failed.contains_key(&role) {
+            self.retry(role);
+        }
+    }
+
+    /// After `role`'s model was changed (or its file replaced under the same name): a
+    /// running or starting server of the role is ended, and failures of the previous
+    /// model do not count against the new one.
+    pub fn model_changed(&self, role: Role) {
         let (running, failed) = {
             let g = self.shared.lock();
             (
