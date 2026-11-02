@@ -116,7 +116,8 @@ impl EmbedModel {
         match (&self.feature, &self.file) {
             (Some(_), None) => running.is_some() && running == self.pinned_feature(),
             (None, Some(p)) => {
-                running.is_none() && file.is_some() && ModelFile::of(p).as_ref() == file
+                running.is_none()
+                    && file.is_some_and(|f| ModelFile::of(p).is_some_and(|cur| cur.same_as(f)))
             }
             _ => false,
         }
@@ -495,6 +496,14 @@ mod tests {
             assert_eq!(rewritten.modified, running_a.modified);
             assert!(!own(&a).runs_on(None, Some(&running_a)));
         }
+        // An id that could not be read is not a different file, so a failed open
+        // does not by itself restart the server. A different size still does.
+        let mut unknown = ModelFile::of(&a).unwrap();
+        unknown.node = [9; 4];
+        unknown.node_known = false;
+        assert!(own(&a).runs_on(None, Some(&unknown)));
+        unknown.size = unknown.size.saturating_add(1);
+        assert!(!own(&a).runs_on(None, Some(&unknown)));
         // Gone: not this model.
         std::fs::remove_file(&a).unwrap();
         assert!(!own(&a).runs_on(None, Some(&running_a)));

@@ -182,21 +182,48 @@ pub struct ModelFile {
     pub modified: Option<std::time::SystemTime>,
     /// Which file it is, so a file put in its place or rewritten with the same size
     /// and time is told apart: on unix its device, inode and change time (seconds
-    /// and nanoseconds); on Windows its volume serial number, file index, change
-    /// time and creation time.
+    /// and nanoseconds); on Windows its volume serial number, 128-bit file id and
+    /// change time.
     pub node: [i64; 4],
+    /// False when the id could not be read. That is not a different file: a failed
+    /// open must not on its own restart the server.
+    pub node_known: bool,
 }
 
 impl ModelFile {
     /// `path` as it is now; `None` when it cannot be read.
     pub fn of(path: &std::path::Path) -> Option<ModelFile> {
-        let m = fs::metadata(path).ok()?;
-        Some(ModelFile {
-            path: path.to_path_buf(),
-            size: m.len(),
-            modified: m.modified().ok(),
-            node: node_of(path, &m),
-        })
+        #[cfg(windows)]
+        {
+            return of_windows(path);
+        }
+        #[cfg(not(windows))]
+        {
+            let m = fs::metadata(path).ok()?;
+            Some(ModelFile {
+                path: path.to_path_buf(),
+                size: m.len(),
+                modified: m.modified().ok(),
+                node: node_of(path, &m),
+                node_known: true,
+            })
+        }
+    }
+
+    /// Whether this is the same file `other` was taken from. An unknown id (the
+    /// file could not be opened) is not treated as a different file.
+    pub fn same_as(&self, other: &ModelFile) -> bool {
+        self.path == other.path
+            && self.size == other.size
+            && self.modified == other.modified
+            && self.same_node(other)
+    }
+
+    fn same_node(&self, other: &ModelFile) -> bool {
+        if !self.node_known || !other.node_known {
+            return true;
+        }
+        self.node == other.node
     }
 }
 
@@ -207,46 +234,73 @@ fn node_of(_: &std::path::Path, m: &fs::Metadata) -> [i64; 4] {
     [m.dev() as i64, m.ino() as i64, m.ctime(), m.ctime_nsec()]
 }
 
-/// Asked of the open file: std has no stable file id on Windows. Only the creation
-/// time when it cannot be opened.
+/// One open. The 128-bit file id (`FileIdInfo`) and the change time both come
+/// from that handle, so the file is not opened again for the second query.
+/// The change time, not the last-write time: a rewrite that puts the modified
+/// time back still moves the change time, and the last-write time is already
+/// [`ModelFile::modified`]. A cache of the id keyed only on size and modified
+/// time would hide that rewrite. `None` when the id cannot be read — not a
+/// zero id, which would look like a different file the next time it opens.
 #[cfg(windows)]
-fn node_of(path: &std::path::Path, m: &fs::Metadata) -> [i64; 4] {
-    use std::os::windows::fs::MetadataExt;
+fn of_windows(path: &std::path::Path) -> Option<ModelFile> {
+    if let Ok(file) = fs::File::open(path) {
+        let m = file.metadata().ok()?;
+        let node = windows_node(&file);
+        return Some(ModelFile {
+            path: path.to_path_buf(),
+            size: m.len(),
+            modified: m.modified().ok(),
+            node: node.unwrap_or([0; 4]),
+            node_known: node.is_some(),
+        });
+    }
+    // Open failed (sharing, a scan). Size and time if they can be seen; the id
+    // is unknown, so this alone does not restart the server.
+    let m = fs::metadata(path).ok()?;
+    Some(ModelFile {
+        path: path.to_path_buf(),
+        size: m.len(),
+        modified: m.modified().ok(),
+        node: [0; 4],
+        node_known: false,
+    })
+}
+
+#[cfg(windows)]
+fn windows_node(file: &fs::File) -> Option<[i64; 4]> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO,
-    };
-    let created = m.creation_time() as i64;
-    // std opens with every sharing mode: a server reading the file is no bother.
-    let Ok(f) = fs::File::open(path) else {
-        return [0, 0, 0, created];
+        FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO, FILE_ID_INFO,
     };
     // SAFETY: all-zero is a valid value of these plain structs.
-    let mut id: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut id: FILE_ID_INFO = unsafe { std::mem::zeroed() };
     let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
-    // SAFETY: the handle is owned by `f` and open; each buffer outlives its call
-    // and is as large as said.
+    let handle = file.as_raw_handle();
+    // SAFETY: the handle is owned by `file` and open; each buffer outlives its
+    // call and is as large as said.
     let (got_id, got_basic) = unsafe {
         (
-            GetFileInformationByHandle(f.as_raw_handle() as _, &mut id) != 0,
             GetFileInformationByHandleEx(
-                f.as_raw_handle() as _,
+                handle as _,
+                FileIdInfo,
+                (&mut id as *mut FILE_ID_INFO).cast(),
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            ) != 0,
+            GetFileInformationByHandleEx(
+                handle as _,
                 FileBasicInfo,
                 (&mut basic as *mut FILE_BASIC_INFO).cast(),
                 std::mem::size_of::<FILE_BASIC_INFO>() as u32,
             ) != 0,
         )
     };
-    let (serial, index) = match got_id {
-        true => (
-            i64::from(id.dwVolumeSerialNumber),
-            ((u64::from(id.nFileIndexHigh) << 32) | u64::from(id.nFileIndexLow)) as i64,
-        ),
-        false => (0, 0),
-    };
-    let changed = if got_basic { basic.ChangeTime } else { 0 };
-    [serial, index, changed, created]
+    if !got_id || !got_basic {
+        return None;
+    }
+    let bytes = id.FileId.Identifier;
+    let hi = i64::from_le_bytes(bytes[0..8].try_into().ok()?);
+    let lo = i64::from_le_bytes(bytes[8..16].try_into().ok()?);
+    Some([id.VolumeSerialNumber as i64, hi, lo, basic.ChangeTime])
 }
 
 #[cfg(not(any(unix, windows)))]
