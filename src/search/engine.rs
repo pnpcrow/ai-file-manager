@@ -19,6 +19,7 @@ use super::{
     query::SearchIntent,
 };
 use crate::ai_connection::ChatRequest;
+use crate::llm::launch::ModelFile;
 
 /// Files read between two commits while catching up.
 const COMMIT_EVERY: usize = 64;
@@ -238,6 +239,7 @@ impl Engine {
             stop_reading: stop_reading.clone(),
             question_vector: None,
             model_moved: false,
+            keyed_file: None,
         };
         std::thread::Builder::new()
             .name("aifm-search".into())
@@ -326,6 +328,11 @@ struct Worker {
     /// A question was answered [`MODEL_CHANGING`]: the model's file may have been
     /// replaced, so no question is embedded until [`Worker::follow_model_file`].
     model_moved: bool,
+    /// The user's model file the index key was built from. A pinned model has
+    /// none. Compared before a file or a question is embedded: after an idle
+    /// stop, Unload all, a crash, or another engine restarting the server, the
+    /// answer is Ok and there is no [`MODEL_CHANGING`] to recompute the key.
+    keyed_file: Option<ModelFile>,
 }
 
 /// Whether `rel` is read by a child process (a PDF or docx), by its name.
@@ -433,6 +440,7 @@ impl Worker {
             }
         };
         let _ = ix.set_model(self.settings.model.as_ref());
+        self.remember_keyed_file();
         let _watcher = match self.watch() {
             Ok(w) => Some(w),
             Err(e) => {
@@ -566,6 +574,11 @@ impl Worker {
         let Some(model) = self.settings.model.clone() else {
             return false;
         };
+        // Before any embed, including during a backoff: a replaced file is not
+        // the one these vectors were made with, even when the server says Ok.
+        if self.refresh_model_key(ix, todo) {
+            return true;
+        }
         if todo.embed_after.is_some_and(|t| Instant::now() < t) || ix.vectors_full() {
             return false;
         }
@@ -653,7 +666,42 @@ impl Worker {
         todo.embed_total = todo.embed.len();
         todo.embed_after = None;
         self.set_status(|s| s.embed_error = None);
+        self.remember_keyed_file();
         self.publish(ix, Phase::Ready);
+    }
+
+    /// The file the key was just built from, so a later compare can see a swap.
+    fn remember_keyed_file(&mut self) {
+        self.keyed_file = self
+            .settings
+            .model
+            .as_ref()
+            .and_then(|m| m.file.as_deref())
+            .and_then(ModelFile::of);
+    }
+
+    /// When the user's model file is no longer the one the index key was built
+    /// from, uses the model again ([`Self::use_model`]): every file queued, the
+    /// question vector cleared. Path, size, modified time and file id are
+    /// compared first; the key, which also reads the file's ends, is recomputed
+    /// only when those differ. True when the key changed.
+    fn refresh_model_key(&mut self, ix: &mut FolderIndex, todo: &mut Todo) -> bool {
+        let Some(model) = self.settings.model.clone() else {
+            return false;
+        };
+        if model.file.is_none() {
+            return false;
+        }
+        let now = model.file.as_deref().and_then(ModelFile::of);
+        if self.keyed_file == now {
+            return false;
+        }
+        if ix.model_key() == Some(model.index_key().as_str()) {
+            self.keyed_file = now;
+            return false;
+        }
+        self.use_model(ix, todo);
+        true
     }
 
     /// After [`MODEL_CHANGING`]: when the user's model file was replaced, its key
@@ -673,6 +721,7 @@ impl Worker {
         match cmd {
             Cmd::Search { id, question } => {
                 self.commit(ix, todo);
+                self.refresh_model_key(ix, todo);
                 self.search(ix, id, &question);
                 if self.model_moved {
                     self.follow_model_file(ix, todo);
@@ -685,6 +734,7 @@ impl Worker {
                 by_model,
             } => {
                 self.commit(ix, todo);
+                self.refresh_model_key(ix, todo);
                 let answer = self.answer(ix, id, &question, intent, by_model, false);
                 self.send(answer);
                 if self.model_moved {
@@ -967,6 +1017,7 @@ mod tests {
             stop_reading: Arc::new(AtomicBool::new(false)),
             question_vector: None,
             model_moved: false,
+            keyed_file: None,
         };
         let mut ix = w.open().unwrap();
         ix.set_max_files(3);
@@ -1002,6 +1053,7 @@ mod tests {
             stop_reading: Arc::new(AtomicBool::new(false)),
             question_vector: None,
             model_moved: false,
+            keyed_file: None,
         };
         (w, rx)
     }
@@ -1551,6 +1603,150 @@ mod tests {
         let a = w.answer(&ix, 3, q, parse(q, today()), Filled::default(), false);
         assert_eq!(a.meaning, Meaning::Failed(MODEL_CHANGING.into()));
         assert_eq!(fake.embeds.load(Ordering::SeqCst), embeds);
+    }
+
+    /// A model file of the user's, four-number vectors, at `file`.
+    fn own_model(file: &Path) -> EmbedModel {
+        let mut m = model();
+        m.id = "own".into();
+        m.feature = None;
+        m.file = Some(file.to_path_buf());
+        m
+    }
+
+    /// The file replaced while this engine was not told — the server was stopped
+    /// (idle, unload) or had already been restarted — so the next answer is Ok.
+    /// New vectors are not stored under the old key (히나타, PR #36).
+    #[test]
+    fn a_replaced_model_file_is_rekeyed_without_being_told() {
+        let s = setup();
+        let file = s._tmp.path().join("own.gguf");
+        std::fs::write(&file, b"model one").unwrap();
+        let m = own_model(&file);
+        let (mut w, rx) = worker(&s.root, s.data.clone());
+        let fake = Fake::new("");
+        w.models = fake.clone();
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        w.handle(Cmd::SetModel(Some(m.clone())), &mut ix, &mut todo);
+        w.rescan(&mut ix, &mut todo);
+        drain(&mut w, &mut ix, &mut todo, &rx);
+        let old_key = ix.model_key().unwrap().to_string();
+        let old_name = super::super::vectors::file_name(&old_key);
+        assert_eq!(ix.vector_count(), 3);
+        assert_eq!(
+            vector_files(&s.data).as_slice(),
+            std::slice::from_ref(&old_name)
+        );
+
+        // No MODEL_CHANGING: the server is already running the new file.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&file, b"model two, other").unwrap();
+        w.question_vector = Some(("stale".into(), vec![0.0; 4]));
+        w.handle(
+            Cmd::Search {
+                id: 1,
+                question: "고양이".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        let new_key = m.index_key();
+        assert_ne!(new_key, old_key);
+        assert_eq!(ix.model_key(), Some(new_key.as_str()));
+        assert_eq!(ix.vector_count(), 0, "old vectors are not kept");
+        assert_ne!(
+            w.question_vector.as_ref().map(|q| q.0.as_str()),
+            Some("stale"),
+            "the old question vector is not used"
+        );
+        assert!(!vector_files(&s.data).iter().any(|n| n == &old_name));
+        drain(&mut w, &mut ix, &mut todo, &rx);
+        assert_eq!(ix.vector_count(), 3);
+        assert_eq!(
+            vector_files(&s.data),
+            [super::super::vectors::file_name(&new_key)]
+        );
+
+        // Same size and modified time, other bytes: still the new file's key.
+        let meta = std::fs::metadata(&file).unwrap();
+        let (len, time) = (meta.len(), meta.modified().unwrap());
+        std::thread::sleep(Duration::from_millis(20));
+        let mut bytes = vec![b'Q'; len as usize];
+        bytes[0] = b'R';
+        std::fs::write(&file, &bytes).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        let kept = ix.model_key().unwrap().to_string();
+        drain(&mut w, &mut ix, &mut todo, &rx);
+        let again = m.index_key();
+        assert_ne!(again, kept);
+        assert_eq!(ix.model_key(), Some(again.as_str()));
+        assert_eq!(ix.vector_count(), 3);
+        assert_eq!(
+            vector_files(&s.data),
+            [super::super::vectors::file_name(&again)]
+        );
+    }
+
+    /// Two folders, one model file. The engine that is not the one told about
+    /// the swap (the server already answers Ok) still stores nothing under the
+    /// old key (히나타, PR #36).
+    #[test]
+    fn a_second_engine_rekeys_a_file_the_other_saw_first() {
+        let a = setup();
+        let b = setup();
+        let file = a._tmp.path().join("shared.gguf");
+        std::fs::write(&file, b"model one").unwrap();
+        let m = own_model(&file);
+        let (mut w1, rx1) = worker(&a.root, a.data.clone());
+        let (mut w2, rx2) = worker(&b.root, b.data.clone());
+        let fake1 = Fake::new("");
+        let fake2 = Fake::new("");
+        w1.models = fake1.clone();
+        w2.models = fake2.clone();
+        let mut ix1 = w1.open().unwrap();
+        let mut ix2 = w2.open().unwrap();
+        let mut t1 = Todo::default();
+        let mut t2 = Todo::default();
+        w1.handle(Cmd::SetModel(Some(m.clone())), &mut ix1, &mut t1);
+        w2.handle(Cmd::SetModel(Some(m.clone())), &mut ix2, &mut t2);
+        w1.rescan(&mut ix1, &mut t1);
+        w2.rescan(&mut ix2, &mut t2);
+        drain(&mut w1, &mut ix1, &mut t1, &rx1);
+        drain(&mut w2, &mut ix2, &mut t2, &rx2);
+        let old = ix2.model_key().unwrap().to_string();
+        assert_eq!(ix1.model_key(), Some(old.as_str()));
+        assert_eq!((ix1.vector_count(), ix2.vector_count()), (3, 3));
+
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&file, b"model two, replaced").unwrap();
+        // The first engine is told. The second is answered by the new server.
+        *fake1.changing.lock().unwrap() = 1;
+        std::fs::write(a.root.join("extra.txt"), "첫 폴더의 새 파일").unwrap();
+        w1.rescan(&mut ix1, &mut t1);
+        drain(&mut w1, &mut ix1, &mut t1, &rx1);
+        if t1.embed_after.is_some() {
+            std::thread::sleep(MODEL_CHANGE_WAIT);
+            drain(&mut w1, &mut ix1, &mut t1, &rx1);
+        }
+        let new_key = m.index_key();
+        assert_ne!(new_key, old);
+        assert_eq!(ix1.model_key(), Some(new_key.as_str()));
+        assert_eq!(*fake2.changing.lock().unwrap(), 0);
+        std::fs::write(b.root.join("extra.txt"), "둘째 폴더의 새 파일").unwrap();
+        w2.rescan(&mut ix2, &mut t2);
+        drain(&mut w2, &mut ix2, &mut t2, &rx2);
+        assert_eq!(ix2.model_key(), Some(new_key.as_str()));
+        assert_eq!(ix2.vector_count(), 4);
+        assert_eq!(
+            vector_files(&b.data),
+            [super::super::vectors::file_name(&new_key)]
+        );
     }
 
     #[test]
