@@ -130,6 +130,9 @@ fn has_time_cue(question: &str) -> bool {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Filled {
     pub exclude: bool,
+    /// How many of the first left-out words the model gave; words the user adds
+    /// after them are the user's.
+    pub exclude_words: usize,
     /// File kind (extensions).
     pub kind: bool,
     pub date: bool,
@@ -158,12 +161,20 @@ pub fn open_fields(rules: &SearchIntent, question: &str) -> Filled {
         kind: rules.extensions.is_empty(),
         date: rules.modified.is_none() && has_time_cue(question),
         sort: rules.sort.is_none() && has_sort_cue(rules, question),
+        exclude_words: 0,
     }
 }
 
+/// Longest question (in characters) given to the model; a longer one is read by the
+/// rules only, so pasted text does not keep the reader busy.
+pub const MAX_QUESTION_CHARS: usize = 200;
+
 /// Whether the question has a cue the rules did not turn into a filter, so the model
-/// may add something.
+/// may add something, and is short enough to give to it.
 pub fn worth_asking(rules: &SearchIntent, question: &str) -> bool {
+    if question.chars().nth(MAX_QUESTION_CHARS).is_some() {
+        return false;
+    }
     let open = open_fields(rules, question);
     open.date || open.sort || open.exclude
 }
@@ -174,6 +185,11 @@ fn kinds() -> Vec<&'static str> {
         .chain(KIND_ALIASES.iter().map(|(names, _)| names[0]))
         .collect()
 }
+
+/// Most left-out words the model may give; more are dropped.
+const MAX_EXCLUDE: usize = 4;
+/// Longest word (in characters, spaces left out) the model may give.
+const MAX_WORD_CHARS: usize = 40;
 
 /// Every field is required, with 0, "none" or [] when unused: a small model then
 /// answers each field instead of stopping early.
@@ -189,7 +205,7 @@ pub fn schema() -> Value {
             "year": { "type": "integer" },
             "kind": { "type": "string", "enum": kinds() },
             "sort": { "type": "string", "enum": SORTS },
-            "exclude": words(4)
+            "exclude": words(MAX_EXCLUDE)
         },
         "required": ["date", "n", "month", "year", "kind", "sort", "exclude"],
         "additionalProperties": false
@@ -320,7 +336,7 @@ fn words_in_question(v: &Value, question: &str, today: Date) -> Result<Vec<Strin
     for w in v.as_array().ok_or("not a list")? {
         let w = w.as_str().ok_or("not a word")?;
         let s = squash(w);
-        if s.is_empty() || s.chars().count() > 40 || !q.contains(&s) {
+        if s.is_empty() || s.chars().count() > MAX_WORD_CHARS || !q.contains(&s) {
             return Err(format!("{w:?} is not in the question"));
         }
         // A date, kind or filler word is not something to look for.
@@ -347,7 +363,9 @@ pub fn merge(
     if let Some(k) = obj.keys().find(|k| !FIELDS.contains(&k.as_str())) {
         return Err(format!("unknown field {k}"));
     }
-    let exclude = words_in_question(&v["exclude"], question, today)?;
+    let mut exclude = words_in_question(&v["exclude"], question, today)?;
+    // The schema allows only so many; an answer not held to it is cut there.
+    exclude.truncate(MAX_EXCLUDE);
     let kind = v["kind"].as_str().ok_or("no kind")?;
     let exts: Vec<String> = match kind {
         "none" => Vec::new(),
@@ -385,6 +403,7 @@ pub fn merge(
     let mut by_model = Filled::default();
     if open.exclude && !exclude.is_empty() {
         out.keywords.retain(|k| !exclude.contains(k));
+        by_model.exclude_words = exclude.len();
         out.exclude = exclude;
         by_model.exclude = true;
     }
@@ -476,6 +495,33 @@ mod tests {
 
     fn read(q: &str, over: Value) -> Result<SearchIntent, String> {
         merge(&parse(q, today()), &answer(over), q, today()).map(|r| r.intent)
+    }
+
+    /// A question too long for the model is read by the rules only.
+    #[test]
+    fn a_long_question_is_not_given_to_the_model() {
+        let q = "저번 크리스마스 무렵에 받은 청구서";
+        assert!(worth_asking(&parse(q, today()), q));
+        let pad = |n: usize| format!("{q}{}", " 가".repeat(n));
+        let at = pad((MAX_QUESTION_CHARS - q.chars().count()) / 2);
+        assert!(at.chars().count() <= MAX_QUESTION_CHARS);
+        assert!(worth_asking(&parse(&at, today()), &at));
+        let over = pad(MAX_QUESTION_CHARS);
+        assert!(!worth_asking(&parse(&over, today()), &over));
+        assert_eq!(MAX_QUESTION_CHARS, 200);
+    }
+
+    /// At most four left-out words are taken, each at most 40 characters long.
+    #[test]
+    fn left_out_words_are_capped_in_number_and_length() {
+        let q = "사과 배 감 귤 밤 콩 아닌 것";
+        let six = json!({"exclude": ["사과", "배", "감", "귤", "밤", "콩"]});
+        assert_eq!(read(q, six).unwrap().exclude, ["사과", "배", "감", "귤"]);
+        let long = "가".repeat(41);
+        let q = format!("{long} 아닌 것");
+        let forty = json!({"exclude": ["가".repeat(40)]});
+        assert_eq!(read(&q, forty).unwrap().exclude.len(), 1);
+        assert!(read(&q, json!({"exclude": [long]})).is_err());
     }
 
     #[test]
@@ -702,6 +748,7 @@ mod tests {
             open_fields(&rules, q),
             Filled {
                 exclude: true,
+                exclude_words: 0,
                 kind: true,
                 date: true,
                 sort: true
@@ -718,6 +765,7 @@ mod tests {
             got.by_model,
             Filled {
                 exclude: true,
+                exclude_words: 1,
                 kind: false,
                 date: true,
                 sort: true

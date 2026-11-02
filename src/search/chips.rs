@@ -38,7 +38,7 @@ pub fn chips(intent: &SearchIntent, by: Filled) -> Vec<Chip> {
     add(Field::Kind, !intent.extensions.is_empty(), by.kind);
     add(Field::Sort, intent.sort.is_some(), by.sort);
     for i in 0..intent.exclude.len() {
-        add(Field::Exclude(i), true, by.exclude);
+        add(Field::Exclude(i), true, i < by.exclude_words);
     }
     out
 }
@@ -139,13 +139,14 @@ pub fn apply(intent: &mut SearchIntent, by: &mut Filled, edit: Edit, today: Date
         Edit::Remove(Field::Exclude(i)) => {
             if i < intent.exclude.len() {
                 let w = intent.exclude.remove(i);
-                if by.exclude && !intent.keywords.contains(&w) {
-                    intent.keywords.push(w);
+                if i < by.exclude_words {
+                    by.exclude_words -= 1;
+                    if !intent.keywords.contains(&w) {
+                        intent.keywords.push(w);
+                    }
                 }
             }
-            if intent.exclude.is_empty() {
-                by.exclude = false;
-            }
+            by.exclude = by.exclude_words > 0;
         }
         Edit::Date(p) => {
             intent.modified = p.range(today);
@@ -235,6 +236,7 @@ mod tests {
         let by = Filled {
             date: true,
             exclude: true,
+            exclude_words: 2,
             ..Filled::default()
         };
         let got = chips(&i, by);
@@ -262,6 +264,7 @@ mod tests {
             kind: true,
             sort: true,
             exclude: false,
+            exclude_words: 0,
         };
         for f in [Field::Date, Field::Size, Field::Kind, Field::Sort] {
             apply(&mut i, &mut by, Edit::Remove(f), today());
@@ -282,6 +285,7 @@ mod tests {
         i.exclude = vec!["초안".into()];
         let mut by = Filled {
             exclude: true,
+            exclude_words: 1,
             ..Filled::default()
         };
         apply(&mut i, &mut by, Edit::Remove(Field::Exclude(0)), today());
@@ -306,6 +310,7 @@ mod tests {
             kind: true,
             sort: true,
             exclude: true,
+            exclude_words: 1,
         };
         i.exclude = vec!["초안".into()];
         apply(&mut i, &mut by, Edit::Date(DatePreset::LastMonth), today());
@@ -324,6 +329,7 @@ mod tests {
             by,
             Filled {
                 exclude: true,
+                exclude_words: 1,
                 ..Filled::default()
             }
         );
@@ -336,6 +342,20 @@ mod tests {
         apply(&mut i, &mut by, Edit::Exclude(" ".into()), today());
         assert_eq!(i.exclude, ["초안", "견적"]);
         assert_eq!(i.keywords, ["보고서"]);
+        // The word left out by hand is the user's, after the model's.
+        let marks: Vec<_> = chips(&i, by)
+            .iter()
+            .filter(|c| matches!(c.field, Field::Exclude(_)))
+            .map(|c| c.by_model)
+            .collect();
+        assert_eq!(marks, [true, false]);
+        // Removing it does not look for it; removing the model's word does.
+        apply(&mut i, &mut by, Edit::Remove(Field::Exclude(1)), today());
+        assert_eq!(i.keywords, ["보고서"]);
+        assert!(by.exclude);
+        apply(&mut i, &mut by, Edit::Remove(Field::Exclude(0)), today());
+        assert_eq!(i.keywords, ["보고서", "초안"]);
+        assert!(!by.exclude);
         // An unknown kind changes nothing.
         apply(&mut i, &mut by, Edit::Kind(KIND_ALIASES.len()), today());
         assert_eq!(i.extensions, KIND_ALIASES[0].1.to_vec());
