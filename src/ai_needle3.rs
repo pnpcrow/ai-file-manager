@@ -2240,10 +2240,10 @@ fn classify_single_file(
             (folder.to_string(), 0.98, reason)
         }
         OrganizeStrategy::ByModifiedYearMonth => {
-            let folder = if entry.modified_str.len() >= 7 {
-                entry.modified_str[..7].to_string()
-            } else {
-                "Unknown_Date".to_string()
+            // `get`, not `[..7]`: a date written with other than ASCII must not panic.
+            let folder = match entry.modified_str.get(..7) {
+                Some(month) => month.to_string(),
+                None => "Unknown_Date".to_string(),
             };
             (
                 folder,
@@ -2294,6 +2294,21 @@ pub fn compute_needle3_smart_name(
         .to_string();
     let ext = entry.extension.to_lowercase();
 
+    let dated = matches!(
+        mode,
+        SmartRenameMode::DatePrefixedClean | SmartRenameMode::DateTaggedClean
+    );
+    // A name that already starts with a date (after copy markers) is left as it
+    // is: no second date is put in front and the one there is not changed.
+    if dated && starts_with_date(&without_noise(&raw_stem)) {
+        let reason = if is_ko {
+            "이름에 이미 날짜가 있어 건너뜀"
+        } else {
+            "Skipped: the name already has a date"
+        };
+        return (entry.name.clone(), 0.94, reason.to_string());
+    }
+
     let mut cleaned = raw_stem.clone();
     // Apply custom find/replace first if provided
     if !custom_find.is_empty() {
@@ -2306,34 +2321,18 @@ pub fn compute_needle3_smart_name(
         .get(..10)
         .filter(|d| is_iso_date(d))
         .map(str::to_string);
-    let dated = matches!(
-        mode,
-        SmartRenameMode::DatePrefixedClean | SmartRenameMode::DateTaggedClean
-    );
-    // A leading date that is the one these modes put there is taken off before the
-    // name is split, so applying them again does not add it a second time.
+
+    // Strip common noise prefixes & duplicate markers: "Copy of ", " - 복사본", "(1)", "[1080p]", etc.
+    cleaned = without_noise(&cleaned);
+    if let Ok(re_brackets) = Regex::new(r"\[[^\]]*\]") {
+        cleaned = re_brackets.replace_all(&cleaned, " ").to_string();
+    }
+    // A leading date that is the one these modes put there (a find and replace
+    // can write one) is taken off once the markers are gone, so it is not doubled.
     if let Some(date) = date_prefix.as_deref().filter(|_| dated) {
         if let Some(rest) = strip_date(&cleaned, date) {
             cleaned = rest.to_string();
         }
-    }
-
-    // Strip common noise prefixes & duplicate markers: "Copy of ", " - 복사본", "(1)", "[1080p]", etc.
-    for noise in [
-        "Copy of ",
-        "copy of ",
-        " - 복사본",
-        "_복사본",
-        "복사본_",
-        "새 ",
-    ] {
-        cleaned = cleaned.replace(noise, "");
-    }
-    if let Ok(re_dup) = Regex::new(r"\s*\(\d+\)\s*$") {
-        cleaned = re_dup.replace_all(&cleaned, "").to_string();
-    }
-    if let Ok(re_brackets) = Regex::new(r"\[[^\]]*\]") {
-        cleaned = re_brackets.replace_all(&cleaned, " ").to_string();
     }
 
     let words: Vec<String> = cleaned
@@ -2407,6 +2406,41 @@ pub fn compute_needle3_smart_name(
     };
 
     (final_name, 0.94, reason)
+}
+
+/// `stem` without copy and duplicate markers: "Copy of ", " - 복사본", "(1)".
+fn without_noise(stem: &str) -> String {
+    let mut cleaned = stem.to_string();
+    for noise in [
+        "Copy of ",
+        "copy of ",
+        " - 복사본",
+        "_복사본",
+        "복사본_",
+        "새 ",
+    ] {
+        cleaned = cleaned.replace(noise, "");
+    }
+    if let Ok(re_dup) = Regex::new(r"\s*\(\d+\)\s*$") {
+        cleaned = re_dup.replace_all(&cleaned, "").to_string();
+    }
+    cleaned
+}
+
+/// `name` starts with a whole date: `YYYY-MM-DD`, also written with `_` or `.`,
+/// then nothing or a separator.
+fn starts_with_date(name: &str) -> bool {
+    let Some(head) = name.get(..10) else {
+        return false;
+    };
+    let date = head.char_indices().all(|(i, c)| {
+        if i == 4 || i == 7 {
+            matches!(c, '-' | '_' | '.')
+        } else {
+            c.is_ascii_digit()
+        }
+    });
+    date && (name.len() == 10 || name[10..].starts_with(['_', '-', '.', ' ']))
 }
 
 /// `YYYY-MM-DD`, digits and hyphens only.
@@ -2900,28 +2934,92 @@ mod tests {
     }
 
     #[test]
-    fn the_date_written_with_other_separators_is_taken_off_too() {
-        for name in ["2026_10_28_notes.txt", "2026.10.28 notes.txt"] {
+    fn a_name_that_already_starts_with_a_date_is_skipped() {
+        for mode in DATED {
+            for name in [
+                "2026_10_28_notes.txt",
+                "2026.10.28 notes.txt",
+                "2025-01-05_notes.txt",
+                "2026-10-28.txt",
+                "Copy of 2025-01-05_notes.txt",
+                "2025-01-05 notes (1).txt",
+                "2025-01-05_notes - 복사본.txt",
+            ] {
+                let entry = file(name, "2026-10-28 09:00");
+                let (renamed, _, why) =
+                    compute_needle3_smart_name(&entry, 0, mode, "", "", "", true);
+                assert_eq!(renamed, name, "{mode:?}");
+                assert!(why.contains("날짜"), "{why}");
+            }
+        }
+    }
+
+    #[test]
+    fn copy_markers_go_before_the_date_is_put_in_front() {
+        for name in ["Copy of notes.txt", "notes (1).txt", "notes - 복사본.txt"] {
             let renamed = rename(name, "2026-10-28 09:00", DATED[0]);
             assert_eq!(renamed, "2026-10-28_notes.txt", "{name}");
+            assert_eq!(rename(&renamed, "2026-10-28 09:00", DATED[0]), renamed);
         }
     }
 
     #[test]
-    fn a_different_or_partial_leading_date_is_kept() {
-        let other = rename("2025-01-05_notes.txt", "2026-10-28 09:00", DATED[0]);
-        assert_eq!(other, "2026-10-28_2025_01_05_notes.txt");
-        let longer = rename("2026-10-281_notes.txt", "2026-10-28 09:00", DATED[0]);
-        assert_eq!(longer, "2026-10-28_2026_10_281_notes.txt");
+    fn what_only_looks_like_a_date_still_gets_one() {
+        for (name, renamed) in [
+            ("2026-10-281_notes.txt", "2026-10-28_2026_10_281_notes.txt"),
+            ("2_26-10-28_x.txt", "2026-10-28_2_26_10_28_x.txt"),
+            ("20261028_x.txt", "2026-10-28_20261028_x.txt"),
+        ] {
+            assert_eq!(rename(name, "2026-10-28 09:00", DATED[0]), renamed);
+        }
     }
 
     #[test]
-    fn a_name_that_is_only_the_date_is_not_emptied() {
-        for mode in DATED {
-            let first = rename("2026-10-28.txt", "2026-10-28 09:00", mode);
-            assert!(first.ends_with("2026_10_28.txt"), "{first}");
-            assert_eq!(rename(&first, "2026-10-28 09:00", mode), first);
+    fn a_modified_date_that_is_not_ascii_gives_no_date_and_no_panic() {
+        for modified in ["２０２６-10-28 09:00", "2026-１0-28", "202६-10-28"] {
+            assert_eq!(rename("notes.txt", modified, DATED[0]), "notes.txt");
+            let entry = file("notes.txt", modified);
+            let strategy = OrganizeStrategy::ByModifiedYearMonth;
+            let (folder, _, _) = classify_single_file(&entry, strategy, true);
+            assert!(!folder.is_empty(), "{modified}");
         }
+        let entry = file("notes.txt", "２０２６-10-28 09:00");
+        let by_month = OrganizeStrategy::ByModifiedYearMonth;
+        assert_eq!(
+            classify_single_file(&entry, by_month, true).0,
+            "Unknown_Date"
+        );
+    }
+
+    #[test]
+    fn renaming_with_a_date_keeps_the_file_times() {
+        use std::time::{Duration, SystemTime};
+        let (dir, _) = folder(&["Quarterly report.pdf"]);
+        let path = dir.path().join("Quarterly report.pdf");
+        let then = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(then)
+            .unwrap();
+        let before = fs::metadata(&path).unwrap();
+        let entries = vec![FileEntry::from_path(path.clone()).unwrap()];
+        let mut n3 = Needle3Engine {
+            rename_mode: SmartRenameMode::DatePrefixedClean,
+            ..Default::default()
+        };
+        n3.generate_rename_plan(&entries, true);
+        let to = n3.rename_proposals[0].proposed_path.clone();
+        assert_ne!(to, path);
+        assert_eq!(n3.execute_rename_plan(true), 1);
+        let after = fs::metadata(&to).unwrap();
+        assert_eq!(after.modified().unwrap(), then);
+        // Not every file system keeps a birth time; where it does, it stays.
+        if let (Ok(born), Ok(still)) = (before.created(), after.created()) {
+            assert_eq!(still, born);
+        }
+        assert!(!path.exists());
     }
 
     #[test]
@@ -2944,8 +3042,9 @@ mod tests {
             "2026-10-28",
         );
         assert_eq!(renamed, "2026-10-28_notes.txt");
+        // A name that already has a date is skipped, find and replace too.
         let kept = rename_with("2026-10-28_x.txt", "2026-10-28 09:00", DATED[0], "x", "y");
-        assert_eq!(kept, "2026-10-28_y.txt");
+        assert_eq!(kept, "2026-10-28_x.txt");
     }
 
     #[test]
