@@ -3017,8 +3017,6 @@ mod tests {
         );
     }
 
-    /// Only a date left once the tags are gone: the date, not a doubled one
-    /// (히나타, PR #35).
     /// A tag taken out between two words leaves them apart (히나타, PR #36).
     #[test]
     fn a_tag_between_words_keeps_them_apart() {
@@ -3035,6 +3033,8 @@ mod tests {
         );
     }
 
+    /// Only a date left once the tags are gone: the date, not a doubled one
+    /// (히나타, PR #35).
     #[test]
     fn a_date_alone_behind_a_tag_is_the_whole_name() {
         for mode in DATED {
