@@ -104,6 +104,7 @@ fn world(features: &[Feature]) -> World {
                 ("mmproj-LFM3-VL-2B-F16.gguf", b"vl-proj"),
             ],
             Feature::Script => vec![("LFM3-1.7B-QAD-Q4_0.gguf", b"lfm3")],
+            Feature::EmbedGemma2 => vec![("embeddinggemma-2-Q8_0.gguf", b"egemma")],
             Feature::EmbedQwen3 => vec![("Qwen3-Embedding-0.6B-Q8_0.gguf", b"qwen")],
             Feature::EmbedLfm => vec![
                 ("LFM2.5-Embedding-350M-Q8_0.gguf", b"lfm-embed"),
@@ -367,6 +368,23 @@ fn the_meaning_search_model_is_the_one_picked_with_its_settings() {
         plan_launch_with(&only_lfm.layout, &no_rt, Role::Embed, Some(&choice)),
         Err(NotReady::NotInstalled)
     );
+}
+
+#[test]
+fn embeddinggemma_is_the_first_meaning_search_model() {
+    let w = world(&[Feature::EmbedLfm, Feature::EmbedQwen3, Feature::EmbedGemma2]);
+    let state = InstalledState::load(&w.layout).unwrap();
+    let l = plan_launch(&w.layout, &state, Role::Embed).unwrap();
+    assert_eq!(l.feature, Some(Feature::EmbedGemma2));
+    assert_eq!(l.model, w.layout.blob(&sha(b"egemma")));
+    // Its built-in entry starts it with mean pooling.
+    let gemma = ai_file_manager::search::models::builtin_models().remove(0);
+    let l = plan_launch_with(&w.layout, &state, Role::Embed, gemma.choice().as_ref()).unwrap();
+    assert_eq!(l.feature, Some(Feature::EmbedGemma2));
+    assert!(l
+        .args(1, 5)
+        .join(" ")
+        .contains("--embeddings -c 2048 -b 2048 -ub 2048 --pooling mean --host"));
 }
 
 #[test]

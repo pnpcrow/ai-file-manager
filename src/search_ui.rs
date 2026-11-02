@@ -15,7 +15,7 @@ use crate::llm::store::Layout;
 use crate::search::chips::{self, DatePreset, Edit, Field, SIZE_PRESETS};
 use crate::search::engine::{self, Answer, Engine, Meaning, Models, Phase, Settings, Status};
 use crate::search::kodic;
-use crate::search::models::{EmbedModel, QWEN3_ID};
+use crate::search::models::{EmbedModel, EGEMMA2_ID};
 use crate::search::query::{SortKey, KIND_ALIASES};
 use crate::ui_kit::{self, Tone};
 
@@ -704,7 +704,7 @@ impl SearchSettings {
                 changed |= ui
                     .radio_value(&mut cfg.search.embed_model, m.id.clone(), m.label.as_str())
                     .changed();
-                if m.id == QWEN3_ID {
+                if m.id == EGEMMA2_ID {
                     ui_kit::chip(ui, i18n.cs_recommended(), Tone::Accent);
                 }
                 match m.pinned_feature() {
@@ -1016,7 +1016,7 @@ mod tests {
         cfg.ai.set_route(AiFeature::Embed, FeatureRoute::Local);
         assert_eq!(Want::of(&cfg, &mut hub).model.unwrap().id, "own-m");
         // A pinned model that is not installed: nothing.
-        cfg.search.embed_model = QWEN3_ID.into();
+        cfg.search.embed_model = EGEMMA2_ID.into();
         assert_eq!(Want::of(&cfg, &mut hub).model, None);
         // The question reader too needs its model.
         cfg.search.set_reader(Some(Feature::QueryGemma4));

@@ -73,6 +73,8 @@ its installer.
 
 - Korean dictionary: mecab-ko-dic as packed by lindera (`lindera-ko-dic-6.2.0`),
   Apache-2.0, from https://github.com/lindera/lindera/releases.
+- EmbeddingGemma 2 (GGUF `embeddinggemma-2-Q8_0.gguf`, converted by ggml-org from
+  Google's model): Apache-2.0. The recommended meaning-search model.
 - Qwen3-Embedding-0.6B (GGUF): Apache-2.0, by the Qwen team.
 - Qwen3-4B-Instruct-2507 (GGUF `Qwen3-4B-Instruct-2507-Q4_K_M.gguf`, quantized by
   Unsloth from the Qwen team's model): Apache-2.0. Reads search questions.

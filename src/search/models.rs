@@ -13,6 +13,7 @@ use crate::llm::manifest::Feature;
 
 use super::vectors::MAX_DIM;
 
+pub const EGEMMA2_ID: &str = "embeddinggemma-2";
 pub const QWEN3_ID: &str = "qwen3-embedding-0.6b";
 pub const LFM_ID: &str = "lfm2.5-embedding-350m";
 pub const DEFAULT_CONTEXT: u32 = 2048;
@@ -33,7 +34,8 @@ pub struct EmbedModel {
     pub feature: Option<String>,
     /// ...or a GGUF file of the user's.
     pub file: Option<PathBuf>,
-    /// Put before a search question (Qwen3: an instruction, LFM: `query: `).
+    /// Put before a search question (EmbeddingGemma: a task line, Qwen3: an
+    /// instruction, LFM: `query: `).
     pub query_prefix: String,
     /// Put before each piece of a document.
     pub document_prefix: String,
@@ -61,9 +63,21 @@ impl Default for EmbedModel {
     }
 }
 
-/// The models offered out of the box. Qwen3 is the recommended one.
+/// The models offered out of the box. EmbeddingGemma 2 is the recommended one: it
+/// found the most in the benchmark and is the smallest but one. Its prompts are
+/// required (without them it found a fifth less).
 pub fn builtin_models() -> Vec<EmbedModel> {
     vec![
+        EmbedModel {
+            id: EGEMMA2_ID.into(),
+            label: "EmbeddingGemma 2 (270M)".into(),
+            feature: Some(Feature::EmbedGemma2.id().into()),
+            query_prefix: "task: search result | query: ".into(),
+            document_prefix: "title: none | text: ".into(),
+            dim: 768,
+            pooling: Some("mean".into()),
+            ..EmbedModel::default()
+        },
         EmbedModel {
             id: QWEN3_ID.into(),
             label: "Qwen3-Embedding 0.6B".into(),
@@ -313,21 +327,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn built_in_models_are_usable_and_qwen_comes_first() {
+    fn built_in_models_are_usable_and_embeddinggemma_comes_first() {
         let c = SearchConfig::default();
-        assert_eq!(c.embed_models[0].id, QWEN3_ID);
+        let ids: Vec<&str> = c.embed_models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, [EGEMMA2_ID, QWEN3_ID, LFM_ID]);
         assert!(c.embed_models.iter().all(|m| m.problem().is_none()));
         assert!(
             c.selected().is_none(),
             "nothing is picked until the user picks"
         );
-        assert!(!c.embed_models[0].is_lfm_licensed());
-        assert!(c.embed_models[1].is_lfm_licensed());
-        assert_eq!(c.embed_models[1].query_text("계약"), "query: 계약");
-        assert_eq!(c.embed_models[1].document_text("본문"), "document: 본문");
-        assert!(c.embed_models[0].query_text("q").ends_with("\nQuery:q"));
+        let [gemma, qwen, lfm] = &c.embed_models[..] else {
+            unreachable!()
+        };
+        assert!(!gemma.is_lfm_licensed() && !qwen.is_lfm_licensed());
+        assert!(lfm.is_lfm_licensed());
+        // EmbeddingGemma's prompts, without which it finds much less.
         assert_eq!(
-            c.embed_models[0].choice(),
+            gemma.query_text("계약서"),
+            "task: search result | query: 계약서"
+        );
+        assert_eq!(gemma.document_text("본문"), "title: none | text: 본문");
+        assert_eq!(gemma.dim, 768);
+        assert_eq!(
+            gemma.choice(),
+            Some(EmbedChoice {
+                source: EmbedSource::Feature(Feature::EmbedGemma2),
+                context: 2048,
+                pooling: Some("mean".into())
+            })
+        );
+        assert_eq!(lfm.query_text("계약"), "query: 계약");
+        assert_eq!(lfm.document_text("본문"), "document: 본문");
+        assert!(qwen.query_text("q").ends_with("\nQuery:q"));
+        assert_eq!(qwen.document_text("본문"), "본문");
+        assert_eq!(
+            qwen.choice(),
             Some(EmbedChoice {
                 source: EmbedSource::Feature(Feature::EmbedQwen3),
                 context: 2048,
@@ -377,11 +411,11 @@ mod tests {
         .unwrap();
         c.ensure_builtins();
         let ids: Vec<&str> = c.embed_models.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, [QWEN3_ID, LFM_ID, "my-model"]);
+        assert_eq!(ids, [EGEMMA2_ID, QWEN3_ID, LFM_ID, "my-model"]);
         assert_eq!(c.selected().map(|m| m.id.as_str()), Some("my-model"));
         assert!(!c.read_questions_with_model);
         c.ensure_builtins();
-        assert_eq!(c.embed_models.len(), 3);
+        assert_eq!(c.embed_models.len(), 4);
     }
 
     #[test]
@@ -464,7 +498,7 @@ mod tests {
     fn the_index_key_changes_with_what_the_vectors_depend_on() {
         let base = builtin_models().remove(0);
         let key = base.index_key();
-        assert!(key.starts_with("qwen3-embedding-0.6b@"));
+        assert!(key.starts_with("embeddinggemma-2@"));
         // The question prefix does not change stored vectors.
         let q = EmbedModel {
             query_prefix: "other".into(),

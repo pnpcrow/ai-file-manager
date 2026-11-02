@@ -719,6 +719,8 @@ mod tests {
         read_ms: AtomicU64,
         /// How long embedding takes.
         embed_ms: AtomicU64,
+        /// Every text embedded, and whether it was a question.
+        texts: Mutex<Vec<(String, bool)>>,
     }
 
     impl Fake {
@@ -730,13 +732,17 @@ mod tests {
                 reading: reading.into(),
                 read_ms: AtomicU64::new(0),
                 embed_ms: AtomicU64::new(0),
+                texts: Mutex::new(Vec::new()),
             })
         }
     }
 
     impl Models for Fake {
-        fn embed(&self, texts: &[String], _q: bool) -> Result<Vec<Vec<f32>>, String> {
+        fn embed(&self, texts: &[String], q: bool) -> Result<Vec<Vec<f32>>, String> {
             self.embeds.fetch_add(1, Ordering::SeqCst);
+            let mut seen = self.texts.lock().unwrap();
+            seen.extend(texts.iter().map(|t| (t.clone(), q)));
+            drop(seen);
             std::thread::sleep(Duration::from_millis(self.embed_ms.load(Ordering::SeqCst)));
             if self.fail.load(Ordering::SeqCst) {
                 return Err("model down".into());
@@ -1053,6 +1059,34 @@ mod tests {
         assert_eq!(fake.embeds.load(Ordering::SeqCst), calls);
         let st = e.status();
         assert_eq!((st.phase, st.vectors), (Phase::Ready, 3));
+    }
+
+    /// The model's prompts (EmbeddingGemma 2's here) go before the question and
+    /// before each piece of a file.
+    #[test]
+    fn the_models_prompts_are_put_before_questions_and_pieces() {
+        let s = setup();
+        let fake = Fake::new("{}");
+        let e = start(&s, Some(model()), fake.clone(), false);
+        wait(&e, "vectors", |s| s.phase == Phase::Ready && s.vectors == 3);
+        ask(&e, 1, "반려묘");
+        let texts = fake.texts.lock().unwrap().clone();
+        let questions: Vec<&str> = texts
+            .iter()
+            .filter(|(_, q)| *q)
+            .map(|(t, _)| t.as_str())
+            .collect();
+        assert_eq!(questions, ["task: search result | query: 반려묘"]);
+        let pieces: Vec<&str> = texts
+            .iter()
+            .filter(|(_, q)| !*q)
+            .map(|(t, _)| t.as_str())
+            .collect();
+        assert_eq!(pieces.len(), 3, "{pieces:?}");
+        assert!(
+            pieces.iter().all(|t| t.starts_with("title: none | text: ")),
+            "{pieces:?}"
+        );
     }
 
     #[test]

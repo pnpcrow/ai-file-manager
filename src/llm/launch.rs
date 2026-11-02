@@ -64,7 +64,7 @@ impl Role {
             Role::Classify => &[Feature::ClassifyImages, Feature::Classify],
             Role::Vision => &[Feature::Vision],
             Role::Script => &[Feature::Script],
-            Role::Embed => &[Feature::EmbedQwen3, Feature::EmbedLfm],
+            Role::Embed => &[Feature::EmbedGemma2, Feature::EmbedQwen3, Feature::EmbedLfm],
             Role::Extract => &[Feature::QueryQwen3, Feature::QueryGemma4],
         }
     }

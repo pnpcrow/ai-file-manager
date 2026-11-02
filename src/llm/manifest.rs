@@ -18,6 +18,8 @@ pub enum Feature {
     Vision,
     /// Script generation with LFM3.
     Script,
+    /// Meaning search with EmbeddingGemma 2 (270M, Apache-2.0), the recommended one.
+    EmbedGemma2,
     /// Meaning search with Qwen3-Embedding-0.6B (Apache-2.0).
     EmbedQwen3,
     /// Meaning search with LFM2.5-Embedding-350M.
@@ -29,11 +31,12 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Feature; 8] = [
+    pub const ALL: [Feature; 9] = [
         Feature::Classify,
         Feature::ClassifyImages,
         Feature::Vision,
         Feature::Script,
+        Feature::EmbedGemma2,
         Feature::EmbedQwen3,
         Feature::EmbedLfm,
         Feature::QueryQwen3,
@@ -47,6 +50,7 @@ impl Feature {
             Feature::ClassifyImages => "classify-images",
             Feature::Vision => "vision",
             Feature::Script => "script",
+            Feature::EmbedGemma2 => "embed-gemma2",
             Feature::EmbedQwen3 => "embed-qwen3",
             Feature::EmbedLfm => "embed-lfm",
             Feature::QueryQwen3 => "query-qwen3-4b",
@@ -68,6 +72,8 @@ impl Feature {
             (Feature::Vision, false) => "Image understanding",
             (Feature::Script, true) => "스크립트 생성",
             (Feature::Script, false) => "Script generation",
+            (Feature::EmbedGemma2, true) => "의미 검색 (EmbeddingGemma 2 270M)",
+            (Feature::EmbedGemma2, false) => "Meaning search (EmbeddingGemma 2 270M)",
             (Feature::EmbedQwen3, true) => "의미 검색 (Qwen3-Embedding 0.6B)",
             (Feature::EmbedQwen3, false) => "Meaning search (Qwen3-Embedding 0.6B)",
             (Feature::EmbedLfm, true) => "의미 검색 (LFM2.5-Embedding 350M)",
@@ -84,7 +90,7 @@ impl Feature {
     pub fn is_lfm_licensed(self) -> bool {
         !matches!(
             self,
-            Feature::EmbedQwen3 | Feature::QueryQwen3 | Feature::QueryGemma4
+            Feature::EmbedGemma2 | Feature::EmbedQwen3 | Feature::QueryQwen3 | Feature::QueryGemma4
         )
     }
 }
@@ -266,6 +272,10 @@ const VL_REPO: &str = "LiquidAI/LFM3-VL-2B-GGUF";
 const VL_REV: &str = "7c3b4a43c9023e80bf234fec5e826a3365c8dda8";
 const D1_REPO: &str = "LiquidAI/d1-2B-GGUF";
 const D1_REV: &str = "63be75e6586882defeb706ed4bda812d90256a6d";
+/// ggml-org's GGUF of Google's EmbeddingGemma 2, read from the Hugging Face API on
+/// 2026-11-02.
+const EGEMMA2_REPO: &str = "ggml-org/embeddinggemma-2-GGUF";
+const EGEMMA2_REV: &str = "6ea3e3a309d12a4779cfda98b8c19800d2d5da71";
 const QWEN_EMBED_REPO: &str = "Qwen/Qwen3-Embedding-0.6B-GGUF";
 const QWEN_EMBED_REV: &str = "370f27d7550e0def9b39c1f16d3fbaa13aa67728";
 const LFM_EMBED_REPO: &str = "LiquidAI/LFM2.5-Embedding-350M-GGUF";
@@ -373,6 +383,16 @@ fn pinned_features() -> Vec<FeatureSpec> {
         "4d28ca14dedc0b3d0fcc2b3339f0e79931faa33874f3d24f522183a8fc70068c",
         "25e731c697c4fe4c52ee654cedf7106a827748d2",
     );
+    // Picked in the embedding benchmark (top-1 1.000 and 0.963 with its prefixes, the
+    // smallest and fastest after LFM2.5). No LICENSE file; the model card says
+    // Apache-2.0.
+    let gemma_embed = hf_model(
+        EGEMMA2_REPO,
+        EGEMMA2_REV,
+        "embeddinggemma-2-Q8_0.gguf",
+        309_855_456,
+        "2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135",
+    );
     // The Qwen repository has no LICENSE file; its model card says Apache-2.0.
     let qwen_embed = hf_model(
         QWEN_EMBED_REPO,
@@ -428,6 +448,10 @@ fn pinned_features() -> Vec<FeatureSpec> {
         FeatureSpec {
             feature: Feature::Script,
             files: vec![lfm3_model, lfm3_license],
+        },
+        FeatureSpec {
+            feature: Feature::EmbedGemma2,
+            files: vec![gemma_embed],
         },
         FeatureSpec {
             feature: Feature::EmbedQwen3,
