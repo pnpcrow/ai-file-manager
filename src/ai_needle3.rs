@@ -3019,6 +3019,22 @@ mod tests {
 
     /// Only a date left once the tags are gone: the date, not a doubled one
     /// (히나타, PR #35).
+    /// A tag taken out between two words leaves them apart (히나타, PR #36).
+    #[test]
+    fn a_tag_between_words_keeps_them_apart() {
+        let at = "2026-10-28 09:00";
+        let name = "clip[1080p]final.mp4";
+        assert_eq!(
+            rename(name, at, SmartRenameMode::AutoClean),
+            "clip_final.mp4"
+        );
+        assert_eq!(rename(name, at, DATED[0]), "2026-10-28_clip_final.mp4");
+        assert_eq!(
+            rename("a[x]b.mp4", at, SmartRenameMode::AutoClean),
+            "a_b.mp4"
+        );
+    }
+
     #[test]
     fn a_date_alone_behind_a_tag_is_the_whole_name() {
         for mode in DATED {
