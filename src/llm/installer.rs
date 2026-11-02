@@ -561,8 +561,8 @@ pub fn clear_partial_downloads(layout: &Layout) -> Result<u64, String> {
     Ok(freed)
 }
 
-/// Called once per app start: counts the launch and drops previous versions kept
-/// long enough (their files are deleted if nothing uses them). Creates nothing when
+/// Called once per app start: counts the launch and drops retired features and
+/// previous versions kept long enough (their files are deleted if nothing uses them). Creates nothing when
 /// nothing is installed. When another window holds the [`InstallLock`] this returns
 /// `Err(lock::BUSY)` without counting, and the caller tries again later, so every
 /// launch is counted once.
@@ -577,6 +577,7 @@ pub fn on_app_start(layout: &Layout) -> Result<(), String> {
         .values()
         .filter(|r| r.previous.is_some())
         .count();
+    let had = state.features.len();
     state.start_launch();
     state.save(layout)?;
     let has_previous = state
@@ -584,7 +585,7 @@ pub fn on_app_start(layout: &Layout) -> Result<(), String> {
         .values()
         .filter(|r| r.previous.is_some())
         .count();
-    if has_previous < had_previous {
+    if has_previous < had_previous || state.features.len() < had {
         collect_garbage(layout, &lock, &state, &BTreeSet::new())?;
     }
     Ok(())

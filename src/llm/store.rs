@@ -157,6 +157,11 @@ pub struct RuntimeRecord {
 
 pub const STATE_VERSION: u32 = 1;
 
+/// Ids of features the app no longer has, dropped at start so their files are
+/// deleted: `query-extract` was LFM2-350M-Extract, replaced by Qwen3 and Gemma 4
+/// question readers (PR #33).
+pub const RETIRED_FEATURES: &[&str] = &["query-extract"];
+
 /// Contents of `state/installed.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstalledState {
@@ -287,10 +292,13 @@ impl InstalledState {
         }
     }
 
-    /// Called once per app start: counts the launch and drops previous versions that
-    /// were already kept through one more start.
+    /// Called once per app start: counts the launch, drops retired features (see
+    /// [`RETIRED_FEATURES`]) and previous versions that were already kept through one
+    /// more start.
     pub fn start_launch(&mut self) {
         self.launches += 1;
+        self.features
+            .retain(|id, _| !RETIRED_FEATURES.contains(&id.as_str()));
         let now = self.launches;
         for rec in self.features.values_mut() {
             if rec.previous.is_some() && now >= rec.previous_since_launch + 2 {
