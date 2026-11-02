@@ -1226,6 +1226,32 @@ mod tests {
         assert_eq!(names(&ix.search(&no_pdf, None, 10).unwrap()), ["b.txt"]);
     }
 
+    /// A kind named, then left out later: the later phrase wins, so the search
+    /// finds the other files, not nothing (히나타, PR #35).
+    #[test]
+    fn a_kind_named_then_left_out_finds_the_other_files() {
+        // Found by name, so the PDF (not a real one here) counts too.
+        let t = setup(&[
+            ("분기 보고서.pdf", "x"),
+            ("분기 보고서.txt", "x"),
+            ("분기 보고서.md", "x"),
+            ("분기 보고서.csv", "x"),
+            ("회의록.csv", "x"),
+        ]);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        let found = |q: &str| names(&ix.search(&parse(q, today()), None, 10).unwrap());
+        let mut got = found("pdf 보고서 pdf 말고");
+        got.sort();
+        assert_eq!(
+            got,
+            ["분기 보고서.csv", "분기 보고서.md", "분기 보고서.txt"]
+        );
+        let mut got = found(".md 보고서 메모 말고");
+        got.sort();
+        assert_eq!(got, ["분기 보고서.csv", "분기 보고서.pdf"]);
+    }
+
     #[test]
     fn filters_alone_list_matching_files_newest_first() {
         let t = setup(&[("a.pdf", "x"), ("b.txt", "y"), ("c.txt", "zz")]);

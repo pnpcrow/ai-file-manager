@@ -401,9 +401,8 @@ pub fn parse(query: &str, today: Date) -> SearchIntent {
 
     let words: Vec<&str> = rest.split_whitespace().collect();
     let mut semantic: Vec<&str> = Vec::new();
-    // The last kind word ("메모") or extension: its place, the extensions it names
-    // and the ones it added.
-    let mut kind_word: Option<(usize, Vec<String>, Vec<String>)> = None;
+    // The last kind word ("메모") or extension: its place and the extensions it names.
+    let mut kind_word: Option<(usize, Vec<String>)> = None;
     let mut i = 0;
     while i < words.len() {
         let raw = words[i];
@@ -424,9 +423,9 @@ pub fn parse(query: &str, today: Date) -> SearchIntent {
         if EXCLUDE_AFTER.contains(&w) {
             // "보고서 pdf 말고": the kind right before is left out, not looked for;
             // its extensions are, not files with the word in them. The chips can
-            // change it.
-            if let Some((_, exts, added)) = kind_word.take().filter(|(at, ..)| *at + 1 == i) {
-                intent.extensions.retain(|e| !added.contains(e));
+            // change it. The later phrase wins: "pdf 보고서 pdf 말고" looks for no PDFs.
+            if let Some((_, exts)) = kind_word.take().filter(|(at, _)| *at + 1 == i) {
+                intent.extensions.retain(|e| !exts.contains(e));
                 for e in &exts {
                     push_unique(&mut intent.exclude_extensions, e);
                 }
@@ -660,15 +659,15 @@ pub fn parse(query: &str, today: Date) -> SearchIntent {
             !e.is_empty() && e.len() <= 8 && e.bytes().all(|b| b.is_ascii_alphanumeric())
         }) {
             let exts = vec![e.to_string()];
-            let added = look_for(&mut intent, &exts);
-            kind_word = Some((i, exts, added));
+            look_for(&mut intent, &exts);
+            kind_word = Some((i, exts));
             i += 1;
             continue;
         }
         if let Some((_, exts)) = kind_of(&lower) {
             let exts: Vec<String> = exts.iter().map(|e| e.to_string()).collect();
-            let added = look_for(&mut intent, &exts);
-            kind_word = Some((i, exts, added));
+            look_for(&mut intent, &exts);
+            kind_word = Some((i, exts));
             i += 1;
             continue;
         }
@@ -709,19 +708,12 @@ fn kind_of(word: &str) -> Option<&'static (&'static [&'static str], &'static [&'
     })
 }
 
-/// Looks for `exts` too, and no longer leaves them out: a later word wins. The ones
-/// not looked for before.
-fn look_for(intent: &mut SearchIntent, exts: &[String]) -> Vec<String> {
+/// Looks for `exts` too, and no longer leaves them out: a later word wins.
+fn look_for(intent: &mut SearchIntent, exts: &[String]) {
     intent.exclude_extensions.retain(|e| !exts.contains(e));
-    let added: Vec<String> = exts
-        .iter()
-        .filter(|e| !intent.extensions.contains(e))
-        .cloned()
-        .collect();
     for e in exts {
         push_unique(&mut intent.extensions, e);
     }
-    added
 }
 
 fn push_unique(v: &mut Vec<String>, s: &str) {
@@ -1050,8 +1042,13 @@ mod tests {
         let i = p("엑셀 보고서 메모 빼고");
         assert_eq!(i.exclude_extensions, ["txt", "md"]);
         assert_eq!(i.extensions, p("엑셀").extensions);
-        // An extension named on its own stays.
-        assert_eq!(p(".md 보고서 메모 말고").extensions, ["md"]);
+        // The later phrase wins: ".md" was named, then left out with the rest of 메모.
+        let i = p(".md 보고서 메모 말고");
+        assert!(i.extensions.is_empty(), "{:?}", i.extensions);
+        assert_eq!(i.exclude_extensions, ["txt", "md"]);
+        let i = p("pdf 보고서 pdf 말고");
+        assert!(i.extensions.is_empty(), "{:?}", i.extensions);
+        assert_eq!(i.exclude_extensions, ["pdf"]);
         // Not right before it: the keyword before is left out, as before.
         let i = p("메모 보고서 말고");
         assert_eq!(i.exclude, ["보고서"]);
