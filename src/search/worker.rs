@@ -2,10 +2,13 @@
 //! with [`WORKER_ARG`]. Whatever a file does to the reader (crash, run out of memory or
 //! stack, hang) ends only the child; the file is then found by name only.
 //!
-//! The child gets the file's kind and bytes on stdin and writes its answer on stdout
-//! after [`ANSWER_MARK`]. It may use at most [`CHILD_MEMORY`] of address space (unix:
-//! `RLIMIT_AS`, which macOS does not enforce; Windows: a job object's process memory
-//! limit), and is killed after the timeout it is given.
+//! The child gets the file's kind, its timeout and its bytes on stdin and writes its
+//! answer on stdout after [`ANSWER_MARK`]. It may use at most [`CHILD_MEMORY`] of
+//! address space (unix: `RLIMIT_AS`, which macOS does not enforce; Windows: a job
+//! object's process memory limit), and is killed after the timeout it is given. It
+//! also ends itself after three times that, and on Linux when the thread that
+//! started it ends, in case nobody is left to kill it. It gets only the environment
+//! that loading the program may need ([`KEPT_ENV`]).
 
 use super::extract::{ExtractError, Kind, MAX_CHARS, MAX_DOC_BYTES};
 use std::io::{Read, Write};
@@ -21,6 +24,18 @@ const ANSWER_MARK: &[u8] = b"\0AIFM-EXTRACT-ANSWER-1\0";
 pub const CHILD_MEMORY: u64 = 2 << 30;
 /// Longest answer read from the child: [`MAX_CHARS`] characters as JSON.
 const MAX_ANSWER_BYTES: u64 = (MAX_CHARS as u64) * 4 * 6 + 1024;
+/// Variables the child keeps (where they are set): those that finding the
+/// program's libraries may need. Nothing else of the app's environment reaches the
+/// code that reads untrusted files.
+const KEPT_ENV: [&str; 5] = [
+    "PATH",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "SystemRoot",
+    "windir",
+];
+/// How many times its timeout a child lives at most, killed or not.
+const SELF_EXIT_TIMES: u32 = 3;
 
 /// In `main`, before anything else: when started as a reader, reads one document and
 /// exits.
@@ -48,17 +63,30 @@ fn kind_of_byte(b: u8) -> Option<Kind> {
     }
 }
 
-/// The child: reads the kind and the bytes, writes the answer.
+/// What comes before the file's bytes: its kind and the timeout in milliseconds.
+fn header(kind: Kind, timeout: Duration) -> [u8; 5] {
+    let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+    let mut h = [kind_byte(kind), 0, 0, 0, 0];
+    h[1..].copy_from_slice(&ms.to_le_bytes());
+    h
+}
+
+/// The child: reads the kind, the timeout and the bytes, writes the answer.
 fn serve() {
+    let mut head = [0u8; 5];
+    if std::io::stdin().lock().read_exact(&mut head).is_err() {
+        return;
+    }
+    let ms = u32::from_le_bytes([head[1], head[2], head[3], head[4]]);
     // Ends itself if the app is gone and nobody kills it.
-    std::thread::spawn(|| {
-        std::thread::sleep(super::extract::PDF_TIMEOUT * 3);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(ms.into()) * SELF_EXIT_TIMES);
         std::process::exit(2);
     });
-    let mut input = Vec::new();
+    let mut input = vec![head[0]];
     let read = std::io::stdin()
         .lock()
-        .take(MAX_DOC_BYTES + 2)
+        .take(MAX_DOC_BYTES + 1)
         .read_to_end(&mut input);
     #[cfg(test)]
     tests::act_up(&input);
@@ -105,6 +133,12 @@ fn program() -> std::io::Result<std::path::PathBuf> {
 /// The command that starts a child reader.
 fn child_command() -> std::io::Result<Command> {
     let mut cmd = Command::new(program()?);
+    cmd.env_clear();
+    for name in KEPT_ENV {
+        if let Some(v) = std::env::var_os(name) {
+            cmd.env(name, v);
+        }
+    }
     #[cfg(not(test))]
     cmd.arg(WORKER_ARG);
     // Tests run in the test program: its test `child_entry` serves.
@@ -172,7 +206,7 @@ pub fn read_in_child(
     let writer = std::thread::spawn(move || {
         // A child that stopped reading makes this fail; its answer tells why.
         let _ = stdin
-            .write_all(&[kind_byte(kind)])
+            .write_all(&header(kind, timeout))
             .and_then(|()| stdin.write_all(&bytes));
     });
     let (tx, rx) = mpsc::channel();
@@ -325,6 +359,25 @@ pub(crate) mod tests {
             }
         } else if what.starts_with(b"PANIC") {
             panic!("a reader bug");
+        } else if what.starts_with(b"BIG") {
+            // An answer longer than any real one: not taken.
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(ANSWER_MARK);
+            let _ = out.write_all(br#"{"Ok":""#);
+            let _ = out.write_all(&vec![b'a'; MAX_ANSWER_BYTES as usize]);
+            let _ = out.write_all(br#""}"#);
+            let _ = out.flush();
+            std::process::exit(0);
+        } else if what.starts_with(b"ENV") {
+            let names: Vec<String> = std::env::vars_os()
+                .map(|(k, _)| k.to_string_lossy().into_owned())
+                .collect();
+            let json = serde_json::to_vec(&Ok::<_, ExtractError>(names.join(" "))).unwrap();
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(ANSWER_MARK);
+            let _ = out.write_all(&json);
+            let _ = out.flush();
+            std::process::exit(0);
         }
     }
 
@@ -350,6 +403,139 @@ pub(crate) mod tests {
         let started = std::time::Instant::now();
         assert_eq!(read(b"%TEST-HANG"), Err(ExtractError::TimedOut));
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn an_answer_too_long_is_not_taken() {
+        let r = read(b"%TEST-BIG");
+        assert!(
+            matches!(&r, Err(ExtractError::Unreadable(e)) if e.contains("without an answer")),
+            "{:?}",
+            r.as_ref().map(|t| t.len())
+        );
+    }
+
+    #[test]
+    fn the_child_gets_only_what_loading_needs() {
+        let Ok(names) = read(b"%TEST-ENV") else {
+            panic!("no answer");
+        };
+        assert!(std::env::var_os("HOME")
+            .or(std::env::var_os("USERPROFILE"))
+            .is_some());
+        for name in names.split(' ').filter(|n| !n.is_empty()) {
+            assert!(
+                KEPT_ENV.contains(&name) || name == CHILD_ENV,
+                "{name} reached the child: {names}"
+            );
+        }
+    }
+
+    /// Starts a child that hangs, with `timeout`, and nobody to kill it.
+    fn hanging_child(timeout: Duration) -> std::process::Child {
+        let mut child = child_command().unwrap().spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(&header(Kind::Pdf, timeout)).unwrap();
+        stdin.write_all(b"%TEST-HANG").unwrap();
+        drop(stdin);
+        child
+    }
+
+    /// A child nobody kills ends itself after three times its timeout.
+    #[test]
+    fn a_child_left_alone_ends_itself() {
+        let timeout = Duration::from_millis(400);
+        let mut child = hanging_child(timeout);
+        let started = std::time::Instant::now();
+        let ended = loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                break Some(s);
+            }
+            if started.elapsed() > timeout * SELF_EXIT_TIMES + Duration::from_secs(5) {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        if ended.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert_eq!(ended.and_then(|s| s.code()), Some(2), "{ended:?}");
+        assert!(started.elapsed() >= timeout * (SELF_EXIT_TIMES - 1));
+    }
+
+    /// Set for a test program that starts a hanging child, says its pid and waits to
+    /// be killed.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const PARENT_ENV: &str = "AIFM_EXTRACT_PARENT";
+
+    /// On Linux a child whose app dies (killed, so it cannot clean up) is ended at
+    /// once, not left until it ends itself.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_child_ends_with_its_app() {
+        use std::io::BufRead;
+        let mut parent = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "search::worker::tests::parent_entry",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+                "-q",
+            ])
+            .env(PARENT_ENV, "1")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        let mut out = std::io::BufReader::new(parent.stdout.take().unwrap());
+        while !line.starts_with("CHILD ") {
+            line.clear();
+            if out.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+        }
+        let pid: u32 = line.trim().strip_prefix("CHILD ").unwrap().parse().unwrap();
+        let stat = format!("/proc/{pid}/stat");
+        let alive = || {
+            std::fs::read_to_string(&stat).is_ok_and(|s| {
+                // The state follows the name in parentheses; a zombie is gone.
+                s.rsplit(')')
+                    .next()
+                    .is_some_and(|r| !r.trim_start().starts_with('Z'))
+            })
+        };
+        assert!(alive(), "the child runs");
+        // Let the child get past its start: until then it writes the test runner's
+        // lines to the app and would die of a broken pipe without the death signal.
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(alive(), "the child hangs");
+        parent.kill().unwrap();
+        parent.wait().unwrap();
+        let started = std::time::Instant::now();
+        while alive() && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!alive(), "the child outlived its app");
+    }
+
+    /// The other side of [`a_child_ends_with_its_app`].
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    #[ignore = "run by a_child_ends_with_its_app"]
+    fn parent_entry() {
+        if std::env::var_os(PARENT_ENV).is_none() {
+            return;
+        }
+        // Long enough that only the app's death can end the child in the test's time.
+        // Never waited for: this process is killed, and the child with it.
+        #[allow(clippy::zombie_processes)]
+        let child = hanging_child(Duration::from_secs(60));
+        println!("CHILD {}", child.id());
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+        }
     }
 
     #[test]
