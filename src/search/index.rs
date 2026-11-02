@@ -121,28 +121,70 @@ fn mtime_of(m: &fs::Metadata) -> (i64, u32) {
 }
 
 /// Status change time and inode on unix, which writing or replacing a file sets and
-/// nothing sets back; creation time on Windows. Zero where unknown.
-fn stamp_of(m: &fs::Metadata) -> [i64; 3] {
+/// nothing sets back; creation time on Windows. Zero where unknown, and the inode
+/// zero when `inodes` is false (see [`inodes_last`]).
+fn stamp_of(m: &fs::Metadata, inodes: bool) -> [i64; 3] {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        [m.ctime(), m.ctime_nsec(), m.ino() as i64]
+        let ino = if inodes { m.ino() as i64 } else { 0 };
+        [m.ctime(), m.ctime_nsec(), ino]
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
+        let _ = inodes;
         [m.creation_time() as i64, 0, 0]
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = m;
+        let _ = (m, inodes);
         [0; 3]
     }
 }
 
-/// Whether `known` is the file `meta` describes, as far as size and times tell.
-fn same_file(known: &FileEntry, meta: &fs::Metadata) -> bool {
-    known.size == meta.len() && known.mtime == mtime_of(meta) && known.stamp == stamp_of(meta)
+/// Whether the file system `root` is on keeps a file's inode number from one mount
+/// to the next. Network shares and FUSE file systems may make the numbers up when
+/// mounted (SMB with `noserverino`, sshfs and others): comparing them would read
+/// every file again after each mount, so there only size and times count. Linux
+/// only; elsewhere inodes count (a known limit for macOS network shares).
+fn inodes_last(root: &Path) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(path) = std::ffi::CString::new(root.as_os_str().as_bytes()) else {
+            return true;
+        };
+        // SAFETY: all-zero is a valid `statfs`; `path` is a C string that outlives
+        // the call, and `fs` is written only on success.
+        let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(path.as_ptr(), &mut fs) } != 0 {
+            return true;
+        }
+        // The type's width differs between targets.
+        #[allow(clippy::unnecessary_cast)]
+        inodes_last_on(fs.f_type as i64)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = root;
+        true
+    }
+}
+
+/// Whether inodes last on a Linux file system of this `statfs` type.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "android", test)),
+    allow(dead_code)
+)]
+fn inodes_last_on(f_type: i64) -> bool {
+    const FUSE: i64 = 0x6573_5546;
+    const CIFS: i64 = 0xFF53_4D42;
+    const SMB2: i64 = 0xFE53_4D42;
+    const SMB: i64 = 0x517B;
+    // statfs gives the type as a signed word on some targets.
+    let t = f_type & 0xFFFF_FFFF;
+    ![FUSE, CIFS, SMB2, SMB].contains(&t)
 }
 
 /// What [`FolderIndex::start_update`] left to do.
@@ -205,6 +247,8 @@ pub struct FolderIndex {
     embed_failed: BTreeSet<String>,
     /// [`MAX_FILES`], smaller in tests.
     max_files: usize,
+    /// Whether inode numbers tell files apart here: see [`inodes_last`].
+    inodes: bool,
 }
 
 impl FolderIndex {
@@ -237,6 +281,7 @@ impl FolderIndex {
             vectors_dirty: false,
             embed_failed: BTreeSet::new(),
             max_files: MAX_FILES,
+            inodes: inodes_last(root),
         };
         let _ = fs::remove_file(dir.join(OLD_READING_FILE));
         Ok(ix)
@@ -403,7 +448,7 @@ impl FolderIndex {
             let Ok(meta) = e.metadata() else {
                 continue;
             };
-            if !same_file(known, &meta) || matches!(known.text, Text::Later { .. }) {
+            if !self.same_file(known, &meta) || matches!(known.text, Text::Later { .. }) {
                 out.changed.push(rel.clone());
             }
             seen.insert(rel);
@@ -451,7 +496,7 @@ impl FolderIndex {
             return Ok(Update::Done);
         }
         let timeouts = match self.state.files.get(rel) {
-            Some(k) if same_file(k, &meta) => match k.text {
+            Some(k) if self.same_file(k, &meta) => match k.text {
                 Text::Later { timeouts, .. } => timeouts,
                 _ => 0,
             },
@@ -461,7 +506,7 @@ impl FolderIndex {
             rel: rel.to_string(),
             size: meta.len(),
             mtime: mtime_of(&meta),
-            stamp: stamp_of(&meta),
+            stamp: stamp_of(&meta, self.inodes),
             timeouts,
         };
         match self.start_text(rel) {
@@ -486,6 +531,13 @@ impl FolderIndex {
             return Ok(());
         }
         self.record(pending, Some(read))
+    }
+
+    /// Whether `known` is the file `meta` describes, as far as size and times tell.
+    fn same_file(&self, known: &FileEntry, meta: &fs::Metadata) -> bool {
+        known.size == meta.len()
+            && known.mtime == mtime_of(meta)
+            && known.stamp == stamp_of(meta, self.inodes)
     }
 
     /// Whether the file cap leaves no room for `rel`, a file not indexed yet.
@@ -552,7 +604,7 @@ impl FolderIndex {
         let Some(known) = self.state.files.get(rel) else {
             return false;
         };
-        fs::symlink_metadata(self.full(rel)).is_ok_and(|m| m.is_file() && same_file(known, &m))
+        fs::symlink_metadata(self.full(rel)).is_ok_and(|m| m.is_file() && self.same_file(known, &m))
     }
 
     pub fn forget(&mut self, rel: &str) {
@@ -1043,6 +1095,26 @@ mod tests {
         fs::rename(&other, &p).unwrap();
         #[cfg(unix)]
         assert!(!ix.is_current("a.txt"));
+    }
+
+    #[test]
+    fn inodes_count_except_on_shares_and_fuse() {
+        let t = setup(&[("b.txt", "x")]);
+        assert!(inodes_last(&t.root), "a local folder");
+        for share in [0x6573_5546, 0xFF53_4D42, 0xFE53_4D42, 0x517B, -0xACB2BE] {
+            assert!(!inodes_last_on(share), "{share:#x}");
+        }
+        for local in [0xEF53, 0x0102_1994, 0x5846_5342, 0x9123_683E] {
+            assert!(inodes_last_on(local), "{local:#x}");
+        }
+        // Where they do not last, a file renamed over with the same size and times
+        // is taken as the same: better than reading everything after each mount.
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        ix.inodes = false;
+        fs::write(t.root.join("a.txt"), "four").unwrap();
+        ix.update("a.txt").unwrap();
+        assert_eq!(ix.entry("a.txt").unwrap().stamp[2], 0);
+        assert!(ix.is_current("a.txt"));
     }
 
     /// A file renamed over another right after it was written, with the same size
