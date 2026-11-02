@@ -689,6 +689,86 @@ fn a_swap_does_not_wait_forever() {
     assert!(ask(&stuck).is_err(), "the old server is gone");
 }
 
+/// A pause waiting for a running request (#17): "unload now" cuts the wait short and
+/// the server ends, instead of waiting out `swap_wait`.
+#[test]
+fn unload_now_does_not_wait_for_a_pause_waiting_for_requests() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["ok"], &seen);
+    cfg.swap_wait = Duration::from_secs(20);
+    let sup = RuntimeSupervisor::new(cfg);
+    let busy = sup.endpoint(Role::Script).unwrap();
+    let first = pid_of(&sup);
+    let s = sup.clone();
+    let pauser = std::thread::spawn(move || s.pause(Duration::from_secs(30)).map(drop));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !pauser.is_finished(),
+        "the pause waits for the running request"
+    );
+    let t = Instant::now();
+    sup.stop_all();
+    assert!(eventually(5, || gone(first)), "unload ends the server");
+    assert_eq!(pauser.join().unwrap(), Ok(()));
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    assert!(ask(&busy).is_err(), "the server is gone");
+    drop(busy);
+    sup.shutdown();
+}
+
+/// Closing the app while a pause waits for a running request (#17) does not wait out
+/// `swap_wait` either.
+#[test]
+fn closing_does_not_wait_for_a_pause_waiting_for_requests() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["ok"], &seen);
+    cfg.swap_wait = Duration::from_secs(20);
+    let sup = RuntimeSupervisor::new(cfg);
+    let busy = sup.endpoint(Role::Script).unwrap();
+    let first = pid_of(&sup);
+    let s = sup.clone();
+    let pauser = std::thread::spawn(move || s.pause(Duration::from_secs(30)).map(drop));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !pauser.is_finished(),
+        "the pause waits for the running request"
+    );
+    let t = Instant::now();
+    sup.shutdown();
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    assert!(gone(first));
+    assert!(pauser.join().unwrap().is_ok());
+    drop(busy);
+}
+
+/// A swap to another role waiting for a running request: "unload now" ends it at once.
+#[test]
+fn unload_now_does_not_wait_for_a_swap_waiting_for_requests() {
+    let _one = serial();
+    let w = world(&[Feature::Script, Feature::Vision]);
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["ok"], &seen);
+    cfg.swap_wait = Duration::from_secs(20);
+    let sup = RuntimeSupervisor::new(cfg);
+    let busy = sup.endpoint(Role::Script).unwrap();
+    let first = pid_of(&sup);
+    let s = sup.clone();
+    let other = std::thread::spawn(move || s.endpoint(Role::Vision).map(drop));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!gone(first), "the swap waits for the running request");
+    let t = Instant::now();
+    sup.stop_all();
+    assert!(eventually(5, || gone(first)), "unload ends the server");
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    let _ = other.join().unwrap();
+    drop(busy);
+    sup.shutdown();
+}
+
 #[test]
 fn a_crashed_server_is_started_again() {
     let _one = serial();

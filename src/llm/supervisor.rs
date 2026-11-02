@@ -698,7 +698,11 @@ impl RuntimeSupervisor {
         }
         // Sent under the lock, so the stops are queued in the order of their numbers.
         self.shared.send(Cmd::StopAll(g.stop_asked, kind));
-        g.stop_asked
+        let seq = g.stop_asked;
+        drop(g);
+        // Wakes a pause or swap waiting for running requests (an unload cuts it short).
+        self.shared.cv.notify_all();
+        seq
     }
 
     /// Waits until the supervisor thread has done stop `seq`: its server is ended, its
@@ -800,6 +804,8 @@ impl RuntimeSupervisor {
     /// [`RuntimeError::ShutDown`].
     pub fn shutdown(&self) {
         self.shared.lock().closing = true;
+        // Wakes a pause or swap waiting for running requests: closing does not wait.
+        self.shared.cv.notify_all();
         self.shared.send(Cmd::Shutdown);
         let handle = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(h) = handle {
@@ -1227,7 +1233,13 @@ impl Worker {
                 // New requests wait meanwhile instead of taking the server.
                 g.swapping = true;
                 let deadline = Instant::now() + self.cfg().swap_wait;
-                while g.in_flight > 0 && !g.stop_withdrawn.contains(&seq) {
+                // Closing the app or "unload now" (asked after this pause) does not
+                // wait for the running requests either.
+                while g.in_flight > 0
+                    && !g.stop_withdrawn.contains(&seq)
+                    && !g.closing
+                    && g.unload_asked <= seq
+                {
                     let now = Instant::now();
                     if now >= deadline {
                         break;
@@ -1293,7 +1305,8 @@ impl Worker {
         let deadline = Instant::now() + self.cfg().swap_wait;
         let mut g = self.shared.lock();
         g.swapping = true;
-        while g.in_flight > 0 {
+        // Closing the app or "unload now" ends the server at once instead.
+        while g.in_flight > 0 && !g.closing && g.unload_asked <= g.stop_seen {
             let now = Instant::now();
             if now >= deadline {
                 break;
