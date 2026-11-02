@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::llm::launch::{EmbedChoice, EmbedSource, MAX_CONTEXT, MIN_CONTEXT, POOLINGS};
+use crate::llm::launch::{EmbedChoice, EmbedSource, ModelFile, MAX_CONTEXT, MIN_CONTEXT, POOLINGS};
 use crate::llm::manifest::Feature;
 
 use super::vectors::MAX_DIM;
@@ -105,12 +105,16 @@ impl EmbedModel {
     }
 
     /// Whether a server running `running` (see [`pinned_feature`](Self::pinned_feature);
-    /// `None` for a file of the user's) is this model. Right after the model is
-    /// changed the old one may still be running; its vectors would not fit.
-    pub fn runs_on(&self, running: Option<Feature>) -> bool {
+    /// `None` for a file of the user's, then `file` is the one it started with) is
+    /// this model. Right after the model is changed the old one may still be running;
+    /// its vectors would not fit. A file of the user's is the same path, size and
+    /// time, so neither another file nor one replaced under the same name counts.
+    pub fn runs_on(&self, running: Option<Feature>, file: Option<&ModelFile>) -> bool {
         match (&self.feature, &self.file) {
             (Some(_), None) => running.is_some() && running == self.pinned_feature(),
-            (None, Some(_)) => running.is_none(),
+            (None, Some(p)) => {
+                running.is_none() && file.is_some() && ModelFile::of(p).as_ref() == file
+            }
             _ => false,
         }
     }
@@ -432,23 +436,43 @@ mod tests {
         let c = SearchConfig::default();
         let gemma = &c.embed_models[0];
         let qwen = &c.embed_models[1];
-        assert!(gemma.runs_on(Some(Feature::EmbedGemma2)));
-        assert!(!gemma.runs_on(Some(Feature::EmbedQwen3)));
-        assert!(!gemma.runs_on(None));
-        assert!(qwen.runs_on(Some(Feature::EmbedQwen3)));
-        let own = EmbedModel {
+        assert!(gemma.runs_on(Some(Feature::EmbedGemma2), None));
+        assert!(!gemma.runs_on(Some(Feature::EmbedQwen3), None));
+        assert!(!gemma.runs_on(None, None));
+        assert!(qwen.runs_on(Some(Feature::EmbedQwen3), None));
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.gguf"), dir.path().join("b.gguf"));
+        std::fs::write(&a, b"model a").unwrap();
+        std::fs::write(&b, b"model b").unwrap();
+        let own = |p: &std::path::Path| EmbedModel {
             id: "my-model".into(),
-            file: Some(std::env::temp_dir().join("m.gguf")),
+            file: Some(p.to_path_buf()),
             ..EmbedModel::default()
         };
-        assert!(own.runs_on(None));
-        assert!(!own.runs_on(Some(Feature::EmbedGemma2)));
+        let running_a = ModelFile::of(&a).unwrap();
+        assert!(own(&a).runs_on(None, Some(&running_a)));
+        assert!(!own(&a).runs_on(Some(Feature::EmbedGemma2), Some(&running_a)));
+        assert!(!own(&a).runs_on(None, None));
+        // Another file of the user's is another model.
+        assert!(!own(&b).runs_on(None, Some(&running_a)));
+        // So is the same name with other contents (size, or time).
+        std::fs::write(&a, b"model a, again").unwrap();
+        assert!(!own(&a).runs_on(None, Some(&running_a)));
+        let same_size = ModelFile {
+            modified: None,
+            ..ModelFile::of(&a).unwrap()
+        };
+        assert!(!own(&a).runs_on(None, Some(&same_size)));
+        // Gone: not this model.
+        std::fs::remove_file(&a).unwrap();
+        assert!(!own(&a).runs_on(None, Some(&running_a)));
+        assert!(!own(&a).runs_on(None, None));
         let unknown = EmbedModel {
             feature: Some("no-such-model".into()),
             ..EmbedModel::default()
         };
-        assert!(!unknown.runs_on(None));
-        assert!(!EmbedModel::default().runs_on(None));
+        assert!(!unknown.runs_on(None, None));
+        assert!(!EmbedModel::default().runs_on(None, None));
     }
 
     #[test]

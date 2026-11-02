@@ -17,6 +17,8 @@ use ai_file_manager::llm::supervisor::{
     self, random_key, Hook, Launcher, Notice, RuntimeError, RuntimeState, RuntimeSupervisor,
     SupervisorConfig,
 };
+use ai_file_manager::search::engine::{LocalModels, Models};
+use ai_file_manager::search::models::EmbedModel;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1937,6 +1939,42 @@ fn a_server_started_after_its_parent_ended_does_not_run() {
     };
     assert_eq!(run(std::process::id() + 1), (Some(1), false));
     assert_eq!(run(std::process::id()), (Some(0), true));
+}
+
+/// Meaning search asks for vectors only from the server running its model: a
+/// server still running another file of the user's is not used (히나타, PR #34).
+#[test]
+fn meaning_search_asks_only_the_server_running_its_own_file() {
+    let _one = serial();
+    let w = world(&[]);
+    let seen = Arc::new(Launches::default());
+    let sup = supervisor::register(config(&w.layout, &["ok"], &seen));
+    let (a, b) = (w._tmp.path().join("a.gguf"), w._tmp.path().join("b.gguf"));
+    fs::write(&a, b"model a").unwrap();
+    fs::write(&b, b"model b").unwrap();
+    let own = |p: &Path| EmbedModel {
+        id: "own".into(),
+        file: Some(p.to_path_buf()),
+        ..EmbedModel::default()
+    };
+    let models = LocalModels {
+        layout: w.layout.clone(),
+    };
+    let texts = ["x".to_string()];
+    sup.set_embed_choice(own(&a).choice());
+    assert_eq!(models.embed(&own(&a), &texts, false).unwrap().len(), 1);
+    // The server still runs a.gguf: b.gguf's vectors are not asked of it.
+    let err = models.embed(&own(&b), &texts, false).unwrap_err();
+    assert!(err.contains("still being changed"), "{err}");
+    // Nor of a.gguf replaced under the same name.
+    fs::write(&a, b"model a, again").unwrap();
+    assert!(models.embed(&own(&a), &texts, false).is_err());
+    assert_eq!(seen.count(), 1);
+    // Picking b.gguf starts it.
+    sup.set_embed_choice(own(&b).choice());
+    assert_eq!(models.embed(&own(&b), &texts, false).unwrap().len(), 1);
+    assert_eq!(seen.count(), 2);
+    sup.shutdown();
 }
 
 /// Turning a feature off ends this process's server before its files are deleted.
