@@ -196,6 +196,8 @@ pub struct AgentExecutionRecord {
     pub run_dir: Option<PathBuf>,
     /// What the app could not do (a delete it skipped, …).
     pub notes: Vec<String>,
+    /// What the last undo (or the rollback) left, in words: each undo replaces it.
+    pub undo_notes: Vec<String>,
     pub undone: bool,
 }
 
@@ -1114,10 +1116,12 @@ impl LargeAiAgent {
             .iter()
             .map(|c| c.describe(&review.working_dir, is_ko))
             .collect();
-        let mut notes = out.log.notes.clone();
-        if let Some(undone) = &out.rolled_back {
-            notes.extend(undone.skipped.iter().cloned());
-        }
+        let notes = out.log.notes.clone();
+        let undo_notes = out
+            .rolled_back
+            .as_ref()
+            .map(|u| u.skipped.iter().chain(&u.maybe_left).cloned().collect())
+            .unwrap_or_default();
         // Rolled back only when undo found every step undone; otherwise the record
         // can be undone again.
         let rolled_back = out.rolled_back.as_ref().is_some_and(|u| u.complete);
@@ -1125,7 +1129,7 @@ impl LargeAiAgent {
         let retry = out
             .rolled_back
             .as_ref()
-            .is_some_and(|u| u.skipped.len() > u.other_drive);
+            .is_some_and(|u| u.left > u.other_drive);
         let next = match (retry, is_ko) {
             (true, true) => "기록에서 남은 항목을 확인하고 [되돌리기]를 다시 눌러 주세요.",
             (true, false) => "Check what is left in the record and press Undo again.",
@@ -1159,6 +1163,7 @@ impl LargeAiAgent {
                 changes,
                 run_dir: Some(out.run_dir),
                 notes,
+                undo_notes,
                 undone: rolled_back,
             },
         );
@@ -1459,6 +1464,7 @@ impl LargeAiAgent {
                         changes,
                         run_dir,
                         notes,
+                        undo_notes: Vec::new(),
                         undone: false,
                     },
                 );
@@ -1501,12 +1507,18 @@ impl LargeAiAgent {
         match script_runs::undo(&dir, is_ko) {
             Ok(done) => {
                 rec.undone = done.complete;
-                rec.notes.extend(done.skipped.iter().cloned());
-                let (n, left) = (done.restored, done.skipped.len());
+                // Replaced, not added to: trying again says what is left now.
+                rec.undo_notes = done
+                    .skipped
+                    .iter()
+                    .chain(&done.maybe_left)
+                    .cloned()
+                    .collect();
+                let (n, left) = (done.restored, done.left);
                 // "Undone" only when every step is.
                 self.status_message = Some(match (done.complete, is_ko) {
                     (true, true) => format!("↩ 되돌렸습니다: {n}건"),
-                    (true, false) => format!("↩ Undone: {n} step(s)"),
+                    (true, false) => format!("↩ Undone: {n} item(s)"),
                     (false, true) => format!(
                         "⚠ 모두 되돌리지는 못했습니다: {n}건은 되돌렸고 {left}건은 그대로입니다. {}",
                         if left > done.other_drive {
@@ -1516,7 +1528,7 @@ impl LargeAiAgent {
                         }
                     ),
                     (false, false) => format!(
-                        "⚠ Not everything was undone: {n} step(s) undone, {left} left as they are. {}",
+                        "⚠ Not everything was undone: {n} item(s) undone, {left} left as they are. {}",
                         if left > done.other_drive {
                             "Check the record and try again."
                         } else {
@@ -2066,7 +2078,7 @@ impl LargeAiAgent {
                         for c in &rec.changes {
                             ui.small(format!("• {c}"));
                         }
-                        for n in &rec.notes {
+                        for n in rec.notes.iter().chain(&rec.undo_notes) {
                             ui.colored_label(crate::ui_kit::Palette::of(ui).warning, n);
                         }
                         if !rec.stdout.trim().is_empty() {
@@ -5013,6 +5025,7 @@ mod tests {
             changes: vec!["c".into()],
             run_dir: Some(tmp.join("runs/x")),
             notes: Vec::new(),
+            undo_notes: Vec::new(),
             undone: false,
         });
         assert!(!agent.undo_run(0, true));
@@ -5150,6 +5163,8 @@ mod tests {
                 skipped: vec!["left".into()],
                 complete: false,
                 other_drive: 0,
+                left: 1,
+                ..Default::default()
             }),
             log,
         };
@@ -5164,7 +5179,7 @@ mod tests {
         assert!(agent.poll_execution(true));
         let rec = &agent.execution_history[0];
         assert!(!rec.undone && rec.exit_code == 1);
-        assert!(rec.notes.contains(&"left".to_string()));
+        assert!(rec.undo_notes.contains(&"left".to_string()));
         let msg = agent.status_message.clone().unwrap();
         assert!(msg.contains("모두 되돌리지는 못했습니다"), "{msg}");
         assert!(!msg.contains("되돌렸습니다"), "{msg}");
@@ -5204,6 +5219,8 @@ mod tests {
                 skipped: vec!["left".into()],
                 complete: false,
                 other_drive: 1,
+                left: 1,
+                ..Default::default()
             }),
             log,
         };
@@ -5218,7 +5235,7 @@ mod tests {
         assert!(agent.poll_execution(true));
         let rec = &agent.execution_history[0];
         assert!(!rec.undone && rec.exit_code == 1);
-        assert!(rec.notes.contains(&"left".to_string()));
+        assert!(rec.undo_notes.contains(&"left".to_string()));
         let msg = agent.status_message.clone().unwrap();
         assert!(msg.contains("모두 되돌리지는 못했습니다"), "{msg}");
         assert!(!msg.contains("되돌렸습니다"), "{msg}");
@@ -5260,6 +5277,7 @@ mod tests {
             changes: Vec::new(),
             run_dir: Some(run_dir),
             notes: Vec::new(),
+            undo_notes: Vec::new(),
             undone: false,
         });
         assert!(agent.undo_run(0, true));
@@ -5267,6 +5285,11 @@ mod tests {
         let msg = agent.status_message.clone().unwrap();
         assert!(msg.contains("모두 되돌리지는 못했습니다"), "{msg}");
         assert!(work.join("made").is_file());
+        // Trying again says what is left now, not once more on top.
+        assert!(agent.undo_run(0, false));
+        assert_eq!(agent.execution_history[0].undo_notes.len(), 1);
+        let msg = agent.status_message.clone().unwrap();
+        assert!(msg.contains("0 item(s) undone, 1 left"), "{msg}");
     }
 
     /// The undo button does not ask to try again for what is on another drive.
@@ -5305,6 +5328,7 @@ mod tests {
             changes: Vec::new(),
             run_dir: Some(run_dir),
             notes: Vec::new(),
+            undo_notes: Vec::new(),
             undone: false,
         });
         assert!(agent.undo_run(0, true));

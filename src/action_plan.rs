@@ -956,6 +956,18 @@ impl std::fmt::Display for Taken {
 
 impl std::error::Error for Taken {}
 
+/// The copies came to hold more files and folders than the check counted.
+#[derive(Debug)]
+struct TooMany;
+
+impl std::fmt::Display for TooMany {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&Why::CopyTooMany.message(false))
+    }
+}
+
+impl std::error::Error for TooMany {}
+
 fn is_taken(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|i| i.is::<Taken>())
 }
@@ -970,6 +982,9 @@ fn in_words(e: &io::Error, is_ko: bool) -> String {
         Some(Taken(name)) => format!(
             "the hidden name '{name}' the copy is written under first is already there, so nothing was copied (this program did not make it, so it was left alone)"
         ),
+        None if e.get_ref().is_some_and(|i| i.is::<TooMany>()) => {
+            Why::CopyTooMany.message(is_ko)
+        }
         None => script_runs::explain(e, is_ko),
     }
 }
@@ -1032,9 +1047,7 @@ fn copy_in(
     }
     // Each one is journaled: the count stays within what the check allowed.
     if cp.entries == 0 {
-        return Err(io::Error::other(format!(
-            "the copies hold more than {COPY_ENTRY_LIMIT} files and folders"
-        )));
+        return Err(io::Error::other(TooMany));
     }
     cp.entries -= 1;
     if meta.is_dir() {
@@ -2890,7 +2903,10 @@ mod tests {
         for _ in 0..2 {
             let u = script_runs::undo(&out.run_dir, true).unwrap();
             assert!(!u.complete && u.restored == 0, "{u:?}");
-            assert!(u.skipped.iter().any(|s| s.contains("미뤘습니다")), "{u:?}");
+            // The copy waits on the move's path: one line names that path, both
+            // steps are counted.
+            assert!(u.left == 2 && u.skipped.len() == 1, "{u:?}");
+            assert!(u.skipped[0].contains("c.txt"), "{u:?}");
             assert_eq!(read(b.clone()), "theirs");
             assert_eq!(read(f.root.join("c.txt")), "a");
             let on_disk = script_runs::read_log(&journal).unwrap();
@@ -2953,6 +2969,179 @@ mod tests {
         let u = script_runs::undo(&out.run_dir, true).unwrap();
         assert!(u.complete, "{u:?}");
         assert_eq!(tree(&f.root), before);
+    }
+
+    /// A made folder waits while a later step that goes back into it is left: once
+    /// that is sorted out, undoing again finishes (it is not removed while empty).
+    #[test]
+    fn an_undo_keeps_a_made_folder_a_waiting_step_goes_back_into() {
+        let f = folder();
+        let before = tree(&f.root);
+        let c = check(
+            &plan(
+                r#"{"op":"mkdir","path":"n"},{"op":"copy","from":"a.txt","to":"n/c.txt"},{"op":"move","from":"n/c.txt","to":"z.txt"}"#,
+            ),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        let out = run(&f, &c);
+        assert!(out.error.is_none(), "{:?}", out.error);
+        let (z, z2) = (f.root.join("z.txt"), f.root.join("z2.txt"));
+        fs::rename(&z, &z2).unwrap();
+        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        assert!(!u.complete && u.restored == 0 && u.left == 3, "{u:?}");
+        assert!(f.root.join("n").is_dir(), "{u:?}");
+        fs::rename(&z2, &z).unwrap();
+        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        assert!(u.complete, "{u:?}");
+        assert_eq!(tree(&f.root), before);
+    }
+
+    /// A step inside a held path waits too: a copied folder moved on, with someone
+    /// else's empty folder put where it was, is left whole, in one line per path.
+    #[test]
+    fn an_undo_waits_with_what_a_copy_made_inside_a_held_path() {
+        let f = folder();
+        fs::write(f.root.join("docs/e.txt"), "e").unwrap();
+        fs::write(f.root.join("docs/g.txt"), "g").unwrap();
+        let before = tree(&f.root);
+        let c = check(
+            &plan(r#"{"op":"copy","from":"docs","to":"d2"},{"op":"move","from":"d2","to":"d3"}"#),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        let out = run(&f, &c);
+        assert!(out.error.is_none(), "{:?}", out.error);
+        let d2 = f.root.join("d2");
+        fs::create_dir(&d2).unwrap();
+        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        assert!(!u.complete && u.restored == 0, "{u:?}");
+        // The move, three copied files and the copied folder.
+        assert_eq!(u.left, 5, "{u:?}");
+        assert!(d2.is_dir(), "their folder stays: {u:?}");
+        assert_eq!(tree(&f.root.join("d3")), vec!["b.txt", "e.txt", "g.txt"]);
+        assert_eq!(u.skipped.len(), 2, "{u:?}");
+        assert!(u.skipped[1].contains("2건 더 미뤘습니다"), "{u:?}");
+        fs::remove_dir(&d2).unwrap();
+        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        assert!(u.complete, "{u:?}");
+        assert_eq!(tree(&f.root), before);
+    }
+
+    /// A made folder whose parent became a link out of the working folder is left,
+    /// and so is the empty folder the link leads to.
+    #[cfg(unix)]
+    #[test]
+    fn an_undo_does_not_follow_a_link_to_remove_a_made_folder() {
+        let f = folder();
+        let c = check(
+            &plan(r#"{"op":"mkdir","path":"n"},{"op":"mkdir","path":"n/x"}"#),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        let out = run(&f, &c);
+        assert!(out.error.is_none(), "{:?}", out.error);
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir(outside.path().join("x")).unwrap();
+        let n = f.root.join("n");
+        fs::rename(&n, f.root.join("n_moved")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &n).unwrap();
+        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        assert!(!u.complete, "{u:?}");
+        assert!(outside.path().join("x").is_dir(), "{u:?}");
+    }
+
+    /// A move journaled but not made, with someone else's file at its target: the
+    /// line names both, so the user knows which one is in the way.
+    #[test]
+    fn an_undone_move_that_is_left_names_both_paths() {
+        let f = folder();
+        let c = check(
+            &plan(r#"{"op":"move","from":"a.txt","to":"m.txt"}"#),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        let out = run(&f, &c);
+        assert!(out.error.is_none(), "{:?}", out.error);
+        // As if the run stopped after the journal, before the move, and someone
+        // else then wrote m.txt.
+        fs::rename(f.root.join("m.txt"), f.root.join("a.txt")).unwrap();
+        fs::write(f.root.join("m.txt"), "theirs").unwrap();
+        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        assert!(!u.complete && u.left == 1, "{u:?}");
+        assert!(
+            u.skipped[0].contains("a.txt") && u.skipped[0].contains("m.txt"),
+            "{u:?}"
+        );
+        assert_eq!(read(f.root.join("m.txt")), "theirs");
+        assert_eq!(read(f.root.join("a.txt")), "a");
+    }
+
+    /// A crash between making a folder (or renaming a copy into place) and its
+    /// record leaves it behind: undo does not take it, but says it may be there.
+    #[test]
+    fn an_undo_after_a_crash_before_the_record_says_what_may_be_left() {
+        for (acts, name) in [
+            (r#"{"op":"mkdir","path":"n"}"#, "n"),
+            (r#"{"op":"copy","from":"a.txt","to":"c.txt"}"#, "c.txt"),
+        ] {
+            let f = folder();
+            let c = check(&plan(acts), &f.root);
+            assert!(c.can_run(), "{:?}", c.problems);
+            let out = run(&f, &c);
+            assert!(out.error.is_none(), "{:?}", out.error);
+            let journal = out.run_dir.join("log.json");
+            let mut log = script_runs::read_log(&journal).unwrap();
+            // Only the intent made it to the journal.
+            log.entries.truncate(1);
+            assert!(matches!(log.entries[0], Entry::Intent { .. }), "{log:?}");
+            script_runs::write_log(&journal, &log).unwrap();
+            let u = script_runs::undo(&out.run_dir, true).unwrap();
+            assert!(u.complete && u.restored == 0, "{u:?}");
+            assert!(f.root.join(name).exists(), "{name}");
+            assert_eq!(u.maybe_left.len(), 1, "{u:?}");
+            assert!(u.maybe_left[0].contains("남았을 수 있습니다"), "{u:?}");
+            assert!(u.maybe_left[0].contains(name), "{u:?}");
+        }
+    }
+
+    /// A finished run leaves no such line.
+    #[test]
+    fn an_undo_of_a_finished_run_says_nothing_may_be_left() {
+        let f = folder();
+        let c = check(
+            &plan(r#"{"op":"mkdir","path":"n"},{"op":"copy","from":"docs","to":"d2"}"#),
+            &f.root,
+        );
+        let out = run(&f, &c);
+        assert!(out.error.is_none(), "{:?}", out.error);
+        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        assert!(u.complete && u.maybe_left.is_empty(), "{u:?}");
+    }
+
+    /// A copied file that cannot be read is not said to have changed.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_copy_is_told_as_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = folder();
+        let c = check(
+            &plan(r#"{"op":"copy","from":"a.txt","to":"c.txt"}"#),
+            &f.root,
+        );
+        let out = run(&f, &c);
+        assert!(out.error.is_none(), "{:?}", out.error);
+        let copy = f.root.join("c.txt");
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&copy).is_ok() {
+            eprintln!("files stay readable here (root?); skipped");
+            return;
+        }
+        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!u.complete, "{u:?}");
+        assert!(u.skipped[0].contains("읽을 수 없어"), "{u:?}");
+        assert!(!u.skipped[0].contains("바뀌어"), "{u:?}");
     }
 
     /// A copy moved on twice, and a folder copied and moved, undo whole.
@@ -3071,6 +3260,8 @@ mod tests {
         assert_eq!(cp.entries, 0);
         let e = copy_new(&f.root.join("a.txt"), &f.root.join("d3"), &mut cp).unwrap_err();
         assert!(e.to_string().contains("more than"), "{e}");
+        // Told in the user's language, like the check's own reason.
+        assert_eq!(in_words(&e, true), Why::CopyTooMany.message(true));
         assert!(!f.root.join("d3").exists());
     }
 
