@@ -85,6 +85,9 @@ pub enum Why {
     BadName(String),
     Missing(String),
     Link(String),
+    /// A copy source (or something in it) that is neither a file nor a folder: a FIFO,
+    /// a socket or a device. Reading one could wait forever (#27).
+    Special(String),
     /// Something is already at the destination: nothing is overwritten.
     Exists(String),
     /// Two names that differ only in case (or Unicode form).
@@ -164,6 +167,12 @@ impl Why {
             (Self::Link(p), false) => {
                 format!("Links (symlinks, junctions) are neither followed nor changed: {p}")
             }
+            (Self::Special(p), true) => format!(
+                "일반 파일이나 폴더가 아닌 것(파이프·소켓·장치 파일)은 복사하지 않습니다: {p}"
+            ),
+            (Self::Special(p), false) => format!(
+                "Only files and folders are copied, not pipes, sockets or device files: {p}"
+            ),
             (Self::Exists(p), true) => {
                 format!("이미 있는 곳에는 덮어쓰지 않습니다. 계획 전체를 실행하지 않습니다: {p}")
             }
@@ -603,6 +612,9 @@ impl Sim<'_> {
                     if meta.file_type().is_symlink() {
                         return Err(Why::Link(disk.display().to_string()));
                     }
+                    if !meta.is_dir() && !meta.is_file() {
+                        return Err(Why::Special(shown(&at)));
+                    }
                     if !meta.is_dir() {
                         #[cfg(unix)]
                         if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0
@@ -944,6 +956,18 @@ impl std::fmt::Display for Taken {
 
 impl std::error::Error for Taken {}
 
+/// The copies came to hold more files and folders than the check counted.
+#[derive(Debug)]
+struct TooMany;
+
+impl std::fmt::Display for TooMany {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&Why::CopyTooMany.message(false))
+    }
+}
+
+impl std::error::Error for TooMany {}
+
 fn is_taken(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|i| i.is::<Taken>())
 }
@@ -958,6 +982,9 @@ fn in_words(e: &io::Error, is_ko: bool) -> String {
         Some(Taken(name)) => format!(
             "the hidden name '{name}' the copy is written under first is already there, so nothing was copied (this program did not make it, so it was left alone)"
         ),
+        None if e.get_ref().is_some_and(|i| i.is::<TooMany>()) => {
+            Why::CopyTooMany.message(is_ko)
+        }
         None => script_runs::explain(e, is_ko),
     }
 }
@@ -1020,9 +1047,7 @@ fn copy_in(
     }
     // Each one is journaled: the count stays within what the check allowed.
     if cp.entries == 0 {
-        return Err(io::Error::other(format!(
-            "the copies hold more than {COPY_ENTRY_LIMIT} files and folders"
-        )));
+        return Err(io::Error::other(TooMany));
     }
     cp.entries -= 1;
     if meta.is_dir() {
@@ -1035,7 +1060,7 @@ fn copy_in(
         }
         return Ok(());
     }
-    let mut src = fs::File::open(from)?.take(cp.budget + 1);
+    let mut src = open_file(from)?.take(cp.budget + 1);
     let mut dst = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1076,10 +1101,36 @@ fn part_name(to: &Path, run_dir: &Path, step: usize, nonce: &str) -> PathBuf {
 
 /// A random nonce for a run's passing names: 64 bits, from the system.
 fn run_nonce() -> io::Result<String> {
+    #[cfg(test)]
+    if NO_RANDOM.with(|n| n.get()) {
+        return Err(io::Error::other("no random numbers: test"));
+    }
     let mut b = [0u8; script_runs::NONCE_HEX / 2];
     getrandom::getrandom(&mut b)
         .map_err(|e| io::Error::other(format!("no random numbers: {e}")))?;
     Ok(hex::encode(b))
+}
+
+/// Opens `p` for reading only if it is a plain file. A FIFO, socket or device put
+/// there after the check is refused instead of read: on Unix the open does not wait
+/// for a FIFO's writer, and the kind is checked on the opened file (#27).
+fn open_file(p: &Path) -> io::Result<fs::File> {
+    let mut o = fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Reads of a plain file are not changed by it.
+        o.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let f = o.open(p)?;
+    if !f.metadata()?.is_file() {
+        return Err(io::Error::other(format!(
+            "not a file or folder (a pipe, socket or device): {}",
+            p.display()
+        )));
+    }
+    Ok(f)
 }
 
 /// SHA-256 of a file's contents, or of a folder's names, kinds and contents in name
@@ -1111,7 +1162,7 @@ fn tree_hash(p: &Path, cp: &Copying) -> io::Result<String> {
                 h.update(meta.len().to_le_bytes());
             }
             // In chunks, like a copy, so a stop is seen inside a large file too.
-            let mut f = fs::File::open(p)?;
+            let mut f = open_file(p)?;
             while io::copy(&mut (&mut f).take(COPY_CHUNK), h)? > 0 {
                 if cp.cancel.load(Ordering::SeqCst) {
                     return Err(stopped());
@@ -1271,6 +1322,8 @@ pub fn execute(
             Why::TrashOtherDrive(c.root.display().to_string()).message(is_ko),
         ));
     }
+    // Before the run's folder: no random numbers leaves no empty run behind (#25).
+    let nonce = run_nonce()?;
     let run_dir = script_runs::new_run_dir(runs_root)?;
     let mut log = RunLog {
         root: c.root.clone(),
@@ -1281,7 +1334,6 @@ pub fn execute(
     };
     let journal = run_dir.join("log.json");
     script_runs::write_log(&journal, &log)?;
-    let nonce = run_nonce()?;
     let mut cp = Copying {
         budget: COPY_LIMIT,
         cancel,
@@ -1509,6 +1561,8 @@ type Hook = Box<dyn FnMut(&Path)>;
 thread_local! {
     /// Called with the journal right before a step acts on the disk.
     static BEFORE_ACT: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
+    /// Makes [`run_nonce`] fail, as if the system had no random numbers.
+    static NO_RANDOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A test hook: the journal as it is when a step is about to act.
@@ -2281,6 +2335,94 @@ mod tests {
         assert!(out.error.is_none());
     }
 
+    #[cfg(unix)]
+    fn fifo(p: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path that lives across the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
+    }
+
+    /// #27: pipes, sockets and devices are refused by the check, with the reason,
+    /// whether they are the copy source or inside it. Moving one is still fine.
+    #[cfg(unix)]
+    #[test]
+    fn pipes_sockets_and_devices_are_not_copied() {
+        let f = folder();
+        fifo(&f.root.join("pipe"));
+        fifo(&f.root.join("docs/deep_pipe"));
+        let _sock = std::os::unix::net::UnixListener::bind(f.root.join("sock")).unwrap();
+        for (a, why) in [
+            (
+                r#"{"op":"copy","from":"pipe","to":"p2"}"#,
+                Why::Special("pipe".into()),
+            ),
+            (
+                r#"{"op":"copy","from":"docs","to":"d2"}"#,
+                Why::Special("docs/deep_pipe".into()),
+            ),
+            (
+                r#"{"op":"copy","from":"sock","to":"s2"}"#,
+                Why::Special("sock".into()),
+            ),
+        ] {
+            assert_eq!(whys(&check(&plan(a), &f.root)), vec![why], "{a}");
+        }
+        assert!(Why::Special("p".into()).message(true).contains("파이프"));
+        assert!(Why::Special("p".into()).message(false).contains("pipes"));
+        let c = check(&plan(r#"{"op":"move","from":"pipe","to":"p3"}"#), &f.root);
+        assert!(c.can_run(), "{:?}", c.problems);
+    }
+
+    /// #27: a pipe put in a checked copy source afterwards is not waited for (no writer
+    /// ever comes): the copy fails, is taken back, and the pipe is left alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_put_there_after_the_check_is_not_waited_for() {
+        use std::os::unix::fs::FileTypeExt;
+        let f = folder();
+        let c = check(&plan(r#"{"op":"copy","from":"docs","to":"d2"}"#), &f.root);
+        assert!(c.can_run());
+        fifo(&f.root.join("docs/late"));
+        let root = f.root.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let out = run(&f, &c);
+            let _ = tx.send((out.error.is_some(), f));
+        });
+        let (failed, _f) = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the copy waits for the pipe");
+        assert!(failed);
+        assert!(!root.join("d2").exists());
+        assert!(fs::symlink_metadata(root.join("docs/late"))
+            .unwrap()
+            .file_type()
+            .is_fifo());
+
+        // Each place that reads a file refuses one the same way.
+        let pipe = root.join("docs/late");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let go = AtomicBool::new(false);
+            let cp = Copying {
+                budget: 10,
+                cancel: &go,
+                nonce: "",
+                entries: COPY_ENTRY_LIMIT,
+            };
+            let hashed = tree_hash(&pipe, &cp).is_err();
+            let mut cp = cp;
+            let copied = copy_new(&pipe, &pipe.with_extension("c"), &mut cp).is_err();
+            let _ = tx.send((hashed, copied, open_file(&pipe).is_err()));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("a read waits for the pipe");
+        assert_eq!(got, (true, true, true));
+        assert!(!root.join("docs/late.c").exists());
+    }
+
     #[test]
     fn copies_keep_contents_and_do_not_overwrite() {
         let f = folder();
@@ -2329,6 +2471,7 @@ mod tests {
             Why::BadName("p".into()),
             Why::Missing("p".into()),
             Why::Link("p".into()),
+            Why::Special("p".into()),
             Why::Exists("p".into()),
             Why::CaseClash("p".into(), "q".into()),
             Why::NotAFolder("p".into()),
@@ -2767,7 +2910,10 @@ mod tests {
         for _ in 0..2 {
             let u = script_runs::undo(&out.run_dir, true).unwrap();
             assert!(!u.complete && u.restored == 0, "{u:?}");
-            assert!(u.skipped.iter().any(|s| s.contains("미뤘습니다")), "{u:?}");
+            // The copy waits on the move's path: one line names that path, both
+            // steps are counted.
+            assert!(u.left == 2 && u.skipped.len() == 1, "{u:?}");
+            assert!(u.skipped[0].contains("c.txt"), "{u:?}");
             assert_eq!(read(b.clone()), "theirs");
             assert_eq!(read(f.root.join("c.txt")), "a");
             let on_disk = script_runs::read_log(&journal).unwrap();
@@ -2830,6 +2976,179 @@ mod tests {
         let u = script_runs::undo(&out.run_dir, true).unwrap();
         assert!(u.complete, "{u:?}");
         assert_eq!(tree(&f.root), before);
+    }
+
+    /// A made folder waits while a later step that goes back into it is left: once
+    /// that is sorted out, undoing again finishes (it is not removed while empty).
+    #[test]
+    fn an_undo_keeps_a_made_folder_a_waiting_step_goes_back_into() {
+        let f = folder();
+        let before = tree(&f.root);
+        let c = check(
+            &plan(
+                r#"{"op":"mkdir","path":"n"},{"op":"copy","from":"a.txt","to":"n/c.txt"},{"op":"move","from":"n/c.txt","to":"z.txt"}"#,
+            ),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        let out = run(&f, &c);
+        assert!(out.error.is_none(), "{:?}", out.error);
+        let (z, z2) = (f.root.join("z.txt"), f.root.join("z2.txt"));
+        fs::rename(&z, &z2).unwrap();
+        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        assert!(!u.complete && u.restored == 0 && u.left == 3, "{u:?}");
+        assert!(f.root.join("n").is_dir(), "{u:?}");
+        fs::rename(&z2, &z).unwrap();
+        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        assert!(u.complete, "{u:?}");
+        assert_eq!(tree(&f.root), before);
+    }
+
+    /// A step inside a held path waits too: a copied folder moved on, with someone
+    /// else's empty folder put where it was, is left whole, in one line per path.
+    #[test]
+    fn an_undo_waits_with_what_a_copy_made_inside_a_held_path() {
+        let f = folder();
+        fs::write(f.root.join("docs/e.txt"), "e").unwrap();
+        fs::write(f.root.join("docs/g.txt"), "g").unwrap();
+        let before = tree(&f.root);
+        let c = check(
+            &plan(r#"{"op":"copy","from":"docs","to":"d2"},{"op":"move","from":"d2","to":"d3"}"#),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        let out = run(&f, &c);
+        assert!(out.error.is_none(), "{:?}", out.error);
+        let d2 = f.root.join("d2");
+        fs::create_dir(&d2).unwrap();
+        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        assert!(!u.complete && u.restored == 0, "{u:?}");
+        // The move, three copied files and the copied folder.
+        assert_eq!(u.left, 5, "{u:?}");
+        assert!(d2.is_dir(), "their folder stays: {u:?}");
+        assert_eq!(tree(&f.root.join("d3")), vec!["b.txt", "e.txt", "g.txt"]);
+        assert_eq!(u.skipped.len(), 2, "{u:?}");
+        assert!(u.skipped[1].contains("2건 더 미뤘습니다"), "{u:?}");
+        fs::remove_dir(&d2).unwrap();
+        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        assert!(u.complete, "{u:?}");
+        assert_eq!(tree(&f.root), before);
+    }
+
+    /// A made folder whose parent became a link out of the working folder is left,
+    /// and so is the empty folder the link leads to.
+    #[cfg(unix)]
+    #[test]
+    fn an_undo_does_not_follow_a_link_to_remove_a_made_folder() {
+        let f = folder();
+        let c = check(
+            &plan(r#"{"op":"mkdir","path":"n"},{"op":"mkdir","path":"n/x"}"#),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        let out = run(&f, &c);
+        assert!(out.error.is_none(), "{:?}", out.error);
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir(outside.path().join("x")).unwrap();
+        let n = f.root.join("n");
+        fs::rename(&n, f.root.join("n_moved")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &n).unwrap();
+        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        assert!(!u.complete, "{u:?}");
+        assert!(outside.path().join("x").is_dir(), "{u:?}");
+    }
+
+    /// A move journaled but not made, with someone else's file at its target: the
+    /// line names both, so the user knows which one is in the way.
+    #[test]
+    fn an_undone_move_that_is_left_names_both_paths() {
+        let f = folder();
+        let c = check(
+            &plan(r#"{"op":"move","from":"a.txt","to":"m.txt"}"#),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        let out = run(&f, &c);
+        assert!(out.error.is_none(), "{:?}", out.error);
+        // As if the run stopped after the journal, before the move, and someone
+        // else then wrote m.txt.
+        fs::rename(f.root.join("m.txt"), f.root.join("a.txt")).unwrap();
+        fs::write(f.root.join("m.txt"), "theirs").unwrap();
+        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        assert!(!u.complete && u.left == 1, "{u:?}");
+        assert!(
+            u.skipped[0].contains("a.txt") && u.skipped[0].contains("m.txt"),
+            "{u:?}"
+        );
+        assert_eq!(read(f.root.join("m.txt")), "theirs");
+        assert_eq!(read(f.root.join("a.txt")), "a");
+    }
+
+    /// A crash between making a folder (or renaming a copy into place) and its
+    /// record leaves it behind: undo does not take it, but says it may be there.
+    #[test]
+    fn an_undo_after_a_crash_before_the_record_says_what_may_be_left() {
+        for (acts, name) in [
+            (r#"{"op":"mkdir","path":"n"}"#, "n"),
+            (r#"{"op":"copy","from":"a.txt","to":"c.txt"}"#, "c.txt"),
+        ] {
+            let f = folder();
+            let c = check(&plan(acts), &f.root);
+            assert!(c.can_run(), "{:?}", c.problems);
+            let out = run(&f, &c);
+            assert!(out.error.is_none(), "{:?}", out.error);
+            let journal = out.run_dir.join("log.json");
+            let mut log = script_runs::read_log(&journal).unwrap();
+            // Only the intent made it to the journal.
+            log.entries.truncate(1);
+            assert!(matches!(log.entries[0], Entry::Intent { .. }), "{log:?}");
+            script_runs::write_log(&journal, &log).unwrap();
+            let u = script_runs::undo(&out.run_dir, true).unwrap();
+            assert!(u.complete && u.restored == 0, "{u:?}");
+            assert!(f.root.join(name).exists(), "{name}");
+            assert_eq!(u.maybe_left.len(), 1, "{u:?}");
+            assert!(u.maybe_left[0].contains("남았을 수 있습니다"), "{u:?}");
+            assert!(u.maybe_left[0].contains(name), "{u:?}");
+        }
+    }
+
+    /// A finished run leaves no such line.
+    #[test]
+    fn an_undo_of_a_finished_run_says_nothing_may_be_left() {
+        let f = folder();
+        let c = check(
+            &plan(r#"{"op":"mkdir","path":"n"},{"op":"copy","from":"docs","to":"d2"}"#),
+            &f.root,
+        );
+        let out = run(&f, &c);
+        assert!(out.error.is_none(), "{:?}", out.error);
+        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        assert!(u.complete && u.maybe_left.is_empty(), "{u:?}");
+    }
+
+    /// A copied file that cannot be read is not said to have changed.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_copy_is_told_as_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = folder();
+        let c = check(
+            &plan(r#"{"op":"copy","from":"a.txt","to":"c.txt"}"#),
+            &f.root,
+        );
+        let out = run(&f, &c);
+        assert!(out.error.is_none(), "{:?}", out.error);
+        let copy = f.root.join("c.txt");
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&copy).is_ok() {
+            eprintln!("files stay readable here (root?); skipped");
+            return;
+        }
+        let u = script_runs::undo(&out.run_dir, true).unwrap();
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!u.complete, "{u:?}");
+        assert!(u.skipped[0].contains("읽을 수 없어"), "{u:?}");
+        assert!(!u.skipped[0].contains("바뀌어"), "{u:?}");
     }
 
     /// A copy moved on twice, and a folder copied and moved, undo whole.
@@ -2948,7 +3267,31 @@ mod tests {
         assert_eq!(cp.entries, 0);
         let e = copy_new(&f.root.join("a.txt"), &f.root.join("d3"), &mut cp).unwrap_err();
         assert!(e.to_string().contains("more than"), "{e}");
+        // Told in the user's language, like the check's own reason.
+        assert_eq!(in_words(&e, true), Why::CopyTooMany.message(true));
         assert!(!f.root.join("d3").exists());
+    }
+
+    /// Without random numbers a run stops before it makes its folder: no empty run
+    /// is left to be listed or undone.
+    #[test]
+    fn a_run_without_random_numbers_leaves_no_run_folder() {
+        let f = folder();
+        let c = check(
+            &plan(r#"{"op":"copy","from":"a.txt","to":"c.txt"}"#),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        NO_RANDOM.with(|n| n.set(true));
+        let out = execute(&c, &f.runs, &AtomicBool::new(false), false);
+        NO_RANDOM.with(|n| n.set(false));
+        let Err(e) = out else {
+            panic!("ran without random numbers");
+        };
+        assert!(e.to_string().contains("random"), "{e}");
+        let runs = fs::read_dir(&f.runs).map(|d| d.count()).unwrap_or(0);
+        assert_eq!(runs, 0);
+        assert!(!f.root.join("c.txt").exists());
     }
 
     /// Each run picks its own random nonce (64 bits) and writes a copy under a

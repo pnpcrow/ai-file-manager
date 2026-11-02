@@ -470,10 +470,27 @@ fn differs_only_in_case(a: &str, b: &str) -> bool {
 }
 
 /// Whether `a` and `b` are the same directory entry (e.g. `a.txt` and `A.txt` on a
-/// file system that ignores case). Symlinks are not followed.
+/// file system that ignores case). Symlinks are not followed. Two names of one file
+/// (a hard link) that differ in more than case are two entries: renaming one onto
+/// the other would do nothing and report success.
 #[cfg(unix)]
 fn same_entry(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
+    let case_only = match (name(a), name(b)) {
+        (Some(x), Some(y)) => differs_only_in_case(&x, &y),
+        _ => false,
+    };
+    // On a file system that keeps case, `A.txt` beside `a.txt` is listed itself.
+    let listed = |p: &Path| {
+        let (Some(dir), Some(n)) = (p.parent(), p.file_name()) else {
+            return false;
+        };
+        fs::read_dir(dir).is_ok_and(|mut r| r.any(|e| e.is_ok_and(|e| e.file_name() == n)))
+    };
+    if !case_only || listed(b) {
+        return false;
+    }
     match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
         (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
         _ => false,
@@ -1043,6 +1060,27 @@ mod rename_tests {
         assert!(!differs_only_in_case("a.txt", "b.txt"));
         assert_eq!(fs::read_to_string(&a).unwrap(), "a");
         assert_eq!(fs::read_to_string(tmp.path().join("b.txt")).unwrap(), "b");
+    }
+
+    /// A second name of the same file (a hard link) is another item: renaming onto
+    /// it is refused, not a silent no-op that reports success.
+    #[cfg(unix)]
+    #[test]
+    fn a_hard_link_of_the_same_file_is_a_name_taken() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a.txt");
+        fs::write(&a, "a").unwrap();
+        fs::hard_link(&a, tmp.path().join("b.txt")).unwrap();
+        assert_eq!(rename_problem(&a, "b.txt"), Some(RenameError::Exists));
+        assert_eq!(rename_entry(&a, "b.txt"), Err(RenameError::Exists));
+        assert!(a.exists() && tmp.path().join("b.txt").exists());
+        // The same for a link whose name differs only in case, where case is kept.
+        let upper = tmp.path().join("A.txt");
+        if fs::hard_link(&a, &upper).is_ok() {
+            assert_eq!(rename_problem(&a, "A.txt"), Some(RenameError::Exists));
+            assert_eq!(rename_entry(&a, "A.txt"), Err(RenameError::Exists));
+            assert!(a.exists() && upper.exists());
+        }
     }
 }
 

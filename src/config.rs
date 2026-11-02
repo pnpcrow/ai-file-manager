@@ -2433,7 +2433,13 @@ impl AppConfig {
         };
         let parked = self.ai.key(LEGACY_CONNECTION_ID);
         if self.ai.connection(&id).is_some() && self.ai.key(&id).is_empty() && !parked.is_empty() {
-            *self.ai.key_mut(&id) = parked;
+            let slot = self.ai.keys.entry(id).or_default();
+            slot.key = parked;
+            // The key store gave an empty entry: the key is not stored until the next
+            // save, so it must not show as stored.
+            if slot.status == KeyStatus::Stored {
+                slot.status = KeyStatus::NoKey;
+            }
         }
     }
 
@@ -2527,6 +2533,13 @@ impl AppConfig {
                 true
             }
             Err(e) => {
+                if e.may_have_written() {
+                    // The timed-out write may still land. Until a later move succeeds,
+                    // the entry is deleted before anything is read, so a key the user
+                    // keeps for this run only is not loaded on the next start (#8).
+                    self.set_key_flags(&id, None, Some(true));
+                    self.update_pending_deletes(std::slice::from_ref(&id), &[]);
+                }
                 self.ai.keys.insert(
                     id.clone(),
                     KeySlot::loaded(key, KeyStatus::LegacyPending(e.to_string())),

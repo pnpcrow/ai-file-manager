@@ -542,8 +542,13 @@ pub struct Undone {
     pub skipped: Vec<String>,
     /// Every step of the run is undone now.
     pub complete: bool,
-    /// Of `skipped`, those that would have to cross drives: trying again does not help.
+    /// Of `left`, those that would have to cross drives: trying again does not help.
     pub other_drive: usize,
+    /// How many steps are left undone. `skipped` can say several of them in one line.
+    pub left: usize,
+    /// What a run stopped short of recording may have left behind (a folder made or
+    /// a copy renamed just before a crash). It is not undone: it may not be the run's.
+    pub maybe_left: Vec<String>,
 }
 
 /// Puts back what the run in `run_dir` changed, newest first. What the run created
@@ -578,28 +583,52 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
     // inside or above one) waits for them, so it never acts on what is there now
     // and is not counted done while a later step still needs its path.
     let mut held: Vec<PathBuf> = Vec::new();
+    // One line per held path for the steps waiting on it: (that path, the line,
+    // how many more wait on it).
+    let mut waiting: Vec<(PathBuf, usize, usize)> = Vec::new();
+    // Paths a step that could not be undone already named: one waiting on the same
+    // path adds no line of its own.
+    let mut named: Vec<PathBuf> = Vec::new();
     for (i, e) in log.entries.iter().enumerate().rev() {
         if log.done.contains(&i) {
             continue;
         }
         let paths = touched(e);
-        // A made folder is removed only when empty, so one above a held path can
-        // try: it stays while anything is left in it.
-        let made = matches!(e, Entry::MadeDir { .. });
-        if paths.iter().any(|p| {
+        // A made folder above a held path waits too: removing it (once empty)
+        // would take away the place the later step goes back to.
+        let holder = paths.iter().find_map(|p| {
             held.iter()
-                .any(|h| p.starts_with(h) || (!made && h.starts_with(p)))
-        }) {
+                .find(|h| under(p, h, FOLD_CASE) || under(h, p, FOLD_CASE))
+                .cloned()
+        });
+        if let Some(h) = holder {
             held.extend(paths.iter().map(|p| p.to_path_buf()));
-            let at = paths[0].display();
-            out.skipped.push(if is_ko {
-                format!(
+            out.left += 1;
+            let at = paths[0];
+            if named.iter().any(|n| same_path(n, at)) {
+                continue;
+            }
+            if let Some(w) = waiting.iter_mut().find(|w| same_path(&w.0, &h)) {
+                w.2 += 1;
+                continue;
+            }
+            waiting.push((h, out.skipped.len(), 0));
+            let at = at.display();
+            out.skipped.push(match (e, is_ko) {
+                (Entry::MadeDir { path }, true) => format!(
+                    "'{at}' 폴더는 안에서 뒤 단계를 되돌리지 못해 미뤘습니다. 그 단계를 정리한 뒤 다시 되돌려 주세요: {}",
+                    left_in(path).join(", ")
+                ),
+                (Entry::MadeDir { path }, false) => format!(
+                    "Left the folder '{at}' for later: a later step in it could not be undone. Undo again once that is sorted out: {}",
+                    left_in(path).join(", ")
+                ),
+                (_, true) => format!(
                     "'{at}'은(는) 같은 경로의 뒤 단계를 되돌리지 못해 미뤘습니다. 그 단계를 정리한 뒤 다시 되돌려 주세요"
-                )
-            } else {
-                format!(
+                ),
+                (_, false) => format!(
                     "Left '{at}' for later: a later step on the same path could not be undone. Undo again once that is sorted out"
-                )
+                ),
             });
             continue;
         }
@@ -607,8 +636,10 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
         let mut crossed = false;
         // A made folder kept for what is left in it, and those names.
         let mut kept: Option<Vec<String>> = None;
-        // A copied file left because it is no longer what the copy wrote.
+        // A copied file left because it is no longer what the copy wrote, or
+        // because it cannot be read to tell.
         let mut changed = false;
+        let mut unreadable = false;
         let mut mv = |from: &Path, to: &Path| match move_path(from, to) {
             Ok(()) => true,
             Err(e) => {
@@ -655,11 +686,21 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
             Entry::Copied { path, len, sha256 } => match fs::symlink_metadata(path) {
                 Err(_) => true,
                 Ok(m) if !parent_inside(path, &root) || !m.is_file() => false,
-                Ok(m) if m.len() != *len || file_sha256(path).ok().as_ref() != Some(sha256) => {
+                Ok(m) if m.len() != *len => {
                     changed = true;
                     false
                 }
-                Ok(_) => mv(path, &slot(&away, i, path)),
+                Ok(_) => match file_sha256(path) {
+                    Ok(h) if h == *sha256 => mv(path, &slot(&away, i, path)),
+                    Ok(_) => {
+                        changed = true;
+                        false
+                    }
+                    Err(_) => {
+                        unreadable = true;
+                        false
+                    }
+                },
             },
             // Whatever is at `to` is not the run's without a `Created` entry.
             Entry::Intent { part: None, .. } => true,
@@ -708,18 +749,32 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
             continue;
         }
         held.extend(paths.iter().map(|p| p.to_path_buf()));
+        named.extend(paths.iter().map(|p| p.to_path_buf()));
+        out.left += 1;
         if let Some(names) = kept {
             out.skipped.push(if is_ko {
                 format!(
-                    "'{}' 폴더는 이번 작업이 기록하지 않은 항목이 들어 있어 그 위 폴더와 함께 남겨 두었습니다: {}",
+                    "'{}' 폴더는 안에 남은 것이 있어 그 위 폴더와 함께 남겨 두었습니다: {}",
                     at.display(),
                     names.join(", ")
                 )
             } else {
                 format!(
-                    "Kept the folder '{}' and the folders above it: it holds what the run did not record: {}",
+                    "Kept the folder '{}' and the folders above it: these are still in it: {}",
                     at.display(),
                     names.join(", ")
+                )
+            });
+        } else if unreadable {
+            out.skipped.push(if is_ko {
+                format!(
+                    "'{}'은(는) 읽을 수 없어 복사한 그대로인지 알 수 없으므로 남겨 두었습니다",
+                    at.display()
+                )
+            } else {
+                format!(
+                    "Kept '{}': it cannot be read to tell whether it is still as copied",
+                    at.display()
                 )
             });
         } else if changed {
@@ -744,6 +799,21 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
                     at.display()
                 )
             });
+        } else if let Entry::Moved { to, .. } = e {
+            // Both names: what is in the way may be at either.
+            out.skipped.push(if is_ko {
+                format!(
+                    "'{}'은(는) 되돌리지 못했습니다('{}'에서 되돌려 옮길 수 없음): 다른 것이 있거나 종류가 바뀌었거나 작업 폴더 밖입니다",
+                    at.display(),
+                    to.display()
+                )
+            } else {
+                format!(
+                    "Could not undo '{}' (moving it back from '{}'): something else is there, its kind changed, or it is outside the working folder",
+                    at.display(),
+                    to.display()
+                )
+            });
         } else {
             out.skipped.push(if is_ko {
                 format!(
@@ -758,12 +828,74 @@ pub(crate) fn undo_in(run_dir: &Path, log: &mut RunLog, is_ko: bool) -> Undone {
             });
         }
     }
+    for (_, line, more) in waiting {
+        if more > 0 {
+            out.skipped[line].push_str(&if is_ko {
+                format!(" (같은 이유로 {more}건 더 미뤘습니다)")
+            } else {
+                format!(" ({more} more left for later the same way)")
+            });
+        }
+    }
+    out.maybe_left = maybe_left(log, &root, is_ko);
     out.complete = log.done.len() == log.entries.len();
     log.undone = out.complete;
     out
 }
 
+/// Lines for what a crash between an act and its record may have left: a folder
+/// made, or a copy renamed into place, with no entry saying so. Whatever is there
+/// may be someone else's, so it is only told, never taken back.
+fn maybe_left(log: &RunLog, root: &Path, is_ko: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (i, e) in log.entries.iter().enumerate() {
+        let Entry::Intent { to, .. } = e else {
+            continue;
+        };
+        let recorded = log.entries[i + 1..].iter().any(|later| match later {
+            Entry::Created { path, .. } | Entry::MadeDir { path } | Entry::Copied { path, .. } => {
+                path == to
+            }
+            _ => false,
+        });
+        if recorded || !parent_inside(to, root) || fs::symlink_metadata(to).is_err() {
+            continue;
+        }
+        lines.push(if is_ko {
+            format!(
+                "'{}'은(는) 작업이 기록을 남기기 전에 멈춰 남았을 수 있습니다. 이번 작업이 만든 것인지 확인하고 필요하면 직접 정리해 주세요",
+                to.display()
+            )
+        } else {
+            format!(
+                "'{}' may have been left behind: the run stopped before recording it. Check whether the run made it and tidy it up yourself if needed",
+                to.display()
+            )
+        });
+    }
+    lines
+}
+
 /// The paths in the working folder an entry's undo acts on.
+/// Whether names differing only in case are one file: on Windows and macOS (as their
+/// usual file systems are set up), not on Linux. A file system set up the other way
+/// (a case-sensitive APFS volume, a case-insensitive folder on Linux) is not told.
+const FOLD_CASE: bool = cfg!(any(windows, target_os = "macos"));
+
+/// Whether `a` is `b` or inside it, without regard to case when `fold`.
+fn under(a: &Path, b: &Path, fold: bool) -> bool {
+    if !fold {
+        return a.starts_with(b);
+    }
+    let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    lower(a).starts_with(lower(b))
+}
+
+/// Whether `a` and `b` name the same path, as this system compares names.
+fn same_path(a: &Path, b: &Path) -> bool {
+    under(a, b, FOLD_CASE) && under(b, a, FOLD_CASE)
+}
+
 fn touched(e: &Entry) -> Vec<&Path> {
     match e {
         Entry::Trashed { original, .. } | Entry::BackedUp { original, .. } => vec![original],
@@ -1011,7 +1143,7 @@ mod tests {
                 restored: 1,
                 skipped: vec![],
                 complete: true,
-                other_drive: 0,
+                ..Default::default()
             }
         );
         assert_eq!(read(f.root.join("docs/b.txt")), "b");
@@ -1180,6 +1312,50 @@ mod tests {
         assert_eq!((u.restored, u.complete), (0, false), "{u:?}");
         assert!(!away.join("x").exists());
         assert_eq!(read(f.root.join("docs/x")), "a");
+    }
+
+    /// Paths are held as the system compares names: without regard to case on
+    /// Windows and macOS, exactly on Linux (#30).
+    #[test]
+    fn held_paths_compare_as_the_system_does() {
+        let (a, b) = (Path::new("/w/Docs/x.txt"), Path::new("/w/docs"));
+        assert!(under(a, b, true));
+        assert!(!under(a, b, false));
+        assert!(under(a, Path::new("/w/Docs"), false));
+        assert!(!under(Path::new("/w/docsx"), b, true));
+        assert_eq!(FOLD_CASE, cfg!(any(windows, target_os = "macos")));
+        assert_eq!(same_path(a, Path::new("/w/docs/X.TXT")), FOLD_CASE);
+    }
+
+    /// On Linux a copy named like a held one but for case is another file, and is
+    /// undone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_path_differing_in_case_is_not_held_on_linux() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("work");
+        let run_dir = tmp.path().join("runs/r1");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+        let (upper, lower) = (root.join("A.txt"), root.join("a.txt"));
+        fs::write(&upper, "x").unwrap();
+        fs::write(&lower, "y").unwrap();
+        let copied = |p: &Path| Entry::Copied {
+            path: p.to_path_buf(),
+            len: 1,
+            sha256: file_sha256(p).unwrap(),
+        };
+        let mut log = RunLog {
+            root,
+            entries: vec![copied(&upper), copied(&lower)],
+            notes: Vec::new(),
+            undone: false,
+            done: Vec::new(),
+        };
+        fs::write(&lower, "changed").unwrap();
+        let u = undo_in(&run_dir, &mut log, false);
+        assert!(!upper.exists(), "{u:?}");
+        assert_eq!(fs::read_to_string(&lower).unwrap(), "changed");
     }
 
     #[test]

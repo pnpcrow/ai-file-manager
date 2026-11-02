@@ -1830,8 +1830,8 @@ impl ModelInstallerHub {
             "Dateien und Laufzeit, die eine andere Funktion nutzt, bleiben erhalten.",
         ]));
         // Close comes first (also the first Tab stop) and holds the focus when the
-        // dialog opens; turning off and deleting answer only a pointer click, so no key
-        // press can remove model files.
+        // dialog opens, so Enter or Space right away closes it; the other two answer a
+        // click, Enter or Space once Tab reaches them, and a screen reader's press.
         let mut choice = None;
         ui.horizontal(|ui| {
             let close =
@@ -1852,7 +1852,7 @@ impl ModelInstallerHub {
                     "Nur ausschalten",
                 ])),
             );
-            if ui_kit::pointer_clicked(&only_off) {
+            if only_off.clicked() {
                 choice = Some(false);
             }
             let delete = ui.add_enabled(
@@ -1866,7 +1866,7 @@ impl ModelInstallerHub {
                     "Ausschalten und Dateien löschen",
                 ])),
             );
-            if ui_kit::pointer_clicked(&delete) {
+            if delete.clicked() {
                 choice = Some(true);
             }
         });
@@ -2169,7 +2169,11 @@ mod tests {
         }
     }
 
-    fn keys_frame(hub: &mut ModelInstallerHub, ctx: &egui::Context, keys: &[egui::Key]) {
+    fn keys_frame(
+        hub: &mut ModelInstallerHub,
+        ctx: &egui::Context,
+        keys: &[egui::Key],
+    ) -> egui::FullOutput {
         let events = keys
             .iter()
             .map(|&key| egui::Event::Key {
@@ -2189,50 +2193,109 @@ mod tests {
             events,
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| {
+        ctx.run(input, |ctx| {
             hub.render_dialogs(ctx, &I18n::new(crate::config::Language::Korean))
-        });
+        })
     }
 
-    /// No key sequence turns a feature off or deletes its model files: Close is the
-    /// first Tab stop and the other two buttons answer only a pointer click.
+    /// Turning a model off and deleting its files work from the keyboard (#28): Tab
+    /// reaches each of the two buttons, which tells a screen reader its label, and
+    /// Enter or Space on it answers.
     #[test]
-    fn tab_then_enter_or_space_does_not_remove_model_files() {
+    fn tab_then_enter_or_space_turns_the_model_off() {
         use egui::Key::{Enter, Space, Tab};
-        let mut sequences: Vec<Vec<Vec<egui::Key>>> = vec![
-            vec![vec![Tab, Enter]],
-            vec![vec![Tab, Space]],
-            vec![
-                vec![Tab],
-                vec![Tab],
-                vec![Enter],
-                vec![Tab],
-                vec![Tab],
-                vec![Tab],
-                vec![Space],
-            ],
-        ];
-        // Each of the first four Tab stops, then Enter or Space in its own frame.
-        for tabs in 1..=4 {
+        for (tabs, name) in [(1, "끄기만 하기"), (2, "끄고 파일도 지우기")] {
             for press in [Enter, Space] {
-                let mut frames = vec![vec![Tab]; tabs];
-                frames.push(vec![press]);
-                sequences.push(frames);
+                let tmp = tempfile::tempdir().unwrap();
+                let mut hub = ModelInstallerHub::new(Some(Layout::new(tmp.path().join("data"))));
+                hub.dialog = Some(HubDialog::Remove {
+                    feature: Feature::Classify,
+                    freed: 1,
+                });
+                let ctx = egui::Context::default();
+                keys_frame(&mut hub, &ctx, &[]);
+                keys_frame(&mut hub, &ctx, &[]);
+                let mut heard = Vec::new();
+                for _ in 0..tabs {
+                    let out = keys_frame(&mut hub, &ctx, &[Tab]);
+                    heard = out.platform_output.events;
+                }
+                // What a screen reader is told when the button gets the focus.
+                let told = heard.iter().any(|e| {
+                    matches!(e, egui::output::OutputEvent::FocusGained(i)
+                        if i.typ == egui::WidgetType::Button && i.label.as_deref() == Some(name))
+                });
+                assert!(told, "{heard:?}");
+                keys_frame(&mut hub, &ctx, &[press]);
+                assert!(hub.change.is_some(), "{name} {press:?}");
             }
         }
-        for frames in sequences {
+    }
+
+    /// A pointer click on each button of the dialog: the two that turn the model off
+    /// (one also deletes its files) answer it.
+    #[test]
+    fn a_pointer_click_turns_the_model_off() {
+        let open = || {
             let tmp = tempfile::tempdir().unwrap();
             let mut hub = ModelInstallerHub::new(Some(Layout::new(tmp.path().join("data"))));
             hub.dialog = Some(HubDialog::Remove {
                 feature: Feature::Classify,
                 freed: 1,
             });
-            let ctx = egui::Context::default();
-            keys_frame(&mut hub, &ctx, &[]);
-            for keys in &frames {
-                keys_frame(&mut hub, &ctx, keys);
+            (tmp, hub, egui::Context::default())
+        };
+        // The dialog's buttons, found by moving the focus along them.
+        let (_tmp, mut hub, ctx) = open();
+        keys_frame(&mut hub, &ctx, &[]);
+        let mut rects = Vec::new();
+        for _ in 0..8 {
+            keys_frame(&mut hub, &ctx, &[egui::Key::Tab]);
+            let at = ctx
+                .memory(|m| m.focused())
+                .and_then(|id| ctx.read_response(id));
+            if let Some(r) = at.filter(|r| r.sense.click) {
+                if !rects.contains(&r.rect) {
+                    rects.push(r.rect);
+                }
             }
-            assert!(hub.change.is_none(), "{frames:?}");
+        }
+        assert!(rects.len() >= 3, "{rects:?}");
+        let mut answered = 0;
+        for rect in rects {
+            let (_tmp, mut hub, ctx) = open();
+            keys_frame(&mut hub, &ctx, &[]);
+            keys_frame(&mut hub, &ctx, &[]);
+            click_frame(&mut hub, &ctx, rect.center());
+            keys_frame(&mut hub, &ctx, &[]);
+            answered += usize::from(hub.change.is_some());
+        }
+        assert_eq!(answered, 2);
+    }
+
+    /// Moves the pointer to `pos`, then presses and lets go there, each in its own
+    /// frame a moment apart.
+    fn click_frame(hub: &mut ModelInstallerHub, ctx: &egui::Context, pos: egui::Pos2) {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let steps = [egui::Event::PointerMoved(pos), button(true), button(false)];
+        for (i, event) in steps.into_iter().enumerate() {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                time: Some(10.0 + 0.05 * i as f64),
+                events: vec![event],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                hub.render_dialogs(ctx, &I18n::new(crate::config::Language::Korean))
+            });
         }
     }
 

@@ -752,6 +752,80 @@ fn key_written_late_after_a_timeout_is_deleted_on_the_next_run() {
         .contains("stale_key_in_store"));
 }
 
+/// #8: moving the plaintext key times out, the user keeps it for this run only, and the
+/// timed-out write lands later. The next start deletes it instead of loading it.
+#[test]
+fn legacy_key_written_late_after_a_timed_out_move_is_not_loaded() {
+    let dir = tempdir().unwrap();
+    let path = write_v0(&dir, "OpenAiApi", "https://api.openai.com/v1", "g", KEY);
+    let store = Arc::new(MemoryKeyStore::new());
+    store.set_timing_out(true);
+    let mut cfg = load(&path, &store);
+    assert!(cfg.ai.needs_legacy_key_decision());
+    assert_eq!(cfg.ai.script_key().expose(), KEY, "usable while undecided");
+
+    cfg.ai.resolve_legacy_key(LegacyKeyChoice::ThisRunOnly);
+    cfg.save_with_key_store(&path).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(!text.contains(KEY), "{}", text);
+    assert!(text.contains("stale_key_in_store"), "{}", text);
+
+    // The timed-out call completes after the app gave up on it.
+    store.set_timing_out(false);
+    store.set(LEGACY_CONNECTION_ID, &KEY.into()).unwrap();
+
+    let next = load(&path, &store);
+    assert_eq!(next.ai.script_key().expose(), "", "late key was loaded");
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID), None);
+    assert!(!fs::read_to_string(&path)
+        .unwrap()
+        .contains("stale_key_in_store"));
+
+    // A delete that keeps failing: the key is still not used, and the marker stays.
+    let dir = tempdir().unwrap();
+    let path = write_v0(&dir, "OpenAiApi", "https://api.openai.com/v1", "g", KEY);
+    let store = Arc::new(MemoryKeyStore::new());
+    store.set_timing_out(true);
+    let mut cfg = load(&path, &store);
+    cfg.ai.resolve_legacy_key(LegacyKeyChoice::ThisRunOnly);
+    cfg.save_with_key_store(&path).unwrap();
+    store.set_timing_out(false);
+    store.set(LEGACY_CONNECTION_ID, &KEY.into()).unwrap();
+    store.set_failing_deletes(true);
+    let next = load(&path, &store);
+    assert_eq!(next.ai.script_key().expose(), "", "late key was loaded");
+    assert!(matches!(
+        next.ai.script_key_status(),
+        KeyStatus::StaleKeyNotRemoved(_)
+    ));
+    assert!(fs::read_to_string(&path)
+        .unwrap()
+        .contains("stale_key_in_store"));
+}
+
+/// #8, "later": the key stays in config.json, and once the key store answers the next
+/// start moves it as before (the timed-out write does not leave a marker behind).
+#[test]
+fn legacy_key_left_for_later_after_a_timed_out_move_still_moves() {
+    let dir = tempdir().unwrap();
+    let path = write_v0(&dir, "OpenAiApi", "https://api.openai.com/v1", "g", KEY);
+    let store = Arc::new(MemoryKeyStore::new());
+    store.set_timing_out(true);
+    let mut cfg = load(&path, &store);
+    cfg.ai.resolve_legacy_key(LegacyKeyChoice::Later);
+    cfg.save_with_key_store(&path).unwrap();
+    assert!(fs::read_to_string(&path).unwrap().contains(KEY));
+
+    store.set_timing_out(false);
+    let next = load(&path, &store);
+    assert_eq!(*next.ai.script_key_status(), KeyStatus::Stored);
+    assert_eq!(next.ai.script_key().expose(), KEY);
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID).as_deref(), Some(KEY));
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(!text.contains(KEY), "{}", text);
+    assert!(!text.contains("stale_key_in_store"), "{}", text);
+}
+
 #[test]
 fn previous_release_still_finds_its_provider_settings() {
     // (provider, endpoint as the previous release wrote it, endpoint written back).
@@ -1354,9 +1428,33 @@ fn an_empty_key_store_entry_never_leads_to_deleting_the_parked_key() {
         Some(KEY),
         "key lost"
     );
+    // Not stored yet, so not shown as stored.
+    assert_ne!(*next.ai.key_status(&id), KeyStatus::Stored);
     next.save_with_key_store(&path).unwrap();
+    assert_eq!(*next.ai.key_status(&id), KeyStatus::Stored);
     assert_eq!(store.peek(&id).as_deref(), Some(KEY));
     assert_eq!(store.peek(LEGACY_CONNECTION_ID), None);
+}
+
+#[test]
+fn typing_the_parked_key_itself_keeps_the_offer_and_adopting_it_works() {
+    // Probes S9d/S9d2: the user types the same key as the parked one. The question
+    // stays (the key is the old one, not their own), and "Use it here" ends the
+    // adoption: the key is stored for the connection and the parked entry goes.
+    let dir = tempdir().unwrap();
+    let path = write_v0(&dir, "BuiltInSmartSynthesizer", "", "m", KEY);
+    let store = Arc::new(MemoryKeyStore::new());
+    let mut cfg = load(&path, &store);
+    let id = cfg.ai.add_connection(ConnectionPreset::Custom);
+    cfg.ai.routes.script = FeatureRoute::External(id.clone());
+    *cfg.ai.key_mut(&id) = KEY.into();
+    cfg.ai.drop_offer_for_keyed_connection();
+    assert_eq!(cfg.ai.parked_key_offer.as_deref(), Some(id.as_str()));
+    assert!(cfg.adopt_parked_key(&id));
+    cfg.save_with_key_store(&path).unwrap();
+    assert_eq!(store.peek(&id).as_deref(), Some(KEY));
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID), None);
+    assert!(!cfg.ai.legacy_key_parked);
 }
 
 #[test]

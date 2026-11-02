@@ -733,6 +733,36 @@ fn an_update_keeps_the_previous_version_for_one_more_launch_and_can_roll_back() 
     assert!(!w2.layout.blob(&old_model).exists());
 }
 
+/// The old LFM2-350M-Extract question reader (`query-extract`) is no longer a
+/// feature: its record is dropped at start and its file deleted; other files stay.
+#[test]
+fn a_retired_question_reader_is_removed_at_start() {
+    let w = world(8);
+    install(&w, Feature::Classify);
+    let kept = w.manifest.features[0].files[0].sha256.clone();
+    let old_sha = format!("{:064x}", 7);
+    fs::write(w.layout.blob(&old_sha), b"old reader").unwrap();
+    let mut st = InstalledState::load(&w.layout).unwrap();
+    let mut rec = st.record(Feature::Classify).unwrap().clone();
+    rec.current = FileSet {
+        blobs: vec![ai_file_manager::llm::store::BlobRef {
+            sha256: old_sha.clone(),
+            size: 10,
+            name: "LFM2-350M-Extract-Q8_0.gguf".into(),
+        }],
+        runtime: None,
+    };
+    rec.previous = None;
+    st.features.insert("query-extract".into(), rec);
+    st.save(&w.layout).unwrap();
+    installer::on_app_start(&w.layout).unwrap();
+    let st = InstalledState::load(&w.layout).unwrap();
+    assert!(!st.features.contains_key("query-extract"));
+    assert!(!w.layout.blob(&old_sha).exists());
+    assert!(st.record(Feature::Classify).is_some());
+    assert!(w.layout.blob(&kept).exists());
+}
+
 #[test]
 fn startup_checks_sizes_and_reverify_hashes() {
     let w = world(8);

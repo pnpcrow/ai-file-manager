@@ -570,13 +570,14 @@ impl RuntimeSupervisor {
             // the start asked for below is queued after its stop.
             if !g.swapping && !g.stop_waiting() {
                 if let Some(r) = g.ready.as_ref().filter(|r| r.role == role) {
-                    let target =
-                        target(role, r.feature, r.port, r.key.clone(), r.caps.clone(), cfg);
+                    let feature = r.feature;
+                    let target = target(role, feature, r.port, r.key.clone(), r.caps.clone(), cfg);
                     g.in_flight += 1;
                     g.last_used = Instant::now();
                     return Ok(LocalRuntimeEndpoint {
                         client: OpenAiCompatClient::new(target),
                         role,
+                        feature,
                         shared: sh.clone(),
                     });
                 }
@@ -698,7 +699,11 @@ impl RuntimeSupervisor {
         }
         // Sent under the lock, so the stops are queued in the order of their numbers.
         self.shared.send(Cmd::StopAll(g.stop_asked, kind));
-        g.stop_asked
+        let seq = g.stop_asked;
+        drop(g);
+        // Wakes a pause or swap waiting for running requests (an unload cuts it short).
+        self.shared.cv.notify_all();
+        seq
     }
 
     /// Waits until the supervisor thread has done stop `seq`: its server is ended, its
@@ -800,6 +805,8 @@ impl RuntimeSupervisor {
     /// [`RuntimeError::ShutDown`].
     pub fn shutdown(&self) {
         self.shared.lock().closing = true;
+        // Wakes a pause or swap waiting for running requests: closing does not wait.
+        self.shared.cv.notify_all();
         self.shared.send(Cmd::Shutdown);
         let handle = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(h) = handle {
@@ -897,12 +904,18 @@ fn caps_for(launch: &ServerLaunch) -> Capabilities {
 pub struct LocalRuntimeEndpoint {
     client: OpenAiCompatClient,
     role: Role,
+    feature: Option<Feature>,
     shared: Arc<Shared>,
 }
 
 impl LocalRuntimeEndpoint {
     pub fn role(&self) -> Role {
         self.role
+    }
+
+    /// The installed feature the server runs; `None` for a model file of the user's.
+    pub fn feature(&self) -> Option<Feature> {
+        self.feature
     }
 
     pub fn base_url(&self) -> &str {
@@ -1227,7 +1240,13 @@ impl Worker {
                 // New requests wait meanwhile instead of taking the server.
                 g.swapping = true;
                 let deadline = Instant::now() + self.cfg().swap_wait;
-                while g.in_flight > 0 && !g.stop_withdrawn.contains(&seq) {
+                // Closing the app or "unload now" (asked after this pause) does not
+                // wait for the running requests either.
+                while g.in_flight > 0
+                    && !g.stop_withdrawn.contains(&seq)
+                    && !g.closing
+                    && g.unload_asked <= seq
+                {
                     let now = Instant::now();
                     if now >= deadline {
                         break;
@@ -1293,7 +1312,8 @@ impl Worker {
         let deadline = Instant::now() + self.cfg().swap_wait;
         let mut g = self.shared.lock();
         g.swapping = true;
-        while g.in_flight > 0 {
+        // Closing the app or "unload now" ends the server at once instead.
+        while g.in_flight > 0 && !g.closing && g.unload_asked <= g.stop_seen {
             let now = Instant::now();
             if now >= deadline {
                 break;
@@ -1610,6 +1630,9 @@ impl Worker {
         conn: &CheckConn,
     ) -> Option<Result<(), CheckFail>> {
         let mut last_sign: Option<Instant> = None;
+        // The request's own time limit is per read, so an answer that trickles in could
+        // outlast it; this one is for the whole check (#16).
+        let deadline = Instant::now() + self.cfg().check_timeout + self.cfg().poll;
         let mut log_seen = self.shared.lock().log_seq;
         let mut asked_health = Instant::now();
         // A health request runs on its own thread, so a stuck server cannot hold this up.
@@ -1618,20 +1641,28 @@ impl Worker {
             if self.shared.cancelled() {
                 return None;
             }
-            match rx.recv_timeout(self.cfg().poll) {
-                Ok(answer) => {
-                    // Recent signs only: a server that froze on the request may still
-                    // have answered `/health` around the time it got it.
-                    let recent = self.cfg().check_timeout / 2;
-                    let working = last_sign.is_some_and(|t| t.elapsed() < recent);
-                    return Some(judge_answer(answer, working));
+            let answer = match rx.recv_timeout(self.cfg().poll) {
+                Ok(answer) => Some(answer),
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
+                    let timeout = self.cfg().check_timeout;
+                    Some(CheckAnswer::TimedOut(format!(
+                        "no whole answer within {:?}",
+                        timeout
+                    )))
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Some(Err(CheckFail::Failed(
                         "the check ended without an answer".into(),
                     )))
                 }
+            };
+            if let Some(answer) = answer {
+                // Recent signs only: a server that froze on the request may still have
+                // answered `/health` around the time it got it.
+                let recent = self.cfg().check_timeout / 2;
+                let working = last_sign.is_some_and(|t| t.elapsed() < recent);
+                return Some(judge_answer(answer, working));
             }
             let sent = conn.sent_at();
             let seq = self.shared.lock().log_seq;

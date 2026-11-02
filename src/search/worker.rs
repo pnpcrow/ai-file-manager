@@ -13,6 +13,7 @@
 use super::extract::{ExtractError, Kind, MAX_CHARS, MAX_DOC_BYTES};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -34,6 +35,9 @@ const KEPT_ENV: [&str; 5] = [
     "SystemRoot",
     "windir",
 ];
+/// How often a wait for a child looks whether the search was closed.
+const STOP_CHECK: Duration = Duration::from_millis(50);
+
 /// How many times its timeout a child lives at most, killed or not.
 const SELF_EXIT_TIMES: u32 = 3;
 
@@ -185,11 +189,13 @@ fn child_command() -> std::io::Result<Command> {
 /// The text of a PDF or docx, read by a child process that is given at most `timeout`.
 /// A child that ends without an answer (a crash, out of memory or stack) gives
 /// [`ExtractError::Unreadable`]; one that takes too long is killed and gives
-/// [`ExtractError::TimedOut`].
+/// [`ExtractError::TimedOut`]. Setting `stop` (the search closing) kills it at once
+/// and gives [`ExtractError::NoReader`], so the file is read again another time.
 pub fn read_in_child(
     kind: Kind,
     bytes: Vec<u8>,
     timeout: Duration,
+    stop: &AtomicBool,
 ) -> Result<String, ExtractError> {
     let no_reader = |e: std::io::Error| ExtractError::NoReader(e.to_string());
     let mut child = child_command()
@@ -215,15 +221,28 @@ pub fn read_in_child(
         let _ = stdout.take(MAX_ANSWER_BYTES).read_to_end(&mut out);
         let _ = tx.send(out);
     });
-    let out = rx.recv_timeout(timeout);
+    let end = std::time::Instant::now() + timeout;
+    let out = loop {
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if stop.load(Ordering::SeqCst) {
+            break Err(true);
+        }
+        match rx.recv_timeout(left.min(STOP_CHECK)) {
+            Ok(out) => break Ok(out),
+            Err(_) if left.is_zero() => break Err(false),
+            Err(_) => {}
+        }
+    };
     if out.is_err() {
         let _ = child.kill();
     }
     let status = child.wait();
     let _ = writer.join();
     let _ = reader.join();
-    let Ok(out) = out else {
-        return Err(ExtractError::TimedOut);
+    let out = match out {
+        Ok(out) => out,
+        Err(true) => return Err(ExtractError::NoReader("the search was closed".into())),
+        Err(false) => return Err(ExtractError::TimedOut),
     };
     answer(&out).unwrap_or_else(|| {
         let how = match status {
@@ -382,7 +401,12 @@ pub(crate) mod tests {
     }
 
     fn read(bytes: &[u8]) -> Result<String, ExtractError> {
-        read_in_child(Kind::Pdf, bytes.to_vec(), Duration::from_secs(2))
+        read_in_child(
+            Kind::Pdf,
+            bytes.to_vec(),
+            Duration::from_secs(2),
+            &AtomicBool::new(false),
+        )
     }
 
     #[test]
@@ -403,6 +427,28 @@ pub(crate) mod tests {
         let started = std::time::Instant::now();
         assert_eq!(read(b"%TEST-HANG"), Err(ExtractError::TimedOut));
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// Closing the search kills a child still reading, without waiting for its
+    /// timeout (#32 Q1).
+    #[test]
+    fn a_closed_search_kills_its_reader_at_once() {
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        let started = std::time::Instant::now();
+        let t = std::thread::spawn(move || {
+            read_in_child(
+                Kind::Pdf,
+                b"%TEST-HANG".to_vec(),
+                Duration::from_secs(60),
+                &s,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        stop.store(true, Ordering::SeqCst);
+        let r = t.join().unwrap();
+        assert!(matches!(r, Err(ExtractError::NoReader(_))), "{r:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
@@ -541,9 +587,15 @@ pub(crate) mod tests {
     #[test]
     fn a_child_reads_a_pdf_and_a_docx() {
         let pdf = super::super::extract::tests::tiny_pdf("child budget");
-        let text = read_in_child(Kind::Pdf, pdf, Duration::from_secs(20)).unwrap();
+        let no = AtomicBool::new(false);
+        let text = read_in_child(Kind::Pdf, pdf, Duration::from_secs(20), &no).unwrap();
         assert!(text.contains("child budget"), "{text:?}");
-        let r = read_in_child(Kind::Docx, b"not a zip".to_vec(), Duration::from_secs(20));
+        let r = read_in_child(
+            Kind::Docx,
+            b"not a zip".to_vec(),
+            Duration::from_secs(20),
+            &no,
+        );
         assert!(matches!(r, Err(ExtractError::Unreadable(_))), "{r:?}");
     }
 
@@ -601,7 +653,12 @@ pub(crate) mod tests {
         let named = std::env::current_exe().unwrap();
         assert!(!named.exists(), "{named:?}");
         let pdf = super::super::extract::tests::tiny_pdf("child budget");
-        let r = read_in_child(Kind::Pdf, pdf, Duration::from_secs(20));
+        let r = read_in_child(
+            Kind::Pdf,
+            pdf,
+            Duration::from_secs(20),
+            &AtomicBool::new(false),
+        );
         println!("DELETED-READ {r:?}");
     }
 

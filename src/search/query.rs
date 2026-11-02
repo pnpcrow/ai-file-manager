@@ -396,6 +396,8 @@ pub fn parse(query: &str, today: Date) -> SearchIntent {
 
     let words: Vec<&str> = rest.split_whitespace().collect();
     let mut semantic: Vec<&str> = Vec::new();
+    // The last kind word ("메모"): its place and the extensions it added.
+    let mut kind_word: Option<(usize, String, Vec<String>)> = None;
     let mut i = 0;
     while i < words.len() {
         let raw = words[i];
@@ -414,7 +416,12 @@ pub fn parse(query: &str, today: Date) -> SearchIntent {
         }
         // "word 빼고" excludes the word before.
         if EXCLUDE_AFTER.contains(&w) {
-            if let Some(last) = intent.keywords.pop() {
+            // "보고서 메모 말고": the kind word right before is the one left out, not
+            // a kind to look for. The chips can change it.
+            if let Some((_, word, added)) = kind_word.take().filter(|(at, ..)| *at + 1 == i) {
+                intent.extensions.retain(|e| !added.contains(e));
+                intent.exclude.push(word);
+            } else if let Some(last) = intent.keywords.pop() {
                 semantic.pop();
                 intent.exclude.push(last);
             }
@@ -648,9 +655,14 @@ pub fn parse(query: &str, today: Date) -> SearchIntent {
             continue;
         }
         if let Some((_, exts)) = kind_of(&lower) {
+            let mut added = Vec::new();
             for e in *exts {
+                if !intent.extensions.iter().any(|x| x == e) {
+                    added.push(e.to_string());
+                }
                 push_unique(&mut intent.extensions, e);
             }
+            kind_word = Some((i, lower.clone(), added));
             i += 1;
             continue;
         }
@@ -1003,6 +1015,25 @@ mod tests {
         assert_eq!(p("\"예산 계획").keywords, ["예산", "계획"]);
         // A negative number is not an exclusion.
         assert_eq!(p("-5").exclude, Vec::<String>::new());
+    }
+
+    /// A kind word right before "말고" is the word left out, not a kind to look for
+    /// (Elektro, PR #33 question 3); a kind named elsewhere stays.
+    #[test]
+    fn a_kind_word_before_malgo_is_left_out() {
+        let i = p("보고서 메모 말고");
+        assert_eq!(i.keywords, ["보고서"]);
+        assert_eq!(i.exclude, ["메모"]);
+        assert!(i.extensions.is_empty(), "{:?}", i.extensions);
+        let i = p("엑셀 보고서 메모 빼고");
+        assert_eq!(i.exclude, ["메모"]);
+        assert_eq!(i.extensions, p("엑셀").extensions);
+        // An extension named on its own stays.
+        assert_eq!(p(".md 보고서 메모 말고").extensions, ["md"]);
+        // Not right before it: the keyword before is left out, as before.
+        let i = p("메모 보고서 말고");
+        assert_eq!(i.exclude, ["보고서"]);
+        assert!(!i.extensions.is_empty());
     }
 
     #[test]

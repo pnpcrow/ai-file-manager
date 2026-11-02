@@ -104,6 +104,17 @@ impl EmbedModel {
         self.feature.as_deref().and_then(Feature::from_id)
     }
 
+    /// Whether a server running `running` (see [`pinned_feature`](Self::pinned_feature);
+    /// `None` for a file of the user's) is this model. Right after the model is
+    /// changed the old one may still be running; its vectors would not fit.
+    pub fn runs_on(&self, running: Option<Feature>) -> bool {
+        match (&self.feature, &self.file) {
+            (Some(_), None) => running.is_some() && running == self.pinned_feature(),
+            (None, Some(_)) => running.is_none(),
+            _ => false,
+        }
+    }
+
     /// Whether the model's license limits commercial use (LFM Open License).
     pub fn is_lfm_licensed(&self) -> bool {
         self.pinned_feature().is_some_and(Feature::is_lfm_licensed)
@@ -145,8 +156,24 @@ impl EmbedModel {
     /// useless, so it names the vector file and the index is made again. A model
     /// file of the user's own counts with its size, time and first and last MiB (the
     /// header names the model): a new file under the same name is another model,
-    /// even with the same size and time. (Pinned models are fixed by their checksum.)
+    /// even with the same size and time. A pinned model counts with the checksum of
+    /// its pinned file, so pinning another file under the same id makes it again.
     pub fn index_key(&self) -> String {
+        let sha = self.pinned_feature().map(|f| {
+            let m = crate::llm::manifest::Manifest::pinned();
+            m.feature(f)
+                .into_iter()
+                .flat_map(|s| &s.files)
+                .filter(|a| a.kind == crate::llm::manifest::ArtifactKind::Model)
+                .map(|a| a.sha256.clone())
+                .collect::<Vec<_>>()
+                .join(",")
+        });
+        self.key_with(&sha.unwrap_or_default())
+    }
+
+    /// [`index_key`](Self::index_key) with `model_sha`, the pinned file's checksum.
+    fn key_with(&self, model_sha: &str) -> String {
         let file = self.file.as_ref().map(|p| {
             let meta = std::fs::metadata(p).ok();
             let size = meta.as_ref().map_or(0, |m| m.len());
@@ -169,6 +196,7 @@ impl EmbedModel {
             self.dim.to_string().into_bytes(),
             self.pooling.clone().unwrap_or_default().into_bytes(),
             self.context.to_string().into_bytes(),
+            model_sha.as_bytes().to_vec(),
         ] {
             h.update(&part);
             h.update([0]);
@@ -397,6 +425,32 @@ mod tests {
         assert_eq!(old.reader(), Some(Feature::QueryQwen3));
     }
 
+    /// Vectors are asked only of the server running the picked model: right after a
+    /// change the old one may still answer.
+    #[test]
+    fn a_server_running_another_model_is_not_used() {
+        let c = SearchConfig::default();
+        let gemma = &c.embed_models[0];
+        let qwen = &c.embed_models[1];
+        assert!(gemma.runs_on(Some(Feature::EmbedGemma2)));
+        assert!(!gemma.runs_on(Some(Feature::EmbedQwen3)));
+        assert!(!gemma.runs_on(None));
+        assert!(qwen.runs_on(Some(Feature::EmbedQwen3)));
+        let own = EmbedModel {
+            id: "my-model".into(),
+            file: Some(std::env::temp_dir().join("m.gguf")),
+            ..EmbedModel::default()
+        };
+        assert!(own.runs_on(None));
+        assert!(!own.runs_on(Some(Feature::EmbedGemma2)));
+        let unknown = EmbedModel {
+            feature: Some("no-such-model".into()),
+            ..EmbedModel::default()
+        };
+        assert!(!unknown.runs_on(None));
+        assert!(!EmbedModel::default().runs_on(None));
+    }
+
     #[test]
     fn a_saved_list_gets_missing_built_ins_back_and_keeps_own_entries() {
         let own = EmbedModel {
@@ -533,6 +587,18 @@ mod tests {
         ] {
             assert_ne!(changed.index_key(), key, "{changed:?}");
         }
+        // The pinned file's checksum counts (Elektro, PR #33 question 2): a file
+        // pinned again under the same id makes the vectors again.
+        let m = crate::llm::manifest::Manifest::pinned();
+        let spec = m.feature(Feature::EmbedGemma2).unwrap();
+        let sha = &spec
+            .files
+            .iter()
+            .find(|a| a.kind == crate::llm::manifest::ArtifactKind::Model)
+            .unwrap()
+            .sha256;
+        assert_eq!(base.key_with(sha), key);
+        assert_ne!(base.key_with("0123"), key);
     }
 
     #[test]

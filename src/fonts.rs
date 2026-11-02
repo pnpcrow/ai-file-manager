@@ -157,11 +157,33 @@ pub fn check_font(bytes: &[u8]) -> Result<(), FontError> {
     }
 }
 
+/// Opens `path` for reading without waiting: on Unix a pipe put there after it was
+/// looked at opens at once (`O_NONBLOCK`) instead of waiting for a writer, so the
+/// kind check on the opened file can refuse it.
+fn open_without_waiting(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    opts.open(path)
+}
+
+/// At most `max` + 1 bytes of `reader`: one more than allowed tells it is too large
+/// without reading the rest.
+fn read_capped(reader: impl std::io::Read, max: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader.take(max + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// Reads and checks the font file at `path`. Only a regular file is read, and at most
 /// [`MAX_FONT_BYTES`] + 1 bytes of it: a pipe would block the app (at every launch,
 /// once saved) and a device such as `/dev/zero` never ends, and both report size 0.
 pub fn load_font_file(path: &Path) -> Result<Vec<u8>, FontError> {
-    use std::io::Read;
     let read_err = |e: std::io::Error| FontError::Read(e.to_string());
     // The path is looked at before it is opened: opening a pipe waits for a writer.
     let meta = std::fs::metadata(path).map_err(read_err)?;
@@ -171,15 +193,12 @@ pub fn load_font_file(path: &Path) -> Result<Vec<u8>, FontError> {
     if meta.len() > MAX_FONT_BYTES {
         return Err(FontError::TooLarge(meta.len()));
     }
-    let file = std::fs::File::open(path).map_err(read_err)?;
+    let file = open_without_waiting(path).map_err(read_err)?;
     // The path may have been swapped since: what was opened must be a file too.
     if !file.metadata().map_err(read_err)?.is_file() {
         return Err(FontError::NotAFile);
     }
-    let mut bytes = Vec::new();
-    file.take(MAX_FONT_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(read_err)?;
+    let bytes = read_capped(file, MAX_FONT_BYTES).map_err(read_err)?;
     // The file may have grown since its size was read.
     if bytes.len() as u64 > MAX_FONT_BYTES {
         return Err(FontError::TooLarge(bytes.len() as u64));
@@ -479,6 +498,37 @@ mod tests {
             return; // No mkfifo on this system.
         }
         assert_eq!(load_within(&fifo, 5), Some(Err(FontError::NotAFile)));
+    }
+
+    /// A pipe put at the path after it was looked at (between the check and the
+    /// open) is opened without waiting for a writer, so it can be refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_swapped_in_after_the_check_does_not_block_the_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("font.ttf");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if !made.map(|s| s.success()).unwrap_or(false) {
+            return; // No mkfifo on this system.
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let kind = open_without_waiting(&fifo).map(|f| f.metadata().unwrap().is_file());
+            let _ = tx.send(kind.ok());
+        });
+        let opened = rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(opened, Ok(Some(false)), "the open waited for a writer");
+    }
+
+    /// At most one byte more than allowed is read, whatever is behind it.
+    #[test]
+    fn reading_stops_one_byte_past_the_limit() {
+        let endless = std::io::repeat(7);
+        assert_eq!(read_capped(endless, 10).unwrap().len(), 11);
+        let short: &[u8] = &[1, 2, 3];
+        assert_eq!(read_capped(short, 10).unwrap(), vec![1, 2, 3]);
+        let exact: &[u8] = &[0; 10];
+        assert_eq!(read_capped(exact, 10).unwrap().len(), 10);
     }
 
     /// `/dev/zero` reports size 0 and never ends; it is refused, not read.

@@ -19,6 +19,12 @@ use sha2::{Digest, Sha256};
 use super::extract;
 use super::fulltext::{FullText, TextQuery};
 use super::fuse;
+
+#[cfg(all(test, unix))]
+thread_local! {
+    /// Makes opening a file fail with this OS error code on this thread.
+    static OPEN_FAILS: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
 use super::models::{chunks, EmbedModel};
 use super::query::{local_date, SearchIntent, SortKey};
 use super::tokenize::Morph;
@@ -147,7 +153,8 @@ fn stamp_of(m: &fs::Metadata, inodes: bool) -> [i64; 3] {
 /// to the next. Network shares and FUSE file systems may make the numbers up when
 /// mounted (SMB with `noserverino`, sshfs and others): comparing them would read
 /// every file again after each mount, so there only size and times count. Linux
-/// only; elsewhere inodes count (a known limit for macOS network shares).
+/// only; elsewhere inodes count (a known limit for macOS network shares). Only the
+/// file system of `root` itself is looked at, not one mounted inside it.
 fn inodes_last(root: &Path) -> bool {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -182,9 +189,13 @@ fn inodes_last_on(f_type: i64) -> bool {
     const CIFS: i64 = 0xFF53_4D42;
     const SMB2: i64 = 0xFE53_4D42;
     const SMB: i64 = 0x517B;
+    // These make inode numbers up at mount time (iunique) too.
+    const VFAT: i64 = 0x4d44;
+    const EXFAT: i64 = 0x2011_BAB0;
+    const VBOXSF: i64 = 0x786F_4256;
     // statfs gives the type as a signed word on some targets.
     let t = f_type & 0xFFFF_FFFF;
-    ![FUSE, CIFS, SMB2, SMB].contains(&t)
+    ![FUSE, CIFS, SMB2, SMB, VFAT, EXFAT, VBOXSF].contains(&t)
 }
 
 /// What [`FolderIndex::start_update`] left to do.
@@ -245,6 +256,9 @@ pub struct FolderIndex {
     vectors_dirty: bool,
     /// Files the model failed on this session, not tried again until they change.
     embed_failed: BTreeSet<String>,
+    /// Files the model gave an error for once: tried once more (the request may have
+    /// been cut off by a server reload) before they go to `embed_failed`.
+    embed_retry: BTreeSet<String>,
     /// [`MAX_FILES`], smaller in tests.
     max_files: usize,
     /// Whether inode numbers tell files apart here: see [`inodes_last`].
@@ -280,6 +294,7 @@ impl FolderIndex {
             parked: None,
             vectors_dirty: false,
             embed_failed: BTreeSet::new(),
+            embed_retry: BTreeSet::new(),
             max_files: MAX_FILES,
             inodes: inodes_last(root),
         };
@@ -294,7 +309,7 @@ impl FolderIndex {
         extract::kind_of(&path)?;
         Some(match self.open_inside(rel) {
             Ok(file) => extract::start_file(file, &path)?,
-            Err(e) => extract::Reading::Done(Err(extract::ExtractError::Io(e))),
+            Err(e) => extract::Reading::Done(Err(e)),
         })
     }
 
@@ -306,16 +321,27 @@ impl FolderIndex {
     /// Windows the file opened is checked to be a plain file, but a folder swapped
     /// for a link after [`Self::update`] checked it is not caught (a known limit).
     #[cfg(unix)]
-    fn open_inside(&self, rel: &str) -> Result<fs::File, String> {
+    fn open_inside(&self, rel: &str) -> Result<fs::File, extract::ExtractError> {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         use std::os::unix::ffi::OsStrExt;
-        let at = |dir: Option<&OwnedFd>, name: &[u8], flags| -> Result<OwnedFd, String> {
-            let name = std::ffi::CString::new(name).map_err(|e| e.to_string())?;
+        let fail = |e: &str| extract::ExtractError::Io(e.to_string());
+        let at = |dir: Option<&OwnedFd>, name: &[u8], flags| {
+            let name = std::ffi::CString::new(name).map_err(|e| fail(&e.to_string()))?;
             let dir = dir.map_or(libc::AT_FDCWD, |d| d.as_raw_fd());
             // SAFETY: `name` is a C string that outlives the call; `dir` is open.
             let fd = unsafe { libc::openat(dir, name.as_ptr(), flags | libc::O_CLOEXEC) };
+            let error = std::io::Error::last_os_error();
+            #[cfg(test)]
+            let (fd, error) = match OPEN_FAILS.get() {
+                Some(code) => {
+                    // SAFETY: `fd` was just opened here, or is -1 (an error, ignored).
+                    unsafe { libc::close(fd) };
+                    (-1, std::io::Error::from_raw_os_error(code))
+                }
+                None => (fd, error),
+            };
             if fd < 0 {
-                return Err(std::io::Error::last_os_error().to_string());
+                return Err(extract::io_error(&error));
             }
             // SAFETY: `fd` was just opened and nothing else owns it.
             Ok(unsafe { OwnedFd::from_raw_fd(fd) })
@@ -330,10 +356,10 @@ impl FolderIndex {
         const FOLDER: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY;
         let parts: Vec<&str> = rel.split('/').collect();
         let Some((name, folders)) = parts.split_last() else {
-            return Err("no file name".into());
+            return Err(fail("no file name"));
         };
         if parts.iter().any(|p| matches!(*p, "" | "." | "..")) {
-            return Err("not a path inside the folder".into());
+            return Err(fail("not a path inside the folder"));
         }
         let mut dir = at(None, self.root.as_os_str().as_bytes(), FOLDER)?;
         for folder in folders {
@@ -341,17 +367,25 @@ impl FolderIndex {
         }
         let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
         let file = fs::File::from(at(Some(&dir), name.as_bytes(), flags)?);
-        if !file.metadata().map_err(|e| e.to_string())?.is_file() {
-            return Err("not a plain file".into());
+        if !file
+            .metadata()
+            .map_err(|e| extract::io_error(&e))?
+            .is_file()
+        {
+            return Err(fail("not a plain file"));
         }
         Ok(file)
     }
 
     #[cfg(not(unix))]
-    fn open_inside(&self, rel: &str) -> Result<fs::File, String> {
-        let file = fs::File::open(self.full(rel)).map_err(|e| e.to_string())?;
-        if !file.metadata().map_err(|e| e.to_string())?.is_file() {
-            return Err("not a plain file".into());
+    fn open_inside(&self, rel: &str) -> Result<fs::File, extract::ExtractError> {
+        let file = fs::File::open(self.full(rel)).map_err(|e| extract::io_error(&e))?;
+        if !file
+            .metadata()
+            .map_err(|e| extract::io_error(&e))?
+            .is_file()
+        {
+            return Err(extract::ExtractError::Io("not a plain file".into()));
         }
         Ok(file)
     }
@@ -373,6 +407,15 @@ impl FolderIndex {
     }
     pub fn entry(&self, rel: &str) -> Option<&FileEntry> {
         self.state.files.get(rel)
+    }
+    /// The files to read again later ([`Text::Later`]).
+    pub fn later(&self) -> Vec<String> {
+        let later = |f: &&FileEntry| matches!(f.text, Text::Later { .. });
+        let files = self.state.files.iter();
+        files
+            .filter(|(_, f)| later(f))
+            .map(|(r, _)| r.clone())
+            .collect()
     }
     pub fn text_bytes(&self) -> u64 {
         self.state.files.values().map(|f| f.text_bytes).sum()
@@ -495,8 +538,10 @@ impl FolderIndex {
         if self.full_without(rel) {
             return Ok(Update::Done);
         }
+        // Counted on while the contents look the same: a change of only the inode or
+        // ctime (chmod, a hard link) does not start the count again.
         let timeouts = match self.state.files.get(rel) {
-            Some(k) if self.same_file(k, &meta) => match k.text {
+            Some(k) if k.size == meta.len() && k.mtime == mtime_of(&meta) => match k.text {
                 Text::Later { timeouts, .. } => timeouts,
                 _ => 0,
             },
@@ -566,7 +611,9 @@ impl FolderIndex {
         let name = rel.rsplit('/').next().unwrap_or(rel).to_string();
         let (text, body) = match read {
             None => (Text::None, String::new()),
-            Some(Err(e @ extract::ExtractError::NoReader(_))) => {
+            Some(Err(
+                e @ (extract::ExtractError::NoReader(_) | extract::ExtractError::NoHandles(_)),
+            )) => {
                 let why = e.to_string();
                 (Text::Later { why, timeouts }, String::new())
             }
@@ -585,6 +632,7 @@ impl FolderIndex {
         self.text.upsert(rel, &name, &body)?;
         self.drop_vectors(rel);
         self.embed_failed.remove(rel);
+        self.embed_retry.remove(rel);
         self.state.files.insert(
             rel.to_string(),
             FileEntry {
@@ -686,6 +734,7 @@ impl FolderIndex {
         self.parked = None;
         self.vectors_dirty = false;
         self.embed_failed.clear();
+        self.embed_retry.clear();
         let keep = key.as_ref().map(|k| vectors::file_name(k));
         if let Ok(entries) = fs::read_dir(self.vectors_dir()) {
             for e in entries.flatten() {
@@ -783,7 +832,10 @@ impl FolderIndex {
                     return Err(format!("{} vectors for {} pieces", v.len(), batch.len()));
                 }
                 Err(e) => {
-                    self.embed_failed.insert(rel.to_string());
+                    // Kept for a second try (after the engine's wait) the first time.
+                    if !self.embed_retry.insert(rel.to_string()) {
+                        self.embed_failed.insert(rel.to_string());
+                    }
                     return Err(e);
                 }
             }
@@ -1101,7 +1153,11 @@ mod tests {
     fn inodes_count_except_on_shares_and_fuse() {
         let t = setup(&[("b.txt", "x")]);
         assert!(inodes_last(&t.root), "a local folder");
-        for share in [0x6573_5546, 0xFF53_4D42, 0xFE53_4D42, 0x517B, -0xACB2BE] {
+        let made_up = [0x4d44, 0x2011_BAB0, 0x786F_4256];
+        for share in [0x6573_5546, 0xFF53_4D42, 0xFE53_4D42, 0x517B, -0xACB2BE]
+            .into_iter()
+            .chain(made_up)
+        {
             assert!(!inodes_last_on(share), "{share:#x}");
         }
         for local in [0xEF53, 0x0102_1994, 0x5846_5342, 0x9123_683E] {
@@ -1477,6 +1533,28 @@ mod tests {
         assert_eq!(ix.vector_count(), 2);
     }
 
+    /// A request cut off once (the server reloading after an install) is not left as
+    /// failed: the next try embeds the file, and a later cut-off gets its retry too.
+    #[test]
+    fn a_request_cut_off_once_is_tried_again() {
+        let t = setup(&[("a.txt", "aaaa")]);
+        let m = model(16);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        ix.set_model(Some(&m)).unwrap();
+        let mut cut = |_: &[String]| -> Result<Vec<Vec<f32>>, String> { Err("reset".into()) };
+        assert!(ix.embed_file("a.txt", &m, &mut cut).is_err());
+        embed_all(&mut ix, &m);
+        assert!(ix.vector_count() > 0);
+        fs::write(t.root.join("a.txt"), "bbbb").unwrap();
+        index_all(&mut ix);
+        assert!(ix.embed_file("a.txt", &m, &mut cut).is_err());
+        assert_eq!(ix.pending_embeddings(), ["a.txt"]);
+        embed_all(&mut ix, &m);
+        assert!(ix.pending_embeddings().is_empty());
+        assert!(ix.vector_count() > 0);
+    }
+
     #[test]
     fn a_file_the_model_fails_on_is_not_retried_until_it_changes() {
         let t = setup(&[("a.txt", "aaaa")]);
@@ -1485,6 +1563,10 @@ mod tests {
         index_all(&mut ix);
         ix.set_model(Some(&m)).unwrap();
         let mut broken = |_: &[String]| -> Result<Vec<Vec<f32>>, String> { Err("down".into()) };
+        // An error from the model (a request cut off by a reload, say) gets one more
+        // try; a second one leaves the file until it changes.
+        assert!(ix.embed_file("a.txt", &m, &mut broken).is_err());
+        assert_eq!(ix.pending_embeddings(), ["a.txt"]);
         assert!(ix.embed_file("a.txt", &m, &mut broken).is_err());
         assert!(ix.pending_embeddings().is_empty());
         let mut short = |_: &[String]| -> Result<Vec<Vec<f32>>, String> { Ok(vec![]) };
@@ -1613,6 +1695,89 @@ mod tests {
         assert_eq!(find(&ix, "quokka"), ["c.pdf"]);
         let e = ix.entry("f.pdf").unwrap().clone();
         assert!(matches!(e.text, Text::Later { timeouts: 1, .. }), "{e:?}");
+    }
+
+    /// A file whose reading times out is given three tries: two leave it for later,
+    /// the third gives up. Changing its contents starts the count again; changing
+    /// only its ctime (chmod) or inode does not, so that cannot retry it forever.
+    #[test]
+    fn a_hanging_file_gets_three_tries_while_its_contents_stay() {
+        let t = setup(&[("f.pdf", "%TEST-HANG")]);
+        let f = t.root.join("f.pdf");
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        let timeouts = |ix: &FolderIndex| match &ix.entry("f.pdf").unwrap().text {
+            Text::Later { timeouts, .. } => Some(*timeouts),
+            Text::Skipped(_) => None,
+            other => panic!("{other:?}"),
+        };
+        index_all(&mut ix);
+        assert_eq!(timeouts(&ix), Some(1));
+        // New contents: counted from one again.
+        fs::write(&f, "%TEST-HANG, changed").unwrap();
+        index_all(&mut ix);
+        assert_eq!(timeouts(&ix), Some(1));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        ix.update("f.pdf").unwrap();
+        assert_eq!(timeouts(&ix), Some(2));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        ix.update("f.pdf").unwrap();
+        assert_eq!(timeouts(&ix), None, "given up after three");
+    }
+
+    /// A file that cannot be opened because too many files are open is read again
+    /// later, not marked unreadable (#32 Q2).
+    #[cfg(unix)]
+    #[test]
+    fn too_many_open_files_leaves_the_file_for_later() {
+        let t = setup(&[("a.txt", "zebratext")]);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        for code in [libc::EMFILE, libc::ENFILE] {
+            OPEN_FAILS.set(Some(code));
+            index_all(&mut ix);
+            OPEN_FAILS.set(None);
+            let e = ix.entry("a.txt").unwrap().clone();
+            assert!(matches!(e.text, Text::Later { .. }), "{e:?}");
+        }
+        OPEN_FAILS.set(Some(libc::EACCES));
+        ix.update("a.txt").unwrap();
+        OPEN_FAILS.set(None);
+        let e = ix.entry("a.txt").unwrap().clone();
+        assert!(matches!(e.text, Text::Skipped(_)), "{e:?}");
+        drop(ix);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        OPEN_FAILS.set(Some(libc::EMFILE));
+        ix.update("a.txt").unwrap();
+        OPEN_FAILS.set(None);
+        ix.commit().unwrap();
+        drop(ix);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        assert_eq!(ix.scan().changed, ["a.txt"], "read again");
+        index_all(&mut ix);
+        assert_eq!(find(&ix, "zebratext"), ["a.txt"]);
+    }
+
+    /// The text of a file deleted while a child read it is not kept.
+    #[test]
+    fn a_file_deleted_while_it_is_read_is_forgotten() {
+        let t = setup(&[("f.pdf", "%TEST-HANG")]);
+        let f = t.root.join("f.pdf");
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        let Ok(Update::InChild(pending, _child)) = ix.start_update("f.pdf") else {
+            panic!("not read in a child");
+        };
+        fs::remove_file(&f).unwrap();
+        ix.finish_update(pending, Ok("zebragone".into())).unwrap();
+        ix.commit().unwrap();
+        assert!(ix.entry("f.pdf").is_none());
+        assert!(find(&ix, "zebragone").is_empty());
     }
 
     /// A reader that cannot be started (the app's file gone and no other way to

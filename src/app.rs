@@ -1483,10 +1483,7 @@ impl AiCommanderApp {
                                             )
                                             .clicked()
                                         {
-                                            self.config.theme = preset;
-                                            self.config.theme_follows_system = false;
-                                            ThemeEngine::apply_theme(ctx, &self.config.theme);
-                                            let _ = self.config.save();
+                                            self.choose_theme(ctx, preset);
                                             ui.close_menu();
                                         }
                                     }
@@ -2181,6 +2178,15 @@ impl AiCommanderApp {
                 self.status_text = i18n.preview_path_copied().to_string();
             }
         }
+    }
+
+    /// Uses the theme preset the user picked, which stops following the system's
+    /// light or dark setting.
+    fn choose_theme(&mut self, ctx: &egui::Context, preset: crate::config::ThemeColors) {
+        self.config.theme = preset;
+        self.config.theme_follows_system = false;
+        ThemeEngine::apply_theme(ctx, &self.config.theme);
+        let _ = self.config.save();
     }
 
     /// Switches between the design's light and dark themes.
@@ -3759,8 +3765,9 @@ enum DialogChoice {
 /// `enabled`, and Cancel at the right end. `danger_in` names the modal of a dialog
 /// that deletes: its main action is red, and Cancel holds the focus when it opens.
 ///
-/// Cancel is made first, so it is also the first Tab stop. A danger button answers
-/// only a pointer click: Tab, Enter or Space can never confirm a delete.
+/// Cancel is made first, so it is also the first Tab stop: Enter or Space right away
+/// cancels. A danger button answers a click, Enter or Space once Tab has moved to
+/// it, and a screen reader's press, which reads its label as the button's name.
 fn dialog_buttons(
     ui: &mut egui::Ui,
     confirm: &str,
@@ -3790,7 +3797,7 @@ fn dialog_buttons(
                     .rounding(7.0)
                     .min_size(egui::vec2(0.0, 26.0)),
             );
-            crate::ui_kit::pointer_clicked(&main)
+            main.clicked()
         } else {
             crate::ui_kit::primary_button(ui, enabled, confirm).clicked()
         };
@@ -4799,19 +4806,13 @@ mod modal_focus_tests {
         assert!(file.exists());
     }
 
-    /// No key sequence confirms a delete: Cancel has the focus when the dialog opens
-    /// and is the first Tab stop, and the red button answers only a pointer click. Tried as separate frames and in one frame.
+    /// A delete can be confirmed from the keyboard (#28): Tab from Cancel reaches the
+    /// red button, which tells a screen reader its label, and Enter or Space on it
+    /// deletes.
     #[test]
-    fn tab_then_enter_or_space_does_not_delete() {
+    fn tab_then_enter_or_space_deletes() {
         use egui::Key::{Enter, Space, Tab};
-        let sequences: [&[&[egui::Key]]; 5] = [
-            &[&[Tab], &[Enter]],
-            &[&[Tab], &[Space]],
-            &[&[Tab, Enter]],
-            &[&[Tab, Space]],
-            &[&[Tab], &[Tab], &[Enter], &[Tab], &[Tab], &[Space]],
-        ];
-        for frames in sequences {
+        for press in [Enter, Space] {
             let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
             app.ai_settings.open = false;
             let file = tmp.path().join("files").join("a.txt");
@@ -4820,11 +4821,73 @@ mod modal_focus_tests {
             };
             let ctx = egui::Context::default();
             run(&mut app, &ctx, &[]);
-            for keys in frames {
-                run(&mut app, &ctx, keys);
+            run(&mut app, &ctx, &[]);
+            run(&mut app, &ctx, &[Tab]);
+            let delete = crate::i18n::I18n::new(app.config.language)
+                .dlg_delete_button()
+                .to_string();
+            assert_eq!(focused_label(&ctx), Some(delete), "{press:?}");
+            run(&mut app, &ctx, &[press]);
+            for _ in 0..200 {
+                if !file.exists() {
+                    break;
+                }
+                run(&mut app, &ctx, &[]);
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            assert!(file.exists(), "{frames:?}");
+            assert!(!file.exists(), "{press:?}");
+            assert!(matches!(app.modal, super::ModalDialog::None));
         }
+    }
+
+    /// A pointer click on the red button deletes.
+    #[test]
+    fn a_pointer_click_on_the_red_button_deletes() {
+        let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let file = tmp.path().join("files").join("a.txt");
+        app.modal = super::ModalDialog::ConfirmDelete {
+            targets: vec![file.clone()],
+        };
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        run(&mut app, &ctx, &[]);
+        // Tab from Cancel goes to the red button; only its place is used.
+        run(&mut app, &ctx, &[egui::Key::Tab]);
+        let id = ctx.memory(|m| m.focused()).unwrap();
+        let at = ctx.read_response(id).unwrap().rect.center();
+        ctx.memory_mut(|m| m.surrender_focus(id));
+        run(&mut app, &ctx, &[]);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (i, event) in [egui::Event::PointerMoved(at), button(true), button(false)]
+            .into_iter()
+            .enumerate()
+        {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 1000.0),
+                )),
+                time: Some(100.0 + 0.05 * i as f64),
+                events: vec![event],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.frame(ctx));
+        }
+        for _ in 0..200 {
+            if !file.exists() {
+                break;
+            }
+            run(&mut app, &ctx, &[]);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!file.exists());
+        assert!(matches!(app.modal, super::ModalDialog::None));
     }
 
     /// The label of the widget that has the keyboard focus after the last frame.
@@ -4834,7 +4897,7 @@ mod modal_focus_tests {
     }
 
     /// The delete dialog opens with Cancel focused, so Enter or Space right away
-    /// cancels; after Tab moves to the red button, Enter still does not delete.
+    /// cancels.
     #[test]
     fn the_delete_dialog_opens_with_cancel_focused() {
         use egui::Key::{Enter, Space, Tab};
@@ -5392,6 +5455,25 @@ mod system_theme_tests {
         assert!(app.config.theme.is_dark);
         assert!(ctx.style().visuals.dark_mode);
         assert_eq!(ctx.style().visuals.panel_fill, panel);
+    }
+
+    /// A preset picked from the menu stays when the system's setting changes.
+    #[test]
+    fn a_picked_preset_stays_when_the_system_changes() {
+        let (_tmp, mut app) = app(true);
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, Some(egui::Theme::Light));
+        let preset = ThemeColors::presets()
+            .into_iter()
+            .find(|p| p.is_dark && p.name != ThemeColors::default_dark().name)
+            .expect("a dark preset besides the default");
+        let name = preset.name.clone();
+        app.choose_theme(&ctx, preset);
+        assert!(!app.config.theme_follows_system);
+        for system in [egui::Theme::Light, egui::Theme::Dark, egui::Theme::Light] {
+            frame(&mut app, &ctx, Some(system));
+            assert_eq!(app.config.theme.name, name, "{system:?}");
+        }
     }
 
     /// Choosing "follow the system" again switches back at once.

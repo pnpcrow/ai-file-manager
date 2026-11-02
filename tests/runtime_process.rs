@@ -689,6 +689,86 @@ fn a_swap_does_not_wait_forever() {
     assert!(ask(&stuck).is_err(), "the old server is gone");
 }
 
+/// A pause waiting for a running request (#17): "unload now" cuts the wait short and
+/// the server ends, instead of waiting out `swap_wait`.
+#[test]
+fn unload_now_does_not_wait_for_a_pause_waiting_for_requests() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["ok"], &seen);
+    cfg.swap_wait = Duration::from_secs(20);
+    let sup = RuntimeSupervisor::new(cfg);
+    let busy = sup.endpoint(Role::Script).unwrap();
+    let first = pid_of(&sup);
+    let s = sup.clone();
+    let pauser = std::thread::spawn(move || s.pause(Duration::from_secs(30)).map(drop));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !pauser.is_finished(),
+        "the pause waits for the running request"
+    );
+    let t = Instant::now();
+    sup.stop_all();
+    assert!(eventually(5, || gone(first)), "unload ends the server");
+    assert_eq!(pauser.join().unwrap(), Ok(()));
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    assert!(ask(&busy).is_err(), "the server is gone");
+    drop(busy);
+    sup.shutdown();
+}
+
+/// Closing the app while a pause waits for a running request (#17) does not wait out
+/// `swap_wait` either.
+#[test]
+fn closing_does_not_wait_for_a_pause_waiting_for_requests() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["ok"], &seen);
+    cfg.swap_wait = Duration::from_secs(20);
+    let sup = RuntimeSupervisor::new(cfg);
+    let busy = sup.endpoint(Role::Script).unwrap();
+    let first = pid_of(&sup);
+    let s = sup.clone();
+    let pauser = std::thread::spawn(move || s.pause(Duration::from_secs(30)).map(drop));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !pauser.is_finished(),
+        "the pause waits for the running request"
+    );
+    let t = Instant::now();
+    sup.shutdown();
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    assert!(gone(first));
+    assert!(pauser.join().unwrap().is_ok());
+    drop(busy);
+}
+
+/// A swap to another role waiting for a running request: "unload now" ends it at once.
+#[test]
+fn unload_now_does_not_wait_for_a_swap_waiting_for_requests() {
+    let _one = serial();
+    let w = world(&[Feature::Script, Feature::Vision]);
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["ok"], &seen);
+    cfg.swap_wait = Duration::from_secs(20);
+    let sup = RuntimeSupervisor::new(cfg);
+    let busy = sup.endpoint(Role::Script).unwrap();
+    let first = pid_of(&sup);
+    let s = sup.clone();
+    let other = std::thread::spawn(move || s.endpoint(Role::Vision).map(drop));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!gone(first), "the swap waits for the running request");
+    let t = Instant::now();
+    sup.stop_all();
+    assert!(eventually(5, || gone(first)), "unload ends the server");
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    let _ = other.join().unwrap();
+    drop(busy);
+    sup.shutdown();
+}
+
 #[test]
 fn a_crashed_server_is_started_again() {
     let _one = serial();
@@ -1417,6 +1497,35 @@ fn a_slow_first_answer_after_an_update_is_still_preparing() {
         2,
         "{log}"
     );
+}
+
+/// A check whose answer trickles in, a byte at a time within each read's time limit,
+/// still ends after `check_timeout` (#16): the server is kept as "still preparing"
+/// (it answers `/health`), and the request does not hold it.
+#[test]
+fn a_trickling_check_answer_does_not_outlast_check_timeout() {
+    let _one = serial();
+    let w = updated_world();
+    let seen = Arc::new(Launches::default());
+    let mut cfg = config(&w.layout, &["tricklechat:300"], &seen);
+    cfg.check_timeout = Duration::from_millis(2500);
+    let sup = RuntimeSupervisor::new(cfg);
+    let s = sup.clone();
+    let t = Instant::now();
+    let asker = std::thread::spawn(move || s.endpoint(Role::Script).map(drop));
+    assert!(
+        eventually(15, || asker.is_finished()),
+        "still checking after {:?}",
+        t.elapsed()
+    );
+    assert_eq!(asker.join().unwrap(), Ok(()));
+    assert_eq!(
+        sup.take_notice(),
+        Some(Notice::UpdateStillPreparing(Feature::Script))
+    );
+    assert_eq!(current_sha(&w.layout), sha(b"lfm3-new"));
+    assert!(!w.layout.update_checks_file().exists());
+    sup.shutdown();
 }
 
 /// "Unload all now" during the check does not wait for the check to end, the request
