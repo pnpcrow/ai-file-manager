@@ -2527,6 +2527,13 @@ impl AppConfig {
                 true
             }
             Err(e) => {
+                if e.may_have_written() {
+                    // The timed-out write may still land. Until a later move succeeds,
+                    // the entry is deleted before anything is read, so a key the user
+                    // keeps for this run only is not loaded on the next start (#8).
+                    self.set_key_flags(&id, None, Some(true));
+                    self.update_pending_deletes(std::slice::from_ref(&id), &[]);
+                }
                 self.ai.keys.insert(
                     id.clone(),
                     KeySlot::loaded(key, KeyStatus::LegacyPending(e.to_string())),
