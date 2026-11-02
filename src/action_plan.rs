@@ -1101,6 +1101,10 @@ fn part_name(to: &Path, run_dir: &Path, step: usize, nonce: &str) -> PathBuf {
 
 /// A random nonce for a run's passing names: 64 bits, from the system.
 fn run_nonce() -> io::Result<String> {
+    #[cfg(test)]
+    if NO_RANDOM.with(|n| n.get()) {
+        return Err(io::Error::other("no random numbers: test"));
+    }
     let mut b = [0u8; script_runs::NONCE_HEX / 2];
     getrandom::getrandom(&mut b)
         .map_err(|e| io::Error::other(format!("no random numbers: {e}")))?;
@@ -1318,6 +1322,8 @@ pub fn execute(
             Why::TrashOtherDrive(c.root.display().to_string()).message(is_ko),
         ));
     }
+    // Before the run's folder: no random numbers leaves no empty run behind (#25).
+    let nonce = run_nonce()?;
     let run_dir = script_runs::new_run_dir(runs_root)?;
     let mut log = RunLog {
         root: c.root.clone(),
@@ -1328,7 +1334,6 @@ pub fn execute(
     };
     let journal = run_dir.join("log.json");
     script_runs::write_log(&journal, &log)?;
-    let nonce = run_nonce()?;
     let mut cp = Copying {
         budget: COPY_LIMIT,
         cancel,
@@ -1556,6 +1561,8 @@ type Hook = Box<dyn FnMut(&Path)>;
 thread_local! {
     /// Called with the journal right before a step acts on the disk.
     static BEFORE_ACT: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
+    /// Makes [`run_nonce`] fail, as if the system had no random numbers.
+    static NO_RANDOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A test hook: the journal as it is when a step is about to act.
@@ -3263,6 +3270,26 @@ mod tests {
         // Told in the user's language, like the check's own reason.
         assert_eq!(in_words(&e, true), Why::CopyTooMany.message(true));
         assert!(!f.root.join("d3").exists());
+    }
+
+    /// Without random numbers a run stops before it makes its folder: no empty run
+    /// is left to be listed or undone.
+    #[test]
+    fn a_run_without_random_numbers_leaves_no_run_folder() {
+        let f = folder();
+        let c = check(
+            &plan(r#"{"op":"copy","from":"a.txt","to":"c.txt"}"#),
+            &f.root,
+        );
+        assert!(c.can_run(), "{:?}", c.problems);
+        NO_RANDOM.with(|n| n.set(true));
+        let out = execute(&c, &f.runs, &AtomicBool::new(false), false);
+        NO_RANDOM.with(|n| n.set(false));
+        let e = out.err().expect("no random numbers");
+        assert!(e.to_string().contains("random"), "{e}");
+        let runs = fs::read_dir(&f.runs).map(|d| d.count()).unwrap_or(0);
+        assert_eq!(runs, 0);
+        assert!(!f.root.join("c.txt").exists());
     }
 
     /// Each run picks its own random nonce (64 bits) and writes a copy under a
