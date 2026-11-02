@@ -145,6 +145,29 @@ fn same_file(known: &FileEntry, meta: &fs::Metadata) -> bool {
     known.size == meta.len() && known.mtime == mtime_of(meta) && known.stamp == stamp_of(meta)
 }
 
+/// What [`FolderIndex::start_update`] left to do.
+pub enum Update {
+    Done,
+    /// Run the child read, then give its text to [`FolderIndex::finish_update`].
+    InChild(PendingRead, extract::ChildRead),
+}
+
+/// A file whose text a child process is reading, as it was when reading started.
+pub struct PendingRead {
+    rel: String,
+    size: u64,
+    mtime: (i64, u32),
+    stamp: [i64; 3],
+    timeouts: u32,
+}
+
+impl PendingRead {
+    /// The path inside the folder.
+    pub fn rel(&self) -> &str {
+        &self.rel
+    }
+}
+
 /// What a scan found to do.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Changes {
@@ -219,13 +242,14 @@ impl FolderIndex {
         Ok(ix)
     }
 
-    /// The text of `rel`, None for a kind of file whose text is not read.
-    fn read_text(&self, rel: &str) -> Option<Result<String, extract::ExtractError>> {
+    /// Starts reading the text of `rel`; None for a kind of file whose text is not
+    /// read.
+    fn start_text(&self, rel: &str) -> Option<extract::Reading> {
         let path = self.full(rel);
         extract::kind_of(&path)?;
         Some(match self.open_inside(rel) {
-            Ok(file) => extract::extract_file(file, &path)?,
-            Err(e) => Err(extract::ExtractError::Io(e)),
+            Ok(file) => extract::start_file(file, &path)?,
+            Err(e) => extract::Reading::Done(Err(extract::ExtractError::Io(e))),
         })
     }
 
@@ -404,18 +428,28 @@ impl FolderIndex {
     /// Reads one file again (or forgets it when it is gone). Call [`Self::commit`]
     /// after a batch.
     pub fn update(&mut self, rel: &str) -> Result<(), String> {
+        match self.start_update(rel)? {
+            Update::Done => Ok(()),
+            Update::InChild(pending, child) => {
+                let read = child.run();
+                self.finish_update(pending, read)
+            }
+        }
+    }
+
+    /// [`Self::update`] in two steps, for a caller that waits for a child process
+    /// elsewhere: either done, or a [`extract::ChildRead`] to run and give to
+    /// [`Self::finish_update`] with its [`PendingRead`].
+    pub fn start_update(&mut self, rel: &str) -> Result<Update, String> {
         let path = self.full(rel);
         let meta = fs::symlink_metadata(&path).ok().filter(|m| m.is_file());
         let Some(meta) = meta.filter(|_| !self.skipped(rel) && !self.through_link(rel)) else {
             self.forget(rel);
-            return Ok(());
+            return Ok(Update::Done);
         };
-        if !self.state.files.contains_key(rel) && self.state.files.len() >= self.max_files {
-            return Ok(());
+        if self.full_without(rel) {
+            return Ok(Update::Done);
         }
-        let old_bytes = self.state.files.get(rel).map_or(0, |f| f.text_bytes);
-        let left = TEXT_BUDGET.saturating_sub(self.text_bytes() - old_bytes);
-        let name = rel.rsplit('/').next().unwrap_or(rel).to_string();
         let timeouts = match self.state.files.get(rel) {
             Some(k) if same_file(k, &meta) => match k.text {
                 Text::Later { timeouts, .. } => timeouts,
@@ -423,7 +457,61 @@ impl FolderIndex {
             },
             _ => 0,
         };
-        let read = self.read_text(rel);
+        let pending = PendingRead {
+            rel: rel.to_string(),
+            size: meta.len(),
+            mtime: mtime_of(&meta),
+            stamp: stamp_of(&meta),
+            timeouts,
+        };
+        match self.start_text(rel) {
+            None => self.record(pending, None)?,
+            Some(extract::Reading::Done(read)) => self.record(pending, Some(read))?,
+            Some(extract::Reading::InChild(child)) => {
+                return Ok(Update::InChild(pending, child));
+            }
+        }
+        Ok(Update::Done)
+    }
+
+    /// Records what the child process read for `pending`. The file's size and times
+    /// are those from before reading: a file changed meanwhile is read again.
+    pub fn finish_update(
+        &mut self,
+        pending: PendingRead,
+        read: Result<String, extract::ExtractError>,
+    ) -> Result<(), String> {
+        if fs::symlink_metadata(self.full(&pending.rel)).is_err() {
+            self.forget(&pending.rel);
+            return Ok(());
+        }
+        self.record(pending, Some(read))
+    }
+
+    /// Whether the file cap leaves no room for `rel`, a file not indexed yet.
+    fn full_without(&self, rel: &str) -> bool {
+        !self.state.files.contains_key(rel) && self.state.files.len() >= self.max_files
+    }
+
+    fn record(
+        &mut self,
+        pending: PendingRead,
+        read: Option<Result<String, extract::ExtractError>>,
+    ) -> Result<(), String> {
+        let PendingRead {
+            rel,
+            size,
+            mtime,
+            stamp,
+            timeouts,
+        } = pending;
+        let rel = rel.as_str();
+        if self.full_without(rel) {
+            return Ok(());
+        }
+        let old_bytes = self.state.files.get(rel).map_or(0, |f| f.text_bytes);
+        let left = TEXT_BUDGET.saturating_sub(self.text_bytes() - old_bytes);
+        let name = rel.rsplit('/').next().unwrap_or(rel).to_string();
         let (text, body) = match read {
             None => (Text::None, String::new()),
             Some(Err(e @ extract::ExtractError::NoReader(_))) => {
@@ -448,9 +536,9 @@ impl FolderIndex {
         self.state.files.insert(
             rel.to_string(),
             FileEntry {
-                size: meta.len(),
-                mtime: mtime_of(&meta),
-                stamp: stamp_of(&meta),
+                size,
+                mtime,
+                stamp,
                 text,
                 text_bytes: body.len() as u64,
             },
@@ -621,7 +709,9 @@ impl FolderIndex {
             self.embed_failed.insert(rel.to_string());
             return Ok(0);
         }
-        let text = match self.read_text(rel) {
+        // Read again in a child process, here on the search worker (a file read
+        // before reads quickly).
+        let text = match self.start_text(rel).map(extract::Reading::finish) {
             Some(Ok(t)) => t,
             _ => {
                 self.embed_failed.insert(rel.to_string());

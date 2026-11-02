@@ -93,11 +93,62 @@ pub fn extract(path: &Path) -> Option<Result<String, ExtractError>> {
 /// The text of `file`, an open file named `path` (which gives its kind); for a caller
 /// that checked the file it opened.
 pub fn extract_file(file: fs::File, path: &Path) -> Option<Result<String, ExtractError>> {
+    start_file(file, path).map(Reading::finish)
+}
+
+/// Reading a file's text: done, or left to a child process that may take a while.
+pub enum Reading {
+    Done(Result<String, ExtractError>),
+    InChild(ChildRead),
+}
+
+impl Reading {
+    /// The text, waiting for the child process when there is one.
+    pub fn finish(self) -> Result<String, ExtractError> {
+        match self {
+            Reading::Done(r) => r,
+            Reading::InChild(c) => c.run(),
+        }
+    }
+}
+
+/// A PDF or docx read, to be done in a child process by [`ChildRead::run`].
+pub struct ChildRead {
+    kind: Kind,
+    bytes: Vec<u8>,
+}
+
+impl ChildRead {
+    /// Reads the text in a child process: waits up to [`PDF_TIMEOUT`].
+    pub fn run(self) -> Result<String, ExtractError> {
+        let timeout = timeout_for(&self.bytes);
+        super::worker::read_in_child(self.kind, self.bytes, timeout)
+    }
+}
+
+/// Starts reading `file`, an open file named `path` (which gives its kind): a text
+/// file is read now; a PDF or docx is loaded and left for a child process.
+pub fn start_file(file: fs::File, path: &Path) -> Option<Reading> {
     let kind = kind_of(path)?;
-    Some(extract_kind(file, kind))
+    Some(start_kind(file, kind))
 }
 
 fn extract_kind(file: fs::File, kind: Kind) -> Result<String, ExtractError> {
+    start_kind(file, kind).finish()
+}
+
+fn start_kind(file: fs::File, kind: Kind) -> Reading {
+    match load(file, kind) {
+        Err(e) => Reading::Done(Err(e)),
+        Ok(bytes) => match kind {
+            Kind::Text => Reading::Done(Ok(cap_chars(decode_text(&bytes), MAX_CHARS))),
+            Kind::Pdf | Kind::Docx => Reading::InChild(ChildRead { kind, bytes }),
+        },
+    }
+}
+
+/// The bytes of `file`, within the size limit for its kind.
+fn load(file: fs::File, kind: Kind) -> Result<Vec<u8>, ExtractError> {
     let limit = match kind {
         Kind::Text => MAX_TEXT_BYTES,
         Kind::Pdf | Kind::Docx => MAX_DOC_BYTES,
@@ -109,14 +160,7 @@ fn extract_kind(file: fs::File, kind: Kind) -> Result<String, ExtractError> {
     if len > limit {
         return Err(ExtractError::TooLarge(len));
     }
-    let bytes = read_at_most(file, limit)?;
-    match kind {
-        Kind::Text => Ok(cap_chars(decode_text(&bytes), MAX_CHARS)),
-        Kind::Pdf | Kind::Docx => {
-            let timeout = timeout_for(&bytes);
-            super::worker::read_in_child(kind, bytes, timeout)
-        }
-    }
+    read_at_most(file, limit)
 }
 
 /// [`PDF_TIMEOUT`]; tests stand in for a reader that hangs with a short one.

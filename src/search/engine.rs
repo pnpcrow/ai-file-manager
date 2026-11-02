@@ -8,7 +8,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::index::{FolderIndex, Hit};
+use super::extract::ExtractError;
+use super::index::{FolderIndex, Hit, PendingRead, Update};
 use super::models::EmbedModel;
 use super::query::{parse, today};
 use super::tokenize::Morph;
@@ -134,11 +135,16 @@ pub struct Settings {
 }
 
 enum Cmd {
-    Search { id: u64, question: String },
+    Search {
+        id: u64,
+        question: String,
+    },
     SetModel(Option<EmbedModel>),
     ReadQuestions(bool),
     Changed(Vec<PathBuf>),
     Rescan,
+    /// What the child process reading [`Todo::in_child`] gave.
+    Read(Result<String, ExtractError>),
     Stop,
 }
 
@@ -240,6 +246,9 @@ struct Todo {
     embed_after: Option<Instant>,
     uncommitted: usize,
     last_commit: Option<Instant>,
+    /// The file a child process is reading, on a thread of its own that sends
+    /// [`Cmd::Read`]: questions are answered meanwhile.
+    in_child: Option<PendingRead>,
 }
 
 /// Whether a watcher event can change a file. Opening, reading and closing do not;
@@ -346,8 +355,10 @@ impl Worker {
             if self.step(&mut ix, &mut todo) {
                 continue;
             }
-            self.commit(&mut ix, &mut todo);
-            self.publish(&ix, Phase::Ready);
+            if todo.in_child.is_none() {
+                self.commit(&mut ix, &mut todo);
+                self.publish(&ix, Phase::Ready);
+            }
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => {
                     let _ = ix.commit();
@@ -379,7 +390,13 @@ impl Worker {
             let _ = ix.update(r);
             todo.uncommitted += 1;
         }
-        todo.read.extend(c.changed);
+        // The file being read is recorded when its reader answers.
+        let reading = todo.in_child.as_ref().map(|p| p.rel().to_string());
+        todo.read.extend(
+            c.changed
+                .into_iter()
+                .filter(|r| Some(r) != reading.as_ref()),
+        );
         todo.read_total = todo.read.len();
     }
 
@@ -391,30 +408,28 @@ impl Worker {
         todo.last_commit = Some(Instant::now());
     }
 
-    /// Does one piece of work; false when there is none.
+    /// Does one piece of work; false when there is none (or a child process is
+    /// reading: its answer comes as [`Cmd::Read`]).
     fn step(&mut self, ix: &mut FolderIndex, todo: &mut Todo) -> bool {
+        if todo.in_child.is_some() {
+            return false;
+        }
         if let Some(rel) = todo.read.pop_first() {
-            let _ = ix.update(&rel);
-            todo.uncommitted += 1;
-            let due = todo.last_commit.is_none_or(|t| t.elapsed() > COMMIT_AFTER);
-            if todo.uncommitted >= COMMIT_EVERY || due {
-                self.commit(ix, todo);
+            if let Ok(Update::InChild(pending, child)) = ix.start_update(&rel) {
+                let tx = self.tx.clone();
+                let started = std::thread::Builder::new()
+                    .name("aifm-reader".into())
+                    .spawn(move || {
+                        let _ = tx.send(Cmd::Read(child.run()));
+                    });
+                if started.is_ok() {
+                    todo.in_child = Some(pending);
+                    return true;
+                }
+                let e = ExtractError::NoReader("no thread to wait for it".into());
+                let _ = ix.finish_update(pending, Err(e));
             }
-            let done = todo.read_total.saturating_sub(todo.read.len());
-            self.publish(
-                ix,
-                Phase::Reading {
-                    done,
-                    total: todo.read_total,
-                },
-            );
-            if todo.read.is_empty() {
-                self.commit(ix, todo);
-                // Files read: what is left to embed.
-                todo.embed = ix.pending_embeddings();
-                todo.embed.reverse();
-                todo.embed_total = todo.embed.len();
-            }
+            self.read_one(ix, todo);
             return true;
         }
         let Some(model) = self.settings.model.clone() else {
@@ -452,6 +467,30 @@ impl Worker {
             },
         );
         true
+    }
+
+    /// After one file is read (or forgotten).
+    fn read_one(&self, ix: &mut FolderIndex, todo: &mut Todo) {
+        todo.uncommitted += 1;
+        let due = todo.last_commit.is_none_or(|t| t.elapsed() > COMMIT_AFTER);
+        if todo.uncommitted >= COMMIT_EVERY || due {
+            self.commit(ix, todo);
+        }
+        let done = todo.read_total.saturating_sub(todo.read.len());
+        self.publish(
+            ix,
+            Phase::Reading {
+                done,
+                total: todo.read_total,
+            },
+        );
+        if todo.read.is_empty() {
+            self.commit(ix, todo);
+            // Files read: what is left to embed.
+            todo.embed = ix.pending_embeddings();
+            todo.embed.reverse();
+            todo.embed_total = todo.embed.len();
+        }
     }
 
     fn handle(&mut self, cmd: Cmd, ix: &mut FolderIndex, todo: &mut Todo) {
@@ -502,6 +541,12 @@ impl Worker {
                     }
                 }
                 todo.read_total = todo.read.len();
+            }
+            Cmd::Read(read) => {
+                if let Some(pending) = todo.in_child.take() {
+                    let _ = ix.finish_update(pending, read);
+                    self.read_one(ix, todo);
+                }
             }
             Cmd::Stop => {}
         }
@@ -662,9 +707,10 @@ mod tests {
         assert_eq!(ix.file_count(), 3);
     }
 
-    fn worker(root: &Path, search: PathBuf) -> Worker {
-        let (tx, _rx) = mpsc::channel();
-        Worker {
+    /// A worker, and what it is sent (the answers of child reads).
+    fn worker(root: &Path, search: PathBuf) -> (Worker, Receiver<Cmd>) {
+        let (tx, rx) = mpsc::channel();
+        let w = Worker {
             settings: Settings {
                 root: root.to_path_buf(),
                 search_root: search,
@@ -676,11 +722,25 @@ mod tests {
             wake: Arc::new(|| {}),
             shared: Arc::new(Mutex::new(Shared::default())),
             tx,
+        };
+        (w, rx)
+    }
+
+    /// Works until nothing is left, taking the answers of child reads as they come.
+    fn drain(w: &mut Worker, ix: &mut FolderIndex, todo: &mut Todo, rx: &Receiver<Cmd>) {
+        loop {
+            while w.step(ix, todo) {}
+            if todo.in_child.is_none() {
+                return;
+            }
+            let cmd = rx.recv_timeout(Duration::from_secs(30)).expect("an answer");
+            w.handle(cmd, ix, todo);
         }
     }
 
-    /// A PDF that hangs its reader costs only its timeout: the other files are read,
-    /// and it is found by name only until a later scan tries it again.
+    /// A PDF that hangs its reader costs only its timeout: questions are answered
+    /// while it is read, the other files are read, and it is found by name only
+    /// until a later scan tries it again.
     #[test]
     fn a_slow_pdf_does_not_hold_back_other_files() {
         let tmp = tempfile::tempdir().unwrap();
@@ -690,12 +750,31 @@ mod tests {
         for name in ["a.txt", "b.txt"] {
             std::fs::write(root.join(name), "words").unwrap();
         }
-        let mut w = worker(&root, tmp.path().join("search"));
+        let (mut w, rx) = worker(&root, tmp.path().join("search"));
         let mut ix = w.open().unwrap();
         let mut todo = Todo::default();
         w.rescan(&mut ix, &mut todo);
         let started = Instant::now();
-        while w.step(&mut ix, &mut todo) {}
+        assert!(w.step(&mut ix, &mut todo));
+        assert_eq!(todo.in_child.as_ref().map(|p| p.rel()), Some("0-slow.pdf"));
+        w.handle(
+            Cmd::Search {
+                id: 7,
+                question: "slow".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "not kept waiting"
+        );
+        let answer = w.shared.lock().unwrap().answer.take().expect("answered");
+        assert_eq!(answer.id, 7);
+        // A rescan meanwhile does not queue the file being read.
+        w.rescan(&mut ix, &mut todo);
+        assert!(!todo.read.contains("0-slow.pdf"));
+        drain(&mut w, &mut ix, &mut todo, &rx);
         assert!(started.elapsed() < Duration::from_secs(15));
         for name in ["a.txt", "b.txt"] {
             assert_eq!(
@@ -721,7 +800,7 @@ mod tests {
         let root = tmp.path().join("folder");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("a.txt"), "words").unwrap();
-        let mut w = worker(&root, tmp.path().join("search"));
+        let (mut w, _rx) = worker(&root, tmp.path().join("search"));
         let mut ix = w.open().unwrap();
         let mut todo = Todo::default();
         w.rescan(&mut ix, &mut todo);
