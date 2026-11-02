@@ -482,10 +482,10 @@ mod tests {
             (swapped.size, swapped.modified),
             (running_a.size, running_a.modified)
         );
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         assert!(!own(&a).runs_on(None, Some(&running_a)));
         // Rewritten in place, size and time put back: its change time is not.
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let running_a = ModelFile::of(&a).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(20));

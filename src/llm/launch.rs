@@ -180,10 +180,10 @@ pub struct ModelFile {
     pub path: PathBuf,
     pub size: u64,
     pub modified: Option<std::time::SystemTime>,
-    /// Which file it is: on unix its device, inode and change time (seconds and
-    /// nanoseconds), so a file put in its place or rewritten with the same size and
-    /// time is told apart. On Windows only the creation time: std has no stable
-    /// file id there.
+    /// Which file it is, so a file put in its place or rewritten with the same size
+    /// and time is told apart: on unix its device, inode and change time (seconds
+    /// and nanoseconds); on Windows its volume serial number, file index, change
+    /// time and creation time.
     pub node: [i64; 4],
 }
 
@@ -195,26 +195,62 @@ impl ModelFile {
             path: path.to_path_buf(),
             size: m.len(),
             modified: m.modified().ok(),
-            node: node_of(&m),
+            node: node_of(path, &m),
         })
     }
 }
 
 #[cfg(unix)]
-fn node_of(m: &fs::Metadata) -> [i64; 4] {
+fn node_of(_: &std::path::Path, m: &fs::Metadata) -> [i64; 4] {
     use std::os::unix::fs::MetadataExt;
     // Bits kept as they are: only compared.
     [m.dev() as i64, m.ino() as i64, m.ctime(), m.ctime_nsec()]
 }
 
+/// Asked of the open file: std has no stable file id on Windows. Only the creation
+/// time when it cannot be opened.
 #[cfg(windows)]
-fn node_of(m: &fs::Metadata) -> [i64; 4] {
+fn node_of(path: &std::path::Path, m: &fs::Metadata) -> [i64; 4] {
     use std::os::windows::fs::MetadataExt;
-    [m.creation_time() as i64, 0, 0, 0]
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO,
+    };
+    let created = m.creation_time() as i64;
+    // std opens with every sharing mode: a server reading the file is no bother.
+    let Ok(f) = fs::File::open(path) else {
+        return [0, 0, 0, created];
+    };
+    // SAFETY: all-zero is a valid value of these plain structs.
+    let mut id: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is owned by `f` and open; each buffer outlives its call
+    // and is as large as said.
+    let (got_id, got_basic) = unsafe {
+        (
+            GetFileInformationByHandle(f.as_raw_handle() as _, &mut id) != 0,
+            GetFileInformationByHandleEx(
+                f.as_raw_handle() as _,
+                FileBasicInfo,
+                (&mut basic as *mut FILE_BASIC_INFO).cast(),
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            ) != 0,
+        )
+    };
+    let (serial, index) = match got_id {
+        true => (
+            i64::from(id.dwVolumeSerialNumber),
+            ((u64::from(id.nFileIndexHigh) << 32) | u64::from(id.nFileIndexLow)) as i64,
+        ),
+        false => (0, 0),
+    };
+    let changed = if got_basic { basic.ChangeTime } else { 0 };
+    [serial, index, changed, created]
 }
 
 #[cfg(not(any(unix, windows)))]
-fn node_of(_: &fs::Metadata) -> [i64; 4] {
+fn node_of(_: &std::path::Path, _: &fs::Metadata) -> [i64; 4] {
     [0; 4]
 }
 
