@@ -250,6 +250,9 @@ pub struct FolderIndex {
     vectors_dirty: bool,
     /// Files the model failed on this session, not tried again until they change.
     embed_failed: BTreeSet<String>,
+    /// Files the model gave an error for once: tried once more (the request may have
+    /// been cut off by a server reload) before they go to `embed_failed`.
+    embed_retry: BTreeSet<String>,
     /// [`MAX_FILES`], smaller in tests.
     max_files: usize,
     /// Whether inode numbers tell files apart here: see [`inodes_last`].
@@ -285,6 +288,7 @@ impl FolderIndex {
             parked: None,
             vectors_dirty: false,
             embed_failed: BTreeSet::new(),
+            embed_retry: BTreeSet::new(),
             max_files: MAX_FILES,
             inodes: inodes_last(root),
         };
@@ -601,6 +605,7 @@ impl FolderIndex {
         self.text.upsert(rel, &name, &body)?;
         self.drop_vectors(rel);
         self.embed_failed.remove(rel);
+        self.embed_retry.remove(rel);
         self.state.files.insert(
             rel.to_string(),
             FileEntry {
@@ -702,6 +707,7 @@ impl FolderIndex {
         self.parked = None;
         self.vectors_dirty = false;
         self.embed_failed.clear();
+        self.embed_retry.clear();
         let keep = key.as_ref().map(|k| vectors::file_name(k));
         if let Ok(entries) = fs::read_dir(self.vectors_dir()) {
             for e in entries.flatten() {
@@ -799,7 +805,10 @@ impl FolderIndex {
                     return Err(format!("{} vectors for {} pieces", v.len(), batch.len()));
                 }
                 Err(e) => {
-                    self.embed_failed.insert(rel.to_string());
+                    // Kept for a second try (after the engine's wait) the first time.
+                    if !self.embed_retry.insert(rel.to_string()) {
+                        self.embed_failed.insert(rel.to_string());
+                    }
                     return Err(e);
                 }
             }
@@ -1497,6 +1506,28 @@ mod tests {
         assert_eq!(ix.vector_count(), 2);
     }
 
+    /// A request cut off once (the server reloading after an install) is not left as
+    /// failed: the next try embeds the file, and a later cut-off gets its retry too.
+    #[test]
+    fn a_request_cut_off_once_is_tried_again() {
+        let t = setup(&[("a.txt", "aaaa")]);
+        let m = model(16);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        ix.set_model(Some(&m)).unwrap();
+        let mut cut = |_: &[String]| -> Result<Vec<Vec<f32>>, String> { Err("reset".into()) };
+        assert!(ix.embed_file("a.txt", &m, &mut cut).is_err());
+        embed_all(&mut ix, &m);
+        assert!(ix.vector_count() > 0);
+        fs::write(t.root.join("a.txt"), "bbbb").unwrap();
+        index_all(&mut ix);
+        assert!(ix.embed_file("a.txt", &m, &mut cut).is_err());
+        assert_eq!(ix.pending_embeddings(), ["a.txt"]);
+        embed_all(&mut ix, &m);
+        assert!(ix.pending_embeddings().is_empty());
+        assert!(ix.vector_count() > 0);
+    }
+
     #[test]
     fn a_file_the_model_fails_on_is_not_retried_until_it_changes() {
         let t = setup(&[("a.txt", "aaaa")]);
@@ -1505,6 +1536,10 @@ mod tests {
         index_all(&mut ix);
         ix.set_model(Some(&m)).unwrap();
         let mut broken = |_: &[String]| -> Result<Vec<Vec<f32>>, String> { Err("down".into()) };
+        // An error from the model (a request cut off by a reload, say) gets one more
+        // try; a second one leaves the file until it changes.
+        assert!(ix.embed_file("a.txt", &m, &mut broken).is_err());
+        assert_eq!(ix.pending_embeddings(), ["a.txt"]);
         assert!(ix.embed_file("a.txt", &m, &mut broken).is_err());
         assert!(ix.pending_embeddings().is_empty());
         let mut short = |_: &[String]| -> Result<Vec<Vec<f32>>, String> { Ok(vec![]) };
