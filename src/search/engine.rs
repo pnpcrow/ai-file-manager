@@ -2,7 +2,7 @@
 //! (file watcher with a debouncer, plus a size-and-time scan at start), embeds files
 //! when a meaning-search model is picked, and answers questions. Local only.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -39,8 +39,14 @@ const READER_ANSWER: Duration = Duration::from_secs(15);
 
 /// The models search may use; local only.
 pub trait Models: Send + Sync {
-    /// One vector per text. `for_question` is a search question (wait less).
-    fn embed(&self, texts: &[String], for_question: bool) -> Result<Vec<Vec<f32>>, String>;
+    /// One vector per text from `model`. `for_question` is a search question (wait
+    /// less).
+    fn embed(
+        &self,
+        model: &EmbedModel,
+        texts: &[String],
+        for_question: bool,
+    ) -> Result<Vec<Vec<f32>>, String>;
     /// The question-reading model's answer.
     fn read_question(&self, req: &ChatRequest) -> Result<String, String>;
 }
@@ -51,7 +57,12 @@ pub struct LocalModels {
 }
 
 impl Models for LocalModels {
-    fn embed(&self, texts: &[String], for_question: bool) -> Result<Vec<Vec<f32>>, String> {
+    fn embed(
+        &self,
+        model: &EmbedModel,
+        texts: &[String],
+        for_question: bool,
+    ) -> Result<Vec<Vec<f32>>, String> {
         use crate::ai_connection::AiEndpoint;
         use crate::llm::launch::Role;
         let sup = crate::llm::supervisor::for_layout(&self.layout);
@@ -61,6 +72,9 @@ impl Models for LocalModels {
             sup.endpoint(Role::Embed)
         }
         .map_err(|e| e.message(true))?;
+        if !model.runs_on(ep.feature()) {
+            return Err("the meaning-search model is still being changed".into());
+        }
         ep.embeddings(texts).map_err(|e| e.to_string())
     }
 
@@ -171,7 +185,9 @@ enum Cmd {
 #[derive(Default)]
 struct Shared {
     status: Status,
-    answer: Option<Answer>,
+    /// Answers not taken yet, oldest first: tabs share an engine, so one tab's answer
+    /// is not overwritten by another's.
+    answers: VecDeque<Answer>,
 }
 
 pub struct Engine {
@@ -257,9 +273,9 @@ impl Engine {
         self.lock().status.clone()
     }
 
-    /// The latest answer, once.
+    /// The oldest answer not taken yet, once.
     pub fn take_answer(&self) -> Option<Answer> {
-        self.lock().answer.take()
+        self.lock().answers.pop_front()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Shared> {
@@ -528,7 +544,7 @@ impl Worker {
         }
         let rel = todo.embed.pop().expect("not empty");
         let models = self.models.clone();
-        let mut embed = |t: &[String]| models.embed(t, false);
+        let mut embed = |t: &[String]| models.embed(&model, t, false);
         match ix.embed_file(&rel, &model, &mut embed) {
             Ok(_) => self.set_status(|s| s.embed_error = None),
             Err(e) => {
@@ -653,7 +669,9 @@ impl Worker {
     }
 
     fn send(&self, answer: Answer) {
-        self.shared.lock().unwrap_or_else(|p| p.into_inner()).answer = Some(answer);
+        let mut shared = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+        shared.answers.push_back(answer);
+        drop(shared);
         (self.wake)();
     }
 
@@ -661,26 +679,29 @@ impl Worker {
         self.latest.load(Ordering::SeqCst) == id
     }
 
-    /// The rules' answer first; then, when the model may add something and no newer
-    /// question came, the model's.
+    /// The rules' answer first; then, when the model may add something, the model's.
+    /// When a newer question came the model's is dropped, and an answer that does not
+    /// wait for it ends the older search (its tab may be another one).
     fn search(&mut self, ix: &FolderIndex, id: u64, question: &str) {
         let today = today();
         let rules = parse(question, today);
         let ask = self.settings.read_questions && intent::worth_asking(&rules, question);
         let first = self.answer(ix, id, question, rules.clone(), Filled::default(), ask);
         self.send(first.clone());
-        if !ask || !self.is_latest(id) {
+        if !ask {
             return;
         }
-        let read = self
-            .models
-            .read_question(&intent::request(question, today))
-            .and_then(|text| intent::merge(&rules, &text, question, today));
-        if !self.is_latest(id) {
-            return;
-        }
+        let read = if self.is_latest(id) {
+            self.models
+                .read_question(&intent::request(question, today))
+                .and_then(|text| intent::merge(&rules, &text, question, today))
+        } else {
+            Err("a newer question came".into())
+        };
         let answer = match read {
-            Ok(r) if r.by_model.any() => self.answer(ix, id, question, r.intent, r.by_model, false),
+            Ok(r) if r.by_model.any() && self.is_latest(id) => {
+                self.answer(ix, id, question, r.intent, r.by_model, false)
+            }
             // Nothing added, or the answer was thrown away: the rules' results stand.
             _ => Answer {
                 reading: false,
@@ -711,7 +732,7 @@ impl Worker {
                 let text = m.query_text(&intent.semantic_text);
                 match &self.question_vector {
                     Some((t, v)) if *t == text => (Some(v.clone()), Meaning::Used),
-                    _ => match self.models.embed(std::slice::from_ref(&text), true) {
+                    _ => match self.models.embed(&m, std::slice::from_ref(&text), true) {
                         Ok(mut v) if v.len() == 1 && v[0].len() == m.dim as usize => {
                             let v = v.remove(0);
                             self.question_vector = Some((text, v.clone()));
@@ -783,7 +804,12 @@ mod tests {
     }
 
     impl Models for Fake {
-        fn embed(&self, texts: &[String], q: bool) -> Result<Vec<Vec<f32>>, String> {
+        fn embed(
+            &self,
+            _: &EmbedModel,
+            texts: &[String],
+            q: bool,
+        ) -> Result<Vec<Vec<f32>>, String> {
             self.embeds.fetch_add(1, Ordering::SeqCst);
             let mut seen = self.texts.lock().unwrap();
             seen.extend(texts.iter().map(|t| (t.clone(), q)));
@@ -930,7 +956,13 @@ mod tests {
             started.elapsed() < Duration::from_secs(1),
             "not kept waiting"
         );
-        let answer = w.shared.lock().unwrap().answer.take().expect("answered");
+        let answer = w
+            .shared
+            .lock()
+            .unwrap()
+            .answers
+            .pop_front()
+            .expect("answered");
         assert_eq!(answer.id, 7);
         // The text files are read meanwhile, not after the PDF.
         while w.step(&mut ix, &mut todo) {}
@@ -1302,6 +1334,23 @@ mod tests {
         assert_eq!(ask(&e, 1, "간식").hits.len(), 1);
     }
 
+    /// A question is embedded once, until the model is set again: a vector of one
+    /// model is never compared with those of another.
+    #[test]
+    fn setting_the_model_embeds_the_question_again() {
+        let s = setup();
+        let fake = Fake::new("{}");
+        let e = start(&s, Some(model()), fake.clone(), false);
+        wait(&e, "vectors", |s| s.phase == Phase::Ready && s.vectors == 3);
+        let embeds = fake.embeds.load(Ordering::SeqCst);
+        ask(&e, 1, "간식");
+        ask(&e, 2, "간식");
+        assert_eq!(fake.embeds.load(Ordering::SeqCst), embeds + 1);
+        e.set_model(Some(model()));
+        ask(&e, 3, "간식");
+        assert_eq!(fake.embeds.load(Ordering::SeqCst), embeds + 2);
+    }
+
     #[test]
     fn the_question_reader_is_asked_only_when_rules_left_something() {
         let s = setup();
@@ -1370,7 +1419,8 @@ mod tests {
         // Question 2's answer waits for its vector, so an answer to question 1 sent
         // after it came would be seen.
         fake.embed_ms.store(300, Ordering::SeqCst);
-        e.search(1, "고양이 최근에 바뀐 순");
+        // The model adds an order to question 1.
+        e.search(1, "고양이 무거운 거");
         // While the model reads question 1, question 2 comes.
         let until = Instant::now() + Duration::from_secs(30);
         while fake.reads.load(Ordering::SeqCst) == 0 {
@@ -1379,12 +1429,10 @@ mod tests {
         }
         e.search(2, "예산");
         let until = Instant::now() + Duration::from_secs(30);
-        loop {
+        let mut got = Vec::new();
+        while !got.iter().any(|a: &Answer| a.id == 2) {
             if let Some(a) = e.take_answer() {
-                assert!(a.id == 2 || a.reading, "{a:?}");
-                if a.id == 2 {
-                    break;
-                }
+                got.push(a);
             }
             assert!(Instant::now() < until);
             std::thread::sleep(Duration::from_millis(5));
@@ -1392,6 +1440,40 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert!(e.take_answer().is_none());
         assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
+        // Question 1 (maybe another tab's) still ends: its rules' answer, not reading.
+        let ones: Vec<(bool, bool)> = got
+            .iter()
+            .filter(|a| a.id == 1)
+            .map(|a| (a.reading, a.by_model.any()))
+            .collect();
+        assert_eq!(ones, [(true, false), (false, false)]);
+        assert_eq!(got.last().map(|a| a.id), Some(2));
+    }
+
+    /// Two tabs on one folder share the engine: answers wait in order until taken,
+    /// and a search a newer one overtook before the model read it still ends.
+    #[test]
+    fn answers_to_two_quick_searches_all_arrive() {
+        let s = setup();
+        let fake = Fake::new(READS_NEWEST);
+        let e = start(&s, Some(model()), fake.clone(), true);
+        wait(&e, "vectors", |s| s.phase == Phase::Ready && s.vectors == 3);
+        // Embedding question 1 takes a while, so question 2 is there before the model
+        // would read question 1.
+        fake.embed_ms.store(50, Ordering::SeqCst);
+        e.search(1, "고양이 최근에 바뀐 순");
+        e.search(2, "예산");
+        std::thread::sleep(Duration::from_millis(500));
+        let until = Instant::now() + Duration::from_secs(30);
+        let mut got = Vec::new();
+        while !got.iter().any(|(id, _)| *id == 2) {
+            if let Some(a) = e.take_answer() {
+                got.push((a.id, a.reading));
+            }
+            assert!(Instant::now() < until);
+        }
+        assert_eq!(got, [(1, true), (1, false), (2, false)]);
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 0);
     }
 
     #[test]

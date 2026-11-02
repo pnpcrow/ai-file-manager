@@ -66,7 +66,7 @@ impl Want {
 struct NoModels;
 
 impl Models for NoModels {
-    fn embed(&self, _: &[String], _: bool) -> Result<Vec<Vec<f32>>, String> {
+    fn embed(&self, _: &EmbedModel, _: &[String], _: bool) -> Result<Vec<Vec<f32>>, String> {
         Err("local AI is off".into())
     }
     fn read_question(&self, _: &ChatRequest) -> Result<String, String> {

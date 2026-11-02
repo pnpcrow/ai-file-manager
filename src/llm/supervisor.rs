@@ -570,13 +570,14 @@ impl RuntimeSupervisor {
             // the start asked for below is queued after its stop.
             if !g.swapping && !g.stop_waiting() {
                 if let Some(r) = g.ready.as_ref().filter(|r| r.role == role) {
-                    let target =
-                        target(role, r.feature, r.port, r.key.clone(), r.caps.clone(), cfg);
+                    let feature = r.feature;
+                    let target = target(role, feature, r.port, r.key.clone(), r.caps.clone(), cfg);
                     g.in_flight += 1;
                     g.last_used = Instant::now();
                     return Ok(LocalRuntimeEndpoint {
                         client: OpenAiCompatClient::new(target),
                         role,
+                        feature,
                         shared: sh.clone(),
                     });
                 }
@@ -903,12 +904,18 @@ fn caps_for(launch: &ServerLaunch) -> Capabilities {
 pub struct LocalRuntimeEndpoint {
     client: OpenAiCompatClient,
     role: Role,
+    feature: Option<Feature>,
     shared: Arc<Shared>,
 }
 
 impl LocalRuntimeEndpoint {
     pub fn role(&self) -> Role {
         self.role
+    }
+
+    /// The installed feature the server runs; `None` for a model file of the user's.
+    pub fn feature(&self) -> Option<Feature> {
+        self.feature
     }
 
     pub fn base_url(&self) -> &str {

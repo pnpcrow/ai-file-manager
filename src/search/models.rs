@@ -104,6 +104,17 @@ impl EmbedModel {
         self.feature.as_deref().and_then(Feature::from_id)
     }
 
+    /// Whether a server running `running` (see [`pinned_feature`](Self::pinned_feature);
+    /// `None` for a file of the user's) is this model. Right after the model is
+    /// changed the old one may still be running; its vectors would not fit.
+    pub fn runs_on(&self, running: Option<Feature>) -> bool {
+        match (&self.feature, &self.file) {
+            (Some(_), None) => running.is_some() && running == self.pinned_feature(),
+            (None, Some(_)) => running.is_none(),
+            _ => false,
+        }
+    }
+
     /// Whether the model's license limits commercial use (LFM Open License).
     pub fn is_lfm_licensed(&self) -> bool {
         self.pinned_feature().is_some_and(Feature::is_lfm_licensed)
@@ -395,6 +406,32 @@ mod tests {
         let old: SearchConfig =
             serde_json::from_str(r#"{"read_questions_with_model":true}"#).unwrap();
         assert_eq!(old.reader(), Some(Feature::QueryQwen3));
+    }
+
+    /// Vectors are asked only of the server running the picked model: right after a
+    /// change the old one may still answer.
+    #[test]
+    fn a_server_running_another_model_is_not_used() {
+        let c = SearchConfig::default();
+        let gemma = &c.embed_models[0];
+        let qwen = &c.embed_models[1];
+        assert!(gemma.runs_on(Some(Feature::EmbedGemma2)));
+        assert!(!gemma.runs_on(Some(Feature::EmbedQwen3)));
+        assert!(!gemma.runs_on(None));
+        assert!(qwen.runs_on(Some(Feature::EmbedQwen3)));
+        let own = EmbedModel {
+            id: "my-model".into(),
+            file: Some(std::env::temp_dir().join("m.gguf")),
+            ..EmbedModel::default()
+        };
+        assert!(own.runs_on(None));
+        assert!(!own.runs_on(Some(Feature::EmbedGemma2)));
+        let unknown = EmbedModel {
+            feature: Some("no-such-model".into()),
+            ..EmbedModel::default()
+        };
+        assert!(!unknown.runs_on(None));
+        assert!(!EmbedModel::default().runs_on(None));
     }
 
     #[test]
