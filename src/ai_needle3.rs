@@ -2302,9 +2302,11 @@ pub fn compute_needle3_smart_name(
         mode,
         SmartRenameMode::DatePrefixedClean | SmartRenameMode::DateTaggedClean
     );
-    // A name that already starts with a date (after copy markers) is left as it
-    // is: no second date is put in front and the one there is not changed.
-    if dated && starts_with_date(&without_noise(&raw_stem)) {
+    // A name that already starts with a date (after copy markers and bracketed
+    // tags) is left as it is: no second date is put in front and the one there is
+    // not changed.
+    let bare = without_tags(&without_noise(&raw_stem));
+    if dated && starts_with_date(bare.trim().trim_start_matches(['_', '-', '.'])) {
         let reason = if is_ko {
             "이름에 이미 날짜가 있어 건너뜀"
         } else {
@@ -2327,10 +2329,7 @@ pub fn compute_needle3_smart_name(
         .map(str::to_string);
 
     // Strip common noise prefixes & duplicate markers: "Copy of ", " - 복사본", "(1)", "[1080p]", etc.
-    cleaned = without_noise(&cleaned);
-    if let Ok(re_brackets) = Regex::new(r"\[[^\]]*\]") {
-        cleaned = re_brackets.replace_all(&cleaned, " ").to_string();
-    }
+    cleaned = without_tags(&without_noise(&cleaned));
     // A leading date that is the one these modes put there (a find and replace
     // can write one) is taken off once the markers are gone, so it is not doubled.
     // When nothing else is left ("[a] 2026-10-28"), the date alone is the name.
@@ -2435,6 +2434,14 @@ fn without_noise(stem: &str) -> String {
         cleaned = re_dup.replace_all(&cleaned, "").to_string();
     }
     cleaned
+}
+
+/// `stem` without bracketed tags ("[1080p]"), each left as a space.
+fn without_tags(stem: &str) -> String {
+    match Regex::new(r"\[[^\]]*\]") {
+        Ok(re) => re.replace_all(stem, " ").into_owned(),
+        Err(_) => stem.to_string(),
+    }
 }
 
 /// `name` starts with a whole, real date: `YYYY-MM-DD`, also written with `_`
@@ -2974,20 +2981,39 @@ mod tests {
         }
     }
 
+    /// A date behind bracketed tags is a date the name already has: skipped like
+    /// an untagged one, whatever date it is (히나타, PR #35).
     #[test]
     fn a_tag_in_front_of_the_date_does_not_double_it() {
         for mode in DATED {
-            for name in ["[1080p] 2026-10-28 clip.mp4", "[1080p]_2026-10-28_clip.mp4"] {
-                let renamed = rename(name, "2026-10-28 09:00", mode);
-                assert_eq!(renamed.matches("2026").count(), 1, "{renamed}");
-                assert!(renamed.starts_with("2026-10-28_"), "{renamed}");
-                assert!(renamed.ends_with("clip.mp4"), "{renamed}");
-                assert_eq!(rename(&renamed, "2026-10-28 09:00", mode), renamed);
+            for name in [
+                "[1080p] 2026-10-28 clip.mp4",
+                "[1080p]_2026-10-28_clip.mp4",
+                "[1080p][x264] 2026-10-28 clip.mp4",
+                "[1080p] 2025-01-05 clip.mp4",
+                "Copy of [a] 2025-01-05 clip.mp4",
+            ] {
+                assert_eq!(rename(name, "2026-10-28 09:00", mode), name);
             }
         }
+        // A tag with no date behind it still gets one, and its own date is not
+        // doubled when a find and replace writes it after a tag.
+        let tagged = rename("[1080p] clip.mp4", "2026-10-28 09:00", DATED[0]);
+        assert_eq!(tagged, "2026-10-28_clip.mp4");
         assert_eq!(
-            rename("[1080p] 2026-10-28 clip.mp4", "2026-10-28 09:00", DATED[0]),
+            rename_with(
+                "[a] x.mp4",
+                "2026-10-28 09:00",
+                DATED[0],
+                "x",
+                "2026-10-28 clip"
+            ),
             "2026-10-28_clip.mp4"
+        );
+        // Not a real date behind the tag: not skipped.
+        assert_eq!(
+            rename("[a] 2026-99-99 clip.mp4", "2026-10-28 09:00", DATED[0]),
+            "2026-10-28_2026_99_99_clip.mp4"
         );
     }
 
@@ -2996,9 +3022,10 @@ mod tests {
     #[test]
     fn a_date_alone_behind_a_tag_is_the_whole_name() {
         for mode in DATED {
+            // Skipped since the tag is not in the way of seeing the date.
             assert_eq!(
                 rename("[a] 2026-10-28.mp4", "2026-10-28 09:00", mode),
-                "2026-10-28.mp4"
+                "[a] 2026-10-28.mp4"
             );
             // A find and replace can leave only the date too.
             assert_eq!(
@@ -3016,9 +3043,9 @@ mod tests {
                 "2026-10-28.mp4"
             );
         }
-        // Another date is a name like any other.
+        // Another date left alone by a find and replace is a name like any other.
         assert_eq!(
-            rename("[a] 2025-01-05.mp4", "2026-10-28 09:00", DATED[0]),
+            rename_with("[a] x.mp4", "2026-10-28 09:00", DATED[0], "x", "2025-01-05"),
             "2026-10-28_2025_01_05.mp4"
         );
     }
