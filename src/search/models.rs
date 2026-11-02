@@ -1,0 +1,522 @@
+//! Search settings kept in the config: the meaning-search (embedding) models offered,
+//! the one picked, and whether the question-reading model is used. The list is open:
+//! entries with the same input and output (text in, one vector out) can be added,
+//! including a GGUF file of the user's.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::llm::launch::{EmbedChoice, EmbedSource, MAX_CONTEXT, MIN_CONTEXT, POOLINGS};
+use crate::llm::manifest::Feature;
+
+use super::vectors::MAX_DIM;
+
+pub const QWEN3_ID: &str = "qwen3-embedding-0.6b";
+pub const LFM_ID: &str = "lfm2.5-embedding-350m";
+pub const DEFAULT_CONTEXT: u32 = 2048;
+/// Characters per piece of a document embedded on its own, and how much two pieces
+/// share, so a sentence cut at a boundary is whole in one of them.
+pub const CHUNK_CHARS: usize = 800;
+pub const CHUNK_OVERLAP: usize = 100;
+/// Pieces embedded per file at most; the rest of a long file is found by its words only.
+pub const MAX_CHUNKS: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EmbedModel {
+    /// Stable id, also part of the vector file's name.
+    pub id: String,
+    pub label: String,
+    /// A pinned model ([`Feature::id`]), downloaded from the settings...
+    pub feature: Option<String>,
+    /// ...or a GGUF file of the user's.
+    pub file: Option<PathBuf>,
+    /// Put before a search question (Qwen3: an instruction, LFM: `query: `).
+    pub query_prefix: String,
+    /// Put before each piece of a document.
+    pub document_prefix: String,
+    /// `-c`, required: longest text embedded at once, in tokens.
+    pub context: u32,
+    /// Length of the model's vectors.
+    pub dim: u32,
+    /// `--pooling`, when the model needs one.
+    pub pooling: Option<String>,
+}
+
+impl Default for EmbedModel {
+    fn default() -> Self {
+        EmbedModel {
+            id: String::new(),
+            label: String::new(),
+            feature: None,
+            file: None,
+            query_prefix: String::new(),
+            document_prefix: String::new(),
+            context: DEFAULT_CONTEXT,
+            dim: 1024,
+            pooling: None,
+        }
+    }
+}
+
+/// The models offered out of the box. Qwen3 is the recommended one.
+pub fn builtin_models() -> Vec<EmbedModel> {
+    vec![
+        EmbedModel {
+            id: QWEN3_ID.into(),
+            label: "Qwen3-Embedding 0.6B".into(),
+            feature: Some(Feature::EmbedQwen3.id().into()),
+            query_prefix:
+                "Instruct: Given a search query, retrieve relevant file contents that answer the query\nQuery:"
+                    .into(),
+            pooling: Some("last".into()),
+            ..EmbedModel::default()
+        },
+        EmbedModel {
+            id: LFM_ID.into(),
+            label: "LFM2.5-Embedding 350M".into(),
+            feature: Some(Feature::EmbedLfm.id().into()),
+            query_prefix: "query: ".into(),
+            document_prefix: "document: ".into(),
+            ..EmbedModel::default()
+        },
+    ]
+}
+
+impl EmbedModel {
+    pub fn pinned_feature(&self) -> Option<Feature> {
+        self.feature.as_deref().and_then(Feature::from_id)
+    }
+
+    /// Whether the model's license limits commercial use (LFM Open License).
+    pub fn is_lfm_licensed(&self) -> bool {
+        self.pinned_feature().is_some_and(Feature::is_lfm_licensed)
+    }
+
+    /// Why the entry cannot be used, if it cannot.
+    pub fn problem(&self) -> Option<String> {
+        if self.id.trim().is_empty() || self.id.len() > 128 {
+            return Some("the id must be 1 to 128 characters".into());
+        }
+        if self.dim == 0 || self.dim as usize > MAX_DIM {
+            return Some(format!("the vector length must be 1 to {MAX_DIM}"));
+        }
+        if !(MIN_CONTEXT..=MAX_CONTEXT).contains(&self.context) {
+            return Some(format!("-c must be {MIN_CONTEXT} to {MAX_CONTEXT}"));
+        }
+        if let Some(p) = &self.pooling {
+            if !POOLINGS.contains(&p.as_str()) {
+                return Some(format!("unknown pooling {p}"));
+            }
+        }
+        match (&self.feature, &self.file) {
+            (Some(f), None) => match Feature::from_id(f) {
+                Some(f) if crate::llm::launch::Role::Embed.features().contains(&f) => None,
+                _ => Some(format!("{f} is not an embedding model")),
+            },
+            (None, Some(p)) => {
+                let gguf = p
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+                (!p.is_absolute() || !gguf)
+                    .then(|| "the model must be a full path to a .gguf file".into())
+            }
+            _ => Some("give either a pinned model or a file".into()),
+        }
+    }
+
+    /// What the vectors depend on: a change to any of it makes the old vectors
+    /// useless, so it names the vector file and the index is made again. A model
+    /// file of the user's own counts with its size, time and first and last MiB (the
+    /// header names the model): a new file under the same name is another model,
+    /// even with the same size and time. (Pinned models are fixed by their checksum.)
+    pub fn index_key(&self) -> String {
+        let file = self.file.as_ref().map(|p| {
+            let meta = std::fs::metadata(p).ok();
+            let size = meta.as_ref().map_or(0, |m| m.len());
+            let time = meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            (
+                p.as_os_str().as_encoded_bytes().to_vec(),
+                size,
+                time,
+                ends_of(p),
+            )
+        });
+        let mut h = Sha256::new();
+        for part in [
+            self.feature.clone().unwrap_or_default().into_bytes(),
+            file.as_ref().map(|f| f.0.clone()).unwrap_or_default(),
+            self.document_prefix.clone().into_bytes(),
+            self.dim.to_string().into_bytes(),
+            self.pooling.clone().unwrap_or_default().into_bytes(),
+            self.context.to_string().into_bytes(),
+        ] {
+            h.update(&part);
+            h.update([0]);
+        }
+        if let Some((_, size, time, ends)) = file {
+            h.update(format!("{size}:{time}").as_bytes());
+            h.update(ends);
+        }
+        format!("{}@{}", self.id, &hex::encode(h.finalize())[..12])
+    }
+
+    pub fn choice(&self) -> Option<EmbedChoice> {
+        let source = match (&self.feature, &self.file) {
+            (Some(_), None) => EmbedSource::Feature(self.pinned_feature()?),
+            (None, Some(p)) => EmbedSource::File(p.clone()),
+            _ => return None,
+        };
+        Some(EmbedChoice {
+            source,
+            context: self.context,
+            pooling: self.pooling.clone(),
+        })
+    }
+
+    pub fn query_text(&self, q: &str) -> String {
+        format!("{}{}", self.query_prefix, q)
+    }
+
+    pub fn document_text(&self, piece: &str) -> String {
+        format!("{}{}", self.document_prefix, piece)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SearchConfig {
+    pub embed_models: Vec<EmbedModel>,
+    /// [`EmbedModel::id`] of the picked model; empty when none is picked.
+    pub embed_model: String,
+    /// Read questions with the downloaded LFM2-350M-Extract when it is installed. Off
+    /// by default: in the Korean benchmark it added wrong dates to 4 of 7 questions.
+    pub read_questions_with_model: bool,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        SearchConfig {
+            embed_models: builtin_models(),
+            embed_model: String::new(),
+            read_questions_with_model: false,
+        }
+    }
+}
+
+impl SearchConfig {
+    /// Puts back built-in models missing from a saved list (a file from an older
+    /// version, or one edited by hand), keeping the user's own entries.
+    pub fn ensure_builtins(&mut self) {
+        for (i, b) in builtin_models().into_iter().enumerate() {
+            if !self.embed_models.iter().any(|m| m.id == b.id) {
+                self.embed_models.insert(i.min(self.embed_models.len()), b);
+            }
+        }
+    }
+
+    /// The picked model, when it exists and is usable.
+    pub fn selected(&self) -> Option<&EmbedModel> {
+        self.embed_models
+            .iter()
+            .find(|m| m.id == self.embed_model)
+            .filter(|m| m.problem().is_none())
+    }
+}
+
+/// Splits `text` into pieces of about [`CHUNK_CHARS`] characters sharing
+/// [`CHUNK_OVERLAP`], cut at a space or line break when one is near. At most
+/// [`MAX_CHUNKS`]; blank pieces are left out.
+pub fn chunks(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < chars.len() && out.len() < MAX_CHUNKS {
+        let mut end = (start + CHUNK_CHARS).min(chars.len());
+        if end < chars.len() {
+            // Back up to whitespace within the last fifth of the piece.
+            let floor = end - CHUNK_CHARS / 5;
+            if let Some(ws) = (floor..end).rev().find(|&i| chars[i].is_whitespace()) {
+                end = ws + 1;
+            }
+        }
+        let piece: String = chars[start..end].iter().collect();
+        if !piece.trim().is_empty() {
+            out.push(piece.trim().to_string());
+        }
+        if end == chars.len() {
+            break;
+        }
+        // The next piece starts at a word inside the shared part, when there is one.
+        let back = end.saturating_sub(CHUNK_OVERLAP).max(start + 1);
+        start = (back..end)
+            .find(|&i| chars[i].is_whitespace())
+            .map_or(back, |ws| ws + 1);
+    }
+    out
+}
+
+/// Hash of a file's first and last MiB; empty when it cannot be read.
+fn ends_of(path: &std::path::Path) -> Vec<u8> {
+    use std::io::{Read, Seek, SeekFrom};
+    const PART: u64 = 1 << 20;
+    let read = || -> std::io::Result<Vec<u8>> {
+        let mut f = std::fs::File::open(path)?;
+        let mut h = Sha256::new();
+        let mut buf = Vec::new();
+        (&mut f).take(PART).read_to_end(&mut buf)?;
+        h.update(&buf);
+        let len = f.metadata()?.len();
+        if len > PART {
+            f.seek(SeekFrom::Start(len.saturating_sub(PART).max(PART)))?;
+            buf.clear();
+            f.take(PART).read_to_end(&mut buf)?;
+            h.update(&buf);
+        }
+        Ok(h.finalize().to_vec())
+    };
+    read().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn built_in_models_are_usable_and_qwen_comes_first() {
+        let c = SearchConfig::default();
+        assert_eq!(c.embed_models[0].id, QWEN3_ID);
+        assert!(c.embed_models.iter().all(|m| m.problem().is_none()));
+        assert!(
+            c.selected().is_none(),
+            "nothing is picked until the user picks"
+        );
+        assert!(!c.embed_models[0].is_lfm_licensed());
+        assert!(c.embed_models[1].is_lfm_licensed());
+        assert_eq!(c.embed_models[1].query_text("계약"), "query: 계약");
+        assert_eq!(c.embed_models[1].document_text("본문"), "document: 본문");
+        assert!(c.embed_models[0].query_text("q").ends_with("\nQuery:q"));
+        assert_eq!(
+            c.embed_models[0].choice(),
+            Some(EmbedChoice {
+                source: EmbedSource::Feature(Feature::EmbedQwen3),
+                context: 2048,
+                pooling: Some("last".into())
+            })
+        );
+    }
+
+    #[test]
+    fn a_saved_list_gets_missing_built_ins_back_and_keeps_own_entries() {
+        let own = EmbedModel {
+            id: "my-model".into(),
+            file: Some(std::env::temp_dir().join("m.gguf")),
+            ..EmbedModel::default()
+        };
+        let mut c: SearchConfig = serde_json::from_str(&format!(
+            r#"{{"embed_models":[{}],"embed_model":"my-model"}}"#,
+            serde_json::to_string(&own).unwrap()
+        ))
+        .unwrap();
+        c.ensure_builtins();
+        let ids: Vec<&str> = c.embed_models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, [QWEN3_ID, LFM_ID, "my-model"]);
+        assert_eq!(c.selected().map(|m| m.id.as_str()), Some("my-model"));
+        assert!(!c.read_questions_with_model);
+        c.ensure_builtins();
+        assert_eq!(c.embed_models.len(), 3);
+    }
+
+    #[test]
+    fn a_config_file_from_before_search_gets_the_defaults() {
+        let mut v = serde_json::to_value(crate::config::AppConfig::default()).unwrap();
+        assert!(v.as_object_mut().unwrap().remove("search").is_some());
+        let cfg: crate::config::AppConfig = serde_json::from_value(v).unwrap();
+        assert_eq!(cfg.search, SearchConfig::default());
+        let partial: SearchConfig = serde_json::from_str(r#"{"embed_model":"x"}"#).unwrap();
+        assert_eq!(partial.embed_models, builtin_models());
+    }
+
+    #[test]
+    fn bad_entries_are_reported_and_not_selected() {
+        let good = EmbedModel {
+            id: "x".into(),
+            file: Some(std::env::temp_dir().join("x.gguf")),
+            ..EmbedModel::default()
+        };
+        assert_eq!(good.problem(), None);
+        let cases = [
+            EmbedModel {
+                id: " ".into(),
+                ..good.clone()
+            },
+            EmbedModel {
+                dim: 0,
+                ..good.clone()
+            },
+            EmbedModel {
+                dim: 9000,
+                ..good.clone()
+            },
+            EmbedModel {
+                context: 100,
+                ..good.clone()
+            },
+            EmbedModel {
+                context: 40_000,
+                ..good.clone()
+            },
+            EmbedModel {
+                pooling: Some("max".into()),
+                ..good.clone()
+            },
+            EmbedModel {
+                file: Some("x.gguf".into()),
+                ..good.clone()
+            },
+            EmbedModel {
+                file: Some(std::env::temp_dir().join("x.bin")),
+                ..good.clone()
+            },
+            EmbedModel {
+                feature: Some("script".into()),
+                file: None,
+                ..good.clone()
+            },
+            EmbedModel {
+                feature: Some("embed-lfm".into()),
+                ..good.clone()
+            },
+            EmbedModel {
+                file: None,
+                ..good.clone()
+            },
+        ];
+        for m in cases {
+            assert!(m.problem().is_some(), "{m:?}");
+            let c = SearchConfig {
+                embed_models: vec![m.clone()],
+                embed_model: m.id.clone(),
+                read_questions_with_model: false,
+            };
+            assert!(c.selected().is_none());
+        }
+    }
+
+    #[test]
+    fn the_index_key_changes_with_what_the_vectors_depend_on() {
+        let base = builtin_models().remove(0);
+        let key = base.index_key();
+        assert!(key.starts_with("qwen3-embedding-0.6b@"));
+        // The question prefix does not change stored vectors.
+        let q = EmbedModel {
+            query_prefix: "other".into(),
+            ..base.clone()
+        };
+        assert_eq!(q.index_key(), key);
+        for changed in [
+            EmbedModel {
+                document_prefix: "d: ".into(),
+                ..base.clone()
+            },
+            EmbedModel {
+                dim: 512,
+                ..base.clone()
+            },
+            EmbedModel {
+                context: 1024,
+                ..base.clone()
+            },
+            EmbedModel {
+                pooling: None,
+                ..base.clone()
+            },
+            EmbedModel {
+                feature: Some("embed-lfm".into()),
+                ..base.clone()
+            },
+            EmbedModel {
+                id: "other".into(),
+                ..base.clone()
+            },
+        ] {
+            assert_ne!(changed.index_key(), key, "{changed:?}");
+        }
+    }
+
+    #[test]
+    fn the_index_key_changes_with_the_model_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("own.gguf");
+        std::fs::write(&p, b"GGUF one").unwrap();
+        let own = EmbedModel {
+            feature: None,
+            file: Some(p.clone()),
+            ..builtin_models().remove(0)
+        };
+        let key = own.index_key();
+        assert_eq!(own.index_key(), key, "the same file, the same key");
+        std::fs::write(&p, b"GGUF other model").unwrap();
+        let bigger = own.index_key();
+        assert_ne!(bigger, key);
+        // Same size, another time.
+        let f = std::fs::File::options().write(true).open(&p).unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(86_400))
+            .unwrap();
+        assert_ne!(own.index_key(), bigger);
+        // Another model with the same size and time, at the start or the end.
+        let big = |at: Option<usize>| {
+            let mut b = vec![7u8; 3 << 20];
+            if let Some(at) = at {
+                b[at] = 8;
+            }
+            std::fs::write(&p, b).unwrap();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(86_400))
+                .unwrap();
+            own.index_key()
+        };
+        let same = big(None);
+        assert_eq!(big(None), same);
+        assert_ne!(big(Some(1)), same);
+        assert_ne!(big(Some((3 << 20) - 1)), same);
+    }
+
+    #[test]
+    fn documents_are_cut_into_overlapping_pieces() {
+        assert!(chunks("").is_empty());
+        assert!(chunks("   \n ").is_empty());
+        assert_eq!(chunks("짧은 글"), ["짧은 글"]);
+        let words: String = (0..400).map(|i| format!("단어{i} ")).collect();
+        let pieces = chunks(&words);
+        assert!(pieces.len() > 1);
+        for p in &pieces {
+            assert!(p.chars().count() <= CHUNK_CHARS, "{}", p.chars().count());
+            // Cut at a space: every piece starts and ends with a whole word.
+            assert!(
+                p.starts_with("단어") && p.ends_with(|c: char| c.is_ascii_digit()),
+                "{p}"
+            );
+        }
+        // Neighbouring pieces share text.
+        let tail: String = pieces[0]
+            .chars()
+            .rev()
+            .take(20)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        assert!(pieces[1].contains(tail.trim()), "{tail}");
+        // Text without spaces is cut anyway, and long text stops at the cap.
+        let solid = "가".repeat(CHUNK_CHARS * 100);
+        let pieces = chunks(&solid);
+        assert_eq!(pieces.len(), MAX_CHUNKS);
+        assert_eq!(pieces[0].chars().count(), CHUNK_CHARS);
+    }
+}

@@ -262,6 +262,7 @@ pub fn chat_request(batch: &[FileFacts], folders: &[String]) -> crate::ai_connec
         user,
         image_data_url: None,
         max_tokens: Some(64 + 48 * batch.len() as u32),
+        json_schema: None,
     }
 }
 

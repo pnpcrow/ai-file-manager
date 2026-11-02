@@ -7,7 +7,9 @@
 use ai_file_manager::ai_connection::{AiEndpoint, ChatRequest};
 use ai_file_manager::ai_runtime::{change_files, change_files_within, FileChange, FileChangeDone};
 use ai_file_manager::llm::child::{self, PidRecord};
-use ai_file_manager::llm::launch::{plan_launch, NotReady, Role};
+use ai_file_manager::llm::launch::{
+    plan_launch, plan_launch_with, EmbedChoice, EmbedSource, NotReady, Role,
+};
 use ai_file_manager::llm::lock::{self, InstallLock, RuntimeLock};
 use ai_file_manager::llm::manifest::Feature;
 use ai_file_manager::llm::store::{BlobRef, FileSet, InstalledState, Layout, RuntimeRecord};
@@ -102,6 +104,15 @@ fn world(features: &[Feature]) -> World {
                 ("mmproj-LFM3-VL-2B-F16.gguf", b"vl-proj"),
             ],
             Feature::Script => vec![("LFM3-1.7B-QAD-Q4_0.gguf", b"lfm3")],
+            Feature::EmbedQwen3 => vec![("Qwen3-Embedding-0.6B-Q8_0.gguf", b"qwen")],
+            Feature::EmbedLfm => vec![
+                ("LFM2.5-Embedding-350M-Q8_0.gguf", b"lfm-embed"),
+                ("LICENSE", b"lic"),
+            ],
+            Feature::QueryExtract => vec![
+                ("LFM2-350M-Extract-Q8_0.gguf", b"extract"),
+                ("LICENSE", b"lic"),
+            ],
         };
         let s = set(&layout, &files);
         state.set_current(*f, s);
@@ -156,6 +167,7 @@ fn ask(ep: &dyn AiEndpoint) -> Result<String, String> {
         user: "hi".into(),
         image_data_url: None,
         max_tokens: None,
+        json_schema: None,
     })
     .map_err(|e| e.to_string())
 }
@@ -223,7 +235,7 @@ fn the_command_line_names_the_role_files_and_never_the_key() {
     let l = plan_launch(&w.layout, &state, Role::Classify).unwrap();
     assert_eq!(
         l.feature,
-        Feature::ClassifyImages,
+        Some(Feature::ClassifyImages),
         "images cover plain classify"
     );
     let args = l.args(4321, 300);
@@ -261,6 +273,104 @@ fn the_command_line_names_the_role_files_and_never_the_key() {
     );
     assert_eq!(
         plan_launch(&w.layout, &state, Role::Vision),
+        Err(NotReady::NotInstalled)
+    );
+}
+
+#[test]
+fn the_meaning_search_model_is_the_one_picked_with_its_settings() {
+    let w = world(&[
+        Feature::EmbedQwen3,
+        Feature::EmbedLfm,
+        Feature::QueryExtract,
+    ]);
+    let state = InstalledState::load(&w.layout).unwrap();
+    // Without a choice, the first installed pinned model with the default settings.
+    let l = plan_launch(&w.layout, &state, Role::Embed).unwrap();
+    assert_eq!(l.feature, Some(Feature::EmbedQwen3));
+    assert!(l
+        .args(1, 5)
+        .join(" ")
+        .contains("--embeddings -c 2048 -b 2048 -ub 2048 --host"));
+    let lfm = EmbedChoice {
+        source: EmbedSource::Feature(Feature::EmbedLfm),
+        context: 1024,
+        pooling: None,
+    };
+    let l = plan_launch_with(&w.layout, &state, Role::Embed, Some(&lfm)).unwrap();
+    assert_eq!(l.feature, Some(Feature::EmbedLfm));
+    assert_eq!(l.model, w.layout.blob(&sha(b"lfm-embed")));
+    assert!(l
+        .args(1, 5)
+        .join(" ")
+        .contains("--embeddings -c 1024 -b 1024 -ub 1024 --host"));
+    // The choice only matters for Embed.
+    let l = plan_launch_with(&w.layout, &state, Role::Extract, Some(&lfm)).unwrap();
+    assert_eq!(l.feature, Some(Feature::QueryExtract));
+    assert!(l.args(1, 5).join(" ").contains("-c 4096 --jinja"));
+    // A model file of the user's, with pooling; the context is kept in range and an
+    // unknown pooling left out.
+    let own = w._tmp.path().join("my-embed.GGUF");
+    fs::write(&own, b"gguf").unwrap();
+    let mut choice = EmbedChoice {
+        source: EmbedSource::File(own.clone()),
+        context: 999_999,
+        pooling: Some("last".into()),
+    };
+    let l = plan_launch_with(&w.layout, &state, Role::Embed, Some(&choice)).unwrap();
+    assert_eq!((l.feature, &l.model), (None, &own));
+    assert_eq!(
+        l.exe,
+        w.layout
+            .runtime_root()
+            .join(RUNTIME)
+            .join("bin")
+            .join("llama-server")
+    );
+    assert!(l
+        .args(1, 5)
+        .join(" ")
+        .contains("-c 32768 -b 32768 -ub 32768 --pooling last --host"));
+    choice.pooling = Some("max; rm -rf".into());
+    choice.context = 1;
+    let args = plan_launch_with(&w.layout, &state, Role::Embed, Some(&choice))
+        .unwrap()
+        .args(1, 5)
+        .join(" ");
+    assert!(
+        args.contains("-c 256 -b 256 -ub 256 --host") && !args.contains("--pooling"),
+        "{args}"
+    );
+    // Not a GGUF, missing, relative, or a pinned model that is not for embeddings.
+    for bad in [
+        EmbedSource::File(w._tmp.path().join("x.bin")),
+        EmbedSource::File(w._tmp.path().join("gone.gguf")),
+        EmbedSource::File(PathBuf::from("my-embed.gguf")),
+        EmbedSource::Feature(Feature::Script),
+    ] {
+        choice.source = bad.clone();
+        assert!(
+            matches!(
+                plan_launch_with(&w.layout, &state, Role::Embed, Some(&choice)),
+                Err(NotReady::Broken(_))
+            ),
+            "{bad:?}"
+        );
+    }
+    // A picked pinned model that is not installed.
+    let only_lfm = world(&[Feature::EmbedLfm]);
+    let st = InstalledState::load(&only_lfm.layout).unwrap();
+    choice.source = EmbedSource::Feature(Feature::EmbedQwen3);
+    assert_eq!(
+        plan_launch_with(&only_lfm.layout, &st, Role::Embed, Some(&choice)),
+        Err(NotReady::NotInstalled)
+    );
+    // A file of the user's needs an installed runtime.
+    let mut no_rt = st.clone();
+    no_rt.runtimes.clear();
+    choice.source = EmbedSource::File(own);
+    assert_eq!(
+        plan_launch_with(&only_lfm.layout, &no_rt, Role::Embed, Some(&choice)),
         Err(NotReady::NotInstalled)
     );
 }

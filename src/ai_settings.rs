@@ -61,6 +61,8 @@ pub struct AiSettingsWindow {
     pub notice: Option<String>,
     /// The connection shown in the editor; the first one when `None`.
     selected: Option<String>,
+    /// Content and meaning search: model, dictionary and question reader.
+    pub search: crate::search_ui::SearchSettings,
 }
 
 impl AiSettingsWindow {
@@ -302,6 +304,7 @@ impl AiSettingsWindow {
         is_ko: bool,
     ) -> bool {
         let mut changed = false;
+        let i18n = crate::i18n::I18n::new(cfg.language);
         let current = cfg.ai.route(feature).clone();
         let kind = RouteKind::of(&current);
         let usable: Vec<String> = cfg
@@ -313,17 +316,22 @@ impl AiSettingsWindow {
             .collect();
         ui.horizontal(|ui| {
             ui.strong(feature.label(is_ko));
-            if feature == AiFeature::Embed {
-                ui_kit::chip(ui, if is_ko { "예정" } else { "Planned" }, Tone::Neutral);
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // Right to left: the last segment is added first.
-                let segments = route_segments(
+                let mut segments = route_segments(
                     feature,
                     cfg.ai.connections.is_empty(),
                     usable.is_empty(),
                     is_ko,
                 );
+                if feature == AiFeature::Embed {
+                    for s in segments
+                        .iter_mut()
+                        .filter(|s| s.value == RouteKind::External)
+                    {
+                        s.disabled_why = Some(i18n.cs_route_external_why().to_string());
+                    }
+                }
                 if let Some(picked) = ui_kit::segmented(ui, &kind, &segments) {
                     let route = match picked {
                         RouteKind::Off => FeatureRoute::Off,
@@ -338,6 +346,13 @@ impl AiSettingsWindow {
                 }
             });
         });
+        if feature == AiFeature::Embed {
+            if current == FeatureRoute::Local {
+                ui_kit::hint(ui, i18n.cs_local_note());
+            }
+            changed |= self.search.ui(ui, cfg, hub, &i18n);
+            return changed;
+        }
         let local = local_feature(feature).map(|f| (f, hub.local_model_line(f)));
         ui.horizontal_wrapped(|ui| match (&current, &local) {
             (FeatureRoute::External(id), _) => {
@@ -839,8 +854,8 @@ pub fn local_feature(feature: AiFeature) -> Option<Feature> {
 }
 
 /// "끔 | 로컬 | 외부 연결" for `feature`, each with why it cannot be picked.
-/// Classification, scripts and image understanding run on the built-in model;
-/// semantic search is not in the app yet. Built right to left, so "외부 연결" comes first.
+/// Every feature can run on a local model; search runs on this PC only. Built right
+/// to left, so "외부 연결" comes first.
 pub fn route_segments(
     feature: AiFeature,
     no_connections: bool,
@@ -848,12 +863,12 @@ pub fn route_segments(
     is_ko: bool,
 ) -> Vec<Segment<'static, RouteKind>> {
     let planned = |ko: &str, en: &str| Some(if is_ko { ko } else { en }.to_string());
-    let local_why = match feature {
-        AiFeature::Classify | AiFeature::Script | AiFeature::Vision => None,
-        AiFeature::Embed => planned("아직 앱에 없는 기능입니다", "Not in the app yet"),
-    };
+    let local_why = None;
     let external_why = if feature == AiFeature::Embed {
-        planned("아직 앱에 없는 기능입니다", "Not in the app yet")
+        planned(
+            "검색은 내 PC에서만 실행됩니다",
+            "Search runs on this PC only",
+        )
     } else if no_connections {
         planned(
             "먼저 오른쪽에서 연결을 추가하세요",
@@ -1356,22 +1371,13 @@ mod tests {
     }
 
     #[test]
-    fn classification_scripts_and_images_can_use_the_local_model() {
+    fn every_feature_can_use_the_local_model() {
         for feature in AiFeature::ALL {
             let segments = route_segments(feature, false, false, true);
             assert_eq!(segments.len(), 3);
             assert_eq!(why(&segments, RouteKind::Off), None);
-            assert_eq!(
-                why(&segments, RouteKind::Local).is_none(),
-                feature != AiFeature::Embed,
-                "{:?}",
-                feature
-            );
+            assert_eq!(why(&segments, RouteKind::Local), None, "{:?}", feature);
         }
-        let embed = route_segments(AiFeature::Embed, false, false, true);
-        assert!(why(&embed, RouteKind::Local)
-            .unwrap()
-            .contains("아직 앱에 없는"));
     }
 
     #[test]
@@ -1447,10 +1453,12 @@ mod tests {
             .contains("Test connection"));
         let ok = route_segments(AiFeature::Script, false, false, true);
         assert_eq!(why(&ok, RouteKind::External), None);
-        // Semantic search is not in the app yet.
+        // Search runs on this PC only.
         let embed = route_segments(AiFeature::Embed, false, false, true);
-        assert!(why(&embed, RouteKind::External).is_some());
-        assert!(why(&embed, RouteKind::Local).is_some());
+        assert!(why(&embed, RouteKind::External)
+            .unwrap()
+            .contains("내 PC에서만"));
+        assert_eq!(why(&embed, RouteKind::Local), None);
     }
 
     #[test]

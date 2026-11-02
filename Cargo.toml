@@ -39,6 +39,15 @@ tar = { version = "0.4", default-features = false }
 flate2 = "1"
 # The key for the local llama-server.
 getrandom = "0.2"
+# Search (PR 11): full-text index, Korean morphology with a downloaded dictionary, PDF
+# and docx text, folder watching, and dates in search questions.
+tantivy = { version = "0.27", default-features = false, features = ["mmap"] }
+lindera = { version = "6.2", default-features = false }
+pdf-extract = "0.12"
+quick-xml = "0.41"
+notify = "8.2"
+notify-debouncer-full = "0.7"
+jiff = "0.2"
 
 [target.'cfg(unix)'.dependencies]
 # statvfs for free disk space; signals and parent-death signals for llama-server.

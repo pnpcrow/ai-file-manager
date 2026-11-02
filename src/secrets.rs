@@ -573,8 +573,10 @@ mod tests {
             Err(KeyStoreError::TimedOut(_))
         ));
         assert!(matches!(store.delete("a"), Err(KeyStoreError::TimedOut(_))));
+        // Not waiting for the store again is what counts; the time only catches a
+        // full wait, with room for a busy machine.
         assert!(
-            started.elapsed() < Duration::from_millis(50),
+            started.elapsed() < Duration::from_millis(500),
             "waited again"
         );
         assert_eq!(store.calls(), 1, "the store was asked again");

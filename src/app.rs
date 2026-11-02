@@ -84,6 +84,9 @@ enum DeferredPaneAction {
     CombineParts(PathBuf),
     RefreshAll,
     StatusMessage(String),
+    /// Go to a file's folder and select it.
+    Reveal(usize, usize, PathBuf),
+    OpenAiSettings,
 }
 
 pub struct AiCommanderApp {
@@ -104,6 +107,8 @@ pub struct AiCommanderApp {
     pub ai_panel_open: bool,
     /// The preview pane's picture of the selected file.
     pub thumbnails: crate::explorer_ui::Thumbnails,
+    /// Searching folders by contents and meaning.
+    pub content_search: crate::search_ui::ContentSearch,
     /// Why the font file of the settings is not used, after [`Self::apply_fonts`].
     pub font_error: Option<crate::fonts::FontError>,
     /// The plaintext API key from config.json could not be moved to the key store and
@@ -194,6 +199,7 @@ impl AiCommanderApp {
             fonts_initialized: false,
             ai_panel_open: false,
             thumbnails: Default::default(),
+            content_search: Default::default(),
             font_error: None,
             legacy_key_prompt_open,
             instance: None,
@@ -2598,10 +2604,23 @@ impl AiCommanderApp {
                         ui.memory_mut(|m| m.request_focus(field_id));
                     }
                 }
-                if ui
+                if self
+                    .content_search
+                    .toggle(ui, tab.id, &tab.current_dir, &i18n)
+                    && !tab.filter_query.is_empty()
+                {
+                    // Content search does not filter the list: the filter is cleared.
+                    tab.filter_query.clear();
+                    tab.refresh(show_hidden);
+                }
+                let field_w = ui.available_width().min(200.0);
+                if self.content_search.is_on(tab.id) {
+                    self.content_search
+                        .field(ui, tab.id, field_w, &i18n, palette.text_3);
+                } else if ui
                     .add(
                         egui::TextEdit::singleline(&mut tab.filter_query)
-                            .desired_width(ui.available_width().min(200.0))
+                            .desired_width(field_w)
                             .min_size(egui::vec2(0.0, 26.0))
                             .hint_text(
                                 egui::RichText::new(i18n.search_in_folder()).color(palette.text_3),
@@ -2612,6 +2631,20 @@ impl AiCommanderApp {
                     tab.refresh(show_hidden);
                 }
             });
+            if self.content_search.is_on(tab.id) {
+                match self
+                    .content_search
+                    .panel(ui, tab.id, &tab.current_dir, &i18n)
+                {
+                    Some(crate::search_ui::PanelAction::Reveal(path)) => {
+                        deferred_actions.push(DeferredPaneAction::Reveal(win_idx, pane_idx, path))
+                    }
+                    Some(crate::search_ui::PanelAction::OpenSettings) => {
+                        deferred_actions.push(DeferredPaneAction::OpenAiSettings)
+                    }
+                    None => {}
+                }
+            }
             ui.add_space(6.0);
 
             // 4. Sortable Column Headers
@@ -2890,6 +2923,21 @@ impl AiCommanderApp {
         // Process Deferred Actions
         for act in deferred_actions {
             match act {
+                DeferredPaneAction::Reveal(w, p, file) => {
+                    let tab = self.window_mgr.windows[w].panes[p].active_tab_mut();
+                    tab.filter_query.clear();
+                    if let Some(dir) = file.parent() {
+                        if tab.current_dir != dir {
+                            tab.navigate_to(dir.to_path_buf(), show_hidden);
+                        } else {
+                            tab.refresh(show_hidden);
+                        }
+                    }
+                    if let Some(i) = tab.entries.iter().position(|e| e.path == file) {
+                        tab.selected_idx = i;
+                    }
+                }
+                DeferredPaneAction::OpenAiSettings => self.ai_settings.open = true,
                 DeferredPaneAction::Navigate(w, p, target) => {
                     self.window_mgr.windows[w].panes[p]
                         .active_tab_mut()
@@ -3785,6 +3833,8 @@ impl AiCommanderApp {
         }
 
         self.tty_mgr.poll_all(ctx);
+        self.content_search
+            .sync(&self.config, &mut self.needle3.runtime);
         self.poll_instance();
         self.poll_open_documents();
         self.follow_dialog_handoff(ctx, std::time::Instant::now());

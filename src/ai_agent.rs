@@ -325,6 +325,7 @@ impl Asker {
                 user,
                 image_data_url: None,
                 max_tokens: None,
+                json_schema: None,
             };
             let result = match self {
                 Asker::External { target, health } => {

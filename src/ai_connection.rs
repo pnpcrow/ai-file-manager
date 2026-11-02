@@ -461,6 +461,9 @@ pub struct ChatRequest {
     /// A `data:image/png;base64,…` or `data:image/jpeg;base64,…` URL.
     pub image_data_url: Option<String>,
     pub max_tokens: Option<u32>,
+    /// A JSON schema the answer must follow (`response_format`); the server keeps
+    /// the model to it.
+    pub json_schema: Option<serde_json::Value>,
 }
 
 /// One AI server.
@@ -576,6 +579,12 @@ impl OpenAiCompatClient {
         }
         if let Some(n) = req.max_tokens.or(self.target.max_tokens) {
             body["max_tokens"] = serde_json::json!(n);
+        }
+        if let Some(schema) = &req.json_schema {
+            body["response_format"] = serde_json::json!({
+                "type": "json_schema",
+                "json_schema": { "name": "answer", "strict": true, "schema": schema }
+            });
         }
         match self.target.thinking_off {
             ThinkingOff::None => {}
@@ -994,6 +1003,7 @@ pub fn test_connection(client: &OpenAiCompatClient, is_ko: bool) -> TestReport {
         user: "Reply with the single word OK.".to_string(),
         image_data_url: None,
         max_tokens: Some(16),
+        json_schema: None,
     });
     match &chat {
         Ok(_) => caps.chat = true,
@@ -1009,6 +1019,7 @@ pub fn test_connection(client: &OpenAiCompatClient, is_ko: bool) -> TestReport {
         user: "What color is this image? One word.".to_string(),
         image_data_url: Some(TEST_PNG_DATA_URL.to_string()),
         max_tokens: Some(16),
+        json_schema: None,
     });
     caps.vision = vision.is_ok();
     steps.push((TestStep::Vision, outcome(&vision, is_ko, |_| ok_text())));

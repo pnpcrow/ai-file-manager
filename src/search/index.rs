@@ -1,0 +1,1797 @@
+//! The search index of one folder: what is known about each file (JSON, written
+//! safely), its words (tantivy) and, when a meaning-search model is picked, its
+//! vectors (own file per model).
+//!
+//! Stored under `<data folder>/search/<hash of the folder path>/`. Limits (PR 11):
+//! [`MAX_FILES`] files per folder, [`TEXT_BUDGET`] bytes of text read per folder
+//! (files past it are found by name only), and the per-file limits in
+//! [`super::extract`] and [`super::models`].
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::extract;
+use super::fulltext::{FullText, TextQuery};
+use super::fuse;
+use super::models::{chunks, EmbedModel};
+use super::query::{local_date, SearchIntent, SortKey};
+use super::tokenize::Morph;
+use super::vectors::{self, LoadError, VectorFile};
+
+/// Files indexed per folder at most; the rest are not searched.
+pub const MAX_FILES: usize = 50_000;
+/// Bytes of text read per folder at most (UTF-8); later files are found by name.
+pub const TEXT_BUDGET: u64 = 512 * 1024 * 1024;
+/// Chunks sent to the model in one request.
+pub const EMBED_BATCH: usize = 8;
+/// Candidates taken from each list before fusing.
+const CANDIDATES: usize = 200;
+/// Meaning hits are kept only within this cosine distance of the best one (and above
+/// zero): far below the best they are noise, since every text is a little similar.
+pub const MEANING_BAND: f32 = 0.10;
+const STATE_FILE: &str = "files.json";
+const STATE_VERSION: u32 = 1;
+/// A note earlier versions left while reading a PDF or docx; now they are read in a
+/// child process (see [`super::worker`]), so a file that crashes it ends only that.
+const OLD_READING_FILE: &str = "reading.json";
+/// Folders never indexed, besides names starting with a dot.
+const SKIPPED_DIRS: &[&str] = &["node_modules", "$RECYCLE.BIN", "System Volume Information"];
+
+/// Turns texts into vectors, one per text.
+pub type Embed<'a> = dyn FnMut(&[String]) -> Result<Vec<Vec<f32>>, String> + 'a;
+
+/// Where the index of `root` lives inside `search_root` (`<data folder>/search`).
+pub fn folder_dir(search_root: &Path, root: &Path) -> PathBuf {
+    // The path's own bytes: two names that differ only in bytes that are not UTF-8
+    // must not share an index.
+    let digest = Sha256::digest(root.as_os_str().as_encoded_bytes());
+    search_root.join(&hex::encode(digest)[..24])
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Text {
+    /// Not a kind whose text is read.
+    None,
+    /// Characters of text indexed.
+    Read(u64),
+    /// Found by name only, and why.
+    Skipped(String),
+    /// Found by name only for now, and why: reading failed for a reason that may
+    /// not hold next time (the reader could not be started, or took too long on a
+    /// busy machine), so the next scan reads it again. `timeouts` counts the
+    /// readings of this same file that took too long; at [`MAX_TIMEOUTS`] it is
+    /// skipped until it changes.
+    Later { why: String, timeouts: u32 },
+}
+
+/// Readings of one unchanged file that may take too long before it is skipped.
+pub const MAX_TIMEOUTS: u32 = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub size: u64,
+    /// Modification time: seconds and nanoseconds since 1970 (0 when unknown).
+    pub mtime: (i64, u32),
+    /// What else tells a changed file from the one read when size and time are
+    /// kept (`touch -r`, `cp -p`, a file renamed over it): see [`stamp_of`].
+    #[serde(default)]
+    pub stamp: [i64; 3],
+    pub text: Text,
+    /// Bytes of text counted against [`TEXT_BUDGET`].
+    pub text_bytes: u64,
+}
+
+impl FileEntry {
+    pub fn modified(&self) -> SystemTime {
+        let (s, n) = self.mtime;
+        if s >= 0 {
+            UNIX_EPOCH + Duration::new(s as u64, n)
+        } else {
+            UNIX_EPOCH - Duration::new(s.unsigned_abs(), 0) + Duration::new(0, n)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct State {
+    version: u32,
+    extractor: u32,
+    /// Whether words were indexed with the dictionary.
+    morph: bool,
+    /// Keyed by the path inside the folder, with `/` between parts.
+    files: BTreeMap<String, FileEntry>,
+    /// Files changed while no vectors were loaded (no model): vectors on disk may be
+    /// out of date, so the next model loaded starts over.
+    #[serde(default)]
+    vectors_stale: bool,
+}
+
+fn mtime_of(m: &fs::Metadata) -> (i64, u32) {
+    match m.modified().ok().map(|t| t.duration_since(UNIX_EPOCH)) {
+        Some(Ok(d)) => (d.as_secs() as i64, d.subsec_nanos()),
+        Some(Err(e)) => (-(e.duration().as_secs() as i64), 0),
+        None => (0, 0),
+    }
+}
+
+/// Status change time and inode on unix, which writing or replacing a file sets and
+/// nothing sets back; creation time on Windows. Zero where unknown, and the inode
+/// zero when `inodes` is false (see [`inodes_last`]).
+fn stamp_of(m: &fs::Metadata, inodes: bool) -> [i64; 3] {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let ino = if inodes { m.ino() as i64 } else { 0 };
+        [m.ctime(), m.ctime_nsec(), ino]
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let _ = inodes;
+        [m.creation_time() as i64, 0, 0]
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (m, inodes);
+        [0; 3]
+    }
+}
+
+/// Whether the file system `root` is on keeps a file's inode number from one mount
+/// to the next. Network shares and FUSE file systems may make the numbers up when
+/// mounted (SMB with `noserverino`, sshfs and others): comparing them would read
+/// every file again after each mount, so there only size and times count. Linux
+/// only; elsewhere inodes count (a known limit for macOS network shares).
+fn inodes_last(root: &Path) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(path) = std::ffi::CString::new(root.as_os_str().as_bytes()) else {
+            return true;
+        };
+        // SAFETY: all-zero is a valid `statfs`; `path` is a C string that outlives
+        // the call, and `fs` is written only on success.
+        let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(path.as_ptr(), &mut fs) } != 0 {
+            return true;
+        }
+        // The type's width differs between targets.
+        #[allow(clippy::unnecessary_cast)]
+        inodes_last_on(fs.f_type as i64)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = root;
+        true
+    }
+}
+
+/// Whether inodes last on a Linux file system of this `statfs` type.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "android", test)),
+    allow(dead_code)
+)]
+fn inodes_last_on(f_type: i64) -> bool {
+    const FUSE: i64 = 0x6573_5546;
+    const CIFS: i64 = 0xFF53_4D42;
+    const SMB2: i64 = 0xFE53_4D42;
+    const SMB: i64 = 0x517B;
+    // statfs gives the type as a signed word on some targets.
+    let t = f_type & 0xFFFF_FFFF;
+    ![FUSE, CIFS, SMB2, SMB].contains(&t)
+}
+
+/// What [`FolderIndex::start_update`] left to do.
+pub enum Update {
+    Done,
+    /// Run the child read, then give its text to [`FolderIndex::finish_update`].
+    InChild(PendingRead, extract::ChildRead),
+}
+
+/// A file whose text a child process is reading, as it was when reading started.
+pub struct PendingRead {
+    rel: String,
+    size: u64,
+    mtime: (i64, u32),
+    stamp: [i64; 3],
+    timeouts: u32,
+}
+
+impl PendingRead {
+    /// The path inside the folder.
+    pub fn rel(&self) -> &str {
+        &self.rel
+    }
+}
+
+/// What a scan found to do.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Changes {
+    /// New or changed (size or time differs) files.
+    pub changed: Vec<String>,
+    /// Files gone since last time.
+    pub removed: Vec<String>,
+    /// More than [`MAX_FILES`] files: the rest were left out.
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hit {
+    /// Full path.
+    pub path: PathBuf,
+    /// Found by its words.
+    pub by_words: bool,
+    /// Found by meaning.
+    pub by_meaning: bool,
+}
+
+pub struct FolderIndex {
+    root: PathBuf,
+    dir: PathBuf,
+    state: State,
+    text: FullText,
+    /// The picked model's key and vectors.
+    vectors: Option<(String, VectorFile)>,
+    /// The model's vectors, unused while the model is unavailable (a model file gone
+    /// for a moment, say): kept, and changes still remove from them, so the same
+    /// model coming back does not embed everything again.
+    parked: Option<(String, VectorFile)>,
+    vectors_dirty: bool,
+    /// Files the model failed on this session, not tried again until they change.
+    embed_failed: BTreeSet<String>,
+    /// [`MAX_FILES`], smaller in tests.
+    max_files: usize,
+    /// Whether inode numbers tell files apart here: see [`inodes_last`].
+    inodes: bool,
+}
+
+impl FolderIndex {
+    /// Opens (or makes) the index of `root` in `dir`. With a different dictionary
+    /// state or reader version than last time, every file is read again.
+    pub fn open(root: &Path, dir: &Path, morph: Option<Morph>) -> Result<FolderIndex, String> {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let has_morph = morph.is_some();
+        let text = FullText::open(&dir.join("fulltext"), morph)?;
+        let mut state: State = fs::read(dir.join(STATE_FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .filter(|s: &State| s.version == STATE_VERSION)
+            .unwrap_or_default();
+        let stale = state.extractor != extract::EXTRACTOR_VERSION || state.morph != has_morph;
+        if stale || (text.doc_count() == 0 && !state.files.is_empty()) {
+            text.clear()?;
+            state.files.clear();
+        }
+        state.version = STATE_VERSION;
+        state.extractor = extract::EXTRACTOR_VERSION;
+        state.morph = has_morph;
+        let ix = FolderIndex {
+            root: root.to_path_buf(),
+            dir: dir.to_path_buf(),
+            state,
+            text,
+            vectors: None,
+            parked: None,
+            vectors_dirty: false,
+            embed_failed: BTreeSet::new(),
+            max_files: MAX_FILES,
+            inodes: inodes_last(root),
+        };
+        let _ = fs::remove_file(dir.join(OLD_READING_FILE));
+        Ok(ix)
+    }
+
+    /// Starts reading the text of `rel`; None for a kind of file whose text is not
+    /// read.
+    fn start_text(&self, rel: &str) -> Option<extract::Reading> {
+        let path = self.full(rel);
+        extract::kind_of(&path)?;
+        Some(match self.open_inside(rel) {
+            Ok(file) => extract::start_file(file, &path)?,
+            Err(e) => extract::Reading::Done(Err(extract::ExtractError::Io(e))),
+        })
+    }
+
+    /// Opens `rel` for reading only when it is a plain file inside the folder. On Unix
+    /// the path is walked one part at a time from the folder, each folder opened
+    /// relative to the one before without following a link, and the file itself
+    /// opened without following a link and without waiting on a pipe: a folder on
+    /// the way swapped for a link at any moment cannot lead the open elsewhere. On
+    /// Windows the file opened is checked to be a plain file, but a folder swapped
+    /// for a link after [`Self::update`] checked it is not caught (a known limit).
+    #[cfg(unix)]
+    fn open_inside(&self, rel: &str) -> Result<fs::File, String> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+        let at = |dir: Option<&OwnedFd>, name: &[u8], flags| -> Result<OwnedFd, String> {
+            let name = std::ffi::CString::new(name).map_err(|e| e.to_string())?;
+            let dir = dir.map_or(libc::AT_FDCWD, |d| d.as_raw_fd());
+            // SAFETY: `name` is a C string that outlives the call; `dir` is open.
+            let fd = unsafe { libc::openat(dir, name.as_ptr(), flags | libc::O_CLOEXEC) };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            // SAFETY: `fd` was just opened and nothing else owns it.
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        };
+        // Folders only need to be walked through, not listed. Elsewhere there is no
+        // O_PATH (macOS's O_SEARCH is not in every libc), so a folder that may be
+        // walked through but not listed (`chmod 711`) cannot be opened, and the files
+        // in it are found by name only.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const FOLDER: libc::c_int = libc::O_PATH | libc::O_DIRECTORY;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        const FOLDER: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY;
+        let parts: Vec<&str> = rel.split('/').collect();
+        let Some((name, folders)) = parts.split_last() else {
+            return Err("no file name".into());
+        };
+        if parts.iter().any(|p| matches!(*p, "" | "." | "..")) {
+            return Err("not a path inside the folder".into());
+        }
+        let mut dir = at(None, self.root.as_os_str().as_bytes(), FOLDER)?;
+        for folder in folders {
+            dir = at(Some(&dir), folder.as_bytes(), FOLDER | libc::O_NOFOLLOW)?;
+        }
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        let file = fs::File::from(at(Some(&dir), name.as_bytes(), flags)?);
+        if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+            return Err("not a plain file".into());
+        }
+        Ok(file)
+    }
+
+    #[cfg(not(unix))]
+    fn open_inside(&self, rel: &str) -> Result<fs::File, String> {
+        let file = fs::File::open(self.full(rel)).map_err(|e| e.to_string())?;
+        if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+            return Err("not a plain file".into());
+        }
+        Ok(file)
+    }
+
+    /// The file cap, smaller for tests.
+    #[cfg(test)]
+    pub(crate) fn set_max_files(&mut self, n: usize) {
+        self.max_files = n;
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+    pub fn file_count(&self) -> usize {
+        self.state.files.len()
+    }
+    pub fn has_morph(&self) -> bool {
+        self.text.has_morph()
+    }
+    pub fn entry(&self, rel: &str) -> Option<&FileEntry> {
+        self.state.files.get(rel)
+    }
+    pub fn text_bytes(&self) -> u64 {
+        self.state.files.values().map(|f| f.text_bytes).sum()
+    }
+
+    /// The path inside the folder, with `/`, when `path` is in it. None for a name
+    /// that is not valid Unicode: it could not be found again from its text, so such
+    /// files (and folders) are left out of search.
+    pub fn rel(&self, path: &Path) -> Option<String> {
+        let rel = path.strip_prefix(&self.root).ok()?;
+        let parts: Vec<&str> = rel
+            .components()
+            .map(|c| c.as_os_str().to_str())
+            .collect::<Option<_>>()?;
+        (!parts.is_empty()).then(|| parts.join("/"))
+    }
+
+    pub fn full(&self, rel: &str) -> PathBuf {
+        rel.split('/')
+            .fold(self.root.clone(), |p, part| p.join(part))
+    }
+
+    /// Whether a path inside the folder is one search skips (hidden or a known heavy
+    /// or system folder, or the index itself).
+    pub fn skipped(&self, rel: &str) -> bool {
+        rel.split('/')
+            .any(|part| part.starts_with('.') || SKIPPED_DIRS.contains(&part))
+            || self.full(rel).starts_with(&self.dir)
+    }
+
+    /// Whether `rel` is reached through a link (or a folder no longer there): a
+    /// linked folder can point anywhere, so search never reads through one.
+    pub fn through_link(&self, rel: &str) -> bool {
+        let mut p = self.root.clone();
+        let mut parts: Vec<&str> = rel.split('/').collect();
+        parts.pop();
+        parts.into_iter().any(|part| {
+            p.push(part);
+            !fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir())
+        })
+    }
+
+    /// Compares the folder with what was indexed: size and time, at app start.
+    ///
+    /// The file cap counts as in [`Self::update`]: files already indexed stay, and
+    /// new ones (by name) fill what is left, so a full folder is not read again.
+    pub fn scan(&self) -> Changes {
+        let mut seen = BTreeSet::new();
+        let mut new = Vec::new();
+        let mut out = Changes::default();
+        let walk = walkdir::WalkDir::new(&self.root)
+            .follow_links(false)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_entry(|e| {
+                e.depth() == 0 || self.rel(e.path()).is_some_and(|r| !self.skipped(&r))
+            });
+        for e in walk.flatten() {
+            if !e.file_type().is_file() {
+                continue;
+            }
+            let Some(rel) = self.rel(e.path()) else {
+                continue;
+            };
+            let Some(known) = self.state.files.get(&rel) else {
+                if new.len() < self.max_files {
+                    new.push(rel);
+                } else {
+                    out.truncated = true;
+                }
+                continue;
+            };
+            let Ok(meta) = e.metadata() else {
+                continue;
+            };
+            if !self.same_file(known, &meta) || matches!(known.text, Text::Later { .. }) {
+                out.changed.push(rel.clone());
+            }
+            seen.insert(rel);
+        }
+        let room = self.max_files.saturating_sub(seen.len());
+        if new.len() > room {
+            out.truncated = true;
+            new.truncate(room);
+        }
+        out.changed.extend(new);
+        out.changed.sort();
+        out.removed = self
+            .state
+            .files
+            .keys()
+            .filter(|k| !seen.contains(*k))
+            .cloned()
+            .collect();
+        out
+    }
+
+    /// Reads one file again (or forgets it when it is gone). Call [`Self::commit`]
+    /// after a batch.
+    pub fn update(&mut self, rel: &str) -> Result<(), String> {
+        match self.start_update(rel)? {
+            Update::Done => Ok(()),
+            Update::InChild(pending, child) => {
+                let read = child.run();
+                self.finish_update(pending, read)
+            }
+        }
+    }
+
+    /// [`Self::update`] in two steps, for a caller that waits for a child process
+    /// elsewhere: either done, or a [`extract::ChildRead`] to run and give to
+    /// [`Self::finish_update`] with its [`PendingRead`].
+    pub fn start_update(&mut self, rel: &str) -> Result<Update, String> {
+        let path = self.full(rel);
+        let meta = fs::symlink_metadata(&path).ok().filter(|m| m.is_file());
+        let Some(meta) = meta.filter(|_| !self.skipped(rel) && !self.through_link(rel)) else {
+            self.forget(rel);
+            return Ok(Update::Done);
+        };
+        if self.full_without(rel) {
+            return Ok(Update::Done);
+        }
+        let timeouts = match self.state.files.get(rel) {
+            Some(k) if self.same_file(k, &meta) => match k.text {
+                Text::Later { timeouts, .. } => timeouts,
+                _ => 0,
+            },
+            _ => 0,
+        };
+        let pending = PendingRead {
+            rel: rel.to_string(),
+            size: meta.len(),
+            mtime: mtime_of(&meta),
+            stamp: stamp_of(&meta, self.inodes),
+            timeouts,
+        };
+        match self.start_text(rel) {
+            None => self.record(pending, None)?,
+            Some(extract::Reading::Done(read)) => self.record(pending, Some(read))?,
+            Some(extract::Reading::InChild(child)) => {
+                return Ok(Update::InChild(pending, child));
+            }
+        }
+        Ok(Update::Done)
+    }
+
+    /// Records what the child process read for `pending`. The file's size and times
+    /// are those from before reading: a file changed meanwhile is read again.
+    pub fn finish_update(
+        &mut self,
+        pending: PendingRead,
+        read: Result<String, extract::ExtractError>,
+    ) -> Result<(), String> {
+        if fs::symlink_metadata(self.full(&pending.rel)).is_err() {
+            self.forget(&pending.rel);
+            return Ok(());
+        }
+        self.record(pending, Some(read))
+    }
+
+    /// Whether `known` is the file `meta` describes, as far as size and times tell.
+    fn same_file(&self, known: &FileEntry, meta: &fs::Metadata) -> bool {
+        known.size == meta.len()
+            && known.mtime == mtime_of(meta)
+            && known.stamp == stamp_of(meta, self.inodes)
+    }
+
+    /// Whether the file cap leaves no room for `rel`, a file not indexed yet.
+    fn full_without(&self, rel: &str) -> bool {
+        !self.state.files.contains_key(rel) && self.state.files.len() >= self.max_files
+    }
+
+    fn record(
+        &mut self,
+        pending: PendingRead,
+        read: Option<Result<String, extract::ExtractError>>,
+    ) -> Result<(), String> {
+        let PendingRead {
+            rel,
+            size,
+            mtime,
+            stamp,
+            timeouts,
+        } = pending;
+        let rel = rel.as_str();
+        if self.full_without(rel) {
+            return Ok(());
+        }
+        let old_bytes = self.state.files.get(rel).map_or(0, |f| f.text_bytes);
+        let left = TEXT_BUDGET.saturating_sub(self.text_bytes() - old_bytes);
+        let name = rel.rsplit('/').next().unwrap_or(rel).to_string();
+        let (text, body) = match read {
+            None => (Text::None, String::new()),
+            Some(Err(e @ extract::ExtractError::NoReader(_))) => {
+                let why = e.to_string();
+                (Text::Later { why, timeouts }, String::new())
+            }
+            Some(Err(e @ extract::ExtractError::TimedOut)) if timeouts + 1 < MAX_TIMEOUTS => {
+                let why = e.to_string();
+                let timeouts = timeouts + 1;
+                (Text::Later { why, timeouts }, String::new())
+            }
+            Some(Err(e)) => (Text::Skipped(e.to_string()), String::new()),
+            Some(Ok(t)) if t.len() as u64 > left => (
+                Text::Skipped("over the folder's text limit".into()),
+                String::new(),
+            ),
+            Some(Ok(t)) => (Text::Read(t.chars().count() as u64), t),
+        };
+        self.text.upsert(rel, &name, &body)?;
+        self.drop_vectors(rel);
+        self.embed_failed.remove(rel);
+        self.state.files.insert(
+            rel.to_string(),
+            FileEntry {
+                size,
+                mtime,
+                stamp,
+                text,
+                text_bytes: body.len() as u64,
+            },
+        );
+        Ok(())
+    }
+
+    /// Whether the index already has `rel` as it is on disk (same size and time), so
+    /// reading it again would change nothing.
+    pub fn is_current(&self, rel: &str) -> bool {
+        let Some(known) = self.state.files.get(rel) else {
+            return false;
+        };
+        fs::symlink_metadata(self.full(rel)).is_ok_and(|m| m.is_file() && self.same_file(known, &m))
+    }
+
+    pub fn forget(&mut self, rel: &str) {
+        // A folder's files go with it.
+        let inside = format!("{rel}/");
+        let gone: Vec<String> = self
+            .state
+            .files
+            .keys()
+            .filter(|k| *k == rel || k.starts_with(&inside))
+            .cloned()
+            .collect();
+        for k in gone {
+            self.text.remove(&k);
+            self.drop_vectors(&k);
+            self.state.files.remove(&k);
+        }
+    }
+
+    /// Removes `rel`'s vectors, in use or parked; with none loaded, marks those on
+    /// disk out of date.
+    fn drop_vectors(&mut self, rel: &str) {
+        match (&mut self.vectors, &mut self.parked) {
+            (Some((_, v)), _) | (None, Some((_, v))) => {
+                v.remove(rel);
+                self.vectors_dirty = true;
+            }
+            (None, None) => self.state.vectors_stale = true,
+        }
+    }
+
+    /// Makes changes searchable and writes what is known to disk.
+    pub fn commit(&mut self) -> Result<(), String> {
+        self.text.commit()?;
+        // Vectors first: a changed file's old vectors are gone from disk before the
+        // file list says it was read, so a stop in between reads it again.
+        if self.vectors_dirty {
+            if let Some((key, v)) = self.vectors.as_ref().or(self.parked.as_ref()) {
+                v.save(&self.vectors_path(key))?;
+            }
+            self.vectors_dirty = false;
+        }
+        write_atomic(
+            &self.dir.join(STATE_FILE),
+            &serde_json::to_vec(&self.state).map_err(|e| e.to_string())?,
+        )
+    }
+
+    fn vectors_dir(&self) -> PathBuf {
+        self.dir.join("vectors")
+    }
+
+    fn vectors_path(&self, key: &str) -> PathBuf {
+        self.vectors_dir().join(vectors::file_name(key))
+    }
+
+    /// Uses `model`'s vectors. None (meaning search off, or the model unavailable)
+    /// parks the vectors in use: kept on disk and up to date, and used again when the
+    /// same model comes back. Vectors of any other model or settings are deleted:
+    /// changing the model makes the index again.
+    pub fn set_model(&mut self, model: Option<&EmbedModel>) -> Result<(), String> {
+        let Some(model) = model else {
+            if let Some(v) = self.vectors.take() {
+                self.parked = Some(v);
+            }
+            return Ok(());
+        };
+        let key = model.index_key();
+        if self.vectors.as_ref().is_some_and(|(k, _)| *k == key) {
+            return Ok(());
+        }
+        if let Some(v) = self.parked.take_if(|(k, _)| *k == key) {
+            self.vectors = Some(v);
+            return Ok(());
+        }
+        let key = Some(key);
+        let model = Some(model);
+        self.vectors = None;
+        self.parked = None;
+        self.vectors_dirty = false;
+        self.embed_failed.clear();
+        let keep = key.as_ref().map(|k| vectors::file_name(k));
+        if let Ok(entries) = fs::read_dir(self.vectors_dir()) {
+            for e in entries.flatten() {
+                if Some(e.file_name().to_string_lossy().into_owned()) != keep {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+        }
+        let (Some(key), Some(model)) = (key, model) else {
+            return Ok(());
+        };
+        let dim = model.dim as usize;
+        let loaded = match self.state.vectors_stale {
+            true => Err(LoadError::Missing),
+            false => VectorFile::load(&self.vectors_path(&key), &key, dim),
+        };
+        let mut v = match loaded {
+            Ok(v) => v,
+            Err(LoadError::Missing | LoadError::OtherModel | LoadError::Damaged(_)) => {
+                // Written over at the next commit.
+                self.vectors_dirty = self.state.vectors_stale;
+                VectorFile::new(&key, dim)?
+            }
+        };
+        self.state.vectors_stale = false;
+        // Files changed while another model was in use are embedded again.
+        let current: BTreeSet<&String> = self.state.files.keys().collect();
+        v.retain_paths(|p| current.contains(&p.to_string()));
+        self.vectors = Some((key, v));
+        Ok(())
+    }
+
+    /// Files with text but no vectors yet.
+    pub fn pending_embeddings(&self) -> Vec<String> {
+        let Some((_, v)) = &self.vectors else {
+            return Vec::new();
+        };
+        let done = v.paths();
+        self.state
+            .files
+            .iter()
+            .filter(|(k, f)| {
+                matches!(f.text, Text::Read(n) if n > 0)
+                    && !done.contains(k.as_str())
+                    && !self.embed_failed.contains(*k)
+            })
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    pub fn vectors_full(&self) -> bool {
+        self.vectors
+            .as_ref()
+            .is_some_and(|(_, v)| v.len() >= vectors::MAX_VECTORS)
+    }
+
+    pub fn vector_count(&self) -> usize {
+        self.vectors.as_ref().map_or(0, |(_, v)| v.len())
+    }
+
+    /// Embeds one file's text with `embed` (one vector per input). The text is read
+    /// again rather than kept. Call [`Self::commit`] after a batch.
+    pub fn embed_file(
+        &mut self,
+        rel: &str,
+        model: &EmbedModel,
+        embed: &mut Embed<'_>,
+    ) -> Result<usize, String> {
+        if self.vectors.is_none() {
+            return Ok(0);
+        }
+        if self.through_link(rel) {
+            self.embed_failed.insert(rel.to_string());
+            return Ok(0);
+        }
+        // Read again in a child process, here on the search worker (a file read
+        // before reads quickly).
+        let text = match self.start_text(rel).map(extract::Reading::finish) {
+            Some(Ok(t)) => t,
+            _ => {
+                self.embed_failed.insert(rel.to_string());
+                return Ok(0);
+            }
+        };
+        let pieces: Vec<String> = chunks(&text)
+            .iter()
+            .map(|c| model.document_text(c))
+            .collect();
+        let mut out = Vec::with_capacity(pieces.len());
+        for batch in pieces.chunks(EMBED_BATCH) {
+            match embed(batch) {
+                Ok(v) if v.len() == batch.len() => out.extend(v),
+                Ok(v) => {
+                    self.embed_failed.insert(rel.to_string());
+                    return Err(format!("{} vectors for {} pieces", v.len(), batch.len()));
+                }
+                Err(e) => {
+                    self.embed_failed.insert(rel.to_string());
+                    return Err(e);
+                }
+            }
+        }
+        // Another length than the model's: the settings are wrong, not this file.
+        if let Some(bad) = out.iter().find(|x| x.len() != model.dim as usize) {
+            self.embed_failed.insert(rel.to_string());
+            return Err(format!(
+                "the model gave vectors of {} numbers, not {}",
+                bad.len(),
+                model.dim
+            ));
+        }
+        let Some((_, v)) = &mut self.vectors else {
+            return Ok(0);
+        };
+        let kept = v.replace(rel, out);
+        if kept == 0 {
+            self.embed_failed.insert(rel.to_string());
+        }
+        self.vectors_dirty = true;
+        Ok(kept)
+    }
+
+    fn passes(&self, rel: &str, intent: &SearchIntent) -> bool {
+        let Some(f) = self.state.files.get(rel) else {
+            return false;
+        };
+        if !intent.extensions.is_empty() {
+            let ext = rel.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+            if !ext.is_some_and(|e| intent.extensions.contains(&e)) {
+                return false;
+            }
+        }
+        if let Some(r) = &intent.size {
+            if !r.contains(f.size) {
+                return false;
+            }
+        }
+        if let Some(r) = &intent.modified {
+            if !local_date(f.modified()).is_some_and(|d| r.contains(d)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Files matching `intent`, best first, at most `limit`. `query_vector` is the
+    /// question's vector from the picked model, for meaning search. Word and meaning
+    /// results are fused with RRF (k = 60); an asked-for order then sorts them.
+    pub fn search(
+        &self,
+        intent: &SearchIntent,
+        query_vector: Option<&[f32]>,
+        limit: usize,
+    ) -> Result<Vec<Hit>, String> {
+        let tq = TextQuery {
+            terms: intent.keywords.clone(),
+            phrases: intent.phrases.clone(),
+            exclude: intent.exclude.clone(),
+        };
+        let by_words: Vec<String> = if tq.is_empty() {
+            Vec::new()
+        } else {
+            self.text
+                .search(&tq, CANDIDATES * 4)?
+                .into_iter()
+                .map(|(p, _)| p)
+                .filter(|p| self.passes(p, intent))
+                .take(CANDIDATES)
+                .collect()
+        };
+        let by_meaning: Vec<String> = match (&self.vectors, query_vector) {
+            (Some((_, v)), Some(q)) => {
+                let excluded = self.excluded(intent)?;
+                let found: Vec<(String, f32)> = v
+                    .search(q, CANDIDATES * 4)
+                    .into_iter()
+                    .filter(|(p, _)| self.passes(p, intent) && !excluded.contains(p))
+                    .collect();
+                let floor = found.first().map_or(0.0, |b| (b.1 - MEANING_BAND).max(0.0));
+                found
+                    .into_iter()
+                    .filter(|(_, s)| *s > floor)
+                    .map(|(p, _)| p)
+                    .take(CANDIDATES)
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        let mut order: Vec<String> = if by_words.is_empty() && by_meaning.is_empty() {
+            if intent.has_text()
+                || query_vector.is_some()
+                || (!intent.has_filters() && intent.sort.is_none())
+            {
+                Vec::new()
+            } else {
+                // Only filters ("지난주 PDF"): every file that passes.
+                self.state
+                    .files
+                    .keys()
+                    .filter(|k| self.passes(k, intent))
+                    .cloned()
+                    .collect()
+            }
+        } else {
+            // Meaning first: it wins ties.
+            fuse::rrf(&[by_meaning.clone(), by_words.clone()])
+                .into_iter()
+                .map(|(p, _)| p)
+                .collect()
+        };
+        if let Some(sort) = intent.sort {
+            let key = |p: &String| {
+                self.state
+                    .files
+                    .get(p)
+                    .map(|f| (f.mtime, f.size))
+                    .unwrap_or_default()
+            };
+            match sort {
+                SortKey::Newest => order.sort_by_key(|p| std::cmp::Reverse(key(p).0)),
+                SortKey::Oldest => order.sort_by_key(|p| key(p).0),
+                SortKey::Largest => order.sort_by_key(|p| std::cmp::Reverse(key(p).1)),
+            }
+        } else if by_words.is_empty() && by_meaning.is_empty() {
+            let key = |p: &String| self.state.files.get(p).map(|f| f.mtime).unwrap_or_default();
+            order.sort_by_key(|p| std::cmp::Reverse(key(p)));
+        }
+        let words: BTreeSet<&String> = by_words.iter().collect();
+        let meaning: BTreeSet<&String> = by_meaning.iter().collect();
+        Ok(order
+            .iter()
+            .take(limit)
+            .map(|p| Hit {
+                path: self.full(p),
+                by_words: words.contains(p),
+                by_meaning: meaning.contains(p),
+            })
+            .collect())
+    }
+
+    /// Files containing a word the question excludes ("…빼고").
+    fn excluded(&self, intent: &SearchIntent) -> Result<BTreeSet<String>, String> {
+        if intent.exclude.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let q = TextQuery {
+            terms: intent.exclude.clone(),
+            ..TextQuery::default()
+        };
+        Ok(self
+            .text
+            .search(&q, MAX_FILES)?
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect())
+    }
+}
+
+/// Writes `bytes` to `path` safely: temporary file, flush to disk, rename over.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let dir = path.parent().ok_or("no folder")?;
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".state-")
+        .tempfile_in(dir)
+        .map_err(|e| e.to_string())?;
+    tmp.write_all(bytes).map_err(|e| e.to_string())?;
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    tmp.persist(path).map_err(|e| e.error.to_string())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::search::query::{parse, DateRange};
+    use jiff::civil::Date;
+
+    fn today() -> Date {
+        Date::new(2026, 11, 1).unwrap()
+    }
+
+    struct T {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+        dir: PathBuf,
+    }
+
+    fn setup(files: &[(&str, &str)]) -> T {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("folder");
+        for (rel, body) in files {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        }
+        let dir = folder_dir(&tmp.path().join("search"), &root);
+        T {
+            root,
+            dir,
+            _tmp: tmp,
+        }
+    }
+
+    fn index_all(ix: &mut FolderIndex) -> Changes {
+        let c = ix.scan();
+        for r in c.removed.iter().chain(&c.changed) {
+            ix.update(r).unwrap();
+        }
+        ix.commit().unwrap();
+        c
+    }
+
+    fn names(hits: &[Hit]) -> Vec<String> {
+        hits.iter()
+            .map(|h| h.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn find(ix: &FolderIndex, q: &str) -> Vec<String> {
+        names(&ix.search(&parse(q, today()), None, 50).unwrap())
+    }
+
+    #[test]
+    fn files_are_found_by_name_and_text_and_changes_are_seen() {
+        let t = setup(&[
+            ("견적서.txt", "3분기 견적 금액"),
+            ("docs/회의록.md", "다음 주 출장 일정 논의"),
+            ("photo.jpg", "binary"),
+            (".git/config", "견적"),
+            ("node_modules/x/견적.txt", "견적"),
+        ]);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        let c = index_all(&mut ix);
+        assert_eq!(c.changed, ["docs/회의록.md", "photo.jpg", "견적서.txt"]);
+        assert_eq!(ix.file_count(), 3, "hidden and node_modules are skipped");
+        assert_eq!(find(&ix, "견적"), ["견적서.txt"]);
+        assert_eq!(find(&ix, "출장 일정"), ["회의록.md"]);
+        assert_eq!(find(&ix, "photo"), ["photo.jpg"]);
+        assert_eq!(ix.entry("photo.jpg").unwrap().text, Text::None);
+        assert_eq!(ix.entry("견적서.txt").unwrap().text, Text::Read(9));
+
+        // Opening again: nothing to do.
+        drop(ix);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        assert_eq!(ix.scan(), Changes::default());
+        assert_eq!(find(&ix, "견적"), ["견적서.txt"]);
+
+        // A change in size, a removal and a removed folder.
+        fs::write(t.root.join("견적서.txt"), "계약 해지 통보").unwrap();
+        fs::remove_dir_all(t.root.join("docs")).unwrap();
+        let c = index_all(&mut ix);
+        assert_eq!(c.changed, ["견적서.txt"]);
+        assert_eq!(c.removed, ["docs/회의록.md"]);
+        assert!(find(&ix, "출장").is_empty());
+        assert_eq!(find(&ix, "해지"), ["견적서.txt"]);
+        assert!(find(&ix, "금액").is_empty());
+        // The watcher reports a folder gone: its files are forgotten.
+        fs::create_dir_all(t.root.join("a/b")).unwrap();
+        fs::write(t.root.join("a/b/c.txt"), "깊은 파일").unwrap();
+        index_all(&mut ix);
+        fs::remove_dir_all(t.root.join("a")).unwrap();
+        ix.update("a").unwrap();
+        ix.commit().unwrap();
+        assert!(ix.entry("a/b/c.txt").is_none());
+    }
+
+    #[test]
+    fn a_file_is_current_until_it_changes() {
+        let t = setup(&[("a.txt", "four")]);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        assert!(ix.is_current("a.txt"));
+        assert!(!ix.is_current("missing.txt"));
+        let p = t.root.join("a.txt");
+        let then = fs::metadata(&p).unwrap().modified().unwrap();
+        let set_time = |time| {
+            let f = fs::OpenOptions::new().write(true).open(&p).unwrap();
+            f.set_modified(time).unwrap();
+        };
+        // Same time, other size.
+        fs::write(&p, "five!").unwrap();
+        set_time(then);
+        assert!(!ix.is_current("a.txt"));
+        // Same size, other time.
+        fs::write(&p, "four").unwrap();
+        set_time(then + std::time::Duration::from_secs(5));
+        assert!(!ix.is_current("a.txt"));
+        // Written, then size and time put back (`touch -r`).
+        set_time(then);
+        #[cfg(unix)]
+        {
+            assert!(!ix.is_current("a.txt"));
+            assert_eq!(ix.scan().changed, ["a.txt"]);
+        }
+        index_all(&mut ix);
+        assert!(ix.is_current("a.txt"));
+        // Another file with the same size and time renamed over it (`cp -p`).
+        let other = t.root.join("other");
+        fs::write(&other, "FOUR").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&other)
+            .unwrap()
+            .set_modified(fs::metadata(&p).unwrap().modified().unwrap())
+            .unwrap();
+        fs::rename(&other, &p).unwrap();
+        #[cfg(unix)]
+        assert!(!ix.is_current("a.txt"));
+    }
+
+    #[test]
+    fn inodes_count_except_on_shares_and_fuse() {
+        let t = setup(&[("b.txt", "x")]);
+        assert!(inodes_last(&t.root), "a local folder");
+        for share in [0x6573_5546, 0xFF53_4D42, 0xFE53_4D42, 0x517B, -0xACB2BE] {
+            assert!(!inodes_last_on(share), "{share:#x}");
+        }
+        for local in [0xEF53, 0x0102_1994, 0x5846_5342, 0x9123_683E] {
+            assert!(inodes_last_on(local), "{local:#x}");
+        }
+        // Where they do not last, a file renamed over with the same size and times
+        // is taken as the same: better than reading everything after each mount.
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        ix.inodes = false;
+        fs::write(t.root.join("a.txt"), "four").unwrap();
+        ix.update("a.txt").unwrap();
+        assert_eq!(ix.entry("a.txt").unwrap().stamp[2], 0);
+        assert!(ix.is_current("a.txt"));
+    }
+
+    /// A file renamed over another right after it was written, with the same size
+    /// and time: the change time is often the same too (it ticks only every few
+    /// milliseconds), and only the inode tells them apart.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_renamed_over_at_once_is_not_current() {
+        use std::os::unix::fs::MetadataExt;
+        let t = setup(&[("a.txt", "four")]);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        let (p, other) = (t.root.join("a.txt"), t.root.join("other"));
+        let mut same_ctime = 0;
+        for _ in 0..200 {
+            fs::write(&other, "FOUR").unwrap();
+            fs::write(&p, "four").unwrap();
+            let then = fs::metadata(&p).unwrap().modified().unwrap();
+            let f = fs::File::options().write(true).open(&other).unwrap();
+            f.set_modified(then).unwrap();
+            drop(f);
+            ix.update("a.txt").unwrap();
+            fs::rename(&other, &p).unwrap();
+            let (known, now) = (ix.entry("a.txt").unwrap().stamp, fs::metadata(&p).unwrap());
+            if known[..2] == [now.ctime(), now.ctime_nsec()] {
+                same_ctime += 1;
+                assert!(!ix.is_current("a.txt"), "renamed over");
+                if same_ctime == 5 {
+                    break;
+                }
+            }
+        }
+        // A file system whose change time never repeats has nothing to check here.
+        println!("{same_ctime} renames kept the change time");
+    }
+
+    #[test]
+    fn filters_alone_list_matching_files_newest_first() {
+        let t = setup(&[("a.pdf", "x"), ("b.txt", "y"), ("c.txt", "zz")]);
+        let set = |name: &str, day: u64| {
+            let f = fs::File::options()
+                .write(true)
+                .open(t.root.join(name))
+                .unwrap();
+            f.set_modified(UNIX_EPOCH + Duration::from_secs(day * 86_400 + 43_200))
+                .unwrap();
+        };
+        // 2026-10-30 is day 20_756 since 1970 (noon, so any time zone keeps the date).
+        set("a.pdf", 20_756);
+        set("b.txt", 20_755);
+        set("c.txt", 20_100);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        let mut intent = SearchIntent {
+            extensions: vec!["txt".into()],
+            ..SearchIntent::default()
+        };
+        assert_eq!(
+            names(&ix.search(&intent, None, 10).unwrap()),
+            ["b.txt", "c.txt"]
+        );
+        intent.modified = Some(DateRange {
+            start: Some(Date::new(2026, 10, 1).unwrap()),
+            end: None,
+        });
+        assert_eq!(names(&ix.search(&intent, None, 10).unwrap()), ["b.txt"]);
+        intent.extensions.clear();
+        assert_eq!(
+            names(&ix.search(&intent, None, 10).unwrap()),
+            ["a.pdf", "b.txt"]
+        );
+        let largest = SearchIntent {
+            sort: Some(SortKey::Largest),
+            extensions: vec!["txt".into()],
+            ..SearchIntent::default()
+        };
+        assert_eq!(
+            names(&ix.search(&largest, None, 10).unwrap()),
+            ["c.txt", "b.txt"]
+        );
+        // An order alone ("가장 큰 파일") lists the whole folder in that order.
+        let oldest = SearchIntent {
+            sort: Some(SortKey::Oldest),
+            ..SearchIntent::default()
+        };
+        assert_eq!(
+            names(&ix.search(&oldest, None, 10).unwrap()),
+            ["c.txt", "b.txt", "a.pdf"]
+        );
+        // No text and no filters: nothing, rather than the whole folder.
+        assert!(ix
+            .search(&SearchIntent::default(), None, 10)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn new_files_past_the_file_cap_are_not_added() {
+        let t = setup(&[("a.txt", "사과")]);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        // Pretend the folder already holds the most files it may.
+        let entry = ix.entry("a.txt").unwrap().clone();
+        for i in ix.state.files.len()..MAX_FILES {
+            ix.state
+                .files
+                .insert(format!("fake/{i}.txt"), entry.clone());
+        }
+        fs::write(t.root.join("b.txt"), "바나나").unwrap();
+        ix.update("b.txt").unwrap();
+        assert!(ix.entry("b.txt").is_none());
+        // A file it already knows is still updated.
+        fs::write(t.root.join("a.txt"), "포도").unwrap();
+        ix.update("a.txt").unwrap();
+        ix.commit().unwrap();
+        assert!(!find(&ix, "포도").is_empty());
+    }
+
+    #[test]
+    fn a_full_folder_is_not_read_again_on_every_scan() {
+        // As many files as the cap allows, then one more made while running.
+        let t = setup(&[]);
+        fs::create_dir_all(&t.root).unwrap();
+        for i in 0..10 {
+            fs::write(t.root.join(format!("f{i:05}.txt")), "").unwrap();
+        }
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        ix.max_files = 10;
+        let c = index_all(&mut ix);
+        assert_eq!((c.changed.len(), c.truncated), (10, false));
+        fs::write(t.root.join("a-new.txt"), "").unwrap();
+        ix.update("a-new.txt").unwrap();
+        assert!(ix.entry("a-new.txt").is_none(), "no room");
+        let c = ix.scan();
+        assert_eq!(
+            (c.changed.len(), c.removed.len(), c.truncated),
+            (0, 0, true)
+        );
+        // A file goes: the new one takes its place, once.
+        fs::remove_file(t.root.join("f00007.txt")).unwrap();
+        let c = index_all(&mut ix);
+        assert_eq!(
+            (c.changed, c.removed),
+            (
+                vec!["a-new.txt".to_string()],
+                vec!["f00007.txt".to_string()]
+            )
+        );
+        assert!(ix.entry("a-new.txt").is_some());
+        let c = ix.scan();
+        assert_eq!(
+            (c.changed.len(), c.removed.len(), c.truncated),
+            (0, 0, false)
+        );
+        // A file the watcher added past the scan's order stays.
+        fs::write(t.root.join("a-new.txt"), "x").unwrap();
+        fs::write(t.root.join("0-first.txt"), "").unwrap();
+        let c = index_all(&mut ix);
+        assert_eq!(
+            c.changed,
+            ["a-new.txt"],
+            "known files stay; no room for 0-first"
+        );
+        assert!(c.truncated && c.removed.is_empty());
+        assert_eq!(
+            ix.scan(),
+            Changes {
+                truncated: true,
+                ..Changes::default()
+            }
+        );
+    }
+
+    #[test]
+    fn text_past_the_folder_budget_is_found_by_name_only() {
+        let t = setup(&[("a.txt", "사과")]);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        // Pretend the folder already used the whole budget.
+        ix.state.files.get_mut("a.txt").unwrap().text_bytes = TEXT_BUDGET - 3;
+        fs::write(t.root.join("b.txt"), "바나나").unwrap();
+        ix.update("b.txt").unwrap();
+        ix.commit().unwrap();
+        assert!(matches!(ix.entry("b.txt").unwrap().text, Text::Skipped(_)));
+        assert!(find(&ix, "바나나").is_empty());
+        // Replacing a file's own text does not count it twice.
+        fs::write(t.root.join("a.txt"), "포도").unwrap();
+        ix.update("a.txt").unwrap();
+        ix.commit().unwrap();
+        assert_eq!(ix.entry("a.txt").unwrap().text, Text::Read(2));
+    }
+
+    #[test]
+    fn a_dictionary_change_reads_everything_again() {
+        let t = setup(&[("a.txt", "사과")]);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        drop(ix);
+        let mut state: State =
+            serde_json::from_slice(&fs::read(t.dir.join(STATE_FILE)).unwrap()).unwrap();
+        state.morph = true;
+        fs::write(t.dir.join(STATE_FILE), serde_json::to_vec(&state).unwrap()).unwrap();
+        let ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        assert_eq!(ix.file_count(), 0);
+        assert_eq!(ix.scan().changed, ["a.txt"]);
+        // A damaged state file also starts over.
+        fs::write(t.dir.join(STATE_FILE), b"{oops").unwrap();
+        drop(ix);
+        let ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        assert_eq!(ix.scan().changed, ["a.txt"]);
+    }
+
+    /// A stand-in model: counts of letters by code point mod 16.
+    fn fake(input: &[String]) -> Result<Vec<Vec<f32>>, String> {
+        Ok(input
+            .iter()
+            .map(|s| {
+                let mut v = vec![0.0f32; 16];
+                for c in s.chars().filter(|c| c.is_alphanumeric()) {
+                    v[c as usize % 16] += 1.0;
+                }
+                v
+            })
+            .collect())
+    }
+
+    fn model(dim: u32) -> EmbedModel {
+        EmbedModel {
+            id: "fake".into(),
+            file: Some(std::env::temp_dir().join("fake.gguf")),
+            dim,
+            ..EmbedModel::default()
+        }
+    }
+
+    fn embed_all(ix: &mut FolderIndex, m: &EmbedModel) {
+        for r in ix.pending_embeddings() {
+            ix.embed_file(&r, m, &mut fake).unwrap();
+        }
+        ix.commit().unwrap();
+    }
+
+    #[test]
+    fn meaning_search_uses_the_picked_models_vectors() {
+        let t = setup(&[
+            ("a.txt", "aaaa aaaa"),
+            ("b.txt", "bbbb bbbb"),
+            ("e.txt", ""),
+        ]);
+        let m = model(16);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        assert!(
+            ix.pending_embeddings().is_empty(),
+            "no model, nothing to embed"
+        );
+        ix.set_model(Some(&m)).unwrap();
+        assert_eq!(
+            ix.pending_embeddings(),
+            ["a.txt", "b.txt"],
+            "empty files have no vectors"
+        );
+        embed_all(&mut ix, &m);
+        assert!(ix.pending_embeddings().is_empty());
+        let q = fake(&["abbb".into()]).unwrap().remove(0);
+        // a.txt is a little similar, far below the best: left out.
+        let hits = ix.search(&SearchIntent::default(), Some(&q), 5).unwrap();
+        assert_eq!(names(&hits), ["b.txt"]);
+        assert!(hits[0].by_meaning && !hits[0].by_words);
+        // A word the question excludes drops meaning hits too; the next best is kept.
+        let no_b = SearchIntent {
+            exclude: vec!["bbbb".into()],
+            ..SearchIntent::default()
+        };
+        assert_eq!(names(&ix.search(&no_b, Some(&q), 5).unwrap()), ["a.txt"]);
+        // Both lists: fused, and marked. Each file tops one list; the meaning hit
+        // wins the tie (the benchmark's questions are said in other words).
+        let both = parse("aaaa", today());
+        let hits = ix.search(&both, Some(&q), 5).unwrap();
+        assert_eq!(names(&hits), ["b.txt", "a.txt"]);
+        assert!(hits[0].by_meaning && hits[1].by_words);
+
+        // Vectors outlive the session.
+        drop(ix);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        ix.set_model(Some(&m)).unwrap();
+        assert!(ix.pending_embeddings().is_empty());
+        assert_eq!(ix.vector_count(), 2);
+        // A changed file is embedded again.
+        fs::write(t.root.join("a.txt"), "cccc").unwrap();
+        index_all(&mut ix);
+        assert_eq!(ix.pending_embeddings(), ["a.txt"]);
+        embed_all(&mut ix, &m);
+
+        // Another model (here: other settings) starts over and deletes the old file.
+        let other = model(8);
+        ix.set_model(Some(&other)).unwrap();
+        assert_eq!(ix.pending_embeddings().len(), 2);
+        let files = fs::read_dir(t.dir.join("vectors")).unwrap().count();
+        assert_eq!(files, 0);
+        // Meaning search off, or the model file gone for a moment: the vectors are
+        // kept, and the same model coming back embeds only what changed meanwhile.
+        ix.set_model(Some(&m)).unwrap();
+        embed_all(&mut ix, &m);
+        ix.set_model(None).unwrap();
+        assert!(ix.pending_embeddings().is_empty());
+        assert_eq!(ix.vector_count(), 0);
+        assert_eq!(fs::read_dir(t.dir.join("vectors")).unwrap().count(), 1);
+        // Another length each time: a write in the same clock tick keeps the time.
+        fs::write(t.root.join("b.txt"), "dddd").unwrap();
+        index_all(&mut ix);
+        ix.set_model(Some(&m)).unwrap();
+        assert_eq!(ix.pending_embeddings(), ["b.txt"]);
+        assert_eq!(ix.vector_count(), 1);
+        embed_all(&mut ix, &m);
+        // Parked changes reach the disk.
+        ix.set_model(None).unwrap();
+        fs::write(t.root.join("b.txt"), "ffffff").unwrap();
+        index_all(&mut ix);
+        drop(ix);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        ix.set_model(Some(&m)).unwrap();
+        assert_eq!(ix.vector_count(), 1);
+        assert_eq!(ix.pending_embeddings(), ["b.txt"]);
+        embed_all(&mut ix, &m);
+        // A restart with no model and no change keeps them too.
+        drop(ix);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        ix.set_model(None).unwrap();
+        index_all(&mut ix);
+        ix.set_model(Some(&m)).unwrap();
+        assert_eq!(ix.vector_count(), 2);
+        // Parked vectors are not taken for another model.
+        ix.set_model(None).unwrap();
+        ix.set_model(Some(&other)).unwrap();
+        assert_eq!(ix.vector_count(), 0);
+        assert_eq!(ix.pending_embeddings().len(), 2);
+        ix.set_model(Some(&m)).unwrap();
+        embed_all(&mut ix, &m);
+        // A file changed while no vectors were loaded at all: those on disk may be
+        // out of date, so the model starts over (and says so on disk).
+        drop(ix);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        ix.set_model(None).unwrap();
+        fs::write(t.root.join("a.txt"), "eeeeeeeee").unwrap();
+        index_all(&mut ix);
+        drop(ix);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        ix.set_model(Some(&m)).unwrap();
+        assert_eq!(ix.vector_count(), 0);
+        assert_eq!(ix.pending_embeddings(), ["a.txt", "b.txt"]);
+        ix.commit().unwrap();
+        drop(ix);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        ix.set_model(Some(&m)).unwrap();
+        assert_eq!(ix.vector_count(), 0);
+        embed_all(&mut ix, &m);
+        drop(ix);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        ix.set_model(Some(&m)).unwrap();
+        assert_eq!(ix.vector_count(), 2);
+    }
+
+    #[test]
+    fn a_file_the_model_fails_on_is_not_retried_until_it_changes() {
+        let t = setup(&[("a.txt", "aaaa")]);
+        let m = model(16);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        ix.set_model(Some(&m)).unwrap();
+        let mut broken = |_: &[String]| -> Result<Vec<Vec<f32>>, String> { Err("down".into()) };
+        assert!(ix.embed_file("a.txt", &m, &mut broken).is_err());
+        assert!(ix.pending_embeddings().is_empty());
+        let mut short = |_: &[String]| -> Result<Vec<Vec<f32>>, String> { Ok(vec![]) };
+        fs::write(t.root.join("a.txt"), "bbbb").unwrap();
+        index_all(&mut ix);
+        assert_eq!(ix.pending_embeddings(), ["a.txt"]);
+        assert!(ix.embed_file("a.txt", &m, &mut short).is_err());
+        assert!(ix.pending_embeddings().is_empty());
+        // Vectors of the wrong length: an error, nothing kept, not retried either.
+        let mut wrong =
+            |i: &[String]| -> Result<Vec<Vec<f32>>, String> { Ok(vec![vec![1.0; 3]; i.len()]) };
+        fs::write(t.root.join("a.txt"), "cccc").unwrap();
+        index_all(&mut ix);
+        let e = ix.embed_file("a.txt", &m, &mut wrong).unwrap_err();
+        assert!(e.contains("3 numbers, not 16"), "{e}");
+        assert!(ix.pending_embeddings().is_empty());
+        assert_eq!(ix.vector_count(), 0);
+    }
+
+    #[test]
+    fn a_stop_while_saving_leaves_no_old_vectors_for_a_changed_file() {
+        let t = setup(&[("a.txt", "aaaa")]);
+        let m = model(16);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        ix.set_model(Some(&m)).unwrap();
+        embed_all(&mut ix, &m);
+        let vf = t
+            .dir
+            .join("vectors")
+            .join(vectors::file_name(&m.index_key()));
+        let old = fs::read(&vf).unwrap();
+        // The file changes; saving its vectors fails (as if the app stopped there).
+        fs::write(t.root.join("a.txt"), "bbbb bbbb").unwrap();
+        ix.update("a.txt").unwrap();
+        fs::remove_file(&vf).unwrap();
+        fs::create_dir(&vf).unwrap();
+        assert!(ix.commit().is_err());
+        drop(ix);
+        fs::remove_dir(&vf).unwrap();
+        fs::write(&vf, &old).unwrap();
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        ix.set_model(Some(&m)).unwrap();
+        let c = ix.scan();
+        for r in &c.changed {
+            ix.update(r).unwrap();
+        }
+        assert_eq!(ix.pending_embeddings(), ["a.txt"], "embedded again");
+    }
+
+    #[test]
+    fn damaged_vectors_are_made_again() {
+        let t = setup(&[("a.txt", "aaaa")]);
+        let m = model(16);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        ix.set_model(Some(&m)).unwrap();
+        embed_all(&mut ix, &m);
+        drop(ix);
+        let vf = t
+            .dir
+            .join("vectors")
+            .join(vectors::file_name(&m.index_key()));
+        let mut bytes = fs::read(&vf).unwrap();
+        let n = bytes.len();
+        bytes[n - 40] ^= 1;
+        fs::write(&vf, bytes).unwrap();
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        ix.set_model(Some(&m)).unwrap();
+        assert_eq!(ix.pending_embeddings(), ["a.txt"]);
+    }
+
+    /// A PDF or docx that crashes the reader, runs it out of memory or stack, or
+    /// hangs it, ends only the child process reading it: the file is found by name
+    /// only, the other files are read, and it is not read again until it changes
+    /// (one that hangs only after MAX_TIMEOUTS scans).
+    #[test]
+    fn a_file_that_breaks_the_reader_is_found_by_name_only() {
+        use crate::search::extract::tests::tiny_pdf;
+        let t = setup(&[("a.txt", "zebratext")]);
+        fs::write(t.root.join("b.pdf"), tiny_pdf("zebrabudget")).unwrap();
+        let bad = [
+            ("c.pdf", "%TEST-ABORT"),
+            ("d.pdf", "%TEST-OOM"),
+            ("e.docx", "%TEST-STACK"),
+            ("f.pdf", "%TEST-HANG"),
+        ];
+        let bad: Vec<_> = bad
+            .into_iter()
+            .filter(|(_, how)| *how != "%TEST-OOM" || cfg!(target_os = "linux"))
+            .collect();
+        for (name, how) in &bad {
+            fs::write(t.root.join(name), how).unwrap();
+        }
+        // What earlier versions left behind goes.
+        fs::create_dir_all(&t.dir).unwrap();
+        fs::write(t.dir.join(OLD_READING_FILE), b"{}").unwrap();
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        assert!(!t.dir.join(OLD_READING_FILE).exists());
+        index_all(&mut ix);
+        assert_eq!(find(&ix, "zebratext"), ["a.txt"]);
+        assert_eq!(find(&ix, "zebrabudget"), ["b.pdf"]);
+        // One that took too long is tried again at the next scans (a busy machine
+        // can be the cause), up to MAX_TIMEOUTS times.
+        for n in 1..MAX_TIMEOUTS {
+            let e = ix.entry("f.pdf").unwrap().clone();
+            let later = Text::Later {
+                why: "reading the text took too long".into(),
+                timeouts: n,
+            };
+            assert_eq!(e.text, later);
+            assert_eq!(find(&ix, "f.pdf"), ["f.pdf"], "found by name meanwhile");
+            assert_eq!(index_all(&mut ix).changed, ["f.pdf"]);
+        }
+        for (name, _) in &bad {
+            let e = ix.entry(name).unwrap().clone();
+            assert!(matches!(e.text, Text::Skipped(_)), "{name}: {e:?}");
+            assert_eq!(find(&ix, name), [*name], "still found by name");
+        }
+        assert_eq!(ix.scan(), Changes::default(), "not read again");
+        // Once it changes, it is read again.
+        fs::write(t.root.join("c.pdf"), tiny_pdf("quokka")).unwrap();
+        // A changed file starts its count again.
+        fs::write(t.root.join("f.pdf"), "%TEST-HANG again").unwrap();
+        index_all(&mut ix);
+        assert_eq!(find(&ix, "quokka"), ["c.pdf"]);
+        let e = ix.entry("f.pdf").unwrap().clone();
+        assert!(matches!(e.text, Text::Later { timeouts: 1, .. }), "{e:?}");
+    }
+
+    /// A reader that cannot be started (the app's file gone and no other way to
+    /// start it) says nothing about the file: it is found by name and read again at
+    /// the next scan, once a reader starts.
+    #[test]
+    fn a_reader_that_cannot_start_leaves_the_file_for_later() {
+        use crate::search::extract::tests::tiny_pdf;
+        use crate::search::worker::tests::PROGRAM;
+        let t = setup(&[("a.txt", "zebratext")]);
+        fs::write(t.root.join("b.pdf"), tiny_pdf("zebrabudget")).unwrap();
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        PROGRAM.set(Some(t._tmp.path().join("gone")));
+        index_all(&mut ix);
+        PROGRAM.set(None);
+        assert_eq!(find(&ix, "zebratext"), ["a.txt"]);
+        assert!(find(&ix, "zebrabudget").is_empty());
+        let e = ix.entry("b.pdf").unwrap().clone();
+        assert!(matches!(e.text, Text::Later { .. }), "{e:?}");
+        assert_eq!(find(&ix, "b.pdf"), ["b.pdf"], "found by name");
+        drop(ix);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        assert_eq!(ix.scan().changed, ["b.pdf"], "read again");
+        index_all(&mut ix);
+        assert_eq!(find(&ix, "zebrabudget"), ["b.pdf"]);
+        assert_eq!(ix.scan(), Changes::default());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_behind_a_linked_folder_are_not_read() {
+        let t = setup(&[("a.txt", "x")]);
+        let outside = t._tmp.path().join("outside");
+        fs::create_dir_all(outside.join("deep")).unwrap();
+        fs::write(outside.join("deep/secret.txt"), "zebrasecret").unwrap();
+        std::os::unix::fs::symlink(&outside, t.root.join("link")).unwrap();
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        assert!(ix.through_link("link/deep/secret.txt"));
+        assert!(ix.through_link("gone/b.txt"), "a folder no longer there");
+        assert!(!ix.through_link("a.txt"));
+        // As the watcher reports it, and as a rescan finds it gone.
+        for _ in 0..2 {
+            ix.update("link/deep/secret.txt").unwrap();
+            ix.commit().unwrap();
+            assert!(ix.entry("link/deep/secret.txt").is_none());
+            assert!(find(&ix, "zebrasecret").is_empty());
+            assert_eq!(ix.scan(), Changes::default());
+        }
+        // Nor embedded, should it be in the list from an older version.
+        let m = model(16);
+        ix.set_model(Some(&m)).unwrap();
+        assert_eq!(ix.embed_file("link/deep/secret.txt", &m, &mut fake), Ok(0));
+        assert_eq!(ix.vector_count(), 0);
+    }
+
+    /// A folder swapped for a link between the check and the open: the open does not
+    /// go through it. A link or a pipe at the last part is not opened at all: a pipe
+    /// elsewhere reached through a link is not even touched (opening it would wake
+    /// whoever writes to it).
+    #[cfg(unix)]
+    #[test]
+    fn a_file_swapped_while_it_is_opened_is_not_read() {
+        let t = setup(&[("d/e/a.txt", "inside"), ("b.txt", "x")]);
+        let outside = t._tmp.path().join("outside");
+        fs::create_dir_all(outside.join("e")).unwrap();
+        fs::write(outside.join("e/a.txt"), "zebrasecret").unwrap();
+        let ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        assert!(ix.open_inside("d/e/a.txt").is_ok());
+        // A folder on the way is a link, at either depth.
+        fs::rename(t.root.join("d"), t.root.join("d_real")).unwrap();
+        std::os::unix::fs::symlink(&outside, t.root.join("d")).unwrap();
+        assert!(ix.open_inside("d/e/a.txt").is_err());
+        fs::remove_file(t.root.join("d")).unwrap();
+        fs::rename(t.root.join("d_real"), t.root.join("d")).unwrap();
+        fs::rename(t.root.join("d/e"), t.root.join("d/e_real")).unwrap();
+        std::os::unix::fs::symlink(outside.join("e"), t.root.join("d/e")).unwrap();
+        assert!(ix.open_inside("d/e/a.txt").is_err());
+        fs::remove_file(t.root.join("d/e")).unwrap();
+        fs::rename(t.root.join("d/e_real"), t.root.join("d/e")).unwrap();
+        let mut file = ix.open_inside("d/e/a.txt").unwrap();
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut file, &mut text).unwrap();
+        assert_eq!(text, "inside");
+        // Not paths inside the folder.
+        for rel in [
+            "../outside/e/a.txt",
+            "d/../b.txt",
+            "./b.txt",
+            "d//e/a.txt",
+            "",
+        ] {
+            assert!(ix.open_inside(rel).is_err(), "{rel}");
+        }
+        // A link or a pipe as the file itself.
+        std::os::unix::fs::symlink(outside.join("e/a.txt"), t.root.join("l.txt")).unwrap();
+        assert!(ix.open_inside("l.txt").is_err());
+        let mkfifo = |p: &Path| {
+            let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        };
+        mkfifo(&t.root.join("p.txt"));
+        assert!(ix.open_inside("p.txt").is_err());
+        // A pipe outside, through a link: its writer, waiting for a reader, stays waiting.
+        let pipe = outside.join("pipe");
+        mkfifo(&pipe);
+        std::os::unix::fs::symlink(&pipe, t.root.join("q.txt")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = {
+            let pipe = pipe.clone();
+            std::thread::spawn(move || {
+                let w = fs::OpenOptions::new().write(true).open(&pipe);
+                tx.send(()).unwrap();
+                drop(w);
+            })
+        };
+        // Opened again and again while the writer gets to waiting.
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        while std::time::Instant::now() < until {
+            assert!(ix.open_inside("q.txt").is_err());
+        }
+        let woken = rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .is_ok();
+        // Let the writer go.
+        let r = {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&pipe)
+                .unwrap()
+        };
+        rx.recv().ok();
+        writer.join().unwrap();
+        drop(r);
+        assert!(!woken, "the pipe outside was opened");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn names_that_are_not_unicode_are_left_out_and_not_read_again() {
+        use std::os::unix::ffi::OsStrExt;
+        let t = setup(&[("a.txt", "x")]);
+        let odd = |b: &[u8]| t.root.join(std::ffi::OsStr::from_bytes(b));
+        fs::write(odd(b"\xff.txt"), "y").unwrap();
+        fs::create_dir(odd(b"d\xfe")).unwrap();
+        fs::write(odd(b"d\xfe/in.txt"), "z").unwrap();
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        assert_eq!(ix.rel(&odd(b"\xff.txt")), None);
+        assert_eq!(index_all(&mut ix).changed, ["a.txt"]);
+        assert_eq!(ix.scan(), Changes::default());
+        assert_ne!(
+            folder_dir(
+                Path::new("/s"),
+                &PathBuf::from(std::ffi::OsStr::from_bytes(b"/x/\xff"))
+            ),
+            folder_dir(
+                Path::new("/s"),
+                &PathBuf::from(std::ffi::OsStr::from_bytes(b"/x/\xfe"))
+            )
+        );
+    }
+
+    #[test]
+    fn paths_outside_the_folder_and_the_index_itself_are_ignored() {
+        let t = setup(&[("a.txt", "x")]);
+        // The index stored inside the folder it indexes.
+        let inner = t.root.join("search-data");
+        let ix = FolderIndex::open(&t.root, &inner, None).unwrap();
+        assert_eq!(ix.rel(Path::new("/elsewhere/a.txt")), None);
+        assert_eq!(ix.rel(&t.root), None);
+        assert!(ix.skipped("search-data/files.json"));
+        assert!(ix.skipped("a/.hidden/b.txt"));
+        assert!(!ix.skipped("a.txt"));
+        assert_eq!(ix.scan().changed, ["a.txt"]);
+        assert_ne!(
+            folder_dir(Path::new("/s"), Path::new("/a")),
+            folder_dir(Path::new("/s"), Path::new("/b"))
+        );
+    }
+}

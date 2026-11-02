@@ -55,7 +55,9 @@ Windows, macOS and Linux release targets; a test fails when it is out of date.
 
 Copyleft: option-ext 0.2.0 (used by `dirs`) is under the Mozilla Public License 2.0.
 It is used unmodified; its source code is at https://github.com/soc/option-ext and
-https://crates.io/crates/option-ext/0.2.0. No GPL, LGPL or AGPL crate is linked.
+https://crates.io/crates/option-ext/0.2.0. htmlescape 0.3.1 (used by `pdf-extract`
+for search) is offered under Apache-2.0, MIT or MPL-2.0; the app uses it under MIT.
+No GPL, LGPL or AGPL crate is linked.
 
 objc2 (objc2, block2, dispatch2 and the objc2-* framework crates, such as
 objc2-foundation and objc2-app-kit): some of these crates are generated from Apple
@@ -63,6 +65,18 @@ SDK headers. According to the upstream
 [LICENSE.md](https://github.com/madsmtm/objc2/blob/objc2-0.6.5/LICENSE.md), the
 distribution terms for those parts are unclear. They are included only in macOS
 builds.
+
+## Downloaded on request (not shipped)
+
+Search downloads these only when the user asks for them; none is in the program or
+its installer.
+
+- Korean dictionary: mecab-ko-dic as packed by lindera (`lindera-ko-dic-6.2.0`),
+  Apache-2.0, from https://github.com/lindera/lindera/releases.
+- Qwen3-Embedding-0.6B (GGUF): Apache-2.0, by the Qwen team.
+- LFM2.5-Embedding-350M and LFM2-350M-Extract (GGUF): LFM Open License v1.0 by
+  Liquid AI; commercial use is limited for companies with USD 10 million or more in
+  annual revenue. The app shows this next to the model.
 
 ## Shipping
 

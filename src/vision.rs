@@ -152,6 +152,7 @@ pub fn request(task: Task, data_url: String, is_ko: bool) -> ChatRequest {
         user: user.to_string(),
         image_data_url: Some(data_url),
         max_tokens: Some(max_tokens),
+        json_schema: None,
     }
 }
 

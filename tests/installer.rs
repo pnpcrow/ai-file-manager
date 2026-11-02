@@ -104,11 +104,15 @@ fn each_feature_needs_its_model_and_a_license() {
                 .iter()
                 .filter(|a| a.kind == ArtifactKind::License)
                 .count(),
-            1,
+            // The Qwen repository has no LICENSE file (Apache-2.0 on its model card).
+            usize::from(f.is_lfm_licensed()),
             "{:?}",
             f
         );
     }
+    assert_eq!(models(Feature::EmbedQwen3), 1);
+    assert_eq!(models(Feature::EmbedLfm), 1);
+    assert_eq!(models(Feature::QueryExtract), 1);
     assert_eq!(models(Feature::Classify), 1);
     assert_eq!(models(Feature::ClassifyImages), 2);
     assert_eq!(models(Feature::Vision), 2);

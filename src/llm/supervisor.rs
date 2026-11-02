@@ -36,7 +36,7 @@ use crate::secrets::SecretString;
 
 use super::child::{self, PidRecord};
 use super::installer;
-use super::launch::{self, NotReady, Role, ServerLaunch};
+use super::launch::{self, EmbedChoice, NotReady, Role, ServerLaunch};
 use super::lock::{RuntimeLock, RUNTIME_BUSY};
 use super::manifest::Feature;
 use super::store::{FileSet, InstalledState, Layout};
@@ -426,6 +426,8 @@ struct Shared {
     cv: Condvar,
     tx: Mutex<mpsc::Sender<Cmd>>,
     log_file: Mutex<Option<File>>,
+    /// The meaning-search model picked in the settings.
+    embed: Mutex<Option<EmbedChoice>>,
 }
 
 impl Shared {
@@ -503,6 +505,7 @@ impl RuntimeSupervisor {
             cv: Condvar::new(),
             tx: Mutex::new(tx),
             log_file: Mutex::new(None),
+            embed: Mutex::new(None),
         });
         let thread = spawn_worker(&shared, rx).expect("spawn the runtime thread");
         Arc::new(RuntimeSupervisor {
@@ -615,6 +618,34 @@ impl RuntimeSupervisor {
     /// [`RuntimeError::Unloaded`]. Returns at once.
     pub fn stop_all(&self) {
         self.ask_stop(Stop::Unload);
+    }
+
+    /// Sets the meaning-search model. When it differs from the one in use, a running
+    /// meaning-search server is ended so the next request starts the new one.
+    pub fn set_embed_choice(&self, choice: Option<EmbedChoice>) {
+        let mut cur = self.shared.embed.lock().unwrap_or_else(|e| e.into_inner());
+        if *cur == choice {
+            return;
+        }
+        *cur = choice;
+        drop(cur);
+        let (embed_running, embed_failed) = {
+            let g = self.shared.lock();
+            (
+                matches!(
+                    g.state,
+                    RuntimeState::Ready(Role::Embed) | RuntimeState::Starting(Role::Embed)
+                ),
+                g.failed.contains_key(&Role::Embed),
+            )
+        };
+        if embed_running {
+            self.reload_on_next_use();
+        }
+        // Failures of the previous model do not count against the new one.
+        if embed_failed {
+            self.retry(Role::Embed);
+        }
     }
 
     /// Ends the server so that the next use starts it on new files (after an install).
@@ -814,9 +845,9 @@ fn target(
 
 fn caps_for(launch: &ServerLaunch) -> Capabilities {
     Capabilities {
-        chat: true,
+        chat: launch.role != Role::Embed,
         vision: launch.mmproj.is_some(),
-        embeddings: false,
+        embeddings: launch.role == Role::Embed,
         systemone: launch.role == Role::Classify,
         embedding_dim: None,
         tested: true,
@@ -1350,7 +1381,13 @@ impl Worker {
                 return self.finish(role, Err(RuntimeError::Start(role, e)));
             }
         };
-        let launch = match launch::plan_launch(self.layout(), &state, role) {
+        let embed = self
+            .shared
+            .embed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let launch = match launch::plan_launch_with(self.layout(), &state, role, embed.as_ref()) {
             Ok(l) => l,
             Err(NotReady::NotInstalled) => {
                 self.release();
@@ -1427,7 +1464,10 @@ impl Worker {
     /// Returns whether the caller should go on publishing the running server; when it
     /// returns `false` the attempt has been finished here.
     fn check_update(&mut self, state: &InstalledState, launch: &ServerLaunch) -> bool {
-        let feature = launch.feature;
+        // A model file of the user's has no earlier version to go back to.
+        let Some(feature) = launch.feature else {
+            return true;
+        };
         let Some(rec) = state.record(feature).filter(|r| r.previous.is_some()) else {
             return true;
         };
