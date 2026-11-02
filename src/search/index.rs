@@ -791,6 +791,11 @@ impl FolderIndex {
             .is_some_and(|(_, v)| v.len() >= vectors::MAX_VECTORS)
     }
 
+    /// The key of the vectors in use ([`EmbedModel::index_key`]), when any are.
+    pub fn model_key(&self) -> Option<&str> {
+        self.vectors.as_ref().map(|(k, _)| k.as_str())
+    }
+
     pub fn vector_count(&self) -> usize {
         self.vectors.as_ref().map_or(0, |(_, v)| v.len())
     }
