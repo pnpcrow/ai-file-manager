@@ -709,7 +709,7 @@ impl SearchSettings {
                 let r = ui.radio_value(&mut cfg.search.embed_model, m.id.clone(), m.label.as_str());
                 changed |= r.changed();
                 // Picked again: a model that failed to start is tried again.
-                if was && r.clicked() {
+                if same_model_picked_again(was, r.clicked()) {
                     if let Some(layout) = &hub.layout {
                         crate::llm::supervisor::for_layout(layout)
                             .retry_if_failed(crate::llm::launch::Role::Embed);
@@ -985,6 +985,13 @@ fn own_id(label: &str, models: &[EmbedModel]) -> String {
     id
 }
 
+/// Clicking the meaning-search model that is already selected tries it again
+/// after it failed for good. A click that selects a different model does not:
+/// that change retries on its own when the choice actually changes.
+fn same_model_picked_again(was_selected: bool, clicked: bool) -> bool {
+    was_selected && clicked
+}
+
 /// The name of a question reader in the settings.
 fn reader_label(f: Feature) -> &'static str {
     match f {
@@ -1007,6 +1014,14 @@ mod tests {
         });
         assert_eq!(own_id("my model", &models), "own-my-model-2");
         assert_eq!(own_id("", &models), "own-");
+    }
+
+    #[test]
+    fn picking_the_model_again_is_what_tries_a_failed_one() {
+        assert!(same_model_picked_again(true, true));
+        assert!(!same_model_picked_again(true, false));
+        assert!(!same_model_picked_again(false, true));
+        assert!(!same_model_picked_again(false, false));
     }
 
     #[test]
