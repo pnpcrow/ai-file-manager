@@ -720,7 +720,10 @@ impl FolderIndex {
             }
             return Ok(());
         };
-        let key = model.index_key();
+        // Unreadable: leave the key already in use. An empty read is not a new model.
+        let Some(key) = model.index_key() else {
+            return Ok(());
+        };
         if self.vectors.as_ref().is_some_and(|(k, _)| *k == key) {
             return Ok(());
         }
@@ -1687,7 +1690,7 @@ mod tests {
         let vf = t
             .dir
             .join("vectors")
-            .join(vectors::file_name(&m.index_key()));
+            .join(vectors::file_name(&m.index_key().unwrap()));
         let old = fs::read(&vf).unwrap();
         // The file changes; saving its vectors fails (as if the app stopped there).
         fs::write(t.root.join("a.txt"), "bbbb bbbb").unwrap();
@@ -1719,7 +1722,7 @@ mod tests {
         let vf = t
             .dir
             .join("vectors")
-            .join(vectors::file_name(&m.index_key()));
+            .join(vectors::file_name(&m.index_key().unwrap()));
         let mut bytes = fs::read(&vf).unwrap();
         let n = bytes.len();
         bytes[n - 40] ^= 1;
