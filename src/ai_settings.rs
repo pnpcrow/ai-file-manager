@@ -23,8 +23,10 @@ struct RunningTest {
     is_ko: bool,
 }
 
-/// Every setting of a connection a test result depends on. A result counts only while
-/// the connection still has the settings it was tested with.
+/// Every setting of a connection a test result depends on: what a request to it is
+/// built from ([`crate::config::AiConfig::connection_target`], all but the name)
+/// and the server kind. A result counts only while the connection still has the
+/// settings it was tested with.
 #[derive(Debug, Clone, PartialEq)]
 struct TestedSettings {
     base_url: String,
@@ -32,19 +34,26 @@ struct TestedSettings {
     key: crate::secrets::SecretString,
     preset: crate::config::ConnectionPreset,
     thinking_off: crate::ai_connection::ThinkingOff,
-    timeout_secs: u32,
+    timeout: Duration,
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
+    caps: crate::ai_connection::Capabilities,
 }
 
 impl TestedSettings {
     fn of(cfg: &AppConfig, id: &str) -> Option<Self> {
-        let c = cfg.ai.connection(id)?;
+        let preset = cfg.ai.connection(id)?.preset;
+        let t = cfg.ai.connection_target(id)?;
         Some(Self {
-            base_url: c.base_url.clone(),
-            model: c.model.clone(),
-            key: cfg.ai.key(id),
-            preset: c.preset,
-            thinking_off: c.thinking_off,
-            timeout_secs: c.timeout_secs,
+            base_url: t.base_url,
+            model: t.model,
+            key: t.key,
+            preset,
+            thinking_off: t.thinking_off,
+            timeout: t.timeout,
+            temperature: t.temperature,
+            max_tokens: t.max_tokens,
+            caps: t.caps,
         })
     }
 }
@@ -1286,7 +1295,7 @@ mod tests {
     #[test]
     fn a_test_result_counts_only_for_the_settings_it_tested() {
         type Edit = fn(&mut ConnectionProfile);
-        let edits: [(&str, Edit); 7] = [
+        let edits: [(&str, Edit); 8] = [
             ("url", |c| {
                 c.base_url = "http://other.example:8080/v1".into()
             }),
@@ -1297,6 +1306,7 @@ mod tests {
                 c.thinking_off = crate::ai_connection::ThinkingOff::ChatTemplateKwargs
             }),
             ("timeout", |c| c.timeout_secs += 5),
+            ("caps", |c| c.caps.vision = !c.caps.vision),
             // The key lives beside the profile; see the test below.
             ("key", |_| {}),
         ];
@@ -1352,6 +1362,20 @@ mod tests {
         assert!(window.running.is_empty());
         assert!(window.status.is_none());
         assert!(health.disconnected_for(&id, Instant::now()).is_none());
+    }
+
+    /// The temperature is set for all connections, beside them: a test is of it too.
+    #[test]
+    fn a_test_result_is_dropped_when_the_temperature_it_sent_changed() {
+        let mut cfg = AppConfig::default();
+        let id = cfg.ai.add_connection(ConnectionPreset::Custom);
+        cfg.ai.connection_mut(&id).unwrap().base_url = "http://first.example:8080/v1".into();
+        assert!(cfg.ai.connection_target(&id).unwrap().temperature.is_some());
+        let (mut window, tx) = testing(&cfg, &id);
+        cfg.ai.temperature += 0.5;
+        tx.send(passing_report()).unwrap();
+        assert!(!window.poll_tests(&mut cfg, &knocked_out(&id)));
+        assert!(!window.reports.contains_key(&id));
     }
 
     #[test]

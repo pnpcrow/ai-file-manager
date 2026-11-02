@@ -2236,6 +2236,74 @@ mod tests {
         }
     }
 
+    /// A pointer click on each button of the dialog: the two that turn the model off
+    /// (one also deletes its files) answer it, so the dialog is not keyboard-only
+    /// dead either.
+    #[test]
+    fn a_pointer_click_turns_the_model_off() {
+        let open = || {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut hub = ModelInstallerHub::new(Some(Layout::new(tmp.path().join("data"))));
+            hub.dialog = Some(HubDialog::Remove {
+                feature: Feature::Classify,
+                freed: 1,
+            });
+            (tmp, hub, egui::Context::default())
+        };
+        // The dialog's buttons, found by moving the focus along them.
+        let (_tmp, mut hub, ctx) = open();
+        keys_frame(&mut hub, &ctx, &[]);
+        let mut rects = Vec::new();
+        for _ in 0..8 {
+            keys_frame(&mut hub, &ctx, &[egui::Key::Tab]);
+            let at = ctx
+                .memory(|m| m.focused())
+                .and_then(|id| ctx.read_response(id));
+            if let Some(r) = at.filter(|r| r.sense.click) {
+                if !rects.contains(&r.rect) {
+                    rects.push(r.rect);
+                }
+            }
+        }
+        assert!(rects.len() >= 3, "{rects:?}");
+        let mut answered = 0;
+        for rect in rects {
+            let (_tmp, mut hub, ctx) = open();
+            keys_frame(&mut hub, &ctx, &[]);
+            keys_frame(&mut hub, &ctx, &[]);
+            click_frame(&mut hub, &ctx, rect.center());
+            keys_frame(&mut hub, &ctx, &[]);
+            answered += usize::from(hub.change.is_some());
+        }
+        assert_eq!(answered, 2);
+    }
+
+    /// Moves the pointer to `pos`, then presses and lets go there, each in its own
+    /// frame a moment apart.
+    fn click_frame(hub: &mut ModelInstallerHub, ctx: &egui::Context, pos: egui::Pos2) {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let steps = [egui::Event::PointerMoved(pos), button(true), button(false)];
+        for (i, event) in steps.into_iter().enumerate() {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                time: Some(10.0 + 0.05 * i as f64),
+                events: vec![event],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                hub.render_dialogs(ctx, &I18n::new(crate::config::Language::Korean))
+            });
+        }
+    }
+
     /// The remove-model dialog opens with Close focused: Enter or Space right away
     /// closes it and nothing is turned off or deleted.
     #[test]

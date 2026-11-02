@@ -1483,10 +1483,7 @@ impl AiCommanderApp {
                                             )
                                             .clicked()
                                         {
-                                            self.config.theme = preset;
-                                            self.config.theme_follows_system = false;
-                                            ThemeEngine::apply_theme(ctx, &self.config.theme);
-                                            let _ = self.config.save();
+                                            self.choose_theme(ctx, preset);
                                             ui.close_menu();
                                         }
                                     }
@@ -2181,6 +2178,15 @@ impl AiCommanderApp {
                 self.status_text = i18n.preview_path_copied().to_string();
             }
         }
+    }
+
+    /// Uses the theme preset the user picked, which stops following the system's
+    /// light or dark setting.
+    fn choose_theme(&mut self, ctx: &egui::Context, preset: crate::config::ThemeColors) {
+        self.config.theme = preset;
+        self.config.theme_follows_system = false;
+        ThemeEngine::apply_theme(ctx, &self.config.theme);
+        let _ = self.config.save();
     }
 
     /// Switches between the design's light and dark themes.
@@ -4827,6 +4833,57 @@ mod modal_focus_tests {
         }
     }
 
+    /// A pointer click on the red button deletes: the button that keys cannot use is
+    /// not dead.
+    #[test]
+    fn a_pointer_click_on_the_red_button_deletes() {
+        let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
+        app.ai_settings.open = false;
+        let file = tmp.path().join("files").join("a.txt");
+        app.modal = super::ModalDialog::ConfirmDelete {
+            targets: vec![file.clone()],
+        };
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        run(&mut app, &ctx, &[]);
+        // Tab from Cancel goes to the red button; only its place is used.
+        run(&mut app, &ctx, &[egui::Key::Tab]);
+        let id = ctx.memory(|m| m.focused()).unwrap();
+        let at = ctx.read_response(id).unwrap().rect.center();
+        ctx.memory_mut(|m| m.surrender_focus(id));
+        run(&mut app, &ctx, &[]);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (i, event) in [egui::Event::PointerMoved(at), button(true), button(false)]
+            .into_iter()
+            .enumerate()
+        {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 1000.0),
+                )),
+                time: Some(100.0 + 0.05 * i as f64),
+                events: vec![event],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.frame(ctx));
+        }
+        for _ in 0..200 {
+            if !file.exists() {
+                break;
+            }
+            run(&mut app, &ctx, &[]);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!file.exists());
+        assert!(matches!(app.modal, super::ModalDialog::None));
+    }
+
     /// The label of the widget that has the keyboard focus after the last frame.
     fn focused_label(ctx: &egui::Context) -> Option<String> {
         let id = ctx.memory(|m| m.focused())?;
@@ -5392,6 +5449,25 @@ mod system_theme_tests {
         assert!(app.config.theme.is_dark);
         assert!(ctx.style().visuals.dark_mode);
         assert_eq!(ctx.style().visuals.panel_fill, panel);
+    }
+
+    /// A preset picked from the menu stays when the system's setting changes.
+    #[test]
+    fn a_picked_preset_stays_when_the_system_changes() {
+        let (_tmp, mut app) = app(true);
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, Some(egui::Theme::Light));
+        let preset = ThemeColors::presets()
+            .into_iter()
+            .find(|p| p.is_dark && p.name != ThemeColors::default_dark().name)
+            .expect("a dark preset besides the default");
+        let name = preset.name.clone();
+        app.choose_theme(&ctx, preset);
+        assert!(!app.config.theme_follows_system);
+        for system in [egui::Theme::Light, egui::Theme::Dark, egui::Theme::Light] {
+            frame(&mut app, &ctx, Some(system));
+            assert_eq!(app.config.theme.name, name, "{system:?}");
+        }
     }
 
     /// Choosing "follow the system" again switches back at once.
