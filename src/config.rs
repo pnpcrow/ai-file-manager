@@ -2433,7 +2433,13 @@ impl AppConfig {
         };
         let parked = self.ai.key(LEGACY_CONNECTION_ID);
         if self.ai.connection(&id).is_some() && self.ai.key(&id).is_empty() && !parked.is_empty() {
-            *self.ai.key_mut(&id) = parked;
+            let slot = self.ai.keys.entry(id).or_default();
+            slot.key = parked;
+            // The key store gave an empty entry: the key is not stored until the next
+            // save, so it must not show as stored.
+            if slot.status == KeyStatus::Stored {
+                slot.status = KeyStatus::NoKey;
+            }
         }
     }
 

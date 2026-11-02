@@ -1428,9 +1428,33 @@ fn an_empty_key_store_entry_never_leads_to_deleting_the_parked_key() {
         Some(KEY),
         "key lost"
     );
+    // Not stored yet, so not shown as stored.
+    assert_ne!(*next.ai.key_status(&id), KeyStatus::Stored);
     next.save_with_key_store(&path).unwrap();
+    assert_eq!(*next.ai.key_status(&id), KeyStatus::Stored);
     assert_eq!(store.peek(&id).as_deref(), Some(KEY));
     assert_eq!(store.peek(LEGACY_CONNECTION_ID), None);
+}
+
+#[test]
+fn typing_the_parked_key_itself_keeps_the_offer_and_adopting_it_works() {
+    // Probes S9d/S9d2: the user types the same key as the parked one. The question
+    // stays (the key is the old one, not their own), and "Use it here" ends the
+    // adoption: the key is stored for the connection and the parked entry goes.
+    let dir = tempdir().unwrap();
+    let path = write_v0(&dir, "BuiltInSmartSynthesizer", "", "m", KEY);
+    let store = Arc::new(MemoryKeyStore::new());
+    let mut cfg = load(&path, &store);
+    let id = cfg.ai.add_connection(ConnectionPreset::Custom);
+    cfg.ai.routes.script = FeatureRoute::External(id.clone());
+    *cfg.ai.key_mut(&id) = KEY.into();
+    cfg.ai.drop_offer_for_keyed_connection();
+    assert_eq!(cfg.ai.parked_key_offer.as_deref(), Some(id.as_str()));
+    assert!(cfg.adopt_parked_key(&id));
+    cfg.save_with_key_store(&path).unwrap();
+    assert_eq!(store.peek(&id).as_deref(), Some(KEY));
+    assert_eq!(store.peek(LEGACY_CONNECTION_ID), None);
+    assert!(!cfg.ai.legacy_key_parked);
 }
 
 #[test]
