@@ -2303,9 +2303,9 @@ pub fn compute_needle3_smart_name(
         SmartRenameMode::DatePrefixedClean | SmartRenameMode::DateTaggedClean
     );
     // A name that already starts with a date (after copy markers and bracketed
-    // tags) is left as it is: no second date is put in front and the one there is
-    // not changed.
-    let bare = without_tags(&without_noise(&raw_stem));
+    // tags, or in brackets of its own: "[2025-01-05] meeting") is left as it is: no
+    // second date is put in front and the one there is not changed.
+    let bare = without_tags(&unbracketed_dates(&without_noise(&raw_stem)));
     if dated && starts_with_date(bare.trim().trim_start_matches(['_', '-', '.'])) {
         let reason = if is_ko {
             "이름에 이미 날짜가 있어 건너뜀"
@@ -2440,6 +2440,23 @@ fn without_noise(stem: &str) -> String {
 fn without_tags(stem: &str) -> String {
     match Regex::new(r"\[[^\]]*\]") {
         Ok(re) => re.replace_all(stem, " ").into_owned(),
+        Err(_) => stem.to_string(),
+    }
+}
+
+/// `stem` with a bracket holding only a date ("[2025-01-05]") left as that date,
+/// so it is not taken for a tag.
+fn unbracketed_dates(stem: &str) -> String {
+    match Regex::new(r"\[\s*([^\]\s]{10})\s*\]") {
+        Ok(re) => re
+            .replace_all(stem, |c: &regex::Captures| {
+                if starts_with_date(&c[1]) {
+                    format!(" {} ", &c[1])
+                } else {
+                    c[0].to_string()
+                }
+            })
+            .into_owned(),
         Err(_) => stem.to_string(),
     }
 }
@@ -3014,6 +3031,50 @@ mod tests {
         assert_eq!(
             rename("[a] 2026-99-99 clip.mp4", "2026-10-28 09:00", DATED[0]),
             "2026-10-28_2026_99_99_clip.mp4"
+        );
+    }
+
+    /// A date in brackets of its own at the start is the name's date: skipped like
+    /// one without brackets (히나타, PR #36).
+    #[test]
+    fn a_bracketed_date_at_the_start_is_kept() {
+        let at = "2026-10-28 09:00";
+        for mode in DATED {
+            for name in [
+                "[2025-01-05] meeting.mp4",
+                "[ 2025-01-05 ]meeting.mp4",
+                "[2025.01.05]_meeting.mp4",
+                "[a][2025-01-05] meeting.mp4",
+                "Copy of [2025-01-05] meeting.mp4",
+                "[2025-01-05].mp4",
+                // A ten-letter tag in front of the date is still only a tag.
+                "[1080p_x264] 2025-01-05 meeting.mp4",
+            ] {
+                assert_eq!(rename(name, at, mode), name, "{mode:?}");
+            }
+            // Not a date of its own in the brackets, or not a real one: a tag.
+            assert_eq!(
+                rename("[2025-01-05x] meeting.mp4", at, DATED[0]),
+                "2026-10-28_meeting.mp4"
+            );
+            assert_eq!(
+                rename("[2025-13-05] meeting.mp4", at, DATED[0]),
+                "2026-10-28_meeting.mp4"
+            );
+            assert_eq!(
+                rename("[2025-01.05] meeting.mp4", at, DATED[0]),
+                "2026-10-28_meeting.mp4"
+            );
+            // A bracketed date later on is not where the name starts.
+            assert_eq!(
+                rename("meeting [2025-01-05].mp4", at, DATED[0]),
+                "2026-10-28_meeting.mp4"
+            );
+        }
+        // Other modes clean it as before.
+        assert_eq!(
+            rename("[2025-01-05] meeting.mp4", at, SmartRenameMode::AutoClean),
+            "meeting.mp4"
         );
     }
 
