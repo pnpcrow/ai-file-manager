@@ -25,7 +25,7 @@ thread_local! {
     /// Makes opening a file fail with this OS error code on this thread.
     static OPEN_FAILS: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 }
-use super::models::{chunks, EmbedModel};
+use super::models::{chunks, EmbedModel, MODEL_CHANGING};
 use super::query::{local_date, SearchIntent, SortKey};
 use super::tokenize::Morph;
 use super::vectors::{self, LoadError, VectorFile};
@@ -720,7 +720,10 @@ impl FolderIndex {
             }
             return Ok(());
         };
-        let key = model.index_key();
+        // Unreadable: leave the key already in use. An empty read is not a new model.
+        let Some(key) = model.index_key() else {
+            return Ok(());
+        };
         if self.vectors.as_ref().is_some_and(|(k, _)| *k == key) {
             return Ok(());
         }
@@ -791,6 +794,11 @@ impl FolderIndex {
             .is_some_and(|(_, v)| v.len() >= vectors::MAX_VECTORS)
     }
 
+    /// The key of the vectors in use ([`EmbedModel::index_key`]), when any are.
+    pub fn model_key(&self) -> Option<&str> {
+        self.vectors.as_ref().map(|(k, _)| k.as_str())
+    }
+
     pub fn vector_count(&self) -> usize {
         self.vectors.as_ref().map_or(0, |(_, v)| v.len())
     }
@@ -831,6 +839,8 @@ impl FolderIndex {
                     self.embed_failed.insert(rel.to_string());
                     return Err(format!("{} vectors for {} pieces", v.len(), batch.len()));
                 }
+                // The model is being changed: not a try of this file.
+                Err(e) if e == MODEL_CHANGING => return Err(e),
                 Err(e) => {
                     // Kept for a second try (after the engine's wait) the first time.
                     if !self.embed_retry.insert(rel.to_string()) {
@@ -1226,6 +1236,45 @@ mod tests {
         assert_eq!(names(&ix.search(&no_pdf, None, 10).unwrap()), ["b.txt"]);
     }
 
+    /// A kind named, then left out later: the later phrase wins, so the search
+    /// finds the other files, not nothing (히나타, PR #35).
+    #[test]
+    fn a_kind_named_then_left_out_finds_the_other_files() {
+        // Found by name, so the PDF (not a real one here) counts too.
+        let t = setup(&[
+            ("분기 보고서.pdf", "x"),
+            ("분기 보고서.txt", "x"),
+            ("분기 보고서.md", "x"),
+            ("분기 보고서.csv", "x"),
+            ("회의록.csv", "x"),
+            ("잊지말고.mp3", "x"),
+        ]);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        let found = |q: &str| names(&ix.search(&parse(q, today()), None, 10).unwrap());
+        // A word ending in 말고 is still a word (히나타, PR #36).
+        assert_eq!(found("잊지말고"), ["잊지말고.mp3"]);
+        let mut got = found("pdf 보고서 pdf 말고");
+        got.sort();
+        assert_eq!(
+            got,
+            ["분기 보고서.csv", "분기 보고서.md", "분기 보고서.txt"]
+        );
+        let mut got = found(".md 보고서 메모 말고");
+        got.sort();
+        assert_eq!(got, ["분기 보고서.csv", "분기 보고서.pdf"]);
+        // Written on, or after a particle (히나타, PR #35).
+        for q in ["보고서 pdf말고", "보고서 pdf는 빼고"] {
+            let mut got = found(q);
+            got.sort();
+            assert_eq!(
+                got,
+                ["분기 보고서.csv", "분기 보고서.md", "분기 보고서.txt"],
+                "{q}"
+            );
+        }
+    }
+
     #[test]
     fn filters_alone_list_matching_files_newest_first() {
         let t = setup(&[("a.pdf", "x"), ("b.txt", "y"), ("c.txt", "zz")]);
@@ -1575,6 +1624,30 @@ mod tests {
         assert!(ix.vector_count() > 0);
     }
 
+    /// While the model is being changed (its file replaced, say), a file is not
+    /// tried, so it is not left out for the session (히나타, PR #35).
+    #[test]
+    fn a_model_being_changed_does_not_count_against_a_file() {
+        let t = setup(&[("a.txt", "aaaa")]);
+        let m = model(16);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        ix.set_model(Some(&m)).unwrap();
+        let mut changing =
+            |_: &[String]| -> Result<Vec<Vec<f32>>, String> { Err(MODEL_CHANGING.into()) };
+        for _ in 0..3 {
+            let e = ix.embed_file("a.txt", &m, &mut changing).unwrap_err();
+            assert_eq!(e, MODEL_CHANGING);
+            assert_eq!(ix.pending_embeddings(), ["a.txt"]);
+        }
+        // Its own retry is still there: one cut-off later, it is still tried.
+        let mut cut = |_: &[String]| -> Result<Vec<Vec<f32>>, String> { Err("reset".into()) };
+        assert!(ix.embed_file("a.txt", &m, &mut cut).is_err());
+        assert_eq!(ix.pending_embeddings(), ["a.txt"]);
+        embed_all(&mut ix, &m);
+        assert!(ix.vector_count() > 0);
+    }
+
     #[test]
     fn a_file_the_model_fails_on_is_not_retried_until_it_changes() {
         let t = setup(&[("a.txt", "aaaa")]);
@@ -1617,7 +1690,7 @@ mod tests {
         let vf = t
             .dir
             .join("vectors")
-            .join(vectors::file_name(&m.index_key()));
+            .join(vectors::file_name(&m.index_key().unwrap()));
         let old = fs::read(&vf).unwrap();
         // The file changes; saving its vectors fails (as if the app stopped there).
         fs::write(t.root.join("a.txt"), "bbbb bbbb").unwrap();
@@ -1649,7 +1722,7 @@ mod tests {
         let vf = t
             .dir
             .join("vectors")
-            .join(vectors::file_name(&m.index_key()));
+            .join(vectors::file_name(&m.index_key().unwrap()));
         let mut bytes = fs::read(&vf).unwrap();
         let n = bytes.len();
         bytes[n - 40] ^= 1;

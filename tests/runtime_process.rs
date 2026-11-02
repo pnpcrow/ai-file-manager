@@ -1966,14 +1966,61 @@ fn meaning_search_asks_only_the_server_running_its_own_file() {
     // The server still runs a.gguf: b.gguf's vectors are not asked of it.
     let err = models.embed(&own(&b), &texts, false).unwrap_err();
     assert!(err.contains("still being changed"), "{err}");
-    // Nor of a.gguf replaced under the same name.
-    fs::write(&a, b"model a, again").unwrap();
-    assert!(models.embed(&own(&a), &texts, false).is_err());
     assert_eq!(seen.count(), 1);
+    // Nor of a.gguf replaced under the same name: the server is started again on
+    // the new file, and the next request is answered (히나타, PR #35).
+    fs::write(&a, b"model a, again").unwrap();
+    let err = models.embed(&own(&a), &texts, false).unwrap_err();
+    assert!(err.contains("still being changed"), "{err}");
+    assert_eq!(models.embed(&own(&a), &texts, false).unwrap().len(), 1);
+    assert_eq!(seen.count(), 2);
     // Picking b.gguf starts it.
     sup.set_embed_choice(own(&b).choice());
     assert_eq!(models.embed(&own(&b), &texts, false).unwrap().len(), 1);
-    assert_eq!(seen.count(), 2);
+    assert_eq!(seen.count(), 3);
+    sup.shutdown();
+}
+
+/// A meaning-search model that failed for good (say, started on a file still being
+/// copied) is tried again when picked again (히나타, PR #36).
+#[test]
+fn an_embed_model_picked_again_after_failing_is_tried_again() {
+    let _one = serial();
+    let w = world(&[]);
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["exit", "exit", "exit", "ok"], &seen));
+    let a = w._tmp.path().join("a.gguf");
+    fs::write(&a, b"model a").unwrap();
+    let own = EmbedModel {
+        id: "own".into(),
+        file: Some(a.clone()),
+        ..EmbedModel::default()
+    };
+    sup.set_embed_choice(own.choice());
+    assert!(matches!(
+        sup.endpoint(Role::Embed),
+        Err(RuntimeError::Start(Role::Embed, _))
+    ));
+    // Picked again before it failed for good: its failures still count.
+    sup.set_embed_choice(own.choice());
+    assert!(matches!(
+        sup.endpoint(Role::Embed),
+        Err(RuntimeError::Start(Role::Embed, _))
+    ));
+    let got = sup.endpoint(Role::Embed).err();
+    assert!(
+        matches!(got, Some(RuntimeError::Failed(Role::Embed, _))),
+        "{got:?}"
+    );
+    assert!(matches!(
+        sup.endpoint(Role::Embed),
+        Err(RuntimeError::Failed(Role::Embed, _))
+    ));
+    assert_eq!(seen.count(), 3, "nothing is tried while failed");
+    sup.set_embed_choice(own.choice());
+    assert!(eventually(5, || sup.status().state == RuntimeState::Stopped));
+    assert!(sup.endpoint(Role::Embed).is_ok());
+    assert_eq!(seen.count(), 4);
     sup.shutdown();
 }
 
