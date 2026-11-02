@@ -1252,6 +1252,16 @@ mod tests {
         let mut got = found(".md 보고서 메모 말고");
         got.sort();
         assert_eq!(got, ["분기 보고서.csv", "분기 보고서.pdf"]);
+        // Written on, or after a particle (히나타, PR #35).
+        for q in ["보고서 pdf말고", "보고서 pdf는 빼고"] {
+            let mut got = found(q);
+            got.sort();
+            assert_eq!(
+                got,
+                ["분기 보고서.csv", "분기 보고서.md", "분기 보고서.txt"],
+                "{q}"
+            );
+        }
     }
 
     #[test]

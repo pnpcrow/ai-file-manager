@@ -370,6 +370,9 @@ fn size_value(w: &str) -> Option<u64> {
 const AT_LEAST: &[&str] = &["이상", "넘는", "넘은", "초과", "보다큰", "큰", "넘게"];
 const BELOW: &[&str] = &["이하", "미만", "보다작은", "작은", "안되는", "아래"];
 const EXCLUDE_AFTER: &[&str] = &["빼고", "제외", "제외하고", "말고"];
+/// The ones also read when written onto the word before ("pdf말고"); not "제외",
+/// which ends other words ("면제외").
+const ATTACHED_EXCLUDE: &[&str] = &["제외하고", "빼고", "말고"];
 
 /// Reads `query` with rules. `today` is the local date.
 pub fn parse(query: &str, today: Date) -> SearchIntent {
@@ -399,7 +402,18 @@ pub fn parse(query: &str, today: Date) -> SearchIntent {
         rest.push_str(&current);
     }
 
-    let words: Vec<&str> = rest.split_whitespace().collect();
+    // "pdf말고" is "pdf 말고".
+    let mut words: Vec<&str> = Vec::new();
+    for word in rest.split_whitespace() {
+        match ATTACHED_EXCLUDE
+            .iter()
+            .find_map(|x| Some((word.strip_suffix(x)?, *x)))
+            .filter(|(stem, _)| !stem.is_empty())
+        {
+            Some((stem, x)) => words.extend([stem, x]),
+            None => words.push(word),
+        }
+    }
     let mut semantic: Vec<&str> = Vec::new();
     // The last kind word ("메모") or extension: its place and the extensions it names.
     let mut kind_word: Option<(usize, Vec<String>)> = None;
@@ -408,7 +422,8 @@ pub fn parse(query: &str, today: Date) -> SearchIntent {
         let raw = words[i];
         let w = strip_particle(raw);
         let next = words.get(i + 1).map(|n| strip_particle(n));
-        let lower = w.to_lowercase();
+        // "pdf는", ".md를": the kind, its particle taken off.
+        let lower = kind_without_particle(&w.to_lowercase()).unwrap_or_else(|| w.to_lowercase());
 
         // "-word" excludes.
         if let Some(x) = raw
@@ -654,10 +669,7 @@ pub fn parse(query: &str, today: Date) -> SearchIntent {
             continue;
         }
         // Kinds and extensions.
-        let ext = lower.strip_prefix("*.").or_else(|| lower.strip_prefix('.'));
-        if let Some(e) = ext.filter(|e| {
-            !e.is_empty() && e.len() <= 8 && e.bytes().all(|b| b.is_ascii_alphanumeric())
-        }) {
+        if let Some(e) = ext_word(&lower) {
             let exts = vec![e.to_string()];
             look_for(&mut intent, &exts);
             kind_word = Some((i, exts));
@@ -706,6 +718,22 @@ fn kind_of(word: &str) -> Option<&'static (&'static [&'static str], &'static [&'
             .filter(|stem| stem.chars().count() >= 2)
             .and_then(find)
     })
+}
+
+/// `word` without a particle when what is left is a kind or an extension: "pdf는",
+/// ".md를". [`strip_particle`] keeps the particle on a word ending in a Latin letter.
+fn kind_without_particle(word: &str) -> Option<String> {
+    PARTICLES.iter().find_map(|p| {
+        let stem = word.strip_suffix(p)?;
+        (ext_word(stem).is_some() || kind_of(stem).is_some()).then(|| stem.to_string())
+    })
+}
+
+/// The extension in ".pdf" or "*.pdf", without the dot.
+fn ext_word(word: &str) -> Option<&str> {
+    let ext = word.strip_prefix("*.").or_else(|| word.strip_prefix('.'))?;
+    (!ext.is_empty() && ext.len() <= 8 && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then_some(ext)
 }
 
 /// Looks for `exts` too, and no longer leaves them out: a later word wins.
@@ -1080,6 +1108,43 @@ mod tests {
         let i = p("보고서 메모 말고 메모");
         assert_eq!(i.extensions, ["txt", "md"]);
         assert!(i.exclude_extensions.is_empty());
+    }
+
+    /// "pdf말고" and "pdf는 빼고" leave PDFs out too (히나타, PR #35).
+    #[test]
+    fn malgo_written_on_and_after_a_particle_leaves_the_kind_out() {
+        for q in [
+            "보고서 pdf말고",
+            "보고서 pdf 말고",
+            "보고서 pdf는 빼고",
+            "보고서 pdf는빼고",
+            "보고서 pdf를 제외하고",
+            "보고서 PDF말고",
+            "보고서 .pdf는 말고",
+        ] {
+            let i = p(q);
+            assert_eq!(i.exclude_extensions, ["pdf"], "{q}");
+            assert_eq!(i.keywords, ["보고서"], "{q}");
+            assert!(i.exclude.is_empty() && i.extensions.is_empty(), "{q}");
+        }
+        let i = p("엑셀말고 보고서");
+        assert_eq!(i.exclude_extensions, ["xlsx", "xls", "csv"]);
+        // A word, not a kind: left out as a word, as with a space.
+        let i = p("회의록말고 보고서");
+        assert_eq!(
+            (i.exclude, i.keywords),
+            (vec!["회의록".to_string()], vec!["보고서".to_string()])
+        );
+        // "제외" on its own only: "면제외" stays a word.
+        assert_eq!(p("면제외").keywords, ["면제외"]);
+        // Alone, still nothing to leave out; a kind with a particle is still a kind.
+        assert!(p("말고").exclude_extensions.is_empty());
+        assert_eq!(p("pdf는").extensions, ["pdf"]);
+        // A word that only ends like a particle stays itself.
+        assert_eq!(p("report는").keywords, ["report는"]);
+        // Nothing after the dot is no extension.
+        let i = p("보고서 .는 말고");
+        assert!(i.extensions.is_empty() && i.exclude_extensions.is_empty());
     }
 
     #[test]
