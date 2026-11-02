@@ -3285,7 +3285,9 @@ mod tests {
         NO_RANDOM.with(|n| n.set(true));
         let out = execute(&c, &f.runs, &AtomicBool::new(false), false);
         NO_RANDOM.with(|n| n.set(false));
-        let e = out.err().expect("no random numbers");
+        let Err(e) = out else {
+            panic!("ran without random numbers");
+        };
         assert!(e.to_string().contains("random"), "{e}");
         let runs = fs::read_dir(&f.runs).map(|d| d.count()).unwrap_or(0);
         assert_eq!(runs, 0);
