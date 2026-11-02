@@ -2462,6 +2462,8 @@ fn is_iso_date(s: &str) -> bool {
 /// `name` without a leading `date` (`YYYY-MM-DD`, written with `-`, `_` or `.`
 /// between its parts) and the separators after it, when something is left.
 fn strip_date<'a>(name: &'a str, date: &str) -> Option<&'a str> {
+    // A bracketed tag taken out before the date leaves a space in front of it.
+    let name = name.trim_start_matches(['_', '-', '.', ' ']);
     let head = name.get(..10)?;
     let same = head
         .chars()
@@ -2956,6 +2958,23 @@ mod tests {
                 assert!(why.contains("날짜"), "{why}");
             }
         }
+    }
+
+    #[test]
+    fn a_tag_in_front_of_the_date_does_not_double_it() {
+        for mode in DATED {
+            for name in ["[1080p] 2026-10-28 clip.mp4", "[1080p]_2026-10-28_clip.mp4"] {
+                let renamed = rename(name, "2026-10-28 09:00", mode);
+                assert_eq!(renamed.matches("2026").count(), 1, "{renamed}");
+                assert!(renamed.starts_with("2026-10-28_"), "{renamed}");
+                assert!(renamed.ends_with("clip.mp4"), "{renamed}");
+                assert_eq!(rename(&renamed, "2026-10-28 09:00", mode), renamed);
+            }
+        }
+        assert_eq!(
+            rename("[1080p] 2026-10-28 clip.mp4", "2026-10-28 09:00", DATED[0]),
+            "2026-10-28_clip.mp4"
+        );
     }
 
     #[test]
