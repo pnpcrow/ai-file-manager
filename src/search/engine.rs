@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -196,6 +196,8 @@ pub struct Engine {
     shared: Arc<Mutex<Shared>>,
     /// The id of the latest search asked for; an older one is not read by the model.
     latest: Arc<AtomicU64>,
+    /// Set when the engine is dropped: a child process reading a file is killed.
+    stop_reading: Arc<AtomicBool>,
 }
 
 impl Engine {
@@ -209,6 +211,7 @@ impl Engine {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let root = settings.root.clone();
         let latest = Arc::new(AtomicU64::new(0));
+        let stop_reading = Arc::new(AtomicBool::new(false));
         let w = Worker {
             settings,
             models,
@@ -216,6 +219,7 @@ impl Engine {
             shared: shared.clone(),
             tx: tx.clone(),
             latest: latest.clone(),
+            stop_reading: stop_reading.clone(),
             question_vector: None,
         };
         std::thread::Builder::new()
@@ -227,6 +231,7 @@ impl Engine {
             tx,
             shared,
             latest,
+            stop_reading,
         }
     }
 
@@ -285,6 +290,7 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        self.stop_reading.store(true, Ordering::SeqCst);
         let _ = self.tx.send(Cmd::Stop);
     }
 }
@@ -296,6 +302,7 @@ struct Worker {
     shared: Arc<Mutex<Shared>>,
     tx: Sender<Cmd>,
     latest: Arc<AtomicU64>,
+    stop_reading: Arc<AtomicBool>,
     /// The last question text embedded and its vector: the model and edits change
     /// only filters, so a question is embedded once.
     question_vector: Option<(String, Vec<f32>)>,
@@ -518,10 +525,11 @@ impl Worker {
         if let Some(rel) = todo.read.pop_first() {
             if let Ok(Update::InChild(pending, child)) = ix.start_update(&rel) {
                 let tx = self.tx.clone();
+                let stop = self.stop_reading.clone();
                 let started = std::thread::Builder::new()
                     .name("aifm-reader".into())
                     .spawn(move || {
-                        let _ = tx.send(Cmd::Read(child.run()));
+                        let _ = tx.send(Cmd::Read(child.run_until(&stop)));
                     });
                 if started.is_ok() {
                     todo.in_child = Some(pending);
@@ -875,6 +883,7 @@ mod tests {
             shared: Arc::new(Mutex::new(Shared::default())),
             tx,
             latest: Arc::new(AtomicU64::new(0)),
+            stop_reading: Arc::new(AtomicBool::new(false)),
             question_vector: None,
         };
         let mut ix = w.open().unwrap();
@@ -908,6 +917,7 @@ mod tests {
             shared: Arc::new(Mutex::new(Shared::default())),
             tx,
             latest: Arc::new(AtomicU64::new(0)),
+            stop_reading: Arc::new(AtomicBool::new(false)),
             question_vector: None,
         };
         (w, rx)
@@ -923,6 +933,36 @@ mod tests {
             let cmd = rx.recv_timeout(Duration::from_secs(30)).expect("an answer");
             w.handle(cmd, ix, todo);
         }
+    }
+
+    /// Closing the search (dropping the engine) kills a child still reading, and the
+    /// file is not recorded as unreadable (#32 Q1).
+    #[test]
+    fn closing_the_search_kills_the_reading_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("folder");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("slow.pdf"), "%TEST-HANG").unwrap();
+        let (mut w, rx) = worker(&root, tmp.path().join("search"));
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        w.rescan(&mut ix, &mut todo);
+        assert!(w.step(&mut ix, &mut todo));
+        assert!(todo.in_child.is_some());
+        std::thread::sleep(Duration::from_millis(200));
+        let started = Instant::now();
+        w.stop_reading.store(true, Ordering::SeqCst);
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Cmd::Read(r)) => assert!(matches!(r, Err(ExtractError::NoReader(_))), "{r:?}"),
+            _ => panic!("no answer from the reader"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(3));
+        // The engine sets it when dropped.
+        let e = Engine::start(w.settings.clone(), Fake::new(""), Arc::new(|| {}));
+        let stop = e.stop_reading.clone();
+        assert!(!stop.load(Ordering::SeqCst));
+        drop(e);
+        assert!(stop.load(Ordering::SeqCst));
     }
 
     /// A PDF that hangs its reader costs only its timeout: questions are answered

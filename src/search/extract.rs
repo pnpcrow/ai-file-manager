@@ -121,8 +121,13 @@ pub struct ChildRead {
 impl ChildRead {
     /// Reads the text in a child process: waits up to [`PDF_TIMEOUT`].
     pub fn run(self) -> Result<String, ExtractError> {
+        self.run_until(&std::sync::atomic::AtomicBool::new(false))
+    }
+
+    /// Like [`run`](Self::run), but setting `stop` kills the child at once.
+    pub fn run_until(self, stop: &std::sync::atomic::AtomicBool) -> Result<String, ExtractError> {
         let timeout = timeout_for(&self.bytes);
-        super::worker::read_in_child(self.kind, self.bytes, timeout)
+        super::worker::read_in_child(self.kind, self.bytes, timeout, stop)
     }
 }
 
