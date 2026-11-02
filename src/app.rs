@@ -3765,8 +3765,9 @@ enum DialogChoice {
 /// `enabled`, and Cancel at the right end. `danger_in` names the modal of a dialog
 /// that deletes: its main action is red, and Cancel holds the focus when it opens.
 ///
-/// Cancel is made first, so it is also the first Tab stop. A danger button answers
-/// only a pointer click: Tab, Enter or Space can never confirm a delete.
+/// Cancel is made first, so it is also the first Tab stop: Enter or Space right away
+/// cancels. A danger button answers a click, Enter or Space once Tab has moved to
+/// it, and a screen reader's press, which reads its label as the button's name.
 fn dialog_buttons(
     ui: &mut egui::Ui,
     confirm: &str,
@@ -3796,7 +3797,7 @@ fn dialog_buttons(
                     .rounding(7.0)
                     .min_size(egui::vec2(0.0, 26.0)),
             );
-            crate::ui_kit::pointer_clicked(&main)
+            main.clicked()
         } else {
             crate::ui_kit::primary_button(ui, enabled, confirm).clicked()
         };
@@ -4805,19 +4806,13 @@ mod modal_focus_tests {
         assert!(file.exists());
     }
 
-    /// No key sequence confirms a delete: Cancel has the focus when the dialog opens
-    /// and is the first Tab stop, and the red button answers only a pointer click. Tried as separate frames and in one frame.
+    /// A delete can be confirmed from the keyboard (#28): Tab from Cancel reaches the
+    /// red button, which tells a screen reader its label, and Enter or Space on it
+    /// deletes.
     #[test]
-    fn tab_then_enter_or_space_does_not_delete() {
+    fn tab_then_enter_or_space_deletes() {
         use egui::Key::{Enter, Space, Tab};
-        let sequences: [&[&[egui::Key]]; 5] = [
-            &[&[Tab], &[Enter]],
-            &[&[Tab], &[Space]],
-            &[&[Tab, Enter]],
-            &[&[Tab, Space]],
-            &[&[Tab], &[Tab], &[Enter], &[Tab], &[Tab], &[Space]],
-        ];
-        for frames in sequences {
+        for press in [Enter, Space] {
             let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
             app.ai_settings.open = false;
             let file = tmp.path().join("files").join("a.txt");
@@ -4826,15 +4821,26 @@ mod modal_focus_tests {
             };
             let ctx = egui::Context::default();
             run(&mut app, &ctx, &[]);
-            for keys in frames {
-                run(&mut app, &ctx, keys);
+            run(&mut app, &ctx, &[]);
+            run(&mut app, &ctx, &[Tab]);
+            let delete = crate::i18n::I18n::new(app.config.language)
+                .dlg_delete_button()
+                .to_string();
+            assert_eq!(focused_label(&ctx), Some(delete), "{press:?}");
+            run(&mut app, &ctx, &[press]);
+            for _ in 0..200 {
+                if !file.exists() {
+                    break;
+                }
+                run(&mut app, &ctx, &[]);
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            assert!(file.exists(), "{frames:?}");
+            assert!(!file.exists(), "{press:?}");
+            assert!(matches!(app.modal, super::ModalDialog::None));
         }
     }
 
-    /// A pointer click on the red button deletes: the button that keys cannot use is
-    /// not dead.
+    /// A pointer click on the red button deletes.
     #[test]
     fn a_pointer_click_on_the_red_button_deletes() {
         let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
@@ -4891,7 +4897,7 @@ mod modal_focus_tests {
     }
 
     /// The delete dialog opens with Cancel focused, so Enter or Space right away
-    /// cancels; after Tab moves to the red button, Enter still does not delete.
+    /// cancels.
     #[test]
     fn the_delete_dialog_opens_with_cancel_focused() {
         use egui::Key::{Enter, Space, Tab};
