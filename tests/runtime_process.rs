@@ -8,7 +8,7 @@ use ai_file_manager::ai_connection::{AiEndpoint, ChatRequest};
 use ai_file_manager::ai_runtime::{change_files, change_files_within, FileChange, FileChangeDone};
 use ai_file_manager::llm::child::{self, PidRecord};
 use ai_file_manager::llm::launch::{
-    plan_launch, plan_launch_with, EmbedChoice, EmbedSource, NotReady, Role,
+    plan_launch, plan_launch_for, plan_launch_with, EmbedChoice, EmbedSource, NotReady, Role,
 };
 use ai_file_manager::llm::lock::{self, InstallLock, RuntimeLock};
 use ai_file_manager::llm::manifest::Feature;
@@ -104,15 +104,14 @@ fn world(features: &[Feature]) -> World {
                 ("mmproj-LFM3-VL-2B-F16.gguf", b"vl-proj"),
             ],
             Feature::Script => vec![("LFM3-1.7B-QAD-Q4_0.gguf", b"lfm3")],
+            Feature::EmbedGemma2 => vec![("embeddinggemma-2-Q8_0.gguf", b"egemma")],
             Feature::EmbedQwen3 => vec![("Qwen3-Embedding-0.6B-Q8_0.gguf", b"qwen")],
             Feature::EmbedLfm => vec![
                 ("LFM2.5-Embedding-350M-Q8_0.gguf", b"lfm-embed"),
                 ("LICENSE", b"lic"),
             ],
-            Feature::QueryExtract => vec![
-                ("LFM2-350M-Extract-Q8_0.gguf", b"extract"),
-                ("LICENSE", b"lic"),
-            ],
+            Feature::QueryQwen3 => vec![("Qwen3-4B-Instruct-2507-Q4_K_M.gguf", b"query")],
+            Feature::QueryGemma4 => vec![("gemma-4-E4B-it-Q4_K_M.gguf", b"gemma")],
         };
         let s = set(&layout, &files);
         state.set_current(*f, s);
@@ -279,11 +278,7 @@ fn the_command_line_names_the_role_files_and_never_the_key() {
 
 #[test]
 fn the_meaning_search_model_is_the_one_picked_with_its_settings() {
-    let w = world(&[
-        Feature::EmbedQwen3,
-        Feature::EmbedLfm,
-        Feature::QueryExtract,
-    ]);
+    let w = world(&[Feature::EmbedQwen3, Feature::EmbedLfm, Feature::QueryQwen3]);
     let state = InstalledState::load(&w.layout).unwrap();
     // Without a choice, the first installed pinned model with the default settings.
     let l = plan_launch(&w.layout, &state, Role::Embed).unwrap();
@@ -306,7 +301,7 @@ fn the_meaning_search_model_is_the_one_picked_with_its_settings() {
         .contains("--embeddings -c 1024 -b 1024 -ub 1024 --host"));
     // The choice only matters for Embed.
     let l = plan_launch_with(&w.layout, &state, Role::Extract, Some(&lfm)).unwrap();
-    assert_eq!(l.feature, Some(Feature::QueryExtract));
+    assert_eq!(l.feature, Some(Feature::QueryQwen3));
     assert!(l.args(1, 5).join(" ").contains("-c 4096 --jinja"));
     // A model file of the user's, with pooling; the context is kept in range and an
     // unknown pooling left out.
@@ -373,6 +368,99 @@ fn the_meaning_search_model_is_the_one_picked_with_its_settings() {
         plan_launch_with(&only_lfm.layout, &no_rt, Role::Embed, Some(&choice)),
         Err(NotReady::NotInstalled)
     );
+}
+
+#[test]
+fn embeddinggemma_is_the_first_meaning_search_model() {
+    let w = world(&[Feature::EmbedLfm, Feature::EmbedQwen3, Feature::EmbedGemma2]);
+    let state = InstalledState::load(&w.layout).unwrap();
+    let l = plan_launch(&w.layout, &state, Role::Embed).unwrap();
+    assert_eq!(l.feature, Some(Feature::EmbedGemma2));
+    assert_eq!(l.model, w.layout.blob(&sha(b"egemma")));
+    // Its built-in entry starts it with mean pooling.
+    let gemma = ai_file_manager::search::models::builtin_models().remove(0);
+    let l = plan_launch_with(&w.layout, &state, Role::Embed, gemma.choice().as_ref()).unwrap();
+    assert_eq!(l.feature, Some(Feature::EmbedGemma2));
+    assert!(l
+        .args(1, 5)
+        .join(" ")
+        .contains("--embeddings -c 2048 -b 2048 -ub 2048 --pooling mean --host"));
+}
+
+#[test]
+fn the_question_reader_is_the_one_picked() {
+    let w = world(&[Feature::QueryQwen3, Feature::EmbedQwen3]);
+    let state = InstalledState::load(&w.layout).unwrap();
+    let plan = |reader| plan_launch_for(&w.layout, &state, Role::Extract, None, reader);
+    // Without a pick, the first installed reader.
+    assert_eq!(plan(None).unwrap().feature, Some(Feature::QueryQwen3));
+    assert_eq!(
+        plan(Some(Feature::QueryQwen3)).unwrap().model,
+        w.layout.blob(&sha(b"query"))
+    );
+    // A picked reader that is not installed is not replaced by another.
+    assert_eq!(
+        plan(Some(Feature::QueryGemma4)).err(),
+        Some(NotReady::NotInstalled)
+    );
+    assert!(matches!(
+        plan(Some(Feature::EmbedQwen3)),
+        Err(NotReady::Broken(_))
+    ));
+    // The pick only matters for Extract.
+    let l = plan_launch_for(
+        &w.layout,
+        &state,
+        Role::Embed,
+        None,
+        Some(Feature::QueryGemma4),
+    )
+    .unwrap();
+    assert_eq!(l.feature, Some(Feature::EmbedQwen3));
+    let w = world(&[Feature::QueryQwen3, Feature::QueryGemma4]);
+    let state = InstalledState::load(&w.layout).unwrap();
+    let l = plan_launch_for(
+        &w.layout,
+        &state,
+        Role::Extract,
+        None,
+        Some(Feature::QueryGemma4),
+    )
+    .unwrap();
+    assert_eq!(l.feature, Some(Feature::QueryGemma4));
+    assert_eq!(l.model, w.layout.blob(&sha(b"gemma")));
+    assert!(l.args(1, 5).join(" ").contains("-c 4096 --jinja"));
+}
+
+#[test]
+fn picking_another_reader_starts_it_on_the_next_question() {
+    let _one = serial();
+    let w = world(&[Feature::QueryQwen3, Feature::QueryGemma4]);
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["ok"], &seen));
+    let model_of = |i: usize| {
+        let args = seen.args.lock().unwrap()[i].clone();
+        let at = args.iter().position(|a| a == "-m").unwrap();
+        PathBuf::from(&args[at + 1])
+    };
+    let first = {
+        let ep = sup.endpoint(Role::Extract).unwrap();
+        ask(&ep).unwrap();
+        pid_of(&sup)
+    };
+    assert_eq!(model_of(0), w.layout.blob(&sha(b"query")));
+    sup.set_reader_choice(Some(Feature::QueryGemma4));
+    let ep = sup.endpoint(Role::Extract).unwrap();
+    ask(&ep).unwrap();
+    assert_ne!(pid_of(&sup), first, "the old reader was ended");
+    assert_eq!(seen.count(), 2);
+    assert_eq!(model_of(1), w.layout.blob(&sha(b"gemma")));
+    drop(ep);
+    // The same pick again changes nothing.
+    sup.set_reader_choice(Some(Feature::QueryGemma4));
+    drop(sup.endpoint(Role::Extract).unwrap());
+    assert_eq!(seen.count(), 2);
+    sup.shutdown();
 }
 
 #[test]
@@ -535,6 +623,32 @@ fn another_role_replaces_the_running_server() {
     assert!(ask(&ep).unwrap().starts_with("OK from vision"));
     assert!(ep.caps().vision);
     assert_eq!(seen.count(), 2);
+}
+
+#[test]
+fn a_request_right_after_a_reload_gets_the_new_server() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["ok"], &seen));
+    let first = {
+        let ep = sup.endpoint(Role::Script).unwrap();
+        ask(&ep).unwrap();
+        pid_of(&sup)
+    };
+    for round in 0..3 {
+        sup.reload_on_next_use();
+        let ep = sup.endpoint(Role::Script).unwrap();
+        let answer = ask(&ep).expect("not the server being stopped");
+        assert_ne!(pid_of(&sup), first);
+        assert!(
+            answer.ends_with(&format!("pid {}", pid_of(&sup))),
+            "{answer}"
+        );
+        assert_eq!(seen.count(), round + 2);
+    }
+    assert!(gone(first));
+    sup.shutdown();
 }
 
 #[test]

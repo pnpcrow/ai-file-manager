@@ -737,10 +737,12 @@ fn consent_intro(feature: Feature, is_ko: bool) -> &'static str {
         (Feature::Vision, false) => "Downloads a local model that understands images. It runs only on this computer.",
         (Feature::Script, true) => "작업 스크립트를 쓰는 로컬 모델을 받습니다. 받은 모델은 이 컴퓨터 안에서만 실행됩니다.",
         (Feature::Script, false) => "Downloads a local model that writes task scripts. It runs only on this computer.",
-        (Feature::EmbedQwen3, true) | (Feature::EmbedLfm, true) => "폴더 안 문서를 뜻으로 찾게 해 주는 로컬 임베딩 모델을 받습니다. 받은 모델은 이 컴퓨터 안에서만 실행되고, 문서 내용은 밖으로 나가지 않습니다.",
-        (Feature::EmbedQwen3, false) | (Feature::EmbedLfm, false) => "Downloads a local embedding model that finds documents in the folder by meaning. It runs only on this computer; document text never leaves it.",
-        (Feature::QueryExtract, true) => "검색 질문에서 날짜·종류 같은 조건을 읽어 내는 작은 로컬 모델을 받습니다. 없어도 규칙으로 검색합니다.",
-        (Feature::QueryExtract, false) => "Downloads a small local model that reads conditions such as dates and kinds from search questions. Without it, rules read them.",
+        (Feature::EmbedGemma2 | Feature::EmbedQwen3 | Feature::EmbedLfm, true) => "폴더 안 문서를 뜻으로 찾게 해 주는 로컬 임베딩 모델을 받습니다. 받은 모델은 이 컴퓨터 안에서만 실행되고, 문서 내용은 밖으로 나가지 않습니다.",
+        (Feature::EmbedGemma2 | Feature::EmbedQwen3 | Feature::EmbedLfm, false) => "Downloads a local embedding model that finds documents in the folder by meaning. It runs only on this computer; document text never leaves it.",
+        (Feature::QueryQwen3, true) => "규칙이 풀지 못한 검색 질문 속 날짜·종류·정렬·제외 조건을 읽어 내는 로컬 모델(Qwen3-4B-Instruct-2507, Apache-2.0)을 받습니다. 이 컴퓨터 안에서만 실행됩니다. 없어도 규칙으로 검색합니다.",
+        (Feature::QueryQwen3, false) => "Downloads a local model (Qwen3-4B-Instruct-2507, Apache-2.0) that reads dates, kinds, order and exclusions the rules could not read from search questions. It runs only on this computer. Without it, rules read them.",
+        (Feature::QueryGemma4, true) => "규칙이 풀지 못한 검색 질문 속 날짜·종류·정렬·제외 조건을 읽어 내는 로컬 모델(Gemma 4 E4B, Apache-2.0)을 받습니다. Qwen3-4B보다 크고 두 배쯤 느립니다. 이 컴퓨터 안에서만 실행됩니다. 없어도 규칙으로 검색합니다.",
+        (Feature::QueryGemma4, false) => "Downloads a local model (Gemma 4 E4B, Apache-2.0) that reads dates, kinds, order and exclusions the rules could not read from search questions. It is larger than Qwen3-4B and about twice as slow. It runs only on this computer. Without it, rules read them.",
     }
 }
 

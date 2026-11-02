@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,7 +14,10 @@ use super::index::{FolderIndex, Hit, PendingRead, Update};
 use super::models::EmbedModel;
 use super::query::{parse, today};
 use super::tokenize::Morph;
-use super::{intent, query::SearchIntent};
+use super::{
+    intent::{self, Filled},
+    query::SearchIntent,
+};
 use crate::ai_connection::ChatRequest;
 
 /// Files read between two commits while catching up.
@@ -25,6 +29,10 @@ const EMBED_BACKOFF: Duration = Duration::from_secs(60);
 pub const MAX_HITS: usize = 200;
 /// File events are gathered for this long before they are handled.
 const DEBOUNCE: Duration = Duration::from_secs(2);
+/// How long the question reader may take to load, then to answer. The rules' results
+/// are already shown meanwhile; a newer question waits for it.
+const READER_LOAD: Duration = Duration::from_secs(10);
+const READER_ANSWER: Duration = Duration::from_secs(15);
 
 /// The models search may use; local only.
 pub trait Models: Send + Sync {
@@ -58,9 +66,9 @@ impl Models for LocalModels {
         use crate::llm::launch::Role;
         let sup = crate::llm::supervisor::for_layout(&self.layout);
         let ep = sup
-            .endpoint_within(Role::Extract, Duration::from_secs(3))
+            .endpoint_within(Role::Extract, READER_LOAD)
             .map_err(|e| e.message(true))?;
-        ep.with_timeout(Duration::from_secs(8))
+        ep.with_timeout(READER_ANSWER)
             .chat(req)
             .map_err(|e| e.to_string())
     }
@@ -118,8 +126,10 @@ pub struct Answer {
     pub intent: SearchIntent,
     pub hits: Vec<Hit>,
     pub meaning: Meaning,
-    /// The question-reading model added to the rules' reading.
-    pub model_read: bool,
+    /// The filters of `intent` the question reader filled.
+    pub by_model: Filled,
+    /// The question reader is being asked; an answer with the same id follows.
+    pub reading: bool,
     pub took: Duration,
 }
 
@@ -138,6 +148,13 @@ enum Cmd {
     Search {
         id: u64,
         question: String,
+    },
+    /// A reading changed by hand: searched as it is, without the rules or the model.
+    SearchFor {
+        id: u64,
+        question: String,
+        intent: SearchIntent,
+        by_model: Filled,
     },
     SetModel(Option<EmbedModel>),
     ReadQuestions(bool),
@@ -158,6 +175,8 @@ pub struct Engine {
     root: PathBuf,
     tx: Sender<Cmd>,
     shared: Arc<Mutex<Shared>>,
+    /// The id of the latest search asked for; an older one is not read by the model.
+    latest: Arc<AtomicU64>,
 }
 
 impl Engine {
@@ -170,28 +189,51 @@ impl Engine {
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Mutex::new(Shared::default()));
         let root = settings.root.clone();
+        let latest = Arc::new(AtomicU64::new(0));
         let w = Worker {
             settings,
             models,
             wake,
             shared: shared.clone(),
             tx: tx.clone(),
+            latest: latest.clone(),
+            question_vector: None,
         };
         std::thread::Builder::new()
             .name("aifm-search".into())
             .spawn(move || w.run(rx))
             .ok();
-        Engine { root, tx, shared }
+        Engine {
+            root,
+            tx,
+            shared,
+            latest,
+        }
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
+    /// Reads `question` with the rules and answers at once; when the question reader
+    /// is on and the rules left a cue, a second answer with the same id adds what the
+    /// model read.
     pub fn search(&self, id: u64, question: &str) {
+        self.latest.store(id, Ordering::SeqCst);
         let _ = self.tx.send(Cmd::Search {
             id,
             question: question.to_string(),
+        });
+    }
+
+    /// Searches with a reading the user changed (a filter removed or edited).
+    pub fn search_for(&self, id: u64, question: &str, intent: SearchIntent, by_model: Filled) {
+        self.latest.store(id, Ordering::SeqCst);
+        let _ = self.tx.send(Cmd::SearchFor {
+            id,
+            question: question.to_string(),
+            intent,
+            by_model,
         });
     }
 
@@ -234,6 +276,10 @@ struct Worker {
     wake: Arc<dyn Fn() + Send + Sync>,
     shared: Arc<Mutex<Shared>>,
     tx: Sender<Cmd>,
+    latest: Arc<AtomicU64>,
+    /// The last question text embedded and its vector: the model and edits change
+    /// only filters, so a question is embedded once.
+    question_vector: Option<(String, Vec<f32>)>,
 }
 
 /// What the worker has left to do.
@@ -497,13 +543,22 @@ impl Worker {
         match cmd {
             Cmd::Search { id, question } => {
                 self.commit(ix, todo);
-                let answer = self.answer(ix, id, &question);
-                self.shared.lock().unwrap_or_else(|p| p.into_inner()).answer = Some(answer);
-                (self.wake)();
+                self.search(ix, id, &question);
+            }
+            Cmd::SearchFor {
+                id,
+                question,
+                intent,
+                by_model,
+            } => {
+                self.commit(ix, todo);
+                let answer = self.answer(ix, id, &question, intent, by_model, false);
+                self.send(answer);
             }
             Cmd::SetModel(m) => {
                 self.commit(ix, todo);
                 self.settings.model = m;
+                self.question_vector = None;
                 let _ = ix.set_model(self.settings.model.as_ref());
                 todo.embed = ix.pending_embeddings();
                 todo.embed.reverse();
@@ -552,44 +607,84 @@ impl Worker {
         }
     }
 
-    fn answer(&self, ix: &FolderIndex, id: u64, question: &str) -> Answer {
-        let started = Instant::now();
+    fn send(&self, answer: Answer) {
+        self.shared.lock().unwrap_or_else(|p| p.into_inner()).answer = Some(answer);
+        (self.wake)();
+    }
+
+    fn is_latest(&self, id: u64) -> bool {
+        self.latest.load(Ordering::SeqCst) == id
+    }
+
+    /// The rules' answer first; then, when the model may add something and no newer
+    /// question came, the model's.
+    fn search(&mut self, ix: &FolderIndex, id: u64, question: &str) {
         let today = today();
-        let mut intent = parse(question, today);
-        let mut model_read = false;
-        if self.settings.read_questions && intent::worth_asking(&intent, question) {
-            if let Ok(text) = self.models.read_question(&intent::request(question)) {
-                if let Ok(merged) = intent::merge(&intent, &text, question, today) {
-                    model_read = merged != intent;
-                    intent = merged;
-                }
-            }
+        let rules = parse(question, today);
+        let ask = self.settings.read_questions && intent::worth_asking(&rules, question);
+        let first = self.answer(ix, id, question, rules.clone(), Filled::default(), ask);
+        self.send(first.clone());
+        if !ask || !self.is_latest(id) {
+            return;
         }
+        let read = self
+            .models
+            .read_question(&intent::request(question, today))
+            .and_then(|text| intent::merge(&rules, &text, question, today));
+        if !self.is_latest(id) {
+            return;
+        }
+        let answer = match read {
+            Ok(r) if r.by_model.any() => self.answer(ix, id, question, r.intent, r.by_model, false),
+            // Nothing added, or the answer was thrown away: the rules' results stand.
+            _ => Answer {
+                reading: false,
+                ..first
+            },
+        };
+        self.send(answer);
+    }
+
+    fn answer(
+        &mut self,
+        ix: &FolderIndex,
+        id: u64,
+        question: &str,
+        intent: SearchIntent,
+        by_model: Filled,
+        reading: bool,
+    ) -> Answer {
+        let started = Instant::now();
         let semantic = if intent.semantic_text.trim().is_empty() {
             None
         } else {
-            self.settings.model.as_ref()
+            self.settings.model.clone()
         };
         let (vector, meaning) = match semantic {
             None => (None, Meaning::Off),
-            Some(m) => match self
-                .models
-                .embed(&[m.query_text(&intent.semantic_text)], true)
-            {
-                Ok(mut v) if v.len() == 1 && v[0].len() == m.dim as usize => {
-                    (Some(v.remove(0)), Meaning::Used)
+            Some(m) => {
+                let text = m.query_text(&intent.semantic_text);
+                match &self.question_vector {
+                    Some((t, v)) if *t == text => (Some(v.clone()), Meaning::Used),
+                    _ => match self.models.embed(std::slice::from_ref(&text), true) {
+                        Ok(mut v) if v.len() == 1 && v[0].len() == m.dim as usize => {
+                            let v = v.remove(0);
+                            self.question_vector = Some((text, v.clone()));
+                            (Some(v), Meaning::Used)
+                        }
+                        Ok(v) if v.len() == 1 => (
+                            None,
+                            Meaning::Failed(format!(
+                                "the model gave vectors of {} numbers, not {}",
+                                v[0].len(),
+                                m.dim
+                            )),
+                        ),
+                        Ok(_) => (None, Meaning::Failed("no vector".into())),
+                        Err(e) => (None, Meaning::Failed(e)),
+                    },
                 }
-                Ok(v) if v.len() == 1 => (
-                    None,
-                    Meaning::Failed(format!(
-                        "the model gave vectors of {} numbers, not {}",
-                        v[0].len(),
-                        m.dim
-                    )),
-                ),
-                Ok(_) => (None, Meaning::Failed("no vector".into())),
-                Err(e) => (None, Meaning::Failed(e)),
-            },
+            }
         };
         let hits = ix
             .search(&intent, vector.as_deref(), MAX_HITS)
@@ -600,7 +695,8 @@ impl Worker {
             intent,
             hits,
             meaning,
-            model_read,
+            by_model,
+            reading,
             took: started.elapsed(),
         }
     }
@@ -609,7 +705,9 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    use crate::search::query::SortKey;
 
     /// Puts texts about cats, money and meetings on their own axes; the rest on a fourth.
     struct Fake {
@@ -617,6 +715,12 @@ mod tests {
         embeds: AtomicUsize,
         reads: AtomicUsize,
         reading: String,
+        /// How long reading a question takes.
+        read_ms: AtomicU64,
+        /// How long embedding takes.
+        embed_ms: AtomicU64,
+        /// Every text embedded, and whether it was a question.
+        texts: Mutex<Vec<(String, bool)>>,
     }
 
     impl Fake {
@@ -626,13 +730,20 @@ mod tests {
                 embeds: AtomicUsize::new(0),
                 reads: AtomicUsize::new(0),
                 reading: reading.into(),
+                read_ms: AtomicU64::new(0),
+                embed_ms: AtomicU64::new(0),
+                texts: Mutex::new(Vec::new()),
             })
         }
     }
 
     impl Models for Fake {
-        fn embed(&self, texts: &[String], _q: bool) -> Result<Vec<Vec<f32>>, String> {
+        fn embed(&self, texts: &[String], q: bool) -> Result<Vec<Vec<f32>>, String> {
             self.embeds.fetch_add(1, Ordering::SeqCst);
+            let mut seen = self.texts.lock().unwrap();
+            seen.extend(texts.iter().map(|t| (t.clone(), q)));
+            drop(seen);
+            std::thread::sleep(Duration::from_millis(self.embed_ms.load(Ordering::SeqCst)));
             if self.fail.load(Ordering::SeqCst) {
                 return Err("model down".into());
             }
@@ -657,6 +768,7 @@ mod tests {
 
         fn read_question(&self, _req: &ChatRequest) -> Result<String, String> {
             self.reads.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(self.read_ms.load(Ordering::SeqCst)));
             Ok(self.reading.clone())
         }
     }
@@ -691,6 +803,8 @@ mod tests {
             wake: Arc::new(|| {}),
             shared: Arc::new(Mutex::new(Shared::default())),
             tx,
+            latest: Arc::new(AtomicU64::new(0)),
+            question_vector: None,
         };
         let mut ix = w.open().unwrap();
         ix.set_max_files(3);
@@ -722,6 +836,8 @@ mod tests {
             wake: Arc::new(|| {}),
             shared: Arc::new(Mutex::new(Shared::default())),
             tx,
+            latest: Arc::new(AtomicU64::new(0)),
+            question_vector: None,
         };
         (w, rx)
     }
@@ -848,17 +964,28 @@ mod tests {
         }
     }
 
-    fn ask(e: &Engine, id: u64, q: &str) -> Answer {
-        e.search(id, q);
+    /// Every answer to one search, up to the one not waiting for the model.
+    fn answers(e: &Engine, id: u64, what: &str) -> Vec<Answer> {
         let until = Instant::now() + Duration::from_secs(30);
+        let mut out = Vec::new();
         loop {
             if let Some(a) = e.take_answer() {
                 assert_eq!(a.id, id);
-                return a;
+                let done = !a.reading;
+                out.push(a);
+                if done {
+                    return out;
+                }
             }
-            assert!(Instant::now() < until, "no answer to {}", q);
-            std::thread::sleep(Duration::from_millis(20));
+            assert!(Instant::now() < until, "no answer to {}", what);
+            std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// The final answer to `q`.
+    fn ask(e: &Engine, id: u64, q: &str) -> Answer {
+        e.search(id, q);
+        answers(e, id, q).pop().unwrap()
     }
 
     /// Paths under the folder, with `/`.
@@ -932,6 +1059,34 @@ mod tests {
         assert_eq!(fake.embeds.load(Ordering::SeqCst), calls);
         let st = e.status();
         assert_eq!((st.phase, st.vectors), (Phase::Ready, 3));
+    }
+
+    /// The model's prompts (EmbeddingGemma 2's here) go before the question and
+    /// before each piece of a file.
+    #[test]
+    fn the_models_prompts_are_put_before_questions_and_pieces() {
+        let s = setup();
+        let fake = Fake::new("{}");
+        let e = start(&s, Some(model()), fake.clone(), false);
+        wait(&e, "vectors", |s| s.phase == Phase::Ready && s.vectors == 3);
+        ask(&e, 1, "반려묘");
+        let texts = fake.texts.lock().unwrap().clone();
+        let questions: Vec<&str> = texts
+            .iter()
+            .filter(|(_, q)| *q)
+            .map(|(t, _)| t.as_str())
+            .collect();
+        assert_eq!(questions, ["task: search result | query: 반려묘"]);
+        let pieces: Vec<&str> = texts
+            .iter()
+            .filter(|(_, q)| !*q)
+            .map(|(t, _)| t.as_str())
+            .collect();
+        assert_eq!(pieces.len(), 3, "{pieces:?}");
+        assert!(
+            pieces.iter().all(|t| t.starts_with("title: none | text: ")),
+            "{pieces:?}"
+        );
     }
 
     #[test]
@@ -1068,5 +1223,109 @@ mod tests {
         e.set_read_questions(false);
         ask(&e, 3, "고양이 무거운 거");
         assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
+    }
+
+    const READS_NEWEST: &str =
+        r#"{"date":"none","n":0,"month":0,"year":0,"kind":"none","sort":"newest","exclude":[]}"#;
+
+    #[test]
+    fn the_rules_answer_first_and_the_model_adds_to_it() {
+        let s = setup();
+        let fake = Fake::new(READS_NEWEST);
+        let e = start(&s, Some(model()), fake.clone(), true);
+        wait(&e, "vectors", |s| s.phase == Phase::Ready && s.vectors == 3);
+        let embeds = fake.embeds.load(Ordering::SeqCst);
+        // Slow enough that the first answer is taken before the second comes.
+        fake.read_ms.store(300, Ordering::SeqCst);
+        e.search(1, "고양이 무거운 거");
+        let all = answers(&e, 1, "first");
+        let (first, last) = (&all[0], &all[all.len() - 1]);
+        assert!(first.reading && !first.by_model.any(), "{first:?}");
+        assert_eq!(first.intent.sort, None);
+        assert_eq!(names(first), vec!["pets.txt"]);
+        assert!(!last.reading);
+        assert_eq!(last.intent.sort, Some(SortKey::Newest));
+        assert_eq!(
+            last.by_model,
+            Filled {
+                sort: true,
+                ..Filled::default()
+            }
+        );
+        assert_eq!(names(last), vec!["pets.txt"]);
+        // The question was embedded once for both answers.
+        assert_eq!(fake.embeds.load(Ordering::SeqCst), embeds + 1);
+        // An answer that adds nothing ends the reading with the rules' results.
+        drop(e);
+        let fake = Fake::new("{}");
+        let e = start(&s, None, fake.clone(), true);
+        wait(&e, "read", |s| s.phase == Phase::Ready && s.files == 3);
+        let a = ask(&e, 2, "고양이 무거운 거");
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
+        assert!(!a.reading && !a.by_model.any());
+        assert_eq!(names(&a), vec!["pets.txt"]);
+    }
+
+    #[test]
+    fn a_newer_question_drops_the_model_answer_to_an_older_one() {
+        let s = setup();
+        let fake = Fake::new(READS_NEWEST);
+        let e = start(&s, Some(model()), fake.clone(), true);
+        wait(&e, "vectors", |s| s.phase == Phase::Ready && s.vectors == 3);
+        fake.read_ms.store(400, Ordering::SeqCst);
+        // Question 2's answer waits for its vector, so an answer to question 1 sent
+        // after it came would be seen.
+        fake.embed_ms.store(300, Ordering::SeqCst);
+        e.search(1, "고양이 최근에 바뀐 순");
+        // While the model reads question 1, question 2 comes.
+        let until = Instant::now() + Duration::from_secs(30);
+        while fake.reads.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        e.search(2, "예산");
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(a) = e.take_answer() {
+                assert!(a.id == 2 || a.reading, "{a:?}");
+                if a.id == 2 {
+                    break;
+                }
+            }
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(e.take_answer().is_none());
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn an_edited_reading_is_searched_as_it_is() {
+        let s = setup();
+        let fake = Fake::new(READS_NEWEST);
+        let e = start(&s, Some(model()), fake.clone(), true);
+        wait(&e, "vectors", |s| s.phase == Phase::Ready && s.vectors == 3);
+        let a = ask(&e, 1, ".txt 예산");
+        assert!(a.hits.is_empty(), "{:?}", names(&a));
+        let (reads, embeds) = (
+            fake.reads.load(Ordering::SeqCst),
+            fake.embeds.load(Ordering::SeqCst),
+        );
+        // The kind removed: found, without the model or a new vector.
+        let mut edited = a.intent.clone();
+        edited.extensions.clear();
+        let by = Filled {
+            date: true,
+            ..Filled::default()
+        };
+        e.search_for(2, ".txt 예산", edited.clone(), by);
+        let b = answers(&e, 2, "edited").pop().unwrap();
+        assert_eq!(b.intent, edited);
+        assert_eq!(b.by_model, by);
+        assert!(!b.reading);
+        assert_eq!(names(&b)[0], "sub/money.md");
+        assert_eq!(fake.reads.load(Ordering::SeqCst), reads);
+        assert_eq!(fake.embeds.load(Ordering::SeqCst), embeds);
     }
 }

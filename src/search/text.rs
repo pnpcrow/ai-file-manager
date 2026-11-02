@@ -452,22 +452,207 @@ impl I18n {
     }
     pub fn cs_read_questions(&self) -> &'static str {
         self.pick([
-            "질문 해석 모델 사용 (LFM2-350M-Extract, 실험 기능)",
-            "Use the question reader (LFM2-350M-Extract, experimental)",
-            "質問解析モデルを使う (LFM2-350M-Extract、試験機能)",
-            "使用问题解析模型 (LFM2-350M-Extract,实验功能)",
-            "Usar el lector de preguntas (LFM2-350M-Extract, experimental)",
-            "Frageleser verwenden (LFM2-350M-Extract, experimentell)",
+            "질문 해석 모델 (선택)",
+            "Question reader (optional)",
+            "質問解析モデル (任意)",
+            "问题解析模型 (可选)",
+            "Lector de preguntas (opcional)",
+            "Frageleser (optional)",
         ])
     }
     pub fn cs_read_questions_note(&self) -> &'static str {
         self.pick([
-            "규칙이 풀지 못한 날짜·정렬·제외 조건만 모델에 묻고, 날짜 계산은 앱이 합니다. 맞지 않는 답은 버립니다. 없거나 끄면 규칙만 씁니다.",
-            "Only date, order and exclusion hints the rules could not read are asked; the app does the date math and drops answers that do not fit. Missing or off: rules only.",
-            "ルールで読めなかった日付・並び順・除外の条件だけをモデルに尋ね、日付の計算はアプリが行います。合わない答えは捨てます。ない場合やオフのときはルールだけを使います。",
-            "只把规则无法识别的日期、排序和排除条件交给模型,日期由应用计算,不合理的回答会被丢弃。没有模型或关闭时只用规则。",
-            "Solo se preguntan las pistas de fecha, orden y exclusión que las reglas no entienden; la app calcula las fechas y descarta respuestas que no encajan. Sin modelo o desactivado: solo reglas.",
-            "Nur Datums-, Sortier- und Ausschlusshinweise, die die Regeln nicht verstehen, werden gefragt; das Datum rechnet die App, unpassende Antworten werden verworfen. Fehlt es oder ist es aus: nur Regeln.",
+            "규칙이 먼저 읽고 바로 찾습니다. 규칙이 풀지 못한 날짜·종류·정렬·제외만 모델에 묻고, 날짜 계산은 앱이 합니다. 모델이 채운 조건은 검색창 아래에 AI 표시로 나오며 지우거나 고칠 수 있습니다. 받기 전이나 '없음'이면 규칙만 씁니다.",
+            "The rules read the question and search at once. Only dates, kinds, order and exclusions they could not read go to the model; the app does the date math. Conditions the model filled show under the search box marked AI, and can be removed or changed. Before the download, or with None: rules only.",
+            "まずルールで読み取ってすぐ検索します。ルールで読めなかった日付・種類・並び順・除外だけをモデルに尋ね、日付の計算はアプリが行います。モデルが埋めた条件は検索欄の下に AI 印付きで表示され、削除や変更ができます。ダウンロード前や「なし」のときはルールだけを使います。",
+            "先用规则理解问题并立即搜索。只有规则无法识别的日期、类型、排序和排除条件才交给模型,日期由应用计算。模型填写的条件会以 AI 标记显示在搜索框下方,可以删除或修改。下载前或选择「无」时只用规则。",
+            "Las reglas leen la pregunta y buscan al instante. Solo las fechas, tipos, orden y exclusiones que no entienden van al modelo; la app calcula las fechas. Las condiciones que rellena el modelo aparecen bajo el cuadro de búsqueda marcadas con AI y se pueden quitar o cambiar. Antes de descargarlo, o con Ninguno: solo reglas.",
+            "Die Regeln lesen die Frage und suchen sofort. Nur Datum, Art, Sortierung und Ausschlüsse, die sie nicht verstehen, gehen an das Modell; das Datum rechnet die App. Vom Modell gefüllte Bedingungen stehen mit AI markiert unter dem Suchfeld und lassen sich entfernen oder ändern. Vor dem Download oder bei „Keines“: nur Regeln.",
+        ])
+    }
+    pub fn cs_reader_gemma_note(&self) -> &'static str {
+        self.pick([
+            "Gemma 4 E4B는 생각 모드를 끄고 씁니다. Qwen3-4B보다 크고(약 5 GB, 메모리 약 8 GiB) 두 배쯤 느립니다.",
+            "Gemma 4 E4B runs with thinking off. It is larger than Qwen3-4B (about 5 GB, about 8 GiB of memory) and about twice as slow.",
+            "Gemma 4 E4B は思考モードをオフにして使います。Qwen3-4B より大きく (約 5 GB、メモリ約 8 GiB)、2 倍ほど遅くなります。",
+            "Gemma 4 E4B 在关闭思考模式下使用。它比 Qwen3-4B 大(约 5 GB,内存约 8 GiB),速度约慢一倍。",
+            "Gemma 4 E4B se usa con el modo de pensamiento desactivado. Es más grande que Qwen3-4B (unos 5 GB, unos 8 GiB de memoria) y casi el doble de lento.",
+            "Gemma 4 E4B läuft ohne Denkmodus. Es ist größer als Qwen3-4B (etwa 5 GB, etwa 8 GiB Speicher) und etwa halb so schnell.",
+        ])
+    }
+    pub fn cs_reading_question(&self) -> &'static str {
+        self.pick([
+            "질문을 더 읽는 중…",
+            "Reading the question further…",
+            "質問をさらに解析中…",
+            "正在进一步解析问题…",
+            "Leyendo mejor la pregunta…",
+            "Frage wird genauer gelesen …",
+        ])
+    }
+    pub fn cs_chip_by_model(&self) -> &'static str {
+        self.pick([
+            "질문 해석 모델이 채운 조건입니다. 눌러서 고치거나 ×로 뺄 수 있습니다.",
+            "Filled by the question reader. Click to change, or × to remove.",
+            "質問解析モデルが埋めた条件です。クリックで変更、× で削除できます。",
+            "此条件由问题解析模型填写。点击可修改,点 × 可移除。",
+            "Condición rellenada por el lector de preguntas. Haz clic para cambiarla o × para quitarla.",
+            "Vom Frageleser gefüllt. Zum Ändern klicken, mit × entfernen.",
+        ])
+    }
+    pub fn cs_chip_edit(&self) -> &'static str {
+        self.pick([
+            "눌러서 고치기",
+            "Click to change",
+            "クリックで変更",
+            "点击修改",
+            "Haz clic para cambiar",
+            "Zum Ändern klicken",
+        ])
+    }
+    pub fn cs_chip_remove(&self) -> &'static str {
+        self.pick([
+            "이 조건 빼기",
+            "Remove this condition",
+            "この条件を外す",
+            "移除此条件",
+            "Quitar esta condición",
+            "Diese Bedingung entfernen",
+        ])
+    }
+    pub fn cs_add_condition(&self) -> &'static str {
+        self.pick([
+            "+ 조건",
+            "+ Condition",
+            "+ 条件",
+            "+ 条件",
+            "+ Condición",
+            "+ Bedingung",
+        ])
+    }
+    pub fn cs_cond_date(&self) -> &'static str {
+        self.pick(["날짜", "Date", "日付", "日期", "Fecha", "Datum"])
+    }
+    pub fn cs_cond_size(&self) -> &'static str {
+        self.pick(["크기", "Size", "サイズ", "大小", "Tamaño", "Größe"])
+    }
+    pub fn cs_cond_kind(&self) -> &'static str {
+        self.pick(["종류", "Kind", "種類", "类型", "Tipo", "Art"])
+    }
+    pub fn cs_cond_sort(&self) -> &'static str {
+        self.pick(["정렬", "Order", "並び順", "排序", "Orden", "Sortierung"])
+    }
+    pub fn cs_cond_exclude(&self) -> &'static str {
+        self.pick([
+            "제외",
+            "Leave out",
+            "除外",
+            "排除",
+            "Excluir",
+            "Ausschließen",
+        ])
+    }
+    pub fn cs_exclude_add(&self) -> &'static str {
+        self.pick([
+            "빼기",
+            "Leave out",
+            "除外する",
+            "排除",
+            "Excluir",
+            "Ausschließen",
+        ])
+    }
+    pub fn cs_sort_newest(&self) -> &'static str {
+        self.pick([
+            "최근 순",
+            "Newest first",
+            "新しい順",
+            "最新优先",
+            "Más recientes primero",
+            "Neueste zuerst",
+        ])
+    }
+    pub fn cs_sort_oldest(&self) -> &'static str {
+        self.pick([
+            "오래된 순",
+            "Oldest first",
+            "古い順",
+            "最早优先",
+            "Más antiguos primero",
+            "Älteste zuerst",
+        ])
+    }
+    pub fn cs_sort_largest(&self) -> &'static str {
+        self.pick([
+            "큰 순",
+            "Largest first",
+            "大きい順",
+            "最大优先",
+            "Más grandes primero",
+            "Größte zuerst",
+        ])
+    }
+    pub fn cs_date_today(&self) -> &'static str {
+        self.pick(["오늘", "Today", "今日", "今天", "Hoy", "Heute"])
+    }
+    pub fn cs_date_last7(&self) -> &'static str {
+        self.pick([
+            "최근 7일",
+            "Last 7 days",
+            "過去7日",
+            "最近 7 天",
+            "Últimos 7 días",
+            "Letzte 7 Tage",
+        ])
+    }
+    pub fn cs_date_this_month(&self) -> &'static str {
+        self.pick([
+            "이번 달",
+            "This month",
+            "今月",
+            "本月",
+            "Este mes",
+            "Dieser Monat",
+        ])
+    }
+    pub fn cs_date_last_month(&self) -> &'static str {
+        self.pick([
+            "지난달",
+            "Last month",
+            "先月",
+            "上个月",
+            "El mes pasado",
+            "Letzter Monat",
+        ])
+    }
+    pub fn cs_date_this_year(&self) -> &'static str {
+        self.pick([
+            "올해",
+            "This year",
+            "今年",
+            "今年",
+            "Este año",
+            "Dieses Jahr",
+        ])
+    }
+    pub fn cs_date_last_year(&self) -> &'static str {
+        self.pick([
+            "작년",
+            "Last year",
+            "昨年",
+            "去年",
+            "El año pasado",
+            "Letztes Jahr",
+        ])
+    }
+    pub fn cs_reader_none(&self) -> &'static str {
+        self.pick([
+            "없음 (규칙만)",
+            "None (rules only)",
+            "なし (ルールのみ)",
+            "无 (仅规则)",
+            "Ninguno (solo reglas)",
+            "Keines (nur Regeln)",
         ])
     }
     pub fn cs_index_place(&self) -> &'static str {
@@ -547,10 +732,32 @@ mod tests {
             I18n::cs_dictionary,
             I18n::cs_dictionary_note,
         ];
-        let more: [fn(&I18n) -> &'static str; 6] = [
+        let more: [fn(&I18n) -> &'static str; 28] = [
+            I18n::cs_reader_none,
+            I18n::cs_reading_question,
+            I18n::cs_chip_by_model,
+            I18n::cs_chip_edit,
+            I18n::cs_chip_remove,
+            I18n::cs_add_condition,
+            I18n::cs_cond_date,
+            I18n::cs_cond_size,
+            I18n::cs_cond_kind,
+            I18n::cs_cond_sort,
+            I18n::cs_cond_exclude,
+            I18n::cs_exclude_add,
+            I18n::cs_sort_newest,
+            I18n::cs_sort_oldest,
+            I18n::cs_sort_largest,
+            I18n::cs_date_today,
+            I18n::cs_date_last7,
+            I18n::cs_date_this_month,
+            I18n::cs_date_last_month,
+            I18n::cs_date_this_year,
+            I18n::cs_date_last_year,
             I18n::cs_working,
             I18n::cs_read_questions,
             I18n::cs_read_questions_note,
+            I18n::cs_reader_gemma_note,
             I18n::cs_index_place,
             I18n::cs_limits,
             I18n::cs_use_this_folder,

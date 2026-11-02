@@ -431,7 +431,7 @@ pub fn parse(query: &str, today: Date) -> SearchIntent {
                     continue;
                 }
             }
-            if n == "전" || n == "전에" {
+            if is_ago(n) {
                 if let Some(r) = ago(w, today) {
                     intent.modified = Some(r);
                     i += 2;
@@ -461,9 +461,7 @@ pub fn parse(query: &str, today: Date) -> SearchIntent {
             }
             // "두 달 전", "3 일 전": number, unit, "전" as three words.
             if let Some(after) = words.get(i + 2).map(|x| strip_particle(x)) {
-                if matches!(after, "전" | "전에")
-                    && korean_number(w).is_some_and(|(_, r)| r.is_empty())
-                {
+                if is_ago(after) && korean_number(w).is_some_and(|(_, r)| r.is_empty()) {
                     if let Some(r) = ago(&joined, today) {
                         intent.modified = Some(r);
                         i += 3;
@@ -546,8 +544,12 @@ pub fn parse(query: &str, today: Date) -> SearchIntent {
                 continue;
             }
         }
-        // "N일 전", "3일전" in one word.
-        if let Some(stem) = w.strip_suffix("전").filter(|s| !s.is_empty()) {
+        // "N일 전", "3일전", "3일전쯤" in one word.
+        if let Some(stem) = ["전쯤", "전"]
+            .into_iter()
+            .find_map(|end| w.strip_suffix(end))
+            .filter(|s| !s.is_empty())
+        {
             if let Some(r) = ago(stem, today) {
                 intent.modified = Some(r);
                 i += 1;
@@ -645,10 +647,7 @@ pub fn parse(query: &str, today: Date) -> SearchIntent {
             i += 1;
             continue;
         }
-        if let Some((_, exts)) = KIND_ALIASES
-            .iter()
-            .find(|(names, _)| names.contains(&lower.as_str()))
-        {
+        if let Some((_, exts)) = kind_of(&lower) {
             for e in *exts {
                 push_unique(&mut intent.extensions, e);
             }
@@ -672,6 +671,24 @@ pub fn parse(query: &str, today: Date) -> SearchIntent {
     }
     intent.semantic_text = sem;
     intent
+}
+
+/// Whether a word after "N일" makes it "that long ago": "전", "전에", "전쯤".
+/// "쯤" (about) is read as the same day, week, month or year.
+fn is_ago(w: &str) -> bool {
+    matches!(w, "전" | "전에" | "전쯤" | "전쯤에")
+}
+
+/// The kind a word names, also as a "did" form: "녹음한", "녹음된" read as "녹음".
+fn kind_of(word: &str) -> Option<&'static (&'static [&'static str], &'static [&'static str])> {
+    let find = |w: &str| KIND_ALIASES.iter().find(|(names, _)| names.contains(&w));
+    find(word).or_else(|| {
+        ["한", "된", "했던", "됐던"]
+            .into_iter()
+            .find_map(|end| word.strip_suffix(end))
+            .filter(|stem| stem.chars().count() >= 2)
+            .and_then(find)
+    })
 }
 
 fn push_unique(v: &mut Vec<String>, s: &str) {
@@ -777,6 +794,17 @@ mod tests {
     fn counted_and_named_periods() {
         assert_eq!(p("3일 전").modified, range((2026, 10, 29), (2026, 10, 30)));
         assert_eq!(p("3일전").modified, range((2026, 10, 29), (2026, 10, 30)));
+        // "쯤" (about) reads as the same day.
+        assert_eq!(
+            p("5일 전쯤").modified,
+            range((2026, 10, 27), (2026, 10, 28))
+        );
+        assert_eq!(p("5일전쯤").modified, range((2026, 10, 27), (2026, 10, 28)));
+        assert_eq!(
+            p("5 일 전쯤에").modified,
+            range((2026, 10, 27), (2026, 10, 28))
+        );
+        assert_eq!(p("쯤").modified, None);
         assert_eq!(p("2주 전").modified, range((2026, 10, 12), (2026, 10, 19)));
         assert_eq!(p("한달 전").modified, range((2026, 10, 1), (2026, 11, 1)));
         assert_eq!(p("1년 전").modified, range((2025, 1, 1), (2026, 1, 1)));
@@ -853,6 +881,14 @@ mod tests {
 
     #[test]
     fn kinds_sizes_and_order() {
+        // The one the extract benchmark's rules missed.
+        let i = p("5일 전쯤 녹음한 파일");
+        assert_eq!(i.modified, range((2026, 10, 27), (2026, 10, 28)));
+        assert_eq!(i.extensions, p("녹음").extensions);
+        assert!(!i.extensions.is_empty());
+        assert!(i.keywords.is_empty(), "{i:?}");
+        assert_eq!(p("녹음된 회의").extensions, p("녹음").extensions);
+        assert!(p("기록한 내용").extensions.is_empty());
         let i = p("지난달 엑셀 파일 10MB 이상 큰순");
         assert_eq!(i.extensions, ["xlsx", "xls", "csv"]);
         assert_eq!(

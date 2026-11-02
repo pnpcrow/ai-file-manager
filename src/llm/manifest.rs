@@ -18,23 +18,29 @@ pub enum Feature {
     Vision,
     /// Script generation with LFM3.
     Script,
+    /// Meaning search with EmbeddingGemma 2 (270M, Apache-2.0), the recommended one.
+    EmbedGemma2,
     /// Meaning search with Qwen3-Embedding-0.6B (Apache-2.0).
     EmbedQwen3,
     /// Meaning search with LFM2.5-Embedding-350M.
     EmbedLfm,
-    /// Reading search questions into filters with LFM2-350M-Extract.
-    QueryExtract,
+    /// Reading search questions into filters with Qwen3-4B-Instruct-2507 (Apache-2.0).
+    QueryQwen3,
+    /// The same with Gemma 4 E4B (Apache-2.0): larger and slower, run with thinking off.
+    QueryGemma4,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 7] = [
+    pub const ALL: [Feature; 9] = [
         Feature::Classify,
         Feature::ClassifyImages,
         Feature::Vision,
         Feature::Script,
+        Feature::EmbedGemma2,
         Feature::EmbedQwen3,
         Feature::EmbedLfm,
-        Feature::QueryExtract,
+        Feature::QueryQwen3,
+        Feature::QueryGemma4,
     ];
 
     /// Stable id used in `installed.json`.
@@ -44,9 +50,11 @@ impl Feature {
             Feature::ClassifyImages => "classify-images",
             Feature::Vision => "vision",
             Feature::Script => "script",
+            Feature::EmbedGemma2 => "embed-gemma2",
             Feature::EmbedQwen3 => "embed-qwen3",
             Feature::EmbedLfm => "embed-lfm",
-            Feature::QueryExtract => "query-extract",
+            Feature::QueryQwen3 => "query-qwen3-4b",
+            Feature::QueryGemma4 => "query-gemma4-e4b",
         }
     }
 
@@ -64,19 +72,26 @@ impl Feature {
             (Feature::Vision, false) => "Image understanding",
             (Feature::Script, true) => "스크립트 생성",
             (Feature::Script, false) => "Script generation",
+            (Feature::EmbedGemma2, true) => "의미 검색 (EmbeddingGemma 2 270M)",
+            (Feature::EmbedGemma2, false) => "Meaning search (EmbeddingGemma 2 270M)",
             (Feature::EmbedQwen3, true) => "의미 검색 (Qwen3-Embedding 0.6B)",
             (Feature::EmbedQwen3, false) => "Meaning search (Qwen3-Embedding 0.6B)",
             (Feature::EmbedLfm, true) => "의미 검색 (LFM2.5-Embedding 350M)",
             (Feature::EmbedLfm, false) => "Meaning search (LFM2.5-Embedding 350M)",
-            (Feature::QueryExtract, true) => "검색 질문 이해 (LFM2-350M-Extract)",
-            (Feature::QueryExtract, false) => "Search question reading (LFM2-350M-Extract)",
+            (Feature::QueryQwen3, true) => "검색 질문 이해 (Qwen3-4B-Instruct-2507)",
+            (Feature::QueryQwen3, false) => "Search question reading (Qwen3-4B-Instruct-2507)",
+            (Feature::QueryGemma4, true) => "검색 질문 이해 (Gemma 4 E4B)",
+            (Feature::QueryGemma4, false) => "Search question reading (Gemma 4 E4B)",
         }
     }
 
     /// Whether the model is under the LFM Open License (commercial use limited);
     /// otherwise Apache-2.0.
     pub fn is_lfm_licensed(self) -> bool {
-        !matches!(self, Feature::EmbedQwen3)
+        !matches!(
+            self,
+            Feature::EmbedGemma2 | Feature::EmbedQwen3 | Feature::QueryQwen3 | Feature::QueryGemma4
+        )
     }
 }
 
@@ -257,14 +272,22 @@ const VL_REPO: &str = "LiquidAI/LFM3-VL-2B-GGUF";
 const VL_REV: &str = "7c3b4a43c9023e80bf234fec5e826a3365c8dda8";
 const D1_REPO: &str = "LiquidAI/d1-2B-GGUF";
 const D1_REV: &str = "63be75e6586882defeb706ed4bda812d90256a6d";
+/// ggml-org's GGUF of Google's EmbeddingGemma 2, read from the Hugging Face API on
+/// 2026-11-02.
+const EGEMMA2_REPO: &str = "ggml-org/embeddinggemma-2-GGUF";
+const EGEMMA2_REV: &str = "6ea3e3a309d12a4779cfda98b8c19800d2d5da71";
 const QWEN_EMBED_REPO: &str = "Qwen/Qwen3-Embedding-0.6B-GGUF";
 const QWEN_EMBED_REV: &str = "370f27d7550e0def9b39c1f16d3fbaa13aa67728";
 const LFM_EMBED_REPO: &str = "LiquidAI/LFM2.5-Embedding-350M-GGUF";
 const LFM_EMBED_REV: &str = "a80de9c5b941d429104f0038292a0ef5a860e486";
-const EXTRACT_REPO: &str = "LiquidAI/LFM2-350M-Extract-GGUF";
-const EXTRACT_REV: &str = "b8f758b9ff37b0cad9bedfc5223cb71e31aebe9c";
-/// SHA-256 and git blob id of the LFM Open License v1.0 text shared by the d1, LFM3,
-/// LFM2.5-Embedding and LFM2-Extract repositories.
+/// Unsloth's GGUF of Qwen3-4B-Instruct-2507 (the Qwen team has none for this model).
+const QUERY_REPO: &str = "unsloth/Qwen3-4B-Instruct-2507-GGUF";
+const QUERY_REV: &str = "a06e946bb6b655725eafa393f4a9745d460374c9";
+/// Unsloth's GGUF of Gemma 4 E4B instruct, read from the Hugging Face API on 2026-11-02.
+const GEMMA4_REPO: &str = "unsloth/gemma-4-E4B-it-GGUF";
+const GEMMA4_REV: &str = "bfc15c382204943c3a8fff0c750b94ae2364d7a3";
+/// SHA-256 and git blob id of the LFM Open License v1.0 text shared by the d1, LFM3
+/// and LFM2.5-Embedding repositories.
 const LFM_LICENSE_SHA256: &str = "4d28ca14dedc0b3d0fcc2b3339f0e79931faa33874f3d24f522183a8fc70068c";
 const LFM_LICENSE_OID: &str = "25e731c697c4fe4c52ee654cedf7106a827748d2";
 
@@ -360,6 +383,16 @@ fn pinned_features() -> Vec<FeatureSpec> {
         "4d28ca14dedc0b3d0fcc2b3339f0e79931faa33874f3d24f522183a8fc70068c",
         "25e731c697c4fe4c52ee654cedf7106a827748d2",
     );
+    // Picked in the embedding benchmark (top-1 1.000 and 0.963 with its prefixes, the
+    // smallest and fastest after LFM2.5). No LICENSE file; the model card says
+    // Apache-2.0.
+    let gemma_embed = hf_model(
+        EGEMMA2_REPO,
+        EGEMMA2_REV,
+        "embeddinggemma-2-Q8_0.gguf",
+        309_855_456,
+        "2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135",
+    );
     // The Qwen repository has no LICENSE file; its model card says Apache-2.0.
     let qwen_embed = hf_model(
         QWEN_EMBED_REPO,
@@ -381,18 +414,23 @@ fn pinned_features() -> Vec<FeatureSpec> {
         LFM_LICENSE_SHA256,
         LFM_LICENSE_OID,
     );
-    let extract = hf_model(
-        EXTRACT_REPO,
-        EXTRACT_REV,
-        "LFM2-350M-Extract-Q8_0.gguf",
-        379_215_488,
-        "5ef1940b784d25378b6c140a2678b453ee517d727307d05df8a761562b79df78",
+    // Picked in the extract benchmark (7/7 and 11/16 questions read right). The
+    // repository has no LICENSE file; the model card says Apache-2.0.
+    let query = hf_model(
+        QUERY_REPO,
+        QUERY_REV,
+        "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+        2_497_281_120,
+        "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597",
     );
-    let extract_license = hf_license(
-        EXTRACT_REPO,
-        EXTRACT_REV,
-        LFM_LICENSE_SHA256,
-        LFM_LICENSE_OID,
+    // The second reader in the extract benchmark (7/7 and 16/16 through the app, about
+    // twice as slow). No LICENSE file either; the model card says Apache-2.0.
+    let gemma4 = hf_model(
+        GEMMA4_REPO,
+        GEMMA4_REV,
+        "gemma-4-E4B-it-Q4_K_M.gguf",
+        4_977_171_584,
+        "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87",
     );
     vec![
         FeatureSpec {
@@ -412,6 +450,10 @@ fn pinned_features() -> Vec<FeatureSpec> {
             files: vec![lfm3_model, lfm3_license],
         },
         FeatureSpec {
+            feature: Feature::EmbedGemma2,
+            files: vec![gemma_embed],
+        },
+        FeatureSpec {
             feature: Feature::EmbedQwen3,
             files: vec![qwen_embed],
         },
@@ -420,8 +462,12 @@ fn pinned_features() -> Vec<FeatureSpec> {
             files: vec![lfm_embed, lfm_embed_license],
         },
         FeatureSpec {
-            feature: Feature::QueryExtract,
-            files: vec![extract, extract_license],
+            feature: Feature::QueryQwen3,
+            files: vec![query],
+        },
+        FeatureSpec {
+            feature: Feature::QueryGemma4,
+            files: vec![gemma4],
         },
     ]
 }

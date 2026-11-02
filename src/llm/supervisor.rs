@@ -376,6 +376,8 @@ enum Stop {
 
 struct Ready {
     role: Role,
+    /// The installed feature it runs; `None` for a model file of the user's.
+    feature: Option<Feature>,
     port: u16,
     key: SecretString,
     caps: Capabilities,
@@ -428,6 +430,15 @@ struct Shared {
     log_file: Mutex<Option<File>>,
     /// The meaning-search model picked in the settings.
     embed: Mutex<Option<EmbedChoice>>,
+    /// The question reader picked in the settings.
+    reader: Mutex<Option<Feature>>,
+}
+
+impl Inner {
+    /// A stop not yet taken up by the supervisor thread (and not withdrawn).
+    fn stop_waiting(&self) -> bool {
+        (self.stop_seen + 1..=self.stop_asked).any(|s| !self.stop_withdrawn.contains(&s))
+    }
 }
 
 impl Shared {
@@ -439,7 +450,7 @@ impl Shared {
     /// withdrawn), or the app closes.
     fn cancelled(&self) -> bool {
         let g = self.lock();
-        g.closing || (g.stop_seen + 1..=g.stop_asked).any(|s| !g.stop_withdrawn.contains(&s))
+        g.closing || g.stop_waiting()
     }
 
     fn send(&self, cmd: Cmd) {
@@ -506,6 +517,7 @@ impl RuntimeSupervisor {
             tx: Mutex::new(tx),
             log_file: Mutex::new(None),
             embed: Mutex::new(None),
+            reader: Mutex::new(None),
         });
         let thread = spawn_worker(&shared, rx).expect("spawn the runtime thread");
         Arc::new(RuntimeSupervisor {
@@ -554,9 +566,12 @@ impl RuntimeSupervisor {
             if let Some(why) = g.failed.get(&role) {
                 return Err(RuntimeError::Failed(role, why.clone()));
             }
-            if !g.swapping {
+            // A server about to be stopped (say for another model) is not handed out:
+            // the start asked for below is queued after its stop.
+            if !g.swapping && !g.stop_waiting() {
                 if let Some(r) = g.ready.as_ref().filter(|r| r.role == role) {
-                    let target = target(role, r.port, r.key.clone(), r.caps.clone(), cfg);
+                    let target =
+                        target(role, r.feature, r.port, r.key.clone(), r.caps.clone(), cfg);
                     g.in_flight += 1;
                     g.last_used = Instant::now();
                     return Ok(LocalRuntimeEndpoint {
@@ -629,22 +644,40 @@ impl RuntimeSupervisor {
         }
         *cur = choice;
         drop(cur);
-        let (embed_running, embed_failed) = {
+        self.model_changed(Role::Embed);
+    }
+
+    /// Sets the question reader ([`Role::Extract`]); `None` is the first installed one.
+    /// When it differs from the one in use, a running reader is ended so the next
+    /// request starts the new one.
+    pub fn set_reader_choice(&self, reader: Option<Feature>) {
+        let mut cur = self.shared.reader.lock().unwrap_or_else(|e| e.into_inner());
+        if *cur == reader {
+            return;
+        }
+        *cur = reader;
+        drop(cur);
+        self.model_changed(Role::Extract);
+    }
+
+    /// After `role`'s model was changed: a running or starting server of the role is
+    /// ended, and failures of the previous model do not count against the new one.
+    fn model_changed(&self, role: Role) {
+        let (running, failed) = {
             let g = self.shared.lock();
             (
                 matches!(
                     g.state,
-                    RuntimeState::Ready(Role::Embed) | RuntimeState::Starting(Role::Embed)
+                    RuntimeState::Ready(r) | RuntimeState::Starting(r) if r == role
                 ),
-                g.failed.contains_key(&Role::Embed),
+                g.failed.contains_key(&role),
             )
         };
-        if embed_running {
+        if running {
             self.reload_on_next_use();
         }
-        // Failures of the previous model do not count against the new one.
-        if embed_failed {
-            self.retry(Role::Embed);
+        if failed {
+            self.retry(role);
         }
     }
 
@@ -815,15 +848,19 @@ fn spawn_worker(shared: &Arc<Shared>, rx: mpsc::Receiver<Cmd>) -> std::io::Resul
 /// (images) think by default; their chat templates read `enable_thinking`, and
 /// llama-server passes a request's `chat_template_kwargs` to the template
 /// (server-common.cpp, d05706b).
-fn thinking_off(role: Role) -> ThinkingOff {
-    match role {
-        Role::Script | Role::Vision => ThinkingOff::ChatTemplateKwargs,
+/// How the model is asked not to think. Gemma 4 thinks unless told not to, and with
+/// thinking on it did not answer a question within 15 s in the extract benchmark.
+fn thinking_off(role: Role, feature: Option<Feature>) -> ThinkingOff {
+    match (role, feature) {
+        (Role::Script | Role::Vision, _) => ThinkingOff::ChatTemplateKwargs,
+        (Role::Extract, Some(Feature::QueryGemma4)) => ThinkingOff::ChatTemplateKwargs,
         _ => ThinkingOff::None,
     }
 }
 
 fn target(
     role: Role,
+    feature: Option<Feature>,
     port: u16,
     key: SecretString,
     caps: Capabilities,
@@ -836,8 +873,9 @@ fn target(
         model: role.alias().to_string(),
         key,
         timeout: cfg.request_timeout,
-        thinking_off: thinking_off(role),
-        temperature: None,
+        thinking_off: thinking_off(role, feature),
+        // The question reader fills a schema: the same answer every time.
+        temperature: (role == Role::Extract).then_some(0.0),
         max_tokens: None,
         caps,
     }
@@ -929,6 +967,7 @@ impl AiEndpoint for LocalRuntimeEndpoint {
 
 struct Running {
     role: Role,
+    feature: Option<Feature>,
     port: u16,
     key: SecretString,
     caps: Capabilities,
@@ -1208,6 +1247,8 @@ impl Worker {
                 self.shared.cv.notify_all();
                 return;
             }
+            // Not handed out any more (see `stop_waiting` for the stops not taken up).
+            g.ready = None;
         }
         self.restart_at = None;
         if let Some(r) = &self.running {
@@ -1387,17 +1428,19 @@ impl Worker {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let launch = match launch::plan_launch_with(self.layout(), &state, role, embed.as_ref()) {
-            Ok(l) => l,
-            Err(NotReady::NotInstalled) => {
-                self.release();
-                return self.finish(role, Err(RuntimeError::NotInstalled(role)));
-            }
-            Err(NotReady::Broken(why)) => {
-                self.release();
-                return self.finish(role, Err(RuntimeError::Broken(role, why)));
-            }
-        };
+        let reader = *self.shared.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let launch =
+            match launch::plan_launch_for(self.layout(), &state, role, embed.as_ref(), reader) {
+                Ok(l) => l,
+                Err(NotReady::NotInstalled) => {
+                    self.release();
+                    return self.finish(role, Err(RuntimeError::NotInstalled(role)));
+                }
+                Err(NotReady::Broken(why)) => {
+                    self.release();
+                    return self.finish(role, Err(RuntimeError::Broken(role, why)));
+                }
+            };
         let mut last = String::new();
         for _ in 0..PORT_TRIES {
             match self.spawn_and_wait(&launch) {
@@ -1444,6 +1487,7 @@ impl Worker {
         let mut g = self.shared.lock();
         g.ready = Some(Ready {
             role: r.role,
+            feature: r.feature,
             port: r.port,
             key: r.key.clone(),
             caps: r.caps.clone(),
@@ -1673,6 +1717,7 @@ impl Worker {
         match self.wait_ready(&mut child, launch.role, port, &key, since, &output) {
             Ok(()) => Ok(Running {
                 role: launch.role,
+                feature: launch.feature,
                 port,
                 key,
                 caps: caps_for(launch),
@@ -2015,15 +2060,17 @@ mod tests {
     #[test]
     fn the_script_and_image_models_are_asked_not_to_think() {
         let cfg = SupervisorConfig::new(crate::llm::store::Layout::new("/x".into()));
-        let of = |role| {
+        let with = |role, feature| {
             target(
                 role,
+                feature,
                 1,
                 SecretString::default(),
                 Capabilities::default(),
                 &cfg,
             )
         };
+        let of = |role| with(role, None);
         for role in [Role::Script, Role::Vision] {
             assert_eq!(
                 of(role).thinking_off,
@@ -2033,6 +2080,19 @@ mod tests {
             );
         }
         assert_eq!(of(Role::Classify).thinking_off, ThinkingOff::None);
+        // Of the question readers only Gemma 4 thinks; Qwen3-4B-Instruct-2507 does not.
+        let gemma = with(Role::Extract, Some(Feature::QueryGemma4));
+        assert_eq!(gemma.thinking_off, ThinkingOff::ChatTemplateKwargs);
+        assert_eq!(gemma.temperature, Some(0.0));
+        let qwen = with(Role::Extract, Some(Feature::QueryQwen3));
+        assert_eq!(qwen.thinking_off, ThinkingOff::None);
+        assert_eq!(
+            with(Role::Embed, Some(Feature::QueryGemma4)).thinking_off,
+            ThinkingOff::None,
+            "only a chat role is asked"
+        );
+        assert_eq!(of(Role::Extract).temperature, Some(0.0));
+        assert_eq!(of(Role::Script).temperature, None);
     }
 
     #[test]
