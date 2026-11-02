@@ -147,7 +147,8 @@ fn stamp_of(m: &fs::Metadata, inodes: bool) -> [i64; 3] {
 /// to the next. Network shares and FUSE file systems may make the numbers up when
 /// mounted (SMB with `noserverino`, sshfs and others): comparing them would read
 /// every file again after each mount, so there only size and times count. Linux
-/// only; elsewhere inodes count (a known limit for macOS network shares).
+/// only; elsewhere inodes count (a known limit for macOS network shares). Only the
+/// file system of `root` itself is looked at, not one mounted inside it.
 fn inodes_last(root: &Path) -> bool {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -182,9 +183,13 @@ fn inodes_last_on(f_type: i64) -> bool {
     const CIFS: i64 = 0xFF53_4D42;
     const SMB2: i64 = 0xFE53_4D42;
     const SMB: i64 = 0x517B;
+    // These make inode numbers up at mount time (iunique) too.
+    const VFAT: i64 = 0x4d44;
+    const EXFAT: i64 = 0x2011_BAB0;
+    const VBOXSF: i64 = 0x786F_4256;
     // statfs gives the type as a signed word on some targets.
     let t = f_type & 0xFFFF_FFFF;
-    ![FUSE, CIFS, SMB2, SMB].contains(&t)
+    ![FUSE, CIFS, SMB2, SMB, VFAT, EXFAT, VBOXSF].contains(&t)
 }
 
 /// What [`FolderIndex::start_update`] left to do.
@@ -374,6 +379,15 @@ impl FolderIndex {
     pub fn entry(&self, rel: &str) -> Option<&FileEntry> {
         self.state.files.get(rel)
     }
+    /// The files to read again later ([`Text::Later`]).
+    pub fn later(&self) -> Vec<String> {
+        let later = |f: &&FileEntry| matches!(f.text, Text::Later { .. });
+        let files = self.state.files.iter();
+        files
+            .filter(|(_, f)| later(f))
+            .map(|(r, _)| r.clone())
+            .collect()
+    }
     pub fn text_bytes(&self) -> u64 {
         self.state.files.values().map(|f| f.text_bytes).sum()
     }
@@ -495,8 +509,10 @@ impl FolderIndex {
         if self.full_without(rel) {
             return Ok(Update::Done);
         }
+        // Counted on while the contents look the same: a change of only the inode or
+        // ctime (chmod, a hard link) does not start the count again.
         let timeouts = match self.state.files.get(rel) {
-            Some(k) if self.same_file(k, &meta) => match k.text {
+            Some(k) if k.size == meta.len() && k.mtime == mtime_of(&meta) => match k.text {
                 Text::Later { timeouts, .. } => timeouts,
                 _ => 0,
             },
@@ -1101,7 +1117,11 @@ mod tests {
     fn inodes_count_except_on_shares_and_fuse() {
         let t = setup(&[("b.txt", "x")]);
         assert!(inodes_last(&t.root), "a local folder");
-        for share in [0x6573_5546, 0xFF53_4D42, 0xFE53_4D42, 0x517B, -0xACB2BE] {
+        let made_up = [0x4d44, 0x2011_BAB0, 0x786F_4256];
+        for share in [0x6573_5546, 0xFF53_4D42, 0xFE53_4D42, 0x517B, -0xACB2BE]
+            .into_iter()
+            .chain(made_up)
+        {
             assert!(!inodes_last_on(share), "{share:#x}");
         }
         for local in [0xEF53, 0x0102_1994, 0x5846_5342, 0x9123_683E] {
@@ -1613,6 +1633,57 @@ mod tests {
         assert_eq!(find(&ix, "quokka"), ["c.pdf"]);
         let e = ix.entry("f.pdf").unwrap().clone();
         assert!(matches!(e.text, Text::Later { timeouts: 1, .. }), "{e:?}");
+    }
+
+    /// A file whose reading times out is given three tries: two leave it for later,
+    /// the third gives up. Changing its contents starts the count again; changing
+    /// only its ctime (chmod) or inode does not, so that cannot retry it forever.
+    #[test]
+    fn a_hanging_file_gets_three_tries_while_its_contents_stay() {
+        let t = setup(&[("f.pdf", "%TEST-HANG")]);
+        let f = t.root.join("f.pdf");
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        let timeouts = |ix: &FolderIndex| match &ix.entry("f.pdf").unwrap().text {
+            Text::Later { timeouts, .. } => Some(*timeouts),
+            Text::Skipped(_) => None,
+            other => panic!("{other:?}"),
+        };
+        index_all(&mut ix);
+        assert_eq!(timeouts(&ix), Some(1));
+        // New contents: counted from one again.
+        fs::write(&f, "%TEST-HANG, changed").unwrap();
+        index_all(&mut ix);
+        assert_eq!(timeouts(&ix), Some(1));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        ix.update("f.pdf").unwrap();
+        assert_eq!(timeouts(&ix), Some(2));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        ix.update("f.pdf").unwrap();
+        assert_eq!(timeouts(&ix), None, "given up after three");
+    }
+
+    /// The text of a file deleted while a child read it is not kept.
+    #[test]
+    fn a_file_deleted_while_it_is_read_is_forgotten() {
+        let t = setup(&[("f.pdf", "%TEST-HANG")]);
+        let f = t.root.join("f.pdf");
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        let Ok(Update::InChild(pending, _child)) = ix.start_update("f.pdf") else {
+            panic!("not read in a child");
+        };
+        fs::remove_file(&f).unwrap();
+        ix.finish_update(pending, Ok("zebragone".into())).unwrap();
+        ix.commit().unwrap();
+        assert!(ix.entry("f.pdf").is_none());
+        assert!(find(&ix, "zebragone").is_empty());
     }
 
     /// A reader that cannot be started (the app's file gone and no other way to

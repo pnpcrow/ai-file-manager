@@ -25,6 +25,9 @@ const COMMIT_EVERY: usize = 64;
 const COMMIT_AFTER: Duration = Duration::from_secs(2);
 /// After the model fails, embedding waits this long before trying again.
 const EMBED_BACKOFF: Duration = Duration::from_secs(60);
+/// How often files that could not be read yet ([`super::index::Text::Later`]) are
+/// tried again while the engine runs; a scan tries them too.
+const LATER_EVERY: Duration = Duration::from_secs(10 * 60);
 /// Results returned per question.
 pub const MAX_HITS: usize = 200;
 /// File events are gathered for this long before they are handled.
@@ -282,6 +285,14 @@ struct Worker {
     question_vector: Option<(String, Vec<f32>)>,
 }
 
+/// Whether `rel` is read by a child process (a PDF or docx), by its name.
+fn read_in_child(rel: &str) -> bool {
+    matches!(
+        super::extract::kind_of(std::path::Path::new(rel)),
+        Some(super::extract::Kind::Pdf | super::extract::Kind::Docx)
+    )
+}
+
 /// What the worker has left to do.
 #[derive(Default)]
 struct Todo {
@@ -295,6 +306,8 @@ struct Todo {
     /// The file a child process is reading, on a thread of its own that sends
     /// [`Cmd::Read`]: questions are answered meanwhile.
     in_child: Option<PendingRead>,
+    /// When the files to read later were last queued.
+    later_queued: Option<Instant>,
 }
 
 /// Whether a watcher event can change a file. Opening, reading and closing do not;
@@ -411,7 +424,7 @@ impl Worker {
                     return;
                 }
                 Ok(cmd) => self.handle(cmd, &mut ix, &mut todo),
-                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Timeout) => self.queue_later(&ix, &mut todo, LATER_EVERY),
             }
         }
     }
@@ -446,6 +459,18 @@ impl Worker {
         todo.read_total = todo.read.len();
     }
 
+    /// Queues the files to read later when nothing else is to do and `every` has
+    /// passed since they were last queued (or since the start).
+    fn queue_later(&self, ix: &FolderIndex, todo: &mut Todo, every: Duration) {
+        let since = *todo.later_queued.get_or_insert_with(Instant::now);
+        if since.elapsed() < every || !todo.read.is_empty() || todo.in_child.is_some() {
+            return;
+        }
+        todo.later_queued = Some(Instant::now());
+        todo.read.extend(ix.later());
+        todo.read_total = todo.read.len();
+    }
+
     fn commit(&self, ix: &mut FolderIndex, todo: &mut Todo) {
         if todo.uncommitted > 0 {
             let _ = ix.commit();
@@ -458,7 +483,21 @@ impl Worker {
     /// reading: its answer comes as [`Cmd::Read`]).
     fn step(&mut self, ix: &mut FolderIndex, todo: &mut Todo) -> bool {
         if todo.in_child.is_some() {
-            return false;
+            // Files read in this process do not wait for the child: a text file is
+            // not held back behind slow PDFs.
+            let Some(rel) = todo.read.iter().find(|r| !read_in_child(r)).cloned() else {
+                return false;
+            };
+            todo.read.remove(&rel);
+            if let Ok(Update::InChild(pending, _)) = ix.start_update(&rel) {
+                // Not expected for these kinds; read it when the child is free.
+                let _ = ix.finish_update(
+                    pending,
+                    Err(ExtractError::NoReader("the reader was busy".into())),
+                );
+            }
+            self.read_one(ix, todo);
+            return true;
         }
         if let Some(rel) = todo.read.pop_first() {
             if let Ok(Update::InChild(pending, child)) = ix.start_update(&rel) {
@@ -599,7 +638,13 @@ impl Worker {
             }
             Cmd::Read(read) => {
                 if let Some(pending) = todo.in_child.take() {
+                    let rel = pending.rel().to_string();
                     let _ = ix.finish_update(pending, read);
+                    // Changed while it was read, with no event for it (a scan skips
+                    // the file being read): read it again now.
+                    if ix.entry(&rel).is_some() && !ix.is_current(&rel) && todo.read.insert(rel) {
+                        todo.read_total += 1;
+                    }
                     self.read_one(ix, todo);
                 }
             }
@@ -887,6 +932,13 @@ mod tests {
         );
         let answer = w.shared.lock().unwrap().answer.take().expect("answered");
         assert_eq!(answer.id, 7);
+        // The text files are read meanwhile, not after the PDF.
+        while w.step(&mut ix, &mut todo) {}
+        assert!(todo.in_child.is_some(), "the PDF answered already");
+        for name in ["a.txt", "b.txt"] {
+            let text = &ix.entry(name).expect(name).text;
+            assert_eq!(*text, super::super::index::Text::Read(5), "{name}");
+        }
         // A rescan meanwhile does not queue the file being read.
         w.rescan(&mut ix, &mut todo);
         assert!(!todo.read.contains("0-slow.pdf"));
@@ -907,6 +959,48 @@ mod tests {
             ),
             "{slow:?}"
         );
+    }
+
+    /// A file changed while a child read it is read again when the child answers,
+    /// even with no watcher event for it (a scan skips the file being read).
+    #[test]
+    fn a_file_changed_while_it_is_read_is_read_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("folder");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("f.pdf"), "%TEST-HANG").unwrap();
+        let (mut w, rx) = worker(&root, tmp.path().join("search"));
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        w.rescan(&mut ix, &mut todo);
+        assert!(w.step(&mut ix, &mut todo));
+        assert!(todo.in_child.is_some());
+        std::fs::write(root.join("f.pdf"), "%TEST-HANG, changed").unwrap();
+        w.rescan(&mut ix, &mut todo);
+        assert!(todo.read.is_empty());
+        drain(&mut w, &mut ix, &mut todo, &rx);
+        assert!(ix.is_current("f.pdf"), "the old reading was kept");
+    }
+
+    /// Files left for later are queued again once a while has passed and nothing
+    /// else is to do.
+    #[test]
+    fn files_left_for_later_are_tried_again_after_a_while() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("folder");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("f.pdf"), "%TEST-HANG").unwrap();
+        std::fs::write(root.join("a.txt"), "words").unwrap();
+        let (mut w, rx) = worker(&root, tmp.path().join("search"));
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        w.rescan(&mut ix, &mut todo);
+        drain(&mut w, &mut ix, &mut todo, &rx);
+        assert_eq!(ix.later(), ["f.pdf"]);
+        w.queue_later(&ix, &mut todo, Duration::from_secs(3600));
+        assert!(todo.read.is_empty(), "too soon");
+        w.queue_later(&ix, &mut todo, Duration::ZERO);
+        assert_eq!(todo.read.iter().collect::<Vec<_>>(), ["f.pdf"]);
     }
 
     /// A watcher event for a file the index has as it is (a read, say) reads nothing.
