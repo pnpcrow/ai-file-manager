@@ -402,13 +402,13 @@ pub fn parse(query: &str, today: Date) -> SearchIntent {
         rest.push_str(&current);
     }
 
-    // "pdf말고" is "pdf 말고".
+    // "pdf말고" is "pdf 말고"; "잊지말고" is a word.
     let mut words: Vec<&str> = Vec::new();
     for word in rest.split_whitespace() {
         match ATTACHED_EXCLUDE
             .iter()
             .find_map(|x| Some((word.strip_suffix(x)?, *x)))
-            .filter(|(stem, _)| !stem.is_empty())
+            .filter(|(stem, _)| names_a_kind(stem))
         {
             Some((stem, x)) => words.extend([stem, x]),
             None => words.push(word),
@@ -727,6 +727,14 @@ fn kind_without_particle(word: &str) -> Option<String> {
         let stem = word.strip_suffix(p)?;
         (ext_word(stem).is_some() || kind_of(stem).is_some()).then(|| stem.to_string())
     })
+}
+
+/// Whether `word`, maybe with a particle, is a kind or an extension: "pdf는", "사진은".
+fn names_a_kind(word: &str) -> bool {
+    let lower = word.to_lowercase();
+    ext_word(&lower).is_some()
+        || kind_of(&lower).is_some()
+        || kind_without_particle(&lower).is_some()
 }
 
 /// The extension in ".pdf" or "*.pdf", without the dot.
@@ -1121,6 +1129,7 @@ mod tests {
             "보고서 pdf를 제외하고",
             "보고서 PDF말고",
             "보고서 .pdf는 말고",
+            "보고서 .pdf말고",
         ] {
             let i = p(q);
             assert_eq!(i.exclude_extensions, ["pdf"], "{q}");
@@ -1129,11 +1138,27 @@ mod tests {
         }
         let i = p("엑셀말고 보고서");
         assert_eq!(i.exclude_extensions, ["xlsx", "xls", "csv"]);
-        // A word, not a kind: left out as a word, as with a space.
-        let i = p("회의록말고 보고서");
+        let i = p("사진은빼고 보고서");
+        assert_eq!(i.exclude_extensions, p("사진 말고").exclude_extensions);
+        assert!(!i.exclude_extensions.is_empty() && i.exclude.is_empty());
+        // Not a kind before it: one word, nothing left out (히나타, PR #36).
+        for q in ["잊지말고", "가지말고", "살빼고", "회의록말고"] {
+            let i = p(q);
+            assert_eq!(i.keywords, [q], "{q}");
+            assert!(
+                i.exclude.is_empty() && i.exclude_extensions.is_empty(),
+                "{q}"
+            );
+        }
+        let i = p("면제외하고");
         assert_eq!(
-            (i.exclude, i.keywords),
-            (vec!["회의록".to_string()], vec!["보고서".to_string()])
+            (i.keywords, i.exclude),
+            (vec!["면제외".to_string()], vec![])
+        );
+        let i = p("살빼고 운동");
+        assert_eq!(
+            (i.keywords, i.exclude),
+            (vec!["살빼고".to_string(), "운동".to_string()], vec![])
         );
         // "제외" on its own only: "면제외" stays a word.
         assert_eq!(p("면제외").keywords, ["면제외"]);

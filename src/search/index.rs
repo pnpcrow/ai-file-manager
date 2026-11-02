@@ -1244,10 +1244,13 @@ mod tests {
             ("분기 보고서.md", "x"),
             ("분기 보고서.csv", "x"),
             ("회의록.csv", "x"),
+            ("잊지말고.mp3", "x"),
         ]);
         let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
         index_all(&mut ix);
         let found = |q: &str| names(&ix.search(&parse(q, today()), None, 10).unwrap());
+        // A word ending in 말고 is still a word (히나타, PR #36).
+        assert_eq!(found("잊지말고"), ["잊지말고.mp3"]);
         let mut got = found("pdf 보고서 pdf 말고");
         got.sort();
         assert_eq!(
