@@ -814,7 +814,7 @@ mod tests {
         /// Every text embedded, and whether it was a question.
         texts: Mutex<Vec<(String, bool)>>,
         /// How many more embeds answer that the model is being changed.
-        changing: AtomicUsize,
+        changing: Mutex<usize>,
     }
 
     impl Fake {
@@ -827,7 +827,7 @@ mod tests {
                 read_ms: AtomicU64::new(0),
                 embed_ms: AtomicU64::new(0),
                 texts: Mutex::new(Vec::new()),
-                changing: AtomicUsize::new(0),
+                changing: Mutex::new(0),
             })
         }
     }
@@ -847,14 +847,12 @@ mod tests {
             if self.fail.load(Ordering::SeqCst) {
                 return Err("model down".into());
             }
-            let changing = |n: usize| n.checked_sub(1);
-            if self
-                .changing
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, changing)
-                .is_ok()
-            {
+            let mut changing = self.changing.lock().unwrap();
+            if *changing > 0 {
+                *changing -= 1;
                 return Err(MODEL_CHANGING.into());
             }
+            drop(changing);
             Ok(texts
                 .iter()
                 .map(|t| {
@@ -1330,11 +1328,11 @@ mod tests {
     fn a_model_being_changed_is_waited_for_not_failed() {
         let s = setup();
         let fake = Fake::new("{}");
-        fake.changing.store(4, Ordering::SeqCst);
+        *fake.changing.lock().unwrap() = 4;
         let e = start(&s, Some(model()), fake.clone(), false);
         let st = wait(&e, "vectors", |s| s.phase == Phase::Ready && s.vectors == 3);
         assert_eq!(st.embed_error, None);
-        assert_eq!(fake.changing.load(Ordering::SeqCst), 0);
+        assert_eq!(*fake.changing.lock().unwrap(), 0);
     }
 
     #[test]
