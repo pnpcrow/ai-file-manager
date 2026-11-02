@@ -430,6 +430,13 @@ struct Shared {
     embed: Mutex<Option<EmbedChoice>>,
 }
 
+impl Inner {
+    /// A stop not yet taken up by the supervisor thread (and not withdrawn).
+    fn stop_waiting(&self) -> bool {
+        (self.stop_seen + 1..=self.stop_asked).any(|s| !self.stop_withdrawn.contains(&s))
+    }
+}
+
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
@@ -439,7 +446,7 @@ impl Shared {
     /// withdrawn), or the app closes.
     fn cancelled(&self) -> bool {
         let g = self.lock();
-        g.closing || (g.stop_seen + 1..=g.stop_asked).any(|s| !g.stop_withdrawn.contains(&s))
+        g.closing || g.stop_waiting()
     }
 
     fn send(&self, cmd: Cmd) {
@@ -554,7 +561,9 @@ impl RuntimeSupervisor {
             if let Some(why) = g.failed.get(&role) {
                 return Err(RuntimeError::Failed(role, why.clone()));
             }
-            if !g.swapping {
+            // A server about to be stopped (say for another model) is not handed out:
+            // the start asked for below is queued after its stop.
+            if !g.swapping && !g.stop_waiting() {
                 if let Some(r) = g.ready.as_ref().filter(|r| r.role == role) {
                     let target = target(role, r.port, r.key.clone(), r.caps.clone(), cfg);
                     g.in_flight += 1;
@@ -1209,6 +1218,8 @@ impl Worker {
                 self.shared.cv.notify_all();
                 return;
             }
+            // Not handed out any more (see `stop_waiting` for the stops not taken up).
+            g.ready = None;
         }
         self.restart_at = None;
         if let Some(r) = &self.running {

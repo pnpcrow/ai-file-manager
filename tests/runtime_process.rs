@@ -531,6 +531,32 @@ fn another_role_replaces_the_running_server() {
 }
 
 #[test]
+fn a_request_right_after_a_reload_gets_the_new_server() {
+    let _one = serial();
+    let w = world(&[Feature::Script]);
+    let seen = Arc::new(Launches::default());
+    let sup = RuntimeSupervisor::new(config(&w.layout, &["ok"], &seen));
+    let first = {
+        let ep = sup.endpoint(Role::Script).unwrap();
+        ask(&ep).unwrap();
+        pid_of(&sup)
+    };
+    for round in 0..3 {
+        sup.reload_on_next_use();
+        let ep = sup.endpoint(Role::Script).unwrap();
+        let answer = ask(&ep).expect("not the server being stopped");
+        assert_ne!(pid_of(&sup), first);
+        assert!(
+            answer.ends_with(&format!("pid {}", pid_of(&sup))),
+            "{answer}"
+        );
+        assert_eq!(seen.count(), round + 2);
+    }
+    assert!(gone(first));
+    sup.shutdown();
+}
+
+#[test]
 fn a_swap_waits_for_running_requests() {
     let _one = serial();
     let w = world(&[Feature::Script, Feature::Vision]);
