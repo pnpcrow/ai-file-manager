@@ -192,22 +192,22 @@ pub struct ModelFile {
 
 impl ModelFile {
     /// `path` as it is now; `None` when it cannot be read.
+    #[cfg(windows)]
     pub fn of(path: &std::path::Path) -> Option<ModelFile> {
-        #[cfg(windows)]
-        {
-            return of_windows(path);
-        }
-        #[cfg(not(windows))]
-        {
-            let m = fs::metadata(path).ok()?;
-            Some(ModelFile {
-                path: path.to_path_buf(),
-                size: m.len(),
-                modified: m.modified().ok(),
-                node: node_of(path, &m),
-                node_known: true,
-            })
-        }
+        of_windows(path)
+    }
+
+    /// `path` as it is now; `None` when it cannot be read.
+    #[cfg(not(windows))]
+    pub fn of(path: &std::path::Path) -> Option<ModelFile> {
+        let m = fs::metadata(path).ok()?;
+        Some(ModelFile {
+            path: path.to_path_buf(),
+            size: m.len(),
+            modified: m.modified().ok(),
+            node: node_of(path, &m),
+            node_known: true,
+        })
     }
 
     /// Whether this is the same file `other` was taken from. An unknown id (the
