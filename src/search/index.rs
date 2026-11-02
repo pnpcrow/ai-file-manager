@@ -1045,6 +1045,39 @@ mod tests {
         assert!(!ix.is_current("a.txt"));
     }
 
+    /// A file renamed over another right after it was written, with the same size
+    /// and time: the change time is often the same too (it ticks only every few
+    /// milliseconds), and only the inode tells them apart.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_renamed_over_at_once_is_not_current() {
+        use std::os::unix::fs::MetadataExt;
+        let t = setup(&[("a.txt", "four")]);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        let (p, other) = (t.root.join("a.txt"), t.root.join("other"));
+        let mut same_ctime = 0;
+        for _ in 0..200 {
+            fs::write(&other, "FOUR").unwrap();
+            fs::write(&p, "four").unwrap();
+            let then = fs::metadata(&p).unwrap().modified().unwrap();
+            let f = fs::File::options().write(true).open(&other).unwrap();
+            f.set_modified(then).unwrap();
+            drop(f);
+            ix.update("a.txt").unwrap();
+            fs::rename(&other, &p).unwrap();
+            let (known, now) = (ix.entry("a.txt").unwrap().stamp, fs::metadata(&p).unwrap());
+            if known[..2] == [now.ctime(), now.ctime_nsec()] {
+                same_ctime += 1;
+                assert!(!ix.is_current("a.txt"), "renamed over");
+                if same_ctime == 5 {
+                    break;
+                }
+            }
+        }
+        // A file system whose change time never repeats has nothing to check here.
+        println!("{same_ctime} renames kept the change time");
+    }
+
     #[test]
     fn filters_alone_list_matching_files_newest_first() {
         let t = setup(&[("a.pdf", "x"), ("b.txt", "y"), ("c.txt", "zz")]);
