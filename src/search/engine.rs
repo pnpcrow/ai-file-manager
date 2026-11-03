@@ -341,6 +341,8 @@ impl Drop for Engine {
     fn drop(&mut self) {
         self.stop_reading.store(true, Ordering::SeqCst);
         let _ = self.tx.send(Cmd::Stop);
+        // The question-reader thread is not joined; it ends on its own timeout
+        // (about 25s) or when the reply is ignored.
     }
 }
 
@@ -638,6 +640,12 @@ impl Worker {
         if todo.embed.is_empty() {
             return false;
         }
+        if self.reading_question.is_some() {
+            // One local server. Embedding would unload the question reader after
+            // swap_wait and cut the read short. Text above still runs. Embedding
+            // resumes once [`Cmd::QuestionRead`] has been handled.
+            return false;
+        }
         let rel = todo.embed.pop().expect("not empty");
         let models = self.models.clone();
         let mut embed = |t: &[String]| models.embed(&model, t, false);
@@ -889,6 +897,7 @@ impl Worker {
     fn handle(&mut self, cmd: Cmd, ix: &mut FolderIndex, todo: &mut Todo) {
         match cmd {
             Cmd::Search { id, question } => {
+                self.dismiss_stale_question();
                 self.commit(ix, todo);
                 self.refresh_model_key(ix, todo);
                 self.search(ix, id, &question);
@@ -902,6 +911,7 @@ impl Worker {
                 intent,
                 by_model,
             } => {
+                self.dismiss_stale_question();
                 self.commit(ix, todo);
                 self.refresh_model_key(ix, todo);
                 let answer = self.answer(ix, id, &question, intent, by_model, false);
@@ -971,6 +981,19 @@ impl Worker {
 
     fn is_latest(&self, id: u64) -> bool {
         self.latest.load(Ordering::SeqCst) == id
+    }
+
+    /// A question waiting to be read is no longer the latest: end its spinner now,
+    /// instead of when the read in flight finishes.
+    fn dismiss_stale_question(&mut self) {
+        let Some(waiting) = self.queued_question.take() else {
+            return;
+        };
+        if self.is_latest(waiting.id) {
+            self.queued_question = Some(waiting);
+        } else {
+            self.send(unread(&waiting.first));
+        }
     }
 
     /// The rules' answer first. When the model may add something, it is asked on
@@ -1151,6 +1174,26 @@ fn unread(first: &Answer) -> Answer {
 
 /// Asks the model on a thread named `aifm-qreader` and sends [`Cmd::QuestionRead`].
 /// False when the thread cannot be started.
+/// Sends [`Cmd::QuestionRead`] when dropped, including if the read panics.
+struct QuestionReply {
+    tx: Sender<Cmd>,
+    id: u64,
+    result: Option<Result<String, String>>,
+}
+
+impl Drop for QuestionReply {
+    fn drop(&mut self) {
+        let result = self
+            .result
+            .take()
+            .unwrap_or_else(|| Err("the question reader stopped".into()));
+        let _ = self.tx.send(Cmd::QuestionRead {
+            id: self.id,
+            result,
+        });
+    }
+}
+
 fn spawn_question_thread(
     id: u64,
     req: ChatRequest,
@@ -1160,8 +1203,18 @@ fn spawn_question_thread(
     std::thread::Builder::new()
         .name("aifm-qreader".into())
         .spawn(move || {
-            let result = models.read_question(&req);
-            let _ = tx.send(Cmd::QuestionRead { id, result });
+            let mut reply = QuestionReply {
+                tx,
+                id,
+                result: None,
+            };
+            let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                models.read_question(&req)
+            }));
+            reply.result = Some(match read {
+                Ok(r) => r,
+                Err(_) => Err("the question reader panicked".into()),
+            });
         })
         .is_ok()
 }
@@ -1226,6 +1279,12 @@ mod tests {
         max_in_flight: AtomicUsize,
         /// When the question contains this, the answer sorts oldest.
         oldest_word: Mutex<Option<String>>,
+        /// The next read panics, so the worker must still finish the search.
+        panic_read: AtomicBool,
+        /// The next `read_question` waits until the test releases it.
+        read_hold: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+        /// The next `embed` waits until the test releases it.
+        embed_hold: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     }
 
     impl Fake {
@@ -1242,8 +1301,56 @@ mod tests {
                 in_flight: AtomicUsize::new(0),
                 max_in_flight: AtomicUsize::new(0),
                 oldest_word: Mutex::new(None),
+                panic_read: AtomicBool::new(false),
+                read_hold: Mutex::new(None),
+                embed_hold: Mutex::new(None),
             })
         }
+
+        /// The next read or embed tells the test it has started, then waits.
+        fn arm(slot: &Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>) -> Gate {
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            *slot.lock().unwrap() = Some((entered_tx, release_rx));
+            Gate {
+                entered: entered_rx,
+                release: release_tx,
+            }
+        }
+
+        fn hold_next_read(self: &Arc<Self>) -> Gate {
+            Self::arm(&self.read_hold)
+        }
+
+        fn hold_next_embed(self: &Arc<Self>) -> Gate {
+            Self::arm(&self.embed_hold)
+        }
+    }
+
+    /// Lets a test hold the next model call until [`Gate::release`].
+    struct Gate {
+        entered: mpsc::Receiver<()>,
+        release: mpsc::Sender<()>,
+    }
+
+    impl Gate {
+        fn entered(&self) {
+            self.entered
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the model call started");
+        }
+
+        fn release(self) {
+            let _ = self.release.send(());
+        }
+    }
+
+    fn wait_out(gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>) {
+        let Some((entered, release)) = gate else {
+            return;
+        };
+        let _ = entered.send(());
+        let _ = release.recv();
     }
 
     impl Models for Fake {
@@ -1257,6 +1364,7 @@ mod tests {
             let mut seen = self.texts.lock().unwrap();
             seen.extend(texts.iter().map(|t| (t.clone(), q)));
             drop(seen);
+            wait_out(self.embed_hold.lock().unwrap().take());
             std::thread::sleep(Duration::from_millis(self.embed_ms.load(Ordering::SeqCst)));
             if self.fail.load(Ordering::SeqCst) {
                 return Err("model down".into());
@@ -1287,9 +1395,13 @@ mod tests {
         }
 
         fn read_question(&self, req: &ChatRequest) -> Result<String, String> {
+            if self.panic_read.load(Ordering::SeqCst) {
+                panic!("question reader");
+            }
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_in_flight.fetch_max(now, Ordering::SeqCst);
             self.reads.fetch_add(1, Ordering::SeqCst);
+            wait_out(self.read_hold.lock().unwrap().take());
             std::thread::sleep(Duration::from_millis(self.read_ms.load(Ordering::SeqCst)));
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             let oldest = self
@@ -2727,8 +2839,6 @@ mod tests {
         let e = start(&s, Some(model()), fake.clone(), true);
         wait(&e, "vectors", |s| s.phase == Phase::Ready && s.vectors == 3);
         let embeds = fake.embeds.load(Ordering::SeqCst);
-        // Slow enough that the first answer is taken before the second comes.
-        fake.read_ms.store(300, Ordering::SeqCst);
         e.search(1, "고양이 무거운 거");
         let all = answers(&e, 1, "first");
         let (first, last) = (&all[0], &all[all.len() - 1]);
@@ -2764,27 +2874,22 @@ mod tests {
         let fake = Fake::new(READS_NEWEST);
         let e = start(&s, Some(model()), fake.clone(), true);
         wait(&e, "vectors", |s| s.phase == Phase::Ready && s.vectors == 3);
-        fake.read_ms.store(400, Ordering::SeqCst);
+        let hold = fake.hold_next_read();
         // The model adds an order to question 1.
         e.search(1, "고양이 무거운 거");
+        hold.entered();
         // While the model reads question 1, question 2 comes. Its rules' answer does
         // not wait for that read.
-        wait_until("the read to start", || {
-            fake.in_flight.load(Ordering::SeqCst) == 1
-        });
-        let started = Instant::now();
         e.search(2, "예산");
         let mut got = Vec::new();
-        while !got.iter().any(|a: &Answer| a.id == 2) {
+        wait_until("question 2", || {
             if let Some(a) = e.take_answer() {
                 got.push(a);
             }
-            assert!(
-                started.elapsed() < Duration::from_millis(250),
-                "question 2 waited for the model"
-            );
-        }
+            got.iter().any(|a: &Answer| a.id == 2)
+        });
         assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1, "still reading 1");
+        hold.release();
         assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
         // Question 1 (maybe another tab's) still ends: its rules' answer, not reading,
         // and not the model's order.
@@ -2813,7 +2918,6 @@ mod tests {
         let s = setup();
         let (mut w, rx) = worker(&s.root, s.data.clone());
         let fake = Fake::new(READS_NEWEST);
-        fake.read_ms.store(400, Ordering::SeqCst);
         w.models = fake.clone();
         w.settings.read_questions = true;
         let mut ix = w.open().unwrap();
@@ -2821,6 +2925,7 @@ mod tests {
         w.rescan(&mut ix, &mut todo);
         while w.step(&mut ix, &mut todo) {}
         assert_eq!(ix.file_count(), 3);
+        let hold = fake.hold_next_read();
         w.latest.store(1, Ordering::SeqCst);
         w.handle(
             Cmd::Search {
@@ -2831,9 +2936,8 @@ mod tests {
             &mut todo,
         );
         assert!(w.reading_question.is_some(), "asked off the worker");
-        wait_until("the read to start", || {
-            fake.in_flight.load(Ordering::SeqCst) == 1
-        });
+        hold.entered();
+        assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
         std::fs::write(s.root.join("fresh.txt"), "새 문서 본문").unwrap();
         w.handle(
             Cmd::Changed(vec![s.root.join("fresh.txt")]),
@@ -2847,6 +2951,7 @@ mod tests {
         assert!(ix.entry("fresh.txt").is_some());
         assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
         assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
+        hold.release();
         let cmd = rx
             .recv_timeout(Duration::from_secs(5))
             .expect("the model's answer");
@@ -2861,6 +2966,171 @@ mod tests {
         assert!(last.by_model.sort);
     }
 
+    /// File vectors wait while a question is being read. The one local server would
+    /// otherwise drop the reader to embed. Text is still read, and embedding
+    /// resumes after the question's answer is in.
+    #[test]
+    fn no_file_is_embedded_while_a_question_is_being_read() {
+        let s = setup();
+        let (mut w, rx) = worker(&s.root, s.data.clone());
+        let fake = Fake::new(READS_NEWEST);
+        w.models = fake.clone();
+        w.settings.model = Some(model());
+        w.settings.read_questions = true;
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        w.handle(Cmd::SetModel(Some(model())), &mut ix, &mut todo);
+        w.rescan(&mut ix, &mut todo);
+        loop {
+            if todo.read.is_empty() && todo.in_child.is_none() {
+                break;
+            }
+            if !w.step(&mut ix, &mut todo) {
+                let cmd = rx.recv_timeout(Duration::from_secs(5)).expect("a read");
+                w.handle(cmd, &mut ix, &mut todo);
+            }
+        }
+        assert!(!todo.embed.is_empty(), "files are waiting to be embedded");
+        assert_eq!(fake.embeds.load(Ordering::SeqCst), 0);
+        let hold = fake.hold_next_read();
+        w.latest.store(1, Ordering::SeqCst);
+        w.handle(
+            Cmd::Search {
+                id: 1,
+                question: "고양이 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        hold.entered();
+        let during = fake.embeds.load(Ordering::SeqCst);
+        assert!(
+            during > 0,
+            "the question itself was embedded before the read"
+        );
+        assert!(!w.step(&mut ix, &mut todo), "embedding waits");
+        assert_eq!(fake.embeds.load(Ordering::SeqCst), during);
+        std::fs::write(s.root.join("fresh.txt"), "새 문서").unwrap();
+        w.handle(
+            Cmd::Changed(vec![s.root.join("fresh.txt")]),
+            &mut ix,
+            &mut todo,
+        );
+        assert!(
+            w.step(&mut ix, &mut todo),
+            "text is read during the question"
+        );
+        assert!(ix.entry("fresh.txt").is_some());
+        assert_eq!(fake.embeds.load(Ordering::SeqCst), during);
+        assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
+        hold.release();
+        let cmd = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the question");
+        w.handle(cmd, &mut ix, &mut todo);
+        assert!(w.reading_question.is_none());
+        assert!(w.step(&mut ix, &mut todo), "embedding resumes");
+        assert!(fake.embeds.load(Ordering::SeqCst) > during);
+    }
+
+    /// A question left waiting is ended as soon as a newer search arrives, while
+    /// the read in flight is still going, and it is not asked afterwards.
+    #[test]
+    fn a_stale_queued_question_gets_unread_right_away_and_reads_does_not_increase() {
+        let s = setup();
+        let (mut w, rx) = worker(&s.root, s.data.clone());
+        let fake = Fake::new(READS_NEWEST);
+        w.models = fake.clone();
+        w.settings.read_questions = true;
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        let hold = fake.hold_next_read();
+        w.latest.store(1, Ordering::SeqCst);
+        w.handle(
+            Cmd::Search {
+                id: 1,
+                question: "고양이 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        hold.entered();
+        w.latest.store(2, Ordering::SeqCst);
+        w.handle(
+            Cmd::Search {
+                id: 2,
+                question: "예산 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        assert!(w.queued_question.as_ref().is_some_and(|q| q.id == 2));
+        w.latest.store(3, Ordering::SeqCst);
+        w.handle(
+            Cmd::Search {
+                id: 3,
+                question: "예산".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        let early: Vec<Answer> = w.shared.lock().unwrap().answers.drain(..).collect();
+        let closed = |id: u64, answers: &[Answer]| {
+            answers.iter().filter(|a| a.id == id && !a.reading).count()
+        };
+        assert_eq!(closed(2, &early), 1, "question 2 ended with the new search");
+        assert!(early
+            .iter()
+            .filter(|a| a.id == 2)
+            .all(|a| !a.by_model.any()));
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
+        assert!(w.queued_question.is_none());
+        // Latest moved, and that search is not handled yet: the waiting question
+        // is ended from the in-flight result, not by starting another read.
+        w.latest.store(4, Ordering::SeqCst);
+        w.handle(
+            Cmd::Search {
+                id: 4,
+                question: "회의 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        assert!(w.queued_question.as_ref().is_some_and(|q| q.id == 4));
+        w.latest.store(5, Ordering::SeqCst);
+        hold.release();
+        let cmd = rx.recv_timeout(Duration::from_secs(5)).expect("question 1");
+        w.handle(cmd, &mut ix, &mut todo);
+        assert!(w.reading_question.is_none() && w.queued_question.is_none());
+        assert_eq!(
+            fake.reads.load(Ordering::SeqCst),
+            1,
+            "the stale question was not read"
+        );
+        let late: Vec<Answer> = w.shared.lock().unwrap().answers.drain(..).collect();
+        assert_eq!(closed(4, &late), 1);
+        assert!(late.iter().filter(|a| a.id == 4).all(|a| !a.by_model.any()));
+    }
+
+    /// A panic in the reader still ends the search, so the spinner does not stay.
+    #[test]
+    fn a_panicking_question_read_still_ends() {
+        let s = setup();
+        let fake = Fake::new(READS_NEWEST);
+        fake.panic_read.store(true, Ordering::SeqCst);
+        let e = start(&s, None, fake.clone(), true);
+        wait(&e, "read", |s| s.phase == Phase::Ready && s.files == 3);
+        let all = {
+            e.search(1, "고양이 무거운 거");
+            answers(&e, 1, "panic")
+        };
+        assert_eq!(all.len(), 2);
+        assert!(all[0].reading && !all[1].reading);
+        assert!(!all[1].by_model.any());
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 0);
+    }
+
     /// The question that arrives during a read is asked once that read finishes, and
     /// not at the same time. Its own answer is the one applied.
     #[test]
@@ -2870,12 +3140,11 @@ mod tests {
         *fake.oldest_word.lock().unwrap() = Some("회의".into());
         let e = start(&s, None, fake.clone(), true);
         wait(&e, "read", |s| s.phase == Phase::Ready && s.files == 3);
-        fake.read_ms.store(300, Ordering::SeqCst);
+        let hold = fake.hold_next_read();
         e.search(1, "고양이 무거운 거");
-        wait_until("the read to start", || {
-            fake.in_flight.load(Ordering::SeqCst) == 1
-        });
+        hold.entered();
         e.search(2, "회의 무거운 거");
+        hold.release();
         let mut got = Vec::new();
         wait_until("both questions to end", || {
             if let Some(a) = e.take_answer() {
@@ -2905,11 +3174,9 @@ mod tests {
         *fake.oldest_word.lock().unwrap() = Some("회의".into());
         let e = start(&s, None, fake.clone(), true);
         wait(&e, "read", |s| s.phase == Phase::Ready && s.files == 3);
-        fake.read_ms.store(300, Ordering::SeqCst);
+        let hold = fake.hold_next_read();
         e.search(1, "고양이 무거운 거");
-        wait_until("the read to start", || {
-            fake.in_flight.load(Ordering::SeqCst) == 1
-        });
+        hold.entered();
         e.search(2, "예산 무거운 거");
         let mut got = Vec::new();
         // Question 2 is accepted (queued) before question 3 replaces it. Both of
@@ -2935,6 +3202,7 @@ mod tests {
         });
         assert_eq!(fake.reads.load(Ordering::SeqCst), 1, "2 was not asked");
         assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
+        hold.release();
         wait_until("question 3 to end", || {
             if let Some(a) = e.take_answer() {
                 got.push(a);
@@ -2964,7 +3232,6 @@ mod tests {
         let s = setup();
         let (mut w, rx) = worker(&s.root, s.data.clone());
         let fake = Fake::new(READS_NEWEST);
-        fake.read_ms.store(250, Ordering::SeqCst);
         w.models = fake.clone();
         w.settings.read_questions = true;
         let mut ix = w.open().unwrap();
@@ -3006,7 +3273,7 @@ mod tests {
         let s = setup();
         let (mut w, rx) = worker(&s.root, s.data.clone());
         let fake = Fake::new(READS_NEWEST);
-        fake.read_ms.store(200, Ordering::SeqCst);
+        let hold = fake.hold_next_read();
         w.models = fake.clone();
         w.settings.read_questions = true;
         w.fail_question_thread = true;
@@ -3051,6 +3318,7 @@ mod tests {
             &mut todo,
         );
         assert!(w.queued_question.is_some());
+        hold.release();
         let cmd = rx
             .recv_timeout(Duration::from_secs(5))
             .expect("question 2's read");
@@ -3079,12 +3347,13 @@ mod tests {
         let fake = Fake::new(READS_NEWEST);
         let e = start(&s, Some(model()), fake.clone(), true);
         wait(&e, "vectors", |s| s.phase == Phase::Ready && s.vectors == 3);
-        // Embedding question 1 takes a while, so question 2 is there before the model
-        // would read question 1.
-        fake.embed_ms.store(50, Ordering::SeqCst);
+        // Question 1's vector is held, so question 2 is the latest before the model
+        // would be asked to read question 1.
+        let hold = fake.hold_next_embed();
         e.search(1, "고양이 최근에 바뀐 순");
+        hold.entered();
         e.search(2, "예산");
-        std::thread::sleep(Duration::from_millis(500));
+        hold.release();
         let until = Instant::now() + Duration::from_secs(30);
         let mut got = Vec::new();
         while !got.iter().any(|(id, _)| *id == 2) {
