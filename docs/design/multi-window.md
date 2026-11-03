@@ -834,34 +834,48 @@ it, and this repo does not patch a backend it does not compile.
 `AccessibilityDeactivated` into `Context::disable_accesskit`. Both flags
 are on the one shared `Context`.
 
-`initialize_window` runs on later frames too, not only when a window is
-born. `handle_viewport_output` calls `initialize_all_windows` (glow line
-1316), and that runs from the frame path at 719, from immediate viewports
-at 1415 and again through `handle_viewport_output` at 1525, and from
-`resumed` at 403. Steps 1 and 3 run only on the call that creates the
-window. A `created` flag is set in the `else` branch at 1096-1117, where
-`viewport.window` is still `None`. Steps 2 and 3 sit in `if created`,
-after that branch has a window, and do not run when the window was
-already there.
+The root window is not created in `initialize_window`.
+`GlutinWindowContext::new` builds it with `DisplayBuilder` (glow 941-952)
+and stores it on the root viewport with `egui_winit: None` (1038-1039).
+`initialize_window(ROOT)` at 1061 therefore takes the branch where
+`viewport.window` is already `Some`. A `created` flag set only in the
+`else` at 1096-1117 is false for that call. Putting `State::new` inside
+`if created` would skip the root, and the root would have no `State`.
 
-1. On that creating call only: build the native window hidden. Non-root
-   builders ask to be visible (`unwrap_or(true)` above). Override that to
-   hidden before `finalize_window`. Remember the builder's own visible
-   value.
-2. Still inside `if created`: build `State` and call `init_accesskit`
-   exactly once (`State::new` is glow line 1123, inside the
-   `get_or_insert_with` that starts at 1121). A later call does not build
-   a second adapter.
-3. Immediately after step 2, still inside `if created`: show the window
-   according to the builder's visible value (`Window::set_visible`). The
-   root's builder here is already hidden (`with_visible(false)` at line
-   159), so this step leaves the root hidden. eframe's `post_rendering`
-   (`epi_integration.rs` 308-312) shows the root after the first paint.
-   The next frame's `initialize_window` does not call `set_visible`, so
-   it does not hide the root again. A child that is later hidden with
-   `ViewportCommand::Visible(false)` is also left alone. Calling
-   `set_visible(builder.visible)` at the end of every `initialize_window`
-   would undo both of those.
+`State::new` stays unconditional, in `get_or_insert_with` (1121), as it
+is today. The first `initialize_window(ROOT)` builds the root `State`
+even though it did not create the window. A later call finds the `State`
+and does not build another.
+
+`initialize_window` also runs on later frames. `handle_viewport_output`
+calls `initialize_all_windows` (1316) from the frame path at 719, from
+immediate viewports at 1415 and again at 1525, and from `resumed` at 403.
+Those calls must not show or hide a window that already exists.
+
+Chosen split, not the alternative of keying the adapter on "this call
+created the `State`":
+
+1. Child windows only, and only in the creation branch (1096-1117, where
+   `window` is `None`): create the native window hidden. Non-root builders
+   ask to be visible (`unwrap_or(true)` above). Override that to hidden
+   before `finalize_window`. Remember the builder's own visible value.
+   Set `created` there. The root does not take this branch on desktop.
+2. `State::new` (line 1123) runs for every viewport whose `egui_winit` is
+   still `None`, root included. It is not inside `if created`.
+3. The root's adapter stays in the existing block at 266-278. That runs
+   after `initialize_window(ROOT)` has built the `State`, while the root
+   is still hidden (`with_visible(false)` at 159), and before
+   `post_rendering` (`epi_integration.rs` 308-312) shows it. Step 3, show
+   per builder, does not apply to the root. The root is shown only by
+   that first-frame `post_rendering`.
+4. For a child, still inside `if created` and immediately after its
+   `State` exists: call `init_accesskit` once, then
+   `Window::set_visible` from the builder. A later `initialize_window`
+   does not call `set_visible`, so a child hidden with
+   `ViewportCommand::Visible(false)` stays hidden, and the root stays
+   shown after `post_rendering`. Calling `set_visible(builder.visible)`
+   on every `initialize_window` would hide the root again (its builder
+   is `visible: false`) and would show that child again.
 
 Readers are a set of viewport ids, not a counter. `InitialTreeRequested`
 can arrive more than once for one window, so a counter climbs and may
@@ -900,7 +914,7 @@ windows silent.
 | Option | What changes | Cost |
 |---|---|---|
 | Upgrade eframe/egui | Move off 0.29.1 onto a release that already inits child adapters | No such release through 0.37.0. The bump rewrites viewports, moves the MSRV, and rewrites `Cargo.lock`. It does not fix the bug. |
-| Minimal patch of 0.29.1 | `[patch.crates-io]` or a vendored `eframe` path. Glow only: on the creating call, hidden create, one `init_accesskit` when `State` is built, then `set_visible`, plus the proxy field and the reader set | No new crate. `Cargo.lock` records the patched eframe instead of the registry crate. Wgpu is not in this patch. Rebase it when eframe is bumped. |
+| Minimal patch of 0.29.1 | `[patch.crates-io]` or a vendored `eframe` path. Glow only: `State::new` stays unconditional. Root adapter in the existing 266-278 block. Child show only in the window-creation branch. Plus the proxy field and the reader set | No new crate. `Cargo.lock` records the patched eframe instead of the registry crate. Wgpu is not in this patch. Rebase it when eframe is bumped. |
 | Upstream only | A PR to `emilk/egui` | The right long-term home. Current master still has the root-only call, and the 0.29 line will not gain it. The app would ship the bug until a release this repo can use. |
 
 Recommendation: the minimal patch, and send that same diff upstream so a
@@ -1060,7 +1074,7 @@ it stays serial.
 | PR 4 | Organize opened from a child on folder A stores `(window_id, A)`. The root folder's entries are not in `organize_proposals`. Switching that window's active pane to folder B clears the proposals and does not put B's paths into the plan. A new generate then pins `(window_id, B)` and the plan's `target_path`s are under B. Closing the opener clears the proposals, cancels the classify job, and sets `open_modal` false. Conflict scan from that child: folder A holds a colliding pair, the root folder holds a different pair, and `scan_folder_for_conflicts` records only A's paths. `OverwriteWithSource` on that item names A's files. Open only via `AiConflict` from that child (no generate), then scan: the opener is already that child, and the scan records A's paths, not the root's. A copy or move conflict from `perform_copy_or_move` is tagged `CopyMove` and keeps its `src` and `dst` after a scan's `clear` and after the pin breaks. The organize undo stack still has the pairs apply pushed. Theme editor opened from a child whose selection is a font file: "Use selected font" takes that file, and the root window's selection is not written into `selected_file`. A separate case: AI settings opened from a child still sends `Focus` for the root, as in `a_dialog_opened_in_a_second_window_brings_the_main_window_forward`. |
 | PR 5 | A fake in-flight request whose window id was closed does not change `status_text`. `shutdown_all` is not called. The supervisor's `in_flight` count is unchanged by the close. |
 | PR 6 | A folder argument `b"/tmp/caf\xe9"` is `Forwarded` to a v=2 primary and `OpenWindow.dir` equals that path. Today's failure, kept as a named case until the bump, is `Refusal::Rejected("other protocol version")`, not `Refusal::OtherVersion`. A v=1 `instance.json` makes the v=2 launch `Refusal::OtherVersion` and opens no window. A non-UTF-8 data directory on Unix still connects: the second launch is `Forwarded` while the primary is alive. On Unix, mode `000` on `instance.json` stays `OtherPrivileges` at once (`an_unreadable_instance_file_is_another_users`). The Windows delete-pending retry is not asserted on Unix, where `PermissionDenied` is final. It is a unit test of the function that classifies that error: Windows `PermissionDenied` is `Attempt::Again`, Unix `PermissionDenied` is `Final(OtherPrivileges)`. A `#[cfg(windows)]` test can also show a file that is unreadable and then readable ending as `Forwarded`. |
-| PR 7 | On a machine, with Orca, NVDA, and Narrator: a second window and Quick Look are announced (on Windows, the adapter was attached before the first show). Closing a child window keeps the root readable. Turning the reader off stops tree generation (Unix; Windows has no deactivation event). The root stays shown across later frames (`post_rendering` showed it, and `initialize_window` does not hide it again). A child hidden with `Visible(false)` stays hidden on the next frame. `ui_kit::heard` still checks one tree and does not replace that pass. |
+| PR 7 | On a machine, with Orca, NVDA, and Narrator: the root window's own tree is announced (its adapter was attached in the 266-278 block, before `post_rendering` showed it). A second window and Quick Look are announced (on Windows, the child adapter was attached before the first show). Closing a child window keeps the root readable. Turning the reader off stops tree generation (Unix; Windows has no deactivation event). The root stays shown across later frames. A child hidden with `Visible(false)` stays hidden on the next frame. `ui_kit::heard` still checks one tree and does not replace that pass. |
 
 On a machine, once, not in CI: Linux (X11 and a Wayland session) and Windows.
 Launch twice with a folder argument. The second process exits and one new
@@ -1088,7 +1102,7 @@ patched eframe is no longer the registry crate.
 | 4 | `fix(app): bind the organize window to the window that opened it` | At every site that sets `open_modal` true (766, 776, 780, 784, 480), store `win_idx` as the opener; reopening from another window replaces the opener and clears the previous pair's results. The menu (1316) and the sidebar (2045) reach 780 with that `win_idx`. `render_window` at 1352 does not pick `windows[0]`. The four callers `generate_organize_plan`, `generate_rename_plan`, `scan_folder_for_conflicts` (`ai_needle3.rs` 1258 and 2058), and `drive_image_names` (1346) then pin `(window_id, folder)` and use it, including the hint at 1377 and `render_image_names_bar` at 1839. `OverwriteWithSource` from a scan uses `copy_path_recursive` and has no undo (`apply_conflict_resolutions`, 1158-1190). Scan items and copy/move items need a `Scan` / `CopyMove` tag (or separate lists), because `ConflictItemAnalysis` (284-299) has neither and `clear()` at 1259 would wipe both. The undo stacks (661, 987) keep their own paths and are not cleared. The theme editor stores the same kind of opener and reads that window's selection for "Use selected font", not `selected_entry(0)` (`app.rs` 4049). AI settings only raise the root (`DialogHandoff`). |
 | 5 | `fix(ai): drop a result for a window that has closed` | Remember the window id on the UI side of a request. Ignore the result when that window is gone. Do not call `stop_all` or `shutdown_all`. The HTTP call runs to the end. `ureq` 2 has no cancel token, and killing `llama-server` would cancel every window. This is the chosen behavior. |
 | 6 | `fix(instance): round-trip a non-UTF-8 path` | `PROTOCOL` becomes 2. Unix `dir_hex` is hex of `OsStrExt::as_bytes`, decoded with `from_bytes`. Windows `dir_hex` is hex of little-endian `encode_wide` units, decoded with `from_wide`. `hex::decode`'s `OddLength` is `BAD_PATH` on both platforms. An odd byte count after a successful decode is `BAD_PATH` on Windows only. Tests and the module note (`src/instance.rs` 18-20, 1272-1303, 1390-1400, 1772-1781) use `PROTOCOL` and `PROTOCOL + 1`, not a hard-coded 2 as the other version. The Unix socket endpoint uses the same byte hex. The Windows pipe name stays the ASCII string in `instance.rs` 1121-1125. On Windows, `PermissionDenied` while reading `instance.json` retries. A pid mismatch stays `Again` (`src/instance.rs` 301-304), then `NotAnswering`. |
-| 7 | `fix(a11y): attach AccessKit to every viewport` | Patch eframe 0.29.1 glow only (`Cargo.toml` line 12). In the creation branch only (glow 1096-1117, `created`): create the window hidden, call `init_accesskit` once when `State::new` runs (line 1123), then `set_visible` from the builder. Later `initialize_window` calls (719, 1316, 1415, 1525, 403) do not call `set_visible`. Add the event-loop proxy to `GlutinWindowContext` (fields at 86-101 have none). Track readers as a set of viewport ids, and drop closed ids in `remove_viewports_not_in` (1249). Wgpu is upstream-only. No new crate. `Cargo.lock` may record the patched eframe. Section 4. Do not upgrade eframe for this. |
+| 7 | `fix(a11y): attach AccessKit to every viewport` | Patch eframe 0.29.1 glow only (`Cargo.toml` line 12). `State::new` stays unconditional in `get_or_insert_with` (1121). The root window already exists when `initialize_window(ROOT)` runs (1038-1039, call at 1061), so `created` is false and must not gate `State::new`. The root adapter stays in the block at 266-278, before `post_rendering` (312) shows the root. Child windows: creation branch 1096-1117 only, hidden create, then one `init_accesskit`, then `set_visible` from the builder. Later calls (719, 1316, 1415, 1525, 403) do not call `set_visible`. Step 3 does not apply to the root. Add the event-loop proxy to `GlutinWindowContext` (fields at 86-101 have none). Track readers as a set of viewport ids, and drop closed ids in `remove_viewports_not_in` (1249). Wgpu is upstream-only. No new crate. `Cargo.lock` may record the patched eframe. Section 4. Do not upgrade eframe for this. |
 | 8 | `feat(tty): draw a terminal dock in each window` | Later. Today one `TtyManager` dock stays on the root (`app.rs` 3935-3968, `active_dir_0`). A child can still retarget the session. A dock per window is a separate change and adds PTY sessions. |
 
 Not scheduled:
