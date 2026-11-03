@@ -224,11 +224,17 @@ pub struct Settings {
 enum Cmd {
     Search {
         id: u64,
+        /// The tab that asked. A later search from the same tab replaces a
+        /// question vector this one left waiting on a read.
+        tab: u64,
         question: String,
     },
     /// A reading changed by hand: searched as it is, without the rules or the model.
     SearchFor {
         id: u64,
+        /// The tab that asked. Same role as [`Cmd::Search`]'s tab: a later
+        /// search from this tab replaces a question vector left waiting.
+        tab: u64,
         question: String,
         intent: SearchIntent,
         by_model: Filled,
@@ -317,19 +323,33 @@ impl Engine {
     /// Reads `question` with the rules and answers at once; when the question reader
     /// is on and the rules left a cue, a second answer with the same id adds what the
     /// model read.
-    pub fn search(&self, id: u64, question: &str) {
+    ///
+    /// `tab` is the tab asking. While a read is in flight the question vector waits,
+    /// and a later search from the same tab replaces that waiting vector: the tab
+    /// shows only its latest search. Another tab keeps its own.
+    pub fn search(&self, id: u64, question: &str, tab: u64) {
         self.latest.store(id, Ordering::SeqCst);
         let _ = self.tx.send(Cmd::Search {
             id,
+            tab,
             question: question.to_string(),
         });
     }
 
     /// Searches with a reading the user changed (a filter removed or edited).
-    pub fn search_for(&self, id: u64, question: &str, intent: SearchIntent, by_model: Filled) {
+    /// `tab` is the tab asking, as in [`Self::search`].
+    pub fn search_for(
+        &self,
+        id: u64,
+        question: &str,
+        intent: SearchIntent,
+        by_model: Filled,
+        tab: u64,
+    ) {
         self.latest.store(id, Ordering::SeqCst);
         let _ = self.tx.send(Cmd::SearchFor {
             id,
+            tab,
             question: question.to_string(),
             intent,
             by_model,
@@ -401,17 +421,21 @@ struct Worker {
     /// The latest question waiting for [`Self::reading_question`] to finish. An
     /// older waiting question has already been ended with the rules' answer.
     queued_question: Option<PendingQuestion>,
-    /// Question vectors skipped because a read was in flight, one per search
-    /// id. A folder has a single [`Engine::latest`], so a second tab's search
-    /// must not replace the first tab's entry. Embedded together after that
-    /// read, before the next one starts, including ids that are no longer
-    /// latest. Embedding during the read would swap the one server off the
-    /// reader after [`crate::llm::supervisor::SupervisorConfig::swap_wait`]
-    /// (10s) while the read may still be inside [`READER_ANSWER`] (15s).
+    /// Question vectors skipped because a read was in flight, the newest one
+    /// of each tab. That tab shows only its latest search, so an earlier
+    /// vector from it is replaced and not embedded: embedding it would spend
+    /// the gap before the next read on a result the tab has dropped. Another
+    /// tab keeps its own. A folder has a single [`Engine::latest`], and one
+    /// slot for the whole folder is how the second tab used to stay `Off`.
+    /// Embedded together after that read, before the next one starts,
+    /// including a tab that is no longer latest. Embedding during the read
+    /// would swap the one server off the reader after
+    /// [`crate::llm::supervisor::SupervisorConfig::swap_wait`] (10s) while the
+    /// read may still be inside [`READER_ANSWER`] (15s).
     ///
     /// `answer` does not remove these. A cache hit is a different search, and
-    /// clearing every id but that one (or any other id) is how the second tab
-    /// used to lose its vector. Flush takes the whole list before it embeds.
+    /// clearing every tab but that one (or any other tab) is how the second
+    /// tab used to lose its vector. Flush takes the whole list before it embeds.
     deferred_embeds: Vec<DeferredEmbed>,
     /// Finished question reads since the last file embed, counted only while
     /// files were still waiting. At [`QUESTION_READS_PER_EMBED`] one file is
@@ -425,6 +449,8 @@ struct Worker {
 /// A question given to the model, on the reader thread or waiting for it.
 struct PendingQuestion {
     id: u64,
+    /// The tab that asked.
+    tab: u64,
     question: String,
     rules: SearchIntent,
     /// The rules' answer already sent, with `reading` set. Sent again with
@@ -435,6 +461,8 @@ struct PendingQuestion {
 
 /// A question vector held until no read is using the one local server.
 struct DeferredEmbed {
+    /// The tab that asked. A later search from this tab replaces the entry.
+    tab: u64,
     id: u64,
     question: String,
     intent: SearchIntent,
@@ -1003,17 +1031,18 @@ impl Worker {
 
     fn handle(&mut self, cmd: Cmd, ix: &mut FolderIndex, todo: &mut Todo) {
         match cmd {
-            Cmd::Search { id, question } => {
+            Cmd::Search { id, tab, question } => {
                 self.dismiss_stale_question();
                 self.commit(ix, todo);
                 self.refresh_model_key(ix, todo);
-                self.search(ix, todo, id, &question);
+                self.search(ix, todo, tab, id, &question);
                 if self.model_moved {
                     self.follow_model_file(ix, todo);
                 }
             }
             Cmd::SearchFor {
                 id,
+                tab,
                 question,
                 intent,
                 by_model,
@@ -1021,7 +1050,7 @@ impl Worker {
                 self.dismiss_stale_question();
                 self.commit(ix, todo);
                 self.refresh_model_key(ix, todo);
-                let answer = self.answer(ix, id, &question, intent, by_model, false);
+                let answer = self.answer(ix, tab, id, &question, intent, by_model, false);
                 self.send(answer);
                 if self.model_moved {
                     self.follow_model_file(ix, todo);
@@ -1112,12 +1141,13 @@ impl Worker {
     /// The question vector is embedded here only when no read is in flight. A read
     /// already running keeps the extract server; embedding would ask for the embed
     /// server and cut that read. The vector is filled in after the read, before
-    /// the next one starts ([`Self::embed_deferred_questions`]).
-    fn search(&mut self, ix: &mut FolderIndex, todo: &mut Todo, id: u64, question: &str) {
+    /// the next one starts ([`Self::embed_deferred_questions`]). A later search
+    /// from the same tab replaces that vector; a different tab keeps its own.
+    fn search(&mut self, ix: &mut FolderIndex, todo: &mut Todo, tab: u64, id: u64, question: &str) {
         let today = today();
         let rules = parse(question, today);
         let ask = self.settings.read_questions && intent::worth_asking(&rules, question);
-        let first = self.answer(ix, id, question, rules.clone(), Filled::default(), ask);
+        let first = self.answer(ix, tab, id, question, rules.clone(), Filled::default(), ask);
         self.send(first.clone());
         if !ask {
             return;
@@ -1131,6 +1161,7 @@ impl Worker {
             todo,
             PendingQuestion {
                 id,
+                tab,
                 question: question.to_string(),
                 rules,
                 first,
@@ -1207,7 +1238,7 @@ impl Worker {
             {
                 // Nothing added, or the answer was thrown away: the rules stand.
                 Ok(r) if r.by_model.any() => {
-                    self.answer(ix, id, &job.question, r.intent, r.by_model, false)
+                    self.answer(ix, job.tab, id, &job.question, r.intent, r.by_model, false)
                 }
                 _ => unread(&job.first),
             }
@@ -1268,14 +1299,17 @@ impl Worker {
         }
     }
 
-    /// Every question vector skipped in [`Self::answer`] while a read was in
-    /// flight. Words were already sent. This sends each search again with its
-    /// vector, still before the next read starts, including a search another
-    /// tab has replaced as [`Engine::latest`]. The one that is still queued
-    /// keeps that vector on its rules answer, so a reader result that adds
-    /// nothing does not put the words-only answer back. The others are not
-    /// going to be read: their vector arrives with the reader already finished,
-    /// or the spinner would come back for a question the reader skipped.
+    /// The newest question vector each tab skipped in [`Self::answer`] while a
+    /// read was in flight. Words were already sent. This sends each of those
+    /// searches again with its vector, still before the next read starts,
+    /// including a tab another search has replaced as [`Engine::latest`]. An
+    /// earlier search from the same tab is not here: that tab shows only its
+    /// latest, and embedding the one it replaced would delay the next read.
+    /// The one that is still queued keeps that vector on its rules answer, so
+    /// a reader result that adds nothing does not put the words-only answer
+    /// back. The others are not going to be read: their vector arrives with
+    /// the reader already finished, or the spinner would come back for a
+    /// question the reader skipped.
     fn embed_deferred_questions(&mut self, ix: &mut FolderIndex, todo: &mut Todo) {
         let pending = std::mem::take(&mut self.deferred_embeds);
         if pending.is_empty() {
@@ -1288,6 +1322,7 @@ impl Worker {
         for pending in pending {
             let mut answer = self.answer(
                 ix,
+                pending.tab,
                 pending.id,
                 &pending.question,
                 pending.intent,
@@ -1306,19 +1341,26 @@ impl Worker {
         }
     }
 
-    /// One pending vector for `id`. A later search with the same id replaces
-    /// it. Any other id stays: that is the other tab's search.
+    /// The newest pending vector for this tab. A later search from the same
+    /// tab replaces it; the one it replaces is not embedded. Any other tab
+    /// stays.
     fn remember_deferred(&mut self, pending: DeferredEmbed) {
-        if let Some(slot) = self.deferred_embeds.iter_mut().find(|d| d.id == pending.id) {
+        if let Some(slot) = self
+            .deferred_embeds
+            .iter_mut()
+            .find(|d| d.tab == pending.tab)
+        {
             *slot = pending;
         } else {
             self.deferred_embeds.push(pending);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn answer(
         &mut self,
         ix: &FolderIndex,
+        tab: u64,
         id: u64,
         question: &str,
         intent: SearchIntent,
@@ -1353,7 +1395,9 @@ impl Worker {
                     // follows in [`Self::embed_deferred_questions`]. Stored even
                     // when this id is no longer latest: the other tab's search
                     // is already in the list, and this one must not drop it.
+                    // The same tab's earlier vector is replaced instead.
                     self.remember_deferred(DeferredEmbed {
+                        tab,
                         id,
                         question: question.to_string(),
                         intent: intent.clone(),
@@ -1835,6 +1879,7 @@ mod tests {
         w.handle(
             Cmd::Search {
                 id: 7,
+                tab: 7,
                 question: "slow".into(),
             },
             &mut ix,
@@ -1998,7 +2043,7 @@ mod tests {
 
     /// The final answer to `q`.
     fn ask(e: &Engine, id: u64, q: &str) -> Answer {
-        e.search(id, q);
+        e.search(id, q, id);
         answers(e, id, q).pop().unwrap()
     }
 
@@ -2246,7 +2291,15 @@ mod tests {
         *fake.changing.lock().unwrap() = 1;
         w.question_vector = Some(("stale".into(), vec![0.0; 4]));
         let question = "고양이 사진".to_string();
-        w.handle(Cmd::Search { id: 1, question }, &mut ix, &mut todo);
+        w.handle(
+            Cmd::Search {
+                id: 1,
+                tab: 1,
+                question,
+            },
+            &mut ix,
+            &mut todo,
+        );
         assert!(!w.model_moved && w.question_vector.is_none());
         assert_eq!(fake.embeds.load(Ordering::SeqCst), embeds + 1);
         keys.push(ix.model_key().unwrap().to_string());
@@ -2284,6 +2337,7 @@ mod tests {
         w.handle(
             Cmd::Search {
                 id: 2,
+                tab: 2,
                 question: "예산".into(),
             },
             &mut ix,
@@ -2300,6 +2354,7 @@ mod tests {
         w.handle(
             Cmd::SearchFor {
                 id: 3,
+                tab: 3,
                 question,
                 intent,
                 by_model,
@@ -2314,7 +2369,7 @@ mod tests {
         w.model_moved = true;
         let embeds = fake.embeds.load(Ordering::SeqCst);
         let q = "고양이";
-        let a = w.answer(&ix, 3, q, parse(q, today()), Filled::default(), false);
+        let a = w.answer(&ix, 3, 3, q, parse(q, today()), Filled::default(), false);
         assert_eq!(a.meaning, Meaning::Failed(MODEL_CHANGING.into()));
         assert_eq!(fake.embeds.load(Ordering::SeqCst), embeds);
     }
@@ -2360,6 +2415,7 @@ mod tests {
         w.handle(
             Cmd::Search {
                 id: 1,
+                tab: 1,
                 question: "고양이".into(),
             },
             &mut ix,
@@ -2432,6 +2488,7 @@ mod tests {
         w.handle(
             Cmd::SearchFor {
                 id: 1,
+                tab: 1,
                 question: "고양이".into(),
                 intent,
                 by_model: Filled::default(),
@@ -3108,7 +3165,7 @@ mod tests {
         let e = start(&s, Some(model()), fake.clone(), true);
         wait(&e, "vectors", |s| s.phase == Phase::Ready && s.vectors == 3);
         let embeds = fake.embeds.load(Ordering::SeqCst);
-        e.search(1, "고양이 무거운 거");
+        e.search(1, "고양이 무거운 거", 1);
         let all = answers(&e, 1, "first");
         let (first, last) = (&all[0], &all[all.len() - 1]);
         assert!(first.reading && !first.by_model.any(), "{first:?}");
@@ -3145,11 +3202,11 @@ mod tests {
         wait(&e, "vectors", |s| s.phase == Phase::Ready && s.vectors == 3);
         let hold = fake.hold_next_read();
         // The model adds an order to question 1.
-        e.search(1, "고양이 무거운 거");
+        e.search(1, "고양이 무거운 거", 1);
         hold.entered();
         // While the model reads question 1, question 2 comes. Its rules' answer does
         // not wait for that read.
-        e.search(2, "예산");
+        e.search(2, "예산", 2);
         let mut got = Vec::new();
         wait_until("question 2", || {
             if let Some(a) = e.take_answer() {
@@ -3213,6 +3270,7 @@ mod tests {
         w.handle(
             Cmd::Search {
                 id: 1,
+                tab: 1,
                 question: "고양이 무거운 거".into(),
             },
             &mut ix,
@@ -3280,6 +3338,7 @@ mod tests {
         w.handle(
             Cmd::Search {
                 id: 1,
+                tab: 1,
                 question: "고양이 무거운 거".into(),
             },
             &mut ix,
@@ -3354,6 +3413,7 @@ mod tests {
         w.handle(
             Cmd::Search {
                 id,
+                tab: id,
                 question: "고양이 무거운 거".into(),
             },
             ix,
@@ -3403,6 +3463,7 @@ mod tests {
             w.handle(
                 Cmd::Search {
                     id: next_id,
+                    tab: next_id,
                     question: "고양이 무거운 거".into(),
                 },
                 &mut ix,
@@ -3500,7 +3561,7 @@ mod tests {
         });
         let file_embeds = fake.file_embeds.load(Ordering::SeqCst);
         let hold = fake.hold_next_read();
-        e.search(1, "고양이 무거운 거");
+        e.search(1, "고양이 무거운 거", 1);
         hold.entered();
         assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
         std::fs::write(s.root.join("fresh.txt"), "새 문서 본문").unwrap();
@@ -3554,6 +3615,7 @@ mod tests {
         w.handle(
             Cmd::Search {
                 id: 2,
+                tab: 2,
                 question: "예산 무거운 거".into(),
             },
             &mut ix,
@@ -3602,8 +3664,9 @@ mod tests {
 
     /// Two tabs share one engine, and the engine has one `latest`. While a read
     /// is in flight, tab 1 searches B and tab 2 searches C. B is not latest.
-    /// Both still get a vector after the read. A cache hit for a third search
-    /// must not drop either of them: clearing every deferred id except the one
+    /// The tab is carried on the search, and it is not the search id. Both
+    /// still get a vector after the read. A cache hit for a third search
+    /// must not drop either of them: clearing every deferred tab except the one
     /// just answered is the overwrite this guards against. On main both vectors
     /// were embedded during the read, so B ended [`Meaning::Used`].
     #[test]
@@ -3618,6 +3681,7 @@ mod tests {
         w.handle(
             Cmd::Search {
                 id: 2,
+                tab: 1,
                 question: "예산 무거운 거".into(),
             },
             &mut ix,
@@ -3626,15 +3690,18 @@ mod tests {
         w.handle(
             Cmd::Search {
                 id: 3,
+                tab: 2,
                 question: "회의 무거운 거".into(),
             },
             &mut ix,
             &mut todo,
         );
         // Same text as the read already in flight: a cache hit, no embed.
+        // A third tab, so the hit is not either search above.
         w.handle(
             Cmd::Search {
                 id: 4,
+                tab: 9,
                 question: "고양이 무거운 거".into(),
             },
             &mut ix,
@@ -3665,6 +3732,161 @@ mod tests {
         assert!(!last(2).reading, "tab 1 is not the question being read");
         assert_eq!(last(3).meaning, Meaning::Used);
         assert!(last(3).reading);
+        let _ = next;
+    }
+
+    /// The same tab searches twice while a read is in flight. The tab shows
+    /// the later search, so only that question is embedded once the read has
+    /// finished, and before the next read starts. Embedding the earlier one
+    /// would spend that gap on a result the tab has already dropped.
+    #[test]
+    fn the_same_tab_embeds_only_its_last_search_during_a_read() {
+        let s = setup();
+        let (mut w, rx, fake, mut ix, mut todo) = waiting_to_embed(&s);
+        let hold = ask_held(&mut w, &mut ix, &mut todo, &fake, 1);
+        let embeds = fake.embeds.load(Ordering::SeqCst);
+        let question_embeds = || {
+            fake.texts
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, question)| *question)
+                .map(|(text, _)| text.clone())
+                .collect::<Vec<_>>()
+        };
+        let questions_before = question_embeds();
+
+        // Both are tab 8, and the later one is already the latest search.
+        w.latest.store(3, Ordering::SeqCst);
+        w.handle(
+            Cmd::Search {
+                id: 2,
+                tab: 8,
+                question: "예산 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        w.handle(
+            Cmd::Search {
+                id: 3,
+                tab: 8,
+                question: "회의 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        assert_eq!(fake.embeds.load(Ordering::SeqCst), embeds);
+        assert_eq!(fake.embeds_during_read.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
+
+        let next = fake.hold_next_read();
+        finish_held(&mut w, &mut ix, &mut todo, &rx, hold);
+        next.entered();
+        assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fake.embeds.load(Ordering::SeqCst),
+            embeds + 1,
+            "the search this tab replaced was embedded too"
+        );
+        assert_eq!(fake.embeds_during_read.load(Ordering::SeqCst), 0);
+        let after = question_embeds();
+        let added = &after[questions_before.len()..];
+        assert_eq!(added.len(), 1, "{added:?}");
+        assert!(
+            added[0].contains("회의"),
+            "the last search is the one embedded: {added:?}"
+        );
+        assert!(
+            added.iter().all(|t| !t.contains("예산")),
+            "the earlier search was embedded: {added:?}"
+        );
+        let answers: Vec<Answer> = w.shared.lock().unwrap().answers.iter().cloned().collect();
+        assert!(
+            answers
+                .iter()
+                .filter(|a| a.id == 2)
+                .all(|a| a.meaning != Meaning::Used),
+            "the replaced search was given a vector"
+        );
+        let last = answers.iter().rfind(|a| a.id == 3).unwrap();
+        assert_eq!(last.meaning, Meaning::Used);
+        assert!(last.reading, "the last search is the one read next");
+        let _ = next;
+    }
+
+    /// [`Worker::remember_deferred`] keeps one vector per tab, the newest.
+    /// Removing that replacement pushes every search id, so the search this
+    /// tab already replaced is still in [`Worker::deferred_embeds`], and this
+    /// fails. The other tab's search stays: one slot for the folder would
+    /// drop it, and this fails that too.
+    #[test]
+    fn the_same_tab_does_not_keep_a_deferred_search_it_replaced() {
+        let s = setup();
+        let (mut w, rx, fake, mut ix, mut todo) = waiting_to_embed(&s);
+        let hold = ask_held(&mut w, &mut ix, &mut todo, &fake, 1);
+        let embeds = fake.embeds.load(Ordering::SeqCst);
+
+        // Latest is already the other tab. Tab 10 asks twice; tab 11 once.
+        w.latest.store(4, Ordering::SeqCst);
+        w.handle(
+            Cmd::Search {
+                id: 2,
+                tab: 10,
+                question: "예산 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        w.handle(
+            Cmd::Search {
+                id: 3,
+                tab: 10,
+                question: "회의 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        w.handle(
+            Cmd::Search {
+                id: 4,
+                tab: 11,
+                question: "반려묘 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        assert_eq!(fake.embeds.load(Ordering::SeqCst), embeds);
+        let kept: Vec<(u64, u64)> = w.deferred_embeds.iter().map(|d| (d.tab, d.id)).collect();
+        assert_eq!(
+            kept,
+            vec![(10, 3), (11, 4)],
+            "removing the per-tab replacement keeps the search this tab replaced"
+        );
+
+        let next = fake.hold_next_read();
+        finish_held(&mut w, &mut ix, &mut todo, &rx, hold);
+        next.entered();
+        assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fake.embeds.load(Ordering::SeqCst),
+            embeds + 2,
+            "a search the tab replaced was embedded"
+        );
+        assert_eq!(fake.embeds_during_read.load(Ordering::SeqCst), 0);
+        let answers: Vec<Answer> = w.shared.lock().unwrap().answers.iter().cloned().collect();
+        let last = |id: u64| answers.iter().rfind(|a| a.id == id).unwrap();
+        assert!(
+            answers
+                .iter()
+                .filter(|a| a.id == 2)
+                .all(|a| a.meaning != Meaning::Used),
+            "the replaced search was given a vector"
+        );
+        assert_eq!(last(3).meaning, Meaning::Used);
+        assert!(!last(3).reading, "tab 10 is not the question being read");
+        assert_eq!(last(4).meaning, Meaning::Used);
+        assert!(last(4).reading);
         let _ = next;
     }
 
@@ -3699,6 +3921,7 @@ mod tests {
         w.handle(
             Cmd::Search {
                 id: 2,
+                tab: 2,
                 question: "예산 무거운 거".into(),
             },
             &mut ix,
@@ -3921,6 +4144,7 @@ mod tests {
         w.handle(
             Cmd::Search {
                 id: 1,
+                tab: 1,
                 question: "고양이 무거운 거".into(),
             },
             &mut ix,
@@ -3931,6 +4155,7 @@ mod tests {
         w.handle(
             Cmd::Search {
                 id: 2,
+                tab: 2,
                 question: "예산 무거운 거".into(),
             },
             &mut ix,
@@ -3941,6 +4166,7 @@ mod tests {
         w.handle(
             Cmd::Search {
                 id: 3,
+                tab: 3,
                 question: "예산".into(),
             },
             &mut ix,
@@ -3964,6 +4190,7 @@ mod tests {
         w.handle(
             Cmd::Search {
                 id: 4,
+                tab: 4,
                 question: "회의 무거운 거".into(),
             },
             &mut ix,
@@ -4001,6 +4228,7 @@ mod tests {
         w.handle(
             Cmd::Search {
                 id: 1,
+                tab: 1,
                 question: "고양이 무거운 거".into(),
             },
             &mut ix,
@@ -4011,6 +4239,7 @@ mod tests {
         w.handle(
             Cmd::Search {
                 id: 2,
+                tab: 2,
                 question: "예산 무거운 거".into(),
             },
             &mut ix,
@@ -4021,6 +4250,7 @@ mod tests {
         w.handle(
             Cmd::SearchFor {
                 id: 3,
+                tab: 3,
                 question: "예산".into(),
                 intent: parse("예산", today()),
                 by_model: Filled::default(),
@@ -4067,7 +4297,7 @@ mod tests {
         let e = start(&s, None, fake.clone(), true);
         wait(&e, "read", |s| s.phase == Phase::Ready && s.files == 3);
         let all = {
-            e.search(1, "고양이 무거운 거");
+            e.search(1, "고양이 무거운 거", 1);
             answers(&e, 1, "panic")
         };
         assert_eq!(all.len(), 2);
@@ -4086,9 +4316,9 @@ mod tests {
         let e = start(&s, None, fake.clone(), true);
         wait(&e, "read", |s| s.phase == Phase::Ready && s.files == 3);
         let hold = fake.hold_next_read();
-        e.search(1, "고양이 무거운 거");
+        e.search(1, "고양이 무거운 거", 1);
         hold.entered();
-        e.search(2, "회의 무거운 거");
+        e.search(2, "회의 무거운 거", 2);
         hold.release();
         let mut got = Vec::new();
         wait_until("both questions to end", || {
@@ -4120,9 +4350,9 @@ mod tests {
         let e = start(&s, None, fake.clone(), true);
         wait(&e, "read", |s| s.phase == Phase::Ready && s.files == 3);
         let hold = fake.hold_next_read();
-        e.search(1, "고양이 무거운 거");
+        e.search(1, "고양이 무거운 거", 1);
         hold.entered();
-        e.search(2, "예산 무거운 거");
+        e.search(2, "예산 무거운 거", 2);
         let mut got = Vec::new();
         // Question 2 is accepted (queued) before question 3 replaces it. Both of
         // its answers would already be here if it had lost to question 3 first.
@@ -4137,7 +4367,7 @@ mod tests {
             "question 2 ended before it was waiting"
         );
         assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
-        e.search(3, "회의 무거운 거");
+        e.search(3, "회의 무거운 거", 3);
         // Question 2 is ended before question 1's read finishes, and is not asked.
         wait_until("question 2 to end", || {
             if let Some(a) = e.take_answer() {
@@ -4185,6 +4415,7 @@ mod tests {
         w.handle(
             Cmd::Search {
                 id: 1,
+                tab: 1,
                 question: "고양이 무거운 거".into(),
             },
             &mut ix,
@@ -4228,6 +4459,7 @@ mod tests {
         w.handle(
             Cmd::Search {
                 id: 1,
+                tab: 1,
                 question: "고양이 무거운 거".into(),
             },
             &mut ix,
@@ -4246,6 +4478,7 @@ mod tests {
         w.handle(
             Cmd::Search {
                 id: 2,
+                tab: 2,
                 question: "예산 무거운 거".into(),
             },
             &mut ix,
@@ -4257,6 +4490,7 @@ mod tests {
         w.handle(
             Cmd::Search {
                 id: 3,
+                tab: 3,
                 question: "회의 무거운 거".into(),
             },
             &mut ix,
@@ -4295,9 +4529,9 @@ mod tests {
         // Question 1's vector is held, so question 2 is the latest before the model
         // would be asked to read question 1.
         let hold = fake.hold_next_embed();
-        e.search(1, "고양이 최근에 바뀐 순");
+        e.search(1, "고양이 최근에 바뀐 순", 1);
         hold.entered();
-        e.search(2, "예산");
+        e.search(2, "예산", 2);
         hold.release();
         let until = Instant::now() + Duration::from_secs(30);
         let mut got = Vec::new();
@@ -4330,7 +4564,7 @@ mod tests {
             date: true,
             ..Filled::default()
         };
-        e.search_for(2, ".txt 예산", edited.clone(), by);
+        e.search_for(2, ".txt 예산", edited.clone(), by, 2);
         let b = answers(&e, 2, "edited").pop().unwrap();
         assert_eq!(b.intent, edited);
         assert_eq!(b.by_model, by);
