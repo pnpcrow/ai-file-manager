@@ -144,7 +144,27 @@ pub fn apply(intent: &mut SearchIntent, by: &mut Filled, edit: Edit, today: Date
             intent.sort = None;
             by.sort = false;
         }
-        Edit::Remove(Field::ExcludeKind) => intent.exclude_extensions.clear(),
+        Edit::Remove(Field::ExcludeKind) => {
+            // "−png" under a photo search put png out of the photos. Taking the
+            // chip off puts it back. "−.pdf" with nothing being looked for only
+            // stops leaving pdf out: it does not start a search for pdf.
+            let excluded = std::mem::take(&mut intent.exclude_extensions);
+            if !intent.extensions.is_empty() {
+                for (_, exts) in KIND_ALIASES {
+                    let same_kind = intent.extensions.iter().any(|e| exts.contains(&e.as_str()));
+                    if !same_kind {
+                        continue;
+                    }
+                    for e in *exts {
+                        if excluded.iter().any(|x| x == e)
+                            && !intent.extensions.iter().any(|x| x == e)
+                        {
+                            intent.extensions.push((*e).to_string());
+                        }
+                    }
+                }
+            }
+        }
         Edit::Remove(Field::Exclude(i)) => {
             if i < intent.exclude.len() {
                 let w = intent.exclude.remove(i);
@@ -329,7 +349,30 @@ mod tests {
         let mut i = parse("보고서 pdf 말고", today());
         apply(&mut i, &mut by, Edit::Remove(Field::ExcludeKind), today());
         assert!(i.exclude_extensions.is_empty());
+        assert!(
+            i.extensions.is_empty(),
+            "−.pdf does not start a search for pdf"
+        );
         assert!(chips(&i, by).is_empty());
+    }
+
+    /// "png말고 사진" shows photos and −png. Removing −png looks for png again.
+    /// Removing −.pdf when no kind is looked for still looks for nothing
+    /// (히나타, PR #38).
+    #[test]
+    fn removing_png_from_the_left_out_kinds_puts_it_back() {
+        let mut i = parse("png말고 사진", today());
+        let mut by = Filled::default();
+        assert_eq!(i.exclude_extensions, ["png"]);
+        assert!(!i.extensions.iter().any(|e| e == "png"));
+        apply(&mut i, &mut by, Edit::Remove(Field::ExcludeKind), today());
+        assert!(i.exclude_extensions.is_empty());
+        let mut got = i.extensions.clone();
+        got.sort();
+        assert_eq!(got, ["gif", "heic", "jpeg", "jpg", "png", "webp"]);
+        let mut i = parse("보고서 pdf 말고", today());
+        apply(&mut i, &mut by, Edit::Remove(Field::ExcludeKind), today());
+        assert!(i.extensions.is_empty() && i.exclude_extensions.is_empty());
     }
 
     #[test]
