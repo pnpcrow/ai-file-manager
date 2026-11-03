@@ -46,6 +46,21 @@ const DEBOUNCE: Duration = Duration::from_secs(2);
 /// a newer question do not wait for it.
 const READER_LOAD: Duration = Duration::from_secs(10);
 const READER_ANSWER: Duration = Duration::from_secs(15);
+/// Finished question reads, while files are still waiting to be embedded, before
+/// one file is embedded between those reads.
+///
+/// The supervisor runs one local server. Embedding loads the embedding model and
+/// unloads the question reader, so a file must not be embedded while a read is in
+/// flight or that read is cut short. A user who presses Enter again and again
+/// queues the next read before the worker can embed, and the pending files would
+/// then wait for the whole session.
+///
+/// Three leaves a short burst of questions on the reader, and still embeds one
+/// file often enough that the queue moves. Nothing else in the worker paces this
+/// trade (commits and the reader timeouts are about other waits). One would swap
+/// models after every answer. The embed runs only after the finished read has
+/// been taken off the worker and before the next read starts.
+const QUESTION_READS_PER_EMBED: usize = 3;
 
 /// The models search may use; local only.
 pub trait Models: Send + Sync {
@@ -141,6 +156,9 @@ pub enum Phase {
         done: usize,
         total: usize,
     },
+    /// Files still need vectors, and embedding is waiting until the question
+    /// reader is free. Not [`Ready`](Phase::Ready): the meaning index is behind.
+    WaitingToEmbed,
     Ready,
     /// The index cannot be opened.
     Failed(String),
@@ -268,6 +286,7 @@ impl Engine {
             reread_key_after: None,
             reading_question: None,
             queued_question: None,
+            question_reads_since_embed: 0,
             #[cfg(test)]
             fail_question_thread: false,
         };
@@ -375,6 +394,10 @@ struct Worker {
     /// The latest question waiting for [`Self::reading_question`] to finish. An
     /// older waiting question has already been ended with the rules' answer.
     queued_question: Option<PendingQuestion>,
+    /// Finished question reads since the last file embed, counted only while
+    /// files were still waiting. At [`QUESTION_READS_PER_EMBED`] one file is
+    /// embedded between reads.
+    question_reads_since_embed: usize,
     /// Tests set this so a question read ends without starting a thread.
     #[cfg(test)]
     fail_question_thread: bool,
@@ -524,11 +547,10 @@ impl Worker {
             }
             if todo.in_child.is_none() {
                 self.commit(&mut ix, &mut todo);
-                // Embedding paused for a question read ([`Worker::step`]) also
-                // lands here, so [`Phase::Ready`] can show while files are still
-                // waiting to be embedded. Left as it is: the next embed publishes
-                // [`Phase::Embedding`] again.
-                self.publish(&ix, Phase::Ready);
+                // `step` also stops here when a question read is holding the one
+                // local server and files are still waiting to be embedded. That
+                // is [`Phase::WaitingToEmbed`], not [`Phase::Ready`].
+                self.publish_idle(&ix, &todo);
             }
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => {
@@ -549,6 +571,32 @@ impl Worker {
             s.vectors = vectors;
             s.vectors_full = full;
         });
+    }
+
+    /// [`Phase::Ready`] when nothing is waiting on the question reader, and
+    /// [`Phase::WaitingToEmbed`] when file embedding is deferred for a read.
+    fn publish_idle(&self, ix: &FolderIndex, todo: &Todo) {
+        let phase = if self.embedding_deferred(ix, todo) {
+            Phase::WaitingToEmbed
+        } else {
+            Phase::Ready
+        };
+        self.publish(ix, phase);
+    }
+
+    /// Files still need vectors, and embedding is not in a backoff.
+    fn files_waiting_to_embed(&self, ix: &FolderIndex, todo: &Todo) -> bool {
+        self.embed_backlog(ix, todo) && todo.embed_after.is_none_or(|t| Instant::now() >= t)
+    }
+
+    /// Files still need vectors, whether or not a backoff is keeping them waiting.
+    fn embed_backlog(&self, ix: &FolderIndex, todo: &Todo) -> bool {
+        self.settings.model.is_some() && !todo.embed.is_empty() && !ix.vectors_full()
+    }
+
+    /// A question read is in flight and files would be embedded if it were not.
+    fn embedding_deferred(&self, ix: &FolderIndex, todo: &Todo) -> bool {
+        self.reading_question.is_some() && self.files_waiting_to_embed(ix, todo)
     }
 
     fn rescan(&self, ix: &mut FolderIndex, todo: &mut Todo) {
@@ -638,22 +686,28 @@ impl Worker {
         if self.refresh_model_key(ix, todo) {
             return true;
         }
-        if todo.embed_after.is_some_and(|t| Instant::now() < t) || ix.vectors_full() {
-            return false;
-        }
-        if todo.embed.is_empty() {
+        if !self.files_waiting_to_embed(ix, todo) {
             return false;
         }
         if self.reading_question.is_some() {
             // One local server. Embedding would unload the question reader after
-            // swap_wait and cut the read short. Text above still runs. Embedding
-            // resumes once [`Cmd::QuestionRead`] has been handled.
+            // swap_wait and cut the read short. Text above still runs. A file is
+            // embedded between reads, every [`QUESTION_READS_PER_EMBED`] finished
+            // question reads, so a stream of questions cannot hold the queue.
             return false;
         }
+        self.embed_one_file(ix, todo, &model);
+        true
+    }
+
+    /// Embeds the next waiting file. The caller has already decided that no
+    /// question read is in flight.
+    fn embed_one_file(&mut self, ix: &mut FolderIndex, todo: &mut Todo, model: &EmbedModel) {
+        self.question_reads_since_embed = 0;
         let rel = todo.embed.pop().expect("not empty");
         let models = self.models.clone();
-        let mut embed = |t: &[String]| models.embed(&model, t, false);
-        match ix.embed_file(&rel, &model, &mut embed) {
+        let mut embed = |t: &[String]| models.embed(model, t, false);
+        match ix.embed_file(&rel, model, &mut embed) {
             Ok(_) => {
                 todo.changing_since = None;
                 self.set_status(|s| s.embed_error = None);
@@ -671,7 +725,7 @@ impl Worker {
                 todo.embed.push(rel);
                 self.follow_model_file(ix, todo);
                 todo.embed_after = Some(Instant::now() + MODEL_CHANGE_WAIT);
-                return true;
+                return;
             }
             Err(e) => {
                 todo.changing_since = None;
@@ -694,7 +748,6 @@ impl Worker {
                 total: todo.embed_total,
             },
         );
-        true
     }
 
     /// After one file is read (or forgotten).
@@ -783,7 +836,7 @@ impl Worker {
         todo.embed_after = None;
         self.set_status(|s| s.embed_error = None);
         self.remember_stamp(stamped);
-        self.publish(ix, Phase::Ready);
+        self.publish_idle(ix, todo);
     }
 
     /// Stores `stamped` unless its id is unknown and it has no change time. That
@@ -971,7 +1024,7 @@ impl Worker {
                     self.read_one(ix, todo);
                 }
             }
-            Cmd::QuestionRead { id, result } => self.complete_question(ix, id, result),
+            Cmd::QuestionRead { id, result } => self.complete_question(ix, todo, id, result),
             Cmd::Stop => {}
         }
     }
@@ -1079,7 +1132,13 @@ impl Worker {
     }
 
     /// The reader thread's answer for `id`. A result for some other id is ignored.
-    fn complete_question(&mut self, ix: &FolderIndex, id: u64, result: Result<String, String>) {
+    fn complete_question(
+        &mut self,
+        ix: &mut FolderIndex,
+        todo: &mut Todo,
+        id: u64,
+        result: Result<String, String>,
+    ) {
         if self.reading_question.as_ref().is_none_or(|q| q.id != id) {
             return;
         }
@@ -1097,7 +1156,36 @@ impl Worker {
             unread(&job.first)
         };
         self.send(answer);
+        // The read is no longer in flight. One file may be embedded here, before
+        // the next read starts, so a stream of questions cannot starve the queue.
+        self.yield_one_embed(ix, todo);
         self.launch_queued();
+    }
+
+    /// After a question read has finished, and before the next one starts: every
+    /// [`QUESTION_READS_PER_EMBED`] such reads, embed one waiting file.
+    fn yield_one_embed(&mut self, ix: &mut FolderIndex, todo: &mut Todo) {
+        debug_assert!(
+            self.reading_question.is_none(),
+            "an embed between reads would cut the read in flight"
+        );
+        if !self.embed_backlog(ix, todo) {
+            self.question_reads_since_embed = 0;
+            return;
+        }
+        // A backoff is not a free server. Leave the count so the next read after
+        // the wait still moves toward one embed.
+        if !self.files_waiting_to_embed(ix, todo) {
+            return;
+        }
+        self.question_reads_since_embed += 1;
+        if self.question_reads_since_embed < QUESTION_READS_PER_EMBED {
+            return;
+        }
+        let Some(model) = self.settings.model.clone() else {
+            return;
+        };
+        self.embed_one_file(ix, todo, &model);
     }
 
     /// Starts the waiting question when it is still the latest one.
@@ -1275,6 +1363,10 @@ mod tests {
     struct Fake {
         fail: AtomicBool,
         embeds: AtomicUsize,
+        /// File embeds (`for_question` is false).
+        file_embeds: AtomicUsize,
+        /// Embeds of either kind that started while a question read was in flight.
+        embeds_during_read: AtomicUsize,
         reads: AtomicUsize,
         reading: String,
         /// How long reading a question takes.
@@ -1303,6 +1395,8 @@ mod tests {
             Arc::new(Fake {
                 fail: AtomicBool::new(false),
                 embeds: AtomicUsize::new(0),
+                file_embeds: AtomicUsize::new(0),
+                embeds_during_read: AtomicUsize::new(0),
                 reads: AtomicUsize::new(0),
                 reading: reading.into(),
                 read_ms: AtomicU64::new(0),
@@ -1372,10 +1466,19 @@ mod tests {
             q: bool,
         ) -> Result<Vec<Vec<f32>>, String> {
             self.embeds.fetch_add(1, Ordering::SeqCst);
+            if !q {
+                self.file_embeds.fetch_add(1, Ordering::SeqCst);
+            }
+            if self.in_flight.load(Ordering::SeqCst) > 0 {
+                self.embeds_during_read.fetch_add(1, Ordering::SeqCst);
+            }
             let mut seen = self.texts.lock().unwrap();
             seen.extend(texts.iter().map(|t| (t.clone(), q)));
             drop(seen);
-            wait_out(self.embed_hold.lock().unwrap().take());
+            // Drop the lock before waiting. The guard would otherwise live for
+            // the whole wait, and arming the next hold would deadlock.
+            let embed_gate = self.embed_hold.lock().unwrap().take();
+            wait_out(embed_gate);
             std::thread::sleep(Duration::from_millis(self.embed_ms.load(Ordering::SeqCst)));
             if self.fail.load(Ordering::SeqCst) {
                 return Err("model down".into());
@@ -1412,7 +1515,10 @@ mod tests {
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_in_flight.fetch_max(now, Ordering::SeqCst);
             self.reads.fetch_add(1, Ordering::SeqCst);
-            wait_out(self.read_hold.lock().unwrap().take());
+            // Drop the lock before waiting. The guard would otherwise live for
+            // the whole wait, and arming the next hold would deadlock.
+            let read_gate = self.read_hold.lock().unwrap().take();
+            wait_out(read_gate);
             std::thread::sleep(Duration::from_millis(self.read_ms.load(Ordering::SeqCst)));
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             let oldest = self
@@ -1467,6 +1573,7 @@ mod tests {
             reread_key_after: None,
             reading_question: None,
             queued_question: None,
+            question_reads_since_embed: 0,
             fail_question_thread: false,
         };
         let mut ix = w.open().unwrap();
@@ -1508,6 +1615,7 @@ mod tests {
             reread_key_after: None,
             reading_question: None,
             queued_question: None,
+            question_reads_since_embed: 0,
             fail_question_thread: false,
         };
         (w, rx)
@@ -3042,6 +3150,222 @@ mod tests {
         assert!(w.reading_question.is_none());
         assert!(w.step(&mut ix, &mut todo), "embedding resumes");
         assert!(fake.embeds.load(Ordering::SeqCst) > during);
+    }
+
+    /// Files are read and waiting to be embedded; nothing has been embedded yet.
+    fn waiting_to_embed(s: &Setup) -> (Worker, Receiver<Cmd>, Arc<Fake>, FolderIndex, Todo) {
+        let (mut w, rx) = worker(&s.root, s.data.clone());
+        let fake = Fake::new(READS_NEWEST);
+        w.models = fake.clone();
+        w.settings.model = Some(model());
+        w.settings.read_questions = true;
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        w.handle(Cmd::SetModel(Some(model())), &mut ix, &mut todo);
+        w.rescan(&mut ix, &mut todo);
+        loop {
+            if todo.read.is_empty() && todo.in_child.is_none() {
+                break;
+            }
+            if !w.step(&mut ix, &mut todo) {
+                let cmd = rx.recv_timeout(Duration::from_secs(5)).expect("a read");
+                w.handle(cmd, &mut ix, &mut todo);
+            }
+        }
+        assert!(!todo.embed.is_empty(), "files are waiting to be embedded");
+        assert_eq!(fake.file_embeds.load(Ordering::SeqCst), 0);
+        (w, rx, fake, ix, todo)
+    }
+
+    /// Starts a question read and waits until it is in flight.
+    fn ask_held(
+        w: &mut Worker,
+        ix: &mut FolderIndex,
+        todo: &mut Todo,
+        fake: &Arc<Fake>,
+        id: u64,
+    ) -> Gate {
+        let hold = fake.hold_next_read();
+        w.latest.store(id, Ordering::SeqCst);
+        w.handle(
+            Cmd::Search {
+                id,
+                question: "고양이 무거운 거".into(),
+            },
+            ix,
+            todo,
+        );
+        hold.entered();
+        assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
+        hold
+    }
+
+    /// Lets the held read finish and handles its answer on the worker.
+    fn finish_held(
+        w: &mut Worker,
+        ix: &mut FolderIndex,
+        todo: &mut Todo,
+        rx: &Receiver<Cmd>,
+        hold: Gate,
+    ) {
+        hold.release();
+        let cmd = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("question read");
+        w.handle(cmd, ix, todo);
+    }
+
+    /// A question that is already waiting is started as soon as the one in flight
+    /// finishes, which used to leave embedding no turn. Every
+    /// [`QUESTION_READS_PER_EMBED`] finished reads, one file is embedded in that
+    /// gap, and never while a read is in flight.
+    #[test]
+    fn a_stream_of_questions_still_embeds_between_reads() {
+        let s = setup();
+        let (mut w, rx, fake, mut ix, mut todo) = waiting_to_embed(&s);
+        let mut hold = ask_held(&mut w, &mut ix, &mut todo, &fake, 1);
+        let base = fake.file_embeds.load(Ordering::SeqCst);
+        for done in 1..=u64::try_from(QUESTION_READS_PER_EMBED * 2).unwrap() {
+            let during = fake.file_embeds.load(Ordering::SeqCst);
+            assert!(
+                !w.step(&mut ix, &mut todo),
+                "no embed while a read is in flight"
+            );
+            assert_eq!(fake.file_embeds.load(Ordering::SeqCst), during);
+            assert_eq!(fake.embeds_during_read.load(Ordering::SeqCst), 0);
+            let next_id = done + 1;
+            let done_n = usize::try_from(done).unwrap();
+            w.latest.store(next_id, Ordering::SeqCst);
+            w.handle(
+                Cmd::Search {
+                    id: next_id,
+                    question: "고양이 무거운 거".into(),
+                },
+                &mut ix,
+                &mut todo,
+            );
+            assert!(w.queued_question.as_ref().is_some_and(|q| q.id == next_id));
+            let next = fake.hold_next_read();
+            finish_held(&mut w, &mut ix, &mut todo, &rx, hold);
+            next.entered();
+            assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
+            assert_eq!(w.reading_question.as_ref().map(|q| q.id), Some(next_id));
+            assert_eq!(
+                fake.embeds_during_read.load(Ordering::SeqCst),
+                0,
+                "an embed ran while a read was in flight"
+            );
+            assert_eq!(
+                fake.file_embeds.load(Ordering::SeqCst),
+                base + done_n / QUESTION_READS_PER_EMBED
+            );
+            assert_eq!(
+                w.question_reads_since_embed,
+                done_n % QUESTION_READS_PER_EMBED
+            );
+            hold = next;
+        }
+        let _ = hold;
+    }
+
+    /// An embed, and a finished read with nothing left to embed, both start the
+    /// count over. A later stream waits a full [`QUESTION_READS_PER_EMBED`] again.
+    #[test]
+    fn the_question_read_embed_counter_resets() {
+        let s = setup();
+        let (mut w, rx, fake, mut ix, mut todo) = waiting_to_embed(&s);
+        let hold = ask_held(&mut w, &mut ix, &mut todo, &fake, 1);
+        finish_held(&mut w, &mut ix, &mut todo, &rx, hold);
+        let hold = ask_held(&mut w, &mut ix, &mut todo, &fake, 2);
+        finish_held(&mut w, &mut ix, &mut todo, &rx, hold);
+        assert_eq!(w.question_reads_since_embed, 2);
+        assert_eq!(fake.file_embeds.load(Ordering::SeqCst), 0);
+
+        assert!(w.step(&mut ix, &mut todo), "an idle embed");
+        assert_eq!(fake.file_embeds.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            w.question_reads_since_embed, 0,
+            "an embed starts the count over"
+        );
+
+        let hold = ask_held(&mut w, &mut ix, &mut todo, &fake, 3);
+        finish_held(&mut w, &mut ix, &mut todo, &rx, hold);
+        let hold = ask_held(&mut w, &mut ix, &mut todo, &fake, 4);
+        finish_held(&mut w, &mut ix, &mut todo, &rx, hold);
+        assert_eq!(w.question_reads_since_embed, 2);
+        assert_eq!(
+            fake.file_embeds.load(Ordering::SeqCst),
+            1,
+            "two reads after a reset do not embed"
+        );
+
+        todo.embed.clear();
+        let hold = ask_held(&mut w, &mut ix, &mut todo, &fake, 5);
+        finish_held(&mut w, &mut ix, &mut todo, &rx, hold);
+        assert_eq!(
+            w.question_reads_since_embed, 0,
+            "nothing pending clears the count"
+        );
+        assert_eq!(fake.file_embeds.load(Ordering::SeqCst), 1);
+
+        todo.embed = ix.pending_embeddings();
+        todo.embed.reverse();
+        assert!(!todo.embed.is_empty(), "files are waiting again");
+        let hold = ask_held(&mut w, &mut ix, &mut todo, &fake, 6);
+        finish_held(&mut w, &mut ix, &mut todo, &rx, hold);
+        let hold = ask_held(&mut w, &mut ix, &mut todo, &fake, 7);
+        finish_held(&mut w, &mut ix, &mut todo, &rx, hold);
+        assert_eq!(fake.file_embeds.load(Ordering::SeqCst), 1);
+        assert_eq!(w.question_reads_since_embed, 2);
+        let hold = ask_held(&mut w, &mut ix, &mut todo, &fake, 8);
+        finish_held(&mut w, &mut ix, &mut todo, &rx, hold);
+        assert_eq!(fake.file_embeds.load(Ordering::SeqCst), 2);
+        assert_eq!(w.question_reads_since_embed, 0);
+        assert_eq!(fake.embeds_during_read.load(Ordering::SeqCst), 0);
+    }
+
+    /// While a question read holds embedding back, the status is not Ready.
+    /// Ready is published only once the waiting file has been embedded.
+    #[test]
+    fn embedding_deferred_for_a_question_is_not_ready() {
+        let s = setup();
+        let fake = Fake::new(READS_NEWEST);
+        let e = start(&s, Some(model()), fake.clone(), true);
+        wait(&e, "vectors", |st| {
+            st.phase == Phase::Ready && st.vectors == 3
+        });
+        let file_embeds = fake.file_embeds.load(Ordering::SeqCst);
+        let hold = fake.hold_next_read();
+        e.search(1, "고양이 무거운 거");
+        hold.entered();
+        assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
+        std::fs::write(s.root.join("fresh.txt"), "새 문서 본문").unwrap();
+        e.rescan();
+        let st = wait(&e, "deferred", |st| {
+            st.phase == Phase::WaitingToEmbed && st.files == 4
+        });
+        assert_eq!(st.vectors, 3);
+        assert_eq!(fake.file_embeds.load(Ordering::SeqCst), file_embeds);
+        assert_eq!(fake.embeds_during_read.load(Ordering::SeqCst), 0);
+        let until = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < until {
+            assert_ne!(e.status().phase, Phase::Ready);
+            assert_eq!(fake.file_embeds.load(Ordering::SeqCst), file_embeds);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        hold.release();
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let st = e.status();
+            if st.phase == Phase::Ready {
+                assert_eq!(st.vectors, 4, "Ready while a file was still waiting");
+                assert_eq!(st.files, 4);
+                break;
+            }
+            assert!(Instant::now() < until, "embedding did not finish: {st:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(fake.file_embeds.load(Ordering::SeqCst) > file_embeds);
     }
 
     /// A question left waiting is ended as soon as a newer search arrives, while
