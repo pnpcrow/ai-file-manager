@@ -265,7 +265,7 @@ impl ContentSearch {
         self.next_id += 1;
         let id = self.next_id;
         if let Some(e) = self.engine(&root, ctx) {
-            e.search(id, &question);
+            e.search(id, &question, tab);
             if let Some(t) = self.tabs.get_mut(&tab) {
                 t.current = Some(id);
                 t.searching = true;
@@ -291,7 +291,7 @@ impl ContentSearch {
         self.next_id += 1;
         let id = self.next_id;
         if let Some(e) = self.engine(&root, ctx) {
-            e.search_for(id, &question, intent, by);
+            e.search_for(id, &question, intent, by, tab);
             if let Some(t) = self.tabs.get_mut(&tab) {
                 t.current = Some(id);
                 t.searching = true;
