@@ -169,6 +169,8 @@ impl EmbedModel {
     /// `None` when that file cannot be read: the key already in use stays, instead
     /// of a different key built from nothing.
     pub fn index_key(&self) -> Option<String> {
+        #[cfg(test)]
+        INDEX_KEY_READS.with(|n| n.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
         let sha = self.pinned_feature().map(|f| {
             let m = crate::llm::manifest::Manifest::pinned();
             m.feature(f)
@@ -345,6 +347,25 @@ pub fn chunks(text: &str) -> Vec<String> {
             .map_or(back, |ws| ws + 1);
     }
     out
+}
+
+// How many times EmbedModel::index_key has read a key on this thread.
+#[cfg(test)]
+thread_local! {
+    static INDEX_KEY_READS: std::sync::atomic::AtomicUsize =
+        const { std::sync::atomic::AtomicUsize::new(0) };
+}
+
+/// The count from [`reset_index_key_reads`].
+#[cfg(test)]
+pub(crate) fn index_key_reads() -> usize {
+    INDEX_KEY_READS.with(|n| n.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// Starts the count [`index_key_reads`] returns at zero.
+#[cfg(test)]
+pub(crate) fn reset_index_key_reads() {
+    INDEX_KEY_READS.with(|n| n.store(0, std::sync::atomic::Ordering::SeqCst));
 }
 
 /// Hash of a file's first and last MiB. `None` when it cannot be read, so the

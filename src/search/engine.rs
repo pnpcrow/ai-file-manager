@@ -28,6 +28,9 @@ const COMMIT_AFTER: Duration = Duration::from_secs(2);
 const EMBED_BACKOFF: Duration = Duration::from_secs(60);
 /// The wait before embedding again while the model is being changed.
 const MODEL_CHANGE_WAIT: Duration = Duration::from_millis(500);
+/// After a stamp is refused, the key (the file's first and last MiB) is not
+/// read again on every idle tick. A change of size or time still reads at once.
+const STAMP_REREAD_WAIT: Duration = Duration::from_secs(30);
 /// How long the model may be "being changed" before it counts as failing: a server
 /// that never catches up is waited for like one that is down.
 const MODEL_CHANGE_CAP: Duration = Duration::from_secs(30);
@@ -240,6 +243,8 @@ impl Engine {
             question_vector: None,
             model_moved: false,
             keyed_file: None,
+            refused_stamp: None,
+            reread_key_after: None,
         };
         std::thread::Builder::new()
             .name("aifm-search".into())
@@ -333,6 +338,10 @@ struct Worker {
     /// stop, Unload all, a crash, or another engine restarting the server, the
     /// answer is Ok and there is no [`MODEL_CHANGING`] to recompute the key.
     keyed_file: Option<ModelFile>,
+    /// The file whose stamp was refused (unknown id, no change time).
+    refused_stamp: Option<ModelFile>,
+    /// When that file's key may be read again.
+    reread_key_after: Option<Instant>,
 }
 
 /// Whether `rel` is read by a child process (a PDF or docx), by its name.
@@ -730,9 +739,32 @@ impl Worker {
             .as_ref()
             .is_some_and(|s| !s.node_known && s.node[3] == 0)
         {
+            // Kept so the next ticks can see it is the same file without reading
+            // the key. A later tick past [`STAMP_REREAD_WAIT`] tries again, in
+            // case the id or the change time can be read then.
+            self.refused_stamp = stamped;
+            self.reread_key_after = Some(Instant::now() + STAMP_REREAD_WAIT);
             return;
         }
+        self.refused_stamp = None;
+        self.reread_key_after = None;
         self.keyed_file = stamped;
+    }
+
+    /// Whether `now` is the file whose stamp was refused, and the wait to read
+    /// its key again has not passed. Path, size and modified time only: the
+    /// refused node is unknown, so it must not be compared as an id.
+    fn stamp_reread_waiting(&self, now: Option<&ModelFile>) -> bool {
+        let (Some(seen), Some(until)) = (&self.refused_stamp, self.reread_key_after) else {
+            return false;
+        };
+        let Some(now) = now else {
+            return false;
+        };
+        Instant::now() < until
+            && seen.path == now.path
+            && seen.size == now.size
+            && seen.modified == now.modified
     }
 
     /// The user's model file as it is now, before its bytes are read for the key.
@@ -771,15 +803,22 @@ impl Worker {
         if Self::same_model_file(self.keyed_file.as_ref(), now.as_ref()) {
             return false;
         }
-        // Taken above, before this read. A failed read keeps the key and the stamp.
-        let Some(key) = model.index_key() else {
+        if self.stamp_reread_waiting(now.as_ref()) {
+            return false;
+        }
+        // Stamp, then the key, once. The same read [`stamp_and_key`] uses
+        // everywhere else, so a rewrite during the read is not stored as this
+        // file. [`set_model_with_key`](FolderIndex::set_model_with_key) does not
+        // read it again.
+        let (stamped, key) = self.stamp_and_key();
+        let Some(key) = key else {
             return false;
         };
         if ix.model_key() == Some(key.as_str()) {
-            self.remember_stamp(now);
+            self.remember_stamp(stamped);
             return false;
         }
-        self.apply_model_key(ix, todo, now, Some(key));
+        self.apply_model_key(ix, todo, stamped, Some(key));
         true
     }
 
@@ -1132,6 +1171,8 @@ mod tests {
             question_vector: None,
             model_moved: false,
             keyed_file: None,
+            refused_stamp: None,
+            reread_key_after: None,
         };
         let mut ix = w.open().unwrap();
         ix.set_max_files(3);
@@ -1168,6 +1209,8 @@ mod tests {
             question_vector: None,
             model_moved: false,
             keyed_file: None,
+            refused_stamp: None,
+            reread_key_after: None,
         };
         (w, rx)
     }
@@ -2175,6 +2218,102 @@ mod tests {
             vector_files(&s.data),
             [super::super::vectors::file_name(&new_key)]
         );
+    }
+
+    /// A refresh stamps the file before the key read, and reads that key once.
+    /// A second read, or a stamp taken after the read, would miss a rewrite that
+    /// happens while the ends are being read (히나타, PR #38).
+    #[test]
+    fn a_refresh_reads_the_key_once_and_stamps_first() {
+        let s = setup();
+        let file = s._tmp.path().join("own.gguf");
+        std::fs::write(&file, b"model one").unwrap();
+        let m = own_model(&file);
+        let (mut w, rx) = worker(&s.root, s.data.clone());
+        w.models = Fake::new("");
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        w.handle(Cmd::SetModel(Some(m.clone())), &mut ix, &mut todo);
+        w.rescan(&mut ix, &mut todo);
+        drain(&mut w, &mut ix, &mut todo, &rx);
+
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&file, b"model two").unwrap();
+        let during = ModelFile::of(&file).unwrap();
+        let path = file.clone();
+        let _hook = on_key_read(move || {
+            std::fs::write(&path, b"model three, during the read").unwrap();
+        });
+        super::super::models::reset_index_key_reads();
+        assert!(w.refresh_model_key(&mut ix, &mut todo));
+        drop(_hook);
+        assert_eq!(
+            super::super::models::index_key_reads(),
+            1,
+            "the key is read once; set_model would read it again"
+        );
+        let after = ModelFile::of(&file).unwrap();
+        assert!(
+            !during.same_as(&after),
+            "the hook ran between the stamp and the key"
+        );
+        assert!(
+            w.keyed_file.as_ref().unwrap().same_as(&during),
+            "the stamp is the file from before the read"
+        );
+        assert!(!w.keyed_file.as_ref().unwrap().same_as(&after));
+        assert_eq!(ix.model_key(), Some(m.index_key().unwrap().as_str()));
+    }
+
+    /// A stamp that cannot be stored is not a reason to read the 2 MiB key on
+    /// every tick. A different size still reads at once, and once the wait has
+    /// passed the key is read again (히나타, PR #38).
+    #[test]
+    fn a_refused_stamp_does_not_reread_the_key_every_tick() {
+        let s = setup();
+        let file = s._tmp.path().join("own.gguf");
+        std::fs::write(&file, b"model one").unwrap();
+        let m = own_model(&file);
+        let (mut w, rx) = worker(&s.root, s.data.clone());
+        w.models = Fake::new("");
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        w.handle(Cmd::SetModel(Some(m.clone())), &mut ix, &mut todo);
+        w.rescan(&mut ix, &mut todo);
+        drain(&mut w, &mut ix, &mut todo, &rx);
+        let key = ix.model_key().unwrap().to_string();
+
+        let real = ModelFile::of(&file).unwrap();
+        let mut unknown = real.clone();
+        unknown.node = [0; 4];
+        unknown.node_known = false;
+        w.keyed_file = None;
+        w.remember_stamp(Some(unknown));
+        assert!(w.keyed_file.is_none());
+        assert!(w.reread_key_after.is_some());
+        super::super::models::reset_index_key_reads();
+        assert!(!w.refresh_model_key(&mut ix, &mut todo));
+        assert_eq!(super::super::models::index_key_reads(), 0);
+        assert_eq!(ix.model_key(), Some(key.as_str()));
+
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&file, b"model one, bigger now").unwrap();
+        super::super::models::reset_index_key_reads();
+        assert!(w.refresh_model_key(&mut ix, &mut todo));
+        assert_eq!(super::super::models::index_key_reads(), 1);
+        assert_ne!(ix.model_key().unwrap(), key);
+
+        let real = ModelFile::of(&file).unwrap();
+        let mut unknown = real.clone();
+        unknown.node = [0; 4];
+        unknown.node_known = false;
+        w.keyed_file = None;
+        w.remember_stamp(Some(unknown));
+        w.reread_key_after = Some(Instant::now() - Duration::from_secs(1));
+        super::super::models::reset_index_key_reads();
+        assert!(!w.refresh_model_key(&mut ix, &mut todo));
+        assert_eq!(super::super::models::index_key_reads(), 1);
+        assert!(w.keyed_file.as_ref().unwrap().node_known);
     }
 
     #[test]
