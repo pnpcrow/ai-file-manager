@@ -1433,10 +1433,14 @@ impl Worker {
                     });
                     (None, Meaning::Pending)
                 } else {
-                    // [`Self::complete_question`] only delivers an answer when
-                    // this read is the latest ([`Self::is_latest`]), and
-                    // `latest` never decreases. Every search deferred during
-                    // the read has a newer id, so `deferred_embeds` is empty
+                    // [`Self::complete_question`] only calls answer when this
+                    // read is the latest ([`Self::is_latest`]), and `latest`
+                    // never decreases. Every search deferred during the read
+                    // has a newer id. [`Self::search`], [`Cmd::SearchFor`], and
+                    // [`Self::embed_deferred_questions`] also reach this embed,
+                    // and are safe for a different reason: deferred entries are
+                    // flushed when the read ends ([`Self::abandon_question`]
+                    // and [`Self::launch_queued`]). `deferred_embeds` is empty
                     // here.
                     debug_assert!(self.deferred_embeds.is_empty());
                     match self.models.embed(&m, std::slice::from_ref(&text), true) {
