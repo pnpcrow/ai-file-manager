@@ -315,19 +315,18 @@ fn tied_slider(
     text: &str,
     value: &mut f32,
     range: std::ops::RangeInclusive<f32>,
+    speed: f64,
 ) -> bool {
     let label = ui.label(text);
     // The number is its own box. Both it and the slider take their name from
     // the grid label. A caption on the slider would draw the words twice.
-    // A hundredth of the range is the step the slider's own value box used.
-    // The default step of 1 jumps a short range, such as icon scale 0.8–1.8,
-    // from the middle to one end in a single click.
-    let step = f64::from(*range.end() - *range.start()) / 100.0;
+    // Pixel fields step by 1. Icon scale is a short range, so a step of 1
+    // jumps it from the middle to one end; that one uses a hundredth of its range.
     let mut changed = false;
     ui.horizontal(|ui| {
         let slider = ui.add(egui::Slider::new(value, range.clone()).show_value(false));
         changed |= crate::ui_kit::labelled_by(slider, label.id, text).changed();
-        let number = ui.add(egui::DragValue::new(value).range(range).speed(step));
+        let number = ui.add(egui::DragValue::new(value).range(range).speed(speed));
         changed |= crate::ui_kit::labelled_by(number, label.id, text).changed();
     });
     changed
@@ -789,6 +788,7 @@ impl ThemeLayoutEditorState {
                     ]),
                     &mut config.theme.font_size,
                     11.0..=22.0,
+                    1.0,
                 );
                 ui.end_row();
 
@@ -804,9 +804,12 @@ impl ThemeLayoutEditorState {
                     ]),
                     &mut config.theme.row_height,
                     18.0..=40.0,
+                    1.0,
                 );
                 ui.end_row();
 
+                let icon_scale = 0.8..=1.8;
+                let icon_step = f64::from(*icon_scale.end() - *icon_scale.start()) / 100.0;
                 changed |= tied_slider(
                     ui,
                     i18n.pick([
@@ -818,7 +821,8 @@ impl ThemeLayoutEditorState {
                         "Symbolgröße",
                     ]),
                     &mut config.theme.icon_scale,
-                    0.8..=1.8,
+                    icon_scale,
+                    icon_step,
                 );
                 ui.end_row();
 
@@ -834,6 +838,7 @@ impl ThemeLayoutEditorState {
                     ]),
                     &mut config.theme.corner_radius,
                     0.0..=14.0,
+                    1.0,
                 );
                 ui.end_row();
 
@@ -849,6 +854,7 @@ impl ThemeLayoutEditorState {
                     ]),
                     &mut config.theme.item_spacing,
                     1.0..=10.0,
+                    1.0,
                 );
                 ui.end_row();
             });
@@ -1092,6 +1098,7 @@ impl ThemeLayoutEditorState {
                     ]),
                     &mut layout.ai_sidebar_width,
                     260.0..=620.0,
+                    1.0,
                 );
                 ui.end_row();
 
@@ -1107,6 +1114,7 @@ impl ThemeLayoutEditorState {
                     ]),
                     &mut layout.tty_height,
                     120.0..=500.0,
+                    1.0,
                 );
                 ui.end_row();
             });
@@ -1889,6 +1897,70 @@ mod screen_reader_tests {
         );
     }
 
+    /// Pixel fields stay on a step of 1. Only icon scale uses a hundredth of
+    /// its range. Giving every number that fine step made font size go
+    /// 13 → 13.1 and row height 30 → 30.2 (히나타, PR #40).
+    #[test]
+    fn px_numbers_step_by_one_and_icon_scale_by_a_hundredth() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut cfg = AppConfig::default();
+        cfg.theme.font_size = 13.0;
+        cfg.theme.row_height = 30.0;
+        cfg.theme.icon_scale = 1.2;
+        cfg.theme.corner_radius = 4.0;
+        cfg.theme.item_spacing = 4.0;
+        let mut theme = ThemeLayoutEditorState {
+            open: true,
+            ..ThemeLayoutEditorState::default()
+        };
+        let px = [
+            "기본 글꼴 크기 (px)",
+            "파일 행 높이 (px)",
+            "모서리 둥글기 (Radius)",
+            "요소 간격 (Spacing)",
+        ];
+        let mut steps = std::collections::BTreeMap::new();
+        for (name, id, step) in number_spins(&ctx, &mut theme, &mut cfg, vec![], 1.0) {
+            steps.insert(name, (id, step));
+        }
+        for name in px {
+            let step = steps[name].1;
+            assert!((step - 1.0).abs() < 1e-9, "{name} steps by 1px, got {step}");
+        }
+        let (icon_id, icon_step) = steps["아이콘 크기 배율"];
+        assert!(
+            (icon_step - 0.01).abs() < 1e-9,
+            "icon scale 0.8..=1.8 steps by 0.01, got {icon_step}"
+        );
+        let (font_id, _) = steps["기본 글꼴 크기 (px)"];
+        let _ = number_spins(
+            &ctx,
+            &mut theme,
+            &mut cfg,
+            vec![increment(font_id), increment(icon_id)],
+            2.0,
+        );
+        assert!(
+            (cfg.theme.font_size - 14.0).abs() < 0.001,
+            "font size 13 steps to 14, got {}",
+            cfg.theme.font_size
+        );
+        assert!(
+            (cfg.theme.icon_scale - 1.21).abs() < 0.001,
+            "icon scale 1.2 steps to 1.21, got {}",
+            cfg.theme.icon_scale
+        );
+    }
+
+    fn increment(target: egui::accesskit::NodeId) -> egui::Event {
+        egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Increment,
+            target,
+            data: None,
+        })
+    }
+
     fn icon_scale_spin(
         ctx: &egui::Context,
         theme: &mut ThemeLayoutEditorState,
@@ -1896,6 +1968,20 @@ mod screen_reader_tests {
         events: Vec<egui::Event>,
         time: f64,
     ) -> (egui::accesskit::NodeId, f64) {
+        number_spins(ctx, theme, cfg, events, time)
+            .into_iter()
+            .find(|(name, _, _)| name == "아이콘 크기 배율")
+            .map(|(_, id, step)| (id, step))
+            .expect("icon scale number")
+    }
+
+    fn number_spins(
+        ctx: &egui::Context,
+        theme: &mut ThemeLayoutEditorState,
+        cfg: &mut AppConfig,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) -> Vec<(String, egui::accesskit::NodeId, f64)> {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -1912,15 +1998,17 @@ mod screen_reader_tests {
             .platform_output
             .accesskit_update
             .expect("AccessKit is on");
-        let (id, node) = update
+        update
             .nodes
             .into_iter()
-            .find(|(_, n)| {
-                n.role() == Role::SpinButton
-                    && n.name().is_some_and(|name| name == "아이콘 크기 배율")
+            .filter_map(|(id, n)| {
+                if n.role() != Role::SpinButton {
+                    return None;
+                }
+                let name = n.name()?.to_string();
+                let step = n.numeric_value_step()?;
+                Some((name, id, step))
             })
-            .expect("icon scale number");
-        let step = node.numeric_value_step().expect("step");
-        (id, step)
+            .collect()
     }
 }
