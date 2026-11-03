@@ -439,20 +439,7 @@ impl Worker {
                 return;
             }
         };
-        // The stamp is the file before the key is read. A rewrite during that
-        // read is a different file next time, not this stamp.
-        let stamped = self.model_file_now();
-        if self
-            .settings
-            .model
-            .as_ref()
-            .is_some_and(|m| m.file.is_some() && m.index_key().is_none())
-        {
-            self.keyed_file = None;
-        } else {
-            let _ = ix.set_model(self.settings.model.as_ref());
-            self.keyed_file = stamped;
-        }
+        self.bind_model_at_start(&mut ix);
         let _watcher = match self.watch() {
             Ok(w) => Some(w),
             Err(e) => {
@@ -670,27 +657,82 @@ impl Worker {
 
     /// Starts over with [`Settings::model`]: its vectors, every file queued for them.
     fn use_model(&mut self, ix: &mut FolderIndex, todo: &mut Todo) {
-        // Before the key is read. Assigned below, not statted again afterwards:
-        // a rewrite in between would otherwise be stored as the file of the old key.
-        let stamped = self.model_file_now();
-        if self
-            .settings
-            .model
-            .as_ref()
-            .is_some_and(|m| m.file.is_some() && m.index_key().is_none())
-        {
+        let (stamped, key) = self.stamp_and_key();
+        // A file that cannot be read is not a new model: nothing is queued again,
+        // and the stamp already stored stays so the next read still sees a rewrite.
+        if self.model_unreadable(&key) {
             return;
         }
+        self.apply_model_key(ix, todo, stamped, key);
+    }
+
+    /// The user's model file as it is now, then its key, read once. The stamp is
+    /// taken before the read: a rewrite during the read is a different file next
+    /// time, not this stamp. [`set_model_with_key`](FolderIndex::set_model_with_key)
+    /// is given this key so it does not read the file again.
+    fn stamp_and_key(&self) -> (Option<ModelFile>, Option<String>) {
+        let stamped = self.model_file_now();
+        #[cfg(test)]
+        fire_key_hook();
+        let key = self.settings.model.as_ref().and_then(|m| m.index_key());
+        (stamped, key)
+    }
+
+    /// The user's file is there but its key cannot be read.
+    fn model_unreadable(&self, key: &Option<String>) -> bool {
+        self.settings
+            .model
+            .as_ref()
+            .is_some_and(|m| m.file.is_some())
+            && key.is_none()
+    }
+
+    /// At start: an unreadable file loads nothing and stores no stamp. A readable
+    /// one uses the key read in [`Self::stamp_and_key`], not a second read.
+    fn bind_model_at_start(&mut self, ix: &mut FolderIndex) {
+        let (stamped, key) = self.stamp_and_key();
+        if self.model_unreadable(&key) {
+            self.keyed_file = None;
+        } else {
+            let _ = ix.set_model_with_key(self.settings.model.as_ref(), key.as_deref());
+            self.remember_stamp(stamped);
+        }
+    }
+
+    /// Queues every file for `key` and stores `stamped`, the file from before the
+    /// key was read.
+    fn apply_model_key(
+        &mut self,
+        ix: &mut FolderIndex,
+        todo: &mut Todo,
+        stamped: Option<ModelFile>,
+        key: Option<String>,
+    ) {
         self.commit(ix, todo);
         self.question_vector = None;
-        let _ = ix.set_model(self.settings.model.as_ref());
+        let _ = ix.set_model_with_key(self.settings.model.as_ref(), key.as_deref());
         todo.embed = ix.pending_embeddings();
         todo.embed.reverse();
         todo.embed_total = todo.embed.len();
         todo.embed_after = None;
         self.set_status(|s| s.embed_error = None);
-        self.keyed_file = stamped;
+        self.remember_stamp(stamped);
         self.publish(ix, Phase::Ready);
+    }
+
+    /// Stores `stamped` unless its id is unknown and it has no change time. That
+    /// stamp would count as the same file later ([`ModelFile::same_as`] ignores an
+    /// unknown id), so a rewrite of the same size and time would be missed. The
+    /// next read tries again. A change time with an unknown id is kept: it still
+    /// tells that rewrite apart.
+    fn remember_stamp(&mut self, stamped: Option<ModelFile>) {
+        if stamped
+            .as_ref()
+            .is_some_and(|s| !s.node_known && s.node[3] == 0)
+        {
+            return;
+        }
+        self.keyed_file = stamped;
     }
 
     /// The user's model file as it is now, before its bytes are read for the key.
@@ -734,23 +776,24 @@ impl Worker {
             return false;
         };
         if ix.model_key() == Some(key.as_str()) {
-            self.keyed_file = now;
+            self.remember_stamp(now);
             return false;
         }
-        self.use_model(ix, todo);
+        self.apply_model_key(ix, todo, now, Some(key));
         true
     }
 
     /// After [`MODEL_CHANGING`]: when the user's model file was replaced, its key
     /// changed, and vectors of the old file are not mixed with ones of the new: the
-    /// model is used again as if picked anew. Only a file's metadata and ends are read.
+    /// model is used again as if picked anew. The key is read once.
     fn follow_model_file(&mut self, ix: &mut FolderIndex, todo: &mut Todo) {
         self.model_moved = false;
-        let Some(key) = self.settings.model.as_ref().and_then(|m| m.index_key()) else {
+        let (stamped, key) = self.stamp_and_key();
+        let Some(key) = key else {
             return;
         };
         if ix.model_key() != Some(key.as_str()) {
-            self.use_model(ix, todo);
+            self.apply_model_key(ix, todo, stamped, Some(key));
         }
     }
 
@@ -932,6 +975,40 @@ impl Worker {
             reading,
             took: started.elapsed(),
         }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static KEY_READ_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs the test hook, if one is set, while a model key is about to be read.
+#[cfg(test)]
+fn fire_key_hook() {
+    KEY_READ_HOOK.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
+/// While this guard lives, `hook` runs on this thread after the model file is
+/// stamped and before its key is read.
+#[cfg(test)]
+struct KeyReadHook;
+
+#[cfg(test)]
+fn on_key_read(hook: impl FnMut() + 'static) -> KeyReadHook {
+    KEY_READ_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    KeyReadHook
+}
+
+#[cfg(test)]
+impl Drop for KeyReadHook {
+    fn drop(&mut self) {
+        KEY_READ_HOOK.with(|slot| *slot.borrow_mut() = None);
     }
 }
 
@@ -1731,6 +1808,48 @@ mod tests {
         );
     }
 
+    /// A search the user edited ([`Cmd::SearchFor`]) rekeys before it embeds the
+    /// question. The idle tick is not what notices the swap (히나타, PR #36).
+    #[test]
+    fn a_search_for_just_after_a_swap_uses_the_new_key() {
+        let s = setup();
+        let file = s._tmp.path().join("own.gguf");
+        std::fs::write(&file, b"model one").unwrap();
+        let m = own_model(&file);
+        let (mut w, rx) = worker(&s.root, s.data.clone());
+        w.models = Fake::new("");
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        w.handle(Cmd::SetModel(Some(m.clone())), &mut ix, &mut todo);
+        w.rescan(&mut ix, &mut todo);
+        drain(&mut w, &mut ix, &mut todo, &rx);
+        let old_key = ix.model_key().unwrap().to_string();
+        assert_eq!(ix.vector_count(), 3);
+
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&file, b"model two, other").unwrap();
+        w.question_vector = Some(("stale".into(), vec![0.0; 4]));
+        let intent = parse("고양이", today());
+        w.handle(
+            Cmd::SearchFor {
+                id: 1,
+                question: "고양이".into(),
+                intent,
+                by_model: Filled::default(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        let new_key = m.index_key().unwrap();
+        assert_ne!(new_key, old_key);
+        assert_eq!(ix.model_key(), Some(new_key.as_str()));
+        assert_eq!(ix.vector_count(), 0, "old vectors are not kept");
+        assert_ne!(
+            w.question_vector.as_ref().map(|q| q.0.as_str()),
+            Some("stale")
+        );
+    }
+
     /// Two folders, one model file. The engine that is not the one told about
     /// the swap (the server already answers Ok) still stores nothing under the
     /// old key (히나타, PR #36).
@@ -1802,6 +1921,8 @@ mod tests {
         assert!(known.same_as(&unknown));
         assert!(Worker::same_model_file(Some(&known), Some(&unknown)));
         assert!(!Worker::same_model_file(Some(&known), None));
+        // No file on either side is the same file, not a change (히나타, PR #36).
+        assert!(Worker::same_model_file(None, None));
     }
 
     /// chmod 000, then restored: the key stays and the files are not embedded
@@ -1825,6 +1946,7 @@ mod tests {
         let key = ix.model_key().unwrap().to_string();
         let embeds = fake.embeds.load(Ordering::SeqCst);
         assert_eq!(ix.vector_count(), 3);
+        let stamp = w.keyed_file.clone();
 
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
         assert_eq!(m.index_key(), None);
@@ -1832,6 +1954,8 @@ mod tests {
         assert_eq!(ix.model_key(), Some(key.as_str()));
         assert_eq!(ix.vector_count(), 3);
         assert_eq!(fake.embeds.load(Ordering::SeqCst), embeds);
+        // The stamp is not replaced while the file cannot be read (히나타, PR #36).
+        assert_eq!(w.keyed_file, stamp);
         assert_eq!(
             vector_files(&s.data),
             [super::super::vectors::file_name(&key)]
@@ -1849,6 +1973,168 @@ mod tests {
             .as_ref()
             .unwrap()
             .same_as(&ModelFile::of(&file).unwrap()));
+    }
+
+    /// A file put in place of an unreadable one is not stored as the stamp until
+    /// it can be read. Storing it would hide a same-size rewrite (히나타, PR #36).
+    #[cfg(unix)]
+    #[test]
+    fn a_replace_while_unreadable_does_not_change_the_stamp() {
+        use std::os::unix::fs::PermissionsExt;
+        let s = setup();
+        let file = s._tmp.path().join("own.gguf");
+        std::fs::write(&file, b"model one").unwrap();
+        let m = own_model(&file);
+        let (mut w, rx) = worker(&s.root, s.data.clone());
+        w.models = Fake::new("");
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        w.handle(Cmd::SetModel(Some(m.clone())), &mut ix, &mut todo);
+        w.rescan(&mut ix, &mut todo);
+        drain(&mut w, &mut ix, &mut todo, &rx);
+        let stamp = w.keyed_file.clone();
+        let key = ix.model_key().unwrap().to_string();
+        w.question_vector = Some(("kept".into(), vec![0.0; 4]));
+
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let neu = s._tmp.path().join("own-new.gguf");
+        std::fs::write(&neu, b"model two, replaced unseen").unwrap();
+        std::fs::set_permissions(&neu, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::rename(&neu, &file).unwrap();
+        drain(&mut w, &mut ix, &mut todo, &rx);
+        assert_eq!(w.keyed_file, stamp);
+        assert_eq!(ix.model_key(), Some(key.as_str()));
+        assert_eq!(w.question_vector.as_ref().map(|q| q.0.as_str()), Some("kept"));
+        assert!(todo.embed.is_empty());
+
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        drain(&mut w, &mut ix, &mut todo, &rx);
+        let new_key = m.index_key().unwrap();
+        assert_ne!(new_key, key);
+        assert_eq!(ix.model_key(), Some(new_key.as_str()));
+        assert_eq!(ix.vector_count(), 3);
+    }
+
+    /// Picking the model again while its file cannot be read does not queue the
+    /// files over, and does not drop the question vector (히나타, PR #36).
+    #[cfg(unix)]
+    #[test]
+    fn picking_an_unreadable_model_again_changes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let s = setup();
+        let file = s._tmp.path().join("own.gguf");
+        std::fs::write(&file, b"model one").unwrap();
+        let m = own_model(&file);
+        let (mut w, rx) = worker(&s.root, s.data.clone());
+        w.models = Fake::new("");
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        w.handle(Cmd::SetModel(Some(m.clone())), &mut ix, &mut todo);
+        w.rescan(&mut ix, &mut todo);
+        drain(&mut w, &mut ix, &mut todo, &rx);
+        w.question_vector = Some(("kept".into(), vec![0.0; 4]));
+        let stamp = w.keyed_file.clone();
+        let key = ix.model_key().unwrap().to_string();
+
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        w.handle(Cmd::SetModel(Some(m.clone())), &mut ix, &mut todo);
+        assert_eq!(ix.model_key(), Some(key.as_str()));
+        assert_eq!(w.keyed_file, stamp);
+        assert_eq!(w.question_vector.as_ref().map(|q| q.0.as_str()), Some("kept"));
+        assert!(todo.embed.is_empty());
+        assert_eq!(ix.vector_count(), 3);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    /// The stamp stored with a key is the file from before the bytes were read,
+    /// even when the file changes during that read (히나타, PR #36).
+    #[test]
+    fn a_rewrite_during_the_key_read_is_not_the_stored_stamp() {
+        let s = setup();
+        let file = s._tmp.path().join("own.gguf");
+        std::fs::write(&file, b"model one").unwrap();
+        let m = own_model(&file);
+        let (mut w, _rx) = worker(&s.root, s.data.clone());
+        w.models = Fake::new("");
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        let before = ModelFile::of(&file).unwrap();
+        let path = file.clone();
+        let _hook = on_key_read(move || {
+            std::fs::write(&path, b"rewritten during the read").unwrap();
+        });
+        w.handle(Cmd::SetModel(Some(m.clone())), &mut ix, &mut todo);
+        drop(_hook);
+        assert!(
+            w.keyed_file.as_ref().unwrap().same_as(&before),
+            "the stamp is the file from before the read"
+        );
+        let after = ModelFile::of(&file).unwrap();
+        assert!(!before.same_as(&after));
+        assert!(!w.keyed_file.as_ref().unwrap().same_as(&after));
+    }
+
+    /// Starting while the file cannot be read stores no stamp. A rewrite during
+    /// the key read at start is not stored as that read's file (히나타, PR #36).
+    #[cfg(unix)]
+    #[test]
+    fn starting_on_an_unreadable_model_stores_no_stamp() {
+        use std::os::unix::fs::PermissionsExt;
+        let s = setup();
+        let file = s._tmp.path().join("own.gguf");
+        std::fs::write(&file, b"model one").unwrap();
+        let m = own_model(&file);
+        let (mut w, _rx) = worker(&s.root, s.data.clone());
+        let mut ix = w.open().unwrap();
+        let known = ModelFile::of(&file).unwrap();
+        w.keyed_file = Some(known);
+        w.settings.model = Some(m.clone());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        w.bind_model_at_start(&mut ix);
+        assert!(w.keyed_file.is_none());
+        assert!(ix.model_key().is_none());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let before = ModelFile::of(&file).unwrap();
+        let path = file.clone();
+        let _hook = on_key_read(move || {
+            std::fs::write(&path, b"rewritten during the start read").unwrap();
+        });
+        w.bind_model_at_start(&mut ix);
+        drop(_hook);
+        assert!(w.keyed_file.as_ref().unwrap().same_as(&before));
+    }
+
+    /// An unknown id with no change time is not stored over a known stamp, so a
+    /// later file of the same size and time is still another file. A change time
+    /// with an unknown id is kept (히나타, PR #36).
+    #[test]
+    fn an_unknown_stamp_is_not_stored_over_a_known_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.gguf");
+        std::fs::write(&path, b"model").unwrap();
+        let (mut w, _rx) = worker(dir.path(), dir.path().join("search"));
+        let known = ModelFile::of(&path).unwrap();
+        w.keyed_file = Some(known.clone());
+        let mut unknown = known.clone();
+        unknown.node = [0; 4];
+        unknown.node_known = false;
+        w.remember_stamp(Some(unknown));
+        let kept = w.keyed_file.clone().unwrap();
+        assert!(kept.node_known);
+        assert!(kept.same_as(&known));
+        let mut rewritten = known.clone();
+        rewritten.node[0] = rewritten.node[0].wrapping_add(1);
+        assert!(
+            !kept.same_as(&rewritten),
+            "the known id still tells the rewrite apart"
+        );
+        let mut with_change = known.clone();
+        with_change.node_known = false;
+        with_change.node = [0, 0, 0, 42];
+        w.remember_stamp(Some(with_change));
+        assert_eq!(w.keyed_file.as_ref().unwrap().node[3], 42);
+        assert!(!w.keyed_file.as_ref().unwrap().node_known);
     }
 
     /// The stamp kept with the key is the file from before it was read. A rewrite
