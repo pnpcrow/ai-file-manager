@@ -422,9 +422,13 @@ struct Worker {
     /// older waiting question has already been ended with the rules' answer.
     queued_question: Option<PendingQuestion>,
     /// Question vectors skipped because a read was in flight, the newest one
-    /// of each tab. That tab shows only its latest search, so an earlier
-    /// vector from it is replaced and not embedded: embedding it would spend
-    /// the gap before the next read on a result the tab has dropped. Another
+    /// of each tab, in the order those searches arrived. That tab shows only
+    /// its latest search, so an earlier vector from it is replaced and not
+    /// embedded: embedding it would spend the gap before the next read on a
+    /// result the tab has dropped. The replacement moves to the back, so
+    /// flush follows search order. The question-vector cache holds one text.
+    /// An in-place replace leaves another tab between two searches of that
+    /// text, the second misses the cache, and it is embedded again. Another
     /// tab keeps its own. A folder has a single [`Engine::latest`], and one
     /// slot for the whole folder is how the second tab used to stay `Off`.
     /// Embedded together after that read, before the next one starts,
@@ -433,9 +437,11 @@ struct Worker {
     /// [`crate::llm::supervisor::SupervisorConfig::swap_wait`] (10s) while the
     /// read may still be inside [`READER_ANSWER`] (15s).
     ///
-    /// `answer` does not remove these. A cache hit is a different search, and
-    /// clearing every tab but that one (or any other tab) is how the second
-    /// tab used to lose its vector. Flush takes the whole list before it embeds.
+    /// A cache hit or a failure answers without a new vector. That tab's
+    /// older entry is removed then: leaving it embeds a result the tab has
+    /// replaced. Another tab is left as it is. Clearing every tab but the
+    /// one just answered is how the second tab used to lose its vector.
+    /// Flush takes the whole list before it embeds.
     deferred_embeds: Vec<DeferredEmbed>,
     /// Finished question reads since the last file embed, counted only while
     /// files were still waiting. At [`QUESTION_READS_PER_EMBED`] one file is
@@ -1342,18 +1348,23 @@ impl Worker {
     }
 
     /// The newest pending vector for this tab. A later search from the same
-    /// tab replaces it; the one it replaces is not embedded. Any other tab
-    /// stays.
+    /// tab replaces it and the entry moves to the back, so
+    /// [`Self::embed_deferred_questions`] runs in search order. Replacing in
+    /// place leaves an older tab between two searches of one text: the
+    /// question-vector cache holds that text once, the second search misses,
+    /// and it is embedded again. The one this replaces is not embedded. Any
+    /// other tab stays where it is.
     fn remember_deferred(&mut self, pending: DeferredEmbed) {
-        if let Some(slot) = self
-            .deferred_embeds
-            .iter_mut()
-            .find(|d| d.tab == pending.tab)
-        {
-            *slot = pending;
-        } else {
-            self.deferred_embeds.push(pending);
-        }
+        self.deferred_embeds.retain(|d| d.tab != pending.tab);
+        self.deferred_embeds.push(pending);
+    }
+
+    /// This tab's search was answered without a vector left waiting (a cache
+    /// hit, or the model failed). The older vector it had deferred would be
+    /// embedded after the read for a result the tab will not show. Another
+    /// tab's vector stays.
+    fn drop_deferred_tab(&mut self, tab: u64) {
+        self.deferred_embeds.retain(|d| d.tab != tab);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1384,9 +1395,16 @@ impl Worker {
                     .filter(|(t, _)| *t == text)
                     .map(|(_, v)| v.clone());
                 if let Some(v) = cached {
+                    // Not deferred, so [`remember_deferred`] does not replace
+                    // the vector this tab already left waiting. That one would
+                    // be embedded after the read. Another tab stays.
+                    self.drop_deferred_tab(tab);
                     (Some(v), Meaning::Used)
                 } else if self.model_moved {
                     // Maybe the old file's vectors and a question of the new one.
+                    // Same as a cache hit: this tab is answered, so its older
+                    // vector is not embedded later.
+                    self.drop_deferred_tab(tab);
                     (None, Meaning::Failed(MODEL_CHANGING.into()))
                 } else if self.reading_question.is_some() {
                     // One server. Embedding now would swap Extract for Embed and
@@ -1395,7 +1413,8 @@ impl Worker {
                     // follows in [`Self::embed_deferred_questions`]. Stored even
                     // when this id is no longer latest: the other tab's search
                     // is already in the list, and this one must not drop it.
-                    // The same tab's earlier vector is replaced instead.
+                    // The same tab's earlier vector is replaced and moved to
+                    // the back instead.
                     self.remember_deferred(DeferredEmbed {
                         tab,
                         id,
@@ -1409,6 +1428,7 @@ impl Worker {
                     match self.models.embed(&m, std::slice::from_ref(&text), true) {
                         Err(e) if e == MODEL_CHANGING => {
                             self.model_moved = true;
+                            self.drop_deferred_tab(tab);
                             (None, Meaning::Failed(e))
                         }
                         Ok(mut v) if v.len() == 1 && v[0].len() == m.dim as usize => {
@@ -1416,16 +1436,23 @@ impl Worker {
                             self.question_vector = Some((text, v.clone()));
                             (Some(v), Meaning::Used)
                         }
-                        Ok(v) if v.len() == 1 => (
-                            None,
-                            Meaning::Failed(format!(
+                        Ok(v) if v.len() == 1 => {
+                            let meaning = Meaning::Failed(format!(
                                 "the model gave vectors of {} numbers, not {}",
                                 v[0].len(),
                                 m.dim
-                            )),
-                        ),
-                        Ok(_) => (None, Meaning::Failed("no vector".into())),
-                        Err(e) => (None, Meaning::Failed(e)),
+                            ));
+                            self.drop_deferred_tab(tab);
+                            (None, meaning)
+                        }
+                        Ok(_) => {
+                            self.drop_deferred_tab(tab);
+                            (None, Meaning::Failed("no vector".into()))
+                        }
+                        Err(e) => {
+                            self.drop_deferred_tab(tab);
+                            (None, Meaning::Failed(e))
+                        }
                     }
                 }
             }
@@ -3888,6 +3915,317 @@ mod tests {
         assert_eq!(last(4).meaning, Meaning::Used);
         assert!(last(4).reading);
         let _ = next;
+    }
+
+    /// Flush order is the order of the searches still waiting. Tab 22 searches
+    /// between two budget searches, then searches again: an in-place replace
+    /// leaves tab 22 between the two budgets, the one-slot question-vector
+    /// cache misses the second, and that text is embedded again. Moving tab
+    /// 22 to the back embeds the budget once. The deferred list before the
+    /// flush, the `Used` answers, and the embedded texts are that order.
+    #[test]
+    fn deferred_embeds_flush_in_the_order_of_the_searches() {
+        let s = setup();
+        let (mut w, rx, fake, mut ix, mut todo) = waiting_to_embed(&s);
+        let hold = ask_held(&mut w, &mut ix, &mut todo, &fake, 1);
+        let embeds = fake.embeds.load(Ordering::SeqCst);
+        let question_embeds = || {
+            fake.texts
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, question)| *question)
+                .map(|(text, _)| text.clone())
+                .collect::<Vec<_>>()
+        };
+        let questions_before = question_embeds();
+
+        // Latest is already the last search. Tabs are not the search ids.
+        w.latest.store(5, Ordering::SeqCst);
+        w.handle(
+            Cmd::Search {
+                id: 2,
+                tab: 20,
+                question: "예산 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        w.handle(
+            Cmd::Search {
+                id: 3,
+                tab: 22,
+                question: "회의 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        w.handle(
+            Cmd::Search {
+                id: 4,
+                tab: 21,
+                question: "예산 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        w.handle(
+            Cmd::Search {
+                id: 5,
+                tab: 22,
+                question: "반려묘 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        assert_eq!(fake.embeds.load(Ordering::SeqCst), embeds);
+        assert_eq!(fake.embeds_during_read.load(Ordering::SeqCst), 0);
+        let kept: Vec<(u64, u64)> = w.deferred_embeds.iter().map(|d| (d.tab, d.id)).collect();
+        assert_eq!(
+            kept,
+            vec![(20, 2), (21, 4), (22, 5)],
+            "an in-place replace flushes tab 22 between the two budget searches"
+        );
+
+        let next = fake.hold_next_read();
+        finish_held(&mut w, &mut ix, &mut todo, &rx, hold);
+        next.entered();
+        assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fake.embeds.load(Ordering::SeqCst),
+            embeds + 2,
+            "the second budget search missed the question-vector cache"
+        );
+        assert_eq!(fake.embeds_during_read.load(Ordering::SeqCst), 0);
+        let added = &question_embeds()[questions_before.len()..];
+        assert_eq!(added.len(), 2, "{added:?}");
+        assert!(
+            added[0].contains("예산") && added[1].contains("반려묘"),
+            "flush order is budget, then the search that moved to the back: {added:?}"
+        );
+        assert!(
+            added.iter().all(|t| !t.contains("회의")),
+            "the search tab 22 replaced was embedded: {added:?}"
+        );
+        let answers: Vec<Answer> = w.shared.lock().unwrap().answers.iter().cloned().collect();
+        let flushed: Vec<u64> = answers
+            .iter()
+            .filter(|a| a.meaning == Meaning::Used && matches!(a.id, 2 | 4 | 5))
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(flushed, vec![2, 4, 5], "flush order is search order");
+        assert!(
+            answers
+                .iter()
+                .filter(|a| a.id == 3)
+                .all(|a| a.meaning != Meaning::Used),
+            "the search tab 22 replaced was given a vector"
+        );
+        let _ = next;
+    }
+
+    /// A search answered from the cache, or failed without a vector, does not
+    /// go through [`Worker::remember_deferred`]. The older vector that tab
+    /// left waiting is dropped. The other tab's vector stays, and it is the
+    /// only one embedded after the read. Leaving the older one embeds it for
+    /// a result the tab has replaced. Clearing every deferred tab on the
+    /// cache hit or the failure drops the other tab, and this fails that too.
+    #[test]
+    fn a_cache_hit_or_failure_drops_that_tabs_older_deferred_search() {
+        let s = setup();
+        let (mut w, rx, fake, mut ix, mut todo) = waiting_to_embed(&s);
+        let hold = ask_held(&mut w, &mut ix, &mut todo, &fake, 1);
+        let embeds = fake.embeds.load(Ordering::SeqCst);
+        let question_embeds = || {
+            fake.texts
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, question)| *question)
+                .map(|(text, _)| text.clone())
+                .collect::<Vec<_>>()
+        };
+        let questions_before = question_embeds();
+        let kept = |w: &Worker| -> Vec<(u64, u64)> {
+            w.deferred_embeds.iter().map(|d| (d.tab, d.id)).collect()
+        };
+
+        // The read in flight already embedded "고양이", so that text is a hit.
+        w.latest.store(4, Ordering::SeqCst);
+        w.handle(
+            Cmd::Search {
+                id: 2,
+                tab: 30,
+                question: "예산 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        w.handle(
+            Cmd::Search {
+                id: 3,
+                tab: 31,
+                question: "회의 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        w.handle(
+            Cmd::Search {
+                id: 4,
+                tab: 30,
+                question: "고양이 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        assert_eq!(fake.embeds.load(Ordering::SeqCst), embeds);
+        assert_eq!(
+            kept(&w),
+            vec![(31, 3)],
+            "a cache hit left tab 30's older search to be embedded"
+        );
+        let early: Vec<Answer> = w.shared.lock().unwrap().answers.iter().cloned().collect();
+        assert!(
+            early
+                .iter()
+                .any(|a| a.id == 4 && a.meaning == Meaning::Used),
+            "the repeated question was not answered from the cache"
+        );
+
+        // A failure answers without deferring too. Tab 31 must still be there.
+        w.latest.store(6, Ordering::SeqCst);
+        w.handle(
+            Cmd::Search {
+                id: 5,
+                tab: 32,
+                question: "반려묘 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        assert_eq!(kept(&w), vec![(31, 3), (32, 5)]);
+        w.model_moved = true;
+        w.handle(
+            Cmd::Search {
+                id: 6,
+                tab: 32,
+                question: "예산 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        assert_eq!(fake.embeds.load(Ordering::SeqCst), embeds);
+        assert_eq!(fake.embeds_during_read.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            kept(&w),
+            vec![(31, 3)],
+            "a failure left tab 32's older search to be embedded"
+        );
+        let mid: Vec<Answer> = w.shared.lock().unwrap().answers.iter().cloned().collect();
+        assert!(
+            mid.iter()
+                .any(|a| a.id == 6 && a.meaning == Meaning::Failed(MODEL_CHANGING.into())),
+            "the search while the model is changing was deferred instead of failing"
+        );
+
+        let next = fake.hold_next_read();
+        finish_held(&mut w, &mut ix, &mut todo, &rx, hold);
+        next.entered();
+        assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fake.embeds.load(Ordering::SeqCst),
+            embeds + 1,
+            "a search the tab already replaced was embedded"
+        );
+        assert_eq!(fake.embeds_during_read.load(Ordering::SeqCst), 0);
+        let added = &question_embeds()[questions_before.len()..];
+        assert_eq!(added.len(), 1, "{added:?}");
+        assert!(
+            added[0].contains("회의"),
+            "the other tab's search is the one embedded: {added:?}"
+        );
+        let answers: Vec<Answer> = w.shared.lock().unwrap().answers.iter().cloned().collect();
+        let last = |id: u64| answers.iter().rfind(|a| a.id == id).unwrap();
+        assert_eq!(last(3).meaning, Meaning::Used);
+        assert!(!last(3).reading, "tab 31 is not the question being read");
+        for id in [2, 5] {
+            assert!(
+                answers
+                    .iter()
+                    .filter(|a| a.id == id)
+                    .all(|a| a.meaning != Meaning::Used),
+                "search {id} was given a vector after its tab replaced it"
+            );
+        }
+        let _ = next;
+    }
+
+    /// [`Cmd::SearchFor`] is keyed by the tab that asked. Passing the search
+    /// id instead leaves the earlier search of this tab in the list beside an
+    /// entry keyed by the new id, and this fails. During a read: [`Cmd::Search`],
+    /// then [`Cmd::SearchFor`], same tab. The tab is not either search id.
+    #[test]
+    fn search_for_keeps_the_tab_not_the_search_id() {
+        let s = setup();
+        let (mut w, rx, fake, mut ix, mut todo) = waiting_to_embed(&s);
+        let hold = ask_held(&mut w, &mut ix, &mut todo, &fake, 1);
+        let embeds = fake.embeds.load(Ordering::SeqCst);
+        let tab = 10;
+
+        w.latest.store(3, Ordering::SeqCst);
+        w.handle(
+            Cmd::Search {
+                id: 2,
+                tab,
+                question: "예산 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        w.handle(
+            Cmd::SearchFor {
+                id: 3,
+                tab,
+                question: "회의 무거운 거".into(),
+                intent: parse("회의 무거운 거", today()),
+                by_model: Filled::default(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        assert_eq!(fake.embeds.load(Ordering::SeqCst), embeds);
+        assert_eq!(fake.embeds_during_read.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
+        let kept: Vec<(u64, u64)> = w.deferred_embeds.iter().map(|d| (d.tab, d.id)).collect();
+        assert_eq!(kept, vec![(tab, 3)]);
+        let early: Vec<Answer> = w.shared.lock().unwrap().answers.iter().cloned().collect();
+        assert!(
+            early
+                .iter()
+                .any(|a| a.id == 3 && a.meaning == Meaning::Pending),
+            "the chip search was not left waiting on the read"
+        );
+
+        finish_held(&mut w, &mut ix, &mut todo, &rx, hold);
+        assert!(w.reading_question.is_none() && w.queued_question.is_none());
+        assert_eq!(
+            fake.embeds.load(Ordering::SeqCst),
+            embeds + 1,
+            "the search this tab replaced was embedded"
+        );
+        assert_eq!(fake.embeds_during_read.load(Ordering::SeqCst), 0);
+        let answers: Vec<Answer> = w.shared.lock().unwrap().answers.iter().cloned().collect();
+        assert!(
+            answers
+                .iter()
+                .filter(|a| a.id == 2)
+                .all(|a| a.meaning != Meaning::Used),
+            "the search replaced by the chip edit was given a vector"
+        );
+        let last = answers.iter().rfind(|a| a.id == 3).unwrap();
+        assert_eq!(last.meaning, Meaning::Used);
+        assert!(!last.reading, "a chip search is not a question read");
     }
 
     /// The model file is replaced during the deferred question embed. That embed
