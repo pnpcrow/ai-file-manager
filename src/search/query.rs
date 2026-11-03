@@ -681,9 +681,21 @@ pub fn parse(query: &str, today: Date) -> SearchIntent {
             continue;
         }
         if let Some((_, exts)) = kind_of(&lower) {
-            let exts: Vec<String> = exts.iter().map(|e| e.to_string()).collect();
-            look_for(&mut intent, &exts);
-            kind_word = Some((i, exts));
+            let full: Vec<String> = exts.iter().map(|e| e.to_string()).collect();
+            let left_out = |e: &String| intent.exclude_extensions.iter().any(|x| x == e);
+            // The same kind named again ("메모 말고 메모") wins, as a later
+            // word does. A broader kind does not put back an extension already
+            // left out: "png말고 사진" looks for photos except png.
+            if full.iter().all(left_out) {
+                look_for(&mut intent, &full);
+                kind_word = Some((i, full));
+            } else {
+                let kept: Vec<String> = full.into_iter().filter(|e| !left_out(e)).collect();
+                for e in &kept {
+                    push_unique(&mut intent.extensions, e);
+                }
+                kind_word = Some((i, kept));
+            }
             i += 1;
             continue;
         }
@@ -1343,6 +1355,18 @@ mod tests {
             (i.exclude_extensions, i.keywords),
             (vec!["png".into()], vec!["보고서".into()])
         );
+        // "png말고 사진" keeps png out of the photos it looks for (히나타, PR #36).
+        let i = p("png말고 사진");
+        assert_eq!(i.exclude_extensions, ["png"]);
+        assert_eq!(i.extensions, ["jpg", "jpeg", "heic", "webp", "gif"]);
+        assert!(i.keywords.is_empty() && i.exclude.is_empty(), "{i:?}");
+        // A later extension on its own still wins. Naming the kind again does too.
+        let i = p("사진 말고 .png");
+        assert_eq!(i.extensions, ["png"]);
+        assert!(!i.exclude_extensions.iter().any(|e| e == "png"));
+        let i = p("메모 말고 메모");
+        assert_eq!(i.extensions, ["txt", "md"]);
+        assert!(i.exclude_extensions.is_empty());
         let i = p("hwpx말고");
         assert_eq!(i.exclude_extensions, ["hwpx"]);
         // 문서 is not a kind. "문서들말고" is "문서 말고": nothing left out, and
