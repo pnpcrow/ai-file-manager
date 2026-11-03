@@ -862,7 +862,11 @@ remain. Closing a child therefore leaves the root in the set.
 
 Once a child has an adapter, its file list and Quick Look text join the
 exposure the README already states for the root (AT-SPI on Linux, UI
-Automation on Windows).
+Automation on Windows). No new crate. `accesskit`, `accesskit_winit`,
+`accesskit_unix`, and `accesskit_windows` are already in `Cargo.lock`
+through eframe's `accesskit` feature. eframe, egui, and egui-winit are
+MIT OR Apache-2.0, which this app already depends on. A patched copy
+keeps those licence files.
 
 ### Which way to carry the patch
 
