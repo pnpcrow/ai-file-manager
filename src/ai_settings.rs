@@ -1090,11 +1090,18 @@ fn connection_row(
                 });
             });
         });
-    ui.interact(
+    let row = ui.interact(
         frame.response.rect,
         ui.id().with(("ai_conn_row", name, url)),
         egui::Sense::click(),
-    )
+    );
+    ui_kit::speak_as(
+        &row,
+        egui::WidgetType::SelectableLabel,
+        name,
+        Some(selected),
+    );
+    row
 }
 
 /// Asks whether a key from the old settings, whose provider is not known, should be
@@ -1223,6 +1230,26 @@ fn report_ui(ui: &mut egui::Ui, report: &TestReport, is_ko: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A connection in the list is one control, named after the connection, that says
+    /// whether it is the selected one.
+    #[test]
+    fn a_connection_row_is_named_for_a_screen_reader() {
+        use egui::accesskit::{Role, Toggled};
+        let ctx = egui::Context::default();
+        let heard = ui_kit::heard(&ctx, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                connection_row(ui, true, "Ollama", "http://127.0.0.1:11434", &[]);
+                connection_row(ui, false, "OpenAI", "https://api.openai.com", &[]);
+            });
+        });
+        for (name, on) in [("Ollama", Toggled::True), ("OpenAI", Toggled::False)] {
+            assert!(
+                heard.contains(&(Role::Button, name.to_string(), Some(on))),
+                "{name}: {heard:?}"
+            );
+        }
+    }
     use crate::ai_connection::TestStep;
     use crate::config::ConnectionProfile;
 

@@ -549,15 +549,23 @@ impl ThemeLayoutEditorState {
                     "Designname",
                 ]));
                 changed |= ui.text_edit_singleline(&mut config.theme.name).changed();
-                ui.label(i18n.pick([
+                let dark = i18n.pick([
                     "다크 모드 기반",
                     "Dark Mode Base",
                     "ダークモードベース",
                     "基于深色模式",
                     "Base de modo oscuro",
                     "Dunkler Modus als Basis",
-                ]));
-                changed |= ui.checkbox(&mut config.theme.is_dark, "").changed();
+                ]);
+                ui.label(dark);
+                let dark_box = ui.checkbox(&mut config.theme.is_dark, "");
+                changed |= crate::ui_kit::named(
+                    dark_box,
+                    egui::WidgetType::Checkbox,
+                    dark,
+                    Some(config.theme.is_dark),
+                )
+                .changed();
                 ui.end_row();
 
                 ui.label(i18n.pick([
@@ -1241,22 +1249,56 @@ impl ThemeLayoutEditorState {
                 .spacing([12.0, 6.0])
                 .show(ui, |ui| {
                     for (idx, item) in config.menubar.sections.iter_mut().enumerate() {
-                        if ui.checkbox(&mut item.visible, "").changed() {
+                        let section = item.section.name(i18n);
+                        let show = ui.checkbox(&mut item.visible, "");
+                        if crate::ui_kit::named(
+                            show,
+                            egui::WidgetType::Checkbox,
+                            section,
+                            Some(item.visible),
+                        )
+                        .changed()
+                        {
                             changed = true;
                         }
-                        ui.strong(item.section.name(i18n));
+                        ui.strong(section);
+                        let up = i18n.pick([
+                            "위로 이동",
+                            "Move Up",
+                            "上へ移動",
+                            "上移",
+                            "Subir",
+                            "Nach oben",
+                        ]);
+                        let down = i18n.pick([
+                            "아래로 이동",
+                            "Move Down",
+                            "下へ移動",
+                            "下移",
+                            "Bajar",
+                            "Nach unten",
+                        ]);
+                        let up_name = format!("{up} {section}");
+                        let down_name = format!("{down} {section}");
                         ui.horizontal(|ui| {
-                            if ui
+                            let up_btn = ui
                                 .add_enabled(idx > 0, egui::Button::new("▲").small())
-                                .on_hover_text(i18n.pick(["위로 이동", "Move Up", "上へ移動", "上移", "Subir", "Nach oben"]))
+                                .on_hover_text(up);
+                            if crate::ui_kit::named(up_btn, egui::WidgetType::Button, &up_name, None)
                                 .clicked()
                             {
                                 swap_sec = Some((idx, idx - 1));
                             }
-                            if ui
+                            let down_btn = ui
                                 .add_enabled(idx + 1 < sec_len, egui::Button::new("▼").small())
-                                .on_hover_text(i18n.pick(["아래로 이동", "Move Down", "下へ移動", "下移", "Bajar", "Nach unten"]))
-                                .clicked()
+                                .on_hover_text(down);
+                            if crate::ui_kit::named(
+                                down_btn,
+                                egui::WidgetType::Button,
+                                &down_name,
+                                None,
+                            )
+                            .clicked()
                             {
                                 swap_sec = Some((idx, idx + 1));
                             }
@@ -1308,21 +1350,62 @@ impl ThemeLayoutEditorState {
                 .spacing([10.0, 4.0])
                 .show(ui, |ui| {
                     for (idx, item) in config.menubar.toolbar_items.iter_mut().enumerate() {
-                        if ui.checkbox(&mut item.visible, "").changed() {
+                        let action = item.action.name(i18n);
+                        let show = ui.checkbox(&mut item.visible, "");
+                        if crate::ui_kit::named(
+                            show,
+                            egui::WidgetType::Checkbox,
+                            action,
+                            Some(item.visible),
+                        )
+                        .changed()
+                        {
                             changed = true;
                         }
-                        ui.strong(item.action.name(i18n));
+                        ui.strong(action);
                         ui.colored_label(ui.visuals().hyperlink_color, item.action.shortcut());
+                        let up = i18n.pick([
+                            "위로 이동",
+                            "Move Up",
+                            "上へ移動",
+                            "上移",
+                            "Subir",
+                            "Nach oben",
+                        ]);
+                        let down = i18n.pick([
+                            "아래로 이동",
+                            "Move Down",
+                            "下へ移動",
+                            "下移",
+                            "Bajar",
+                            "Nach unten",
+                        ]);
+                        let up_name = format!("{up} {action}");
+                        let down_name = format!("{down} {action}");
                         ui.horizontal(|ui| {
-                            if ui
+                            let up_btn = ui
                                 .add_enabled(idx > 0, egui::Button::new("▲").small())
-                                .clicked()
+                                .on_hover_text(up);
+                            if crate::ui_kit::named(
+                                up_btn,
+                                egui::WidgetType::Button,
+                                &up_name,
+                                None,
+                            )
+                            .clicked()
                             {
                                 swap_tb = Some((idx, idx - 1));
                             }
-                            if ui
+                            let down_btn = ui
                                 .add_enabled(idx + 1 < tb_len, egui::Button::new("▼").small())
-                                .clicked()
+                                .on_hover_text(down);
+                            if crate::ui_kit::named(
+                                down_btn,
+                                egui::WidgetType::Button,
+                                &down_name,
+                                None,
+                            )
+                            .clicked()
                             {
                                 swap_tb = Some((idx, idx + 1));
                             }
@@ -1483,9 +1566,17 @@ impl ThemeLayoutEditorState {
                                 i18n.pick(["툴바", "Toolbar", "ツールバー", "工具栏", "Barra de herramientas", "Symbolleiste"]),
                             )
                             .changed();
-                        if ui
-                            .small_button("🗑")
-                            .on_hover_text(i18n.pick(["삭제", "Delete", "削除", "删除", "Eliminar", "Löschen"]))
+                        let del = i18n.pick([
+                            "삭제",
+                            "Delete",
+                            "削除",
+                            "删除",
+                            "Eliminar",
+                            "Löschen",
+                        ]);
+                        let del_name = format!("{del} {}", entry.label);
+                        let del_btn = ui.small_button("🗑").on_hover_text(del);
+                        if crate::ui_kit::named(del_btn, egui::WidgetType::Button, &del_name, None)
                             .clicked()
                         {
                             remove_idx = Some(idx);
@@ -1610,5 +1701,57 @@ mod system_theme_tests {
         cfg.theme = ThemeColors::default_dark();
         stop_following_if_theme_changed(&mut cfg, Some(&before));
         assert!(!cfg.theme_follows_system, "a picked theme stops following");
+    }
+}
+
+#[cfg(test)]
+mod screen_reader_tests {
+    use super::*;
+    use egui::accesskit::Role;
+
+    /// Blank checkboxes take the name drawn beside them, and ▲/▼ say which row.
+    #[test]
+    fn the_theme_studio_names_its_checkboxes_and_reorder_buttons() {
+        let ctx = egui::Context::default();
+        let mut cfg = AppConfig::default();
+        let mut theme = ThemeLayoutEditorState {
+            open: true,
+            ..ThemeLayoutEditorState::default()
+        };
+        let heard = crate::ui_kit::heard(&ctx, |ctx| {
+            let _ = theme.render_window(ctx, &mut cfg, false);
+        });
+        assert!(
+            heard
+                .iter()
+                .any(|(r, n, _)| *r == Role::CheckBox && n == "다크 모드 기반"),
+            "{heard:?}"
+        );
+        let mut menus = ThemeLayoutEditorState {
+            open: true,
+            active_tab: 2,
+            ..ThemeLayoutEditorState::default()
+        };
+        let heard = crate::ui_kit::heard(&ctx, |ctx| {
+            let _ = menus.render_window(ctx, &mut cfg, false);
+        });
+        assert!(
+            heard
+                .iter()
+                .any(|(r, n, _)| *r == Role::CheckBox && n == "파일"),
+            "section: {heard:?}"
+        );
+        assert!(
+            heard
+                .iter()
+                .any(|(r, n, _)| *r == Role::Button && n == "위로 이동 파일"),
+            "reorder: {heard:?}"
+        );
+        assert!(
+            heard
+                .iter()
+                .any(|(r, n, _)| *r == Role::CheckBox && n == "새 폴더"),
+            "toolbar: {heard:?}"
+        );
     }
 }

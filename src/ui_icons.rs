@@ -318,6 +318,8 @@ pub fn explorer_action_button(
     };
 
     let (rect, resp) = ui.allocate_exact_size(desired_size, Sense::click());
+    // Its name also when only the icon is shown.
+    crate::ui_kit::speak_as(&resp, egui::WidgetType::Button, label, Some(is_active));
 
     if ui.is_rect_visible(rect) {
         let visuals = ui.style().interact(&resp);
@@ -371,6 +373,49 @@ pub fn explorer_action_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An icon-only toolbar button is named by its label, which is otherwise only
+    /// in its tooltip.
+    #[test]
+    fn an_icon_only_button_has_its_label_as_its_name() {
+        use egui::accesskit::{Role, Toggled};
+        let ctx = egui::Context::default();
+        let heard = crate::ui_kit::heard(&ctx, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                explorer_action_button(
+                    ui,
+                    VectorIcon::Copy,
+                    "복사",
+                    "Ctrl+C",
+                    "선택한 항목 복사",
+                    false,
+                    true,
+                    false,
+                    None,
+                );
+                explorer_action_button(
+                    ui,
+                    VectorIcon::PreviewEye,
+                    "미리보기",
+                    "",
+                    "",
+                    true,
+                    true,
+                    true,
+                    None,
+                );
+            });
+        });
+        let named = |name: &str, on| {
+            heard.contains(&(
+                Role::Button,
+                name.to_string(),
+                Some(if on { Toggled::True } else { Toggled::False }),
+            ))
+        };
+        assert!(named("복사", false), "{heard:?}");
+        assert!(named("미리보기", true), "{heard:?}");
+    }
 
     #[test]
     fn every_icon_has_a_shipped_lucide_file() {

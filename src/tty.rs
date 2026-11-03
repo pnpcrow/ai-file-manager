@@ -865,19 +865,14 @@ impl TtyManager {
 
         // Manual drag-resize handle when docked (prevents any unexpected auto-growth while allowing user drag)
         if is_docked {
-            let (splitter_rect, splitter_resp) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width(), 4.0),
-                egui::Sense::drag(),
-            );
+            let (splitter_rect, splitter_resp) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), egui::Sense::drag());
             if splitter_resp.hovered() || splitter_resp.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
             }
             if splitter_resp.hovered() || splitter_resp.dragged() {
-                ui.painter().rect_filled(
-                    splitter_rect,
-                    2.0,
-                    ui.visuals().selection.stroke.color,
-                );
+                ui.painter()
+                    .rect_filled(splitter_rect, 2.0, ui.visuals().selection.stroke.color);
             }
             if splitter_resp.dragged() {
                 let delta_y = splitter_resp.drag_delta().y;
@@ -901,8 +896,14 @@ impl TtyManager {
                     {
                         self.active_session = idx;
                     }
-                    if self.sessions.len() > 1 && ui.small_button("✖").clicked() {
-                        close_idx = Some(idx);
+                    if self.sessions.len() > 1 {
+                        let close = ui.small_button("✖");
+                        let close_name = format!("{} {}", i18n.common_close(), session.title);
+                        if crate::ui_kit::named(close, egui::WidgetType::Button, &close_name, None)
+                            .clicked()
+                        {
+                            close_idx = Some(idx);
+                        }
                     }
                 });
             }
@@ -963,18 +964,24 @@ impl TtyManager {
 
             if is_docked {
                 ui.separator();
-                if ui
-                    .small_button("➖")
-                    .on_hover_text(if is_ko { "터미널 높이 축소" } else { "Decrease TTY height" })
+                let shrink = if is_ko {
+                    "터미널 높이 축소"
+                } else {
+                    "Decrease TTY height"
+                };
+                let grow = if is_ko {
+                    "터미널 높이 확대"
+                } else {
+                    "Increase TTY height"
+                };
+                let shrink_btn = ui.small_button("➖").on_hover_text(shrink);
+                if crate::ui_kit::named(shrink_btn, egui::WidgetType::Button, shrink, None)
                     .clicked()
                 {
                     *panel_height = (*panel_height - 30.0).clamp(140.0, 520.0);
                 }
-                if ui
-                    .small_button("➕")
-                    .on_hover_text(if is_ko { "터미널 높이 확대" } else { "Increase TTY height" })
-                    .clicked()
-                {
+                let grow_btn = ui.small_button("➕").on_hover_text(grow);
+                if crate::ui_kit::named(grow_btn, egui::WidgetType::Button, grow, None).clicked() {
                     *panel_height = (*panel_height + 30.0).clamp(140.0, 520.0);
                 }
             }
@@ -1184,6 +1191,45 @@ mod colour_tests {
                 ("b", TermColor::Ansi(6), true),
                 ("c", TermColor::Danger, false),
             ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod screen_reader_tests {
+    use super::*;
+    use crate::config::Language;
+    use egui::accesskit::Role;
+
+    /// The height buttons and a session's close button are named, not just "➖" / "✖".
+    #[test]
+    fn tty_glyph_buttons_have_names() {
+        let dir = std::env::temp_dir();
+        let mut mgr = TtyManager::new(dir.clone());
+        mgr.open_new_session_in_dir(dir);
+        let ctx = egui::Context::default();
+        let i18n = I18n::new(Language::Korean);
+        let mut height = 220.0;
+        let heard = crate::ui_kit::heard(&ctx, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                mgr.render_ui(ui, Path::new("/tmp"), &mut height, true, &i18n, true);
+            });
+        });
+        let has = |name: &str| {
+            assert!(
+                heard
+                    .iter()
+                    .any(|(r, n, _)| *r == Role::Button && n == name),
+                "{name}: {heard:?}"
+            );
+        };
+        has("터미널 높이 축소");
+        has("터미널 높이 확대");
+        assert!(
+            heard
+                .iter()
+                .any(|(r, n, _)| *r == Role::Button && n.starts_with("닫기 TTY ")),
+            "{heard:?}"
         );
     }
 }

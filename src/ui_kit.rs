@@ -378,6 +378,8 @@ pub fn segmented<T: PartialEq + Clone>(
                         .rounding(6.0)
                         .min_size(egui::vec2(0.0, 22.0));
                     let r = ui.add_enabled(s.disabled_why.is_none(), button);
+                    // One of a set: a screen reader hears which choice is the current one.
+                    speak_as(&r, egui::WidgetType::RadioButton, s.label, Some(on));
                     let r = match &s.disabled_why {
                         Some(why) => r.on_disabled_hover_text(why.as_str()),
                         None => r,
@@ -450,6 +452,35 @@ pub fn inert_behind_modal(ui: &mut egui::Ui, modal_open: bool) {
 /// focus when nothing in the modal has it.
 pub fn modal_focus_anchor(id: &str) -> egui::Id {
     egui::Id::new((id, "focus"))
+}
+
+/// Tells a screen reader what a painted control is, as egui's own widgets do:
+/// `label` is its name (in the AccessKit tree and in the focus and click events),
+/// and `selected`, when given, says whether it is the chosen one.
+pub fn speak_as(
+    response: &egui::Response,
+    typ: egui::WidgetType,
+    label: &str,
+    selected: Option<bool>,
+) {
+    response.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(typ, response.enabled(), label);
+        info.selected = selected;
+        info
+    });
+}
+
+/// [`speak_as`] for a control that already has a response, given back so the caller
+/// keeps the same `.clicked()` or `.changed()` it had. Used where the visible text
+/// is only a glyph, or a checkbox is drawn with an empty label beside its real name.
+pub fn named(
+    response: egui::Response,
+    typ: egui::WidgetType,
+    label: &str,
+    selected: Option<bool>,
+) -> egui::Response {
+    speak_as(&response, typ, label, selected);
+    response
 }
 
 /// Gives `button` the keyboard focus while the [`modal`] `modal_id` has no focused
@@ -540,6 +571,37 @@ pub fn modal<R>(
         inner,
         dismissed: backdrop_clicked || escape,
     }
+}
+
+/// What a screen reader is given in one frame of `run`, with AccessKit on: the
+/// role, name and toggled state of each named node.
+#[cfg(test)]
+pub(crate) fn heard(
+    ctx: &egui::Context,
+    run: impl FnMut(&egui::Context),
+) -> Vec<(
+    egui::accesskit::Role,
+    String,
+    Option<egui::accesskit::Toggled>,
+)> {
+    ctx.enable_accesskit();
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 800.0),
+        )),
+        ..Default::default()
+    };
+    let out = ctx.run(input, run);
+    let update = out
+        .platform_output
+        .accesskit_update
+        .expect("AccessKit is on");
+    update
+        .nodes
+        .iter()
+        .filter_map(|(_, n)| Some((n.role(), n.name()?.to_string(), n.toggled())))
+        .collect()
 }
 
 #[cfg(test)]
@@ -666,6 +728,48 @@ mod tests {
         let layer = ctx.read_response(first).unwrap().layer_id;
         assert_eq!(layer, modal_layer("m"));
         assert_ne!(first, modal_focus_anchor("m"));
+    }
+
+    /// The picked segment is a selected radio button; the others are not.
+    #[test]
+    fn a_segmented_control_tells_which_choice_is_selected() {
+        use egui::accesskit::{Role, Toggled};
+        let ctx = egui::Context::default();
+        let heard = heard(&ctx, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = segmented(
+                    ui,
+                    &1,
+                    &[
+                        Segment {
+                            value: 0,
+                            label: "끄기",
+                            disabled_why: None,
+                        },
+                        Segment {
+                            value: 1,
+                            label: "이 컴퓨터",
+                            disabled_why: None,
+                        },
+                        Segment {
+                            value: 2,
+                            label: "외부",
+                            disabled_why: Some("not now".into()),
+                        },
+                    ],
+                );
+            });
+        });
+        for (name, on) in [
+            ("끄기", Toggled::False),
+            ("이 컴퓨터", Toggled::True),
+            ("외부", Toggled::False),
+        ] {
+            assert!(
+                heard.contains(&(Role::RadioButton, name.to_string(), Some(on))),
+                "{name}: {heard:?}"
+            );
+        }
     }
 
     #[test]

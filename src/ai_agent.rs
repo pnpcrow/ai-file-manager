@@ -1587,11 +1587,15 @@ impl LargeAiAgent {
             ui.horizontal(|ui| {
                 crate::explorer_ui::section_title(ui, i18n.ai_route_heading());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if crate::ui_icons::icon(ui, VectorIcon::Settings, 16.0, p.text_2)
-                        .interact(egui::Sense::click())
-                        .on_hover_text(i18n.ai_connections_button())
-                        .clicked()
-                    {
+                    let gear = crate::ui_icons::icon(ui, VectorIcon::Settings, 16.0, p.text_2)
+                        .interact(egui::Sense::click());
+                    crate::ui_kit::speak_as(
+                        &gear,
+                        egui::WidgetType::Button,
+                        i18n.ai_connections_button(),
+                        None,
+                    );
+                    if gear.on_hover_text(i18n.ai_connections_button()).clicked() {
                         self.show_settings_panel = true;
                     }
                 });
