@@ -81,14 +81,22 @@ impl Models for LocalModels {
             sup.endpoint(Role::Embed)
         }
         .map_err(|e| e.message(true))?;
-        if !model.runs_on(ep.feature(), ep.model_file()) {
+        let started = ep.model_file();
+        // One read of a file of the user's. Reusing it below avoids reading the
+        // file again while its change time is still missing.
+        let now = if model.feature.is_none() {
+            model.file.as_deref().and_then(ModelFile::of)
+        } else {
+            None
+        };
+        if !model.runs_on_now(ep.feature(), started, now.as_ref()) {
             // The user's file was replaced under the same name: the server still
             // runs the old one, so it is started again on the file as it is now.
             let replaced = ep.feature().is_none()
                 && model
                     .file
                     .as_deref()
-                    .is_some_and(|p| ep.model_file().is_some_and(|f| f.path == p));
+                    .is_some_and(|p| started.is_some_and(|f| f.path == p));
             drop(ep);
             if replaced {
                 sup.model_changed(Role::Embed);
@@ -97,12 +105,9 @@ impl Models for LocalModels {
         }
         // The server's stamp may have a known id and no change time. That
         // matches every later change time, so remember the first real one.
-        if ep
-            .model_file()
-            .is_some_and(|started| started.node_known && started.node[3] == 0)
-        {
-            if let Some(now) = model.file.as_deref().and_then(ModelFile::of) {
-                sup.adopt_model_change_time(Role::Embed, &now);
+        if started.is_some_and(|s| s.node_known && s.node[3] == 0) {
+            if let Some(now) = now.as_ref() {
+                sup.adopt_model_change_time(Role::Embed, now);
             }
         }
         ep.embeddings(texts).map_err(|e| e.to_string())
