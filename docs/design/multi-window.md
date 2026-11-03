@@ -900,7 +900,7 @@ windows silent.
 | Option | What changes | Cost |
 |---|---|---|
 | Upgrade eframe/egui | Move off 0.29.1 onto a release that already inits child adapters | No such release through 0.37.0. The bump rewrites viewports, moves the MSRV, and rewrites `Cargo.lock`. It does not fix the bug. |
-| Minimal patch of 0.29.1 | `[patch.crates-io]` or a vendored `eframe` path. Glow only: hidden create, one `init_accesskit` when `State` is built, then `set_visible`, plus the proxy field and the reader set | No new crate. `Cargo.lock` records the patched eframe instead of the registry crate. Wgpu is not in this patch. Rebase it when eframe is bumped. |
+| Minimal patch of 0.29.1 | `[patch.crates-io]` or a vendored `eframe` path. Glow only: on the creating call, hidden create, one `init_accesskit` when `State` is built, then `set_visible`, plus the proxy field and the reader set | No new crate. `Cargo.lock` records the patched eframe instead of the registry crate. Wgpu is not in this patch. Rebase it when eframe is bumped. |
 | Upstream only | A PR to `emilk/egui` | The right long-term home. Current master still has the root-only call, and the 0.29 line will not gain it. The app would ship the bug until a release this repo can use. |
 
 Recommendation: the minimal patch, and send that same diff upstream so a
