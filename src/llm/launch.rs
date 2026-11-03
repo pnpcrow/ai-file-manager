@@ -667,6 +667,20 @@ mod tests {
         let mut bigger = read.clone();
         bigger.size += 1;
         assert_eq!(change_time_learned(&stored, &bigger), None);
+        let mut other_path = read.clone();
+        other_path.path = "other.gguf".into();
+        assert_eq!(
+            change_time_learned(&stored, &other_path),
+            None,
+            "another path is not this file"
+        );
+        let mut other_time = read.clone();
+        other_time.modified = Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(10));
+        assert_eq!(
+            change_time_learned(&stored, &other_time),
+            None,
+            "another modified time is not this reading"
+        );
 
         assert_eq!(stored.adopt_change_time(&read), cfg!(windows));
         if cfg!(windows) {
