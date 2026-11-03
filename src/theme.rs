@@ -319,11 +319,15 @@ fn tied_slider(
     let label = ui.label(text);
     // The number is its own box. Both it and the slider take their name from
     // the grid label. A caption on the slider would draw the words twice.
+    // A hundredth of the range is the step the slider's own value box used.
+    // The default step of 1 jumps a short range, such as icon scale 0.8–1.8,
+    // from the middle to one end in a single click.
+    let step = f64::from(*range.end() - *range.start()) / 100.0;
     let mut changed = false;
     ui.horizontal(|ui| {
         let slider = ui.add(egui::Slider::new(value, range.clone()).show_value(false));
         changed |= crate::ui_kit::labelled_by(slider, label.id, text).changed();
-        let number = ui.add(egui::DragValue::new(value).range(range));
+        let number = ui.add(egui::DragValue::new(value).range(range).speed(step));
         changed |= crate::ui_kit::labelled_by(number, label.id, text).changed();
     });
     changed
@@ -1846,5 +1850,77 @@ mod screen_reader_tests {
                 .any(|(r, n, _)| *r == Role::CheckBox && n == "새 폴더"),
             "toolbar: {heard:?}"
         );
+    }
+
+    /// The number beside icon scale steps by a hundredth of 0.8–1.8. A step of 1
+    /// sends 1.2 to the top of the range in one click (히나타, PR #38).
+    #[test]
+    fn the_icon_scale_number_steps_by_a_hundredth_of_its_range() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut cfg = AppConfig::default();
+        cfg.theme.icon_scale = 1.2;
+        let mut theme = ThemeLayoutEditorState {
+            open: true,
+            ..ThemeLayoutEditorState::default()
+        };
+        let (id, step) = icon_scale_spin(&ctx, &mut theme, &mut cfg, vec![], 1.0);
+        assert!(
+            (step - 0.01).abs() < 1e-9,
+            "0.8..=1.8 is a hundred steps of 0.01, got {step}"
+        );
+        let _ = icon_scale_spin(
+            &ctx,
+            &mut theme,
+            &mut cfg,
+            vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Increment,
+                    target: id,
+                    data: None,
+                },
+            )],
+            2.0,
+        );
+        let got = cfg.theme.icon_scale;
+        assert!(
+            (got - 1.21).abs() < 0.001,
+            "one step from 1.2 stays near 1.21, not the end of the range; got {got}"
+        );
+    }
+
+    fn icon_scale_spin(
+        ctx: &egui::Context,
+        theme: &mut ThemeLayoutEditorState,
+        cfg: &mut AppConfig,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) -> (egui::accesskit::NodeId, f64) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 900.0),
+            )),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            let _ = theme.render_window(ctx, cfg, false);
+        });
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let (id, node) = update
+            .nodes
+            .into_iter()
+            .find(|(_, n)| {
+                n.role() == Role::SpinButton
+                    && n.name().is_some_and(|name| name == "아이콘 크기 배율")
+            })
+            .expect("icon scale number");
+        let step = node.numeric_value_step().expect("step");
+        (id, step)
     }
 }
