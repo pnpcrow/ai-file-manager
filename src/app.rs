@@ -1977,7 +1977,11 @@ impl AiCommanderApp {
                 }
                 section_title(ui, i18n.nav_drives());
                 for drive in &self.available_drives {
-                    let label = drive.display().to_string();
+                    let label = if drive.as_path() == std::path::Path::new("/") {
+                        i18n.root_folder().to_string()
+                    } else {
+                        drive.display().to_string()
+                    };
                     if nav_item(ui, VectorIcon::DriveDisk, &label, &current == drive, None)
                         .clicked()
                     {
@@ -5184,6 +5188,7 @@ mod modal_focus_tests {
             );
         };
         has(Role::Button, "a.txt");
+        has(Role::Button, "루트");
         has(Role::CheckBox, "표시: a.txt");
         has(Role::Button, "복사");
         has(Role::Button, "밝은/어두운 테마 바꾸기");

@@ -1671,7 +1671,14 @@ impl I18n {
 
     /// The spoken name of `/`, which is not a file name.
     pub fn root_folder(&self) -> &'static str {
-        self.pick(["루트", "Root", "ルート", "根目录", "Raíz", "Stamm"])
+        self.pick([
+            "루트",
+            "Root",
+            "ルート",
+            "根目录",
+            "Raíz",
+            "Stammverzeichnis",
+        ])
     }
 
     /// The mark checkbox beside a row: "표시: a.txt".
@@ -2099,6 +2106,10 @@ mod u2_tests {
         let en = I18n::new(Language::English).screen_reader_notice();
         assert!(en.contains("file paths") && en.contains("preview"));
         assert_ne!(ko, en);
+        assert_eq!(
+            I18n::new(Language::German).root_folder(),
+            "Stammverzeichnis"
+        );
     }
 
     #[test]
