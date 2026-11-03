@@ -380,8 +380,12 @@ up, so emergency processes pile up for as long as the volume returns
 
 Those processes share the data folder without the instance lock:
 
-- `config.json` has one writer only while the lock is held. Here each
-  process can `save`. The last rename wins. Open question 3.
+- `config.json` saves stay allowed. There is one writer only while the
+  instance lock is held. In emergency mode each process can `save`, and
+  the last rename wins. That can replace theme, routes, and other
+  settings another emergency process just wrote. This design does not
+  block `AppConfig::save` in that mode. The local AI stays off, so the
+  clash does not start a second `llama-server`.
 - Search still opens an index. `ContentSearch` uses `NoModels` when there
   is no layout, and `Engine` still calls `FolderIndex::open`. The full-text
   index takes Tantivy's writer lock. A second process retries in
@@ -440,8 +444,9 @@ thread. There is no second copy and no message bus inside the process.
 
 The terminal stays one dock on the root window, fed `active_dir_0` as the
 table says. A child window can still point the active session at a folder
-(`tty_mgr` from the child callback). A terminal per window would be more
-PTY processes. This design keeps the one manager. Open question 5.
+(`tty_mgr` from the child callback). A dock in every window is a later
+follow-up (PR 8). It is not part of the first window work, because each
+dock would add PTY sessions.
 
 Quick Look stays one viewport. Arrow keys inside it currently move the
 selection of `windows[0]` only (`frame`, `pending_cursor_delta`). Follow-up
@@ -530,9 +535,21 @@ frame, and it does not move files, but "Use selected font" (`theme.rs`
 around 504, `font_use_selected`) reads `theme_editor.selected_file`.
 `frame` assigns that from `selected_entry(0)` every pass (`app.rs` 4049),
 so a child that opened the editor still offers the root window's selection.
-PR 4 stores the opener at every site that sets `theme_editor.open = true`
-(the menu and toolbar paths that already have `win_idx`, including
-`app.rs` 1207, 1561, 1688). Each frame, `selected_file` is that window's
+PR 4 stores the opener at every production site that sets
+`theme_editor.open = true`. All six are in `render_top_menu_and_toolbar`,
+which already has `win_idx`. Checked against `src/app.rs`:
+
+| Line | What the user clicked | Tab |
+|---|---|---|
+| 1207 | Menu "Customize Menu Bar & Toolbar..." | 2 |
+| 1438 | The same customize item in the other menu copy | 2 |
+| 1453 | Menu "Theme & Layout Studio..." | 0 |
+| 1561 | Title-bar button for menu and toolbar editing | 2 |
+| 1688 | Explorer button "Theme & Layout" | 0 |
+| 1705 | Explorer button "Customize UI" | 2 |
+
+Assignments in tests (`app.rs` 4717 and 5211) set the flag with no window.
+They are not openers. Each frame, `selected_file` is that window's
 selection. If that window is gone, `selected_file` is `None`. Reopening
 from another window replaces the opener. It does not keep serving the
 previous window's file.
@@ -703,8 +720,10 @@ can stop being painted, and an immediate child is painted only from the
 parent's frame (section 5).
 
 On Wayland, `OuterPosition` is often ignored by winit 0.30. The handover
-still swaps the contents. The root window may stay where it was. That is
-open question 2.
+still swaps the contents. The root window may stay where it was. A second
+launch's `ViewportCommand::Focus` can also fail, because this design does
+not pass an xdg-activation token and does not add a Wayland crate. Both
+are accepted limitations. The window still opens.
 
 ### The last window
 
@@ -769,10 +788,75 @@ tree a screen reader can reach. The child shows `handoff_notice` ("메인 창에
 child, so it is not in the root tree either. Keyboard focus moving to the
 root, which already happens, is what puts the reader on the dialog.
 
-Giving each OS window its own adapter means calling `init_accesskit` from
-eframe when the child window is created. The app cannot reach that
-`egui_winit::State`. It is inside eframe's glow viewport. This design does
-not fork eframe and does not bump it. Open question 1.
+Child windows and Quick Look get their own adapters. That is a decision,
+not a limit we keep. The app cannot call `init_accesskit` itself: the
+`egui_winit::State` lives inside eframe. PR 7 changes eframe 0.29.1.
+
+### How a child window gets a tree
+
+`egui_winit::State::init_accesskit` (`crates/egui-winit/src/lib.rs` in
+0.29.1, around line 163) builds `accesskit_winit::Adapter` for one window.
+`handle_platform_output` (around line 874) pushes
+`platform_output.accesskit_update` only when that field is `Some`.
+`State::new` leaves it `None`. eframe's glow backend fills it in one
+place, and only for the root: `glow_integration.rs` around 266-278, on
+`ViewportId::ROOT`, after the root `State` exists.
+`GlutinWindowContext::initialize_window` (around 1083, `State::new` at
+1121) creates a child `State` and does not call `init_accesskit`. The
+wgpu file in the same crate has the same root-only call. This app's
+backend is glow.
+
+`winit_integration.rs` `on_accesskit_window_event` (around 126-154) turns
+`InitialTreeRequested` into `Context::enable_accesskit` and
+`AccessibilityDeactivated` into `Context::disable_accesskit`. Both flags
+are on the one shared `Context`, so one window's screen reader turns tree
+generation on or off for every viewport.
+
+The patch:
+
+- Call `init_accesskit` from `initialize_window` for every viewport,
+  including the root, and delete the root-only block so there is one
+  site. Do the same in the wgpu file so the crate stays consistent.
+- Count `InitialTreeRequested` minus `AccessibilityDeactivated` per
+  viewport. Call `disable_accesskit` only when the last reader goes.
+  One window disconnecting must not blank the others.
+- No new crate. `accesskit`, `accesskit_winit`, `accesskit_unix`, and
+  `accesskit_windows` are already in `Cargo.lock` through eframe's
+  `accesskit` feature. eframe, egui, and egui-winit are MIT OR
+  Apache-2.0, which this app already depends on. A patched copy keeps
+  those licence files.
+
+Once a child has an adapter, its file list and Quick Look text join the
+exposure the README already states for the root (AT-SPI on Linux, UI
+Automation on Windows).
+
+### Which way to carry the patch
+
+Checked upstream glow backends, not a changelog claim alone. In 0.31.1,
+0.32.0, 0.33.2, and 0.37.0, `init_accesskit` is still only on
+`ViewportId::ROOT` (0.37.0 `glow_integration.rs` around line 392, the
+comment is still "we always have a root"). The 0.37 changelog adds
+AccessKit roles, scroll, and `SetValue`. It does not add an adapter per
+viewport. From 0.31 the viewport callback is handed a `Ui` instead of
+`Context`, so a bump rewrites this app's viewport code and still leaves
+child windows silent.
+
+| Option | What changes | Cost |
+|---|---|---|
+| Upgrade eframe/egui | Move off 0.29.1 onto a release that already inits child adapters | No such release through 0.37.0. The bump rewrites viewports, moves the MSRV, and rewrites `Cargo.lock`. It does not fix the bug. |
+| Minimal patch of 0.29.1 | `[patch.crates-io]` or a vendored `eframe` path with the glow (and wgpu) change above | No new crate. `Cargo.lock` records the patched eframe instead of the registry crate. The diff is the init call and the disable counter. Rebase it when eframe is bumped. |
+| Upstream only | A PR to `emilk/egui` | The right long-term home. Current master still has the root-only call, and the 0.29 line will not gain it. The app would ship the bug until a release this repo can use. |
+
+Recommendation: the minimal patch, and send that same diff upstream so a
+later bump can delete it. Do not upgrade eframe for this. PR 7 is that
+patch alone.
+
+Tests. `ui_kit::heard` stays the headless check that names and roles are
+in one tree. It does not open an OS window. On a machine, once: Orca on
+Linux, NVDA and Narrator on Windows. Open a second window and Quick Look.
+The reader announces the child file list and the preview, not only the
+root. Close the child: the root still reads. Stop the reader on one
+window: the other still reads. CI does not run those readers.
 
 ## 5. eframe 0.29.1 and egui 0.29.1
 
@@ -849,9 +933,9 @@ Other limits that bind this app:
   large folder make the root frame slower. Accepted for this design.
 - **Minimized root.** Child windows stall until the root paints. Hiding the
   root is not the mitigation.
-- **Wayland focus and position.** A second launch can open a window that
-  does not come forward. Root handover can keep the old position. Open
-  question 2.
+- **Wayland focus and position.** Accepted. A second launch can open a
+  window that does not come forward. Root handover can keep the old
+  position. No Wayland crate. Section 3.
 - **One GL context.** A viewport created off the main thread does not paint.
   All current callbacks run on the UI thread.
 - **Widget ids follow the index.** Scroll and focus can jump when windows
@@ -874,15 +958,15 @@ Other limits that bind this app:
   small change and is not required to explain this design.
 - **Emergency mode has no lock.** A failed `flock` (`ENOLCK`) and a file
   that cannot be opened both take this path, and every later launch stays
-  up too. They can all save `config.json` (last rename wins, open question
-  3) and they contend for one search index: the second `FolderIndex::open`
-  fails after 30 seconds, and `files.json` has no lock of its own
-  (section 1.5).
+  up too. Saves of `config.json` stay allowed: the last rename wins, so
+  one emergency process can overwrite another's settings. They also
+  contend for one search index: the second `FolderIndex::open` fails
+  after 30 seconds, and `files.json` has no lock of its own (section 1.5).
 - **Same-frame close.** Until PR 1, closing the root and the window that
   would replace it in one frame keeps that window's contents. Section 3.
-- **Screen readers and child windows.** A child window is not an accessible
-  window on eframe 0.29.1. The delete dialog is kept on the root so it stays
-  reachable. Open question 1.
+- **Screen readers and child windows.** Fixed by PR 7, a patch of eframe
+  0.29.1. Until that PR, a child window is not an accessible window. The
+  delete dialog stays on the root, where a reader can already reach it.
 - **AccessKit exposure.** The root tree includes paths and preview text, as
   the README states. Child windows do not add a second tree until an eframe
   change creates their adapters.
@@ -913,15 +997,15 @@ it stays serial.
 | PR 4 | Organize opened from a child on folder A stores `(window_id, A)`. The root folder's entries are not in `organize_proposals`. Switching that window's active pane to folder B clears the proposals and does not put B's paths into the plan. A new generate then pins `(window_id, B)` and the plan's `target_path`s are under B. Closing the opener clears the proposals, cancels the classify job, and sets `open_modal` false. Conflict scan from that child: folder A holds a colliding pair, the root folder holds a different pair, and `scan_folder_for_conflicts` records only A's paths. `OverwriteWithSource` on that item names A's files. Open only via `AiConflict` from that child (no generate), then scan: the opener is already that child, and the scan records A's paths, not the root's. A copy or move conflict from `perform_copy_or_move` is tagged `CopyMove` and keeps its `src` and `dst` after a scan's `clear` and after the pin breaks. The organize undo stack still has the pairs apply pushed. Theme editor opened from a child whose selection is a font file: "Use selected font" takes that file, and the root window's selection is not written into `selected_file`. A separate case: AI settings opened from a child still sends `Focus` for the root, as in `a_dialog_opened_in_a_second_window_brings_the_main_window_forward`. |
 | PR 5 | A fake in-flight request whose window id was closed does not change `status_text`. `shutdown_all` is not called. The supervisor's `in_flight` count is unchanged by the close. |
 | PR 6 | A folder argument `b"/tmp/caf\xe9"` is `Forwarded` to a v=2 primary and `OpenWindow.dir` equals that path. Today's failure, kept as a named case until the bump, is `Refusal::Rejected("other protocol version")`, not `Refusal::OtherVersion`. A v=1 `instance.json` makes the v=2 launch `Refusal::OtherVersion` and opens no window. A non-UTF-8 data directory on Unix still connects: the second launch is `Forwarded` while the primary is alive. On Unix, mode `000` on `instance.json` stays `OtherPrivileges` at once (`an_unreadable_instance_file_is_another_users`). The Windows delete-pending retry is not asserted on Unix, where `PermissionDenied` is final. It is a unit test of the function that classifies that error: Windows `PermissionDenied` is `Attempt::Again`, Unix `PermissionDenied` is `Final(OtherPrivileges)`. A `#[cfg(windows)]` test can also show a file that is unreadable and then readable ending as `Forwarded`. |
+| PR 7 | On a machine: Orca, NVDA, and Narrator. A second window and Quick Look are announced. Closing the child leaves the root readable. Stopping the reader on one window leaves the other readable. `ui_kit::heard` still checks one tree and does not replace that pass. |
 
 On a machine, once, not in CI: Linux (X11 and a Wayland session) and Windows.
 Launch twice with a folder argument. The second process exits and one new
 window shows that folder. Close the root while another window is open: the
 app stays, one OS window remains. Close the last window: `llama-server`
 exits, then a third launch becomes the main process. A screen reader on the
-root reads the delete dialog. The same reader does not see the child
-window's file list. That last check is the AccessKit limit, not a failure
-of the launch.
+root reads the delete dialog. Before PR 7 the same reader does not see the
+child window's file list. After PR 7 it does. Section 4.
 
 Windows DACL and `GetNamedPipeServerProcessId` are compiled here and checked
 on a Windows machine. The unit tests that need a pipe do not run on Linux.
@@ -929,8 +1013,9 @@ on a Windows machine. The unit tests that need a pipe do not run on Linux.
 ## 8. Follow-up PRs
 
 Each one is a behavior change on top of this design. None of them adds a
-crate or edits `Cargo.lock`. None of them replaces `instance::start` or
-switches to deferred viewports.
+crate. None of them replaces `instance::start` or switches to deferred
+viewports. PRs 1-6 and 8 do not edit `Cargo.lock`. PR 7 may, because a
+patched eframe is no longer the registry crate.
 
 | PR | Suggested message | Change |
 |---|---|---|
@@ -938,50 +1023,37 @@ switches to deferred viewports.
 | 2 | `fix(search): let two windows search one folder` | `Engine`'s single `latest` stops covering every tab. One engine per folder stays. A tab cancels only its own id. |
 | 3 | `fix(preview): move the cursor in the window that opened Quick Look` | Store the opener `window_id` when Quick Look opens. `pending_cursor_delta` moves that window, not index 0 (`app.rs` around 4018-4024). Closing the opener closes the preview. This PR does not change the organize plan. |
 | 4 | `fix(app): bind the organize window to the window that opened it` | At every site that sets `open_modal` true (766, 776, 780, 784, 480), store `win_idx` as the opener; reopening from another window replaces the opener and clears the previous pair's results. The menu (1316) and the sidebar (2045) reach 780 with that `win_idx`. `render_window` at 1352 does not pick `windows[0]`. The four callers `generate_organize_plan`, `generate_rename_plan`, `scan_folder_for_conflicts` (`ai_needle3.rs` 1258 and 2058), and `drive_image_names` (1346) then pin `(window_id, folder)` and use it, including the hint at 1377 and `render_image_names_bar` at 1839. `OverwriteWithSource` from a scan uses `copy_path_recursive` and has no undo (`apply_conflict_resolutions`, 1158-1190). Scan items and copy/move items need a `Scan` / `CopyMove` tag (or separate lists), because `ConflictItemAnalysis` (284-299) has neither and `clear()` at 1259 would wipe both. The undo stacks (661, 987) keep their own paths and are not cleared. The theme editor stores the same kind of opener and reads that window's selection for "Use selected font", not `selected_entry(0)` (`app.rs` 4049). AI settings only raise the root (`DialogHandoff`). |
-| 5 | `fix(ai): drop a result for a window that has closed` | Remember the window id on the UI side of a request. Ignore the result when that window is gone. Do not call `stop_all` or `shutdown_all`. |
+| 5 | `fix(ai): drop a result for a window that has closed` | Remember the window id on the UI side of a request. Ignore the result when that window is gone. Do not call `stop_all` or `shutdown_all`. The HTTP call runs to the end. `ureq` 2 has no cancel token, and killing `llama-server` would cancel every window. This is the chosen behavior. |
 | 6 | `fix(instance): round-trip a non-UTF-8 path` | `PROTOCOL` becomes 2. Unix `dir_hex` is hex of `OsStrExt::as_bytes`, decoded with `from_bytes`. Windows `dir_hex` is hex of little-endian `encode_wide` units, decoded with `from_wide`. `hex::decode`'s `OddLength` is `BAD_PATH` on both platforms. An odd byte count after a successful decode is `BAD_PATH` on Windows only. Tests and the module note (`src/instance.rs` 18-20, 1272-1303, 1390-1400, 1772-1781) use `PROTOCOL` and `PROTOCOL + 1`, not a hard-coded 2 as the other version. The Unix socket endpoint uses the same byte hex. The Windows pipe name stays the ASCII string in `instance.rs` 1121-1125. On Windows, `PermissionDenied` while reading `instance.json` retries. A pid mismatch stays `Again` (`src/instance.rs` 301-304), then `NotAnswering`. |
+| 7 | `fix(a11y): attach AccessKit to every viewport` | Patch eframe 0.29.1, glow and the wgpu twin, so `initialize_window` calls `init_accesskit` for every viewport. `disable_accesskit` runs only when the last reader leaves. No new crate. `Cargo.lock` may record the patched eframe. Section 4. Send the same diff upstream. Do not upgrade eframe for this. |
+| 8 | `feat(tty): draw a terminal dock in each window` | Later. Today one `TtyManager` dock stays on the root (`app.rs` 3935-3968, `active_dir_0`). A child can still retarget the session. A dock per window is a separate change and adds PTY sessions. |
 
-Work that is explicitly not a PR until an open question is answered:
+Not scheduled:
 
-- An eframe bump or a patch so child viewports call `init_accesskit`.
-- A Wayland activation token passed from the second process.
-- A terminal dock per window.
-- Blocking `config.save` in emergency mode.
+- A Wayland activation token or a Wayland crate. Focus and position limits
+  in section 3 stay.
+- Refusing `config.save` in emergency mode. Saves stay allowed. Section 1.5.
 
-## 9. Open questions
+## 9. Decisions
 
-1. **Child-window screen readers.** eframe 0.29.1's glow backend calls
-   `init_accesskit` only for the root. Fixing it is an eframe change, not a
-   new crate (`accesskit_winit` is already in the lock through eframe). Until
-   that change, child windows and Quick Look are not exposed to Orca, NVDA,
-   or Narrator. The delete dialog stays on the root so it is exposed. Is
-   that limit accepted on 0.29.1?
+The five questions that were open are decided:
 
-2. **Wayland.** winit 0.30.13 does not apply `OuterPosition` reliably, and
-   the second process does not hand the main process an xdg-activation
-   token. A new window can open without coming forward, and a root handover
-   can keep the old position. No Wayland crate is proposed. Is that limit
-   accepted? A crate added later has to be named with its licence and its
-   size before it is depended on.
+1. **Child-window screen readers.** Fix them. Recommended path: a minimal
+   patch of eframe 0.29.1 (PR 7), not an upgrade. No release through
+   eframe 0.37.0 attaches AccessKit to a child viewport. Section 4.
+2. **Wayland.** Known limitation. A new window may not come forward, and
+   root handover may not move. No extra crate. Section 3.
+3. **Emergency mode and `config.json`.** Saves are allowed. Two such
+   processes can overwrite each other's settings. The last rename wins.
+   The local AI stays off. Section 1.5.
+4. **A model call after its window closes.** Drop the UI result and let
+   the HTTP call finish. Do not stop `llama-server`. PR 5.
+5. **Terminal dock.** One shared dock on the root window for now. A dock
+   per window is PR 8, later.
 
-3. **Emergency mode and `config.json`.** If the lock cannot be taken, two
-   processes can run and both can save. The last rename wins. The local AI
-   stays off in that mode, so this does not start two runtimes. Should
-   emergency mode also refuse `config.save`?
-
-4. **Cancelling one window's model call.** The design drops a late UI result
-   and leaves the HTTP call running until the server finishes or the role
-   swaps. `ureq` 2 has no cancel token. Cancelling by killing `llama-server`
-   would cancel every window. Is dropping the result enough?
-
-5. **One terminal dock.** `TtyManager` is one, drawn on the root. A child
-   window can retarget the active session. A dock inside every window is
-   more PTY processes and is not part of the follow-up list. Is one dock the
-   right call?
-
-No question on this list is resolved by adding a crate. The channel, the
-lock, the viewports, and AccessKit for the root window are already in the
-dependency set.
+Nothing in that list adds a crate. The channel, the lock, the viewports,
+and AccessKit for the root window are already in the dependency set. PR 7
+patches eframe. It does not add one.
 
 Two review questions are decided:
 
