@@ -2295,7 +2295,9 @@ mod tests {
             keys_frame(&mut hub, &ctx, &[]);
             keys_frame(&mut hub, &ctx, &[]);
             click_frame(&mut hub, &ctx, rect.center());
-            keys_frame(&mut hub, &ctx, &[]);
+            // The click starts the change on this frame. The next frame collects
+            // the worker's answer and clears it, so a later frame is not a stable
+            // place to look: under load the worker often finishes first.
             answered += usize::from(hub.change.is_some());
         }
         assert_eq!(answered, 2);

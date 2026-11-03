@@ -418,6 +418,10 @@ pub fn parse(query: &str, today: Date) -> SearchIntent {
             None => words.push(word.to_string()),
         }
     }
+    // "png 말고", "엑셀 파일 말고", "png는 말고": the space is the same as the
+    // glued form. A filler or a particle between the kind and the word does not
+    // turn the kind into something to look for.
+    normalize_spaced_exclude(&mut words);
     let mut semantic: Vec<&str> = Vec::new();
     // The last kind word ("메모") or extension: its place and the extensions it names.
     let mut kind_word: Option<(usize, Vec<String>)> = None;
@@ -681,9 +685,21 @@ pub fn parse(query: &str, today: Date) -> SearchIntent {
             continue;
         }
         if let Some((_, exts)) = kind_of(&lower) {
-            let exts: Vec<String> = exts.iter().map(|e| e.to_string()).collect();
-            look_for(&mut intent, &exts);
-            kind_word = Some((i, exts));
+            let full: Vec<String> = exts.iter().map(|e| e.to_string()).collect();
+            let left_out = |e: &String| intent.exclude_extensions.iter().any(|x| x == e);
+            // The same kind named again ("메모 말고 메모") wins, as a later
+            // word does. A broader kind does not put back an extension already
+            // left out: "png말고 사진" looks for photos except png.
+            if full.iter().all(left_out) {
+                look_for(&mut intent, &full);
+                kind_word = Some((i, full));
+            } else {
+                let kept: Vec<String> = full.into_iter().filter(|e| !left_out(e)).collect();
+                for e in &kept {
+                    push_unique(&mut intent.extensions, e);
+                }
+                kind_word = Some((i, kept));
+            }
             i += 1;
             continue;
         }
@@ -804,6 +820,59 @@ fn listed_extension(word: &str) -> bool {
         && word.len() <= 8
         && word.bytes().all(|b| b.is_ascii_alphanumeric())
         && KIND_ALIASES.iter().any(|(_, exts)| exts.contains(&word))
+}
+
+/// "png 말고", "엑셀 파일 말고" and "png는 말고" become the same words as
+/// "png말고", "엑셀파일말고" and "png는말고". A word that is not a kind is left
+/// as it is ("잊지 말고", "사진가 말고").
+fn normalize_spaced_exclude(words: &mut Vec<String>) {
+    let mut i = 0;
+    while i < words.len() {
+        if !EXCLUDE_AFTER.contains(&words[i].as_str()) {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j > 0 && is_spaced_kind_tail(&words[j - 1]) {
+            j -= 1;
+        }
+        if j == 0 {
+            i += 1;
+            continue;
+        }
+        let Some(token) = kind_token_before_exclude(&words[j - 1]) else {
+            i += 1;
+            continue;
+        };
+        words.splice(j - 1..i, std::iter::once(token));
+        i = j + 1;
+    }
+}
+
+/// "파일", "들", "파일은": what [`peel_kind_tail`] takes off a glued word, when
+/// it stands on its own between the kind and "말고".
+fn is_spaced_kind_tail(word: &str) -> bool {
+    matches!(peel_kind_tail(word).as_str(), "파일" | "들" | "파일들")
+}
+
+/// The kind or extension `word` names once a particle, "파일" and "들" are off,
+/// written the way the rest of the reader expects. `None` when it names neither.
+fn kind_token_before_exclude(word: &str) -> Option<String> {
+    let peeled = peel_kind_tail(word);
+    if peeled.is_empty() {
+        return None;
+    }
+    if names_a_kind(&peeled) {
+        return Some(peeled);
+    }
+    if listed_extension(&peeled) {
+        return Some(format!(".{peeled}"));
+    }
+    // "문서들" is "문서": a filler, so nothing is left out.
+    if peeled != word.to_lowercase() && FILLER.contains(&peeled.as_str()) {
+        return Some(peeled);
+    }
+    None
 }
 
 /// "pdf말고", "pdf파일말고", "사진들은빼고", "jpg말고" as the kind and the
@@ -1343,8 +1412,64 @@ mod tests {
             (i.exclude_extensions, i.keywords),
             (vec!["png".into()], vec!["보고서".into()])
         );
+        // "png말고 사진" keeps png out of the photos it looks for (히나타, PR #36).
+        let i = p("png말고 사진");
+        assert_eq!(i.exclude_extensions, ["png"]);
+        assert_eq!(i.extensions, ["jpg", "jpeg", "heic", "webp", "gif"]);
+        assert!(i.keywords.is_empty() && i.exclude.is_empty(), "{i:?}");
+        // A later extension on its own still wins. Naming the kind again does too.
+        let i = p("사진 말고 .png");
+        assert_eq!(i.extensions, ["png"]);
+        assert!(!i.exclude_extensions.iter().any(|e| e == "png"));
+        let i = p("메모 말고 메모");
+        assert_eq!(i.extensions, ["txt", "md"]);
+        assert!(i.exclude_extensions.is_empty());
         let i = p("hwpx말고");
         assert_eq!(i.exclude_extensions, ["hwpx"]);
+        // A space, "파일", or a particle is the same as writing it on the word
+        // (히나타, PR #38). The particle is not what is left out.
+        let photos_without_png = ["jpg", "jpeg", "heic", "webp", "gif"];
+        for q in [
+            "png 말고 사진",
+            "PNG 말고 사진",
+            "png 파일 말고 사진",
+            "png는 말고 사진",
+            "png파일은 말고 사진",
+        ] {
+            let i = p(q);
+            assert_eq!(i.exclude_extensions, ["png"], "{q}: {i:?}");
+            assert_eq!(i.extensions, photos_without_png, "{q}: {i:?}");
+            assert!(i.keywords.is_empty() && i.exclude.is_empty(), "{q}: {i:?}");
+        }
+        let i = p("png는 말고");
+        assert_eq!(i.exclude_extensions, ["png"]);
+        assert!(
+            i.extensions.is_empty() && i.keywords.is_empty() && i.exclude.is_empty(),
+            "{i:?}"
+        );
+        let i = p("엑셀 파일 말고 보고서");
+        assert_eq!(i.exclude_extensions, ["xlsx", "xls", "csv"]);
+        assert_eq!(i.keywords, ["보고서"]);
+        assert!(i.extensions.is_empty() && i.exclude.is_empty(), "{i:?}");
+        let i = p("pdf 파일 말고 보고서");
+        assert_eq!(i.exclude_extensions, ["pdf"]);
+        assert_eq!(i.keywords, ["보고서"]);
+        assert!(i.extensions.is_empty(), "{i:?}");
+        let i = p("사진 파일 말고 보고서");
+        assert_eq!(i.exclude_extensions, p("사진 말고").exclude_extensions);
+        assert_eq!(i.keywords, ["보고서"]);
+        assert!(i.extensions.is_empty() && i.exclude.is_empty(), "{i:?}");
+        let i = p("엑셀파일 말고");
+        assert_eq!(i.exclude_extensions, ["xlsx", "xls", "csv"]);
+        assert!(i.extensions.is_empty() && i.keywords.is_empty() && i.exclude.is_empty());
+        // A particle that does not fit, and a word that is not a kind, stay words.
+        let i = p("사진가 말고 화가");
+        assert_eq!(i.keywords, ["화가"]);
+        assert_eq!(i.exclude, ["사진가"]);
+        assert!(i.exclude_extensions.is_empty() && i.extensions.is_empty());
+        let i = p("엑셀는 말고");
+        assert_eq!(i.exclude, ["엑셀는"]);
+        assert!(i.exclude_extensions.is_empty() && i.extensions.is_empty());
         // 문서 is not a kind. "문서들말고" is "문서 말고": nothing left out, and
         // the glued word is not what is searched for.
         let i = p("문서들말고 보고서");

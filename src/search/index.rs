@@ -712,8 +712,21 @@ impl FolderIndex {
     /// Uses `model`'s vectors. None (meaning search off, or the model unavailable)
     /// parks the vectors in use: kept on disk and up to date, and used again when the
     /// same model comes back. Vectors of any other model or settings are deleted:
-    /// changing the model makes the index again.
+    /// changing the model makes the index again. The key is read here; pass one
+    /// already read to [`Self::set_model_with_key`] so the file is not read twice.
     pub fn set_model(&mut self, model: Option<&EmbedModel>) -> Result<(), String> {
+        let key = model.and_then(|m| m.index_key());
+        self.set_model_with_key(model, key.as_deref())
+    }
+
+    /// [`set_model`](Self::set_model) with `key` already computed
+    /// ([`EmbedModel::index_key`]). `None` leaves the key already in use: an empty
+    /// read is not a new model, and not the empty key.
+    pub fn set_model_with_key(
+        &mut self,
+        model: Option<&EmbedModel>,
+        key: Option<&str>,
+    ) -> Result<(), String> {
         let Some(model) = model else {
             if let Some(v) = self.vectors.take() {
                 self.parked = Some(v);
@@ -721,9 +734,10 @@ impl FolderIndex {
             return Ok(());
         };
         // Unreadable: leave the key already in use. An empty read is not a new model.
-        let Some(key) = model.index_key() else {
+        let Some(key) = key else {
             return Ok(());
         };
+        let key = key.to_string();
         if self.vectors.as_ref().is_some_and(|(k, _)| *k == key) {
             return Ok(());
         }
@@ -1463,6 +1477,29 @@ mod tests {
                 v
             })
             .collect())
+    }
+
+    /// An unreadable file is not a new key, and not the empty key (히나타, PR #36).
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_model_keeps_the_key_it_had() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = setup(&[("a.txt", "aaaa aaaa")]);
+        let mut ix = FolderIndex::open(&t.root, &t.dir, None).unwrap();
+        index_all(&mut ix);
+        let file = t.dir.join("m.gguf");
+        std::fs::write(&file, b"model-bytes").unwrap();
+        let mut m = model(16);
+        m.file = Some(file.clone());
+        ix.set_model(Some(&m)).unwrap();
+        let key = ix.model_key().unwrap().to_string();
+        assert_ne!(key, "");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(m.index_key().is_none());
+        ix.set_model(Some(&m)).unwrap();
+        ix.set_model_with_key(Some(&m), None).unwrap();
+        assert_eq!(ix.model_key(), Some(key.as_str()));
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
 
     fn model(dim: u32) -> EmbedModel {

@@ -1408,6 +1408,19 @@ impl I18n {
         ])
     }
 
+    /// Screen-reader support lets other programs in this desktop session read
+    /// file paths and preview contents (AT-SPI on Linux, UIA on Windows).
+    pub fn screen_reader_notice(&self) -> &'static str {
+        self.pick([
+            "화면 읽기를 켜면 같은 데스크톱 세션의 다른 프로그램이 파일 경로와 미리보기 내용을 볼 수 있습니다. Linux에서는 AccessKit이 AT-SPI로, Windows에서는 UIA로 전달합니다.",
+            "With screen-reader support on, other programs in the same desktop session can see file paths and preview contents. AccessKit exposes them through AT-SPI on Linux and UI Automation (UIA) on Windows.",
+            "スクリーンリーダーを有効にすると、同じデスクトップセッションの他のプログラムからファイルのパスとプレビューの内容が見えることがあります。Linuxでは AccessKit が AT-SPI を、Windowsでは UIA を使います。",
+            "开启屏幕阅读器支持后，同一桌面会话中的其他程序可以看到文件路径和预览内容。在 Linux 上通过 AccessKit 的 AT-SPI 提供，在 Windows 上通过 UIA 提供。",
+            "Con el lector de pantalla activo, otros programas de la misma sesión de escritorio pueden ver las rutas de los archivos y el contenido de la vista previa. AccessKit los expone por AT-SPI en Linux y por UIA en Windows.",
+            "Ist die Bildschirmlesehilfe an, können andere Programme derselben Desktop-Sitzung Dateipfade und Vorschauinhalte sehen. AccessKit gibt sie unter Linux über AT-SPI und unter Windows über UIA weiter.",
+        ])
+    }
+
     pub fn notices_intro(&self) -> &'static str {
         self.pick([
             "이 프로그램에는 아래 오픈소스 글꼴, 아이콘, 라이브러리가 들어 있습니다. 각 항목은 해당 라이선스를 따릅니다.",
@@ -1632,6 +1645,171 @@ impl I18n {
 
     pub fn preview_size(&self) -> &'static str {
         self.pick(["크기", "Size", "サイズ", "大小", "Tamaño", "Größe"])
+    }
+
+    pub fn sort_ascending(&self) -> &'static str {
+        self.pick([
+            "오름차순",
+            "ascending",
+            "昇順",
+            "升序",
+            "ascendente",
+            "aufsteigend",
+        ])
+    }
+
+    pub fn sort_descending(&self) -> &'static str {
+        self.pick([
+            "내림차순",
+            "descending",
+            "降順",
+            "降序",
+            "descendente",
+            "absteigend",
+        ])
+    }
+
+    /// The spoken name of `/`, which is not a file name.
+    pub fn root_folder(&self) -> &'static str {
+        self.pick([
+            "루트",
+            "Root",
+            "ルート",
+            "根目录",
+            "Raíz",
+            "Stammverzeichnis",
+        ])
+    }
+
+    /// The mark checkbox beside a row: "표시: a.txt".
+    pub fn mark_entry(&self, name: &str) -> String {
+        match self.lang {
+            Language::Korean => format!("표시: {name}"),
+            Language::English => format!("Mark: {name}"),
+            Language::Japanese => format!("マーク: {name}"),
+            Language::ChineseSimplified => format!("标记: {name}"),
+            Language::Spanish => format!("Marcar: {name}"),
+            Language::German => format!("Markieren: {name}"),
+        }
+    }
+
+    pub fn mark_state(&self, marked: bool) -> &'static str {
+        if marked {
+            self.pick([
+                "표시됨",
+                "Marked",
+                "マーク済み",
+                "已标记",
+                "Marcado",
+                "Markiert",
+            ])
+        } else {
+            self.pick([
+                "표시 안 됨",
+                "Not marked",
+                "未マーク",
+                "未标记",
+                "Sin marcar",
+                "Nicht markiert",
+            ])
+        }
+    }
+
+    /// What a screen reader says after a row's name: mark, size, date.
+    pub fn row_description(&self, marked: bool, size: &str, date: &str) -> String {
+        let mut parts = vec![self.mark_state(marked).to_string()];
+        if !size.is_empty() {
+            parts.push(size.to_string());
+        }
+        if !date.is_empty() {
+            parts.push(date.to_string());
+        }
+        parts.join(", ")
+    }
+
+    pub fn path_field(&self) -> &'static str {
+        self.pick(["경로", "Path", "パス", "路径", "Ruta", "Pfad"])
+    }
+
+    pub fn terminal_command(&self) -> &'static str {
+        self.pick([
+            "명령 입력",
+            "Command",
+            "コマンド入力",
+            "输入命令",
+            "Comando",
+            "Befehl",
+        ])
+    }
+
+    pub fn shell_choice(&self) -> &'static str {
+        self.pick(["셸", "Shell", "シェル", "命令行", "Intérprete", "Shell"])
+    }
+
+    pub fn preview_close(&self) -> &'static str {
+        self.pick([
+            "닫기 (Space / Esc)",
+            "Close (Space / Esc)",
+            "閉じる (Space / Esc)",
+            "关闭 (Space / Esc)",
+            "Cerrar (Space / Esc)",
+            "Schließen (Space / Esc)",
+        ])
+    }
+
+    pub fn preview_maximize(&self) -> &'static str {
+        self.pick([
+            "최대화/복원",
+            "Maximize",
+            "最大化/元に戻す",
+            "最大化/还原",
+            "Maximizar",
+            "Maximieren",
+        ])
+    }
+
+    pub fn preview_next(&self) -> &'static str {
+        self.pick([
+            "다음 항목",
+            "Next item",
+            "次の項目",
+            "下一项",
+            "Elemento siguiente",
+            "Nächster Eintrag",
+        ])
+    }
+
+    pub fn preview_previous(&self) -> &'static str {
+        self.pick([
+            "이전 항목",
+            "Previous item",
+            "前の項目",
+            "上一项",
+            "Elemento anterior",
+            "Vorheriger Eintrag",
+        ])
+    }
+
+    pub fn zoom_in(&self) -> &'static str {
+        self.pick([
+            "줌 확대",
+            "Zoom in",
+            "ズームイン",
+            "放大",
+            "Acercar",
+            "Vergrößern",
+        ])
+    }
+
+    pub fn zoom_out(&self) -> &'static str {
+        self.pick([
+            "줌 축소",
+            "Zoom out",
+            "ズームアウト",
+            "缩小",
+            "Alejar",
+            "Verkleinern",
+        ])
     }
 
     pub fn search_in_folder(&self) -> &'static str {
@@ -1912,6 +2090,25 @@ mod u2_tests {
         assert_eq!(
             I18n::new(Language::German).file_kind(C::Directory),
             "Ordner"
+        );
+    }
+
+    #[test]
+    fn the_screen_reader_notice_names_paths_and_the_bus_in_every_language() {
+        for lang in ALL {
+            let text = I18n::new(lang).screen_reader_notice();
+            assert!(text.contains("AT-SPI"), "{lang:?}: {text}");
+            assert!(text.contains("UIA"), "{lang:?}: {text}");
+            assert!(text.contains("AccessKit"), "{lang:?}: {text}");
+        }
+        let ko = I18n::new(Language::Korean).screen_reader_notice();
+        assert!(ko.contains("파일 경로") && ko.contains("미리보기"));
+        let en = I18n::new(Language::English).screen_reader_notice();
+        assert!(en.contains("file paths") && en.contains("preview"));
+        assert_ne!(ko, en);
+        assert_eq!(
+            I18n::new(Language::German).root_folder(),
+            "Stammverzeichnis"
         );
     }
 

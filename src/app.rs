@@ -848,43 +848,45 @@ impl AiCommanderApp {
     fn icon_for_toolbar_action(
         &self,
         action: ToolbarActionKind,
-    ) -> (VectorIcon, Option<egui::Color32>, bool) {
+    ) -> (VectorIcon, Option<egui::Color32>, Option<bool>) {
         let accent = ThemeEngine::to_color32(self.config.theme.accent);
         let success = ThemeEngine::to_color32(self.config.theme.success);
         let warning = ThemeEngine::to_color32(self.config.theme.warning);
         let danger = ThemeEngine::to_color32(self.config.theme.danger);
 
         match action {
-            ToolbarActionKind::NewFolder => (VectorIcon::NewFolder, Some(warning), false),
-            ToolbarActionKind::NewFile => (VectorIcon::NewFile, None, false),
-            ToolbarActionKind::Copy => (VectorIcon::Copy, None, false),
-            ToolbarActionKind::Move => (VectorIcon::Move, None, false),
-            ToolbarActionKind::Delete => (VectorIcon::Delete, Some(danger), false),
+            ToolbarActionKind::NewFolder => (VectorIcon::NewFolder, Some(warning), None),
+            ToolbarActionKind::NewFile => (VectorIcon::NewFile, None, None),
+            ToolbarActionKind::Copy => (VectorIcon::Copy, None, None),
+            ToolbarActionKind::Move => (VectorIcon::Move, None, None),
+            ToolbarActionKind::Delete => (VectorIcon::Delete, Some(danger), None),
             ToolbarActionKind::QuickPreview => (
                 VectorIcon::PreviewEye,
                 Some(accent),
-                self.preview.open,
+                Some(self.preview.open),
             ),
-            ToolbarActionKind::SearchFiles => (VectorIcon::Search, None, false),
-            ToolbarActionKind::PackZip => (VectorIcon::ArchiveZip, Some(warning), false),
-            ToolbarActionKind::DirectorySync => (VectorIcon::SyncDirs, Some(accent), false),
-            ToolbarActionKind::FileCompare => (VectorIcon::CompareDiff, None, false),
-            ToolbarActionKind::Checksum => (VectorIcon::ChecksumHash, None, false),
-            ToolbarActionKind::AiOrganize => (VectorIcon::AiOrganize, Some(success), false),
-            ToolbarActionKind::AiRename => (VectorIcon::AiRename, Some(accent), false),
+            ToolbarActionKind::SearchFiles => (VectorIcon::Search, None, None),
+            ToolbarActionKind::PackZip => (VectorIcon::ArchiveZip, Some(warning), None),
+            ToolbarActionKind::DirectorySync => (VectorIcon::SyncDirs, Some(accent), None),
+            ToolbarActionKind::FileCompare => (VectorIcon::CompareDiff, None, None),
+            ToolbarActionKind::Checksum => (VectorIcon::ChecksumHash, None, None),
+            ToolbarActionKind::AiOrganize => (VectorIcon::AiOrganize, Some(success), None),
+            ToolbarActionKind::AiRename => (VectorIcon::AiRename, Some(accent), None),
             ToolbarActionKind::AiConflict => (
                 VectorIcon::AiConflict,
                 Some(warning),
-                !self.needle3.pending_conflicts.is_empty(),
+                Some(!self.needle3.pending_conflicts.is_empty()),
             ),
-            ToolbarActionKind::AiModelHub => (VectorIcon::AiModelHub, Some(success), false),
-            ToolbarActionKind::AiSidebarToggle => {
-                (VectorIcon::AiSidebar, Some(accent), self.ai_panel_open)
-            }
+            ToolbarActionKind::AiModelHub => (VectorIcon::AiModelHub, Some(success), None),
+            ToolbarActionKind::AiSidebarToggle => (
+                VectorIcon::AiSidebar,
+                Some(accent),
+                Some(self.ai_panel_open),
+            ),
             ToolbarActionKind::OpenTerminal => (
                 VectorIcon::Terminal,
                 None,
-                self.config.layout.tty_position != DockPosition::Hidden,
+                Some(self.config.layout.tty_position != DockPosition::Hidden),
             ),
             ToolbarActionKind::PaneModeToggle => {
                 let is_dual = self.config.layout.pane_orientation != PaneOrientation::SinglePane;
@@ -895,10 +897,10 @@ impl AiCommanderApp {
                         VectorIcon::SinglePane
                     },
                     None,
-                    is_dual,
+                    Some(is_dual),
                 )
             }
-            ToolbarActionKind::NewWindow => (VectorIcon::NewWindow, None, false),
+            ToolbarActionKind::NewWindow => (VectorIcon::NewWindow, None, None),
         }
     }
 
@@ -1551,7 +1553,7 @@ impl AiCommanderApp {
                 ]),
                 false,
                 true,
-                self.theme_editor.open && self.theme_editor.active_tab == 2,
+                Some(self.theme_editor.open && self.theme_editor.active_tab == 2),
                 None,
             )
             .clicked()
@@ -1657,7 +1659,7 @@ impl AiCommanderApp {
                         &custom.tooltip,
                         show_labels,
                         borderless,
-                        false,
+                        None,
                         Some(ThemeEngine::to_color32(self.config.theme.accent)),
                     )
                     .clicked()
@@ -1678,7 +1680,7 @@ impl AiCommanderApp {
                         i18n.pick(["색상 테마, 폰트 크기, 패널 레이아웃을 편집합니다", "Customize color theme, font size, and pane layout", "カラーテーマ、フォントサイズ、ペインのレイアウトを編集します", "自定义颜色主题、字体大小和窗格布局", "Personaliza el tema de color, el tamaño de letra y los paneles", "Farbdesign, Schriftgröße und Bereichslayout anpassen"]),
                         show_labels,
                         borderless,
-                        self.theme_editor.open && self.theme_editor.active_tab == 0,
+                        Some(self.theme_editor.open && self.theme_editor.active_tab == 0),
                         None,
                     )
                     .clicked()
@@ -1695,7 +1697,7 @@ impl AiCommanderApp {
                         i18n.pick(["메뉴바 및 툴바의 항목을 추가하거나 숨깁니다", "Add or hide menu bar and toolbar buttons", "メニューバーとツールバーのボタンを追加・非表示にします", "添加或隐藏菜单栏和工具栏按钮", "Añade u oculta botones de la barra de menús y de herramientas", "Schaltflächen der Menü- und Symbolleiste hinzufügen oder ausblenden"]),
                         show_labels,
                         borderless,
-                        self.theme_editor.open && self.theme_editor.active_tab == 2,
+                        Some(self.theme_editor.open && self.theme_editor.active_tab == 2),
                         None,
                     )
                     .clicked()
@@ -1712,7 +1714,7 @@ impl AiCommanderApp {
                         i18n.pick(["클릭하여 버튼의 텍스트 라벨을 숨기거나 표시합니다 (라벨 숨김 시 마우스 오버 툴팁으로 안내)", "Toggle text labels next to icons (tooltips always shown on hover)", "アイコン横のテキストラベルを切り替えます (ツールチップは常に表示)", "切换图标旁的文字标签 (悬停时始终显示提示)", "Muestra u oculta el texto junto a los iconos (la ayuda emergente siempre aparece)", "Text neben Symbolen ein-/ausblenden (Tooltips erscheinen immer)"]),
                         show_labels,
                         borderless,
-                        self.config.layout.show_button_labels,
+                        Some(self.config.layout.show_button_labels),
                         None,
                     )
                     .clicked()
@@ -1975,7 +1977,11 @@ impl AiCommanderApp {
                 }
                 section_title(ui, i18n.nav_drives());
                 for drive in &self.available_drives {
-                    let label = drive.display().to_string();
+                    let label = if drive.as_path() == std::path::Path::new("/") {
+                        i18n.root_folder().to_string()
+                    } else {
+                        drive.display().to_string()
+                    };
                     if nav_item(ui, VectorIcon::DriveDisk, &label, &current == drive, None)
                         .clicked()
                     {
@@ -2310,7 +2316,7 @@ impl AiCommanderApp {
                             "",
                             true,
                             borderless,
-                            false,
+                            None,
                             None,
                         )
                         .clicked()
@@ -2337,7 +2343,7 @@ impl AiCommanderApp {
                             "",
                             true,
                             borderless,
-                            false,
+                            None,
                             Some(accent),
                         )
                         .clicked()
@@ -2447,7 +2453,7 @@ impl AiCommanderApp {
                     "Ctrl+T",
                     show_labels,
                     borderless,
-                    false,
+                    None,
                     Some(accent),
                 )
                 .clicked()
@@ -2512,7 +2518,7 @@ impl AiCommanderApp {
                     "Alt+Left",
                     show_labels,
                     borderless,
-                    false,
+                    None,
                     None,
                 )
                 .clicked()
@@ -2531,7 +2537,7 @@ impl AiCommanderApp {
                     "Alt+Right",
                     show_labels,
                     borderless,
-                    false,
+                    None,
                     None,
                 )
                 .clicked()
@@ -2550,7 +2556,7 @@ impl AiCommanderApp {
                     "Backspace",
                     show_labels,
                     borderless,
-                    false,
+                    None,
                     None,
                 )
                 .clicked()
@@ -2569,7 +2575,7 @@ impl AiCommanderApp {
                     "F5",
                     show_labels,
                     borderless,
-                    false,
+                    None,
                     None,
                 )
                 .clicked()
@@ -2590,6 +2596,7 @@ impl AiCommanderApp {
                             .desired_width(path_w)
                             .min_size(egui::vec2(0.0, 26.0)),
                     );
+                    crate::ui_kit::name_if_empty(&path_resp, i18n.path_field());
                     if path_resp.lost_focus() {
                         if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             let target = PathBuf::from(tab.path_input.trim());
@@ -2627,18 +2634,19 @@ impl AiCommanderApp {
                 if self.content_search.is_on(tab.id) {
                     self.content_search
                         .field(ui, tab.id, field_w, &i18n, palette.text_3);
-                } else if ui
-                    .add(
+                } else {
+                    let filter = ui.add(
                         egui::TextEdit::singleline(&mut tab.filter_query)
                             .desired_width(field_w)
                             .min_size(egui::vec2(0.0, 26.0))
                             .hint_text(
                                 egui::RichText::new(i18n.search_in_folder()).color(palette.text_3),
                             ),
-                    )
-                    .changed()
-                {
-                    tab.refresh(show_hidden);
+                    );
+                    crate::ui_kit::name_if_empty(&filter, i18n.search_in_folder());
+                    if filter.changed() {
+                        tab.refresh(show_hidden);
+                    }
                 }
             });
             if self.content_search.is_on(tab.id) {
@@ -2675,6 +2683,8 @@ impl AiCommanderApp {
                     i18n.col_size(),
                     i18n.col_date(),
                 ],
+                i18n.sort_ascending(),
+                i18n.sort_descending(),
             ) {
                 tab.toggle_sort(column, show_hidden);
             }
@@ -2706,16 +2716,28 @@ impl AiCommanderApp {
                             if commander {
                                 if entry.category != FileCategory::ParentDir {
                                     let mut marked = is_marked;
+                                    let spoken =
+                                        crate::explorer_ui::spoken_entry_name(entry, &i18n);
+                                    let mark_name = i18n.mark_entry(&spoken);
                                     let mark = ui.checkbox(&mut marked, "");
-                                    // The box is drawn with no caption; the file name is the caption.
-                                    if crate::ui_kit::named(
+                                    // The box is drawn with no caption. Its name is not the
+                                    // row's name, and the mark, size and date are the description.
+                                    let mark = crate::ui_kit::named(
                                         mark,
                                         egui::WidgetType::Checkbox,
-                                        &entry.name,
+                                        &mark_name,
                                         Some(marked),
-                                    )
-                                    .changed()
-                                    {
+                                    );
+                                    let size = if entry.is_dir {
+                                        String::new()
+                                    } else {
+                                        entry.formatted_size()
+                                    };
+                                    crate::ui_kit::describe(
+                                        &mark,
+                                        &i18n.row_description(marked, &size, &entry.modified_str),
+                                    );
+                                    if mark.changed() {
                                         if marked {
                                             tab.marked_paths.insert(entry.path.clone());
                                         } else {
@@ -2738,7 +2760,8 @@ impl AiCommanderApp {
                                 marked: is_marked,
                                 focused: is_active_pane,
                             };
-                            let resp = crate::explorer_ui::file_row(ui, columns, row_h, &row);
+                            let resp =
+                                crate::explorer_ui::file_row(ui, columns, row_h, &row, &i18n);
 
                             if resp.clicked()
                                 && ui.input(|i| i.modifiers.command)
@@ -2905,9 +2928,9 @@ impl AiCommanderApp {
                                     if !entry.is_dir {
                                         if ui.button(i18n.tool_checksums()).clicked() {
                                             deferred_actions.push(
-                                                DeferredPaneAction::ShowChecksums(vec![
-                                                    entry.path.clone(),
-                                                ]),
+                                                DeferredPaneAction::ShowChecksums(vec![entry
+                                                    .path
+                                                    .clone()]),
                                             );
                                             ui.close_menu();
                                         }
@@ -3029,9 +3052,7 @@ impl AiCommanderApp {
                 DeferredPaneAction::CombineParts(first_part) => {
                     let out = PathBuf::from(format!(
                         "{}_combined",
-                        first_part
-                            .to_string_lossy()
-                            .trim_end_matches(".001")
+                        first_part.to_string_lossy().trim_end_matches(".001")
                     ));
                     if let Ok(bytes) = combine_file_parts(&first_part, &out) {
                         self.status_text =
@@ -3294,6 +3315,7 @@ impl AiCommanderApp {
                         crate::ui_kit::title(ui, i18n.notices_title(), None);
                     });
                     crate::ui_kit::hint(ui, i18n.notices_intro());
+                    crate::ui_kit::hint(ui, i18n.screen_reader_notice());
                     ui.add_space(6.0);
                     egui::ScrollArea::vertical()
                         .max_height(420.0)
@@ -5166,7 +5188,8 @@ mod modal_focus_tests {
             );
         };
         has(Role::Button, "a.txt");
-        has(Role::CheckBox, "a.txt");
+        has(Role::Button, "루트");
+        has(Role::CheckBox, "표시: a.txt");
         has(Role::Button, "복사");
         has(Role::Button, "밝은/어두운 테마 바꾸기");
         has(Role::Button, "AI 패널 닫기");
@@ -5179,9 +5202,18 @@ mod modal_focus_tests {
         assert!(
             heard
                 .iter()
-                .any(|(r, n, _)| *r == Role::Button && n.starts_with("이름")),
+                .any(|(r, n, _)| *r == Role::Button && n.starts_with("이름, ")),
             "column header: {heard:?}"
         );
+        let unnamed = ui_kit::heard_unnamed(&ctx, |ctx| app.frame(ctx));
+        assert!(unnamed.is_empty(), "unnamed: {unnamed:?}");
+        for tab in 0..4 {
+            app.theme_editor.open = true;
+            app.theme_editor.active_tab = tab;
+            run_at(&mut app, &ctx, &[], 1280.0);
+            let unnamed = ui_kit::heard_unnamed(&ctx, |ctx| app.frame(ctx));
+            assert!(unnamed.is_empty(), "theme {tab}: {unnamed:?}");
+        }
     }
 }
 

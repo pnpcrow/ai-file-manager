@@ -169,6 +169,8 @@ impl EmbedModel {
     /// `None` when that file cannot be read: the key already in use stays, instead
     /// of a different key built from nothing.
     pub fn index_key(&self) -> Option<String> {
+        #[cfg(test)]
+        INDEX_KEY_READS.with(|n| n.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
         let sha = self.pinned_feature().map(|f| {
             let m = crate::llm::manifest::Manifest::pinned();
             m.feature(f)
@@ -347,6 +349,25 @@ pub fn chunks(text: &str) -> Vec<String> {
     out
 }
 
+// How many times EmbedModel::index_key has read a key on this thread.
+#[cfg(test)]
+thread_local! {
+    static INDEX_KEY_READS: std::sync::atomic::AtomicUsize =
+        const { std::sync::atomic::AtomicUsize::new(0) };
+}
+
+/// The count from [`reset_index_key_reads`].
+#[cfg(test)]
+pub(crate) fn index_key_reads() -> usize {
+    INDEX_KEY_READS.with(|n| n.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// Starts the count [`index_key_reads`] returns at zero.
+#[cfg(test)]
+pub(crate) fn reset_index_key_reads() {
+    INDEX_KEY_READS.with(|n| n.store(0, std::sync::atomic::Ordering::SeqCst));
+}
+
 /// Hash of a file's first and last MiB. `None` when it cannot be read, so the
 /// caller keeps the key it already has.
 fn ends_of(path: &std::path::Path) -> Option<Vec<u8>> {
@@ -509,11 +530,18 @@ mod tests {
             assert!(!own(&a).runs_on(None, Some(&running_a)));
         }
         // An id that could not be read is not a different file, so a failed open
-        // does not by itself restart the server. A different size still does.
+        // does not by itself restart the server. The change time still is, and a
+        // different size still is (히나타, PR #36).
         let mut unknown = ModelFile::of(&a).unwrap();
-        unknown.node = [9; 4];
+        let change = unknown.node[3];
+        unknown.node = [9, 9, 9, change];
         unknown.node_known = false;
         assert!(own(&a).runs_on(None, Some(&unknown)));
+        if change != 0 {
+            unknown.node[3] = change.wrapping_add(1);
+            assert!(!own(&a).runs_on(None, Some(&unknown)));
+            unknown.node[3] = change;
+        }
         unknown.size = unknown.size.saturating_add(1);
         assert!(!own(&a).runs_on(None, Some(&unknown)));
         // Gone: not this model.

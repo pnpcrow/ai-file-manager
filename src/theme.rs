@@ -203,13 +203,25 @@ impl ThemeEngine {
             let c_bottom = (screen_rect.bottom() - pos.y).abs() <= corner_margin;
 
             let resize_dir = if c_left && c_top {
-                Some((egui::ResizeDirection::NorthWest, egui::CursorIcon::ResizeNwSe))
+                Some((
+                    egui::ResizeDirection::NorthWest,
+                    egui::CursorIcon::ResizeNwSe,
+                ))
             } else if c_right && c_top {
-                Some((egui::ResizeDirection::NorthEast, egui::CursorIcon::ResizeNeSw))
+                Some((
+                    egui::ResizeDirection::NorthEast,
+                    egui::CursorIcon::ResizeNeSw,
+                ))
             } else if c_left && c_bottom {
-                Some((egui::ResizeDirection::SouthWest, egui::CursorIcon::ResizeNeSw))
+                Some((
+                    egui::ResizeDirection::SouthWest,
+                    egui::CursorIcon::ResizeNeSw,
+                ))
             } else if c_right && c_bottom {
-                Some((egui::ResizeDirection::SouthEast, egui::CursorIcon::ResizeNwSe))
+                Some((
+                    egui::ResizeDirection::SouthEast,
+                    egui::CursorIcon::ResizeNwSe,
+                ))
             } else if left {
                 Some((egui::ResizeDirection::West, egui::CursorIcon::ResizeWest))
             } else if right {
@@ -291,6 +303,30 @@ impl Default for ThemeLayoutEditorState {
             selected_file: None,
         }
     }
+}
+
+fn tied_color(ui: &mut egui::Ui, text: &str, color: &mut [u8; 3]) -> bool {
+    let label = ui.label(text);
+    crate::ui_kit::labelled_by(ui.color_edit_button_srgb(color), label.id, text).changed()
+}
+
+fn tied_slider(
+    ui: &mut egui::Ui,
+    text: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+) -> bool {
+    let label = ui.label(text);
+    // The number is its own box. Both it and the slider take their name from
+    // the grid label. A caption on the slider would draw the words twice.
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        let slider = ui.add(egui::Slider::new(value, range.clone()).show_value(false));
+        changed |= crate::ui_kit::labelled_by(slider, label.id, text).changed();
+        let number = ui.add(egui::DragValue::new(value).range(range));
+        changed |= crate::ui_kit::labelled_by(number, label.id, text).changed();
+    });
+    changed
 }
 
 impl ThemeLayoutEditorState {
@@ -453,11 +489,12 @@ impl ThemeLayoutEditorState {
             ui.label(egui::RichText::new(current).monospace());
         });
         ui.horizontal(|ui| {
-            ui.add(
+            let path = ui.add(
                 egui::TextEdit::singleline(&mut self.font_path_input)
                     .hint_text(i18n.font_path_hint())
                     .desired_width(320.0),
             );
+            crate::ui_kit::name_if_empty(&path, i18n.font_path_hint());
             let typed = self.font_path_input.trim();
             if crate::ui_kit::primary_button(ui, !typed.is_empty(), i18n.font_apply()).clicked() {
                 self.font_request = Some(Some(std::path::PathBuf::from(typed)));
@@ -540,15 +577,21 @@ impl ThemeLayoutEditorState {
             .spacing([16.0, 8.0])
             .striped(true)
             .show(ui, |ui| {
-                ui.label(i18n.pick([
+                let theme_name = i18n.pick([
                     "테마 이름",
                     "Theme Name",
                     "テーマ名",
                     "主题名称",
                     "Nombre del tema",
                     "Designname",
-                ]));
-                changed |= ui.text_edit_singleline(&mut config.theme.name).changed();
+                ]);
+                let theme_name_label = ui.label(theme_name);
+                changed |= crate::ui_kit::labelled_by(
+                    ui.text_edit_singleline(&mut config.theme.name),
+                    theme_name_label.id,
+                    theme_name,
+                )
+                .changed();
                 let dark = i18n.pick([
                     "다크 모드 기반",
                     "Dark Mode Base",
@@ -568,148 +611,160 @@ impl ThemeLayoutEditorState {
                 .changed();
                 ui.end_row();
 
-                ui.label(i18n.pick([
-                    "기본 배경색",
-                    "Primary BG",
-                    "メイン背景色",
-                    "主背景色",
-                    "Fondo principal",
-                    "Haupthintergrund",
-                ]));
-                changed |= ui
-                    .color_edit_button_srgb(&mut config.theme.bg_primary)
-                    .changed();
-                ui.label(i18n.pick([
-                    "보조 배경색",
-                    "Secondary BG",
-                    "サブ背景色",
-                    "次背景色",
-                    "Fondo secundario",
-                    "Zweiter Hintergrund",
-                ]));
-                changed |= ui
-                    .color_edit_button_srgb(&mut config.theme.bg_secondary)
-                    .changed();
+                changed |= tied_color(
+                    ui,
+                    i18n.pick([
+                        "기본 배경색",
+                        "Primary BG",
+                        "メイン背景色",
+                        "主背景色",
+                        "Fondo principal",
+                        "Haupthintergrund",
+                    ]),
+                    &mut config.theme.bg_primary,
+                );
+                changed |= tied_color(
+                    ui,
+                    i18n.pick([
+                        "보조 배경색",
+                        "Secondary BG",
+                        "サブ背景色",
+                        "次背景色",
+                        "Fondo secundario",
+                        "Zweiter Hintergrund",
+                    ]),
+                    &mut config.theme.bg_secondary,
+                );
                 ui.end_row();
 
-                ui.label(i18n.pick([
-                    "패널 배경색",
-                    "Panel BG",
-                    "パネル背景色",
-                    "面板背景色",
-                    "Fondo del panel",
-                    "Bereichshintergrund",
-                ]));
-                changed |= ui
-                    .color_edit_button_srgb(&mut config.theme.bg_panel)
-                    .changed();
-                ui.label(i18n.pick([
-                    "선택 항목 배경",
-                    "Selected BG",
-                    "選択項目の背景",
-                    "选中项背景",
-                    "Fondo seleccionado",
-                    "Auswahlhintergrund",
-                ]));
-                changed |= ui
-                    .color_edit_button_srgb(&mut config.theme.bg_selected)
-                    .changed();
+                changed |= tied_color(
+                    ui,
+                    i18n.pick([
+                        "패널 배경색",
+                        "Panel BG",
+                        "パネル背景色",
+                        "面板背景色",
+                        "Fondo del panel",
+                        "Bereichshintergrund",
+                    ]),
+                    &mut config.theme.bg_panel,
+                );
+                changed |= tied_color(
+                    ui,
+                    i18n.pick([
+                        "선택 항목 배경",
+                        "Selected BG",
+                        "選択項目の背景",
+                        "选中项背景",
+                        "Fondo seleccionado",
+                        "Auswahlhintergrund",
+                    ]),
+                    &mut config.theme.bg_selected,
+                );
                 ui.end_row();
 
-                ui.label(i18n.pick([
-                    "마우스 오버 배경",
-                    "Hover BG",
-                    "ホバー時の背景",
-                    "悬停背景",
-                    "Fondo al pasar el ratón",
-                    "Hintergrund beim Überfahren",
-                ]));
-                changed |= ui
-                    .color_edit_button_srgb(&mut config.theme.bg_hover)
-                    .changed();
-                ui.label(i18n.pick([
-                    "강조색 (Accent)",
-                    "Accent Color",
-                    "アクセントカラー",
-                    "强调色",
-                    "Color de acento",
-                    "Akzentfarbe",
-                ]));
-                changed |= ui
-                    .color_edit_button_srgb(&mut config.theme.accent)
-                    .changed();
+                changed |= tied_color(
+                    ui,
+                    i18n.pick([
+                        "마우스 오버 배경",
+                        "Hover BG",
+                        "ホバー時の背景",
+                        "悬停背景",
+                        "Fondo al pasar el ratón",
+                        "Hintergrund beim Überfahren",
+                    ]),
+                    &mut config.theme.bg_hover,
+                );
+                changed |= tied_color(
+                    ui,
+                    i18n.pick([
+                        "강조색 (Accent)",
+                        "Accent Color",
+                        "アクセントカラー",
+                        "强调色",
+                        "Color de acento",
+                        "Akzentfarbe",
+                    ]),
+                    &mut config.theme.accent,
+                );
                 ui.end_row();
 
-                ui.label(i18n.pick([
-                    "기본 텍스트 색상",
-                    "Primary Text",
-                    "メインテキスト色",
-                    "主文字颜色",
-                    "Texto principal",
-                    "Haupttext",
-                ]));
-                changed |= ui
-                    .color_edit_button_srgb(&mut config.theme.text_primary)
-                    .changed();
-                ui.label(i18n.pick([
-                    "보조 텍스트 색상",
-                    "Secondary Text",
-                    "サブテキスト色",
-                    "次文字颜色",
-                    "Texto secundario",
-                    "Nebentext",
-                ]));
-                changed |= ui
-                    .color_edit_button_srgb(&mut config.theme.text_secondary)
-                    .changed();
+                changed |= tied_color(
+                    ui,
+                    i18n.pick([
+                        "기본 텍스트 색상",
+                        "Primary Text",
+                        "メインテキスト色",
+                        "主文字颜色",
+                        "Texto principal",
+                        "Haupttext",
+                    ]),
+                    &mut config.theme.text_primary,
+                );
+                changed |= tied_color(
+                    ui,
+                    i18n.pick([
+                        "보조 텍스트 색상",
+                        "Secondary Text",
+                        "サブテキスト色",
+                        "次文字颜色",
+                        "Texto secundario",
+                        "Nebentext",
+                    ]),
+                    &mut config.theme.text_secondary,
+                );
                 ui.end_row();
 
-                ui.label(i18n.pick([
-                    "테두리 색상",
-                    "Border Color",
-                    "枠線の色",
-                    "边框颜色",
-                    "Color del borde",
-                    "Rahmenfarbe",
-                ]));
-                changed |= ui
-                    .color_edit_button_srgb(&mut config.theme.border)
-                    .changed();
-                ui.label(i18n.pick([
-                    "성공 표시 색상",
-                    "Success Color",
-                    "成功の色",
-                    "成功颜色",
-                    "Color de éxito",
-                    "Erfolgsfarbe",
-                ]));
-                changed |= ui
-                    .color_edit_button_srgb(&mut config.theme.success)
-                    .changed();
+                changed |= tied_color(
+                    ui,
+                    i18n.pick([
+                        "테두리 색상",
+                        "Border Color",
+                        "枠線の色",
+                        "边框颜色",
+                        "Color del borde",
+                        "Rahmenfarbe",
+                    ]),
+                    &mut config.theme.border,
+                );
+                changed |= tied_color(
+                    ui,
+                    i18n.pick([
+                        "성공 표시 색상",
+                        "Success Color",
+                        "成功の色",
+                        "成功颜色",
+                        "Color de éxito",
+                        "Erfolgsfarbe",
+                    ]),
+                    &mut config.theme.success,
+                );
                 ui.end_row();
 
-                ui.label(i18n.pick([
-                    "경고 표시 색상",
-                    "Warning Color",
-                    "警告の色",
-                    "警告颜色",
-                    "Color de advertencia",
-                    "Warnfarbe",
-                ]));
-                changed |= ui
-                    .color_edit_button_srgb(&mut config.theme.warning)
-                    .changed();
-                ui.label(i18n.pick([
-                    "위험/오류 색상",
-                    "Danger Color",
-                    "危険・エラーの色",
-                    "危险/错误颜色",
-                    "Color de peligro",
-                    "Gefahrenfarbe",
-                ]));
-                changed |= ui
-                    .color_edit_button_srgb(&mut config.theme.danger)
-                    .changed();
+                changed |= tied_color(
+                    ui,
+                    i18n.pick([
+                        "경고 표시 색상",
+                        "Warning Color",
+                        "警告の色",
+                        "警告颜色",
+                        "Color de advertencia",
+                        "Warnfarbe",
+                    ]),
+                    &mut config.theme.warning,
+                );
+                changed |= tied_color(
+                    ui,
+                    i18n.pick([
+                        "위험/오류 색상",
+                        "Danger Color",
+                        "危険・エラーの色",
+                        "危险/错误颜色",
+                        "Color de peligro",
+                        "Gefahrenfarbe",
+                    ]),
+                    &mut config.theme.danger,
+                );
                 ui.end_row();
             });
 
@@ -718,83 +773,95 @@ impl ThemeLayoutEditorState {
             .num_columns(2)
             .spacing([16.0, 8.0])
             .show(ui, |ui| {
-                ui.label(i18n.pick([
-                    "기본 글꼴 크기 (px)",
-                    "Font Size (px)",
-                    "フォントサイズ (px)",
-                    "字体大小 (px)",
-                    "Tamaño de letra (px)",
-                    "Schriftgröße (px)",
-                ]));
-                changed |= ui
-                    .add(egui::Slider::new(&mut config.theme.font_size, 11.0..=22.0))
-                    .changed();
+                changed |= tied_slider(
+                    ui,
+                    i18n.pick([
+                        "기본 글꼴 크기 (px)",
+                        "Font Size (px)",
+                        "フォントサイズ (px)",
+                        "字体大小 (px)",
+                        "Tamaño de letra (px)",
+                        "Schriftgröße (px)",
+                    ]),
+                    &mut config.theme.font_size,
+                    11.0..=22.0,
+                );
                 ui.end_row();
 
-                ui.label(i18n.pick([
-                    "파일 행 높이 (px)",
-                    "File Row Height (px)",
-                    "ファイル行の高さ (px)",
-                    "文件行高 (px)",
-                    "Altura de fila (px)",
-                    "Zeilenhöhe (px)",
-                ]));
-                changed |= ui
-                    .add(egui::Slider::new(&mut config.theme.row_height, 18.0..=40.0))
-                    .changed();
+                changed |= tied_slider(
+                    ui,
+                    i18n.pick([
+                        "파일 행 높이 (px)",
+                        "File Row Height (px)",
+                        "ファイル行の高さ (px)",
+                        "文件行高 (px)",
+                        "Altura de fila (px)",
+                        "Zeilenhöhe (px)",
+                    ]),
+                    &mut config.theme.row_height,
+                    18.0..=40.0,
+                );
                 ui.end_row();
 
-                ui.label(i18n.pick([
-                    "아이콘 크기 배율",
-                    "Icon Scale",
-                    "アイコンの倍率",
-                    "图标缩放",
-                    "Escala de iconos",
-                    "Symbolgröße",
-                ]));
-                changed |= ui
-                    .add(egui::Slider::new(&mut config.theme.icon_scale, 0.8..=1.8))
-                    .changed();
+                changed |= tied_slider(
+                    ui,
+                    i18n.pick([
+                        "아이콘 크기 배율",
+                        "Icon Scale",
+                        "アイコンの倍率",
+                        "图标缩放",
+                        "Escala de iconos",
+                        "Symbolgröße",
+                    ]),
+                    &mut config.theme.icon_scale,
+                    0.8..=1.8,
+                );
                 ui.end_row();
 
-                ui.label(i18n.pick([
-                    "모서리 둥글기 (Radius)",
-                    "Corner Radius",
-                    "角の丸み",
-                    "圆角半径",
-                    "Radio de esquinas",
-                    "Eckenradius",
-                ]));
-                changed |= ui
-                    .add(egui::Slider::new(&mut config.theme.corner_radius, 0.0..=14.0))
-                    .changed();
+                changed |= tied_slider(
+                    ui,
+                    i18n.pick([
+                        "모서리 둥글기 (Radius)",
+                        "Corner Radius",
+                        "角の丸み",
+                        "圆角半径",
+                        "Radio de esquinas",
+                        "Eckenradius",
+                    ]),
+                    &mut config.theme.corner_radius,
+                    0.0..=14.0,
+                );
                 ui.end_row();
 
-                ui.label(i18n.pick([
-                    "요소 간격 (Spacing)",
-                    "Item Spacing",
-                    "要素の間隔",
-                    "元素间距",
-                    "Espaciado",
-                    "Abstand",
-                ]));
-                changed |= ui
-                    .add(egui::Slider::new(&mut config.theme.item_spacing, 1.0..=10.0))
-                    .changed();
+                changed |= tied_slider(
+                    ui,
+                    i18n.pick([
+                        "요소 간격 (Spacing)",
+                        "Item Spacing",
+                        "要素の間隔",
+                        "元素间距",
+                        "Espaciado",
+                        "Abstand",
+                    ]),
+                    &mut config.theme.item_spacing,
+                    1.0..=10.0,
+                );
                 ui.end_row();
             });
 
         ui.separator();
         ui.horizontal(|ui| {
-            ui.label(i18n.pick([
+            let save_as = i18n.pick([
                 "커스텀 테마로 저장:",
                 "Save as Custom Theme:",
                 "カスタムテーマとして保存:",
                 "另存为自定义主题:",
                 "Guardar como tema propio:",
                 "Als eigenes Design speichern:",
-            ]));
-            ui.text_edit_singleline(&mut self.custom_theme_name_input);
+            ]);
+            let save_label = ui.label(save_as);
+            let save_name = ui.text_edit_singleline(&mut self.custom_theme_name_input);
+            let _ = crate::ui_kit::labelled_by(save_name, save_label.id, save_as);
             if ui
                 .button(i18n.pick([
                     "💾 테마 저장",
@@ -1009,30 +1076,34 @@ impl ThemeLayoutEditorState {
                 });
                 ui.end_row();
 
-                ui.label(i18n.pick([
-                    "AI 패널 너비",
-                    "AI Panel Width",
-                    "AI パネルの幅",
-                    "AI 面板宽度",
-                    "Ancho del panel de IA",
-                    "Breite der KI-Leiste",
-                ]));
-                changed |= ui
-                    .add(egui::Slider::new(&mut layout.ai_sidebar_width, 260.0..=620.0))
-                    .changed();
+                changed |= tied_slider(
+                    ui,
+                    i18n.pick([
+                        "AI 패널 너비",
+                        "AI Panel Width",
+                        "AI パネルの幅",
+                        "AI 面板宽度",
+                        "Ancho del panel de IA",
+                        "Breite der KI-Leiste",
+                    ]),
+                    &mut layout.ai_sidebar_width,
+                    260.0..=620.0,
+                );
                 ui.end_row();
 
-                ui.label(i18n.pick([
-                    "내장 터미널 높이",
-                    "TTY Dock Height",
-                    "ターミナルの高さ",
-                    "终端高度",
-                    "Altura del terminal",
-                    "Terminalhöhe",
-                ]));
-                changed |= ui
-                    .add(egui::Slider::new(&mut layout.tty_height, 120.0..=500.0))
-                    .changed();
+                changed |= tied_slider(
+                    ui,
+                    i18n.pick([
+                        "내장 터미널 높이",
+                        "TTY Dock Height",
+                        "ターミナルの高さ",
+                        "终端高度",
+                        "Altura del terminal",
+                        "Terminalhöhe",
+                    ]),
+                    &mut layout.tty_height,
+                    120.0..=500.0,
+                );
                 ui.end_row();
             });
 
@@ -1428,18 +1499,22 @@ impl ThemeLayoutEditorState {
             ui.small(i18n.pick(["자주 쓰는 내장 기능, 특정 폴더 이동, 또는 사용자 셸 명령을 상단 메뉴바나 툴바에 직접 추가할 수 있습니다.", "Add custom built-in commands, folder shortcuts, or shell scripts to the Menu Bar or Toolbar.", "よく使う内蔵機能、フォルダーへの移動、シェルコマンドをメニューバーやツールバーに追加できます。", "可将常用内置功能、文件夹快捷方式或 Shell 命令添加到菜单栏或工具栏。", "Añade comandos integrados, accesos a carpetas o comandos de shell a la barra de menús o de herramientas.", "Füge eingebaute Befehle, Ordnerverknüpfungen oder Shell-Befehle zur Menü- oder Symbolleiste hinzu."]));
 
             ui.horizontal_wrapped(|ui| {
-                ui.label(i18n.pick(["이름:", "Label:", "名前:", "名称:", "Nombre:", "Name:"]));
-                ui.add(
+                let item_name = i18n.pick(["이름:", "Label:", "名前:", "名称:", "Nombre:", "Name:"]);
+                let item_label = ui.label(item_name);
+                let item = ui.add(
                     egui::TextEdit::singleline(&mut self.new_menu_label)
                         .desired_width(120.0)
                         .hint_text(i18n.pick(["예: 코드 열기", "e.g. Open Code", "例: コードを開く", "例如: 打开代码", "p. ej. Abrir código", "z. B. Code öffnen"])),
                 );
-                ui.label(i18n.pick(["툴팁 설명:", "Tooltip:", "ツールチップ:", "提示说明:", "Ayuda emergente:", "Tooltip:"]));
-                ui.add(
+                let _ = crate::ui_kit::labelled_by(item, item_label.id, item_name);
+                let tip_name = i18n.pick(["툴팁 설명:", "Tooltip:", "ツールチップ:", "提示说明:", "Ayuda emergente:", "Tooltip:"]);
+                let tip_label = ui.label(tip_name);
+                let tip = ui.add(
                     egui::TextEdit::singleline(&mut self.new_menu_tooltip)
                         .desired_width(180.0)
                         .hint_text(i18n.pick(["마우스 오버 시 표시될 설명", "Hover description", "ホバー時に表示する説明", "悬停时显示的说明", "Descripción al pasar el ratón", "Beschreibung beim Überfahren"])),
                 );
+                let _ = crate::ui_kit::labelled_by(tip, tip_label.id, tip_name);
                 ui.checkbox(
                     &mut self.new_menu_in_menubar,
                     i18n.pick(["메뉴바에 표시", "In Menu Bar", "メニューバーに表示", "在菜单栏显示", "En la barra de menús", "In der Menüleiste"]),
@@ -1472,7 +1547,15 @@ impl ThemeLayoutEditorState {
             ui.horizontal_wrapped(|ui| {
                 match self.new_menu_cmd_kind {
                     0 => {
-                        egui::ComboBox::from_id_salt("custom_menu_builtin_combo")
+                        let action_name = i18n.pick([
+                            "동작",
+                            "Action",
+                            "動作",
+                            "操作",
+                            "Acción",
+                            "Aktion",
+                        ]);
+                        let action_box = egui::ComboBox::from_id_salt("custom_menu_builtin_combo")
                             .selected_text(self.new_menu_builtin_action.name(i18n))
                             .show_ui(ui, |ui| {
                                 for &act in ToolbarActionKind::all() {
@@ -1483,6 +1566,7 @@ impl ThemeLayoutEditorState {
                                     );
                                 }
                             });
+                        crate::ui_kit::name_if_empty(&action_box.response, action_name);
                     }
                     1 => {
                         ui.label(i18n.pick(["폴더 경로:", "Folder Path:", "フォルダーのパス:", "文件夹路径:", "Ruta de carpeta:", "Ordnerpfad:"]));
@@ -1641,12 +1725,21 @@ impl ThemeLayoutEditorState {
                 }
             }
         });
-        ui.add(
+        let json_name = i18n.pick([
+            "테마 JSON",
+            "Theme JSON",
+            "テーマ JSON",
+            "主题 JSON",
+            "JSON del tema",
+            "Design-JSON",
+        ]);
+        let json = ui.add(
             egui::TextEdit::multiline(&mut self.json_buffer)
                 .code_editor()
                 .desired_rows(16)
                 .desired_width(f32::INFINITY),
         );
+        crate::ui_kit::name_if_empty(&json, json_name);
         changed
     }
 }

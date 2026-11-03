@@ -126,9 +126,11 @@ pub fn apply_image_operation(
         .unwrap_or("png");
 
     let out_path = match op {
-        ImageEditOp::ConvertFormat(new_ext) => {
-            parent.join(format!("{}_converted.{}", stem, new_ext.trim_start_matches('.')))
-        }
+        ImageEditOp::ConvertFormat(new_ext) => parent.join(format!(
+            "{}_converted.{}",
+            stem,
+            new_ext.trim_start_matches('.')
+        )),
         _ => match save_mode {
             SaveTargetMode::OverwriteInPlace => source_path.to_path_buf(),
             SaveTargetMode::SaveAsCopy => {
@@ -484,10 +486,7 @@ pub fn render_preview_image_overlay(
                                 &mut state.preserve_aspect,
                                 if is_ko { "비율 유지" } else { "Aspect" },
                             );
-                            if ui
-                                .button(if is_ko { "적용" } else { "Apply" })
-                                .clicked()
-                            {
+                            if ui.button(if is_ko { "적용" } else { "Apply" }).clicked() {
                                 triggered = Some(apply_image_operation(
                                     image_path,
                                     &ImageEditOp::ResizeExact {
@@ -509,16 +508,28 @@ pub fn render_preview_image_overlay(
                         ui.radio_value(
                             &mut state.save_mode,
                             SaveTargetMode::OverwriteInPlace,
-                            if is_ko { "원본 덮어쓰기" } else { "Overwrite" },
+                            if is_ko {
+                                "원본 덮어쓰기"
+                            } else {
+                                "Overwrite"
+                            },
                         );
                         ui.radio_value(
                             &mut state.save_mode,
                             SaveTargetMode::SaveAsCopy,
-                            if is_ko { "사본으로 저장" } else { "Save Copy" },
+                            if is_ko {
+                                "사본으로 저장"
+                            } else {
+                                "Save Copy"
+                            },
                         );
                         ui.separator();
                         if ui
-                            .button(if is_ko { "🌑 흑백 변환" } else { "🌑 Grayscale" })
+                            .button(if is_ko {
+                                "🌑 흑백 변환"
+                            } else {
+                                "🌑 Grayscale"
+                            })
                             .clicked()
                         {
                             triggered = Some(apply_image_operation(
@@ -529,7 +540,11 @@ pub fn render_preview_image_overlay(
                             ui.close_menu();
                         }
                         if ui
-                            .button(if is_ko { "🌗 색상 반전" } else { "🌗 Invert" })
+                            .button(if is_ko {
+                                "🌗 색상 반전"
+                            } else {
+                                "🌗 Invert"
+                            })
                             .clicked()
                         {
                             triggered = Some(apply_image_operation(
@@ -552,7 +567,11 @@ pub fn render_preview_image_overlay(
                                 ui.close_menu();
                             }
                             if ui
-                                .small_button(if is_ko { "🌙 밝기-" } else { "🌙 Bright-" })
+                                .small_button(if is_ko {
+                                    "🌙 밝기-"
+                                } else {
+                                    "🌙 Bright-"
+                                })
                                 .clicked()
                             {
                                 triggered = Some(apply_image_operation(
@@ -564,7 +583,11 @@ pub fn render_preview_image_overlay(
                             }
                         });
                         ui.separator();
-                        ui.small(if is_ko { "포맷 변환 (사본)" } else { "Convert Format" });
+                        ui.small(if is_ko {
+                            "포맷 변환 (사본)"
+                        } else {
+                            "Convert Format"
+                        });
                         ui.horizontal(|ui| {
                             for fmt in ["png", "jpg", "webp", "bmp"] {
                                 if ui.small_button(fmt.to_uppercase()).clicked() {
@@ -587,7 +610,7 @@ pub fn render_preview_image_overlay(
                         *fit_to_window = !*fit_to_window;
                     }
                     if !*fit_to_window {
-                        let zoom_out = if is_ko { "줌 축소" } else { "Zoom out" };
+                        let zoom_out = i18n.zoom_out();
                         let out = ui.small_button("➖");
                         if crate::ui_kit::named(out, egui::WidgetType::Button, zoom_out, None)
                             .clicked()
@@ -601,7 +624,7 @@ pub fn render_preview_image_overlay(
                         {
                             *image_zoom = 1.0;
                         }
-                        let zoom_in = if is_ko { "줌 확대" } else { "Zoom in" };
+                        let zoom_in = i18n.zoom_in();
                         let inn = ui.small_button("➕");
                         if crate::ui_kit::named(inn, egui::WidgetType::Button, zoom_in, None)
                             .clicked()

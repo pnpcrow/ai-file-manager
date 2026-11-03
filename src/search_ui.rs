@@ -247,6 +247,7 @@ impl ContentSearch {
                 .min_size(egui::vec2(0.0, 26.0))
                 .hint_text(egui::RichText::new(i18n.cs_field_hint()).color(hint)),
         );
+        crate::ui_kit::name_if_empty(&r, i18n.cs_field_hint());
         if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             self.ask(tab, ui.ctx());
         }
@@ -705,11 +706,17 @@ impl SearchSettings {
         let mut drop_own = None;
         for m in cfg.search.embed_models.clone() {
             ui.horizontal_wrapped(|ui| {
-                let was = cfg.search.embed_model == m.id;
+                // Before the radio button: a click writes this row's id into the
+                // selection, so the comparison afterwards would always be true.
+                let selected = cfg.search.embed_model.clone();
                 let r = ui.radio_value(&mut cfg.search.embed_model, m.id.clone(), m.label.as_str());
                 changed |= r.changed();
                 // Picked again: a model that failed to start is tried again.
-                if same_model_picked_again(was, r.clicked()) {
+                // The whole decision is the call. `r.clicked()` alone would also
+                // retry when a different model is chosen.
+                if same_model_picked_again(&selected, &m.id, r.clicked()) {
+                    #[cfg(test)]
+                    MODEL_RECLICKS.with(|n| n.set(n.get() + 1));
                     if let Some(layout) = &hub.layout {
                         crate::llm::supervisor::for_layout(layout)
                             .retry_if_failed(crate::llm::launch::Role::Embed);
@@ -858,9 +865,10 @@ impl SearchSettings {
                         ui.label(i18n.cs_field_dim());
                         ui.add(egui::DragValue::new(&mut m.dim).range(1..=8192));
                         ui.end_row();
-                        ui.label(i18n.cs_field_pooling());
+                        let pooling = i18n.cs_field_pooling();
+                        let pooling_label = ui.label(pooling);
                         let shown = m.pooling.clone().unwrap_or_else(|| "-".into());
-                        egui::ComboBox::from_id_salt("aifm-own-embed-pooling")
+                        let pooling_box = egui::ComboBox::from_id_salt("aifm-own-embed-pooling")
                             .selected_text(shown)
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(&mut m.pooling, None, "-");
@@ -868,6 +876,11 @@ impl SearchSettings {
                                     ui.selectable_value(&mut m.pooling, Some(p.to_string()), p);
                                 }
                             });
+                        let _ = crate::ui_kit::labelled_by(
+                            pooling_box.response,
+                            pooling_label.id,
+                            pooling,
+                        );
                         ui.end_row();
                     });
                 m.id = own_id(&m.label, &cfg.search.embed_models);
@@ -985,11 +998,19 @@ fn own_id(label: &str, models: &[EmbedModel]) -> String {
     id
 }
 
+// Clicks that asked to try the already selected model again. The settings
+// screen counts them, so a test can see the call site and not only this helper.
+#[cfg(test)]
+thread_local! {
+    static MODEL_RECLICKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Clicking the meaning-search model that is already selected tries it again
-/// after it failed for good. A click that selects a different model does not:
-/// that change retries on its own when the choice actually changes.
-fn same_model_picked_again(was_selected: bool, clicked: bool) -> bool {
-    was_selected && clicked
+/// after it failed for good. `selected` is the id from before the radio button
+/// runs. A click that selects a different model does not retry here: that
+/// change retries on its own when the choice actually changes.
+fn same_model_picked_again(selected: &str, row: &str, clicked: bool) -> bool {
+    selected == row && clicked
 }
 
 /// The name of a question reader in the settings.
@@ -1018,10 +1039,133 @@ mod tests {
 
     #[test]
     fn picking_the_model_again_is_what_tries_a_failed_one() {
-        assert!(same_model_picked_again(true, true));
-        assert!(!same_model_picked_again(true, false));
-        assert!(!same_model_picked_again(false, true));
-        assert!(!same_model_picked_again(false, false));
+        assert!(same_model_picked_again("a", "a", true));
+        assert!(!same_model_picked_again("a", "a", false));
+        // A different row is not a re-pick. `true && clicked` would say it is.
+        assert!(!same_model_picked_again("a", "b", true));
+        assert!(!same_model_picked_again("a", "b", false));
+    }
+
+    /// The settings screen, not only the helper: clicking another model's row
+    /// does not try the selected one again (히나타, PR #38).
+    #[test]
+    fn clicking_a_different_model_does_not_try_it_again() {
+        use crate::config::Language;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut hub = ModelInstallerHub::new(Some(Layout::new(tmp.path().join("data"))));
+        let mut cfg = AppConfig::default();
+        cfg.search.ensure_builtins();
+        cfg.search.embed_model = EGEMMA2_ID.into();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let i18n = I18n::new(Language::Korean);
+        let mut settings = SearchSettings::default();
+
+        let radios = model_radios(&mut settings, &mut cfg, &mut hub, &i18n, &ctx);
+        let gemma = radios
+            .iter()
+            .find(|(name, _)| name.contains("EmbeddingGemma"))
+            .map(|(_, id)| *id)
+            .expect("gemma row");
+        let qwen = radios
+            .iter()
+            .find(|(name, _)| name.contains("Qwen3-Embedding"))
+            .map(|(_, id)| *id)
+            .expect("qwen row");
+
+        MODEL_RECLICKS.with(|n| n.set(0));
+        click_radio(&mut settings, &mut cfg, &mut hub, &i18n, &ctx, qwen);
+        assert_eq!(
+            MODEL_RECLICKS.with(|n| n.get()),
+            0,
+            "a different row is not tried again"
+        );
+        assert_ne!(cfg.search.embed_model, EGEMMA2_ID);
+
+        cfg.search.embed_model = EGEMMA2_ID.into();
+        MODEL_RECLICKS.with(|n| n.set(0));
+        click_radio(&mut settings, &mut cfg, &mut hub, &i18n, &ctx, gemma);
+        assert_eq!(
+            MODEL_RECLICKS.with(|n| n.get()),
+            1,
+            "the selected row is tried again"
+        );
+        assert_eq!(cfg.search.embed_model, EGEMMA2_ID);
+    }
+
+    fn show_settings(
+        settings: &mut SearchSettings,
+        cfg: &mut AppConfig,
+        hub: &mut ModelInstallerHub,
+        i18n: &I18n,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = settings.ui(ui, cfg, hub, i18n);
+            });
+        })
+    }
+
+    fn model_radios(
+        settings: &mut SearchSettings,
+        cfg: &mut AppConfig,
+        hub: &mut ModelInstallerHub,
+        i18n: &I18n,
+        ctx: &egui::Context,
+    ) -> Vec<(String, egui::accesskit::NodeId)> {
+        let out = show_settings(settings, cfg, hub, i18n, ctx, vec![], 1.0);
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        update
+            .nodes
+            .iter()
+            .filter_map(|(id, n)| {
+                (n.role() == egui::accesskit::Role::RadioButton)
+                    .then(|| n.name().map(|name| (name.to_string(), *id)))
+                    .flatten()
+            })
+            .collect()
+    }
+
+    /// A screen-reader activation of the radio. That is the same `clicked` the
+    /// settings row uses to decide whether to try the model again.
+    fn click_radio(
+        settings: &mut SearchSettings,
+        cfg: &mut AppConfig,
+        hub: &mut ModelInstallerHub,
+        i18n: &I18n,
+        ctx: &egui::Context,
+        target: egui::accesskit::NodeId,
+    ) {
+        show_settings(
+            settings,
+            cfg,
+            hub,
+            i18n,
+            ctx,
+            vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Default,
+                    target,
+                    data: None,
+                },
+            )],
+            2.0,
+        );
     }
 
     #[test]
