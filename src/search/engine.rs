@@ -95,6 +95,16 @@ impl Models for LocalModels {
             }
             return Err(MODEL_CHANGING.into());
         }
+        // The server's stamp may have a known id and no change time. That
+        // matches every later change time, so remember the first real one.
+        if ep
+            .model_file()
+            .is_some_and(|started| started.node_known && started.node[3] == 0)
+        {
+            if let Some(now) = model.file.as_deref().and_then(ModelFile::of) {
+                sup.adopt_model_change_time(Role::Embed, &now);
+            }
+        }
         ep.embeddings(texts).map_err(|e| e.to_string())
     }
 
@@ -801,6 +811,11 @@ impl Worker {
         }
         let now = model.file.as_deref().and_then(ModelFile::of);
         if Self::same_model_file(self.keyed_file.as_ref(), now.as_ref()) {
+            // A known id whose change time was missing matches every later one.
+            // Keep the first real reading so the next rewrite is visible.
+            if let (Some(stored), Some(now)) = (self.keyed_file.as_mut(), now.as_ref()) {
+                stored.adopt_change_time(now);
+            }
             return false;
         }
         if self.stamp_reread_waiting(now.as_ref()) {
@@ -2369,6 +2384,53 @@ mod tests {
             "the wait is 30 seconds, got {left:?}"
         );
         assert!(w.stamp_reread_waiting(Some(&unknown)));
+    }
+
+    /// A known id whose change time was not read still matches on Windows, and
+    /// the stored stamp takes the time once it is read, so the next rewrite is
+    /// seen. On Unix a zero nanosecond count is a real value, so the key is
+    /// read and the real stamp replaces it (히나타, PR #38).
+    #[test]
+    fn a_known_stamp_learns_a_change_time_read_later() {
+        let s = setup();
+        let file = s._tmp.path().join("own.gguf");
+        std::fs::write(&file, b"model one").unwrap();
+        let m = own_model(&file);
+        let (mut w, rx) = worker(&s.root, s.data.clone());
+        w.models = Fake::new("");
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        w.handle(Cmd::SetModel(Some(m)), &mut ix, &mut todo);
+        w.rescan(&mut ix, &mut todo);
+        drain(&mut w, &mut ix, &mut todo, &rx);
+
+        let real = ModelFile::of(&file).unwrap();
+        let mut missing = real.clone();
+        missing.node[3] = 0;
+        w.keyed_file = Some(missing);
+        super::super::models::reset_index_key_reads();
+        let changed = w.refresh_model_key(&mut ix, &mut todo);
+        let reads = super::super::models::index_key_reads();
+        let stored = w.keyed_file.clone().unwrap();
+        if real.node[3] == 0 {
+            assert!(!changed);
+            assert_eq!(reads, 0);
+            assert_eq!(stored.node[3], 0);
+        } else if cfg!(windows) {
+            assert!(!changed, "learning the time is not a new file");
+            assert_eq!(reads, 0);
+            assert_eq!(stored.node[3], real.node[3]);
+            let mut rewritten = real.clone();
+            rewritten.node[3] = real.node[3].wrapping_add(1);
+            assert!(!stored.same_as(&rewritten));
+        } else {
+            assert_eq!(
+                reads, 1,
+                "unix keeps a zero nanosecond count as its own value"
+            );
+            assert!(stored.same_as(&real));
+            assert!(!changed);
+        }
     }
 
     #[test]

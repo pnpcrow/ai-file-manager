@@ -676,6 +676,21 @@ impl RuntimeSupervisor {
         }
     }
 
+    /// On Windows, a model file remembered with no change time matches every
+    /// later one. Once a real change time is read for the same id, size and
+    /// modified time, keep it, so the next rewrite restarts the server.
+    pub(crate) fn adopt_model_change_time(&self, role: Role, now: &ModelFile) {
+        let mut g = self.shared.lock();
+        if let Some(stored) = g
+            .ready
+            .as_mut()
+            .filter(|r| r.role == role)
+            .and_then(|r| r.file.as_mut())
+        {
+            stored.adopt_change_time(now);
+        }
+    }
+
     /// After `role`'s model was changed (or its file replaced under the same name): a
     /// running or starting server of the role is ended, and failures of the previous
     /// model do not count against the new one.

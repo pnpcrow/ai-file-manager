@@ -229,6 +229,29 @@ impl ModelFile {
         // Zero is "not read", not a real change time (year 1601).
         change_time_same(self.node[3], other.node[3])
     }
+
+    /// On Windows, copies `now`'s change time when this stamp's id is known,
+    /// its change time was not read, and `now` is the same path, size, modified
+    /// time and id with a real change time. A missing change time matches every
+    /// later one ([`known_nodes_match`]), so without this a rewrite that keeps
+    /// the id, size and modified time is never seen. The first reading still
+    /// counts as the same file. On Unix `node[3]` is nanoseconds and zero is a
+    /// real value, so this does nothing. Returns whether the stamp changed.
+    pub(crate) fn adopt_change_time(&mut self, now: &ModelFile) -> bool {
+        let Some(time) = change_time_learned(self, now) else {
+            return false;
+        };
+        #[cfg(windows)]
+        {
+            self.node[3] = time;
+            true
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = time;
+            false
+        }
+    }
 }
 
 /// Whether two change times are the same reading. Zero was not read.
@@ -238,8 +261,9 @@ fn change_time_same(a: i64, b: i64) -> bool {
 
 /// Both ids were read. On Windows a change time of zero means `FileBasicInfo`
 /// failed, so it is not a difference: the next successful read would otherwise
-/// restart the server once. On Unix `node[3]` is the change time's nanoseconds,
-/// and zero is a real value.
+/// restart the server once. The caller stores that change time
+/// ([`ModelFile::adopt_change_time`]) so a later rewrite is a difference.
+/// On Unix `node[3]` is the change time's nanoseconds, and zero is a real value.
 fn known_nodes_match(a: [i64; 4], b: [i64; 4]) -> bool {
     #[cfg(windows)]
     {
@@ -249,6 +273,20 @@ fn known_nodes_match(a: [i64; 4], b: [i64; 4]) -> bool {
     {
         a == b
     }
+}
+
+/// The change time to store when `stored` has a known id but no change time
+/// and `now` is that same file with one. See [`ModelFile::adopt_change_time`].
+fn change_time_learned(stored: &ModelFile, now: &ModelFile) -> Option<i64> {
+    (stored.node_known
+        && now.node_known
+        && stored.node[3] == 0
+        && now.node[3] != 0
+        && stored.path == now.path
+        && stored.size == now.size
+        && stored.modified == now.modified
+        && stored.node[..3] == now.node[..3])
+        .then_some(now.node[3])
 }
 
 #[cfg(unix)]
@@ -597,6 +635,51 @@ mod tests {
         {
             assert!(known.same_as(&file([9, 1, 2, 0], true)));
             assert!(!file([9, 1, 2, 0], true).same_as(&file([9, 1, 3, 100], true)));
+        }
+    }
+
+    /// A known id with no change time matches every later change time on
+    /// Windows, which would hide a rewrite of the same id, size and modified
+    /// time. The stamp takes the first real change time, and the next one
+    /// differs (히나타, PR #38).
+    #[test]
+    fn a_known_id_learns_a_change_time_once_it_is_read() {
+        let mut stored = file([9, 1, 2, 0], true);
+        let read = file([9, 1, 2, 50], true);
+        assert_eq!(change_time_learned(&stored, &read), Some(50));
+        assert_eq!(
+            change_time_learned(&stored, &file([9, 1, 3, 50], true)),
+            None,
+            "a different id is not this file"
+        );
+        assert_eq!(
+            change_time_learned(&read, &file([9, 1, 2, 60], true)),
+            None,
+            "a change time already stored is left as it is"
+        );
+        assert_eq!(
+            change_time_learned(&stored, &file([9, 1, 2, 0], true)),
+            None
+        );
+        let mut unknown = stored.clone();
+        unknown.node_known = false;
+        assert_eq!(change_time_learned(&unknown, &read), None);
+        let mut bigger = read.clone();
+        bigger.size += 1;
+        assert_eq!(change_time_learned(&stored, &bigger), None);
+
+        assert_eq!(stored.adopt_change_time(&read), cfg!(windows));
+        if cfg!(windows) {
+            assert!(stored.same_as(&read));
+            assert_eq!(stored.node[3], 50);
+            let rewritten = file([9, 1, 2, 60], true);
+            assert!(!stored.same_as(&rewritten));
+            assert!(!stored.adopt_change_time(&rewritten));
+            assert_eq!(stored.node[3], 50);
+        } else {
+            // Zero nanoseconds is a real change time, not a missing reading.
+            assert_eq!(stored.node[3], 0);
+            assert!(!stored.same_as(&read));
         }
     }
 }
