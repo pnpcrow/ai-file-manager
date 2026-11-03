@@ -1,9 +1,7 @@
 use crate::ai_connection::ConnectionHealth;
 use crate::ai_runtime::ModelInstallerHub;
 use crate::config::AiConfig;
-use crate::fs_engine::{
-    format_bytes, inspect_zip_archive, FileCategory, FileEntry, ZipEntryInfo,
-};
+use crate::fs_engine::{format_bytes, inspect_zip_archive, FileCategory, FileEntry, ZipEntryInfo};
 use crate::i18n::I18n;
 use crate::image_editor::{render_preview_image_overlay, ImageQuickEditState};
 use crate::llm::manifest::Feature;
@@ -560,38 +558,26 @@ impl QuickLookPreview {
             crate::theme::ThemeEngine::handle_titlebar_drag(ctx, &drag_resp);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let close_name = "Close (Space / Esc)";
+                let close_name = i18n.preview_close();
                 let close = ui.small_button("✕").on_hover_text(close_name);
                 if crate::ui_kit::named(close, egui::WidgetType::Button, close_name, None).clicked()
                 {
                     *win_open = false;
                 }
                 let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                let max_name = if is_ko {
-                    "최대화/복원"
-                } else {
-                    "Maximize"
-                };
+                let max_name = i18n.preview_maximize();
                 let max = ui
                     .small_button(if is_max { "❐" } else { "□" })
                     .on_hover_text(max_name);
                 if crate::ui_kit::named(max, egui::WidgetType::Button, max_name, None).clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
                 }
-                let next_name = if is_ko {
-                    "다음 항목 (↓)"
-                } else {
-                    "Next (↓)"
-                };
+                let next_name = i18n.preview_next();
                 let next = ui.small_button("▶").on_hover_text(next_name);
                 if crate::ui_kit::named(next, egui::WidgetType::Button, next_name, None).clicked() {
                     self.pending_cursor_delta = 1;
                 }
-                let prev_name = if is_ko {
-                    "이전 항목 (↑)"
-                } else {
-                    "Prev (↑)"
-                };
+                let prev_name = i18n.preview_previous();
                 let prev = ui.small_button("◀").on_hover_text(prev_name);
                 if crate::ui_kit::named(prev, egui::WidgetType::Button, prev_name, None).clicked() {
                     self.pending_cursor_delta = -1;
@@ -658,10 +644,8 @@ impl QuickLookPreview {
                                 if let Some(tex) = &self.image_texture {
                                     let avail = ui.available_size();
                                     let display_size = if self.fit_to_window {
-                                        let scale_x =
-                                            (avail.x - 12.0).max(64.0) / w.max(1) as f32;
-                                        let scale_y =
-                                            (avail.y - 12.0).max(64.0) / h.max(1) as f32;
+                                        let scale_x = (avail.x - 12.0).max(64.0) / w.max(1) as f32;
+                                        let scale_y = (avail.y - 12.0).max(64.0) / h.max(1) as f32;
                                         let scale = scale_x.min(scale_y).min(2.5);
                                         egui::vec2(w as f32 * scale, h as f32 * scale)
                                     } else {
@@ -805,14 +789,8 @@ impl QuickLookPreview {
                         let bh = (amp.clamp(0.08, 1.0)) * (wave_rect.height() - 14.0);
                         let cy = wave_rect.center().y;
                         let r = egui::Rect::from_min_max(
-                            egui::pos2(
-                                wave_rect.left() + i as f32 * bw + 1.0,
-                                cy - bh * 0.5,
-                            ),
-                            egui::pos2(
-                                wave_rect.left() + (i + 1) as f32 * bw - 1.0,
-                                cy + bh * 0.5,
-                            ),
+                            egui::pos2(wave_rect.left() + i as f32 * bw + 1.0, cy - bh * 0.5),
+                            egui::pos2(wave_rect.left() + (i + 1) as f32 * bw - 1.0, cy + bh * 0.5),
                         );
                         let color = if bar_pos <= progress_ratio {
                             crate::ui_kit::Palette::of(ui).accent_text
@@ -1106,7 +1084,10 @@ fn load_pdf_preview(path: &Path) -> PreviewContent {
                     page_num, total_pages
                 ));
             } else {
-                pages_text.push(format!("[Page {} / {}]\n\n{}", page_num, total_pages, extracted));
+                pages_text.push(format!(
+                    "[Page {} / {}]\n\n{}",
+                    page_num, total_pages, extracted
+                ));
             }
         }
 
@@ -1145,11 +1126,7 @@ fn extract_fallback_pdf_strings(path: &Path) -> String {
     for segment in lossy.split('(').skip(1).take(300) {
         if let Some(end) = segment.find(')') {
             let candidate = &segment[..end];
-            if candidate.len() >= 2
-                && candidate
-                    .chars()
-                    .all(|c| c.is_ascii_graphic() || c == ' ')
-            {
+            if candidate.len() >= 2 && candidate.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
                 lines.push(candidate.to_string());
             }
         }
@@ -1182,7 +1159,11 @@ fn load_media_preview(path: &Path, cat: FileCategory, file_size: u64) -> Preview
 
     let mut sample_rate_hz = 44100u32;
     let mut channels = 2u16;
-    let mut bitrate_kbps = if cat == FileCategory::Video { 2500 } else { 192 };
+    let mut bitrate_kbps = if cat == FileCategory::Video {
+        2500
+    } else {
+        192
+    };
     let mut container_info = format!("{} Media Stream", ext);
 
     // Inspect WAV RIFF header if applicable
@@ -1220,10 +1201,7 @@ fn load_media_preview(path: &Path, cat: FileCategory, file_size: u64) -> Preview
             let avg_dev: f32 = if slice.is_empty() {
                 0.2
             } else {
-                let sum: u32 = slice
-                    .iter()
-                    .map(|&b| (b as i32 - 128).unsigned_abs())
-                    .sum();
+                let sum: u32 = slice.iter().map(|&b| (b as i32 - 128).unsigned_abs()).sum();
                 (sum as f32 / (slice.len() as f32 * 128.0)).clamp(0.1, 0.98)
             };
             waveform_bars.push(avg_dev);

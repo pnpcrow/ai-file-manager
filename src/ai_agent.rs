@@ -1680,13 +1680,14 @@ impl LargeAiAgent {
         });
 
         // Multiline Prompt Input Box
-        ui.add_enabled(
+        let prompt = ui.add_enabled(
             !blocked,
             egui::TextEdit::multiline(&mut self.prompt_input)
                 .desired_rows(3)
                 .desired_width(f32::INFINITY)
                 .hint_text(i18n.ai_prompt_placeholder()),
         );
+        crate::ui_kit::name_if_empty(&prompt, i18n.ai_prompt_placeholder());
 
         let mut generate = false;
         ui.horizontal_wrapped(|ui| {
@@ -2399,7 +2400,8 @@ pub fn audit_script_security(
         let lower = trimmed.to_lowercase();
 
         // 1. Recursive / Forced Deletion (CRITICAL)
-        if (lower.contains("remove-item") && (lower.contains("-recurse") || lower.contains("-force")))
+        if (lower.contains("remove-item")
+            && (lower.contains("-recurse") || lower.contains("-force")))
             || lower.contains("rm -rf")
             || lower.contains("del /s")
             || lower.contains("rd /s")
@@ -2471,7 +2473,8 @@ pub fn audit_script_security(
                 severity: SecurityRiskLevel::CriticalDanger,
                 rule_name: "SYSTEM_PRIVILEGE_ESCALATION".to_string(),
                 description: if is_ko {
-                    "관리자 권한 실행 또는 시스템/레지스트리 변경 시도가 감지되었습니다.".to_string()
+                    "관리자 권한 실행 또는 시스템/레지스트리 변경 시도가 감지되었습니다."
+                        .to_string()
                 } else {
                     "System privilege escalation or registry modification detected.".to_string()
                 },
@@ -2946,7 +2949,8 @@ fn synthesize_local_agent_script(
         let exp = if is_ko {
             "현재 폴더의 파일들을 수정일(YYYY-MM-DD) 하위 폴더로 안전하게 복사(백업)하는 스크립트입니다.".to_string()
         } else {
-            "Copies files in the current directory into date-based (YYYY-MM-DD) backup subfolders.".to_string()
+            "Copies files in the current directory into date-based (YYYY-MM-DD) backup subfolders."
+                .to_string()
         };
         // Every path written out, so the review can list each copy.
         let mut code = format!("# AI Agent Script: Date-Organized Backup in '{}'", cwd_str);
@@ -3058,7 +3062,8 @@ fn synthesize_local_agent_script(
         let exp = if is_ko {
             "현재 폴더 내 파일들의 SHA-256 해시를 계산하여 완전히 동일한 중복 파일 그룹을 탐색하는 읽기 전용 스크립트입니다.".to_string()
         } else {
-            "Read-only script computing SHA-256 hashes to find identical duplicate file groups.".to_string()
+            "Read-only script computing SHA-256 hashes to find identical duplicate file groups."
+                .to_string()
         };
         let code = format!(
             "# AI Agent Script: SHA-256 Duplicate File Finder\n\
@@ -3085,7 +3090,8 @@ fn synthesize_local_agent_script(
         let exp = if is_ko {
             "현재 폴더의 모든 파일 목록(이름, 크기, 수정일, 확장자)을 file_inventory.csv로 내보내는 스크립트입니다.".to_string()
         } else {
-            "Exports an inventory of all files in the current folder to file_inventory.csv.".to_string()
+            "Exports an inventory of all files in the current folder to file_inventory.csv."
+                .to_string()
         };
         let code = format!(
             "# AI Agent Script: Export File Inventory to CSV\n\
@@ -3219,7 +3225,11 @@ fn build_system_instruction(
     let sel_names: Vec<String> = selected_paths
         .iter()
         .take(30)
-        .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()))
+        .filter_map(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_string())
+        })
         .collect();
     // The app runs scripts with this shell only (`script_command`).
     let (os, lang, join, commands, delete, banned) = match shell {
@@ -3296,7 +3306,11 @@ pub(crate) fn strip_code_fences(raw: &str) -> String {
         if !lines.is_empty() {
             lines.remove(0);
         }
-        if lines.last().map(|l| l.trim().starts_with("```")).unwrap_or(false) {
+        if lines
+            .last()
+            .map(|l| l.trim().starts_with("```"))
+            .unwrap_or(false)
+        {
             lines.pop();
         }
         return lines.join("\n");

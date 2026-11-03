@@ -260,6 +260,8 @@ pub fn header(
     columns: Columns,
     sort: SortSpec,
     labels: [&str; 4],
+    ascending: &str,
+    descending: &str,
 ) -> Option<SortColumn> {
     let p = Palette::of(ui);
     let width = ui.available_width();
@@ -302,13 +304,23 @@ pub fn header(
         } else {
             p.text_2
         };
+        let ascending_now = sort.column == column && sort.ascending;
         let text = if sort.column == column {
-            format!("{label} {}", if sort.ascending { "↑" } else { "↓" })
+            format!("{label} {}", if ascending_now { "↑" } else { "↓" })
+        } else {
+            label.to_string()
+        };
+        // The arrow is drawn. A screen reader hears the word, not the glyph.
+        let spoken = if sort.column == column {
+            format!(
+                "{label}, {}",
+                if ascending_now { ascending } else { descending }
+            )
         } else {
             label.to_string()
         };
         clipped_text(ui.painter(), cell, align, &text, small.clone(), color);
-        crate::ui_kit::speak_as(&response, egui::WidgetType::Button, &text, None);
+        crate::ui_kit::speak_as(&response, egui::WidgetType::Button, &spoken, None);
         if response.clicked() {
             clicked = Some(column);
         }
@@ -332,15 +344,32 @@ pub struct Row<'a> {
     pub focused: bool,
 }
 
+/// The name a screen reader uses. `..` and `/` are not read as punctuation.
+pub fn spoken_entry_name(entry: &FileEntry, i18n: &I18n) -> String {
+    if entry.category == FileCategory::ParentDir || entry.name == ".." {
+        return i18n.file_kind(FileCategory::ParentDir).to_string();
+    }
+    if entry.name == "/" || entry.path == Path::new("/") {
+        return i18n.root_folder().to_string();
+    }
+    entry.name.clone()
+}
+
 /// Paints one file row and returns its click response.
-pub fn file_row(ui: &mut egui::Ui, columns: Columns, height: f32, row: &Row<'_>) -> egui::Response {
+pub fn file_row(
+    ui: &mut egui::Ui,
+    columns: Columns,
+    height: f32,
+    row: &Row<'_>,
+    i18n: &I18n,
+) -> egui::Response {
     let p = Palette::of(ui);
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     crate::ui_kit::speak_as(
         &response,
         egui::WidgetType::SelectableLabel,
-        &row.entry.name,
+        &spoken_entry_name(row.entry, i18n),
         Some(row.selected),
     );
     if !ui.is_rect_visible(rect) {
@@ -823,7 +852,15 @@ mod tests {
                     column: SortColumn::Name,
                     ascending: true,
                 };
-                header(ui, "h", columns, sort, ["이름", "종류", "크기", "날짜"]);
+                header(
+                    ui,
+                    "h",
+                    columns,
+                    sort,
+                    ["이름", "종류", "크기", "날짜"],
+                    "오름차순",
+                    "내림차순",
+                );
                 let e = entry("report.pdf", false);
                 let row = |selected| Row {
                     entry: &e,
@@ -833,7 +870,8 @@ mod tests {
                     marked: false,
                     focused: true,
                 };
-                file_row(ui, columns, 24.0, &row(true));
+                let i18n = I18n::new(crate::config::Language::Korean);
+                file_row(ui, columns, 24.0, &row(true), &i18n);
                 let other = entry("notes.txt", false);
                 file_row(
                     ui,
@@ -843,6 +881,7 @@ mod tests {
                         entry: &other,
                         ..row(false)
                     },
+                    &i18n,
                 );
             });
         });
@@ -857,7 +896,7 @@ mod tests {
         has(Role::Button, "경로 복사", None);
         has(Role::Button, "/home/me/docs", None);
         has(Role::Button, "docs", None);
-        has(Role::Button, "이름 ↑", None);
+        has(Role::Button, "이름, 오름차순", None);
         has(Role::Button, "크기", None);
         has(Role::Button, "report.pdf", Some(Toggled::True));
         has(Role::Button, "notes.txt", Some(Toggled::False));

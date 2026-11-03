@@ -336,16 +336,10 @@ impl PersistentShell {
                 )
             }
             ShellKind::Cmd => {
-                format!(
-                    "cd /d \"{}\" & {} & echo {}\r\n",
-                    cwd_str, cmd, DONE_MARKER
-                )
+                format!("cd /d \"{}\" & {} & echo {}\r\n", cwd_str, cmd, DONE_MARKER)
             }
             ShellKind::BashOrSh => {
-                format!(
-                    "cd \"{}\" && {}; echo {}\n",
-                    cwd_str, cmd, DONE_MARKER
-                )
+                format!("cd \"{}\" && {}; echo {}\n", cwd_str, cmd, DONE_MARKER)
             }
         };
         self.stdin_tx.send(payload).is_ok()
@@ -933,7 +927,7 @@ impl TtyManager {
 
             ui.separator();
             let current_shell = self.active_session_mut().shell;
-            egui::ComboBox::from_id_salt("tty_shell_selector")
+            let shell_box = egui::ComboBox::from_id_salt("tty_shell_selector")
                 .selected_text(current_shell.label())
                 .width(105.0)
                 .show_ui(ui, |ui| {
@@ -942,6 +936,7 @@ impl TtyManager {
                     ui.selectable_value(s, ShellKind::Cmd, "CMD");
                     ui.selectable_value(s, ShellKind::BashOrSh, "Bash/Sh");
                 });
+            crate::ui_kit::name_if_empty(&shell_box.response, i18n.shell_choice());
 
             if self.active_session_mut().is_running {
                 if ui
@@ -1039,6 +1034,7 @@ impl TtyManager {
                         "Enter command (Enter to run, Up/Down history, Tab autocomplete)..."
                     }),
             );
+            crate::ui_kit::name_if_empty(&input_resp, i18n.terminal_command());
 
             let enter_pressed = (input_resp.lost_focus() || input_resp.has_focus())
                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -1073,10 +1069,7 @@ impl TtyManager {
                 }
             }
 
-            if ui
-                .button(if is_ko { "▶ 실행" } else { "▶ Run" })
-                .clicked()
-            {
+            if ui.button(if is_ko { "▶ 실행" } else { "▶ Run" }).clicked() {
                 let cmd = session.input_line.clone();
                 session.input_line.clear();
                 session.execute_command(&cmd);

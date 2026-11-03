@@ -247,6 +247,7 @@ impl ContentSearch {
                 .min_size(egui::vec2(0.0, 26.0))
                 .hint_text(egui::RichText::new(i18n.cs_field_hint()).color(hint)),
         );
+        crate::ui_kit::name_if_empty(&r, i18n.cs_field_hint());
         if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             self.ask(tab, ui.ctx());
         }
@@ -705,11 +706,13 @@ impl SearchSettings {
         let mut drop_own = None;
         for m in cfg.search.embed_models.clone() {
             ui.horizontal_wrapped(|ui| {
-                let was = cfg.search.embed_model == m.id;
+                // Before the radio button: a click writes this row's id into the
+                // selection, so the comparison afterwards would always be true.
+                let selected = cfg.search.embed_model.clone();
                 let r = ui.radio_value(&mut cfg.search.embed_model, m.id.clone(), m.label.as_str());
                 changed |= r.changed();
                 // Picked again: a model that failed to start is tried again.
-                if same_model_picked_again(was, r.clicked()) {
+                if same_model_picked_again(&selected, &m.id, r.clicked()) {
                     if let Some(layout) = &hub.layout {
                         crate::llm::supervisor::for_layout(layout)
                             .retry_if_failed(crate::llm::launch::Role::Embed);
@@ -858,9 +861,10 @@ impl SearchSettings {
                         ui.label(i18n.cs_field_dim());
                         ui.add(egui::DragValue::new(&mut m.dim).range(1..=8192));
                         ui.end_row();
-                        ui.label(i18n.cs_field_pooling());
+                        let pooling = i18n.cs_field_pooling();
+                        let pooling_label = ui.label(pooling);
                         let shown = m.pooling.clone().unwrap_or_else(|| "-".into());
-                        egui::ComboBox::from_id_salt("aifm-own-embed-pooling")
+                        let pooling_box = egui::ComboBox::from_id_salt("aifm-own-embed-pooling")
                             .selected_text(shown)
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(&mut m.pooling, None, "-");
@@ -868,6 +872,11 @@ impl SearchSettings {
                                     ui.selectable_value(&mut m.pooling, Some(p.to_string()), p);
                                 }
                             });
+                        let _ = crate::ui_kit::labelled_by(
+                            pooling_box.response,
+                            pooling_label.id,
+                            pooling,
+                        );
                         ui.end_row();
                     });
                 m.id = own_id(&m.label, &cfg.search.embed_models);
@@ -986,10 +995,11 @@ fn own_id(label: &str, models: &[EmbedModel]) -> String {
 }
 
 /// Clicking the meaning-search model that is already selected tries it again
-/// after it failed for good. A click that selects a different model does not:
-/// that change retries on its own when the choice actually changes.
-fn same_model_picked_again(was_selected: bool, clicked: bool) -> bool {
-    was_selected && clicked
+/// after it failed for good. `selected` is the id from before the radio button
+/// runs. A click that selects a different model does not retry here: that
+/// change retries on its own when the choice actually changes.
+fn same_model_picked_again(selected: &str, row: &str, clicked: bool) -> bool {
+    selected == row && clicked
 }
 
 /// The name of a question reader in the settings.
@@ -1018,10 +1028,11 @@ mod tests {
 
     #[test]
     fn picking_the_model_again_is_what_tries_a_failed_one() {
-        assert!(same_model_picked_again(true, true));
-        assert!(!same_model_picked_again(true, false));
-        assert!(!same_model_picked_again(false, true));
-        assert!(!same_model_picked_again(false, false));
+        assert!(same_model_picked_again("a", "a", true));
+        assert!(!same_model_picked_again("a", "a", false));
+        // A different row is not a re-pick. `true && clicked` would say it is.
+        assert!(!same_model_picked_again("a", "b", true));
+        assert!(!same_model_picked_again("a", "b", false));
     }
 
     #[test]

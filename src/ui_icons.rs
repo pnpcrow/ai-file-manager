@@ -299,7 +299,9 @@ pub fn explorer_action_button(
     description: &str,
     show_label: bool,
     borderless: bool,
-    is_active: bool,
+    // `Some` when this button is a toggle and whether it is on. `None` for a
+    // plain button, which a screen reader must not announce as pressed.
+    toggled: Option<bool>,
     icon_tint: Option<Color32>,
 ) -> egui::Response {
     let font_id = egui::TextStyle::Button.resolve(ui.style());
@@ -310,7 +312,9 @@ pub fn explorer_action_button(
     let btn_height = 28.0_f32;
 
     let (desired_size, galley_opt) = if show_label && !label.is_empty() {
-        let galley = ui.painter().layout_no_wrap(label.to_string(), font_id, text_color);
+        let galley = ui
+            .painter()
+            .layout_no_wrap(label.to_string(), font_id, text_color);
         let w = 10.0 + icon_side + 6.0 + galley.size().x + 10.0;
         (Vec2::new(w, btn_height), Some(galley))
     } else {
@@ -318,24 +322,30 @@ pub fn explorer_action_button(
     };
 
     let (rect, resp) = ui.allocate_exact_size(desired_size, Sense::click());
-    // Its name also when only the icon is shown.
-    crate::ui_kit::speak_as(&resp, egui::WidgetType::Button, label, Some(is_active));
+    // Its name also when only the icon is shown. A plain button is not a toggle.
+    crate::ui_kit::speak_as(&resp, egui::WidgetType::Button, label, toggled);
+    let is_active = toggled.unwrap_or(false);
 
     if ui.is_rect_visible(rect) {
         let visuals = ui.style().interact(&resp);
         let rounding = Rounding::same(6.0);
 
         if is_active {
-            ui.painter().rect_filled(rect, rounding, ui.visuals().selection.bg_fill);
+            ui.painter()
+                .rect_filled(rect, rounding, ui.visuals().selection.bg_fill);
             if !borderless {
-                ui.painter().rect_stroke(rect, rounding, ui.visuals().selection.stroke);
+                ui.painter()
+                    .rect_stroke(rect, rounding, ui.visuals().selection.stroke);
             }
         } else if resp.is_pointer_button_down_on() {
-            ui.painter().rect_filled(rect, rounding, ui.visuals().widgets.active.bg_fill);
+            ui.painter()
+                .rect_filled(rect, rounding, ui.visuals().widgets.active.bg_fill);
         } else if resp.hovered() {
-            ui.painter().rect_filled(rect, rounding, ui.visuals().widgets.hovered.bg_fill);
+            ui.painter()
+                .rect_filled(rect, rounding, ui.visuals().widgets.hovered.bg_fill);
         } else if !borderless {
-            ui.painter().rect_filled(rect, rounding, ui.visuals().widgets.inactive.bg_fill);
+            ui.painter()
+                .rect_filled(rect, rounding, ui.visuals().widgets.inactive.bg_fill);
             ui.painter().rect_stroke(rect, rounding, visuals.bg_stroke);
         }
 
@@ -358,10 +368,7 @@ pub fn explorer_action_button(
         ui.horizontal(|ui| {
             ui.strong(label);
             if !shortcut.is_empty() {
-                ui.colored_label(
-                    ui.visuals().hyperlink_color,
-                    format!("[{}]", shortcut),
-                );
+                ui.colored_label(ui.visuals().hyperlink_color, format!("[{}]", shortcut));
             }
         });
         if !description.is_empty() {
@@ -390,7 +397,7 @@ mod tests {
                     "선택한 항목 복사",
                     false,
                     true,
-                    false,
+                    None,
                     None,
                 );
                 explorer_action_button(
@@ -401,20 +408,19 @@ mod tests {
                     "",
                     true,
                     true,
-                    true,
+                    Some(true),
                     None,
                 );
             });
         });
-        let named = |name: &str, on| {
-            heard.contains(&(
-                Role::Button,
-                name.to_string(),
-                Some(if on { Toggled::True } else { Toggled::False }),
-            ))
-        };
-        assert!(named("복사", false), "{heard:?}");
-        assert!(named("미리보기", true), "{heard:?}");
+        assert!(
+            heard.contains(&(Role::Button, "복사".into(), None)),
+            "a plain button is not a toggle: {heard:?}"
+        );
+        assert!(
+            heard.contains(&(Role::Button, "미리보기".into(), Some(Toggled::True))),
+            "{heard:?}"
+        );
     }
 
     #[test]

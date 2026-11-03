@@ -483,6 +483,37 @@ pub fn named(
     response
 }
 
+/// Ties `control` to the label widget `label_id`. A combo box sets an empty
+/// name, which would hide that label, so an empty name is replaced with `text`.
+pub fn labelled_by(control: egui::Response, label_id: egui::Id, text: &str) -> egui::Response {
+    let control = control.labelled_by(label_id);
+    name_if_empty(&control, text);
+    control
+}
+
+/// Sets `text` as the accessible name when the control has none. Used where the
+/// only caption is a hint inside the field.
+pub fn name_if_empty(response: &egui::Response, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let _ = response.ctx.accesskit_node_builder(response.id, |builder| {
+        if builder.name().is_none_or(|name| name.is_empty()) {
+            builder.set_name(text.to_owned());
+        }
+    });
+}
+
+/// Extra text a screen reader says after the name: a mark, a size, a date.
+pub fn describe(response: &egui::Response, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let _ = response.ctx.accesskit_node_builder(response.id, |builder| {
+        builder.set_description(text.to_owned());
+    });
+}
+
 /// Gives `button` the keyboard focus while the [`modal`] `modal_id` has no focused
 /// widget of its own (it has just opened, or Tab left its last widget), so that a
 /// dialog that destroys something opens with its safe answer focused.
@@ -573,6 +604,26 @@ pub fn modal<R>(
     }
 }
 
+/// One frame of `run` with AccessKit on.
+#[cfg(test)]
+fn accesskit_frame(
+    ctx: &egui::Context,
+    run: impl FnMut(&egui::Context),
+) -> egui::accesskit::TreeUpdate {
+    ctx.enable_accesskit();
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 800.0),
+        )),
+        ..Default::default()
+    };
+    let out = ctx.run(input, run);
+    out.platform_output
+        .accesskit_update
+        .expect("AccessKit is on")
+}
+
 /// What a screen reader is given in one frame of `run`, with AccessKit on: the
 /// role, name and toggled state of each named node.
 #[cfg(test)]
@@ -584,24 +635,58 @@ pub(crate) fn heard(
     String,
     Option<egui::accesskit::Toggled>,
 )> {
-    ctx.enable_accesskit();
-    let input = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            egui::vec2(1280.0, 800.0),
-        )),
-        ..Default::default()
-    };
-    let out = ctx.run(input, run);
-    let update = out
-        .platform_output
-        .accesskit_update
-        .expect("AccessKit is on");
-    update
+    accesskit_frame(ctx, run)
         .nodes
         .iter()
         .filter_map(|(_, n)| Some((n.role(), n.name()?.to_string(), n.toggled())))
         .collect()
+}
+
+/// Interactive nodes in one frame that have no name and no named label.
+/// Empty means a screen reader can name every control.
+#[cfg(test)]
+pub(crate) fn heard_unnamed(
+    ctx: &egui::Context,
+    run: impl FnMut(&egui::Context),
+) -> Vec<(egui::accesskit::Role, String)> {
+    use egui::accesskit::Role;
+    let update = accesskit_frame(ctx, run);
+    let interactive = |role: Role| {
+        matches!(
+            role,
+            Role::Button
+                | Role::CheckBox
+                | Role::RadioButton
+                | Role::ComboBox
+                | Role::Slider
+                | Role::SpinButton
+                | Role::TextInput
+                | Role::MultilineTextInput
+                | Role::PasswordInput
+                | Role::ColorWell
+                | Role::Link
+                | Role::Tab
+        )
+    };
+    let mut unnamed = Vec::new();
+    for (_, node) in &update.nodes {
+        if !interactive(node.role()) {
+            continue;
+        }
+        let name = node.name().unwrap_or("");
+        if !name.is_empty() {
+            continue;
+        }
+        let labelled = node.labelled_by().iter().any(|id| {
+            update.nodes.iter().any(|(other, label)| {
+                other == id && label.name().is_some_and(|text| !text.is_empty())
+            })
+        });
+        if !labelled {
+            unnamed.push((node.role(), name.to_string()));
+        }
+    }
+    unnamed
 }
 
 #[cfg(test)]
@@ -770,6 +855,30 @@ mod tests {
                 "{name}: {heard:?}"
             );
         }
+    }
+
+    /// A control with no name of its own is still named when a label is tied to
+    /// it. A button with an empty name is not.
+    #[test]
+    fn heard_unnamed_is_empty_only_when_every_control_is_named() {
+        let ctx = egui::Context::default();
+        let unnamed = heard_unnamed(&ctx, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let label = ui.label("주소");
+                let mut text = String::new();
+                let _ = labelled_by(ui.text_edit_singleline(&mut text), label.id, "주소");
+                ui.button("확인");
+            });
+        });
+        assert!(unnamed.is_empty(), "{unnamed:?}");
+        let ctx = egui::Context::default();
+        let unnamed = heard_unnamed(&ctx, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let response = ui.button("x");
+                speak_as(&response, egui::WidgetType::Button, "", None);
+            });
+        });
+        assert!(!unnamed.is_empty(), "{unnamed:?}");
     }
 
     #[test]

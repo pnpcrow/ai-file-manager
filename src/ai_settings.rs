@@ -448,13 +448,15 @@ impl AiSettingsWindow {
                     changed = true;
                 }
                 let preset = self.add_preset.get_or_insert(ConnectionPreset::Ollama);
-                egui::ComboBox::from_id_salt("ai_add_preset")
+                let preset_name = if is_ko { "프리셋" } else { "Preset" };
+                let preset_box = egui::ComboBox::from_id_salt("ai_add_preset")
                     .selected_text(preset.label())
                     .show_ui(ui, |ui| {
                         for p in ConnectionPreset::ALL {
                             ui.selectable_value(preset, p, p.label());
                         }
                     });
+                ui_kit::name_if_empty(&preset_box.response, preset_name);
             });
         });
         ui_kit::hint(
@@ -565,23 +567,36 @@ impl AiSettingsWindow {
                 ui.label(if is_ko { "프리셋" } else { "Preset" });
                 ui.label(c.preset.label());
                 ui.end_row();
-                ui.label(if is_ko { "이름" } else { "Name" });
-                changed |= ui.text_edit_singleline(&mut c.name).changed();
+                let name = if is_ko { "이름" } else { "Name" };
+                let name_label = ui.label(name);
+                changed |=
+                    ui_kit::labelled_by(ui.text_edit_singleline(&mut c.name), name_label.id, name)
+                        .changed();
                 ui.end_row();
-                ui.label(if is_ko { "주소" } else { "Address" });
-                changed |= ui
-                    .add(
+                let address = if is_ko { "주소" } else { "Address" };
+                let address_label = ui.label(address);
+                changed |= ui_kit::labelled_by(
+                    ui.add(
                         egui::TextEdit::singleline(&mut c.base_url)
                             .font(egui::TextStyle::Monospace)
                             .hint_text(c.preset.default_base_url()),
+                    ),
+                    address_label.id,
+                    address,
+                )
+                .changed();
+                ui.end_row();
+                let model_name = if is_ko { "모델 이름" } else { "Model" };
+                let model_label = ui.label(model_name);
+                ui.horizontal(|ui| {
+                    changed |= ui_kit::labelled_by(
+                        ui.text_edit_singleline(&mut c.model),
+                        model_label.id,
+                        model_name,
                     )
                     .changed();
-                ui.end_row();
-                ui.label(if is_ko { "모델 이름" } else { "Model" });
-                ui.horizontal(|ui| {
-                    changed |= ui.text_edit_singleline(&mut c.model).changed();
                     if !models.is_empty() {
-                        egui::ComboBox::from_id_salt(("ai_models", id))
+                        let picked = egui::ComboBox::from_id_salt(("ai_models", id))
                             .selected_text("▼")
                             .show_ui(ui, |ui| {
                                 for m in &models {
@@ -591,24 +606,30 @@ impl AiSettingsWindow {
                                     }
                                 }
                             });
+                        let _ = ui_kit::labelled_by(picked.response, model_label.id, model_name);
                     }
                 });
                 ui.end_row();
-                ui.label(if is_ko {
+                let timeout = if is_ko {
                     "시간 제한(초)"
                 } else {
                     "Timeout (s)"
-                });
-                changed |= ui
-                    .add(egui::DragValue::new(&mut c.timeout_secs).range(5..=600))
-                    .changed();
+                };
+                let timeout_label = ui.label(timeout);
+                changed |= ui_kit::labelled_by(
+                    ui.add(egui::DragValue::new(&mut c.timeout_secs).range(5..=600)),
+                    timeout_label.id,
+                    timeout,
+                )
+                .changed();
                 ui.end_row();
-                ui.label(if is_ko {
+                let thinking = if is_ko {
                     "생각 끄기"
                 } else {
                     "Thinking off"
-                });
-                egui::ComboBox::from_id_salt(("ai_thinking", id))
+                };
+                let thinking_label_widget = ui.label(thinking);
+                let thinking_box = egui::ComboBox::from_id_salt(("ai_thinking", id))
                     .selected_text(thinking_label(c.thinking_off, is_ko))
                     .show_ui(ui, |ui| {
                         for t in [
@@ -621,6 +642,8 @@ impl AiSettingsWindow {
                                 .changed();
                         }
                     });
+                let _ =
+                    ui_kit::labelled_by(thinking_box.response, thinking_label_widget.id, thinking);
                 ui.end_row();
             });
         if let Some(problem) = crate::ai_connection::base_url_problem(&c.base_url, is_ko) {
@@ -741,9 +764,10 @@ impl AiSettingsWindow {
         });
 
         ui.horizontal(|ui| {
-            ui.label(if is_ko { "API 키" } else { "API key" });
-            changed |= ui
-                .add(
+            let key_name = if is_ko { "API 키" } else { "API key" };
+            let key_label = ui.label(key_name);
+            changed |= ui_kit::labelled_by(
+                ui.add(
                     egui::TextEdit::singleline(cfg.ai.key_mut(id))
                         .password(true)
                         .hint_text(if conn.preset.needs_key() {
@@ -753,8 +777,11 @@ impl AiSettingsWindow {
                         } else {
                             "Leave empty if not needed"
                         }),
-                )
-                .changed();
+                ),
+                key_label.id,
+                key_name,
+            )
+            .changed();
         });
         match &key_notice {
             Some(n) => {
@@ -977,7 +1004,7 @@ fn connection_combo(
         .map(|c| c.name.clone())
         .unwrap_or_else(|| "?".to_string());
     let mut picked = None;
-    egui::ComboBox::from_id_salt(("ai_route", feature.label(false)))
+    let route = egui::ComboBox::from_id_salt(("ai_route", feature.label(false)))
         .selected_text(text)
         .width(200.0)
         .show_ui(ui, |ui| {
@@ -1002,6 +1029,7 @@ fn connection_combo(
                 }
             }
         });
+    ui_kit::name_if_empty(&route.response, feature.label(is_ko));
     match picked {
         Some(id) if id != current => {
             cfg.ai.set_route(feature, FeatureRoute::External(id));
