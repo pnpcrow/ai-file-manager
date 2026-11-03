@@ -81,19 +81,34 @@ impl Models for LocalModels {
             sup.endpoint(Role::Embed)
         }
         .map_err(|e| e.message(true))?;
-        if !model.runs_on(ep.feature(), ep.model_file()) {
+        let started = ep.model_file();
+        // One read of a file of the user's. Reusing it below avoids reading the
+        // file again while its change time is still missing.
+        let now = if model.feature.is_none() {
+            model.file.as_deref().and_then(ModelFile::of)
+        } else {
+            None
+        };
+        if !model.runs_on_now(ep.feature(), started, now.as_ref()) {
             // The user's file was replaced under the same name: the server still
             // runs the old one, so it is started again on the file as it is now.
             let replaced = ep.feature().is_none()
                 && model
                     .file
                     .as_deref()
-                    .is_some_and(|p| ep.model_file().is_some_and(|f| f.path == p));
+                    .is_some_and(|p| started.is_some_and(|f| f.path == p));
             drop(ep);
             if replaced {
                 sup.model_changed(Role::Embed);
             }
             return Err(MODEL_CHANGING.into());
+        }
+        // The server's stamp may have a known id and no change time. That
+        // matches every later change time, so remember the first real one.
+        if started.is_some_and(|s| s.node_known && s.node[3] == 0) {
+            if let Some(now) = now.as_ref() {
+                sup.adopt_model_change_time(Role::Embed, now);
+            }
         }
         ep.embeddings(texts).map_err(|e| e.to_string())
     }
@@ -801,6 +816,11 @@ impl Worker {
         }
         let now = model.file.as_deref().and_then(ModelFile::of);
         if Self::same_model_file(self.keyed_file.as_ref(), now.as_ref()) {
+            // A known id whose change time was missing matches every later one.
+            // Keep the first real reading so the next rewrite is visible.
+            if let (Some(stored), Some(now)) = (self.keyed_file.as_mut(), now.as_ref()) {
+                stored.adopt_change_time(now);
+            }
             return false;
         }
         if self.stamp_reread_waiting(now.as_ref()) {
@@ -2314,6 +2334,108 @@ mod tests {
         assert!(!w.refresh_model_key(&mut ix, &mut todo));
         assert_eq!(super::super::models::index_key_reads(), 1);
         assert!(w.keyed_file.as_ref().unwrap().node_known);
+    }
+
+    /// A refused stamp waits on path, size and modified time together. Dropping
+    /// either comparison would keep waiting after that one field changed, and
+    /// the key would not be read (히나타, PR #38).
+    #[test]
+    fn a_refused_stamp_waits_only_while_size_and_time_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut w, _rx) = worker(dir.path(), dir.path().join("search"));
+        let path = dir.path().join("m.gguf");
+        let modified = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let seen = ModelFile {
+            path: path.clone(),
+            size: 10,
+            modified: Some(modified),
+            node: [0; 4],
+            node_known: false,
+        };
+        w.refused_stamp = Some(seen.clone());
+        w.reread_key_after = Some(Instant::now() + Duration::from_secs(30));
+        assert!(w.stamp_reread_waiting(Some(&seen)));
+
+        let mut size_only = seen.clone();
+        size_only.size = 11;
+        assert!(
+            !w.stamp_reread_waiting(Some(&size_only)),
+            "a different size is read at once"
+        );
+        let mut time_only = seen.clone();
+        time_only.modified = Some(modified + Duration::from_secs(1));
+        assert!(
+            !w.stamp_reread_waiting(Some(&time_only)),
+            "a different modified time is read at once"
+        );
+    }
+
+    /// The pause after a refused stamp is 30 seconds, not a much longer wait
+    /// that would skip the retry for a practical run (히나타, PR #38).
+    #[test]
+    fn a_refused_stamp_is_tried_again_after_thirty_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.gguf");
+        std::fs::write(&path, b"model").unwrap();
+        let (mut w, _rx) = worker(dir.path(), dir.path().join("search"));
+        let mut unknown = ModelFile::of(&path).unwrap();
+        unknown.node = [0; 4];
+        unknown.node_known = false;
+        w.remember_stamp(Some(unknown.clone()));
+        let until = w.reread_key_after.expect("a refused stamp sets a deadline");
+        let left = until.saturating_duration_since(Instant::now());
+        assert!(
+            left > Duration::from_secs(25) && left <= Duration::from_secs(30),
+            "the wait is 30 seconds, got {left:?}"
+        );
+        assert!(w.stamp_reread_waiting(Some(&unknown)));
+    }
+
+    /// A known id whose change time was not read still matches on Windows, and
+    /// the stored stamp takes the time once it is read, so the next rewrite is
+    /// seen. On Unix a zero nanosecond count is a real value, so the key is
+    /// read and the real stamp replaces it (히나타, PR #38).
+    #[test]
+    fn a_known_stamp_learns_a_change_time_read_later() {
+        let s = setup();
+        let file = s._tmp.path().join("own.gguf");
+        std::fs::write(&file, b"model one").unwrap();
+        let m = own_model(&file);
+        let (mut w, rx) = worker(&s.root, s.data.clone());
+        w.models = Fake::new("");
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        w.handle(Cmd::SetModel(Some(m)), &mut ix, &mut todo);
+        w.rescan(&mut ix, &mut todo);
+        drain(&mut w, &mut ix, &mut todo, &rx);
+
+        let real = ModelFile::of(&file).unwrap();
+        let mut missing = real.clone();
+        missing.node[3] = 0;
+        w.keyed_file = Some(missing);
+        super::super::models::reset_index_key_reads();
+        let changed = w.refresh_model_key(&mut ix, &mut todo);
+        let reads = super::super::models::index_key_reads();
+        let stored = w.keyed_file.clone().unwrap();
+        if real.node[3] == 0 {
+            assert!(!changed);
+            assert_eq!(reads, 0);
+            assert_eq!(stored.node[3], 0);
+        } else if cfg!(windows) {
+            assert!(!changed, "learning the time is not a new file");
+            assert_eq!(reads, 0);
+            assert_eq!(stored.node[3], real.node[3]);
+            let mut rewritten = real.clone();
+            rewritten.node[3] = real.node[3].wrapping_add(1);
+            assert!(!stored.same_as(&rewritten));
+        } else {
+            assert_eq!(
+                reads, 1,
+                "unix keeps a zero nanosecond count as its own value"
+            );
+            assert!(stored.same_as(&real));
+            assert!(!changed);
+        }
     }
 
     #[test]

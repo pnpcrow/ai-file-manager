@@ -676,6 +676,21 @@ impl RuntimeSupervisor {
         }
     }
 
+    /// On Windows, a model file remembered with no change time matches every
+    /// later one. Once a real change time is read for the same id, size and
+    /// modified time, keep it, so the next rewrite restarts the server.
+    pub(crate) fn adopt_model_change_time(&self, role: Role, now: &ModelFile) {
+        let mut g = self.shared.lock();
+        if let Some(stored) = g
+            .ready
+            .as_mut()
+            .filter(|r| r.role == role)
+            .and_then(|r| r.file.as_mut())
+        {
+            stored.adopt_change_time(now);
+        }
+    }
+
     /// After `role`'s model was changed (or its file replaced under the same name): a
     /// running or starting server of the role is ended, and failures of the previous
     /// model do not count against the new one.
@@ -2220,6 +2235,70 @@ mod tests {
 
     use super::*;
     use crate::llm::store::BlobRef;
+
+    /// Embedding while the running server's change time was missing stores the
+    /// first real one on that stamp. Dropping the adopt call, or the write in
+    /// [`RuntimeSupervisor::adopt_model_change_time`], leaves it at zero
+    /// (히나타, PR #40).
+    #[cfg(windows)]
+    #[test]
+    fn the_running_server_learns_a_change_time_when_embedding() {
+        use crate::search::engine::{LocalModels, Models};
+        use crate::search::models::EmbedModel;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = crate::llm::store::Layout::new(tmp.path().join("data"));
+        let model_path = tmp.path().join("m.gguf");
+        std::fs::write(&model_path, b"model one").unwrap();
+        let real = ModelFile::of(&model_path).expect("model file");
+        assert!(real.node_known, "the file id was read");
+        assert_ne!(real.node[3], 0, "the change time was read");
+        let mut missing = real.clone();
+        missing.node[3] = 0;
+
+        let mut cfg = SupervisorConfig::new(layout.clone());
+        cfg.request_timeout = Duration::from_millis(200);
+        let sup = register(cfg);
+        struct Stop(Arc<RuntimeSupervisor>);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                self.0.shutdown();
+            }
+        }
+        let _stop = Stop(sup.clone());
+        {
+            let mut g = sup.shared.lock();
+            g.state = RuntimeState::Ready(Role::Embed);
+            g.ready = Some(Ready {
+                role: Role::Embed,
+                feature: None,
+                file: Some(missing),
+                port: 1,
+                key: SecretString::default(),
+                caps: Capabilities {
+                    embeddings: true,
+                    ..Capabilities::default()
+                },
+            });
+        }
+
+        let models = LocalModels { layout };
+        let model = EmbedModel {
+            file: Some(model_path),
+            feature: None,
+            ..EmbedModel::default()
+        };
+        let _ = models.embed(&model, &["hello".into()], false);
+        let stored = sup
+            .shared
+            .lock()
+            .ready
+            .as_ref()
+            .and_then(|r| r.file.clone())
+            .expect("the server stamp");
+        assert_eq!(stored.node[3], real.node[3]);
+        assert!(stored.node_known);
+    }
 
     fn blob(sha: &str) -> BlobRef {
         BlobRef {

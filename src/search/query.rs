@@ -1485,6 +1485,21 @@ mod tests {
         assert_eq!(p("회의록은말고").keywords, ["회의록은말고"]);
     }
 
+    /// "자료들 말고" and "자료는 말고" are the filler "자료", not a word left
+    /// out. "문서들" is itself a filler, so it does not reach this branch; a
+    /// spaced filler that is not a kind does (히나타, PR #38).
+    #[test]
+    fn a_spaced_filler_before_malgo_is_not_excluded() {
+        for q in ["자료들 말고 보고서", "자료는 말고 보고서"] {
+            let i = p(q);
+            assert_eq!(i.keywords, ["보고서"], "{q}: {i:?}");
+            assert!(
+                i.exclude.is_empty() && i.exclude_extensions.is_empty() && i.extensions.is_empty(),
+                "{q}: {i:?}"
+            );
+        }
+    }
+
     #[test]
     fn ranges_contain_their_ends_correctly() {
         let r = DateRange {

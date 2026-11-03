@@ -1408,16 +1408,19 @@ impl I18n {
         ])
     }
 
-    /// Screen-reader support lets other programs in this desktop session read
-    /// file paths and preview contents (AT-SPI on Linux, UIA on Windows).
+    /// Text exposed for accessibility can be read by other programs in this
+    /// desktop session. On Linux, AccessKit follows the desktop accessibility
+    /// setting and uses AT-SPI. On Windows, any UI Automation client that
+    /// attaches can read it. The text includes, for example, file paths,
+    /// preview contents, search text and AI panel text.
     pub fn screen_reader_notice(&self) -> &'static str {
         self.pick([
-            "화면 읽기를 켜면 같은 데스크톱 세션의 다른 프로그램이 파일 경로와 미리보기 내용을 볼 수 있습니다. Linux에서는 AccessKit이 AT-SPI로, Windows에서는 UIA로 전달합니다.",
-            "With screen-reader support on, other programs in the same desktop session can see file paths and preview contents. AccessKit exposes them through AT-SPI on Linux and UI Automation (UIA) on Windows.",
-            "スクリーンリーダーを有効にすると、同じデスクトップセッションの他のプログラムからファイルのパスとプレビューの内容が見えることがあります。Linuxでは AccessKit が AT-SPI を、Windowsでは UIA を使います。",
-            "开启屏幕阅读器支持后，同一桌面会话中的其他程序可以看到文件路径和预览内容。在 Linux 上通过 AccessKit 的 AT-SPI 提供，在 Windows 上通过 UIA 提供。",
-            "Con el lector de pantalla activo, otros programas de la misma sesión de escritorio pueden ver las rutas de los archivos y el contenido de la vista previa. AccessKit los expone por AT-SPI en Linux y por UIA en Windows.",
-            "Ist die Bildschirmlesehilfe an, können andere Programme derselben Desktop-Sitzung Dateipfade und Vorschauinhalte sehen. AccessKit gibt sie unter Linux über AT-SPI und unter Windows über UIA weiter.",
+            "같은 데스크톱 세션의 다른 프로그램이 접근성으로 공개된 글을 읽을 수 있습니다. 예를 들어 파일 경로, 미리보기 내용, 검색 글, AI 패널의 글입니다. Linux에서는 데스크톱의 접근성 설정을 따라 AccessKit이 AT-SPI로 전달합니다. Windows에서는 UI Automation(UIA) 클라이언트가 연결되면 그 글을 읽을 수 있습니다.",
+            "Other programs in the same desktop session can read text this program exposes for accessibility, for example file paths, preview contents, search text and AI panel text. On Linux, AccessKit follows the desktop accessibility setting and exposes that text through AT-SPI. On Windows, any UI Automation (UIA) client that attaches can read it.",
+            "同じデスクトップセッションの他のプログラムは、アクセシビリティとして公開された文字を読めます。たとえばファイルのパス、プレビューの内容、検索の文字、AIパネルの文字です。Linuxではデスクトップのアクセシビリティ設定に従い、AccessKitがAT-SPIで渡します。Windowsでは、UIAクライアントが接続するとその文字を読めます。",
+            "同一桌面会话中的其他程序可以读取本程序为无障碍功能公开的文字，例如文件路径、预览内容、搜索文字和 AI 面板中的文字。在 Linux 上，AccessKit 跟随桌面的无障碍设置，通过 AT-SPI 提供这些文字。在 Windows 上，任何接入的 UIA 客户端都可以读取这些文字。",
+            "Otros programas de la misma sesión de escritorio pueden leer el texto que este programa expone para la accesibilidad, por ejemplo las rutas de los archivos, el contenido de la vista previa, el texto de búsqueda y el texto del panel de IA. En Linux, AccessKit sigue el ajuste de accesibilidad del escritorio y lo expone por AT-SPI. En Windows, cualquier cliente de UIA que se conecte puede leerlo.",
+            "Andere Programme derselben Desktop-Sitzung können Text lesen, den dieses Programm für die Barrierefreiheit bereitstellt, zum Beispiel Dateipfade, Vorschauinhalte, Suchtext und den Text im KI-Bereich. Unter Linux folgt AccessKit der Einstellung für Barrierefreiheit der Arbeitsumgebung und gibt den Text über AT-SPI weiter. Unter Windows kann jeder UIA-Client, der sich verbindet, ihn lesen.",
         ])
     }
 
@@ -2101,10 +2104,78 @@ mod u2_tests {
             assert!(text.contains("UIA"), "{lang:?}: {text}");
             assert!(text.contains("AccessKit"), "{lang:?}: {text}");
         }
+        // Not only "while a screen reader is on": Linux follows the desktop
+        // setting, Windows follows any UIA client, and search and AI text
+        // are exposed too (히나타, PR #38).
+        let marks: &[(Language, &[&str])] = &[
+            (
+                Language::Korean,
+                &[
+                    "파일 경로",
+                    "미리보기",
+                    "검색",
+                    "AI",
+                    "접근성 설정",
+                    "클라이언트",
+                ],
+            ),
+            (
+                Language::English,
+                &[
+                    "file paths",
+                    "preview",
+                    "search text",
+                    "AI panel",
+                    "desktop accessibility setting",
+                    "client that attaches",
+                ],
+            ),
+            (
+                Language::Japanese,
+                &[
+                    "パス",
+                    "プレビュー",
+                    "検索",
+                    "AI",
+                    "アクセシビリティ設定",
+                    "クライアントが接続",
+                ],
+            ),
+            (
+                Language::ChineseSimplified,
+                &["文件路径", "预览", "搜索", "AI", "无障碍设置", "客户端"],
+            ),
+            (
+                Language::Spanish,
+                &[
+                    "rutas",
+                    "vista previa",
+                    "búsqueda",
+                    "panel de IA",
+                    "accesibilidad del escritorio",
+                    "cliente de UIA",
+                ],
+            ),
+            (
+                Language::German,
+                &[
+                    "Dateipfade",
+                    "Vorschauinhalte",
+                    "Suchtext",
+                    "KI-Bereich",
+                    "Barrierefreiheit",
+                    "UIA-Client",
+                ],
+            ),
+        ];
+        for (lang, words) in marks {
+            let text = I18n::new(*lang).screen_reader_notice();
+            for word in *words {
+                assert!(text.contains(word), "{lang:?} missing {word}: {text}");
+            }
+        }
         let ko = I18n::new(Language::Korean).screen_reader_notice();
-        assert!(ko.contains("파일 경로") && ko.contains("미리보기"));
         let en = I18n::new(Language::English).screen_reader_notice();
-        assert!(en.contains("file paths") && en.contains("preview"));
         assert_ne!(ko, en);
         assert_eq!(
             I18n::new(Language::German).root_folder(),
