@@ -566,9 +566,11 @@ in the same pane, makes `active_dir` a different folder. A regenerate that
 followed the new pane would retarget the plan, and apply would move files
 there. If the open pair no longer matches an open window whose active
 folder is still that path, the plan is cleared, `cancel_organize_classify`
-and `cancel_image_names` run, and the proposals stay empty. The organize
-window stays up so the user can generate again. A new generate pins the
-new pair. It does not rewrite the old plan onto the new folder. Closing
+and `cancel_image_names` run, the proposals stay empty, and a scan's
+`pending_conflicts` are cleared with them. Copy and move conflicts stay.
+The organize window stays up so the user can generate or scan again. A new
+generate or scan pins the new pair. It does not rewrite the old plan onto
+the new folder. Closing
 the owner window does the same clear and also sets `open_modal` false.
 The plan is never filled from `active_dir_0` unless that window is the
 owner and its active folder is the pinned one.
