@@ -79,19 +79,19 @@ cargo build --release
 
 빌드된 단일 실행 파일은 `target/release/ai-file-manager.exe` (및 `dist/ai-file-manager.exe`)에 생성됩니다.
 
-## 화면 읽기 (Screen reader)
+## 화면 읽기와 접근성 (Accessibility)
 
-화면 읽기(스크린 리더) 지원을 켜면, 같은 데스크톱 세션의 다른 프로그램이 파일 경로와 미리보기 내용을 볼 수 있습니다. Linux에서는 AccessKit이 AT-SPI로, Windows에서는 UI Automation(UIA)으로 전달합니다. 앱의 **설정 → 오픈소스 고지**에도 같은 안내가 사용 중인 언어로 나옵니다.
+같은 데스크톱 세션의 다른 프로그램이 접근성으로 공개된 글을 읽을 수 있습니다. 예를 들어 파일 경로, 미리보기 내용, 검색 글, AI 패널의 글입니다. Linux에서는 데스크톱의 접근성 설정을 따라 AccessKit이 AT-SPI로 전달합니다. Windows에서는 UI Automation(UIA) 클라이언트가 연결되면 그 글을 읽을 수 있습니다. 앱의 **설정 → 오픈소스 고지**에도 같은 안내가 사용 중인 언어로 나옵니다.
 
-With screen-reader support on, other programs in the same desktop session can see file paths and preview contents. AccessKit exposes them through AT-SPI on Linux and UI Automation (UIA) on Windows. The same notice is shown in the app language under **Settings → Open-source notices**.
+Other programs in the same desktop session can read text this program exposes for accessibility, for example file paths, preview contents, search text and AI panel text. On Linux, AccessKit follows the desktop accessibility setting and exposes that text through AT-SPI. On Windows, any UI Automation (UIA) client that attaches can read it. The same notice is shown in the app language under **Settings → Open-source notices**.
 
-スクリーンリーダーを有効にすると、同じデスクトップセッションの他のプログラムからファイルのパスとプレビューの内容が見えることがあります。Linuxでは AccessKit が AT-SPI を、Windowsでは UIA を使います。同じ案内が、使用中の言語でアプリの **設定 → オープンソースに関する表示** にも表示されます。
+同じデスクトップセッションの他のプログラムは、アクセシビリティとして公開された文字を読めます。たとえばファイルのパス、プレビューの内容、検索の文字、AIパネルの文字です。Linuxではデスクトップのアクセシビリティ設定に従い、AccessKitがAT-SPIで渡します。Windowsでは、UIAクライアントが接続するとその文字を読めます。同じ案内が、使用中の言語でアプリの **設定 → オープンソースに関する表示** にも表示されます。
 
-开启屏幕阅读器支持后，同一桌面会话中的其他程序可以看到文件路径和预览内容。在 Linux 上通过 AccessKit 的 AT-SPI 提供，在 Windows 上通过 UIA 提供。同样的说明会以当前使用的语言显示在应用的 **设置 → 开源声明** 中。
+同一桌面会话中的其他程序可以读取本程序为无障碍功能公开的文字，例如文件路径、预览内容、搜索文字和 AI 面板中的文字。在 Linux 上，AccessKit 跟随桌面的无障碍设置，通过 AT-SPI 提供这些文字。在 Windows 上，任何接入的 UIA 客户端都可以读取这些文字。同样的说明会以当前使用的语言显示在应用的 **设置 → 开源声明** 中。
 
-Con el lector de pantalla activo, otros programas de la misma sesión de escritorio pueden ver las rutas de los archivos y el contenido de la vista previa. AccessKit los expone por AT-SPI en Linux y por UIA en Windows. El mismo aviso se muestra en el idioma de la aplicación en **Ajustes → Avisos de código abierto**.
+Otros programas de la misma sesión de escritorio pueden leer el texto que este programa expone para la accesibilidad, por ejemplo las rutas de los archivos, el contenido de la vista previa, el texto de búsqueda y el texto del panel de IA. En Linux, AccessKit sigue el ajuste de accesibilidad del escritorio y lo expone por AT-SPI. En Windows, cualquier cliente de UIA que se conecte puede leerlo. El mismo aviso se muestra en el idioma de la aplicación en **Ajustes → Avisos de código abierto**.
 
-Ist die Bildschirmlesehilfe an, können andere Programme derselben Desktop-Sitzung Dateipfade und Vorschauinhalte sehen. AccessKit gibt sie unter Linux über AT-SPI und unter Windows über UIA weiter. Derselbe Hinweis steht in der Sprache der App unter **Einstellungen → Open-Source-Hinweise**.
+Andere Programme derselben Desktop-Sitzung können Text lesen, den dieses Programm für die Barrierefreiheit bereitstellt, zum Beispiel Dateipfade, Vorschauinhalte, Suchtext und den Text im KI-Bereich. Unter Linux folgt AccessKit der Einstellung für Barrierefreiheit der Arbeitsumgebung und gibt den Text über AT-SPI weiter. Unter Windows kann jeder UIA-Client, der sich verbindet, ihn lesen. Derselbe Hinweis steht in der Sprache der App unter **Einstellungen → Open-Source-Hinweise**.
 
 ## 오픈소스 고지
 
