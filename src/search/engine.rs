@@ -1433,9 +1433,11 @@ impl Worker {
                     });
                     (None, Meaning::Pending)
                 } else {
-                    // No read is in flight. A deferred vector is stored only
-                    // while one is, and the list is flushed before the next
-                    // read starts, so it is empty here.
+                    // [`Self::complete_question`] only delivers an answer when
+                    // this read is the latest ([`Self::is_latest`]), and
+                    // `latest` never decreases. Every search deferred during
+                    // the read has a newer id, so `deferred_embeds` is empty
+                    // here.
                     debug_assert!(self.deferred_embeds.is_empty());
                     match self.models.embed(&m, std::slice::from_ref(&text), true) {
                         Err(e) if e == MODEL_CHANGING => {
@@ -4269,6 +4271,171 @@ mod tests {
                 .all(|a| a.meaning != Meaning::Used),
             "the search tab 40 replaced was given a vector"
         );
+    }
+
+    /// [`Worker::complete_question`] delivers the model's answer only when that
+    /// read is still the latest, and the question vector is embedded on that
+    /// delivery. `latest` never decreases, so a search deferred during the read
+    /// has a newer id and does not reach this branch: the older read ends on
+    /// the rules, and that newer vector is embedded only after the read.
+    ///
+    /// The embed before each of these reads fails, so the vector is not cached.
+    /// A cache hit would skip the delivery this is about. The model's order on
+    /// the latest read, and the older read staying on its failed vector, are
+    /// what shows which branch ran.
+    #[test]
+    fn the_latest_read_answers_with_nothing_deferred() {
+        let s = setup();
+        let (mut w, rx, fake, mut ix, mut todo) = waiting_to_embed(&s);
+        let question_embeds = || {
+            fake.texts
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, question)| *question)
+                .map(|(text, _)| text.clone())
+                .collect::<Vec<_>>()
+        };
+
+        // Still the latest read, and nothing was deferred. The first embed
+        // failed, so the answer embeds the vector itself.
+        fake.fail.store(true, Ordering::SeqCst);
+        let hold = ask_held(&mut w, &mut ix, &mut todo, &fake, 1);
+        fake.fail.store(false, Ordering::SeqCst);
+        let embeds = fake.embeds.load(Ordering::SeqCst);
+        let embedded_before = question_embeds();
+        assert_eq!(embedded_before.len(), 1, "{embedded_before:?}");
+        assert!(embedded_before[0].contains("고양이"), "{embedded_before:?}");
+        assert!(
+            w.deferred_embeds.is_empty(),
+            "a search was deferred during the latest read"
+        );
+        assert_eq!(fake.embeds_during_read.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
+        let early: Vec<Answer> = w.shared.lock().unwrap().answers.iter().cloned().collect();
+        assert!(
+            early.iter().any(|a| {
+                a.id == 1 && a.reading && a.meaning == Meaning::Failed("model down".into())
+            }),
+            "the vector was cached, so the answer would not embed it"
+        );
+
+        finish_held(&mut w, &mut ix, &mut todo, &rx, hold);
+        assert!(w.reading_question.is_none() && w.queued_question.is_none());
+        assert!(w.deferred_embeds.is_empty());
+        assert_eq!(
+            fake.embeds.load(Ordering::SeqCst),
+            embeds + 1,
+            "the latest read's answer did not embed its vector"
+        );
+        assert_eq!(fake.embeds_during_read.load(Ordering::SeqCst), 0);
+        let added = &question_embeds()[embedded_before.len()..];
+        assert_eq!(added.len(), 1, "{added:?}");
+        assert!(
+            added[0].contains("고양이"),
+            "the answer embedded some other question: {added:?}"
+        );
+        let answers: Vec<Answer> = w.shared.lock().unwrap().answers.iter().cloned().collect();
+        let last = answers.iter().rfind(|a| a.id == 1).unwrap();
+        assert!(!last.reading);
+        assert_eq!(last.meaning, Meaning::Used);
+        assert_eq!(last.intent.sort, Some(SortKey::Newest));
+        assert_eq!(
+            last.by_model,
+            Filled {
+                sort: true,
+                ..Filled::default()
+            }
+        );
+
+        // A newer search is deferred while this read is in flight. It must not
+        // be embedded when the older read's answer arrives: that read is no
+        // longer latest, so its delivery never reaches the embed above.
+        fake.fail.store(true, Ordering::SeqCst);
+        let hold = fake.hold_next_read();
+        w.latest.store(2, Ordering::SeqCst);
+        w.handle(
+            Cmd::Search {
+                id: 2,
+                tab: 2,
+                question: "회의 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        fake.fail.store(false, Ordering::SeqCst);
+        hold.entered();
+        assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
+        let embeds = fake.embeds.load(Ordering::SeqCst);
+        let embedded_before = question_embeds();
+        w.latest.store(3, Ordering::SeqCst);
+        w.handle(
+            Cmd::Search {
+                id: 3,
+                tab: 3,
+                question: "예산 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        assert_eq!(fake.embeds.load(Ordering::SeqCst), embeds);
+        assert_eq!(fake.embeds_during_read.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
+        let kept: Vec<u64> = w.deferred_embeds.iter().map(|d| d.id).collect();
+        assert_eq!(kept, vec![3]);
+        let mid: Vec<Answer> = w.shared.lock().unwrap().answers.iter().cloned().collect();
+        assert!(
+            mid.iter().any(|a| {
+                a.id == 2 && a.reading && a.meaning == Meaning::Failed("model down".into())
+            }),
+            "the older read embedded during the read"
+        );
+        assert!(
+            mid.iter()
+                .any(|a| a.id == 3 && a.meaning == Meaning::Pending),
+            "the newer search was not left waiting on the read"
+        );
+
+        let next = fake.hold_next_read();
+        finish_held(&mut w, &mut ix, &mut todo, &rx, hold);
+        next.entered();
+        assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fake.embeds.load(Ordering::SeqCst),
+            embeds + 1,
+            "the newer search was embedded with the older read's answer"
+        );
+        assert_eq!(fake.embeds_during_read.load(Ordering::SeqCst), 0);
+        let added = &question_embeds()[embedded_before.len()..];
+        assert_eq!(added.len(), 1, "{added:?}");
+        assert!(
+            added[0].contains("예산"),
+            "the newer search was not the one embedded after the read: {added:?}"
+        );
+        assert!(
+            added.iter().all(|t| !t.contains("회의")),
+            "the older read embedded its vector on the way out: {added:?}"
+        );
+        let answers: Vec<Answer> = w.shared.lock().unwrap().answers.iter().cloned().collect();
+        let last = |id: u64| answers.iter().rfind(|a| a.id == id).unwrap();
+        let older = last(2);
+        assert!(!older.reading);
+        assert_eq!(older.meaning, Meaning::Failed("model down".into()));
+        assert!(older.intent.sort.is_none());
+        assert!(
+            !older.by_model.any(),
+            "the older read took the latest-read answer path"
+        );
+        assert!(
+            answers
+                .iter()
+                .filter(|a| a.id == 2)
+                .all(|a| !a.by_model.any() && a.intent.sort.is_none()),
+            "the older read was given the model's answer"
+        );
+        assert_eq!(last(3).meaning, Meaning::Used);
+        assert!(last(3).reading, "the newer search is the one read next");
+        let _ = next;
     }
 
     /// [`Cmd::SearchFor`] is keyed by the tab that asked. Passing the search
