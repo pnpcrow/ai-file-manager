@@ -431,8 +431,9 @@ thread. There is no second copy and no message bus inside the process.
 | Quick Look | one `QuickLookPreview` | One extra viewport, id hashed from `"macos_finder_quick_look_native_window"` (`src/preview.rs`). |
 | Terminal dock | one `TtyManager`, drawn only in the root frame (`app.rs` `frame`, the dock at 3935-3968) | `render_ui` is given `active_dir_0` (`app.rs` 3927), the root window's folder, every frame. A child can retarget a session's cwd. The dock is not drawn in the child, and that path argument stays the root's. |
 | Dialogs | `modal` and the installer dialog | Drawn in the root viewport. A dialog opened from another window uses `DialogHandoff`. |
-| AI settings, theme editor | one of each | Drawn in the root frame. Opening from a child raises the root (PR 4). They do not choose a folder and they do not move files. |
-| Organize, rename, conflict scan, image names | one window, pinned to `(window_id, folder)` when the plan or the scan is made | Drawn in the root frame. `generate_organize_plan`, `generate_rename_plan`, `scan_folder_for_conflicts`, and `drive_image_names` use that pair. If the window is gone, or the active folder is no longer that folder, those results are dropped. Copy and move conflicts (`app.rs` 479) already carry their own paths and are not pinned. |
+| AI settings | one window | Drawn in the root frame. Opening from a child raises the root (PR 4). It does not choose a folder and it does not move files. |
+| Theme editor | one window, opener recorded when it is opened | Drawn in the root frame. "Use selected font" (`theme.rs` 504) reads the selection of the window that opened it, not `selected_entry(0)` (`app.rs` 4049). |
+| Organize, rename, conflict scan, image names | one window. The opener is stored when `open_modal` becomes true, and `(window_id, folder)` is pinned when a plan or a scan is made | Drawn in the root frame. Opens that only set `open_modal` (conflict tab, model hub, a copy/move conflict, `render_window` at 1352) still record the opener, so a later scan is not the root. `generate_organize_plan`, `generate_rename_plan`, `scan_folder_for_conflicts`, and `drive_image_names` use that pair. If the window is gone, or the active folder is no longer that folder, those results are dropped. Copy and move conflicts (`app.rs` 479) already carry their own paths and are not pinned. |
 | Status line | `status_text` | One string, shown from each window's bottom bar. |
 | Legacy key prompt | `legacy_key_prompt_open` | One prompt, drawn in the root frame. |
 | Instance lock and channel | `instance: Option<Primary>` | None in emergency mode and in tests. |
@@ -522,7 +523,19 @@ child runs there, inside the root's `update`, before eframe paints the root.
 this frame, so a flag set by the child shows on the next root frame.
 Follow-up PR 4 raises the root for those two (`DialogHandoff`, cancel if
 the root never comes forward within `HANDOFF_FOCUS_TIMEOUT`, 3 seconds).
-They do not move files. Focus is enough for them.
+They do not move files. Focus is enough for the settings window.
+
+The theme editor is the exception inside that pair. It is drawn in the root
+frame, and it does not move files, but "Use selected font" (`theme.rs`
+around 504, `font_use_selected`) reads `theme_editor.selected_file`.
+`frame` assigns that from `selected_entry(0)` every pass (`app.rs` 4049),
+so a child that opened the editor still offers the root window's selection.
+PR 4 stores the opener at every site that sets `theme_editor.open = true`
+(the menu and toolbar paths that already have `win_idx`, including
+`app.rs` 1207, 1561, 1688). Each frame, `selected_file` is that window's
+selection. If that window is gone, `selected_file` is `None`. Reopening
+from another window replaces the opener. It does not keep serving the
+previous window's file.
 
 The organize and rename window is drawn in that same root frame, and focus
 does not fix its data. The toolbar (`ToolbarActionKind::AiOrganize` and
@@ -545,20 +558,50 @@ window from a child. `apply_conflict_resolutions` (1158-1190) then applies
 `OverwriteWithSource` with `copy_path_recursive` when the item is not a
 move. That copy has no undo.
 
-PR 4 stores a pair when any of those four run: the opener's `window_id`,
-and the folder they were built from (the active tab's `current_dir` at
-that click). `generate_organize_plan`, `generate_rename_plan`,
-`scan_folder_for_conflicts`, and `drive_image_names` all take the pinned
-folder's entries, not `render_window`'s live argument when that argument
-is the root. Apply `move_path`s or `copy_path_recursive`s only paths from
-that pair. A late image-name result whose pair no longer matches is
-dropped, and it does not call `generate_rename_plan` on the new entries.
+The opener is recorded when the window opens, before any plan exists.
+`AiOrganize` (766) and `AiRename` (776) already build a plan in the same
+arm. `AiConflict` (779-781), `AiModelHub` (782-785), and a copy or move
+that found a clash (480) set only `open_modal`. The menu at 1316 and the
+sidebar at 2045 are the same `AiConflict` arm: both call
+`execute_toolbar_action` with that window's `win_idx`. `render_window`
+also sets `open_modal` when `pending_conflicts` is already non-empty
+(`ai_needle3.rs` 1352) and has no `win_idx` of its own. At every site
+that sets `open_modal` true (766, 776, 780, 784, 480), store `win_idx` as
+the opener; reopening from another window replaces the opener and clears
+the previous pair's results. The value kept is
+`windows[win_idx].window_id`, because the `Vec` index changes when the
+root is handed over. Line 1352 keeps the opener already stored. It does
+not substitute `windows[0]`. A scan at 2058 with no opener does not run.
+
+PR 4 then stores the pair when any of the four run, using that opener:
+`window_id`, and the folder they were built from (the active tab's
+`current_dir` at that click). `generate_organize_plan`,
+`generate_rename_plan`, `scan_folder_for_conflicts`, and
+`drive_image_names` all take the pinned folder's entries, not
+`render_window`'s live argument when that argument is the root. Apply
+`move_path`s or `copy_path_recursive`s only paths from that pair. A late
+image-name result whose pair no longer matches is dropped, and it does
+not call `generate_rename_plan` on the new entries.
+
+The folder hint (`ai_needle3.rs` 1377) and `render_image_names_bar`
+(1839, the `images_to_name` count) are display-only and use the same
+pinned folder and entries. They do not show `active_dir_0`.
+
+The undo stacks carry their own paths. `undo_last_organize` (661) and
+`undo_last_rename` (987) pop pairs that apply pushed. Breaking the pin
+does not clear those stacks.
 
 Conflicts raised while copying or moving are not in that set.
 `perform_copy_or_move` builds each one with `analyze_conflict(&src, &dst)`
 (`app.rs` 464-479) and stores those paths on the item. They already name
 the files of that operation, from whichever window ran it. They need no
-pin. Clearing a stale scan does not drop them.
+pin. `ConflictItemAnalysis` (`ai_needle3.rs` 284-299) does not say which
+path created the item, and a scan item can have `is_move_op == false`,
+the same as a copy. `scan_folder_for_conflicts` begins with
+`pending_conflicts.clear()` (1259), which would wipe copy and move items
+along with the previous scan. PR 4 marks each item `Scan` or `CopyMove`,
+or keeps the two in separate lists. The clear at 1259, and the clear when
+the pin breaks, remove `Scan` items only. Copy and move items stay.
 
 Passing the window's live active folder on every later frame is not enough.
 The same window has three panes. Switching the active pane, or another tab
@@ -567,7 +610,9 @@ followed the new pane would retarget the plan, and apply would move files
 there. If the open pair no longer matches an open window whose active
 folder is still that path, the plan is cleared, `cancel_organize_classify`
 and `cancel_image_names` run, the proposals stay empty, and a scan's
-`pending_conflicts` are cleared with them. Copy and move conflicts stay.
+`pending_conflicts` that are tagged `Scan` are cleared with them. Items
+tagged `CopyMove` stay, which the untagged `clear()` at 1259 does not do
+today.
 The organize window stays up so the user can generate or scan again. A new
 generate or scan pins the new pair. It does not rewrite the old plan onto
 the new folder. Closing
@@ -865,7 +910,7 @@ it stays serial.
 | PR 1 | Open three windows, close the root, and check that the surviving window's pane scroll id contains its `window_id` and not the old index. In one `Context::run`, put `close_requested` on the root and on the first child inside that pass's `RawInput.viewports` (the map `ctx.input` reads). That child's `window_id` is not the new root. If it was the only other window, `CancelClose` is not sent. |
 | PR 2 | Two tabs, one engine, two `search` calls. The first id is still read by the model after the second is issued. A third call with the first tab's id replaced does skip the model. |
 | PR 3 | Quick Look opened from a non-root window: `pending_cursor_delta` changes that window's `selected_idx` and leaves window 0's. Closing the opener closes the preview. |
-| PR 4 | Organize opened from a child on folder A stores `(window_id, A)`. The root folder's entries are not in `organize_proposals`. Switching that window's active pane to folder B clears the proposals and does not put B's paths into the plan. A new generate then pins `(window_id, B)` and the plan's `target_path`s are under B. Closing the opener clears the proposals, cancels the classify job, and sets `open_modal` false. Conflict scan from that child: folder A holds a colliding pair, the root folder holds a different pair, and `scan_folder_for_conflicts` records only A's paths. `OverwriteWithSource` on that item names A's files. A copy or move conflict from `perform_copy_or_move` keeps the `src` and `dst` of that operation after the scan's pin is cleared. A separate case: AI settings opened from a child still sends `Focus` for the root, as in `a_dialog_opened_in_a_second_window_brings_the_main_window_forward`. |
+| PR 4 | Organize opened from a child on folder A stores `(window_id, A)`. The root folder's entries are not in `organize_proposals`. Switching that window's active pane to folder B clears the proposals and does not put B's paths into the plan. A new generate then pins `(window_id, B)` and the plan's `target_path`s are under B. Closing the opener clears the proposals, cancels the classify job, and sets `open_modal` false. Conflict scan from that child: folder A holds a colliding pair, the root folder holds a different pair, and `scan_folder_for_conflicts` records only A's paths. `OverwriteWithSource` on that item names A's files. Open only via `AiConflict` from that child (no generate), then scan: the opener is already that child, and the scan records A's paths, not the root's. A copy or move conflict from `perform_copy_or_move` is tagged `CopyMove` and keeps its `src` and `dst` after a scan's `clear` and after the pin breaks. The organize undo stack still has the pairs apply pushed. Theme editor opened from a child whose selection is a font file: "Use selected font" takes that file, and the root window's selection is not written into `selected_file`. A separate case: AI settings opened from a child still sends `Focus` for the root, as in `a_dialog_opened_in_a_second_window_brings_the_main_window_forward`. |
 | PR 5 | A fake in-flight request whose window id was closed does not change `status_text`. `shutdown_all` is not called. The supervisor's `in_flight` count is unchanged by the close. |
 | PR 6 | A folder argument `b"/tmp/caf\xe9"` is `Forwarded` to a v=2 primary and `OpenWindow.dir` equals that path. Today's failure, kept as a named case until the bump, is `Refusal::Rejected("other protocol version")`, not `Refusal::OtherVersion`. A v=1 `instance.json` makes the v=2 launch `Refusal::OtherVersion` and opens no window. A non-UTF-8 data directory on Unix still connects: the second launch is `Forwarded` while the primary is alive. On Unix, mode `000` on `instance.json` stays `OtherPrivileges` at once (`an_unreadable_instance_file_is_another_users`). The Windows delete-pending retry is not asserted on Unix, where `PermissionDenied` is final. It is a unit test of the function that classifies that error: Windows `PermissionDenied` is `Attempt::Again`, Unix `PermissionDenied` is `Final(OtherPrivileges)`. A `#[cfg(windows)]` test can also show a file that is unreadable and then readable ending as `Forwarded`. |
 
@@ -892,7 +937,7 @@ switches to deferred viewports.
 | 1 | `fix(ui): key window chrome by window id` | Panel, scroll, and focus ids in `render_secondary_windows` and the root chrome use `window_id`. Before root handover, read `ctx.input(|i| i.raw.viewports.get(&id).map(|v| v.close_requested()))` and mark that child closed. `input_for` is the previous pass and does not see this frame's close (section 3). |
 | 2 | `fix(search): let two windows search one folder` | `Engine`'s single `latest` stops covering every tab. One engine per folder stays. A tab cancels only its own id. |
 | 3 | `fix(preview): move the cursor in the window that opened Quick Look` | Store the opener `window_id` when Quick Look opens. `pending_cursor_delta` moves that window, not index 0 (`app.rs` around 4018-4024). Closing the opener closes the preview. This PR does not change the organize plan. |
-| 4 | `fix(app): bind the organize window to the window that opened it` | When a plan or a scan is made, store `(window_id, folder)`. The four callers are `generate_organize_plan`, `generate_rename_plan`, `scan_folder_for_conflicts` (`ai_needle3.rs` 1258 and 2058), and `drive_image_names` (1346). Apply moves or copies only those paths. `OverwriteWithSource` from a scan uses `copy_path_recursive` and has no undo (`apply_conflict_resolutions`, 1158-1190), so the scan must not see the root's entries. If that window is gone, or its active folder is no longer the pinned folder, clear those results and wait for a new generate or scan. Copy and move conflicts from `app.rs` 479 keep the paths they were given and are not cleared with the pin. AI settings and the theme editor only raise the root (`DialogHandoff`). |
+| 4 | `fix(app): bind the organize window to the window that opened it` | At every site that sets `open_modal` true (766, 776, 780, 784, 480), store `win_idx` as the opener; reopening from another window replaces the opener and clears the previous pair's results. The menu (1316) and the sidebar (2045) reach 780 with that `win_idx`. `render_window` at 1352 does not pick `windows[0]`. The four callers `generate_organize_plan`, `generate_rename_plan`, `scan_folder_for_conflicts` (`ai_needle3.rs` 1258 and 2058), and `drive_image_names` (1346) then pin `(window_id, folder)` and use it, including the hint at 1377 and `render_image_names_bar` at 1839. `OverwriteWithSource` from a scan uses `copy_path_recursive` and has no undo (`apply_conflict_resolutions`, 1158-1190). Scan items and copy/move items need a `Scan` / `CopyMove` tag (or separate lists), because `ConflictItemAnalysis` (284-299) has neither and `clear()` at 1259 would wipe both. The undo stacks (661, 987) keep their own paths and are not cleared. The theme editor stores the same kind of opener and reads that window's selection for "Use selected font", not `selected_entry(0)` (`app.rs` 4049). AI settings only raise the root (`DialogHandoff`). |
 | 5 | `fix(ai): drop a result for a window that has closed` | Remember the window id on the UI side of a request. Ignore the result when that window is gone. Do not call `stop_all` or `shutdown_all`. |
 | 6 | `fix(instance): round-trip a non-UTF-8 path` | `PROTOCOL` becomes 2. Unix `dir_hex` is hex of `OsStrExt::as_bytes`, decoded with `from_bytes`. Windows `dir_hex` is hex of little-endian `encode_wide` units, decoded with `from_wide`. `hex::decode`'s `OddLength` is `BAD_PATH` on both platforms. An odd byte count after a successful decode is `BAD_PATH` on Windows only. Tests and the module note (`src/instance.rs` 18-20, 1272-1303, 1390-1400, 1772-1781) use `PROTOCOL` and `PROTOCOL + 1`, not a hard-coded 2 as the other version. The Unix socket endpoint uses the same byte hex. The Windows pipe name stays the ASCII string in `instance.rs` 1121-1125. On Windows, `PermissionDenied` while reading `instance.json` retries. A pid mismatch stays `Again` (`src/instance.rs` 301-304), then `NotAnswering`. |
 
@@ -948,7 +993,9 @@ Two review questions are decided:
   on Windows, not `OtherPrivileges`. A pipe pid mismatch stays
   `NotAnswering`. Section 1.1 and PR 6. Unix mode `000` stays
   `OtherPrivileges` at once.
-- **Organize folder pin.** A pane change in the same window invalidates
-  the organize plan, the rename plan, a conflict scan, and image-name
-  results. Copy and move conflicts keep the paths they were given.
+- **Organize folder pin.** The opener is stored when `open_modal` is set,
+  including opens that do not generate. A pane change invalidates the
+  organize plan, the rename plan, a conflict scan, and image-name results.
+  Copy and move conflicts are tagged and keep the paths they were given.
+  The theme editor uses the selection of the window that opened it.
   Section 2 and PR 4.
