@@ -182,8 +182,9 @@ pub struct ModelFile {
     pub modified: Option<std::time::SystemTime>,
     /// Which file it is, so a file put in its place or rewritten with the same size
     /// and time is told apart: on unix its device, inode and change time (seconds
-    /// and nanoseconds); on Windows its volume serial number, 128-bit file id and
-    /// change time.
+    /// and nanoseconds); on Windows its volume serial number, the high and low
+    /// halves of its 128-bit file id, and its change time. The change time is
+    /// `node[3]`; zero means it was not read.
     pub node: [i64; 4],
     /// False when the id could not be read. That is not a different file: a failed
     /// open must not on its own restart the server.
@@ -211,7 +212,9 @@ impl ModelFile {
     }
 
     /// Whether this is the same file `other` was taken from. An unknown id (the
-    /// file could not be opened) is not treated as a different file.
+    /// file could not be opened) is not treated as a different file. A change
+    /// time that was read is still compared, so a rewrite on a volume that has
+    /// no file id (FAT, some SMB) is not missed.
     pub fn same_as(&self, other: &ModelFile) -> bool {
         self.path == other.path
             && self.size == other.size
@@ -220,10 +223,15 @@ impl ModelFile {
     }
 
     fn same_node(&self, other: &ModelFile) -> bool {
-        if !self.node_known || !other.node_known {
+        if self.node_known && other.node_known {
+            return self.node == other.node;
+        }
+        // Zero is "not read", not a real change time (year 1601).
+        let (a, b) = (self.node[3], other.node[3]);
+        if a == 0 || b == 0 {
             return true;
         }
-        self.node == other.node
+        a == b
     }
 }
 
@@ -234,24 +242,35 @@ fn node_of(_: &std::path::Path, m: &fs::Metadata) -> [i64; 4] {
     [m.dev() as i64, m.ino() as i64, m.ctime(), m.ctime_nsec()]
 }
 
-/// One open. The 128-bit file id (`FileIdInfo`) and the change time both come
-/// from that handle, so the file is not opened again for the second query.
-/// The change time, not the last-write time: a rewrite that puts the modified
-/// time back still moves the change time, and the last-write time is already
-/// [`ModelFile::modified`]. A cache of the id keyed only on size and modified
-/// time would hide that rewrite. `None` when the id cannot be read — not a
-/// zero id, which would look like a different file the next time it opens.
+/// One open, for attributes only: no read or write access, so a scanner or
+/// OneDrive can still share the file, and `FILE_FLAG_BACKUP_SEMANTICS` lets the
+/// call succeed where a data open would not. The 128-bit file id (`FileIdInfo`)
+/// and the change time both come from that handle. The change time, not the
+/// last-write time: a rewrite that puts the modified time back still moves the
+/// change time, and the last-write time is already [`ModelFile::modified`].
+/// When the id cannot be read (FAT, some SMB) the change time is kept anyway.
+/// A failed open is an unknown id and no change time — not a zero id, which
+/// would look like a different file the next time it opens.
 #[cfg(windows)]
 fn of_windows(path: &std::path::Path) -> Option<ModelFile> {
-    if let Ok(file) = fs::File::open(path) {
+    if let Ok(file) = open_for_attributes(path) {
         let m = file.metadata().ok()?;
-        let node = windows_node(&file);
+        let (id, change) = windows_node(&file);
+        let mut node = [0; 4];
+        if let Some([volume, hi, lo]) = id {
+            node[0] = volume;
+            node[1] = hi;
+            node[2] = lo;
+        }
+        if let Some(change) = change {
+            node[3] = change;
+        }
         return Some(ModelFile {
             path: path.to_path_buf(),
             size: m.len(),
             modified: m.modified().ok(),
-            node: node.unwrap_or([0; 4]),
-            node_known: node.is_some(),
+            node,
+            node_known: id.is_some(),
         });
     }
     // Open failed (sharing, a scan). Size and time if they can be seen; the id
@@ -266,8 +285,24 @@ fn of_windows(path: &std::path::Path) -> Option<ModelFile> {
     })
 }
 
+/// Opens `path` with access 0, every share flag, and `FILE_FLAG_BACKUP_SEMANTICS`.
 #[cfg(windows)]
-fn windows_node(file: &fs::File) -> Option<[i64; 4]> {
+fn open_for_attributes(path: &std::path::Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+}
+
+/// The 128-bit id as `(volume, high, low)` when `FileIdInfo` works, and the
+/// change time when `FileBasicInfo` works. Either may be missing.
+#[cfg(windows)]
+fn windows_node(file: &fs::File) -> (Option<[i64; 3]>, Option<i64>) {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO, FILE_ID_INFO,
@@ -294,13 +329,25 @@ fn windows_node(file: &fs::File) -> Option<[i64; 4]> {
             ) != 0,
         )
     };
-    if !got_id || !got_basic {
-        return None;
-    }
-    let bytes = id.FileId.Identifier;
-    let hi = i64::from_le_bytes(bytes[0..8].try_into().ok()?);
-    let lo = i64::from_le_bytes(bytes[8..16].try_into().ok()?);
-    Some([id.VolumeSerialNumber as i64, hi, lo, basic.ChangeTime])
+    let file_id = if got_id {
+        let bytes = id.FileId.Identifier;
+        // The first eight bytes are the low half. The names used to be swapped.
+        let lo = le_i64(&bytes[0..8]);
+        let hi = le_i64(&bytes[8..16]);
+        match (hi, lo) {
+            (Some(hi), Some(lo)) => Some([id.VolumeSerialNumber as i64, hi, lo]),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let change = got_basic.then_some(basic.ChangeTime);
+    (file_id, change)
+}
+
+#[cfg(windows)]
+fn le_i64(bytes: &[u8]) -> Option<i64> {
+    Some(i64::from_le_bytes(bytes.try_into().ok()?))
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -486,4 +533,39 @@ fn launch_for(
         mmproj: mmproj.map(path_of).transpose()?,
         extra: role.extra_args().iter().map(|s| s.to_string()).collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(node: [i64; 4], known: bool) -> ModelFile {
+        ModelFile {
+            path: "m.gguf".into(),
+            size: 4,
+            modified: None,
+            node,
+            node_known: known,
+        }
+    }
+
+    /// An unknown id is not another file, but a change time that was read still
+    /// tells a rewrite apart when the volume has no file id (히나타, PR #36).
+    #[test]
+    fn a_change_time_counts_when_the_file_id_does_not() {
+        let known = file([9, 1, 2, 100], true);
+        let mut unknown = known.clone();
+        unknown.node = [0; 4];
+        unknown.node_known = false;
+        assert!(known.same_as(&unknown));
+
+        let with_time = file([0, 0, 0, 100], false);
+        let other_time = file([0, 0, 0, 200], false);
+        assert!(!with_time.same_as(&other_time));
+        assert!(with_time.same_as(&file([7, 8, 9, 100], true)));
+        assert!(!with_time.same_as(&file([7, 8, 9, 101], true)));
+        // Both ids known: the whole node, including a changed id.
+        assert!(!known.same_as(&file([9, 1, 3, 100], true)));
+        assert!(known.same_as(&file([9, 1, 2, 100], true)));
+    }
 }

@@ -509,11 +509,18 @@ mod tests {
             assert!(!own(&a).runs_on(None, Some(&running_a)));
         }
         // An id that could not be read is not a different file, so a failed open
-        // does not by itself restart the server. A different size still does.
+        // does not by itself restart the server. The change time still is, and a
+        // different size still is (히나타, PR #36).
         let mut unknown = ModelFile::of(&a).unwrap();
-        unknown.node = [9; 4];
+        let change = unknown.node[3];
+        unknown.node = [9, 9, 9, change];
         unknown.node_known = false;
         assert!(own(&a).runs_on(None, Some(&unknown)));
+        if change != 0 {
+            unknown.node[3] = change.wrapping_add(1);
+            assert!(!own(&a).runs_on(None, Some(&unknown)));
+            unknown.node[3] = change;
+        }
         unknown.size = unknown.size.saturating_add(1);
         assert!(!own(&a).runs_on(None, Some(&unknown)));
         // Gone: not this model.
