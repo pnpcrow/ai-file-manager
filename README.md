@@ -85,13 +85,13 @@ cargo build --release
 
 With screen-reader support on, other programs in the same desktop session can see file paths and preview contents. AccessKit exposes them through AT-SPI on Linux and UI Automation (UIA) on Windows. The same notice is shown in the app language under **Settings → Open-source notices**.
 
-スクリーンリーダーを有効にすると、同じデスクトップセッションの他のプログラムからファイルのパスとプレビューの内容が見えることがあります。Linuxでは AccessKit が AT-SPI を、Windowsでは UIA を使います。
+スクリーンリーダーを有効にすると、同じデスクトップセッションの他のプログラムからファイルのパスとプレビューの内容が見えることがあります。Linuxでは AccessKit が AT-SPI を、Windowsでは UIA を使います。同じ案内が、使用中の言語でアプリの **設定 → オープンソースに関する表示** にも表示されます。
 
-开启屏幕阅读器支持后，同一桌面会话中的其他程序可以看到文件路径和预览内容。在 Linux 上通过 AccessKit 的 AT-SPI 提供，在 Windows 上通过 UIA 提供。
+开启屏幕阅读器支持后，同一桌面会话中的其他程序可以看到文件路径和预览内容。在 Linux 上通过 AccessKit 的 AT-SPI 提供，在 Windows 上通过 UIA 提供。同样的说明会以当前使用的语言显示在应用的 **设置 → 开源声明** 中。
 
-Con el lector de pantalla activo, otros programas de la misma sesión de escritorio pueden ver las rutas de los archivos y el contenido de la vista previa. AccessKit los expone por AT-SPI en Linux y por UIA en Windows.
+Con el lector de pantalla activo, otros programas de la misma sesión de escritorio pueden ver las rutas de los archivos y el contenido de la vista previa. AccessKit los expone por AT-SPI en Linux y por UIA en Windows. El mismo aviso se muestra en el idioma de la aplicación en **Ajustes → Avisos de código abierto**.
 
-Ist die Bildschirmlesehilfe an, können andere Programme derselben Desktop-Sitzung Dateipfade und Vorschauinhalte sehen. AccessKit gibt sie unter Linux über AT-SPI und unter Windows über UIA weiter.
+Ist die Bildschirmlesehilfe an, können andere Programme derselben Desktop-Sitzung Dateipfade und Vorschauinhalte sehen. AccessKit gibt sie unter Linux über AT-SPI und unter Windows über UIA weiter. Derselbe Hinweis steht in der Sprache der App unter **Einstellungen → Open-Source-Hinweise**.
 
 ## 오픈소스 고지
 
