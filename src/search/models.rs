@@ -113,11 +113,25 @@ impl EmbedModel {
     /// its vectors would not fit. A file of the user's is the same path, size and
     /// time, so neither another file nor one replaced under the same name counts.
     pub fn runs_on(&self, running: Option<Feature>, file: Option<&ModelFile>) -> bool {
+        let now = match (&self.feature, &self.file) {
+            (None, Some(p)) => ModelFile::of(p),
+            _ => None,
+        };
+        self.runs_on_now(running, file, now.as_ref())
+    }
+
+    /// Like [`runs_on`](Self::runs_on), with `now` already read for this model's
+    /// file. The caller can reuse that reading instead of reading the file again.
+    pub(crate) fn runs_on_now(
+        &self,
+        running: Option<Feature>,
+        started: Option<&ModelFile>,
+        now: Option<&ModelFile>,
+    ) -> bool {
         match (&self.feature, &self.file) {
             (Some(_), None) => running.is_some() && running == self.pinned_feature(),
-            (None, Some(p)) => {
-                running.is_none()
-                    && file.is_some_and(|f| ModelFile::of(p).is_some_and(|cur| cur.same_as(f)))
+            (None, Some(_)) => {
+                running.is_none() && started.is_some_and(|f| now.is_some_and(|cur| cur.same_as(f)))
             }
             _ => false,
         }
