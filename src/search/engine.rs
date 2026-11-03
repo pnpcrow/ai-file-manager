@@ -325,8 +325,9 @@ impl Engine {
     /// model read.
     ///
     /// `tab` is the tab asking. While a read is in flight the question vector waits,
-    /// and a later search from the same tab replaces that waiting vector: the tab
-    /// shows only its latest search. Another tab keeps its own.
+    /// and a later search from the same tab replaces that waiting vector, or drops
+    /// it when the new search needs no vector: the tab shows only its latest
+    /// search. Another tab keeps its own.
     pub fn search(&self, id: u64, question: &str, tab: u64) {
         self.latest.store(id, Ordering::SeqCst);
         let _ = self.tx.send(Cmd::Search {
@@ -1148,7 +1149,8 @@ impl Worker {
     /// already running keeps the extract server; embedding would ask for the embed
     /// server and cut that read. The vector is filled in after the read, before
     /// the next one starts ([`Self::embed_deferred_questions`]). A later search
-    /// from the same tab replaces that vector; a different tab keeps its own.
+    /// from the same tab replaces that vector, or drops it when the search
+    /// needs no vector. A different tab keeps its own.
     fn search(&mut self, ix: &mut FolderIndex, todo: &mut Todo, tab: u64, id: u64, question: &str) {
         let today = today();
         let rules = parse(question, today);
@@ -1360,9 +1362,9 @@ impl Worker {
     }
 
     /// This tab's search was answered without a vector left waiting (a cache
-    /// hit, or the model failed). The older vector it had deferred would be
-    /// embedded after the read for a result the tab will not show. Another
-    /// tab's vector stays.
+    /// hit, nothing left to embed, or the model failed). The older vector it
+    /// had deferred would be embedded after the read for a result the tab
+    /// will not show. Another tab's vector stays.
     fn drop_deferred_tab(&mut self, tab: u64) {
         self.deferred_embeds.retain(|d| d.tab != tab);
     }
@@ -1385,7 +1387,13 @@ impl Worker {
             self.settings.model.clone()
         };
         let (vector, meaning) = match semantic {
-            None => (None, Meaning::Off),
+            None => {
+                // Not deferred, so [`remember_deferred`] does not replace
+                // the vector this tab already left waiting. That one would
+                // be embedded after the read. Another tab stays.
+                self.drop_deferred_tab(tab);
+                (None, Meaning::Off)
+            }
             Some(m) => {
                 let text = m.query_text(&intent.semantic_text);
                 // Clone the cached vector before any later borrow of `self`.
@@ -1425,10 +1433,13 @@ impl Worker {
                     });
                     (None, Meaning::Pending)
                 } else {
+                    // No read is in flight. A deferred vector is stored only
+                    // while one is, and the list is flushed before the next
+                    // read starts, so it is empty here.
+                    debug_assert!(self.deferred_embeds.is_empty());
                     match self.models.embed(&m, std::slice::from_ref(&text), true) {
                         Err(e) if e == MODEL_CHANGING => {
                             self.model_moved = true;
-                            self.drop_deferred_tab(tab);
                             (None, Meaning::Failed(e))
                         }
                         Ok(mut v) if v.len() == 1 && v[0].len() == m.dim as usize => {
@@ -1442,17 +1453,10 @@ impl Worker {
                                 v[0].len(),
                                 m.dim
                             ));
-                            self.drop_deferred_tab(tab);
                             (None, meaning)
                         }
-                        Ok(_) => {
-                            self.drop_deferred_tab(tab);
-                            (None, Meaning::Failed("no vector".into()))
-                        }
-                        Err(e) => {
-                            self.drop_deferred_tab(tab);
-                            (None, Meaning::Failed(e))
-                        }
+                        Ok(_) => (None, Meaning::Failed("no vector".into())),
+                        Err(e) => (None, Meaning::Failed(e)),
                     }
                 }
             }
@@ -4159,6 +4163,112 @@ mod tests {
             );
         }
         let _ = next;
+    }
+
+    /// A search with nothing left to embed ([`Meaning::Off`]) does not go
+    /// through [`Worker::remember_deferred`]. The older vector that tab left
+    /// waiting is dropped. The other tab's vector stays, and it is the only
+    /// one embedded after the read. Leaving the older one embeds it for a
+    /// result the tab has replaced. Clearing every deferred tab drops the
+    /// other tab, and this fails that too.
+    #[test]
+    fn a_search_with_nothing_to_embed_drops_that_tabs_older_deferred_search() {
+        let s = setup();
+        let (mut w, rx, fake, mut ix, mut todo) = waiting_to_embed(&s);
+        let hold = ask_held(&mut w, &mut ix, &mut todo, &fake, 1);
+        let embeds = fake.embeds.load(Ordering::SeqCst);
+        let question_embeds = || {
+            fake.texts
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, question)| *question)
+                .map(|(text, _)| text.clone())
+                .collect::<Vec<_>>()
+        };
+        let questions_before = question_embeds();
+        let kept = |w: &Worker| -> Vec<(u64, u64)> {
+            w.deferred_embeds.iter().map(|d| (d.tab, d.id)).collect()
+        };
+
+        // Latest is the filter-only search, so neither semantic search is read.
+        w.latest.store(4, Ordering::SeqCst);
+        w.handle(
+            Cmd::Search {
+                id: 2,
+                tab: 40,
+                question: "예산 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        w.handle(
+            Cmd::Search {
+                id: 3,
+                tab: 41,
+                question: "회의 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        assert_eq!(kept(&w), vec![(40, 2), (41, 3)]);
+        // "오늘 수정한 파일" is a date filter. Nothing is left to embed.
+        w.handle(
+            Cmd::Search {
+                id: 4,
+                tab: 40,
+                question: "오늘 수정한 파일".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        assert_eq!(fake.embeds.load(Ordering::SeqCst), embeds);
+        assert_eq!(fake.embeds_during_read.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
+        assert!(w.queued_question.is_none());
+        assert_eq!(
+            kept(&w),
+            vec![(41, 3)],
+            "a search with nothing to embed left tab 40's older search to be embedded"
+        );
+        let early: Vec<Answer> = w.shared.lock().unwrap().answers.iter().cloned().collect();
+        assert!(
+            early.iter().any(|a| {
+                a.id == 4 && a.meaning == Meaning::Off && a.intent.semantic_text.trim().is_empty()
+            }),
+            "the filter was not answered with meaning off"
+        );
+
+        finish_held(&mut w, &mut ix, &mut todo, &rx, hold);
+        assert!(w.reading_question.is_none() && w.queued_question.is_none());
+        assert_eq!(
+            fake.embeds.load(Ordering::SeqCst),
+            embeds + 1,
+            "a search the tab already replaced was embedded"
+        );
+        assert_eq!(fake.embeds_during_read.load(Ordering::SeqCst), 0);
+        let added = &question_embeds()[questions_before.len()..];
+        assert_eq!(added.len(), 1, "{added:?}");
+        assert!(
+            added[0].contains("회의"),
+            "the other tab's search is the one embedded: {added:?}"
+        );
+        assert!(
+            added.iter().all(|t| !t.contains("예산")),
+            "the search tab 40 replaced was embedded: {added:?}"
+        );
+        let answers: Vec<Answer> = w.shared.lock().unwrap().answers.iter().cloned().collect();
+        let last = |id: u64| answers.iter().rfind(|a| a.id == id).unwrap();
+        assert_eq!(last(3).meaning, Meaning::Used);
+        assert!(!last(3).reading, "tab 41 is not the question being read");
+        assert_eq!(last(4).meaning, Meaning::Off);
+        assert!(
+            answers
+                .iter()
+                .filter(|a| a.id == 2)
+                .all(|a| a.meaning != Meaning::Used),
+            "the search tab 40 replaced was given a vector"
+        );
     }
 
     /// [`Cmd::SearchFor`] is keyed by the tab that asked. Passing the search
