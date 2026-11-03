@@ -3124,6 +3124,79 @@ mod tests {
         assert!(late.iter().filter(|a| a.id == 4).all(|a| !a.by_model.any()));
     }
 
+    /// A chip edit ([`Cmd::SearchFor`]) ends a waiting question at once, while the
+    /// read in flight is still going. That question is not asked afterwards.
+    #[test]
+    fn a_chip_search_ends_a_stale_queued_question_right_away() {
+        let s = setup();
+        let (mut w, rx) = worker(&s.root, s.data.clone());
+        let fake = Fake::new(READS_NEWEST);
+        w.models = fake.clone();
+        w.settings.read_questions = true;
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        let hold = fake.hold_next_read();
+        w.latest.store(1, Ordering::SeqCst);
+        w.handle(
+            Cmd::Search {
+                id: 1,
+                question: "고양이 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        hold.entered();
+        w.latest.store(2, Ordering::SeqCst);
+        w.handle(
+            Cmd::Search {
+                id: 2,
+                question: "예산 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        assert!(w.queued_question.as_ref().is_some_and(|q| q.id == 2));
+        w.latest.store(3, Ordering::SeqCst);
+        w.handle(
+            Cmd::SearchFor {
+                id: 3,
+                question: "예산".into(),
+                intent: parse("예산", today()),
+                by_model: Filled::default(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        let early: Vec<Answer> = w.shared.lock().unwrap().answers.drain(..).collect();
+        let closed = |id: u64, answers: &[Answer]| {
+            answers.iter().filter(|a| a.id == id && !a.reading).count()
+        };
+        assert_eq!(
+            closed(2, &early),
+            1,
+            "question 2 ended with the chip search"
+        );
+        assert!(early
+            .iter()
+            .filter(|a| a.id == 2)
+            .all(|a| !a.by_model.any()));
+        assert!(early.iter().any(|a| a.id == 3 && !a.reading));
+        assert!(w.queued_question.is_none());
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
+        hold.release();
+        let cmd = rx.recv_timeout(Duration::from_secs(5)).expect("question 1");
+        w.handle(cmd, &mut ix, &mut todo);
+        assert!(w.reading_question.is_none() && w.queued_question.is_none());
+        assert_eq!(
+            fake.reads.load(Ordering::SeqCst),
+            1,
+            "the stale question was not read"
+        );
+        let late: Vec<Answer> = w.shared.lock().unwrap().answers.drain(..).collect();
+        assert_eq!(closed(2, &late), 0, "question 2 was already ended");
+    }
+
     /// A panic in the reader still ends the search, so the spinner does not stay.
     #[test]
     fn a_panicking_question_read_still_ends() {
