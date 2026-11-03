@@ -867,7 +867,7 @@ mod tests {
                 let label = ui.label("주소");
                 let mut text = String::new();
                 let _ = labelled_by(ui.text_edit_singleline(&mut text), label.id, "주소");
-                ui.button("확인");
+                let _ = ui.button("확인");
             });
         });
         assert!(unnamed.is_empty(), "{unnamed:?}");
