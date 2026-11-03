@@ -87,10 +87,21 @@ that is too long, or a folder that is not absolute is refused
 (`parse_request`). The token compare does not stop at the first different
 byte (`same_token`).
 
-The server thread is `instance-channel`. A accepted `OpenWindow` is sent on
-an `mpsc` channel. `Primary::set_waker` runs `egui::Context::request_repaint`
-so the UI thread wakes. `AiCommanderApp::poll_instance` drains the channel
-each frame. A `Ping` is answered and not queued.
+The server thread is `instance-channel`. An accepted `OpenWindow` is sent on
+an `mpsc` channel and then answered with `Reply::ok` (`Serve::answer`,
+`src/instance.rs`). `Primary::set_waker` runs
+`egui::Context::request_repaint` so the UI thread wakes.
+`AiCommanderApp::poll_instance` drains the channel each frame. A `Ping` is
+answered and not queued.
+
+Delivery is at-most-once. The client exits when it sees `ok`. The command
+lives only in that `mpsc` queue until `poll_instance` or `begin_closing`
+takes it. If the primary dies after the reply and before that take, the
+queue dies with it. The next primary does not read it, and the client does
+not send it again. A clean exit is the exception already in `finish_exit`:
+`begin_closing` drains the queue and `relaunch_for` starts the app for those
+folders. A crash skips `on_exit`, so those folders are not relaunched. This
+design does not add a journal or a retry. The user starts the app again.
 
 One connection has `ANSWER_LIMIT` (2 seconds) for the whole exchange. On
 Linux the socket read and write timeouts enforce it. On Windows a helper
@@ -108,13 +119,37 @@ cannot take a mode.
    `XDG_RUNTIME_DIR` is set. `<tag>` is 6 bytes of SHA-256 of the data-folder
    path (`folder_tag`), so two data folders do not share a socket.
 2. `<data folder>/state/ipc/instance.sock`.
-3. `$TMPDIR/ai-file-manager-<euid>/instance-<tag>.sock` when the path would
-   be longer than 100 bytes (`MAX_SOCKET_PATH`).
+3. `$TMPDIR/ai-file-manager-<euid>/instance-<tag>.sock`.
 
-The directory is created `0700` and tightened to `0700` if it was looser. A
-symlink is refused (`private_dir`). The socket itself is `0600`. On accept,
-`SO_PEERCRED` (`getsockopt`) must report this process's euid
-(`imp::peer_uid`). Any other uid is dropped with no answer.
+`socket_path_in` walks that list and uses the first path that fits in
+`MAX_SOCKET_PATH` (100 bytes) and whose directory passes `private_dir`. The
+temp directory is not only for a long path. It is also the next try when
+`private_dir` fails on an earlier directory (not a private folder, a
+symlink, or owned by someone else). Another user can create
+`$TMPDIR/ai-file-manager-<our euid>` first, owned by them. `private_dir`
+then refuses it (`meta.uid() != euid()`, and a symlink is refused too). If
+every candidate fails, `listen` fails, `Primary.channel_error` is set, and
+a second launch reports `NotAnswering`. That is a denial of the channel.
+The code does not follow the other user's directory, so they do not get the
+socket.
+
+The directory that is used is created `0700` and tightened to `0700` if it
+was looser. The socket itself is `0600`. On accept, `peer_uid` must report
+this process's euid. On Linux that read is `SO_PEERCRED` via `getsockopt`.
+The other Unix branch of the same function uses `getpeereid`. Any other uid
+is dropped with no answer.
+
+The endpoint stored in `instance.json` is `path.display().to_string()`
+(`imp::listen` in `src/instance.rs`). `display` replaces bytes that are not
+UTF-8 with U+FFFD. The client connects to that string, not to the path that
+was bound. A data folder that is not UTF-8, with no usable
+`XDG_RUNTIME_DIR`, makes the primary listen on the real socket and the
+second launch wait out `FORWARD_WAIT` and return `NotAnswering` while the
+primary is alive. Follow-up PR 6 stores the socket path as hex of
+`OsStr::as_encoded_bytes` (Rust 1.88, already the MSRV; the `hex` crate is
+already a dependency) and connects with those bytes. A UTF-8 path can stay
+in the `endpoint` string. Windows pipe names are ASCII, so `display` does
+not change them.
 
 A leftover socket at that path is removed only when it is a socket. Anything
 else is left in place and `Primary.channel_error` is set. This process is
@@ -142,6 +177,23 @@ pid in `instance.json`. A pipe that some other process bound, or a stale
 name, is rejected. Before writing the request the client calls
 `AllowSetForegroundWindow` with that pid, so the main process is allowed to
 raise the new window.
+
+`forward_once` maps `PermissionDenied` while reading `instance.json` to
+`Refusal::OtherPrivileges` and stops. On Unix that read fails when another
+user, or a mode of `000`, owns the file. The unit test
+`an_unreadable_instance_file_is_another_users` locks that in, and it stays.
+
+On Windows the same `ErrorKind` is also what a delete-pending file returns.
+`write_private` replaces `instance.json` through a temp file and a rename,
+and a reader can hit `ERROR_ACCESS_DENIED` for that moment. Treating it as
+`OtherPrivileges` ends the launch at once, inside the window where this
+design already retries a missing file and a `BAD_TOKEN`. That is the wrong
+result for this user. Follow-up PR 6: on Windows, `PermissionDenied` for
+`instance.json` is `Attempt::Again` for the whole `FORWARD_WAIT`, then
+`NotAnswering` if it never becomes readable. `OtherPrivileges` on Windows
+stays the `privilege` field (`elevated` against `standard`) once the file
+is read, and a pipe whose server pid does not match. It is not inferred
+from `PermissionDenied` alone.
 
 `privilege()` is `uid <euid>` on Unix and `elevated` or `standard` on Windows
 (`TokenElevation`). `forward_once` refuses at once with
@@ -199,6 +251,31 @@ relative one becomes absolute before it is sent.
 field is part of the protocol and is empty today. `parse_request` rejects a
 `dir` that is present and not absolute.
 
+`request_line` builds the JSON with `serde_json::to_value(cmd).unwrap_or_default()`
+(`src/instance.rs`). `serde_json` refuses a `PathBuf` that is not UTF-8, the
+`Err` becomes JSON `null`, and `parse_request` sees no `"v"` field, so it
+answers `BAD_VERSION` ("other protocol version"). A folder whose name is
+the byte string `b"/tmp/caf\xe9"` is refused that way in under a second. It
+is not another version of the app.
+
+Follow-up PR 6 sends a lossless path and a clear error:
+
+- A path whose bytes are Unicode stays in `dir`, as today.
+- Any other path omits `dir` and sets `dir_hex` to the hex of
+  `OsStr::as_encoded_bytes`. `parse_request` rebuilds it with
+  `OsStr::from_encoded_bytes`. Both calls are in std on Rust 1.88. Hex uses
+  the `hex` crate already in `Cargo.toml`. No new crate.
+- The absolute-path check runs on the decoded path.
+- `to_value` is not replaced with `null`. If the line still cannot be built,
+  the launch stops locally with a path error. It does not tell the user the
+  other process speaks another protocol.
+- A line the server cannot decode as a path is `BAD_PATH` ("the folder path
+  could not be read"), with `v` still `PROTOCOL`. It is not `BAD_VERSION`.
+
+Rejecting a non-UTF-8 folder outright would also be honest, and Linux file
+names do not have to be UTF-8, so the wire format keeps the bytes. The clear
+error is only for bytes that do not round-trip.
+
 `AiCommanderApp::open_asked` opens a window for each `OpenWindow`. A `dir`
 that is not an existing directory is dropped, and the new window uses the
 folders of the last active window (`open_window`). A real directory becomes
@@ -215,16 +292,36 @@ directly. They do not go through the socket. The new window is focused with
 
 ### 1.5 Emergency mode
 
-`Start::Unlocked` means this user could not open the lock file (no data
-folder, a lock path that is a directory, a mode of `000`, and so on). The
-app still opens. `turn_off_local_ai` makes `default_layout` return `None`
-for the rest of the process, so this process does not start `llama-server`
-and does not install. The banner is the top panel `emergency_banner` in
-`AiCommanderApp::frame`.
+`Start::Unlocked` is every `Err` from `try_lock_path`, not only a failure to
+open the file. Opening fails when there is no data folder, the lock path is
+a directory, or the mode is `000` (`cannot_open`). Locking itself fails the
+same way: `flock` or `LockFileEx` returns an error other than "busy"
+(`src/llm/lock.rs`, the `Err` arm that formats `Cannot lock`). NFS
+`ENOLCK` is that case. The launch does not wait and does not become a
+second main process. It enters emergency mode.
 
-Two processes can be in emergency mode at once, because neither holds the
-lock. That is the case the lock exists to prevent, and it remains only when
-the lock cannot be taken. See open question 3.
+The app still opens. `turn_off_local_ai` makes `default_layout` return
+`None` for the rest of the process, so this process does not start
+`llama-server` and does not install. The banner is the top panel
+`emergency_banner` in `AiCommanderApp::frame`.
+
+Nothing stops the next launch. Each one also fails the lock and also stays
+up, so emergency processes pile up for as long as the volume returns
+`ENOLCK` or the file stays unopenable.
+
+Those processes share the data folder without the instance lock:
+
+- `config.json` has one writer only while the lock is held. Here each
+  process can `save`. The last rename wins. Open question 3.
+- Search still opens an index. `ContentSearch` uses `NoModels` when there
+  is no layout, and `Engine` still calls `FolderIndex::open`. The full-text
+  index takes Tantivy's writer lock. A second process retries in
+  `Worker::open` (`src/search/engine.rs`) for 30 seconds and then returns
+  the error. The file list next to it, `files.json` (`STATE_FILE` in
+  `src/search/index.rs`), is read in `FolderIndex::open` and written in
+  `commit` with no OS lock of its own. This design does not add one.
+  Emergency mode stays "the window opens and the local AI stays off". It
+  does not make a second process a safe writer of the index.
 
 ## 2. What each window owns
 
@@ -263,17 +360,18 @@ thread. There is no second copy and no message bus inside the process.
 | Search indexes | `ContentSearch.engines` | One engine per folder, at most `MAX_ENGINES` (3). |
 | Search UI | `ContentSearch.tabs`, keyed by tab id | The question, chips, and answer belong to the tab. Tab ids are process-wide (`alloc_tab_id`). |
 | Quick Look | one `QuickLookPreview` | One extra viewport, id hashed from `"macos_finder_quick_look_native_window"` (`src/preview.rs`). |
-| Terminal | one `TtyManager` | The dock is drawn in the root frame only. Sessions are a list on that manager. |
+| Terminal dock | one `TtyManager`, drawn only in the root frame (`app.rs` `frame`, the dock at 3935-3968) | `render_ui` is given `active_dir_0` (`app.rs` 3927), the root window's folder, every frame. A child can retarget a session's cwd. The dock is not drawn in the child, and that path argument stays the root's. |
 | Dialogs | `modal` and the installer dialog | Drawn in the root viewport. A dialog opened from another window uses `DialogHandoff`. |
-| AI settings, theme editor, organize window | one of each | Drawn in the root frame (`frame`), even when a child window set `open`. |
+| AI settings, theme editor | one of each | Drawn in the root frame. Opening from a child raises the root (PR 4). They do not choose a folder and they do not move files. |
+| Organize and rename | one window, bound to the opener's `window_id` | Drawn in the root frame. Every rebuild uses that window's folder and entries. Closing that window drops the plan and closes the window. |
 | Status line | `status_text` | One string, shown from each window's bottom bar. |
 | Legacy key prompt | `legacy_key_prompt_open` | One prompt, drawn in the root frame. |
 | Instance lock and channel | `instance: Option<Primary>` | None in emergency mode and in tests. |
 
-The terminal stays one dock on the root window. A child window can still
-point the active session at a folder (`tty_mgr` from the child callback).
-A terminal per window would be more PTY processes. This design keeps the
-one manager.
+The terminal stays one dock on the root window, fed `active_dir_0` as the
+table says. A child window can still point the active session at a folder
+(`tty_mgr` from the child callback). A terminal per window would be more
+PTY processes. This design keeps the one manager. Open question 5.
 
 Quick Look stays one viewport. Arrow keys inside it currently move the
 selection of `windows[0]` only (`frame`, `pending_cursor_delta`). Follow-up
@@ -348,15 +446,43 @@ instance lock is held.
 File operations already call `refresh_all_windows`, so a folder both windows
 show is re-read after a copy, move, or delete.
 
-AI settings, the theme editor, and the organize window are one each, and
-they are drawn only in the root frame. A child window can set them open.
-The child callback runs after the root has painted that frame
-(`render_secondary_windows` is at the end of `frame`), so the window appears
-on the next root frame, on the root viewport, with no focus move. Follow-up
-PR 4 uses the same handoff as a modal: focus the root, and cancel if the
-root never comes forward (`HANDOFF_FOCUS_TIMEOUT`, 3 seconds).
+AI settings and the theme editor are one each, drawn in the root frame.
+`render_secondary_windows` runs at the end of `frame`, and an immediate
+child runs there, inside the root's `update`, before eframe paints the root.
+`ai_settings.render` and `theme_editor.render_window` have already run for
+this frame, so a flag set by the child shows on the next root frame.
+Follow-up PR 4 raises the root for those two (`DialogHandoff`, cancel if
+the root never comes forward within `HANDOFF_FOCUS_TIMEOUT`, 3 seconds).
+They do not move files. Focus is enough for them.
 
-Modals already do this (`hand_dialog_to_main`, `follow_dialog_handoff`).
+The organize and rename window is drawn in that same root frame, and focus
+does not fix its data. The toolbar (`ToolbarActionKind::AiOrganize` and
+`AiRename` in `src/app.rs`) builds the first plan from `win_idx`, so a child
+can open it on the child's folder. Every later frame, `frame` calls
+`Needle3Engine::render_window` with `active_dir_0` and `windows[0]`'s
+entries (`app.rs` 3927 and 4028-4043). `render_organize_tab`
+(`src/ai_needle3.rs`, from `render_window`) rebuilds the plan from those
+arguments: a template click and "현재 폴더 분석 및 분류 계획 생성" call
+`generate_organize_plan(current_dir, entries)`. `execute_organize_plan`
+then `move_path`s `source_path` to `target_path` (around `ai_needle3.rs`
+643). Rename apply does the same with its own pairs (around 969). After a
+regenerate, those paths are the root window's files, including when the
+user opened the window from a child.
+
+PR 4 stores the opener's `window_id` when organize or rename is opened.
+`render_window` is given that window's active folder and that tab's
+entries on every rebuild, not `active_dir_0`. Apply moves those paths. If
+that `window_id` is no longer an open window, the plan is cleared,
+`cancel_organize_classify` and `cancel_image_names` run, and `open_modal`
+is set false. The window is not pointed at the root. Raising the root
+still happens, so the user can see the window. It is not the source of the
+folder.
+
+PR 3 is the same class of mistake for Quick Look only: `pending_cursor_delta`
+moves `windows[0]`. It stores the preview's opener id and does not change
+the organize plan.
+
+Modals already use `hand_dialog_to_main` and `follow_dialog_handoff`.
 The delete confirmation stays in the root viewport on purpose. See section 4.
 
 ## 3. Window lifetime
@@ -404,6 +530,22 @@ the close is not cancelled.
      root title, and set `last_active` to 0. The child viewport id stops
      being shown, so that OS window closes.
    - `Closed::LastWindow`: send nothing. The close proceeds.
+
+`close_root` runs at the start of `frame`, before
+`render_secondary_windows`. A child's `close_requested` is read only inside
+its `show_viewport_immediate` callback (`app.rs` around 3741). The cleanup
+that drops `open == false` windows (`app.rs` 3777-3784) never touches index
+0. So when the root and the window that would be promoted close in the same
+frame, the handover runs first, that window becomes index 0, and its
+callback is not run. Its close is discarded and its contents stay as the
+new root. A later sibling is still visited and can still close.
+
+That loss is not the intended result. The user closed both windows. PR 1
+reads `close_requested` for every secondary viewport id before
+`close_window(0)` and marks those windows closed. `close_window` already
+skips a closed window while choosing the new root. If none remain open, the
+result is `LastWindow` and the app exits. A child that stays secondary
+still records its close in the callback, as today.
 
 The root is not hidden with `ViewportCommand::Visible(false)`. A hidden root
 can stop being painted, and an immediate child is painted only from the
@@ -579,8 +721,14 @@ Other limits that bind this app:
   Today that cause is an `eprintln` in `main`. A root-owned `state/` (a
   previous `sudo` run) is the known case. Fixing the message is a separate
   small change and is not required to explain this design.
-- **Emergency mode has no lock.** Two such processes can both save
-  `config.json`. The last rename wins. Open question 3.
+- **Emergency mode has no lock.** A failed `flock` (`ENOLCK`) and a file
+  that cannot be opened both take this path, and every later launch stays
+  up too. They can all save `config.json` (last rename wins, open question
+  3) and they contend for one search index: the second `FolderIndex::open`
+  fails after 30 seconds, and `files.json` has no lock of its own
+  (section 1.5).
+- **Same-frame close.** Until PR 1, closing the root and the window that
+  would replace it in one frame keeps that window's contents. Section 3.
 - **Screen readers and child windows.** A child window is not an accessible
   window on eframe 0.29.1. The delete dialog is kept on the root so it stays
   reachable. Open question 1.
@@ -608,11 +756,12 @@ it stays serial.
 
 | Follow-up | Test |
 |---|---|
-| PR 1 | Open three windows, close the root, and check that the surviving window's pane scroll id contains its `window_id` and not the old index. |
+| PR 1 | Open three windows, close the root, and check that the surviving window's pane scroll id contains its `window_id` and not the old index. In one `Context::run`, set `close_requested` on the root and on the first child. That child's `window_id` is not the new root. If it was the only other window, `CancelClose` is not sent. |
 | PR 2 | Two tabs, one engine, two `search` calls. The first id is still read by the model after the second is issued. A third call with the first tab's id replaced does skip the model. |
-| PR 3 | `pending_cursor_delta` moves the window in `last_active`, and leaves window 0 alone when `last_active` is the other one. |
-| PR 4 | Opening AI settings from the child sends `Focus` for the root id, the same shape as `a_dialog_opened_in_a_second_window_brings_the_main_window_forward`. |
+| PR 3 | Quick Look opened from a non-root window: `pending_cursor_delta` changes that window's `selected_idx` and leaves window 0's. Closing the opener closes the preview. |
+| PR 4 | Organize opened from a child stores that `window_id`. Regenerating (template click or the current-folder action) builds `target_path` under that window's folder. The root folder's entries are not in `organize_proposals`. Closing the opener clears the proposals, cancels the classify job, and sets `open_modal` false. A separate case: AI settings opened from a child still sends `Focus` for the root, as in `a_dialog_opened_in_a_second_window_brings_the_main_window_forward`. |
 | PR 5 | A fake in-flight request whose window id was closed does not change `status_text`. `shutdown_all` is not called. The supervisor's `in_flight` count is unchanged by the close. |
+| PR 6 | A folder argument `b"/tmp/caf\xe9"` is `Forwarded` and the primary's `OpenWindow.dir` equals that path. It is not `Refusal::OtherVersion`. A non-UTF-8 data directory still connects: the second launch is `Forwarded` while the primary is alive, not `NotAnswering` after 3 seconds. On Unix, mode `000` on `instance.json` stays `OtherPrivileges`. A `PermissionDenied` that later becomes a readable file is retried and then `Forwarded` (the Windows delete-pending case; the Unix test uses a file that is unreadable and then replaced). |
 
 On a machine, once, not in CI: Linux (X11 and a Wayland session) and Windows.
 Launch twice with a folder argument. The second process exits and one new
@@ -634,11 +783,12 @@ switches to deferred viewports.
 
 | PR | Suggested message | Change |
 |---|---|---|
-| 1 | `fix(ui): key window chrome by window id` | Panel, scroll, and focus ids in `render_secondary_windows` and the root chrome use `window_id`. |
+| 1 | `fix(ui): key window chrome by window id` | Panel, scroll, and focus ids in `render_secondary_windows` and the root chrome use `window_id`. Before root handover, a child whose viewport already has `close_requested` is marked closed, so a same-frame close is not dropped (section 3). |
 | 2 | `fix(search): let two windows search one folder` | `Engine`'s single `latest` stops covering every tab. One engine per folder stays. A tab cancels only its own id. |
-| 3 | `fix(preview): move the cursor in the window that opened Quick Look` | `pending_cursor_delta` uses `last_active` instead of index 0. |
-| 4 | `fix(app): raise the root for shared settings windows` | AI settings, the theme editor, and the organize window use `DialogHandoff` when opened from a child. |
+| 3 | `fix(preview): move the cursor in the window that opened Quick Look` | Store the opener `window_id` when Quick Look opens. `pending_cursor_delta` moves that window, not index 0 (`app.rs` around 4018-4024). Closing the opener closes the preview. This PR does not change the organize plan. |
+| 4 | `fix(app): bind the organize window to the window that opened it` | Store the opener `window_id` for organize and rename. `render_window` receives that window's folder and entries on every rebuild, including a template click and "현재 폴더 분석 및 분류 계획 생성" (`ai_needle3.rs` `render_organize_tab`). Apply `move_path`s those paths. If that window is gone, clear the plan and close the window. Do not retarget `active_dir_0`. AI settings and the theme editor only raise the root (`DialogHandoff`). Focus alone leaves the organize bug in place. |
 | 5 | `fix(ai): drop a result for a window that has closed` | Remember the window id on the UI side of a request. Ignore the result when that window is gone. Do not call `stop_all` or `shutdown_all`. |
+| 6 | `fix(instance): round-trip a non-UTF-8 path` | `dir_hex` and the socket endpoint use `OsStr::as_encoded_bytes`, hex-encoded with the existing `hex` crate. A path that does not decode is `BAD_PATH`, not `BAD_VERSION`. On Windows, `PermissionDenied` while reading `instance.json` retries instead of `OtherPrivileges` (section 1.1). |
 
 Work that is explicitly not a PR until an open question is answered:
 
@@ -681,3 +831,12 @@ Work that is explicitly not a PR until an open question is answered:
 No question on this list is resolved by adding a crate. The channel, the
 lock, the viewports, and AccessKit for the root window are already in the
 dependency set.
+
+Two review questions are decided:
+
+- **Same-frame close.** Not intended. The close of the window that handover
+  would promote is kept. If it was the last other window, the app exits.
+  Section 3 and PR 1.
+- **Windows delete-pending `instance.json`.** In scope. `PermissionDenied`
+  on that read is a retry on Windows, not `OtherPrivileges`. Section 1.1
+  and PR 6. Unix mode `000` stays `OtherPrivileges`.
