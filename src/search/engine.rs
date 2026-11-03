@@ -2004,7 +2004,10 @@ mod tests {
         drain(&mut w, &mut ix, &mut todo, &rx);
         assert_eq!(w.keyed_file, stamp);
         assert_eq!(ix.model_key(), Some(key.as_str()));
-        assert_eq!(w.question_vector.as_ref().map(|q| q.0.as_str()), Some("kept"));
+        assert_eq!(
+            w.question_vector.as_ref().map(|q| q.0.as_str()),
+            Some("kept")
+        );
         assert!(todo.embed.is_empty());
 
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -2040,7 +2043,10 @@ mod tests {
         w.handle(Cmd::SetModel(Some(m.clone())), &mut ix, &mut todo);
         assert_eq!(ix.model_key(), Some(key.as_str()));
         assert_eq!(w.keyed_file, stamp);
-        assert_eq!(w.question_vector.as_ref().map(|q| q.0.as_str()), Some("kept"));
+        assert_eq!(
+            w.question_vector.as_ref().map(|q| q.0.as_str()),
+            Some("kept")
+        );
         assert!(todo.embed.is_empty());
         assert_eq!(ix.vector_count(), 3);
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
