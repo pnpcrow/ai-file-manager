@@ -1024,6 +1024,7 @@ fn reader_label(f: Feature) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::search::models::QWEN3_ID;
 
     #[test]
     fn own_models_get_unique_ids_from_their_names() {
@@ -1080,7 +1081,7 @@ mod tests {
             0,
             "a different row is not tried again"
         );
-        assert_ne!(cfg.search.embed_model, EGEMMA2_ID);
+        assert_eq!(cfg.search.embed_model, QWEN3_ID);
 
         cfg.search.embed_model = EGEMMA2_ID.into();
         MODEL_RECLICKS.with(|n| n.set(0));
