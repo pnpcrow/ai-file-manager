@@ -205,7 +205,7 @@ is read. It is not inferred from `PermissionDenied` alone.
 
 A pipe whose server pid does not match is a different error. `exchange`
 returns `PermissionDenied` (`src/instance.rs` 1186-1191) and `forward_once`
-turns every exchange error into `Attempt::Again` (296-299). After
+turns every exchange error into `Attempt::Again` (301-304). After
 `FORWARD_WAIT` that is `NotAnswering`, not `OtherPrivileges`. PR 6 leaves
 that path as it is.
 
@@ -287,14 +287,17 @@ The `hex` crate already in `Cargo.toml` encodes the bytes. No new crate.
 - Any other path omits `dir` and sets `dir_hex`.
 - Unix: `dir_hex` is the hex of `OsStrExt::as_bytes`
   (`std::os::unix::ffi`). `parse_request` rebuilds it with
-  `OsStrExt::from_bytes`. An odd number of hex digits is a normal byte
-  string. Bad hex is `BAD_PATH`.
+  `OsStrExt::from_bytes`. Any byte string that `hex` 0.4.3 decodes is a
+  path, including an odd number of bytes.
 - Windows: `dir_hex` is the hex of `OsStrExt::encode_wide`
   (`std::os::windows::ffi`), each `u16` stored little-endian. `parse_request`
-  rebuilds it with `OsStringExt::from_wide`. A decoded length that is odd,
-  or hex that does not decode, is `BAD_PATH`. `from_wide` accepts the
-  unpaired surrogates a Windows path can hold. It does not invoke undefined
-  behavior.
+  rebuilds it with `OsStringExt::from_wide`. After a successful decode, an
+  odd byte count is `BAD_PATH` (a `u16` was split). That even-byte rule is
+  Windows only. `from_wide` accepts the unpaired surrogates a Windows path
+  can hold. It does not invoke undefined behavior.
+- On both platforms, `hex::decode` of an odd number of hex digits returns
+  `hex::FromHexError::OddLength` (hex 0.4.3). That error, and any other
+  decode error, is `BAD_PATH`. It is not a path with a missing nibble.
 - The two sides of one launch are the same operating system, so one field
   carries either encoding. A Linux process does not send `dir_hex` to a
   Windows pipe.
@@ -310,10 +313,32 @@ The `hex` crate already in `Cargo.toml` encodes the bytes. No new crate.
 `Command` has no `dir_hex` field (`src/instance.rs` 52-65). An old primary
 would skip the unknown field, see `dir: None`, and open the last window's
 folder with `ok`. The launch would exit believing the folder was opened.
-With version 2, `forward_once` sees `instance.json` `"v": 1` and returns
-`Refusal::OtherVersion` at once, and a v=1 line sent to a v=2 primary is
-`BAD_VERSION`, which that client also reports as `OtherVersion` because the
-reply's `v` differs. Neither side opens a window on a different folder.
+
+A v=1 client does not get that far against a v=2 primary. It reads
+`instance.json` and `forward_once` returns `Refusal::OtherVersion` at once
+(`src/instance.rs` 283-286), before it sends a line. A v=2 client does the
+same when the file still says `"v": 1`. Neither side opens a window.
+
+`parse_request` answering `BAD_VERSION` is the race: the file's `v` matched
+this process when it was read, and the line's `v` does not, because the
+file was replaced between the read and the exchange. That is not the
+steady meeting of a v=1 client and a v=2 primary.
+
+PR 6 also stops hard-coding the number 2 as "the other version". After the
+bump, 2 is the current protocol, so these would assert the wrong outcome:
+
+- `another_protocol_version_is_reported_at_once` writes `"v":2` and expects
+  `OtherVersion { theirs: 2 }` (`src/instance.rs` 1390-1400).
+- `a_reply_in_another_version_is_reported` feeds a reply `"v":2` and expects
+  the same (`src/instance.rs` 1772-1781).
+- `requests_are_checked` uses `"v":1` as success and `"v":2` as
+  `BAD_VERSION` (`src/instance.rs` 1272-1303).
+- The module note shows the example lines with `"v":1` (`src/instance.rs`
+  18-20).
+
+Those tests use `PROTOCOL` for this build and `PROTOCOL + 1` for the other
+one. The example in the module note shows version 2, or names `PROTOCOL`
+instead of a fixed digit.
 
 Rejecting a non-UTF-8 folder outright would also be honest, and Linux file
 names do not have to be UTF-8, so the wire format keeps the bytes. The clear
@@ -407,7 +432,7 @@ thread. There is no second copy and no message bus inside the process.
 | Terminal dock | one `TtyManager`, drawn only in the root frame (`app.rs` `frame`, the dock at 3935-3968) | `render_ui` is given `active_dir_0` (`app.rs` 3927), the root window's folder, every frame. A child can retarget a session's cwd. The dock is not drawn in the child, and that path argument stays the root's. |
 | Dialogs | `modal` and the installer dialog | Drawn in the root viewport. A dialog opened from another window uses `DialogHandoff`. |
 | AI settings, theme editor | one of each | Drawn in the root frame. Opening from a child raises the root (PR 4). They do not choose a folder and they do not move files. |
-| Organize and rename | one window, pinned to `(window_id, folder)` when the plan is made | Drawn in the root frame. A generate stores that pair. If the window is gone, or the active folder is no longer that folder, the plan is dropped. The next plan exists only after a new generate. |
+| Organize, rename, conflict scan, image names | one window, pinned to `(window_id, folder)` when the plan or the scan is made | Drawn in the root frame. `generate_organize_plan`, `generate_rename_plan`, `scan_folder_for_conflicts`, and `drive_image_names` use that pair. If the window is gone, or the active folder is no longer that folder, those results are dropped. Copy and move conflicts (`app.rs` 479) already carry their own paths and are not pinned. |
 | Status line | `status_text` | One string, shown from each window's bottom bar. |
 | Legacy key prompt | `legacy_key_prompt_open` | One prompt, drawn in the root frame. |
 | Instance lock and channel | `instance: Option<Primary>` | None in emergency mode and in tests. |
@@ -509,14 +534,31 @@ entries (`app.rs` 3927 and 4028-4043). `render_organize_tab`
 arguments: a template click and "현재 폴더 분석 및 분류 계획 생성" call
 `generate_organize_plan(current_dir, entries)`. `execute_organize_plan`
 then `move_path`s `source_path` to `target_path` (around `ai_needle3.rs`
-643). Rename apply does the same with its own pairs (around 969). After a
-regenerate, those paths are the root window's files, including when the
-user opened the window from a child.
+643). Rename apply does the same with its own pairs (around 969). The
+conflict tab's "현재 폴더 내 중복/유사 충돌 파일 스캔" calls
+`scan_folder_for_conflicts(entries)` (`ai_needle3.rs` 2058, the function
+at 1258) with those same entries. `drive_image_names` (`ai_needle3.rs`
+1346) does too, and when image-name answers arrive it calls
+`generate_rename_plan(entries)` (796). After a scan or a regenerate, those
+paths are the root window's files, including when the user opened the
+window from a child. `apply_conflict_resolutions` (1158-1190) then applies
+`OverwriteWithSource` with `copy_path_recursive` when the item is not a
+move. That copy has no undo.
 
-PR 4 stores a pair when the plan is made: the opener's `window_id`, and
-the folder that plan was built from (the active tab's `current_dir` at
-that generate). `generate_organize_plan` and `generate_rename_plan` are
-that moment. Apply `move_path`s only paths from that pair.
+PR 4 stores a pair when any of those four run: the opener's `window_id`,
+and the folder they were built from (the active tab's `current_dir` at
+that click). `generate_organize_plan`, `generate_rename_plan`,
+`scan_folder_for_conflicts`, and `drive_image_names` all take the pinned
+folder's entries, not `render_window`'s live argument when that argument
+is the root. Apply `move_path`s or `copy_path_recursive`s only paths from
+that pair. A late image-name result whose pair no longer matches is
+dropped, and it does not call `generate_rename_plan` on the new entries.
+
+Conflicts raised while copying or moving are not in that set.
+`perform_copy_or_move` builds each one with `analyze_conflict(&src, &dst)`
+(`app.rs` 464-479) and stores those paths on the item. They already name
+the files of that operation, from whichever window ran it. They need no
+pin. Clearing a stale scan does not drop them.
 
 Passing the window's live active folder on every later frame is not enough.
 The same window has three panes. Switching the active pane, or another tab
@@ -821,7 +863,7 @@ it stays serial.
 | PR 1 | Open three windows, close the root, and check that the surviving window's pane scroll id contains its `window_id` and not the old index. In one `Context::run`, put `close_requested` on the root and on the first child inside that pass's `RawInput.viewports` (the map `ctx.input` reads). That child's `window_id` is not the new root. If it was the only other window, `CancelClose` is not sent. |
 | PR 2 | Two tabs, one engine, two `search` calls. The first id is still read by the model after the second is issued. A third call with the first tab's id replaced does skip the model. |
 | PR 3 | Quick Look opened from a non-root window: `pending_cursor_delta` changes that window's `selected_idx` and leaves window 0's. Closing the opener closes the preview. |
-| PR 4 | Organize opened from a child on folder A stores `(window_id, A)`. The root folder's entries are not in `organize_proposals`. Switching that window's active pane to folder B clears the proposals and does not put B's paths into the plan. A new generate then pins `(window_id, B)` and the plan's `target_path`s are under B. Closing the opener clears the proposals, cancels the classify job, and sets `open_modal` false. A separate case: AI settings opened from a child still sends `Focus` for the root, as in `a_dialog_opened_in_a_second_window_brings_the_main_window_forward`. |
+| PR 4 | Organize opened from a child on folder A stores `(window_id, A)`. The root folder's entries are not in `organize_proposals`. Switching that window's active pane to folder B clears the proposals and does not put B's paths into the plan. A new generate then pins `(window_id, B)` and the plan's `target_path`s are under B. Closing the opener clears the proposals, cancels the classify job, and sets `open_modal` false. Conflict scan from that child: folder A holds a colliding pair, the root folder holds a different pair, and `scan_folder_for_conflicts` records only A's paths. `OverwriteWithSource` on that item names A's files. A copy or move conflict from `perform_copy_or_move` keeps the `src` and `dst` of that operation after the scan's pin is cleared. A separate case: AI settings opened from a child still sends `Focus` for the root, as in `a_dialog_opened_in_a_second_window_brings_the_main_window_forward`. |
 | PR 5 | A fake in-flight request whose window id was closed does not change `status_text`. `shutdown_all` is not called. The supervisor's `in_flight` count is unchanged by the close. |
 | PR 6 | A folder argument `b"/tmp/caf\xe9"` is `Forwarded` to a v=2 primary and `OpenWindow.dir` equals that path. Today's failure, kept as a named case until the bump, is `Refusal::Rejected("other protocol version")`, not `Refusal::OtherVersion`. A v=1 `instance.json` makes the v=2 launch `Refusal::OtherVersion` and opens no window. A non-UTF-8 data directory on Unix still connects: the second launch is `Forwarded` while the primary is alive. On Unix, mode `000` on `instance.json` stays `OtherPrivileges` at once (`an_unreadable_instance_file_is_another_users`). The Windows delete-pending retry is not asserted on Unix, where `PermissionDenied` is final. It is a unit test of the function that classifies that error: Windows `PermissionDenied` is `Attempt::Again`, Unix `PermissionDenied` is `Final(OtherPrivileges)`. A `#[cfg(windows)]` test can also show a file that is unreadable and then readable ending as `Forwarded`. |
 
@@ -848,9 +890,9 @@ switches to deferred viewports.
 | 1 | `fix(ui): key window chrome by window id` | Panel, scroll, and focus ids in `render_secondary_windows` and the root chrome use `window_id`. Before root handover, read `ctx.input(|i| i.raw.viewports.get(&id).map(|v| v.close_requested()))` and mark that child closed. `input_for` is the previous pass and does not see this frame's close (section 3). |
 | 2 | `fix(search): let two windows search one folder` | `Engine`'s single `latest` stops covering every tab. One engine per folder stays. A tab cancels only its own id. |
 | 3 | `fix(preview): move the cursor in the window that opened Quick Look` | Store the opener `window_id` when Quick Look opens. `pending_cursor_delta` moves that window, not index 0 (`app.rs` around 4018-4024). Closing the opener closes the preview. This PR does not change the organize plan. |
-| 4 | `fix(app): bind the organize window to the window that opened it` | When a plan is made, store `(window_id, folder)`. Apply `move_path`s those paths. If that window is gone, or its active folder is no longer the pinned folder (another pane or tab in the same window), clear the plan and wait for a new generate. Do not retarget. Closing the owner also closes the organize window. AI settings and the theme editor only raise the root (`DialogHandoff`). Focus alone, and a live `active_dir` of that window, both leave a retarget in place. |
+| 4 | `fix(app): bind the organize window to the window that opened it` | When a plan or a scan is made, store `(window_id, folder)`. The four callers are `generate_organize_plan`, `generate_rename_plan`, `scan_folder_for_conflicts` (`ai_needle3.rs` 1258 and 2058), and `drive_image_names` (1346). Apply moves or copies only those paths. `OverwriteWithSource` from a scan uses `copy_path_recursive` and has no undo (`apply_conflict_resolutions`, 1158-1190), so the scan must not see the root's entries. If that window is gone, or its active folder is no longer the pinned folder, clear those results and wait for a new generate or scan. Copy and move conflicts from `app.rs` 479 keep the paths they were given and are not cleared with the pin. AI settings and the theme editor only raise the root (`DialogHandoff`). |
 | 5 | `fix(ai): drop a result for a window that has closed` | Remember the window id on the UI side of a request. Ignore the result when that window is gone. Do not call `stop_all` or `shutdown_all`. |
-| 6 | `fix(instance): round-trip a non-UTF-8 path` | `PROTOCOL` becomes 2. Unix `dir_hex` is hex of `OsStrExt::as_bytes`, decoded with `from_bytes`. Windows `dir_hex` is hex of little-endian `encode_wide` units, decoded with `from_wide`. Odd length or bad hex on Windows is `BAD_PATH`. The Unix socket endpoint uses the same byte hex. The Windows pipe name stays the ASCII string in `instance.rs` 1121-1125. On Windows, `PermissionDenied` while reading `instance.json` retries. A pid mismatch stays `Again`, then `NotAnswering` (section 1.1). |
+| 6 | `fix(instance): round-trip a non-UTF-8 path` | `PROTOCOL` becomes 2. Unix `dir_hex` is hex of `OsStrExt::as_bytes`, decoded with `from_bytes`. Windows `dir_hex` is hex of little-endian `encode_wide` units, decoded with `from_wide`. `hex::decode`'s `OddLength` is `BAD_PATH` on both platforms. An odd byte count after a successful decode is `BAD_PATH` on Windows only. Tests and the module note (`src/instance.rs` 18-20, 1272-1303, 1390-1400, 1772-1781) use `PROTOCOL` and `PROTOCOL + 1`, not a hard-coded 2 as the other version. The Unix socket endpoint uses the same byte hex. The Windows pipe name stays the ASCII string in `instance.rs` 1121-1125. On Windows, `PermissionDenied` while reading `instance.json` retries. A pid mismatch stays `Again` (`src/instance.rs` 301-304), then `NotAnswering`. |
 
 Work that is explicitly not a PR until an open question is answered:
 
@@ -905,4 +947,6 @@ Two review questions are decided:
   `NotAnswering`. Section 1.1 and PR 6. Unix mode `000` stays
   `OtherPrivileges` at once.
 - **Organize folder pin.** A pane change in the same window invalidates
-  the plan. The next plan is a new generate. Section 2 and PR 4.
+  the organize plan, the rename plan, a conflict scan, and image-name
+  results. Copy and move conflicts keep the paths they were given.
+  Section 2 and PR 4.
