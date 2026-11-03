@@ -91,7 +91,7 @@ With screen-reader support on, other programs in the same desktop session can se
 
 Con el lector de pantalla activo, otros programas de la misma sesión de escritorio pueden ver las rutas de los archivos y el contenido de la vista previa. AccessKit los expone por AT-SPI en Linux y por UIA en Windows.
 
-Ist die Bildschirmlesehilfe an, können andere Programme derselben Desktop-Sitzung Dateipfade und Vorschauninhalte sehen. AccessKit gibt sie unter Linux über AT-SPI und unter Windows über UIA weiter.
+Ist die Bildschirmlesehilfe an, können andere Programme derselben Desktop-Sitzung Dateipfade und Vorschauinhalte sehen. AccessKit gibt sie unter Linux über AT-SPI und unter Windows über UIA weiter.
 
 ## 오픈소스 고지
 
