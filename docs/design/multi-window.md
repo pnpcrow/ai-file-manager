@@ -472,6 +472,19 @@ read. The index stays shared. The follow-up is to treat `latest` per tab:
 a tab replaces only its own search. Another tab's search waits. The single
 runtime still runs one model read at a time, because there is one server.
 
+Those engines do not block each other. `ContentSearch` holds them in a `Vec`
+(`src/search_ui.rs`, the `engines` field around line 118, and
+`ContentSearch::engine` around line 183, which opens another folder without
+waiting on one that is already running). Inside one worker, a question
+vector and a file vector are not embedded while that worker's own read is
+in flight. The worker does not know about another worker's read. Engine B's
+embed asks the supervisor for the embed role. The supervisor lets engine A's
+in-flight requests finish for at most `swap_wait` (10 seconds) and then
+stops the server. A's question read is allowed `READER_ANSWER` (15 seconds),
+so B's embed can cut it off. This is a known limitation. Taking turns
+belongs in the supervisor, which is the one place that sees every request,
+not in one `Worker`.
+
 ### AI requests
 
 `for_layout` returns one `Arc<RuntimeSupervisor>` per data folder for this
@@ -1025,6 +1038,9 @@ Other limits that bind this app:
   a late result. PR 5. Killing the server would cancel every window.
 - **Role swap.** Two windows that need two roles wait up to 10 seconds and
   then reload the model. That is the cost of one server.
+- **Engines do not block each other.** One folder's embed can swap the server
+  out from under another folder's question read. The swap waits 10 seconds
+  and the read is allowed 15. Known limitation. Search index.
 - **Quit blocks the UI thread.** `on_exit` joins the supervisor and waits out
   `grace` (3 seconds) if the server ignores `SIGTERM`. The instance lock is
   held until that ends.

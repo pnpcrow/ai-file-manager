@@ -186,6 +186,12 @@ pub enum Meaning {
     Used,
     /// No model is picked.
     Off,
+    /// A model is picked, and this question's vector is waiting until the
+    /// in-flight read finishes. The words are already in this answer. The same
+    /// id is answered again with [`Used`](Self::Used) or [`Failed`](Self::Failed).
+    /// The results pane does not draw it: it is not a failure, and the next
+    /// answer replaces it, so it has no translation.
+    Pending,
     /// The model could not answer; results are by words only.
     Failed(String),
 }
@@ -286,6 +292,7 @@ impl Engine {
             reread_key_after: None,
             reading_question: None,
             queued_question: None,
+            deferred_embeds: Vec::new(),
             question_reads_since_embed: 0,
             #[cfg(test)]
             fail_question_thread: false,
@@ -394,6 +401,18 @@ struct Worker {
     /// The latest question waiting for [`Self::reading_question`] to finish. An
     /// older waiting question has already been ended with the rules' answer.
     queued_question: Option<PendingQuestion>,
+    /// Question vectors skipped because a read was in flight, one per search
+    /// id. A folder has a single [`Engine::latest`], so a second tab's search
+    /// must not replace the first tab's entry. Embedded together after that
+    /// read, before the next one starts, including ids that are no longer
+    /// latest. Embedding during the read would swap the one server off the
+    /// reader after [`crate::llm::supervisor::SupervisorConfig::swap_wait`]
+    /// (10s) while the read may still be inside [`READER_ANSWER`] (15s).
+    ///
+    /// `answer` does not remove these. A cache hit is a different search, and
+    /// clearing every id but that one (or any other id) is how the second tab
+    /// used to lose its vector. Flush takes the whole list before it embeds.
+    deferred_embeds: Vec<DeferredEmbed>,
     /// Finished question reads since the last file embed, counted only while
     /// files were still waiting. At [`QUESTION_READS_PER_EMBED`] one file is
     /// embedded between reads.
@@ -412,6 +431,16 @@ struct PendingQuestion {
     /// `reading` cleared when the model's answer is not used.
     first: Answer,
     today: jiff::civil::Date,
+}
+
+/// A question vector held until no read is using the one local server.
+struct DeferredEmbed {
+    id: u64,
+    question: String,
+    intent: SearchIntent,
+    by_model: Filled,
+    /// The answer already sent is still waiting on the question reader.
+    reading: bool,
 }
 
 /// Whether `rel` is read by a child process (a PDF or docx), by its name.
@@ -573,8 +602,9 @@ impl Worker {
         });
     }
 
-    /// [`Phase::Ready`] when nothing is waiting on the question reader, and
-    /// [`Phase::WaitingToEmbed`] when file embedding is deferred for a read.
+    /// [`Phase::Ready`] when embedding is not held for a question read, and
+    /// [`Phase::WaitingToEmbed`] when it is. A backoff with no read stays
+    /// Ready: nothing is deferred, the worker is waiting to try the model again.
     fn publish_idle(&self, ix: &FolderIndex, todo: &Todo) {
         let phase = if self.embedding_deferred(ix, todo) {
             Phase::WaitingToEmbed
@@ -594,9 +624,14 @@ impl Worker {
         self.settings.model.is_some() && !todo.embed.is_empty() && !ix.vectors_full()
     }
 
-    /// A question read is in flight and files would be embedded if it were not.
+    /// A question read is in flight and files still need vectors. A backoff does
+    /// not clear this: [`files_waiting_to_embed`] is false while `embed_after`
+    /// is in the future, and Ready would say the index had caught up. Both
+    /// sides are required. A backlog with no read is not deferred (the worker
+    /// embeds, or it is in backoff and idle is Ready). A read with nothing
+    /// queued is not deferred either.
     fn embedding_deferred(&self, ix: &FolderIndex, todo: &Todo) -> bool {
-        self.reading_question.is_some() && self.files_waiting_to_embed(ix, todo)
+        self.reading_question.is_some() && self.embed_backlog(ix, todo)
     }
 
     fn rescan(&self, ix: &mut FolderIndex, todo: &mut Todo) {
@@ -836,7 +871,22 @@ impl Worker {
         todo.embed_after = None;
         self.set_status(|s| s.embed_error = None);
         self.remember_stamp(stamped);
-        self.publish_idle(ix, todo);
+        // Not Ready while files still need vectors: that flashes Ready before
+        // the next step embeds them. `done` is 0 because the queue was just
+        // rebuilt. A read in flight is WaitingToEmbed, via [`Self::publish_idle`].
+        // Both sides: `||` would publish Embedding { done: 0 } while that read
+        // still holds the server.
+        if self.embed_backlog(ix, todo) && self.reading_question.is_none() {
+            self.publish(
+                ix,
+                Phase::Embedding {
+                    done: 0,
+                    total: todo.embed_total,
+                },
+            );
+        } else {
+            self.publish_idle(ix, todo);
+        }
     }
 
     /// Stores `stamped` unless its id is unknown and it has no change time. That
@@ -957,7 +1007,7 @@ impl Worker {
                 self.dismiss_stale_question();
                 self.commit(ix, todo);
                 self.refresh_model_key(ix, todo);
-                self.search(ix, id, &question);
+                self.search(ix, todo, id, &question);
                 if self.model_moved {
                     self.follow_model_file(ix, todo);
                 }
@@ -1058,7 +1108,12 @@ impl Worker {
     /// wait. A newer question drops the model's answer, and an answer that does not
     /// wait for it ends the older search (its tab may be another one). A question
     /// that arrives during a read waits its turn; only the latest waiting one is kept.
-    fn search(&mut self, ix: &FolderIndex, id: u64, question: &str) {
+    ///
+    /// The question vector is embedded here only when no read is in flight. A read
+    /// already running keeps the extract server; embedding would ask for the embed
+    /// server and cut that read. The vector is filled in after the read, before
+    /// the next one starts ([`Self::embed_deferred_questions`]).
+    fn search(&mut self, ix: &mut FolderIndex, todo: &mut Todo, id: u64, question: &str) {
         let today = today();
         let rules = parse(question, today);
         let ask = self.settings.read_questions && intent::worth_asking(&rules, question);
@@ -1071,17 +1126,21 @@ impl Worker {
             self.send(unread(&first));
             return;
         }
-        self.begin_question(PendingQuestion {
-            id,
-            question: question.to_string(),
-            rules,
-            first,
-            today,
-        });
+        self.begin_question(
+            ix,
+            todo,
+            PendingQuestion {
+                id,
+                question: question.to_string(),
+                rules,
+                first,
+                today,
+            },
+        );
     }
 
     /// Asks the model `job`, or holds it while another question is being read.
-    fn begin_question(&mut self, job: PendingQuestion) {
+    fn begin_question(&mut self, ix: &mut FolderIndex, todo: &mut Todo, job: PendingQuestion) {
         if self.reading_question.is_some() {
             // Nothing is waiting. [`dismiss_stale_question`] already ended a
             // question that is not the latest, and this one is started only
@@ -1095,18 +1154,18 @@ impl Worker {
             }
             return;
         }
-        self.launch_question(job);
+        self.launch_question(ix, todo, job);
     }
 
     /// Starts the reader thread for `job`. One read at a time.
-    fn launch_question(&mut self, job: PendingQuestion) {
+    fn launch_question(&mut self, ix: &mut FolderIndex, todo: &mut Todo, job: PendingQuestion) {
         let id = job.id;
         let req = intent::request(&job.question, job.today);
         self.reading_question = Some(job);
         let spawned = self.question_thread_ok()
             && spawn_question_thread(id, req, Arc::clone(&self.models), self.tx.clone());
         if !spawned {
-            self.abandon_question();
+            self.abandon_question(ix, todo);
         }
     }
 
@@ -1124,11 +1183,11 @@ impl Worker {
     }
 
     /// The reader thread did not start: end this question and try the waiting one.
-    fn abandon_question(&mut self) {
+    fn abandon_question(&mut self, ix: &mut FolderIndex, todo: &mut Todo) {
         if let Some(job) = self.reading_question.take() {
             self.send(unread(&job.first));
         }
-        self.launch_queued();
+        self.launch_queued(ix, todo);
     }
 
     /// The reader thread's answer for `id`. A result for some other id is ignored.
@@ -1158,8 +1217,9 @@ impl Worker {
         self.send(answer);
         // The read is no longer in flight. One file may be embedded here, before
         // the next read starts, so a stream of questions cannot starve the queue.
+        // A question that arrived during the read is embedded in that same gap.
         self.yield_one_embed(ix, todo);
-        self.launch_queued();
+        self.launch_queued(ix, todo);
     }
 
     /// After a question read has finished, and before the next one starts: every
@@ -1169,6 +1229,11 @@ impl Worker {
             self.reading_question.is_none(),
             "an embed between reads would cut the read in flight"
         );
+        // The model file may have been replaced since the last embed. Do not
+        // store a vector under the key those bytes no longer match.
+        if self.refresh_model_key(ix, todo) {
+            return;
+        }
         if !self.embed_backlog(ix, todo) {
             self.question_reads_since_embed = 0;
             return;
@@ -1188,15 +1253,66 @@ impl Worker {
         self.embed_one_file(ix, todo, &model);
     }
 
-    /// Starts the waiting question when it is still the latest one.
-    fn launch_queued(&mut self) {
+    /// Embeds the question that arrived during a read, then starts the next read.
+    /// No read is in flight here, so the embed does not swap the server out from
+    /// under one.
+    fn launch_queued(&mut self, ix: &mut FolderIndex, todo: &mut Todo) {
+        self.embed_deferred_questions(ix, todo);
         let Some(next) = self.queued_question.take() else {
             return;
         };
         if self.is_latest(next.id) {
-            self.launch_question(next);
+            self.launch_question(ix, todo, next);
         } else {
             self.send(unread(&next.first));
+        }
+    }
+
+    /// Every question vector skipped in [`Self::answer`] while a read was in
+    /// flight. Words were already sent. This sends each search again with its
+    /// vector, still before the next read starts, including a search another
+    /// tab has replaced as [`Engine::latest`]. The one that is still queued
+    /// keeps that vector on its rules answer, so a reader result that adds
+    /// nothing does not put the words-only answer back. The others are not
+    /// going to be read: their vector arrives with the reader already finished,
+    /// or the spinner would come back for a question the reader skipped.
+    fn embed_deferred_questions(&mut self, ix: &mut FolderIndex, todo: &mut Todo) {
+        let pending = std::mem::take(&mut self.deferred_embeds);
+        if pending.is_empty() {
+            return;
+        }
+        debug_assert!(
+            self.reading_question.is_none(),
+            "a question embed during a read would swap the server and cut the read"
+        );
+        for pending in pending {
+            let mut answer = self.answer(
+                ix,
+                pending.id,
+                &pending.question,
+                pending.intent,
+                pending.by_model,
+                pending.reading,
+            );
+            if let Some(queued) = self.queued_question.as_mut().filter(|q| q.id == pending.id) {
+                queued.first = answer.clone();
+            } else {
+                answer.reading = false;
+            }
+            self.send(answer);
+            if self.model_moved {
+                self.follow_model_file(ix, todo);
+            }
+        }
+    }
+
+    /// One pending vector for `id`. A later search with the same id replaces
+    /// it. Any other id stays: that is the other tab's search.
+    fn remember_deferred(&mut self, pending: DeferredEmbed) {
+        if let Some(slot) = self.deferred_embeds.iter_mut().find(|d| d.id == pending.id) {
+            *slot = pending;
+        } else {
+            self.deferred_embeds.push(pending);
         }
     }
 
@@ -1219,11 +1335,34 @@ impl Worker {
             None => (None, Meaning::Off),
             Some(m) => {
                 let text = m.query_text(&intent.semantic_text);
-                match &self.question_vector {
-                    Some((t, v)) if *t == text => (Some(v.clone()), Meaning::Used),
+                // Clone the cached vector before any later borrow of `self`.
+                let cached = self
+                    .question_vector
+                    .as_ref()
+                    .filter(|(t, _)| *t == text)
+                    .map(|(_, v)| v.clone());
+                if let Some(v) = cached {
+                    (Some(v), Meaning::Used)
+                } else if self.model_moved {
                     // Maybe the old file's vectors and a question of the new one.
-                    _ if self.model_moved => (None, Meaning::Failed(MODEL_CHANGING.into())),
-                    _ => match self.models.embed(&m, std::slice::from_ref(&text), true) {
+                    (None, Meaning::Failed(MODEL_CHANGING.into()))
+                } else if self.reading_question.is_some() {
+                    // One server. Embedding now would swap Extract for Embed and
+                    // the in-flight read would be given only `swap_wait` (10s),
+                    // short of `READER_ANSWER` (15s). Words for now. The vector
+                    // follows in [`Self::embed_deferred_questions`]. Stored even
+                    // when this id is no longer latest: the other tab's search
+                    // is already in the list, and this one must not drop it.
+                    self.remember_deferred(DeferredEmbed {
+                        id,
+                        question: question.to_string(),
+                        intent: intent.clone(),
+                        by_model,
+                        reading,
+                    });
+                    (None, Meaning::Pending)
+                } else {
+                    match self.models.embed(&m, std::slice::from_ref(&text), true) {
                         Err(e) if e == MODEL_CHANGING => {
                             self.model_moved = true;
                             (None, Meaning::Failed(e))
@@ -1243,7 +1382,7 @@ impl Worker {
                         ),
                         Ok(_) => (None, Meaning::Failed("no vector".into())),
                         Err(e) => (None, Meaning::Failed(e)),
-                    },
+                    }
                 }
             }
         };
@@ -1377,6 +1516,9 @@ mod tests {
         texts: Mutex<Vec<(String, bool)>>,
         /// How many more embeds answer that the model is being changed.
         changing: Mutex<usize>,
+        /// Runs once, just before an embed answers that the model is changing,
+        /// so a test can replace the model file during that call.
+        on_model_change: Mutex<Option<Box<dyn FnMut() + Send>>>,
         /// Question reads in progress, and the most at once.
         in_flight: AtomicUsize,
         max_in_flight: AtomicUsize,
@@ -1403,6 +1545,7 @@ mod tests {
                 embed_ms: AtomicU64::new(0),
                 texts: Mutex::new(Vec::new()),
                 changing: Mutex::new(0),
+                on_model_change: Mutex::new(None),
                 in_flight: AtomicUsize::new(0),
                 max_in_flight: AtomicUsize::new(0),
                 oldest_word: Mutex::new(None),
@@ -1486,6 +1629,11 @@ mod tests {
             let mut changing = self.changing.lock().unwrap();
             if *changing > 0 {
                 *changing -= 1;
+                drop(changing);
+                let hook = self.on_model_change.lock().unwrap().take();
+                if let Some(mut hook) = hook {
+                    hook();
+                }
                 return Err(MODEL_CHANGING.into());
             }
             drop(changing);
@@ -1573,6 +1721,7 @@ mod tests {
             reread_key_after: None,
             reading_question: None,
             queued_question: None,
+            deferred_embeds: Vec::new(),
             question_reads_since_embed: 0,
             fail_question_thread: false,
         };
@@ -1615,6 +1764,7 @@ mod tests {
             reread_key_after: None,
             reading_question: None,
             queued_question: None,
+            deferred_embeds: Vec::new(),
             question_reads_since_embed: 0,
             fail_question_thread: false,
         };
@@ -3008,6 +3158,11 @@ mod tests {
             got.iter().any(|a: &Answer| a.id == 2)
         });
         assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1, "still reading 1");
+        assert_eq!(
+            fake.embeds_during_read.load(Ordering::SeqCst),
+            0,
+            "question 2 was not embedded during the read"
+        );
         hold.release();
         assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
         // Question 1 (maybe another tab's) still ends: its rules' answer, not reading,
@@ -3026,6 +3181,15 @@ mod tests {
         assert_eq!(ones, [(true, false, None), (false, false, None)]);
         let second = got.iter().find(|a| a.id == 2).unwrap();
         assert!(!second.reading && second.intent.sort.is_none());
+        // "예산" is a different question, so it is not the cached vector. Its
+        // embed waits until question 1's read has finished.
+        wait_until("question 2's vector", || {
+            if let Some(a) = e.take_answer() {
+                got.push(a);
+            }
+            got.iter().any(|a| a.id == 2 && a.meaning == Meaning::Used)
+        });
+        assert_eq!(fake.embeds_during_read.load(Ordering::SeqCst), 0);
         assert!(e.take_answer().is_none());
     }
 
@@ -3366,6 +3530,379 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(fake.file_embeds.load(Ordering::SeqCst) > file_embeds);
+    }
+
+    /// A different question is not embedded while a read is in flight. The same
+    /// question would hit [`Worker::question_vector`] and never call the model,
+    /// which hides the swap. Embedding here asks for the embed server. The
+    /// supervisor gives the in-flight read only `swap_wait` (10s); the read's
+    /// own limit is [`READER_ANSWER`] (15s). The vector runs in the gap after
+    /// the read, before the next read starts.
+    #[test]
+    fn a_distinct_question_is_not_embedded_during_a_read() {
+        let s = setup();
+        let (mut w, rx, fake, mut ix, mut todo) = waiting_to_embed(&s);
+        let hold = ask_held(&mut w, &mut ix, &mut todo, &fake, 1);
+        let embeds = fake.embeds.load(Ordering::SeqCst);
+        assert!(
+            embeds > 0,
+            "the first question was embedded before its read"
+        );
+        assert_eq!(fake.embeds_during_read.load(Ordering::SeqCst), 0);
+
+        w.latest.store(2, Ordering::SeqCst);
+        w.handle(
+            Cmd::Search {
+                id: 2,
+                question: "예산 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        assert_eq!(
+            fake.embeds.load(Ordering::SeqCst),
+            embeds,
+            "embedding a question during a read would swap the server"
+        );
+        assert_eq!(fake.embeds_during_read.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
+        let early: Vec<Answer> = w.shared.lock().unwrap().answers.iter().cloned().collect();
+        assert!(
+            early.iter().any(|a| a.id == 2),
+            "the rules answer does not wait for the read"
+        );
+        assert!(
+            early
+                .iter()
+                .any(|a| a.id == 2 && a.meaning == Meaning::Pending),
+            "the vector is not ready while the read is in flight"
+        );
+
+        let next = fake.hold_next_read();
+        finish_held(&mut w, &mut ix, &mut todo, &rx, hold);
+        next.entered();
+        assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fake.embeds.load(Ordering::SeqCst),
+            embeds + 1,
+            "the question is embedded once the read has finished"
+        );
+        assert_eq!(
+            fake.embeds_during_read.load(Ordering::SeqCst),
+            0,
+            "that embed ran before the next read"
+        );
+        assert_eq!(
+            w.reading_question.as_ref().map(|q| q.first.meaning.clone()),
+            Some(Meaning::Used),
+            "a reader result that adds nothing must not put the words-only answer back"
+        );
+        let _ = next;
+    }
+
+    /// Two tabs share one engine, and the engine has one `latest`. While a read
+    /// is in flight, tab 1 searches B and tab 2 searches C. B is not latest.
+    /// Both still get a vector after the read. A cache hit for a third search
+    /// must not drop either of them: clearing every deferred id except the one
+    /// just answered is the overwrite this guards against. On main both vectors
+    /// were embedded during the read, so B ended [`Meaning::Used`].
+    #[test]
+    fn two_tabs_searching_one_folder_each_get_a_question_vector() {
+        let s = setup();
+        let (mut w, rx, fake, mut ix, mut todo) = waiting_to_embed(&s);
+        let hold = ask_held(&mut w, &mut ix, &mut todo, &fake, 1);
+        let embeds = fake.embeds.load(Ordering::SeqCst);
+
+        // Both commands are handled after tab 2 has become the latest search.
+        w.latest.store(3, Ordering::SeqCst);
+        w.handle(
+            Cmd::Search {
+                id: 2,
+                question: "예산 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        w.handle(
+            Cmd::Search {
+                id: 3,
+                question: "회의 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        // Same text as the read already in flight: a cache hit, no embed.
+        w.handle(
+            Cmd::Search {
+                id: 4,
+                question: "고양이 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        assert_eq!(fake.embeds.load(Ordering::SeqCst), embeds);
+        assert_eq!(fake.embeds_during_read.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
+        let ids: Vec<u64> = w.deferred_embeds.iter().map(|d| d.id).collect();
+        assert_eq!(ids, vec![2, 3], "a cache hit must not drop the other tab");
+        let early: Vec<Answer> = w.shared.lock().unwrap().answers.iter().cloned().collect();
+        assert!(early
+            .iter()
+            .any(|a| a.id == 2 && a.meaning == Meaning::Pending));
+        assert!(early
+            .iter()
+            .any(|a| a.id == 3 && a.meaning == Meaning::Pending));
+
+        let next = fake.hold_next_read();
+        finish_held(&mut w, &mut ix, &mut todo, &rx, hold);
+        next.entered();
+        assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.embeds.load(Ordering::SeqCst), embeds + 2);
+        assert_eq!(fake.embeds_during_read.load(Ordering::SeqCst), 0);
+        let answers: Vec<Answer> = w.shared.lock().unwrap().answers.iter().cloned().collect();
+        let last = |id: u64| answers.iter().rfind(|a| a.id == id).unwrap();
+        assert_eq!(last(2).meaning, Meaning::Used);
+        assert!(!last(2).reading, "tab 1 is not the question being read");
+        assert_eq!(last(3).meaning, Meaning::Used);
+        assert!(last(3).reading);
+        let _ = next;
+    }
+
+    /// The model file is replaced during the deferred question embed. That embed
+    /// reports the model is changing, and the index follows the new file. Without
+    /// [`Worker::follow_model_file`] the key stays the one from before the embed.
+    #[test]
+    fn a_deferred_embed_follows_a_model_file_changed_during_it() {
+        let s = setup();
+        let file = s._tmp.path().join("own.gguf");
+        std::fs::write(&file, b"model one").unwrap();
+        let m = own_model(&file);
+        let (mut w, rx) = worker(&s.root, s.data.clone());
+        let fake = Fake::new(READS_NEWEST);
+        w.models = fake.clone();
+        w.settings.read_questions = true;
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        w.handle(Cmd::SetModel(Some(m)), &mut ix, &mut todo);
+        w.rescan(&mut ix, &mut todo);
+        loop {
+            if todo.read.is_empty() && todo.in_child.is_none() {
+                break;
+            }
+            if !w.step(&mut ix, &mut todo) {
+                let cmd = rx.recv_timeout(Duration::from_secs(5)).expect("a read");
+                w.handle(cmd, &mut ix, &mut todo);
+            }
+        }
+        let hold = ask_held(&mut w, &mut ix, &mut todo, &fake, 1);
+        w.latest.store(2, Ordering::SeqCst);
+        w.handle(
+            Cmd::Search {
+                id: 2,
+                question: "예산 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        assert!(w.deferred_embeds.iter().any(|d| d.id == 2));
+        let old_key = ix.model_key().unwrap().to_string();
+        let path = file.clone();
+        *fake.on_model_change.lock().unwrap() = Some(Box::new(move || {
+            std::fs::write(&path, b"model replaced during the question embed").unwrap();
+        }));
+        *fake.changing.lock().unwrap() = 1;
+        w.shared.lock().unwrap().answers.clear();
+        let next = fake.hold_next_read();
+        finish_held(&mut w, &mut ix, &mut todo, &rx, hold);
+        next.entered();
+        let answers: Vec<Answer> = w.shared.lock().unwrap().answers.iter().cloned().collect();
+        assert!(
+            answers
+                .iter()
+                .any(|a| { a.id == 2 && a.meaning == Meaning::Failed(MODEL_CHANGING.into()) }),
+            "{answers:?}"
+        );
+        assert_ne!(
+            ix.model_key().unwrap(),
+            old_key,
+            "the embed's model change retargets the index"
+        );
+        assert!(!w.model_moved);
+        assert_eq!(fake.embeds_during_read.load(Ordering::SeqCst), 0);
+        let _ = next;
+    }
+
+    /// [`embedding_deferred`] is a read and a backlog. A backlog alone (here, a
+    /// backoff, so nothing is embedded) stays Ready: `||` would call that
+    /// WaitingToEmbed. A backoff during a read is still WaitingToEmbed:
+    /// [`files_waiting_to_embed`] is false then, and Ready would be wrong.
+    #[test]
+    fn waiting_to_embed_follows_the_backlog_not_the_backoff() {
+        let s = setup();
+        let (mut w, rx, fake, mut ix, mut todo) = waiting_to_embed(&s);
+        assert!(w.embed_backlog(&ix, &todo));
+        todo.embed_after = Some(Instant::now() + EMBED_BACKOFF);
+        assert!(
+            !w.files_waiting_to_embed(&ix, &todo),
+            "the backoff is what this test is about"
+        );
+        w.publish_idle(&ix, &todo);
+        assert_eq!(
+            w.shared.lock().unwrap().status.phase,
+            Phase::Ready,
+            "no read: a backlog is not WaitingToEmbed"
+        );
+
+        let hold = ask_held(&mut w, &mut ix, &mut todo, &fake, 1);
+        todo.embed_after = Some(Instant::now() + EMBED_BACKOFF);
+        assert!(!w.files_waiting_to_embed(&ix, &todo));
+        assert!(w.embed_backlog(&ix, &todo));
+        w.publish_idle(&ix, &todo);
+        assert_eq!(
+            w.shared.lock().unwrap().status.phase,
+            Phase::WaitingToEmbed,
+            "a backoff during a read is not Ready"
+        );
+        hold.release();
+        let _ = rx.recv_timeout(Duration::from_secs(5));
+    }
+
+    /// A finished read during a backoff does not count toward the next file
+    /// embed, and does not embed. Dropping the backoff check in
+    /// [`Worker::yield_one_embed`] would embed on this read. The count is left
+    /// so the next read after the backoff still reaches one embed.
+    #[test]
+    fn a_backoff_does_not_spend_a_question_read_on_an_embed() {
+        let s = setup();
+        let (mut w, rx, fake, mut ix, mut todo) = waiting_to_embed(&s);
+        for id in 1..=2 {
+            let hold = ask_held(&mut w, &mut ix, &mut todo, &fake, id);
+            finish_held(&mut w, &mut ix, &mut todo, &rx, hold);
+        }
+        assert_eq!(w.question_reads_since_embed, 2);
+        assert_eq!(fake.file_embeds.load(Ordering::SeqCst), 0);
+
+        todo.embed_after = Some(Instant::now() + EMBED_BACKOFF);
+        let hold = ask_held(&mut w, &mut ix, &mut todo, &fake, 3);
+        finish_held(&mut w, &mut ix, &mut todo, &rx, hold);
+        assert_eq!(
+            fake.file_embeds.load(Ordering::SeqCst),
+            0,
+            "a backoff is not a free server"
+        );
+        assert_eq!(
+            w.question_reads_since_embed, 2,
+            "the read during the backoff does not count"
+        );
+
+        todo.embed_after = None;
+        let hold = ask_held(&mut w, &mut ix, &mut todo, &fake, 4);
+        finish_held(&mut w, &mut ix, &mut todo, &rx, hold);
+        assert_eq!(fake.file_embeds.load(Ordering::SeqCst), 1);
+        assert_eq!(w.question_reads_since_embed, 0);
+    }
+
+    /// Picking a model queues every file. Ready here would show for a moment
+    /// while those files were still waiting.
+    #[test]
+    fn setting_a_model_does_not_publish_ready_while_files_remain() {
+        let s = setup();
+        let (mut w, rx) = worker(&s.root, s.data.clone());
+        w.models = Fake::new("");
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        w.rescan(&mut ix, &mut todo);
+        drain(&mut w, &mut ix, &mut todo, &rx);
+        assert!(ix.file_count() >= 1);
+        w.handle(Cmd::SetModel(Some(model())), &mut ix, &mut todo);
+        assert!(!todo.embed.is_empty(), "files are waiting to be embedded");
+        assert_eq!(
+            w.shared.lock().unwrap().status.phase,
+            Phase::Embedding {
+                done: 0,
+                total: todo.embed_total,
+            }
+        );
+        drop(ix);
+
+        // The same publish during a read must stay WaitingToEmbed. `||` for
+        // the backlog check would publish Embedding { done: 0 } here, because
+        // the files are still queued while the reader holds the server.
+        let file = s._tmp.path().join("during-read.gguf");
+        std::fs::write(&file, b"model one").unwrap();
+        let m = own_model(&file);
+        let (mut w, rx) = worker(&s.root, s.data.clone());
+        let fake = Fake::new(READS_NEWEST);
+        w.models = fake.clone();
+        w.settings.read_questions = true;
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        w.handle(Cmd::SetModel(Some(m)), &mut ix, &mut todo);
+        w.rescan(&mut ix, &mut todo);
+        loop {
+            if todo.read.is_empty() && todo.in_child.is_none() {
+                break;
+            }
+            if !w.step(&mut ix, &mut todo) {
+                let cmd = rx.recv_timeout(Duration::from_secs(5)).expect("a read");
+                w.handle(cmd, &mut ix, &mut todo);
+            }
+        }
+        assert!(!todo.embed.is_empty());
+        let hold = ask_held(&mut w, &mut ix, &mut todo, &fake, 1);
+        std::fs::write(&file, b"model two, replaced during the read").unwrap();
+        assert!(w.refresh_model_key(&mut ix, &mut todo));
+        assert_eq!(
+            w.shared.lock().unwrap().status.phase,
+            Phase::WaitingToEmbed,
+            "a key change during a read is not Embedding and not Ready"
+        );
+        hold.release();
+        let _ = rx.recv_timeout(Duration::from_secs(5));
+    }
+
+    /// The embed between reads checks the model file first. A vector stored
+    /// before that check would sit under the key the file no longer has.
+    #[test]
+    fn an_embed_between_reads_does_not_use_a_replaced_model_key() {
+        let s = setup();
+        let file = s._tmp.path().join("own.gguf");
+        std::fs::write(&file, b"model one").unwrap();
+        let m = own_model(&file);
+        let (mut w, rx) = worker(&s.root, s.data.clone());
+        let fake = Fake::new("");
+        w.models = fake.clone();
+        w.settings.read_questions = true;
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        w.handle(Cmd::SetModel(Some(m)), &mut ix, &mut todo);
+        w.rescan(&mut ix, &mut todo);
+        loop {
+            if todo.read.is_empty() && todo.in_child.is_none() {
+                break;
+            }
+            if !w.step(&mut ix, &mut todo) {
+                let cmd = rx.recv_timeout(Duration::from_secs(5)).expect("a read");
+                w.handle(cmd, &mut ix, &mut todo);
+            }
+        }
+        assert!(!todo.embed.is_empty());
+        assert_eq!(fake.file_embeds.load(Ordering::SeqCst), 0);
+        let old_key = ix.model_key().unwrap().to_string();
+        std::fs::write(&file, b"model two, replaced").unwrap();
+        w.question_reads_since_embed = QUESTION_READS_PER_EMBED - 1;
+        w.yield_one_embed(&mut ix, &mut todo);
+        assert_eq!(
+            fake.file_embeds.load(Ordering::SeqCst),
+            0,
+            "no vector was stored for the replaced file"
+        );
+        assert_ne!(ix.model_key().unwrap(), old_key);
+        assert_eq!(
+            w.question_reads_since_embed,
+            QUESTION_READS_PER_EMBED - 1,
+            "the replaced key is not counted as an embed"
+        );
     }
 
     /// A question left waiting is ended as soon as a newer search arrives, while
