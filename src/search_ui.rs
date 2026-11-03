@@ -638,6 +638,9 @@ fn results(ui: &mut egui::Ui, a: &Answer, root: &Path, i18n: &I18n) -> Option<Pa
                 a.took.as_millis()
             ),
         );
+        // [`Meaning::Pending`] is the words-only answer while a vector waits.
+        // It is not a failure, and the next answer for this id replaces it,
+        // so it is not drawn and has no translation.
         if let Meaning::Failed(_) = a.meaning {
             ui_kit::toned(ui, i18n.cs_model_failed(), Tone::Warning);
         }
