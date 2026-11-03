@@ -573,10 +573,12 @@ mod tests {
             Err(KeyStoreError::TimedOut(_))
         ));
         assert!(matches!(store.delete("a"), Err(KeyStoreError::TimedOut(_))));
-        // Not waiting for the store again is what counts; the time only catches a
-        // full wait, with room for a busy machine.
+        // Not waiting for the store again is what counts. These two calls share
+        // one clock. Another wait of the 100 ms timeout on each would pass 200 ms,
+        // so the bound sits under that and still above one timeout, with a little
+        // room for a busy machine.
         assert!(
-            started.elapsed() < Duration::from_millis(500),
+            started.elapsed() < Duration::from_millis(150),
             "waited again"
         );
         // The first call is counted when its thread is scheduled. With many tests
