@@ -524,6 +524,10 @@ impl Worker {
             }
             if todo.in_child.is_none() {
                 self.commit(&mut ix, &mut todo);
+                // Embedding paused for a question read ([`Worker::step`]) also
+                // lands here, so [`Phase::Ready`] can show while files are still
+                // waiting to be embedded. Left as it is: the next embed publishes
+                // [`Phase::Embedding`] again.
                 self.publish(&ix, Phase::Ready);
             }
             match rx.recv_timeout(Duration::from_millis(500)) {
@@ -1026,6 +1030,13 @@ impl Worker {
     /// Asks the model `job`, or holds it while another question is being read.
     fn begin_question(&mut self, job: PendingQuestion) {
         if self.reading_question.is_some() {
+            // Nothing is waiting. [`dismiss_stale_question`] already ended a
+            // question that is not the latest, and this one is started only
+            // when it is the latest, so the two ids are not both here.
+            debug_assert!(
+                self.queued_question.is_none(),
+                "a queued question survived dismiss_stale_question"
+            );
             if let Some(old) = self.queued_question.replace(job) {
                 self.send(unread(&old.first));
             }
@@ -1172,8 +1183,6 @@ fn unread(first: &Answer) -> Answer {
     }
 }
 
-/// Asks the model on a thread named `aifm-qreader` and sends [`Cmd::QuestionRead`].
-/// False when the thread cannot be started.
 /// Sends [`Cmd::QuestionRead`] when dropped, including if the read panics.
 struct QuestionReply {
     tx: Sender<Cmd>,
@@ -1194,6 +1203,8 @@ impl Drop for QuestionReply {
     }
 }
 
+/// Asks the model on a thread named `aifm-qreader` and sends [`Cmd::QuestionRead`].
+/// False when the thread cannot be started.
 fn spawn_question_thread(
     id: u64,
     req: ChatRequest,
