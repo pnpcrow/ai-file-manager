@@ -310,13 +310,23 @@ fn tied_color(ui: &mut egui::Ui, text: &str, color: &mut [u8; 3]) -> bool {
     crate::ui_kit::labelled_by(ui.color_edit_button_srgb(color), label.id, text).changed()
 }
 
-fn tied_slider(ui: &mut egui::Ui, text: &str, slider: egui::Slider<'_>) -> bool {
+fn tied_slider(
+    ui: &mut egui::Ui,
+    text: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+) -> bool {
     let label = ui.label(text);
-    // The number box is its own node. Slider::text ties that box to a label.
-    // Size 0 keeps the words from being drawn twice; the grid label is the one
-    // the user sees, and it is also what the box is tied to.
-    let response = ui.add(slider.text(egui::RichText::new(text).size(0.0)));
-    crate::ui_kit::labelled_by(response, label.id, text).changed()
+    // The number is its own box. Both it and the slider take their name from
+    // the grid label. A caption on the slider would draw the words twice.
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        let slider = ui.add(egui::Slider::new(value, range.clone()).show_value(false));
+        changed |= crate::ui_kit::labelled_by(slider, label.id, text).changed();
+        let number = ui.add(egui::DragValue::new(value).range(range));
+        changed |= crate::ui_kit::labelled_by(number, label.id, text).changed();
+    });
+    changed
 }
 
 impl ThemeLayoutEditorState {
@@ -773,7 +783,8 @@ impl ThemeLayoutEditorState {
                         "Tamaño de letra (px)",
                         "Schriftgröße (px)",
                     ]),
-                    egui::Slider::new(&mut config.theme.font_size, 11.0..=22.0),
+                    &mut config.theme.font_size,
+                    11.0..=22.0,
                 );
                 ui.end_row();
 
@@ -787,7 +798,8 @@ impl ThemeLayoutEditorState {
                         "Altura de fila (px)",
                         "Zeilenhöhe (px)",
                     ]),
-                    egui::Slider::new(&mut config.theme.row_height, 18.0..=40.0),
+                    &mut config.theme.row_height,
+                    18.0..=40.0,
                 );
                 ui.end_row();
 
@@ -801,7 +813,8 @@ impl ThemeLayoutEditorState {
                         "Escala de iconos",
                         "Symbolgröße",
                     ]),
-                    egui::Slider::new(&mut config.theme.icon_scale, 0.8..=1.8),
+                    &mut config.theme.icon_scale,
+                    0.8..=1.8,
                 );
                 ui.end_row();
 
@@ -815,7 +828,8 @@ impl ThemeLayoutEditorState {
                         "Radio de esquinas",
                         "Eckenradius",
                     ]),
-                    egui::Slider::new(&mut config.theme.corner_radius, 0.0..=14.0),
+                    &mut config.theme.corner_radius,
+                    0.0..=14.0,
                 );
                 ui.end_row();
 
@@ -829,7 +843,8 @@ impl ThemeLayoutEditorState {
                         "Espaciado",
                         "Abstand",
                     ]),
-                    egui::Slider::new(&mut config.theme.item_spacing, 1.0..=10.0),
+                    &mut config.theme.item_spacing,
+                    1.0..=10.0,
                 );
                 ui.end_row();
             });
@@ -1071,7 +1086,8 @@ impl ThemeLayoutEditorState {
                         "Ancho del panel de IA",
                         "Breite der KI-Leiste",
                     ]),
-                    egui::Slider::new(&mut layout.ai_sidebar_width, 260.0..=620.0),
+                    &mut layout.ai_sidebar_width,
+                    260.0..=620.0,
                 );
                 ui.end_row();
 
@@ -1085,7 +1101,8 @@ impl ThemeLayoutEditorState {
                         "Altura del terminal",
                         "Terminalhöhe",
                     ]),
-                    egui::Slider::new(&mut layout.tty_height, 120.0..=500.0),
+                    &mut layout.tty_height,
+                    120.0..=500.0,
                 );
                 ui.end_row();
             });
