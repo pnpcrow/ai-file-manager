@@ -2316,6 +2316,61 @@ mod tests {
         assert!(w.keyed_file.as_ref().unwrap().node_known);
     }
 
+    /// A refused stamp waits on path, size and modified time together. Dropping
+    /// either comparison would keep waiting after that one field changed, and
+    /// the key would not be read (히나타, PR #38).
+    #[test]
+    fn a_refused_stamp_waits_only_while_size_and_time_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut w, _rx) = worker(dir.path(), dir.path().join("search"));
+        let path = dir.path().join("m.gguf");
+        let modified = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let seen = ModelFile {
+            path: path.clone(),
+            size: 10,
+            modified: Some(modified),
+            node: [0; 4],
+            node_known: false,
+        };
+        w.refused_stamp = Some(seen.clone());
+        w.reread_key_after = Some(Instant::now() + Duration::from_secs(30));
+        assert!(w.stamp_reread_waiting(Some(&seen)));
+
+        let mut size_only = seen.clone();
+        size_only.size = 11;
+        assert!(
+            !w.stamp_reread_waiting(Some(&size_only)),
+            "a different size is read at once"
+        );
+        let mut time_only = seen.clone();
+        time_only.modified = Some(modified + Duration::from_secs(1));
+        assert!(
+            !w.stamp_reread_waiting(Some(&time_only)),
+            "a different modified time is read at once"
+        );
+    }
+
+    /// The pause after a refused stamp is 30 seconds, not a much longer wait
+    /// that would skip the retry for a practical run (히나타, PR #38).
+    #[test]
+    fn a_refused_stamp_is_tried_again_after_thirty_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.gguf");
+        std::fs::write(&path, b"model").unwrap();
+        let (mut w, _rx) = worker(dir.path(), dir.path().join("search"));
+        let mut unknown = ModelFile::of(&path).unwrap();
+        unknown.node = [0; 4];
+        unknown.node_known = false;
+        w.remember_stamp(Some(unknown.clone()));
+        let until = w.reread_key_after.expect("a refused stamp sets a deadline");
+        let left = until.saturating_duration_since(Instant::now());
+        assert!(
+            left > Duration::from_secs(25) && left <= Duration::from_secs(30),
+            "the wait is 30 seconds, got {left:?}"
+        );
+        assert!(w.stamp_reread_waiting(Some(&unknown)));
+    }
+
     #[test]
     fn a_model_of_another_length_is_an_error_not_ready() {
         let s = setup();
