@@ -595,6 +595,10 @@ fn status_lines(ui: &mut egui::Ui, s: &Status, i18n: &I18n) {
                 ui.add(egui::Spinner::new());
                 ui_kit::hint(ui, format!("{} {}/{}", i18n.cs_embedding(), done, total));
             }
+            Phase::WaitingToEmbed => {
+                ui.add(egui::Spinner::new());
+                ui_kit::hint(ui, i18n.cs_embed_waiting());
+            }
             Phase::Ready => {}
             Phase::Failed(e) => {
                 ui_kit::toned(ui, format!("{}: {}", i18n.cs_failed(), e), Tone::Danger);

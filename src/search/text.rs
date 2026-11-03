@@ -63,6 +63,16 @@ impl I18n {
             "Bedeutungsindex wird erstellt",
         ])
     }
+    pub fn cs_embed_waiting(&self) -> &'static str {
+        self.pick([
+            "의미 색인이 질문 읽기를 기다리는 중",
+            "Meaning index waiting for the question reader",
+            "意味の索引が質問の解析を待っています",
+            "语义索引正在等待问题解析",
+            "El índice semántico espera al lector de preguntas",
+            "Bedeutungsindex wartet auf den Frageleser",
+        ])
+    }
     pub fn cs_files(&self) -> &'static str {
         self.pick([
             "색인한 파일",
@@ -684,13 +694,14 @@ mod tests {
 
     #[test]
     fn every_search_text_exists_in_every_language() {
-        let all: [fn(&I18n) -> &'static str; 46] = [
+        let all: [fn(&I18n) -> &'static str; 47] = [
             I18n::cs_toggle,
             I18n::cs_toggle_tip,
             I18n::cs_field_hint,
             I18n::cs_opening,
             I18n::cs_reading,
             I18n::cs_embedding,
+            I18n::cs_embed_waiting,
             I18n::cs_files,
             I18n::cs_failed,
             I18n::cs_truncated,
