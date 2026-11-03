@@ -1953,6 +1953,44 @@ mod screen_reader_tests {
         );
     }
 
+    /// AI panel width and TTY height are pixel fields. A speed other than 1
+    /// would walk the 260–620 and 120–500 ranges in coarse jumps.
+    #[test]
+    fn ai_panel_width_and_tty_height_step_by_one_pixel() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut cfg = AppConfig::default();
+        cfg.layout.ai_sidebar_width = 360.0;
+        cfg.layout.tty_height = 200.0;
+        let mut theme = ThemeLayoutEditorState {
+            open: true,
+            active_tab: 1,
+            ..ThemeLayoutEditorState::default()
+        };
+        let px = ["AI 패널 너비", "내장 터미널 높이"];
+        let mut steps = std::collections::BTreeMap::new();
+        for (name, id, step) in number_spins(&ctx, &mut theme, &mut cfg, vec![], 1.0) {
+            steps.insert(name, (id, step));
+        }
+        let mut events = Vec::new();
+        for name in px {
+            let (id, step) = steps[name];
+            assert!((step - 1.0).abs() < 1e-9, "{name} steps by 1px, got {step}");
+            events.push(increment(id));
+        }
+        let _ = number_spins(&ctx, &mut theme, &mut cfg, events, 2.0);
+        assert!(
+            (cfg.layout.ai_sidebar_width - 361.0).abs() < 0.001,
+            "AI panel width 360 steps to 361, got {}",
+            cfg.layout.ai_sidebar_width
+        );
+        assert!(
+            (cfg.layout.tty_height - 201.0).abs() < 0.001,
+            "TTY height 200 steps to 201, got {}",
+            cfg.layout.tty_height
+        );
+    }
+
     fn increment(target: egui::accesskit::NodeId) -> egui::Event {
         egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
             action: egui::accesskit::Action::Increment,

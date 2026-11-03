@@ -579,6 +579,13 @@ mod tests {
             started.elapsed() < Duration::from_millis(500),
             "waited again"
         );
+        // The first call is counted when its thread is scheduled. With many tests
+        // running, that can be after this 100 ms timeout, so wait for that one
+        // count instead of reading it too early.
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while store.calls() == 0 && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(store.calls(), 1, "the store was asked again");
     }
 
