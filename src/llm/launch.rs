@@ -224,13 +224,29 @@ impl ModelFile {
 
     fn same_node(&self, other: &ModelFile) -> bool {
         if self.node_known && other.node_known {
-            return self.node == other.node;
+            return known_nodes_match(self.node, other.node);
         }
         // Zero is "not read", not a real change time (year 1601).
-        let (a, b) = (self.node[3], other.node[3]);
-        if a == 0 || b == 0 {
-            return true;
-        }
+        change_time_same(self.node[3], other.node[3])
+    }
+}
+
+/// Whether two change times are the same reading. Zero was not read.
+fn change_time_same(a: i64, b: i64) -> bool {
+    a == 0 || b == 0 || a == b
+}
+
+/// Both ids were read. On Windows a change time of zero means `FileBasicInfo`
+/// failed, so it is not a difference: the next successful read would otherwise
+/// restart the server once. On Unix `node[3]` is the change time's nanoseconds,
+/// and zero is a real value.
+fn known_nodes_match(a: [i64; 4], b: [i64; 4]) -> bool {
+    #[cfg(windows)]
+    {
+        a[..3] == b[..3] && change_time_same(a[3], b[3])
+    }
+    #[cfg(not(windows))]
+    {
         a == b
     }
 }
@@ -254,24 +270,28 @@ fn node_of(_: &std::path::Path, m: &fs::Metadata) -> [i64; 4] {
 #[cfg(windows)]
 fn of_windows(path: &std::path::Path) -> Option<ModelFile> {
     if let Ok(file) = open_for_attributes(path) {
-        let m = file.metadata().ok()?;
-        let (id, change) = windows_node(&file);
-        let mut node = [0; 4];
-        if let Some([volume, hi, lo]) = id {
-            node[0] = volume;
-            node[1] = hi;
-            node[2] = lo;
+        // The handle is open. Its own metadata can still fail; the path's
+        // metadata is the same fallback a failed open uses, and the id and
+        // change time already read from the handle are kept.
+        if let Ok(m) = file.metadata().or_else(|_| fs::metadata(path)) {
+            let (id, change) = windows_node(&file);
+            let mut node = [0; 4];
+            if let Some([volume, hi, lo]) = id {
+                node[0] = volume;
+                node[1] = hi;
+                node[2] = lo;
+            }
+            if let Some(change) = change {
+                node[3] = change;
+            }
+            return Some(ModelFile {
+                path: path.to_path_buf(),
+                size: m.len(),
+                modified: m.modified().ok(),
+                node,
+                node_known: id.is_some(),
+            });
         }
-        if let Some(change) = change {
-            node[3] = change;
-        }
-        return Some(ModelFile {
-            path: path.to_path_buf(),
-            size: m.len(),
-            modified: m.modified().ok(),
-            node,
-            node_known: id.is_some(),
-        });
     }
     // Open failed (sharing, a scan). Size and time if they can be seen; the id
     // is unknown, so this alone does not restart the server.
@@ -567,5 +587,16 @@ mod tests {
         // Both ids known: the whole node, including a changed id.
         assert!(!known.same_as(&file([9, 1, 3, 100], true)));
         assert!(known.same_as(&file([9, 1, 2, 100], true)));
+        // Zero was not read. A later real change time is not a different file
+        // when the id is unknown, and on Windows not when the id is known either.
+        assert!(change_time_same(0, 100));
+        assert!(change_time_same(100, 0));
+        assert!(change_time_same(100, 100));
+        assert!(!change_time_same(100, 101));
+        #[cfg(windows)]
+        {
+            assert!(known.same_as(&file([9, 1, 2, 0], true)));
+            assert!(!file([9, 1, 2, 0], true).same_as(&file([9, 1, 3, 100], true)));
+        }
     }
 }
