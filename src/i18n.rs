@@ -1408,6 +1408,19 @@ impl I18n {
         ])
     }
 
+    /// Screen-reader support lets other programs in this desktop session read
+    /// file paths and preview contents (AT-SPI on Linux, UIA on Windows).
+    pub fn screen_reader_notice(&self) -> &'static str {
+        self.pick([
+            "화면 읽기를 켜면 같은 데스크톱 세션의 다른 프로그램이 파일 경로와 미리보기 내용을 볼 수 있습니다. Linux에서는 AccessKit이 AT-SPI로, Windows에서는 UIA로 전달합니다.",
+            "With screen-reader support on, other programs in the same desktop session can see file paths and preview contents. AccessKit exposes them through AT-SPI on Linux and UI Automation (UIA) on Windows.",
+            "スクリーンリーダーを有効にすると、同じデスクトップセッションの他のプログラムからファイルのパスとプレビューの内容が見えることがあります。Linuxでは AccessKit が AT-SPI を、Windowsでは UIA を使います。",
+            "开启屏幕阅读器支持后，同一桌面会话中的其他程序可以看到文件路径和预览内容。在 Linux 上通过 AccessKit 的 AT-SPI 提供，在 Windows 上通过 UIA 提供。",
+            "Con el lector de pantalla activo, otros programas de la misma sesión de escritorio pueden ver las rutas de los archivos y el contenido de la vista previa. AccessKit los expone por AT-SPI en Linux y por UIA en Windows.",
+            "Ist die Bildschirmlesehilfe an, können andere Programme derselben Desktop-Sitzung Dateipfade und Vorschauinhalte sehen. AccessKit gibt sie unter Linux über AT-SPI und unter Windows über UIA weiter.",
+        ])
+    }
+
     pub fn notices_intro(&self) -> &'static str {
         self.pick([
             "이 프로그램에는 아래 오픈소스 글꼴, 아이콘, 라이브러리가 들어 있습니다. 각 항목은 해당 라이선스를 따릅니다.",
@@ -2071,6 +2084,21 @@ mod u2_tests {
             I18n::new(Language::German).file_kind(C::Directory),
             "Ordner"
         );
+    }
+
+    #[test]
+    fn the_screen_reader_notice_names_paths_and_the_bus_in_every_language() {
+        for lang in ALL {
+            let text = I18n::new(lang).screen_reader_notice();
+            assert!(text.contains("AT-SPI"), "{lang:?}: {text}");
+            assert!(text.contains("UIA"), "{lang:?}: {text}");
+            assert!(text.contains("AccessKit"), "{lang:?}: {text}");
+        }
+        let ko = I18n::new(Language::Korean).screen_reader_notice();
+        assert!(ko.contains("파일 경로") && ko.contains("미리보기"));
+        let en = I18n::new(Language::English).screen_reader_notice();
+        assert!(en.contains("file paths") && en.contains("preview"));
+        assert_ne!(ko, en);
     }
 
     #[test]

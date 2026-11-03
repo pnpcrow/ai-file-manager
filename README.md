@@ -79,6 +79,20 @@ cargo build --release
 
 빌드된 단일 실행 파일은 `target/release/ai-file-manager.exe` (및 `dist/ai-file-manager.exe`)에 생성됩니다.
 
+## 화면 읽기 (Screen reader)
+
+화면 읽기(스크린 리더) 지원을 켜면, 같은 데스크톱 세션의 다른 프로그램이 파일 경로와 미리보기 내용을 볼 수 있습니다. Linux에서는 AccessKit이 AT-SPI로, Windows에서는 UI Automation(UIA)으로 전달합니다. 앱의 **설정 → 오픈소스 고지**에도 같은 안내가 사용 중인 언어로 나옵니다.
+
+With screen-reader support on, other programs in the same desktop session can see file paths and preview contents. AccessKit exposes them through AT-SPI on Linux and UI Automation (UIA) on Windows. The same notice is shown in the app language under **Settings → Open-source notices**.
+
+スクリーンリーダーを有効にすると、同じデスクトップセッションの他のプログラムからファイルのパスとプレビューの内容が見えることがあります。Linuxでは AccessKit が AT-SPI を、Windowsでは UIA を使います。
+
+开启屏幕阅读器支持后，同一桌面会话中的其他程序可以看到文件路径和预览内容。在 Linux 上通过 AccessKit 的 AT-SPI 提供，在 Windows 上通过 UIA 提供。
+
+Con el lector de pantalla activo, otros programas de la misma sesión de escritorio pueden ver las rutas de los archivos y el contenido de la vista previa. AccessKit los expone por AT-SPI en Linux y por UIA en Windows.
+
+Ist die Bildschirmlesehilfe an, können andere Programme derselben Desktop-Sitzung Dateipfade und Vorschauninhalte sehen. AccessKit gibt sie unter Linux über AT-SPI und unter Windows über UIA weiter.
+
 ## 오픈소스 고지
 
 프로그램에 포함된 글꼴(Pretendard, egui 기본 글꼴)과 아이콘(Lucide)의 라이선스는 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)에, 링크된 Rust 라이브러리 전체 목록과 라이선스 전문은 [`THIRD_PARTY_LICENSES_RUST.txt`](THIRD_PARTY_LICENSES_RUST.txt)에 있습니다. 둘 다 실행 파일에 들어 있어 앱의 **설정 → 오픈소스 고지** 메뉴에서도 볼 수 있습니다. 앱 아이콘은 이 프로젝트의 자체 디자인입니다(`assets/icon/`).

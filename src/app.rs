@@ -3311,6 +3311,7 @@ impl AiCommanderApp {
                         crate::ui_kit::title(ui, i18n.notices_title(), None);
                     });
                     crate::ui_kit::hint(ui, i18n.notices_intro());
+                    crate::ui_kit::hint(ui, i18n.screen_reader_notice());
                     ui.add_space(6.0);
                     egui::ScrollArea::vertical()
                         .max_height(420.0)
