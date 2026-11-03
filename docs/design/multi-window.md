@@ -798,33 +798,67 @@ not a limit we keep. The app cannot call `init_accesskit` itself: the
 0.29.1, around line 163) builds `accesskit_winit::Adapter` for one window.
 `handle_platform_output` (around line 874) pushes
 `platform_output.accesskit_update` only when that field is `Some`.
-`State::new` leaves it `None`. eframe's glow backend fills it in one
-place, and only for the root: `glow_integration.rs` around 266-278, on
-`ViewportId::ROOT`, after the root `State` exists.
-`GlutinWindowContext::initialize_window` (around 1083, `State::new` at
-1121) creates a child `State` and does not call `init_accesskit`. The
-wgpu file in the same crate has the same root-only call. This app's
-backend is glow.
+`State::new` (glow `initialize_window`, line 1123) leaves it `None`.
+eframe's glow backend fills it in one place, and only for the root:
+`glow_integration.rs` around 266-278, on `ViewportId::ROOT`, after the
+root `State` exists. `GlutinWindowContext::initialize_window` (around
+1083) creates a child `State` and does not call `init_accesskit`.
+
+The adapter has to exist before the window is shown the first time.
+`accesskit_winit` 0.22.4 says so (`lib.rs` 132-135): create the window
+invisible, create the adapter, then show it. On Windows,
+`accesskit_windows` 0.23.2 subclasses the window in
+`SubclassingAdapter::new` (`subclass.rs` 146), and that subclass must be
+in place before the first show or focus. The root window is created
+hidden (`glow_integration.rs` 159, `with_visible(false)`), so attaching
+the adapter afterwards still beats the first show. A child window is
+created visible: `egui_winit` `create_winit_window_attributes` uses
+`with_visible(visible.unwrap_or(true))` (egui-winit `lib.rs` 1615).
+Calling `init_accesskit` at the end of `initialize_window`, after that
+show, can leave a Windows reader unable to reach the child's tree.
+
+`GlutinWindowContext` (glow `glow_integration.rs` 86-101) has no
+event-loop proxy. `init_accesskit` needs one. The root call clones
+`repaint_proxy` from `GlowWinitApp`, which `initialize_window` cannot
+see. The patch adds that proxy as a field on `GlutinWindowContext`
+(set when the context is built) so the window setup can pass it in.
+That field is part of the patch, not a follow-up.
+
+`Cargo.toml` line 12 enables glow and not wgpu. This app's patch edits
+the glow backend only. The same root-only call exists in eframe's wgpu
+file. That half is upstream-only: the PR sent to `emilk/egui` includes
+it, and this repo does not patch a backend it does not compile.
 
 `winit_integration.rs` `on_accesskit_window_event` (around 126-154) turns
 `InitialTreeRequested` into `Context::enable_accesskit` and
 `AccessibilityDeactivated` into `Context::disable_accesskit`. Both flags
-are on the one shared `Context`, so one window's screen reader turns tree
-generation on or off for every viewport.
+are on the one shared `Context`.
 
-The patch:
+The patch, in order, for every viewport including the root:
 
-- Call `init_accesskit` from `initialize_window` for every viewport,
-  including the root, and delete the root-only block so there is one
-  site. Do the same in the wgpu file so the crate stays consistent.
-- Count `InitialTreeRequested` minus `AccessibilityDeactivated` per
-  viewport. Call `disable_accesskit` only when the last reader goes.
-  One window disconnecting must not blank the others.
-- No new crate. `accesskit`, `accesskit_winit`, `accesskit_unix`, and
-  `accesskit_windows` are already in `Cargo.lock` through eframe's
-  `accesskit` feature. eframe, egui, and egui-winit are MIT OR
-  Apache-2.0, which this app already depends on. A patched copy keeps
-  those licence files.
+1. Create the native window hidden. Non-root builders ask to be visible
+   (`unwrap_or(true)` above). Override that to hidden before
+   `finalize_window`. Remember the builder's own visible value.
+2. Build `State` and call `init_accesskit` exactly once, in that
+   `get_or_insert_with` (glow line 1121). A `State` that already exists
+   is not given a second adapter.
+3. Show the window according to the builder's visible value
+   (`Window::set_visible`). The root's builder at this moment is already
+   hidden (`with_visible(false)` at line 159), so this step leaves it
+   hidden until eframe's existing first-frame show.
+
+Readers are a set of viewport ids, not a counter. `InitialTreeRequested`
+can arrive more than once for one window, so a counter climbs and may
+never return to zero. Windows sends no deactivation event, so a
+decrement never comes from there. On Unix, activation and deactivation
+are per AT-SPI bus and cover the windows together, so counting each
+window's events does not mean "no reader left". Insert the viewport id
+on `InitialTreeRequested`. Remove it on `AccessibilityDeactivated`.
+Call `enable_accesskit` when the set becomes non-empty, and
+`disable_accesskit` only when it becomes empty.
+`GlutinWindowContext::remove_viewports_not_in` (glow line 1249) removes
+closed viewport ids from that set too, and disables generation if none
+remain. Closing a child therefore leaves the root in the set.
 
 Once a child has an adapter, its file list and Quick Look text join the
 exposure the README already states for the root (AT-SPI on Linux, UI
@@ -837,14 +871,16 @@ Checked upstream glow backends, not a changelog claim alone. In 0.31.1,
 `ViewportId::ROOT` (0.37.0 `glow_integration.rs` around line 392, the
 comment is still "we always have a root"). The 0.37 changelog adds
 AccessKit roles, scroll, and `SetValue`. It does not add an adapter per
-viewport. From 0.31 the viewport callback is handed a `Ui` instead of
-`Context`, so a bump rewrites this app's viewport code and still leaves
-child windows silent.
+viewport. From 0.34.0 the viewport callback is handed a `&mut Ui`
+instead of `Context` (egui changelog 0.34.0, "Viewports: give the caller
+a `Ui` instead of `Context`"). 0.31 still passes `Context`. A bump to
+0.34 or later rewrites this app's viewport code and still leaves child
+windows silent.
 
 | Option | What changes | Cost |
 |---|---|---|
 | Upgrade eframe/egui | Move off 0.29.1 onto a release that already inits child adapters | No such release through 0.37.0. The bump rewrites viewports, moves the MSRV, and rewrites `Cargo.lock`. It does not fix the bug. |
-| Minimal patch of 0.29.1 | `[patch.crates-io]` or a vendored `eframe` path with the glow (and wgpu) change above | No new crate. `Cargo.lock` records the patched eframe instead of the registry crate. The diff is the init call and the disable counter. Rebase it when eframe is bumped. |
+| Minimal patch of 0.29.1 | `[patch.crates-io]` or a vendored `eframe` path. Glow only: hidden create, one `init_accesskit` when `State` is built, then `set_visible`, plus the proxy field and the reader set | No new crate. `Cargo.lock` records the patched eframe instead of the registry crate. Wgpu is not in this patch. Rebase it when eframe is bumped. |
 | Upstream only | A PR to `emilk/egui` | The right long-term home. Current master still has the root-only call, and the 0.29 line will not gain it. The app would ship the bug until a release this repo can use. |
 
 Recommendation: the minimal patch, and send that same diff upstream so a
@@ -852,11 +888,18 @@ later bump can delete it. Do not upgrade eframe for this. PR 7 is that
 patch alone.
 
 Tests. `ui_kit::heard` stays the headless check that names and roles are
-in one tree. It does not open an OS window. On a machine, once: Orca on
-Linux, NVDA and Narrator on Windows. Open a second window and Quick Look.
-The reader announces the child file list and the preview, not only the
-root. Close the child: the root still reads. Stop the reader on one
-window: the other still reads. CI does not run those readers.
+in one tree. It does not open an OS window. On a machine, once, with Orca
+on Linux and NVDA and Narrator on Windows:
+
+- A second window and Quick Look are announced. On Windows this is the
+  check that the adapter existed before the first show.
+- Closing a child window keeps the root readable.
+- Turning the reader off stops tree generation. On Unix that is the bus
+  deactivation removing every id. Windows has no deactivation event, so
+  this check is Unix. After it, generation stays off until a new
+  `InitialTreeRequested`.
+
+CI does not run those readers.
 
 ## 5. eframe 0.29.1 and egui 0.29.1
 
@@ -997,7 +1040,7 @@ it stays serial.
 | PR 4 | Organize opened from a child on folder A stores `(window_id, A)`. The root folder's entries are not in `organize_proposals`. Switching that window's active pane to folder B clears the proposals and does not put B's paths into the plan. A new generate then pins `(window_id, B)` and the plan's `target_path`s are under B. Closing the opener clears the proposals, cancels the classify job, and sets `open_modal` false. Conflict scan from that child: folder A holds a colliding pair, the root folder holds a different pair, and `scan_folder_for_conflicts` records only A's paths. `OverwriteWithSource` on that item names A's files. Open only via `AiConflict` from that child (no generate), then scan: the opener is already that child, and the scan records A's paths, not the root's. A copy or move conflict from `perform_copy_or_move` is tagged `CopyMove` and keeps its `src` and `dst` after a scan's `clear` and after the pin breaks. The organize undo stack still has the pairs apply pushed. Theme editor opened from a child whose selection is a font file: "Use selected font" takes that file, and the root window's selection is not written into `selected_file`. A separate case: AI settings opened from a child still sends `Focus` for the root, as in `a_dialog_opened_in_a_second_window_brings_the_main_window_forward`. |
 | PR 5 | A fake in-flight request whose window id was closed does not change `status_text`. `shutdown_all` is not called. The supervisor's `in_flight` count is unchanged by the close. |
 | PR 6 | A folder argument `b"/tmp/caf\xe9"` is `Forwarded` to a v=2 primary and `OpenWindow.dir` equals that path. Today's failure, kept as a named case until the bump, is `Refusal::Rejected("other protocol version")`, not `Refusal::OtherVersion`. A v=1 `instance.json` makes the v=2 launch `Refusal::OtherVersion` and opens no window. A non-UTF-8 data directory on Unix still connects: the second launch is `Forwarded` while the primary is alive. On Unix, mode `000` on `instance.json` stays `OtherPrivileges` at once (`an_unreadable_instance_file_is_another_users`). The Windows delete-pending retry is not asserted on Unix, where `PermissionDenied` is final. It is a unit test of the function that classifies that error: Windows `PermissionDenied` is `Attempt::Again`, Unix `PermissionDenied` is `Final(OtherPrivileges)`. A `#[cfg(windows)]` test can also show a file that is unreadable and then readable ending as `Forwarded`. |
-| PR 7 | On a machine: Orca, NVDA, and Narrator. A second window and Quick Look are announced. Closing the child leaves the root readable. Stopping the reader on one window leaves the other readable. `ui_kit::heard` still checks one tree and does not replace that pass. |
+| PR 7 | On a machine, with Orca, NVDA, and Narrator: a second window and Quick Look are announced (on Windows, the adapter was attached before the first show). Closing a child window keeps the root readable. Turning the reader off stops tree generation (Unix; Windows has no deactivation event). `ui_kit::heard` still checks one tree and does not replace that pass. |
 
 On a machine, once, not in CI: Linux (X11 and a Wayland session) and Windows.
 Launch twice with a folder argument. The second process exits and one new
@@ -1025,7 +1068,7 @@ patched eframe is no longer the registry crate.
 | 4 | `fix(app): bind the organize window to the window that opened it` | At every site that sets `open_modal` true (766, 776, 780, 784, 480), store `win_idx` as the opener; reopening from another window replaces the opener and clears the previous pair's results. The menu (1316) and the sidebar (2045) reach 780 with that `win_idx`. `render_window` at 1352 does not pick `windows[0]`. The four callers `generate_organize_plan`, `generate_rename_plan`, `scan_folder_for_conflicts` (`ai_needle3.rs` 1258 and 2058), and `drive_image_names` (1346) then pin `(window_id, folder)` and use it, including the hint at 1377 and `render_image_names_bar` at 1839. `OverwriteWithSource` from a scan uses `copy_path_recursive` and has no undo (`apply_conflict_resolutions`, 1158-1190). Scan items and copy/move items need a `Scan` / `CopyMove` tag (or separate lists), because `ConflictItemAnalysis` (284-299) has neither and `clear()` at 1259 would wipe both. The undo stacks (661, 987) keep their own paths and are not cleared. The theme editor stores the same kind of opener and reads that window's selection for "Use selected font", not `selected_entry(0)` (`app.rs` 4049). AI settings only raise the root (`DialogHandoff`). |
 | 5 | `fix(ai): drop a result for a window that has closed` | Remember the window id on the UI side of a request. Ignore the result when that window is gone. Do not call `stop_all` or `shutdown_all`. The HTTP call runs to the end. `ureq` 2 has no cancel token, and killing `llama-server` would cancel every window. This is the chosen behavior. |
 | 6 | `fix(instance): round-trip a non-UTF-8 path` | `PROTOCOL` becomes 2. Unix `dir_hex` is hex of `OsStrExt::as_bytes`, decoded with `from_bytes`. Windows `dir_hex` is hex of little-endian `encode_wide` units, decoded with `from_wide`. `hex::decode`'s `OddLength` is `BAD_PATH` on both platforms. An odd byte count after a successful decode is `BAD_PATH` on Windows only. Tests and the module note (`src/instance.rs` 18-20, 1272-1303, 1390-1400, 1772-1781) use `PROTOCOL` and `PROTOCOL + 1`, not a hard-coded 2 as the other version. The Unix socket endpoint uses the same byte hex. The Windows pipe name stays the ASCII string in `instance.rs` 1121-1125. On Windows, `PermissionDenied` while reading `instance.json` retries. A pid mismatch stays `Again` (`src/instance.rs` 301-304), then `NotAnswering`. |
-| 7 | `fix(a11y): attach AccessKit to every viewport` | Patch eframe 0.29.1, glow and the wgpu twin, so `initialize_window` calls `init_accesskit` for every viewport. `disable_accesskit` runs only when the last reader leaves. No new crate. `Cargo.lock` may record the patched eframe. Section 4. Send the same diff upstream. Do not upgrade eframe for this. |
+| 7 | `fix(a11y): attach AccessKit to every viewport` | Patch eframe 0.29.1 glow only (`Cargo.toml` line 12). Create non-root windows hidden, call `init_accesskit` once when `State::new` runs (glow line 1123), then `set_visible` from the builder. Add the event-loop proxy to `GlutinWindowContext` (fields at 86-101 have none). Track readers as a set of viewport ids, and drop closed ids in `remove_viewports_not_in` (1249). Wgpu is upstream-only. No new crate. `Cargo.lock` may record the patched eframe. Section 4. Do not upgrade eframe for this. |
 | 8 | `feat(tty): draw a terminal dock in each window` | Later. Today one `TtyManager` dock stays on the root (`app.rs` 3935-3968, `active_dir_0`). A child can still retarget the session. A dock per window is a separate change and adds PTY sessions. |
 
 Not scheduled:
