@@ -92,6 +92,10 @@ pub struct TabSearch {
     editing: Option<Pick>,
     /// The word typed to leave out.
     word: String,
+    /// The folder changed and there was a question. The panel asks whether to
+    /// run that question in the new folder. Nothing is searched until the user
+    /// says yes.
+    ask_again: bool,
 }
 
 /// A kind of condition to set by hand.
@@ -236,7 +240,7 @@ impl ContentSearch {
     /// Keep searching, in `dir` instead of the folder the tab was using.
     /// The previous engine forgets the tab, and the old result is cleared.
     /// The question the user typed stays. Search stays on, and no new search
-    /// starts at `dir`.
+    /// starts at `dir`. When there was a question, the panel asks first.
     fn use_folder(&mut self, tab: u64, dir: &Path) {
         let Some((question, word)) = self
             .tabs
@@ -245,12 +249,29 @@ impl ContentSearch {
         else {
             return;
         };
+        let ask_again = offer_search_again(&question);
         self.end_tab(tab);
         let t = self.tabs.entry(tab).or_default();
         t.on = true;
         t.root = dir.to_path_buf();
         t.question = question;
         t.word = word;
+        t.ask_again = ask_again;
+    }
+
+    /// The user chose to run the same question in the folder just opened.
+    fn search_again(&mut self, tab: u64, ctx: &egui::Context) {
+        if let Some(t) = self.tabs.get_mut(&tab) {
+            t.ask_again = false;
+        }
+        self.ask(tab, ctx);
+    }
+
+    /// The user left the question unsearched in the new folder.
+    fn dismiss_search_again(&mut self, tab: u64) {
+        if let Some(t) = self.tabs.get_mut(&tab) {
+            t.ask_again = false;
+        }
     }
 
     /// The "내용·의미" switch beside the filter box. True when it was switched.
@@ -386,7 +407,20 @@ impl ContentSearch {
             if close_search {
                 self.end_tab(tab);
             }
+            let mut search_again = false;
+            let mut dismiss_again = false;
             if let Some(t) = self.tabs.get_mut(&tab) {
+                if t.ask_again {
+                    ui_kit::hint(ui, SEARCH_AGAIN_PROMPT);
+                    ui.horizontal(|ui| {
+                        if ui.small_button(SEARCH_AGAIN_YES).clicked() {
+                            search_again = true;
+                        }
+                        if ui.small_button(SEARCH_AGAIN_NO).clicked() {
+                            dismiss_again = true;
+                        }
+                    });
+                }
                 if let Some(s) = &status {
                     status_lines(ui, s, i18n);
                     if dictionary_missing(s.has_dictionary) {
@@ -431,6 +465,11 @@ impl ContentSearch {
                     }
                 }
             }
+            if search_again {
+                self.search_again(tab, ui.ctx());
+            } else if dismiss_again {
+                self.dismiss_search_again(tab);
+            }
         });
         if edited {
             self.search_edited(tab, ui.ctx());
@@ -460,6 +499,16 @@ fn dictionary_missing(has_dictionary: bool) -> bool {
 fn meaning_model_missing(meaning_on: bool) -> bool {
     !meaning_on
 }
+
+/// Ask to search the new folder only when the tab already had a question.
+fn offer_search_again(question: &str) -> bool {
+    !question.trim().is_empty()
+}
+
+/// The line under the path after the folder changes.
+const SEARCH_AGAIN_PROMPT: &str = "폴더가 바뀌었습니다. 같은 검색을 이 폴더에서 다시 할까요?";
+const SEARCH_AGAIN_YES: &str = "다시 찾기";
+const SEARCH_AGAIN_NO: &str = "아니요";
 
 #[cfg(test)]
 impl ContentSearch {
@@ -500,6 +549,7 @@ impl ContentSearch {
                 answer: None,
                 editing: None,
                 word: String::new(),
+                ask_again: false,
             },
         );
     }
@@ -1404,6 +1454,7 @@ mod tests {
                 answer: Some(sample_answer(3)),
                 editing: Some(Pick::Sort),
                 word: "말고".into(),
+                ask_again: false,
             },
         );
         cs.end_tab(7);
@@ -1454,6 +1505,7 @@ mod tests {
                 answer: Some(sample_answer(4)),
                 editing: Some(Pick::Add),
                 word: "말고".into(),
+                ask_again: false,
             },
         );
         cs.use_folder(8, &other);
@@ -1466,6 +1518,7 @@ mod tests {
         assert!(t.answer.is_none());
         assert!(!t.searching);
         assert!(t.editing.is_none());
+        assert!(t.ask_again, "a question did not ask to search again");
         let latest = |root: &Path| {
             cs.engines
                 .iter()
@@ -1498,6 +1551,7 @@ mod tests {
                 answer: Some(sample_answer(3)),
                 editing: Some(Pick::Sort),
                 word: "말고".into(),
+                ask_again: false,
             },
         );
         cs.tabs.insert(
@@ -1555,5 +1609,145 @@ mod tests {
     fn the_model_hint_shows_only_when_meaning_search_has_no_model() {
         assert!(meaning_model_missing(false));
         assert!(!meaning_model_missing(true));
+    }
+
+    /// A tab whose search is on, in `docs`, with an engine for `docs` and for
+    /// `other`. The new folder's engine does not hold the tab yet.
+    fn ready_to_move(question: &str) -> (tempfile::TempDir, ContentSearch, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("docs");
+        let other = tmp.path().join("other");
+        let search = tmp.path().join("search");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(&search).unwrap();
+        let models: Arc<dyn engine::Models> = Arc::new(NoModels);
+        let here = engine_for(&docs, &search, models.clone());
+        let there = engine_for(&other, &search, models);
+        if !question.trim().is_empty() {
+            here.search(4, question, 8);
+        }
+        let mut cs = ContentSearch::default();
+        cs.engines.push((Instant::now(), here));
+        cs.engines.push((Instant::now(), there));
+        cs.tabs.insert(
+            8,
+            TabSearch {
+                on: true,
+                question: question.into(),
+                root: docs.clone(),
+                current: (!question.trim().is_empty()).then_some(4),
+                searching: !question.trim().is_empty(),
+                ..TabSearch::default()
+            },
+        );
+        (tmp, cs, docs, other)
+    }
+
+    fn latest_on(cs: &ContentSearch, root: &Path, tab: u64) -> Option<u64> {
+        cs.engines
+            .iter()
+            .find(|(_, e)| e.root() == root)
+            .unwrap()
+            .1
+            .latest_id(tab)
+    }
+
+    /// Changing folders forgets the old engine and does not search the new one.
+    #[test]
+    fn changing_the_folder_does_not_search_by_itself() {
+        let (_tmp, mut cs, docs, other) = ready_to_move("예산");
+        cs.use_folder(8, &other);
+        let t = &cs.tabs[&8];
+        assert!(t.current.is_none(), "a search id was kept");
+        assert!(!t.searching, "a search started");
+        assert_eq!(
+            latest_on(&cs, &docs, 8),
+            None,
+            "the previous engine still has the tab"
+        );
+        assert_eq!(
+            latest_on(&cs, &other, 8),
+            None,
+            "the new folder was searched"
+        );
+        assert_eq!(cs.engines.len(), 2, "a new engine was started");
+    }
+
+    /// The prompt is offered for a real question, and not for a blank one.
+    #[test]
+    fn the_prompt_is_set_only_when_there_was_a_query() {
+        let (_tmp, mut cs, _, other) = ready_to_move("예산");
+        cs.use_folder(8, &other);
+        assert!(cs.tabs[&8].ask_again, "a question did not ask");
+        let (_tmp, mut cs, _, other) = ready_to_move("");
+        cs.use_folder(8, &other);
+        assert!(!cs.tabs[&8].ask_again, "an empty question asked");
+        let (_tmp, mut cs, _, other) = ready_to_move("  ");
+        cs.use_folder(8, &other);
+        assert!(!cs.tabs[&8].ask_again, "a blank question asked");
+    }
+
+    /// Yes runs the same question on the new folder's engine and hides the prompt.
+    #[test]
+    fn accepting_the_prompt_searches_the_new_folder() {
+        let (_tmp, mut cs, docs, other) = ready_to_move("예산");
+        cs.use_folder(8, &other);
+        assert!(cs.tabs[&8].ask_again);
+        let ctx = egui::Context::default();
+        cs.search_again(8, &ctx);
+        assert!(!cs.tabs[&8].ask_again, "the prompt stayed");
+        assert_eq!(
+            latest_on(&cs, &docs, 8),
+            None,
+            "the previous engine was searched"
+        );
+        let id = latest_on(&cs, &other, 8);
+        assert!(id.is_some(), "the new folder was not searched");
+        assert_eq!(cs.tabs[&8].current, id);
+        assert!(cs.tabs[&8].searching);
+        assert_eq!(cs.tabs[&8].question, "예산");
+    }
+
+    /// No hides the prompt and leaves the new folder unsearched.
+    #[test]
+    fn dismissing_the_prompt_does_not_search() {
+        let (_tmp, mut cs, _, other) = ready_to_move("예산");
+        cs.use_folder(8, &other);
+        assert!(cs.tabs[&8].ask_again);
+        cs.dismiss_search_again(8);
+        assert!(!cs.tabs[&8].ask_again, "the prompt stayed");
+        assert!(cs.tabs[&8].current.is_none(), "a search started");
+        assert!(!cs.tabs[&8].searching);
+        assert_eq!(
+            latest_on(&cs, &other, 8),
+            None,
+            "the new folder was searched"
+        );
+        assert_eq!(cs.tabs[&8].root, other);
+        assert_eq!(cs.tabs[&8].question, "예산");
+    }
+
+    /// Closing the tab drops its prompt. Another tab's prompt stays.
+    #[test]
+    fn ending_a_tab_clears_the_search_again_prompt() {
+        let (_tmp, mut cs, _, other) = ready_to_move("예산");
+        cs.use_folder(8, &other);
+        assert!(cs.tabs[&8].ask_again);
+        cs.tabs.insert(
+            9,
+            TabSearch {
+                on: true,
+                question: "다른".into(),
+                ask_again: true,
+                ..TabSearch::default()
+            },
+        );
+        cs.end_tab(8);
+        assert!(
+            !cs.tabs.get(&8).is_some_and(|t| t.ask_again),
+            "the prompt stays after the tab closes"
+        );
+        assert!(cs.tabs[&9].ask_again, "another tab's prompt was cleared");
     }
 }
