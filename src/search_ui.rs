@@ -224,11 +224,13 @@ impl ContentSearch {
         }
     }
 
-    /// Search on `tab` is going away: the panel was closed, it was toggled off,
-    /// the file tab or its window closed, or the folder is about to change.
+    /// Search on `tab` is going away: the panel was closed, the file tab or its
+    /// window closed, or the folder is about to change.
     /// The engine for the folder drops the tab, and the tab's entry is removed,
     /// so a closed tab does not stay in the map and opening search again does
     /// not flash the old result.
+    /// Turning the search switch off is not this path. That keeps the question
+    /// the user was typing, and only closing the tab drops the entry.
     pub fn end_tab(&mut self, tab: u64) {
         let root = self.tabs.get(&tab).map(|t| t.root.clone());
         self.tabs.remove(&tab);
@@ -274,6 +276,26 @@ impl ContentSearch {
         }
     }
 
+    /// The search switch was turned off. The engine drops the tab and the
+    /// result is cleared, so turning the switch back on does not flash the old
+    /// result. The question the user was typing stays.
+    /// Closing the file tab still goes through [`ContentSearch::end_tab`], which
+    /// drops the entry. Doing that here would throw the question away.
+    fn pause(&mut self, tab: u64) {
+        let root = self.tabs.get(&tab).map(|t| t.root.clone());
+        if let Some(t) = self.tabs.get_mut(&tab) {
+            t.on = false;
+            t.current = None;
+            t.answer = None;
+            t.searching = false;
+            t.editing = None;
+            t.ask_again = false;
+        }
+        if let Some(root) = root.as_deref() {
+            self.forget_tab(tab, root);
+        }
+    }
+
     /// The "내용·의미" switch beside the filter box. True when it was switched.
     pub fn toggle(&mut self, ui: &mut egui::Ui, tab: u64, dir: &Path, i18n: &I18n) -> bool {
         let on = self.is_on(tab);
@@ -284,7 +306,7 @@ impl ContentSearch {
             return false;
         }
         if on {
-            self.end_tab(tab);
+            self.pause(tab);
         } else {
             let t = self.tabs.entry(tab).or_default();
             t.on = true;
@@ -338,6 +360,9 @@ impl ContentSearch {
                 t.current = Some(id);
                 t.searching = true;
                 t.editing = None;
+                // Enter in the question box reaches here. Leaving the
+                // folder-change prompt up would offer to run this search again.
+                t.ask_again = false;
             }
         }
     }
@@ -411,12 +436,12 @@ impl ContentSearch {
             let mut dismiss_again = false;
             if let Some(t) = self.tabs.get_mut(&tab) {
                 if t.ask_again {
-                    ui_kit::hint(ui, SEARCH_AGAIN_PROMPT);
+                    ui_kit::hint(ui, i18n.cs_search_again_prompt());
                     ui.horizontal(|ui| {
-                        if ui.small_button(SEARCH_AGAIN_YES).clicked() {
+                        if ui.small_button(i18n.cs_search_again_yes()).clicked() {
                             search_again = true;
                         }
-                        if ui.small_button(SEARCH_AGAIN_NO).clicked() {
+                        if ui.small_button(i18n.cs_search_again_no()).clicked() {
                             dismiss_again = true;
                         }
                     });
@@ -504,11 +529,6 @@ fn meaning_model_missing(meaning_on: bool) -> bool {
 fn offer_search_again(question: &str) -> bool {
     !question.trim().is_empty()
 }
-
-/// The line under the path after the folder changes.
-const SEARCH_AGAIN_PROMPT: &str = "폴더가 바뀌었습니다. 같은 검색을 이 폴더에서 다시 할까요?";
-const SEARCH_AGAIN_YES: &str = "다시 찾기";
-const SEARCH_AGAIN_NO: &str = "아니요";
 
 #[cfg(test)]
 impl ContentSearch {
@@ -1749,5 +1769,200 @@ mod tests {
             "the prompt stays after the tab closes"
         );
         assert!(cs.tabs[&9].ask_again, "another tab's prompt was cleared");
+    }
+
+    /// Enter in the question box searches through [`ContentSearch::ask`].
+    /// The folder-change prompt has to go, or its button runs that search again.
+    #[test]
+    fn asking_clears_the_search_again_prompt() {
+        let (_tmp, mut cs, docs, other) = ready_to_move("예산");
+        cs.use_folder(8, &other);
+        assert!(cs.tabs[&8].ask_again, "the prompt was not offered");
+        let ctx = egui::Context::default();
+        cs.ask(8, &ctx);
+        assert!(
+            !cs.tabs[&8].ask_again,
+            "the prompt stayed after the question was searched"
+        );
+        assert_eq!(
+            latest_on(&cs, &docs, 8),
+            None,
+            "the previous folder was searched"
+        );
+        let id = latest_on(&cs, &other, 8);
+        assert!(id.is_some(), "the question was not searched");
+        assert_eq!(cs.tabs[&8].current, id);
+        assert!(cs.tabs[&8].searching);
+        assert_eq!(cs.tabs[&8].question, "예산");
+    }
+
+    fn panel_names(cs: &mut ContentSearch, dir: &Path, i18n: &I18n) -> Vec<String> {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 600.0),
+            )),
+            time: Some(1.0),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = cs.panel(ui, 8, dir, i18n);
+            });
+        });
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        update
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| n.name().map(|name| name.to_string()))
+            .collect()
+    }
+
+    /// The folder-change line and its buttons follow the app language.
+    /// Hard-coded Korean would still show on the English panel.
+    #[test]
+    fn the_english_panel_does_not_ask_in_korean() {
+        let (_tmp, mut cs, _, other) = ready_to_move("예산");
+        cs.use_folder(8, &other);
+        assert!(cs.tabs[&8].ask_again);
+        let en = I18n::new(crate::config::Language::English);
+        let names = panel_names(&mut cs, &other, &en);
+        for text in [
+            en.cs_search_again_prompt(),
+            en.cs_search_again_yes(),
+            en.cs_search_again_no(),
+        ] {
+            assert!(
+                names.iter().any(|n| n == text),
+                "english panel is missing {text:?}: {names:?}"
+            );
+        }
+        let ko = I18n::new(crate::config::Language::Korean);
+        for text in [
+            ko.cs_search_again_prompt(),
+            ko.cs_search_again_yes(),
+            ko.cs_search_again_no(),
+        ] {
+            assert!(
+                names.iter().all(|n| n != text),
+                "english panel shows {text:?}: {names:?}"
+            );
+        }
+    }
+
+    fn press_toggle(
+        cs: &mut ContentSearch,
+        tab: u64,
+        dir: &Path,
+        i18n: &I18n,
+        ctx: &egui::Context,
+        time: f64,
+    ) {
+        ctx.enable_accesskit();
+        let frame = |cs: &mut ContentSearch, events: Vec<egui::Event>, time: f64| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 200.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = cs.toggle(ui, tab, dir, i18n);
+                });
+            })
+        };
+        let out = frame(cs, vec![], time);
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let label = i18n.cs_toggle();
+        let target = update
+            .nodes
+            .iter()
+            .find_map(|(id, n)| n.name().is_some_and(|name| name == label).then_some(*id))
+            .unwrap_or_else(|| panic!("no toggle named {label:?}"));
+        frame(
+            cs,
+            vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Default,
+                    target,
+                    data: None,
+                },
+            )],
+            time + 1.0,
+        );
+    }
+
+    /// Turning the search switch off and on keeps the question being typed.
+    /// Closing the file tab still drops the entry.
+    #[test]
+    fn turning_search_off_and_on_keeps_the_question() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("docs");
+        let search = tmp.path().join("search");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::create_dir_all(&search).unwrap();
+        let mut cs = ContentSearch::default();
+        cs.start_search_for_test(8, &docs, &search);
+        {
+            let t = cs.tabs.get_mut(&8).unwrap();
+            t.question = "여름 예산".into();
+            t.answer = Some(sample_answer(1));
+            t.editing = Some(Pick::Sort);
+            t.ask_again = true;
+        }
+        cs.tabs.insert(
+            9,
+            TabSearch {
+                on: true,
+                question: "다른 탭".into(),
+                ..TabSearch::default()
+            },
+        );
+        assert!(cs.engine_holds(8));
+        let i18n = I18n::new(crate::config::Language::English);
+        let ctx = egui::Context::default();
+        press_toggle(&mut cs, 8, &docs, &i18n, &ctx, 1.0);
+        let off = cs
+            .tabs
+            .get(&8)
+            .expect("turning search off dropped the entry");
+        assert!(!off.on, "search stayed on");
+        assert_eq!(off.question, "여름 예산", "the question was dropped");
+        assert!(off.current.is_none(), "the old search id stayed");
+        assert!(off.answer.is_none(), "the old result stayed");
+        assert!(!off.searching);
+        assert!(off.editing.is_none());
+        assert!(!off.ask_again, "the prompt stayed while search was off");
+        assert!(!cs.engine_holds(8), "the engine still holds the tab");
+        assert_eq!(cs.tabs[&9].question, "다른 탭");
+        assert!(cs.tabs[&9].on);
+        press_toggle(&mut cs, 8, &docs, &i18n, &ctx, 10.0);
+        let on = cs
+            .tabs
+            .get(&8)
+            .expect("turning search on dropped the entry");
+        assert!(on.on, "search stayed off");
+        assert_eq!(
+            on.question, "여름 예산",
+            "turning search on cleared the question"
+        );
+        assert!(on.answer.is_none(), "the old result came back");
+        assert_eq!(on.root, docs);
+        assert_eq!(cs.tabs[&9].question, "다른 탭");
+        cs.end_tab(8);
+        assert!(!cs.keeps_tab(8), "closing the tab kept the entry");
+        assert!(cs.keeps_tab(9), "another tab was removed");
     }
 }
