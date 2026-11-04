@@ -437,6 +437,10 @@ struct Shared {
     cv: Condvar,
     tx: Mutex<mpsc::Sender<Cmd>>,
     log_file: Mutex<Option<File>>,
+    /// Runs after the line is in the log file and before it is added to the tail.
+    /// Tests use it to see that order. Production builds have no such pause.
+    #[cfg(test)]
+    log_after_file: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// The meaning-search model picked in the settings.
     embed: Mutex<Option<EmbedChoice>>,
     /// The question reader picked in the settings.
@@ -466,15 +470,9 @@ impl Shared {
         let _ = self.tx.lock().unwrap_or_else(|e| e.into_inner()).send(cmd);
     }
 
+    /// Appends `line` to the log file, and only then to the in-memory tail.
+    /// A reader that sees the line in the tail can already read it from the file.
     fn log(&self, line: &str) {
-        {
-            let mut g = self.lock();
-            if g.log_tail.len() == LOG_TAIL_LINES {
-                g.log_tail.pop_front();
-            }
-            g.log_tail.push_back(line.to_string());
-            g.log_seq += 1;
-        }
         if let Some(f) = self
             .log_file
             .lock()
@@ -483,6 +481,25 @@ impl Shared {
         {
             let _ = writeln!(f, "{}", line);
         }
+        #[cfg(test)]
+        {
+            // Drop the mutex before the hook. The hook may wait, and a test
+            // clears this slot from another thread.
+            let hook = self
+                .log_after_file
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        let mut g = self.lock();
+        if g.log_tail.len() == LOG_TAIL_LINES {
+            g.log_tail.pop_front();
+        }
+        g.log_tail.push_back(line.to_string());
+        g.log_seq += 1;
     }
 }
 
@@ -526,6 +543,8 @@ impl RuntimeSupervisor {
             cv: Condvar::new(),
             tx: Mutex::new(tx),
             log_file: Mutex::new(None),
+            #[cfg(test)]
+            log_after_file: Mutex::new(None),
             embed: Mutex::new(None),
             reader: Mutex::new(None),
         });
@@ -2244,6 +2263,79 @@ pub fn shutdown_all() {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+    use std::sync::Arc;
+
+    /// Sends the hook onward and removes it. Drop runs on assertion failure too.
+    struct Release {
+        go: Option<mpsc::Sender<()>>,
+        clear: Option<Arc<super::Shared>>,
+    }
+
+    impl Drop for Release {
+        fn drop(&mut self) {
+            if let Some(go) = self.go.take() {
+                let _ = go.send(());
+            }
+            if let Some(shared) = self.clear.take() {
+                *shared.log_after_file.lock().unwrap() = None;
+            }
+        }
+    }
+
+    #[test]
+    fn a_logged_line_is_in_the_file_before_the_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = crate::llm::store::Layout::new(tmp.path().join("data"));
+        let path = layout.runtime_log();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let sup = RuntimeSupervisor::new(SupervisorConfig::new(layout));
+        *sup.shared.log_file.lock().unwrap() = Some(file);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel();
+        let go_rx = Arc::new(std::sync::Mutex::new(go_rx));
+        let wait = go_rx.clone();
+        *sup.shared.log_after_file.lock().unwrap() = Some(Arc::new(move || {
+            let _ = entered_tx.send(());
+            let _ = wait.lock().unwrap().recv();
+        }));
+        // Unblock the hook if an assertion fails, and do not leave it installed.
+        let shared_for_clear = Arc::clone(&sup.shared);
+        let release = Release {
+            go: Some(go_tx),
+            clear: Some(shared_for_clear),
+        };
+        let shared = Arc::clone(&sup.shared);
+        let logger = std::thread::spawn(move || shared.log("marker-line"));
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("the file write did not finish");
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            on_disk.contains("marker-line"),
+            "the file is written before the tail is published, got {on_disk:?}"
+        );
+        assert!(
+            !sup.status()
+                .log_tail
+                .iter()
+                .any(|l| l.contains("marker-line")),
+            "the tail was published before the file write"
+        );
+        drop(release);
+        logger.join().unwrap();
+        assert!(sup
+            .status()
+            .log_tail
+            .iter()
+            .any(|l| l.contains("marker-line")));
+    }
+
     #[test]
     fn the_script_and_image_models_are_asked_not_to_think() {
         let cfg = SupervisorConfig::new(crate::llm::store::Layout::new("/x".into()));

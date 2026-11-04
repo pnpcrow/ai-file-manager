@@ -48,10 +48,18 @@ fn role() {
         dir: std::env::var(DIR).ok().map(PathBuf::from),
         args: vec![],
     };
+    let began = Instant::now();
+    let mark = |what: &str| {
+        println!(
+            "{what} pid {} at {}ms",
+            std::process::id(),
+            began.elapsed().as_millis()
+        );
+    };
     match instance::start(Some(&layout), &cmd) {
         Start::Primary(p) => {
             assert_eq!(p.channel_error, None);
-            println!("PRIMARY");
+            mark("PRIMARY");
             if role == "abort" {
                 let child = long_lived_child();
                 println!("CHILD {}", child.id());
@@ -70,11 +78,13 @@ fn role() {
                 .ok()
                 .and_then(|n| n.parse().ok())
                 .unwrap_or(0);
-            // Stay the main process until every peer has forwarded. Giving up
-            // on a clock lets a launch that is still starting take the lock
-            // after this one exits and become a second main process.
+            // Stay the main process until every peer has forwarded. Returning
+            // before that drops the lock, and a launch that is still starting
+            // becomes a second main process. Fifty seconds only stops a hang:
+            // hitting it fails this stand-in instead of returning.
+            let until = Instant::now() + Duration::from_secs(50);
             let mut got = 0;
-            while got < expect {
+            while got < expect && Instant::now() < until {
                 if let Some(Command::OpenWindow { dir, .. }) =
                     p.recv_timeout(Duration::from_millis(100))
                 {
@@ -82,10 +92,33 @@ fn role() {
                     got += 1;
                 }
             }
+            if got != expect {
+                // stdout is what the parent launch captures; the panic below is
+                // the failure. Both say how many peers arrived.
+                println!(
+                    "peers forwarded {got}/{expect} pid {} at {}ms",
+                    std::process::id(),
+                    began.elapsed().as_millis()
+                );
+            }
+            assert!(got == expect, "peers forwarded {got}/{expect}");
         }
-        Start::Forwarded => println!("FORWARDED"),
-        Start::Refused(r) => println!("REFUSED {}", r.message(false)),
-        Start::Unlocked(why) => println!("UNLOCKED {}", why),
+        Start::Forwarded => mark("FORWARDED"),
+        Start::Refused(r) => {
+            println!(
+                "REFUSED {} pid {} at {}ms",
+                r.message(false),
+                std::process::id(),
+                began.elapsed().as_millis()
+            );
+        }
+        Start::Unlocked(why) => {
+            println!(
+                "UNLOCKED {why} pid {} at {}ms",
+                std::process::id(),
+                began.elapsed().as_millis()
+            );
+        }
     }
 }
 
@@ -104,6 +137,7 @@ fn long_lived_child() -> Child {
 struct Launch {
     child: Child,
     lines: mpsc::Receiver<String>,
+    started: Instant,
 }
 
 impl Launch {
@@ -115,19 +149,31 @@ impl Launch {
             .env("XDG_RUNTIME_DIR", world.run.path())
             .env(EXPECT, expect.to_string())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         if let Some(d) = dir {
             cmd.env(DIR, d);
         }
+        let started = Instant::now();
         let mut child = cmd.spawn().unwrap();
         let out = child.stdout.take().unwrap();
+        let err = child.stderr.take().unwrap();
         let (tx, lines) = mpsc::channel();
+        let tx_err = tx.clone();
         std::thread::spawn(move || {
             for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
                 let _ = tx.send(line);
             }
         });
-        Launch { child, lines }
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+                let _ = tx_err.send(format!("err {line}"));
+            }
+        });
+        Launch {
+            child,
+            lines,
+            started,
+        }
     }
 
     /// The rest of the line starting with `prefix`, waiting up to `wait`.
@@ -219,9 +265,18 @@ fn of_eight_launches_at_once_one_is_the_main_process_and_gets_all_others() {
     let mut primaries = 0;
     let mut forwarded = 0;
     let mut got = BTreeSet::new();
+    let mut reports = Vec::new();
     for l in launches {
+        let started = l.started;
+        let id = l.child.id();
         let (lines, status) = l.finish(Duration::from_secs(60));
-        assert!(status.success(), "{:?}", lines);
+        reports.push(format!(
+            "pid {id} exit {status} after {}ms lines {lines:?}",
+            started.elapsed().as_millis()
+        ));
+        if !status.success() {
+            continue;
+        }
         if has(&lines, "PRIMARY") {
             primaries += 1;
             got.extend(
@@ -229,13 +284,16 @@ fn of_eight_launches_at_once_one_is_the_main_process_and_gets_all_others() {
                     .iter()
                     .filter_map(|l| l.split_once("GOT ").map(|(_, d)| d.trim().to_string())),
             );
-        } else {
-            assert!(has(&lines, "FORWARDED"), "{:?}", lines);
+        } else if has(&lines, "FORWARDED") {
             forwarded += 1;
         }
     }
-    assert_eq!((primaries, forwarded), (1, 7));
-    assert_eq!(got.len(), 7, "{:?}", got);
+    assert_eq!(
+        (primaries, forwarded, got.len()),
+        (1, 7, 7),
+        "primaries {primaries} forwarded {forwarded} got {got:?}\n{}",
+        reports.join("\n")
+    );
 }
 
 #[test]

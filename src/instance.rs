@@ -24,7 +24,7 @@
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -401,6 +401,24 @@ struct Serve {
     /// The user id a connection must come from (Unix); `None`: this process's.
     #[cfg_attr(not(unix), allow(dead_code))]
     peer_uid: Option<u32>,
+    /// Connections whose reply has not been written yet.
+    inflight: Arc<AtomicUsize>,
+}
+
+/// One accepted connection whose reply is still being written.
+struct InFlight(Arc<AtomicUsize>);
+
+impl InFlight {
+    fn enter(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        InFlight(count.clone())
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Serve {
@@ -463,6 +481,14 @@ pub struct Primary {
     thread: Option<JoinHandle<()>>,
     /// Whether this process wrote `instance.json` (and so removes it).
     wrote_info: bool,
+    /// Replies still being written. Drop waits for these before the lock is given back.
+    inflight: Arc<AtomicUsize>,
+    /// Called at the end of [`Drop::drop`], before the lock file field is destroyed.
+    /// That field drop is what releases the OS lock, and it happens after `drop`
+    /// returns, so a stamp taken after `drop(primary)` can be later than the next
+    /// process's open.
+    #[cfg(test)]
+    pub(crate) on_releasing: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Primary {
@@ -476,6 +502,7 @@ impl Primary {
         let closing: Arc<Mutex<bool>> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
         let info_file = layout.instance_info_file();
+        let inflight = Arc::new(AtomicUsize::new(0));
         // The lock holder's: a crashed main process's file must not point launches at
         // its pid while this one has no channel.
         let _ = std::fs::remove_file(&info_file);
@@ -490,6 +517,9 @@ impl Primary {
             stop: stop.clone(),
             thread: None,
             wrote_info: false,
+            inflight: inflight.clone(),
+            #[cfg(test)]
+            on_releasing: None,
         };
         let token = match random_hex(32) {
             Ok(t) => t,
@@ -504,6 +534,7 @@ impl Primary {
             waker,
             closing,
             peer_uid,
+            inflight,
         };
         let opened = imp::listen(layout, &token, serve, stop).and_then(|(endpoint, thread)| {
             p.endpoint = Some(endpoint.clone());
@@ -589,6 +620,23 @@ impl Drop for Primary {
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
+        }
+        // The command is queued before its reply is written. A process that
+        // stops as soon as it sees the command (the stand-in test does) used to
+        // exit here and cut that write off. The launch read a line with no
+        // newline, treated the forward as failed, and took the lock. Finish the
+        // replies first; the same bound as one answer, so a stuck client cannot
+        // hold the lock.
+        let replies = Instant::now() + ANSWER_LIMIT;
+        while self.inflight.load(Ordering::SeqCst) > 0 && Instant::now() < replies {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The OS lock is the `_lock` field, destroyed after this function returns.
+        // Sample here so a test's "released" time is still before the next process
+        // can take the lock and finish opening.
+        #[cfg(test)]
+        if let Some(hook) = self.on_releasing.take() {
+            hook();
         }
         if self.wrote_info {
             let _ = std::fs::remove_file(&self.info_file);
@@ -761,7 +809,9 @@ mod imp {
                         continue;
                     }
                     let serve = serve.clone();
+                    let gate = InFlight::enter(&serve.inflight);
                     std::thread::spawn(move || {
+                        let _gate = gate;
                         serve.answer(Timed {
                             conn: &conn,
                             until: Instant::now() + ANSWER_LIMIT,
@@ -1155,7 +1205,11 @@ mod imp {
                     break;
                 }
                 let serve = serve.clone();
-                let answering = std::thread::spawn(move || serve.answer(conn));
+                let gate = InFlight::enter(&serve.inflight);
+                let answering = std::thread::spawn(move || {
+                    let _gate = gate;
+                    serve.answer(conn);
+                });
                 // Pipes have no read timeout: a client that never writes is cut off
                 // after ANSWER_LIMIT by cancelling the answering thread's read.
                 std::thread::spawn(move || {
@@ -1494,6 +1548,19 @@ mod tests {
         fix.join().unwrap();
     }
 
+    #[test]
+    fn a_reply_is_written_before_the_command_is_taken() {
+        // Dropping the main process the moment the command is queued waits out
+        // the reply write. The launch observes success instead of taking over.
+        let (_tmp, layout) = layout();
+        let p = primary(&layout);
+        let other = Layout::new(layout.root.clone());
+        let peer = std::thread::spawn(move || start(Some(&other), &open(abs())));
+        assert!(p.recv_timeout(Duration::from_secs(2)).is_some());
+        drop(p);
+        assert!(matches!(peer.join().unwrap(), Start::Forwarded));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_loose_socket_folder_is_made_private() {
@@ -1565,14 +1632,19 @@ mod tests {
     #[test]
     fn a_launch_waits_for_a_closing_main_process_and_takes_over_after_it() {
         let (_tmp, layout) = layout();
-        let p = primary(&layout);
+        let mut p = primary(&layout);
         p.begin_closing();
         let (ended_tx, ended_rx) = mpsc::channel();
         // The old process ends later than the usual wait for an answer.
+        // Stamp inside Drop, before the lock file is destroyed. A stamp after
+        // `drop(p)` returns is after that field drop, and the next process can
+        // finish opening before this thread is scheduled again.
+        p.on_releasing = Some(Box::new(move || {
+            ended_tx.send(Instant::now()).unwrap();
+        }));
         let end = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(600));
             drop(p);
-            ended_tx.send(Instant::now()).unwrap();
         });
         let r = start_within(
             Some(&layout),

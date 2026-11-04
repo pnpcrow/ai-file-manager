@@ -581,10 +581,9 @@ fn starts_on_first_use_and_answers_with_the_key() {
     assert!(!args
         .split(' ')
         .any(|a| a.len() == 64 && a.bytes().all(|c| c.is_ascii_hexdigit())));
-    // Stdout and stderr are copied into the log on different threads, and the
-    // tail is published before the line is written to the file. Waiting until
-    // one stdout line is in the tail does not mean an earlier stderr line is
-    // in the file yet.
+    // Stdout and stderr are copied into the log on different threads. A line
+    // is written to the file before it is published in the tail, but the other
+    // thread may not have copied its line yet.
     assert!(
         eventually(5, || {
             fs::read_to_string(w.layout.runtime_log()).is_ok_and(|t| {
