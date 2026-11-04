@@ -389,6 +389,11 @@ fn read_line(r: impl Read) -> std::io::Result<Option<Vec<u8>>> {
 
 type Waker = Arc<Mutex<Option<Box<dyn Fn() + Send>>>>;
 
+/// Runs on the answering thread after a command is queued and before its reply
+/// is written. Tests hold that write so drop waits for it.
+#[cfg(test)]
+type BeforeReply = Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>;
+
 /// What a connection handler needs.
 #[derive(Clone)]
 struct Serve {
@@ -403,6 +408,9 @@ struct Serve {
     peer_uid: Option<u32>,
     /// Connections whose reply has not been written yet.
     inflight: Arc<AtomicUsize>,
+    /// See [`BeforeReply`].
+    #[cfg(test)]
+    before_reply: BeforeReply,
 }
 
 /// One accepted connection whose reply is still being written.
@@ -460,6 +468,15 @@ impl Serve {
         };
         let mut out = serde_json::to_string(&reply).unwrap_or_default();
         out.push('\n');
+        #[cfg(test)]
+        if let Some(hook) = self
+            .before_reply
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            hook();
+        }
         let _ = conn.write_all(out.as_bytes());
         let _ = conn.flush();
     }
@@ -481,8 +498,12 @@ pub struct Primary {
     thread: Option<JoinHandle<()>>,
     /// Whether this process wrote `instance.json` (and so removes it).
     wrote_info: bool,
-    /// Replies still being written. Drop waits for these before the lock is given back.
+    /// Replies still being written. Drop waits for these, on the same deadline as
+    /// the channel thread, before the lock is given back.
     inflight: Arc<AtomicUsize>,
+    /// See [`BeforeReply`].
+    #[cfg(test)]
+    before_reply: BeforeReply,
     /// Called at the end of [`Drop::drop`], before the lock file field is destroyed.
     /// That field drop is what releases the OS lock, and it happens after `drop`
     /// returns, so a stamp taken after `drop(primary)` can be later than the next
@@ -519,6 +540,8 @@ impl Primary {
             wrote_info: false,
             inflight: inflight.clone(),
             #[cfg(test)]
+            before_reply: Arc::default(),
+            #[cfg(test)]
             on_releasing: None,
         };
         let token = match random_hex(32) {
@@ -535,6 +558,8 @@ impl Primary {
             closing,
             peer_uid,
             inflight,
+            #[cfg(test)]
+            before_reply: p.before_reply.clone(),
         };
         let opened = imp::listen(layout, &token, serve, stop).and_then(|(endpoint, thread)| {
             p.endpoint = Some(endpoint.clone());
@@ -597,16 +622,29 @@ impl Primary {
     pub fn cancel_closing(&self) {
         *self.closing.lock().unwrap_or_else(|e| e.into_inner()) = false;
     }
+
+    /// Runs `hook` on the answering thread, after a command is queued and before
+    /// its reply is written.
+    #[cfg(test)]
+    pub(crate) fn set_before_reply(&self, hook: impl FnMut() + Send + 'static) {
+        *self.before_reply.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+    }
 }
 
 impl Drop for Primary {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        // The command is queued before its reply is written. A process that
+        // stops as soon as it sees the command (the stand-in test does) used to
+        // exit here and cut that write off. The launch read a line with no
+        // newline, treated the forward as failed, and took the lock. Finish the
+        // replies first. The channel thread looks at `stop` only between
+        // connections, so join it as well: connect until it has seen `stop` (one
+        // wake could come before it waits again). Both waits share `until`. A
+        // stuck thread and a stuck client together hold the lock for one
+        // [`ANSWER_LIMIT`], not one each.
+        let until = Instant::now() + ANSWER_LIMIT;
         if let Some(t) = self.thread.take() {
-            // The channel thread looks at `stop` only between connections: connect until
-            // it has seen it (one wake could come before it waits again). Bounded, so a
-            // stuck thread cannot hold up the app's end.
-            let until = Instant::now() + ANSWER_LIMIT;
             loop {
                 if let Some(endpoint) = &self.endpoint {
                     imp::wake(endpoint);
@@ -621,14 +659,7 @@ impl Drop for Primary {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
-        // The command is queued before its reply is written. A process that
-        // stops as soon as it sees the command (the stand-in test does) used to
-        // exit here and cut that write off. The launch read a line with no
-        // newline, treated the forward as failed, and took the lock. Finish the
-        // replies first; the same bound as one answer, so a stuck client cannot
-        // hold the lock.
-        let replies = Instant::now() + ANSWER_LIMIT;
-        while self.inflight.load(Ordering::SeqCst) > 0 && Instant::now() < replies {
+        while self.inflight.load(Ordering::SeqCst) > 0 && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
         }
         // The OS lock is the `_lock` field, destroyed after this function returns.
@@ -1558,6 +1589,53 @@ mod tests {
         let peer = std::thread::spawn(move || start(Some(&other), &open(abs())));
         assert!(p.recv_timeout(Duration::from_secs(2)).is_some());
         drop(p);
+        assert!(matches!(peer.join().unwrap(), Start::Forwarded));
+    }
+
+    /// The reply write is held until after drop has started. Drop returns only
+    /// once that write has finished, which is the wait on replies still in
+    /// flight. Without that wait, drop returns while the reply is still held.
+    #[test]
+    fn a_delayed_reply_is_written_before_drop_returns() {
+        let (_tmp, layout) = layout();
+        let p = primary(&layout);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let written = Arc::new(Mutex::new(None));
+        let stamp = Arc::clone(&written);
+        p.set_before_reply(move || {
+            let _ = entered_tx.send(());
+            // Unblocks even when this test has already failed, so the answering
+            // thread does not keep the process alive.
+            let _ = release_rx.recv_timeout(Duration::from_secs(3));
+            *stamp.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        });
+        let other = Layout::new(layout.root.clone());
+        let peer = std::thread::spawn(move || start(Some(&other), &open(abs())));
+        assert!(p.recv_timeout(Duration::from_secs(2)).is_some());
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the reply write was not held");
+        // Release only after drop is waiting, so the write cannot finish first
+        // by racing the test thread.
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = release_tx.send(());
+        });
+        let started = Instant::now();
+        drop(p);
+        let returned = Instant::now();
+        let wrote = *written.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            wrote.is_some_and(|t| t <= returned),
+            "drop returned before the reply was written ({:?})",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(250),
+            "drop did not wait for the reply: {:?}",
+            started.elapsed()
+        );
         assert!(matches!(peer.join().unwrap(), Start::Forwarded));
     }
 
