@@ -105,6 +105,10 @@ pub enum Hook {
     StopAll,
     /// A server is about to be started; the state is already "starting".
     Start,
+    /// A user-file server is about to read the stamp it will store. The launch
+    /// was already planned, so the file was present then. Tests hide it here:
+    /// the read can still miss it, which is the race a real start can lose.
+    ReadStamp,
     /// A request for a server was received and is not handled yet.
     Ensure,
     /// The state is "stopping"; the server is not ended yet.
@@ -1858,6 +1862,9 @@ impl Worker {
         // cannot see the file keeps the reading from the request that
         // restarted it, when that reading is this path.
         let file = if launch.feature.is_none() {
+            // After the launch was planned. A test hides the file here, the
+            // same window a real start can lose when the file is replaced.
+            self.hook(Hook::ReadStamp);
             let seen = ModelFile::see(&launch.model);
             let remembered = self
                 .take_restart_file(launch.role)
@@ -2647,6 +2654,339 @@ mod tests {
             stored.same_as(&real),
             "the running user-file server takes the matching reading"
         );
+    }
+
+    /// The request that restarts a server keeps its reading, and the next real
+    /// start uses it when that start cannot see the file. The start after that
+    /// has consumed the reading. Another path, another role, and a failed open
+    /// are not stored. [`RuntimeSupervisor::model_changed`] drops only this
+    /// role's reading.
+    ///
+    /// Hiding the file at [`Hook::ReadStamp`] is the race itself: the launch
+    /// was planned while the file was here. A stand-in answers `/health` on
+    /// the port the supervisor picked, so this goes through [`Worker::spawn_and_wait`].
+    #[test]
+    fn a_real_start_stores_the_remembered_reading_once() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::llm::launch::{EmbedSource, Seen};
+        use crate::llm::store::RuntimeRecord;
+        use crate::search::engine::{override_next_seen, LocalModels, Models};
+        use crate::search::models::{EmbedModel, MODEL_CHANGING};
+
+        fn diverge(path: &std::path::Path, remembered: &ModelFile) {
+            std::fs::write(
+                path,
+                b"model one rewritten so a live read is a different file",
+            )
+            .unwrap();
+            let live = ModelFile::of(path).expect("the rewritten file");
+            assert!(
+                !live.same_as(remembered),
+                "the file on disk is no longer the remembered reading"
+            );
+        }
+
+        fn flag<'a>(args: &'a [String], name: &str) -> &'a str {
+            args.windows(2)
+                .find(|pair| pair[0] == name)
+                .map(|pair| pair[1].as_str())
+                .unwrap_or("")
+        }
+
+        fn answer(mut stream: TcpStream, alias: &str) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let Ok(peer) = stream.try_clone() else {
+                return;
+            };
+            let mut reader = BufReader::new(peer);
+            let mut first = String::new();
+            if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                return;
+            }
+            let path = first.split_whitespace().nth(1).unwrap_or("");
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            let body = if path == "/v1/models" {
+                format!(r#"{{"object":"list","data":[{{"id":"{alias}"}}]}}"#)
+            } else {
+                r#"{"status":"ok"}"#.to_string()
+            };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.flush();
+        }
+
+        /// Keeps the port open in this process. The supervisor still wants a
+        /// live child, so the command only has to stay up.
+        fn stand_in(args: &[String]) -> Command {
+            let port: u16 = flag(args, "--port").parse().unwrap_or(0);
+            let alias = flag(args, "--alias").to_string();
+            let mut bound = None;
+            for _ in 0..20 {
+                match TcpListener::bind(("127.0.0.1", port)) {
+                    Ok(listener) => {
+                        bound = Some(listener);
+                        break;
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            if let Some(listener) = bound {
+                std::thread::spawn(move || {
+                    for conn in listener.incoming() {
+                        let Ok(stream) = conn else { continue };
+                        let alias = alias.clone();
+                        std::thread::spawn(move || answer(stream, &alias));
+                    }
+                });
+                let mut cmd = Command::new("sleep");
+                cmd.arg("3600");
+                cmd
+            } else {
+                Command::new("false")
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = crate::llm::store::Layout::new(tmp.path().join("data"));
+        let model = tmp.path().join("m.gguf");
+        std::fs::write(&model, b"model one").unwrap();
+        let real = ModelFile::of(&model).expect("the model file");
+        let other_path = tmp.path().join("other.gguf");
+        std::fs::write(&other_path, b"model two").unwrap();
+        let other = ModelFile::of(&other_path).expect("the other file");
+        assert_ne!(other.path, real.path);
+
+        let exe = layout
+            .runtime_root()
+            .join("llama-b0-test")
+            .join("bin")
+            .join("llama-server");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"not run").unwrap();
+        let mut state = InstalledState::default();
+        state.runtimes.insert(
+            "llama-b0-test".into(),
+            RuntimeRecord {
+                tag: "b0".into(),
+                platform: "test".into(),
+                archive_sha256: "0".repeat(64),
+                exe_rel_path: "bin/llama-server".into(),
+            },
+        );
+        state.save(&layout).unwrap();
+
+        let hide = Arc::new(AtomicBool::new(false));
+        let hide_flag = hide.clone();
+        let hide_path = model.clone();
+        let mut cfg = SupervisorConfig::new(layout.clone());
+        cfg.launcher = Arc::new(move |_launch, args| stand_in(args));
+        cfg.load_timeout = Duration::from_secs(10);
+        cfg.poll = Duration::from_millis(20);
+        cfg.health_every = Duration::from_secs(60);
+        cfg.stop_idle = Duration::from_secs(3600);
+        cfg.grace = Duration::from_millis(50);
+        cfg.swap_wait = Duration::from_secs(2);
+        cfg.request_timeout = Duration::from_millis(200);
+        cfg.restart_backoff = vec![Duration::from_millis(20)];
+        cfg.test_hook = Some(Arc::new(move |at| {
+            if at == Hook::ReadStamp && hide_flag.load(Ordering::SeqCst) {
+                let _ = std::fs::remove_file(&hide_path);
+            }
+        }));
+        let sup = register(cfg);
+        struct Stop(Arc<RuntimeSupervisor>);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                self.0.shutdown();
+            }
+        }
+        let _stop = Stop(sup.clone());
+        sup.set_embed_choice(Some(EmbedChoice {
+            source: EmbedSource::File(model.clone()),
+            context: 512,
+            pooling: None,
+        }));
+
+        let embed_model = EmbedModel {
+            file: Some(model.clone()),
+            feature: None,
+            ..EmbedModel::default()
+        };
+        let models = LocalModels {
+            layout: layout.clone(),
+        };
+        let start_missing = || -> Option<ModelFile> {
+            if !model.is_file() {
+                std::fs::write(&model, b"model one").unwrap();
+            }
+            hide.store(true, Ordering::SeqCst);
+            // A fork in another test holds a copy of this lock until it execs.
+            // That copy is gone in a moment; try again instead of failing the start.
+            let until = Instant::now() + Duration::from_secs(5);
+            let started = loop {
+                match sup.endpoint(Role::Embed) {
+                    Ok(ep) => break ep,
+                    Err(RuntimeError::Busy(_)) if Instant::now() < until => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(e) => panic!(
+                        "the server did not start: {}\n{}",
+                        e.message(false),
+                        sup.status().log_tail.join("\n")
+                    ),
+                }
+            };
+            hide.store(false, Ordering::SeqCst);
+            let stored = started.model_file().cloned();
+            drop(started);
+            stored
+        };
+        let settle = || {
+            assert!(
+                sup.stop_all_and_wait(Duration::from_secs(5)),
+                "the server did not stop"
+            );
+        };
+
+        // A failed open is a file reading, and it must not be kept. Replacing
+        // the guard with `true` would store it and the next missing start
+        // would start on that failed open.
+        let failed = ModelFile {
+            path: model.clone(),
+            size: real.size.saturating_add(1),
+            modified: real.modified,
+            node: [0; 4],
+            node_known: false,
+            change_known: false,
+        };
+        assert!(failed.open_failed());
+        let mut stored_meta = real.clone();
+        stored_meta.size = real.size.saturating_add(9);
+        sup.ready_for_test(None, Some(stored_meta));
+        override_next_seen(Seen::File(failed.clone()));
+        let err = models
+            .embed(&embed_model, &["hello".into()], false)
+            .expect_err("a different size restarts");
+        assert_eq!(err, MODEL_CHANGING);
+        assert!(
+            sup.restart_file_for_test(Role::Embed).is_none(),
+            "a failed open is not the reading kept for the next start"
+        );
+        settle();
+        assert!(
+            start_missing().is_none(),
+            "a failed open is not what the next missing start stores"
+        );
+
+        // The file was missing when the server started, and this request sees
+        // it. That reading is kept. The following start cannot see the file
+        // (it was rewritten, then hidden) and stores this reading, not the
+        // bytes now on disk and not nothing.
+        settle();
+        std::fs::write(&model, b"model one").unwrap();
+        let real = ModelFile::of(&model).expect("the file is back");
+        {
+            let mut g = sup.shared.lock();
+            g.state = RuntimeState::Ready(Role::Embed);
+            g.ready = Some(Ready {
+                role: Role::Embed,
+                feature: None,
+                file: None,
+                port: 1,
+                key: SecretString::default(),
+                caps: Capabilities {
+                    embeddings: true,
+                    ..Capabilities::default()
+                },
+            });
+        }
+        let err = models
+            .embed(&embed_model, &["hello".into()], false)
+            .expect_err("a file that was missing at the start restarts");
+        assert_eq!(err, MODEL_CHANGING);
+        let remembered = sup
+            .restart_file_for_test(Role::Embed)
+            .expect("the request's reading is kept");
+        assert!(remembered.same_as(&real));
+        diverge(&model, &real);
+        let stored = start_missing().expect("the missing start stores the reading");
+        assert!(
+            stored.same_as(&real),
+            "the start that cannot see the file stores the remembered reading"
+        );
+        assert!(
+            sup.restart_file_for_test(Role::Embed).is_none(),
+            "the start consumes the reading"
+        );
+
+        // The next start finds nothing left. Copying the reading instead of
+        // taking it would store it again.
+        settle();
+        diverge(&model, &real);
+        assert!(
+            start_missing().is_none(),
+            "the reading was consumed; the next missing start stores nothing"
+        );
+
+        // A reading of another file is taken and then refused: this start's
+        // path is not that path.
+        settle();
+        diverge(&model, &real);
+        sup.model_changed_with(Role::Embed, Some(&other));
+        assert!(
+            start_missing().is_none(),
+            "a reading of another path is not stored"
+        );
+        assert!(
+            sup.restart_file_for_test(Role::Embed).is_none(),
+            "the other path was still consumed"
+        );
+
+        // Another role's reading stays put, and this start does not use it.
+        settle();
+        diverge(&model, &real);
+        sup.model_changed_with(Role::Script, Some(&real));
+        assert!(
+            start_missing().is_none(),
+            "another role's reading is not stored for embed"
+        );
+        let kept = sup
+            .restart_file_for_test(Role::Script)
+            .expect("the other role keeps its reading");
+        assert!(kept.same_as(&real));
+
+        // model_changed of this role drops the reading. An empty
+        // model_changed, or clearing only a different role, would leave it
+        // for the start.
+        settle();
+        diverge(&model, &real);
+        sup.model_changed_with(Role::Embed, Some(&real));
+        sup.model_changed(Role::Embed);
+        assert!(
+            sup.restart_file_for_test(Role::Embed).is_none(),
+            "model_changed drops this role's reading"
+        );
+        assert!(start_missing().is_none(), "a dropped reading is not stored");
+
+        // model_changed of another role leaves this role's reading in place.
+        settle();
+        diverge(&model, &real);
+        sup.model_changed_with(Role::Embed, Some(&real));
+        sup.model_changed(Role::Script);
+        let stored = start_missing().expect("the other role's change does not drop the reading");
+        assert!(stored.same_as(&real));
     }
 
     fn blob(sha: &str) -> BlobRef {

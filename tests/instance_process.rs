@@ -70,9 +70,11 @@ fn role() {
                 .ok()
                 .and_then(|n| n.parse().ok())
                 .unwrap_or(0);
-            let until = Instant::now() + Duration::from_secs(20);
+            // Stay the main process until every peer has forwarded. Giving up
+            // on a clock lets a launch that is still starting take the lock
+            // after this one exits and become a second main process.
             let mut got = 0;
-            while got < expect && Instant::now() < until {
+            while got < expect {
                 if let Some(Command::OpenWindow { dir, .. }) =
                     p.recv_timeout(Duration::from_millis(100))
                 {
@@ -218,7 +220,7 @@ fn of_eight_launches_at_once_one_is_the_main_process_and_gets_all_others() {
     let mut forwarded = 0;
     let mut got = BTreeSet::new();
     for l in launches {
-        let (lines, status) = l.finish(Duration::from_secs(30));
+        let (lines, status) = l.finish(Duration::from_secs(60));
         assert!(status.success(), "{:?}", lines);
         if has(&lines, "PRIMARY") {
             primaries += 1;
