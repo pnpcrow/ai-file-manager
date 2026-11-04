@@ -188,9 +188,13 @@ pub struct ModelFile {
     pub node: [i64; 4],
     /// False when the id could not be read. With a change time that was read,
     /// that is not a different file: a failed id must not on its own restart
-    /// the server. With no change time either, the stamp is a failed open and
-    /// is not kept.
+    /// the server. With no change time either, the stamp is only the path,
+    /// size and modified time from a failed open.
     pub node_known: bool,
+    /// True when `node[3]` was read. Zero is then a real change time (FAT,
+    /// exFAT, some SMB), not a failed open. False when the read did not
+    /// happen: `node[3]` is zero and must not be treated as that volume's value.
+    pub change_known: bool,
 }
 
 impl ModelFile {
@@ -200,7 +204,9 @@ impl ModelFile {
     pub fn of(path: &std::path::Path) -> Option<ModelFile> {
         match Self::see(path) {
             Seen::File(stamp) => Some(stamp),
-            Seen::Unopened | Seen::Missing => None,
+            // Metadata from a failed open is not an identity. Callers that
+            // need the size use [`Seen`].
+            Seen::Unopened(_) | Seen::Missing => None,
         }
     }
 
@@ -214,6 +220,9 @@ impl ModelFile {
             modified: m.modified().ok(),
             node: node_of(path, &m),
             node_known: true,
+            // `ctime` is always part of the metadata. Zero nanoseconds is a
+            // real value, not an unread change time.
+            change_known: true,
         })
     }
 
@@ -234,10 +243,21 @@ impl ModelFile {
         }
     }
 
-    /// A failed attribute open: the id is unknown and the change time was not
-    /// read. Not a stamp to keep, and not the same as a later reading.
+    /// A failed attribute open kept only as path, size and modified time.
+    /// The id was not read and neither was the change time. A successful open
+    /// whose change time is zero is not this: [`change_known`](Self::change_known)
+    /// is set, and the stamp stays.
     pub(crate) fn open_failed(&self) -> bool {
-        !self.node_known && self.node[3] == 0
+        !self.node_known && !self.change_known
+    }
+
+    /// Path, size and modified time, without the file id or the change time.
+    pub(crate) fn meta(&self) -> FileMeta {
+        FileMeta {
+            path: self.path.clone(),
+            size: self.size,
+            modified: self.modified,
+        }
     }
 
     /// Whether this is the same file `other` was taken from. An unknown id is
@@ -254,14 +274,25 @@ impl ModelFile {
     }
 
     fn same_node(&self, other: &ModelFile) -> bool {
-        // A failed open would otherwise match every later change time
-        // ([`change_time_same`] treats zero as "not read") and a stale server
-        // would be kept (issue #43).
+        // A failed open has no change time. It must not match every later one
+        // ([`change_time_same`] treats zero as "not read").
         if self.open_failed() || other.open_failed() {
             return false;
         }
         if self.node_known && other.node_known {
-            return known_nodes_match(self.node, other.node);
+            if self.node[..3] != other.node[..3] {
+                return false;
+            }
+            return same_change(self, other);
+        }
+        // No file id on at least one side. A change time that was read still
+        // tells a rewrite apart, except zero: a volume that reports no change
+        // time (FAT, exFAT, some SMB) is compared by size and modified time.
+        if self.change_known && other.change_known {
+            if self.node[3] == 0 || other.node[3] == 0 {
+                return true;
+            }
+            return self.node[3] == other.node[3];
         }
         change_time_same(self.node[3], other.node[3])
     }
@@ -269,7 +300,7 @@ impl ModelFile {
     /// On Windows, copies `now`'s change time when this stamp's id is known,
     /// its change time was not read, and `now` is the same path, size, modified
     /// time and id with a real change time. A missing change time matches every
-    /// later one ([`known_nodes_match`]), so without this a rewrite that keeps
+    /// later one ([`same_change`]), so without this a rewrite that keeps
     /// the id, size and modified time is never seen. The first reading still
     /// counts as the same file. On Unix `node[3]` is nanoseconds and zero is a
     /// real value, so this does nothing. Returns whether the stamp changed.
@@ -280,6 +311,7 @@ impl ModelFile {
         #[cfg(windows)]
         {
             self.node[3] = time;
+            self.change_known = true;
             true
         }
         #[cfg(not(windows))]
@@ -295,27 +327,13 @@ fn change_time_same(a: i64, b: i64) -> bool {
     a == 0 || b == 0 || a == b
 }
 
-/// Both ids were read. On Windows a change time of zero means `FileBasicInfo`
-/// failed, so it is not a difference: the next successful read would otherwise
-/// restart the server once. The caller stores that change time
-/// ([`ModelFile::adopt_change_time`]) so a later rewrite is a difference.
-/// On Unix `node[3]` is the change time's nanoseconds, and zero is a real value.
-fn known_nodes_match(a: [i64; 4], b: [i64; 4]) -> bool {
-    #[cfg(windows)]
-    {
-        a[..3] == b[..3] && change_time_same(a[3], b[3])
-    }
-    #[cfg(not(windows))]
-    {
-        a == b
-    }
-}
-
 /// The change time to store when `stored` has a known id but no change time
 /// and `now` is that same file with one. See [`ModelFile::adopt_change_time`].
 fn change_time_learned(stored: &ModelFile, now: &ModelFile) -> Option<i64> {
     (stored.node_known
         && now.node_known
+        && !stored.change_known
+        && now.change_known
         && stored.node[3] == 0
         && now.node[3] != 0
         && stored.path == now.path
@@ -325,23 +343,84 @@ fn change_time_learned(stored: &ModelFile, now: &ModelFile) -> Option<i64> {
         .then_some(now.node[3])
 }
 
+/// `stored` with the change time from `now`, when that time was missing and
+/// has now been read. `None` when there is nothing to copy. A genuine zero
+/// ([`ModelFile::change_known`]) is not overwritten.
+pub(crate) fn stamp_learning_change(stored: &ModelFile, now: &ModelFile) -> Option<ModelFile> {
+    let time = change_time_learned(stored, now)?;
+    let mut updated = stored.clone();
+    updated.node[3] = time;
+    updated.change_known = true;
+    Some(updated)
+}
+
+/// Both ids were read. An unread change time matches a later one on Windows
+/// so the stamp can learn it. A change time that was read, including zero,
+/// has to be the same value.
+fn same_change(a: &ModelFile, b: &ModelFile) -> bool {
+    if a.change_known && b.change_known {
+        return a.node[3] == b.node[3];
+    }
+    #[cfg(windows)]
+    {
+        change_time_same(a.node[3], b.node[3])
+    }
+    #[cfg(not(windows))]
+    {
+        // Zero nanoseconds was read. It is not filled in later.
+        a.node[3] == b.node[3]
+    }
+}
+
+/// Path, size and modified time of a model file. Kept when the attribute
+/// open fails, so a later change of size or time is still visible.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileMeta {
+    pub path: PathBuf,
+    pub size: u64,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+impl FileMeta {
+    pub(crate) fn same_place(&self, other: &FileMeta) -> bool {
+        self.path == other.path && self.size == other.size && self.modified == other.modified
+    }
+
+    /// A stamp that remembers this metadata and nothing else. Not a file id
+    /// and not a change time, so [`ModelFile::same_as`] does not treat it as
+    /// a later reading.
+    pub(crate) fn into_stamp(self) -> ModelFile {
+        ModelFile {
+            path: self.path,
+            size: self.size,
+            modified: self.modified,
+            node: [0; 4],
+            node_known: false,
+            change_known: false,
+        }
+    }
+}
+
 /// How the attribute open of a model file turned out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Seen {
-    /// A stamp worth comparing. Not a failed open.
+    /// A stamp worth comparing. A change time of zero that was actually read
+    /// is this, not a failed open.
     File(ModelFile),
-    /// The attribute open failed, or it produced no id and no change time.
-    /// Not stored as `[0; 4]`. The next request reads again.
-    Unopened,
-    /// The file cannot be seen.
+    /// The attribute open failed. `Some` is the path, size and modified time
+    /// when `metadata` still worked. Not a `[0; 4]` node.
+    Unopened(Option<FileMeta>),
+    /// The file cannot be seen, including when the open failed with not-found.
     Missing,
 }
 
 /// What one request does with the stamp from when the server started.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RequestStamp {
-    /// Keep serving. `learn` is a reading to store when the start had none.
-    Serve { learn: Option<ModelFile> },
+    /// Keep serving. `store` is a stamp to remember: a real reading whose
+    /// size and modified time match the start, or a change time learned for
+    /// a known id. A failed open does not put a change time here.
+    Serve { store: Option<ModelFile> },
     /// The file cannot be seen and there is no stamp to compare. The server
     /// is not restarted; there is nothing new to start on.
     Wait,
@@ -349,52 +428,141 @@ pub(crate) enum RequestStamp {
     Restart,
 }
 
-/// The stamp to keep after an attribute open.
+/// Whether the index key should be read again while the attribute open fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnopenedHold {
+    /// Same path, size and modified time, or nothing to compare. Do not read
+    /// the key on this tick.
+    Wait,
+    /// Size or modified time changed. Read the key.
+    Reread,
+}
+
+/// Turns an attribute open into [`Seen`]. `NotFound` is missing even when
+/// metadata was also passed. Any other error keeps that metadata. A stamp
+/// whose id and change time were both unread becomes [`Seen::Unopened`] with
+/// its path, size and modified time, not [`Seen::File`].
 ///
-/// `opened` is false when the open itself failed. `stamp` is what metadata
-/// (and, when the open worked, the id and change time) could fill in. A
-/// failed open is not kept. `[0; 4]` with an unknown id used to compare equal
-/// to a later real file of the same size and time, so a stale server stayed.
-pub(crate) fn stamp_after_open(opened: bool, stamp: Option<ModelFile>) -> Option<ModelFile> {
-    if !opened {
-        return None;
+/// [`see_windows`](self::see_windows) is the caller. Linux has no separate
+/// attribute open, so a non-test Linux build does not reach this.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn classify_open(
+    error: Option<std::io::ErrorKind>,
+    meta: Option<FileMeta>,
+    read: Option<ModelFile>,
+) -> Seen {
+    if error == Some(std::io::ErrorKind::NotFound) {
+        return Seen::Missing;
     }
-    stamp.filter(|stamp| !stamp.open_failed())
+    if error.is_some() {
+        return match meta {
+            Some(meta) => Seen::Unopened(Some(meta)),
+            None => Seen::Missing,
+        };
+    }
+    match read {
+        Some(stamp) if !stamp.open_failed() => Seen::File(stamp),
+        Some(stamp) => Seen::Unopened(Some(stamp.meta())),
+        None => match meta {
+            Some(meta) => Seen::Unopened(Some(meta)),
+            None => Seen::Missing,
+        },
+    }
 }
 
-/// The stamp stored when the server starts. A failed open is dropped, so the
-/// next request reads the file again instead of comparing against `[0; 4]`.
-pub(crate) fn startup_stamp(read: Option<ModelFile>) -> Option<ModelFile> {
-    // `ModelFile::of` is already `None` when the open failed. Passing it
-    // through [`stamp_after_open`] also drops a `[0; 4]` stamp if one was built.
-    stamp_after_open(true, read)
+/// The stamp stored when the server starts. A failed open keeps its path,
+/// size and modified time, and not a `[0; 4]` node. The next request compares
+/// those and reads the id again.
+pub(crate) fn startup_stamp(seen: Seen) -> Option<ModelFile> {
+    match seen {
+        Seen::File(stamp) => Some(stamp),
+        Seen::Unopened(Some(meta)) => Some(meta.into_stamp()),
+        Seen::Unopened(None) | Seen::Missing => None,
+    }
 }
 
-/// `stored` is the stamp from server start (`None` when the open failed and
-/// nothing was kept). `seen` is this request's reading.
+/// `stored` is the stamp from server start. A failed open is stored as
+/// metadata only. `seen` is this request's reading.
 ///
-/// A failed open is not a stamp and not a different file, so the server is
-/// not restarted for it. When this request reads a real stamp and none was
-/// stored, that stamp is remembered and the request after this one compares
-/// against it. A zero change time on a failed open is never "the same".
+/// A different size or modified time restarts the server. The same metadata
+/// keeps serving and does not copy a change time onto the failed open. A
+/// real reading is stored only when its path, size and modified time match
+/// the metadata from the start. Repeated failed opens with that same
+/// metadata do not restart.
 pub(crate) fn request_stamp(stored: Option<&ModelFile>, seen: Seen) -> RequestStamp {
-    let stored = stored.filter(|stamp| !stamp.open_failed());
     let seen = match seen {
-        Seen::File(stamp) if stamp.open_failed() => Seen::Unopened,
+        Seen::File(stamp) if stamp.open_failed() => Seen::Unopened(Some(stamp.meta())),
         other => other,
     };
+    if let Some(restart) = metadata_restart(stored, &seen) {
+        return restart;
+    }
     match (stored, seen) {
-        (Some(stored), Seen::File(now)) if stored.same_as(&now) => {
-            RequestStamp::Serve { learn: None }
+        (Some(stored), Seen::File(now)) if stored.open_failed() => {
+            if stored.meta().same_place(&now.meta()) {
+                RequestStamp::Serve { store: Some(now) }
+            } else {
+                RequestStamp::Wait
+            }
         }
+        (Some(stored), Seen::File(now)) if stored.same_as(&now) => RequestStamp::Serve {
+            store: stamp_learning_change(stored, &now),
+        },
         (Some(stored), Seen::File(now)) if stored.path == now.path => RequestStamp::Restart,
         // Another path is another model. The caller that switched models
         // already restarts the server; this request only waits.
         (Some(_), Seen::File(_)) => RequestStamp::Wait,
-        (None, Seen::File(now)) => RequestStamp::Serve { learn: Some(now) },
-        (_, Seen::Unopened) => RequestStamp::Serve { learn: None },
+        // No metadata from the start. Do not learn a file whose size was
+        // never seen.
+        (None, Seen::File(_)) => RequestStamp::Serve { store: None },
+        (_, Seen::Unopened(_)) => RequestStamp::Serve { store: None },
         (Some(_), Seen::Missing) => RequestStamp::Restart,
         (None, Seen::Missing) => RequestStamp::Wait,
+    }
+}
+
+/// Size or modified time changed on the same path: the server is running a
+/// different file. `None` when they still match, or there is nothing to compare.
+fn metadata_restart(stored: Option<&ModelFile>, seen: &Seen) -> Option<RequestStamp> {
+    let stored = stored?;
+    let now = match seen {
+        Seen::File(stamp) => stamp.meta(),
+        Seen::Unopened(Some(meta)) => meta.clone(),
+        Seen::Unopened(None) | Seen::Missing => return None,
+    };
+    (stored.path == now.path && !stored.meta().same_place(&now)).then_some(RequestStamp::Restart)
+}
+
+/// While the attribute open keeps failing: read the key when the size or the
+/// modified time changed, and not on every tick when they did not.
+pub(crate) fn hold_for_unopened(stored: Option<&FileMeta>, now: Option<&FileMeta>) -> UnopenedHold {
+    match (stored, now) {
+        (Some(stored), Some(now)) if stored.path == now.path && !stored.same_place(now) => {
+            UnopenedHold::Reread
+        }
+        _ => UnopenedHold::Wait,
+    }
+}
+
+/// Whether `now` may replace the stamp the server started with. A different
+/// file is refused. A failed open is refused. A real reading may replace
+/// metadata from the start when the size and modified time match, and a
+/// known id may gain the change time it did not have.
+pub(crate) fn may_store_started(current: Option<&ModelFile>, now: &ModelFile) -> bool {
+    if now.open_failed() {
+        return false;
+    }
+    match current {
+        None => true,
+        Some(stored) if stored.open_failed() => stored.meta().same_place(&now.meta()),
+        Some(stored) => {
+            stored.node_known
+                && now.node_known
+                && !stored.change_known
+                && now.change_known
+                && stored.meta().same_place(&now.meta())
+                && stored.node[..3] == now.node[..3]
+        }
     }
 }
 
@@ -412,14 +580,22 @@ fn node_of(_: &std::path::Path, m: &fs::Metadata) -> [i64; 4] {
 /// last-write time: a rewrite that puts the modified time back still moves the
 /// change time, and the last-write time is already [`ModelFile::modified`].
 /// When the id cannot be read (FAT, some SMB) the change time is kept anyway.
-/// A failed open is not a stamp. Metadata alone would be `[0; 4]` with the id
-/// unknown, and that would match a later real file. The next request reads
-/// again instead (issue #43).
+/// A failed open is not a `[0; 4]` node. Path, size and modified time are
+/// kept when `metadata` works, and the next request reads the id again
+/// (issue #43). A change time of zero that `FileBasicInfo` actually returned
+/// is a real reading.
 #[cfg(windows)]
 fn see_windows(path: &std::path::Path) -> Seen {
     let file = match open_for_attributes(path) {
         Ok(file) => file,
-        Err(_) => return Seen::Unopened,
+        Err(e) => {
+            let meta = fs::metadata(path).ok().map(|m| FileMeta {
+                path: path.to_path_buf(),
+                size: m.len(),
+                modified: m.modified().ok(),
+            });
+            return classify_open(Some(e.kind()), meta, None);
+        }
     };
     // The handle is open. Its own metadata can still fail; the path's
     // metadata is the fallback, and the id and change time already read from
@@ -443,13 +619,9 @@ fn see_windows(path: &std::path::Path) -> Seen {
         modified: m.modified().ok(),
         node,
         node_known: id.is_some(),
+        change_known: change.is_some(),
     };
-    match stamp_after_open(true, Some(stamp)) {
-        Some(stamp) => Seen::File(stamp),
-        // Opened, but no id and no change time. Same as a failed open: do not
-        // keep `[0; 4]`.
-        None => Seen::Unopened,
-    }
+    classify_open(None, Some(stamp.meta()), Some(stamp))
 }
 
 /// Opens `path` with access 0, every share flag, and `FILE_FLAG_BACKUP_SEMANTICS`.
@@ -713,7 +885,14 @@ mod tests {
             modified: None,
             node,
             node_known: known,
+            // Zero with an unknown id is a failed open. Zero with a known id
+            // is an unread change time. A non-zero change time was read.
+            change_known: node[3] != 0,
         }
+    }
+
+    fn meta_of(stamp: &ModelFile) -> FileMeta {
+        stamp.meta()
     }
 
     /// An unknown id is not another file when its change time was read. A
@@ -726,6 +905,7 @@ mod tests {
         let mut unknown = known.clone();
         unknown.node = [0; 4];
         unknown.node_known = false;
+        unknown.change_known = false;
         assert!(unknown.open_failed());
         assert!(!known.same_as(&unknown));
 
@@ -753,9 +933,8 @@ mod tests {
         }
     }
 
-    /// A failed attribute open (`[0; 4]`, id unknown) is not the same file as
-    /// a later real reading, even at the same path, size and modified time
-    /// (issue #43).
+    /// A failed attribute open is not the same file as a later real reading,
+    /// even at the same path, size and modified time (issue #43).
     #[test]
     fn a_failed_open_is_not_the_same_file_as_a_real_stamp() {
         let failed = file([0; 4], false);
@@ -774,67 +953,150 @@ mod tests {
         assert!(!with_time.same_as(&file([9, 1, 2, 101], true)));
     }
 
-    /// The start does not keep a failed open. The next request reads again
-    /// and remembers a real stamp, without restarting. A later rewrite does
-    /// (issue #43).
+    /// A volume with no file id that reports change time 0 is a real reading.
+    /// It is compared by size and modified time, and it is not a failed open.
+    #[test]
+    fn a_zero_change_time_on_a_volume_without_a_file_id_is_not_a_failed_open() {
+        let mut zero = file([0; 4], false);
+        zero.change_known = true;
+        assert!(
+            !zero.open_failed(),
+            "the change time was read, and it is zero"
+        );
+        assert!(
+            classify_open(None, Some(zero.meta()), Some(zero.clone())) == Seen::File(zero.clone())
+        );
+        let same = zero.clone();
+        assert!(zero.same_as(&same));
+        let mut bigger = zero.clone();
+        bigger.size += 1;
+        assert!(
+            !zero.same_as(&bigger),
+            "size is the comparison when change time is zero"
+        );
+        let mut later = zero.clone();
+        later.modified = Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(5));
+        assert!(!zero.same_as(&later));
+        // A non-zero change time on another reading of the same size is not
+        // a difference by itself: this volume has no change time to compare.
+        let mut timed = zero.clone();
+        timed.node[3] = 100;
+        assert!(zero.same_as(&timed));
+        // Two non-zero change times still tell a rewrite apart.
+        let mut other = timed.clone();
+        other.node[3] = 101;
+        assert!(!timed.same_as(&other));
+        // A failed open is not this reading.
+        let failed = file([0; 4], false);
+        assert!(failed.open_failed());
+        assert!(!zero.same_as(&failed));
+    }
+
+    /// The start keeps the size and modified time of a failed open. The next
+    /// request reads again. The same metadata does not restart and does not
+    /// learn a change time. A different size does restart. A real reading is
+    /// stored only when it matches that metadata (issue #43).
     #[test]
     fn a_failed_open_is_read_again_on_the_next_request() {
         let failed = file([0; 4], false);
         let real = file([9, 1, 2, 100], true);
-        let rewritten = file([9, 1, 2, 101], true);
+        let meta = meta_of(&real);
+        assert!(failed.open_failed());
 
-        // The open failed. The `[0; 4]` stamp metadata could have filled is
-        // not kept, at the open and again at start.
-        assert_eq!(stamp_after_open(false, Some(failed.clone())), None);
+        let stored = startup_stamp(Seen::Unopened(Some(meta.clone()))).expect("metadata is kept");
+        assert!(stored.open_failed());
+        assert_eq!(stored.size, meta.size);
+        assert_eq!(stored.modified, meta.modified);
+        assert_eq!(startup_stamp(Seen::Unopened(None)), None);
+        assert_eq!(startup_stamp(Seen::File(real.clone())), Some(real.clone()));
+        // Not-found is missing, even if some metadata was passed along.
         assert_eq!(
-            stamp_after_open(true, Some(failed.clone())),
-            None,
-            "an open that produced no id and no change time is not kept"
+            classify_open(Some(std::io::ErrorKind::NotFound), Some(meta.clone()), None),
+            Seen::Missing
         );
-        assert_eq!(startup_stamp(Some(failed.clone())), None);
-        assert_eq!(startup_stamp(Some(real.clone())), Some(real.clone()));
-        let stored = startup_stamp(stamp_after_open(false, Some(failed.clone())));
-        assert!(stored.is_none());
+        assert_eq!(
+            classify_open(
+                Some(std::io::ErrorKind::PermissionDenied),
+                Some(meta.clone()),
+                None
+            ),
+            Seen::Unopened(Some(meta.clone()))
+        );
 
-        // Still unopened: keep serving, do not restart, nothing new to store.
+        // Still unopened, same size: keep serving. Do not restart, and do not
+        // store a change time. Repeated failures stay here.
+        let again = Seen::Unopened(Some(meta.clone()));
+        for _ in 0..3 {
+            assert_eq!(
+                request_stamp(Some(&stored), again.clone()),
+                RequestStamp::Serve { store: None }
+            );
+        }
         assert_eq!(
-            request_stamp(stored.as_ref(), Seen::Unopened),
-            RequestStamp::Serve { learn: None }
+            hold_for_unopened(Some(&stored.meta()), Some(&meta)),
+            UnopenedHold::Wait
         );
-        // This request reads a real stamp. Remember it. Do not restart.
+
+        // The first real reading matches the start. Remember it. Its change
+        // time is the reading's own, not one copied onto the failed open.
         assert_eq!(
-            request_stamp(stored.as_ref(), Seen::File(real.clone())),
+            request_stamp(Some(&stored), Seen::File(real.clone())),
             RequestStamp::Serve {
-                learn: Some(real.clone())
+                store: Some(real.clone())
             }
         );
-        // A failed open that was stored anyway is replaced by the real
-        // reading, not treated as the same file and not restarted for.
+        assert!(may_store_started(Some(&stored), &real));
+        assert!(!may_store_started(Some(&real), &failed));
+
+        // A different size is not learned, at the start or while opens fail.
+        let mut bigger = real.clone();
+        bigger.size += 1;
         assert_eq!(
-            request_stamp(Some(&failed), Seen::File(real.clone())),
-            RequestStamp::Serve {
-                learn: Some(real.clone())
-            }
+            request_stamp(Some(&stored), Seen::File(bigger.clone())),
+            RequestStamp::Restart
         );
-        // The request after that compares against the reading just taken.
+        assert!(!may_store_started(Some(&stored), &bigger));
+        let bigger_meta = bigger.meta();
+        assert_eq!(
+            request_stamp(Some(&stored), Seen::Unopened(Some(bigger_meta.clone()))),
+            RequestStamp::Restart
+        );
+        assert_eq!(
+            request_stamp(Some(&real), Seen::Unopened(Some(bigger_meta.clone()))),
+            RequestStamp::Restart
+        );
+        assert_eq!(
+            hold_for_unopened(Some(&real.meta()), Some(&bigger_meta)),
+            UnopenedHold::Reread
+        );
+        let mut later = meta.clone();
+        later.modified = Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(9));
+        assert_eq!(
+            hold_for_unopened(Some(&meta), Some(&later)),
+            UnopenedHold::Reread
+        );
+
+        // No metadata was stored. Do not learn whatever size shows up first.
+        assert_eq!(
+            request_stamp(None, Seen::File(bigger)),
+            RequestStamp::Serve { store: None }
+        );
+
+        // After the real stamp is stored, the same file keeps serving and a
+        // rewrite restarts. A later open that fails with the same size does not.
         assert_eq!(
             request_stamp(Some(&real), Seen::File(real.clone())),
-            RequestStamp::Serve { learn: None }
+            RequestStamp::Serve { store: None }
         );
+        let rewritten = file([9, 1, 2, 101], true);
         assert_eq!(
             request_stamp(Some(&real), Seen::File(rewritten)),
             RequestStamp::Restart
         );
-        // A later open that fails is not a different file.
         assert_eq!(
-            request_stamp(Some(&real), Seen::Unopened),
-            RequestStamp::Serve { learn: None }
+            request_stamp(Some(&real), Seen::Unopened(Some(meta))),
+            RequestStamp::Serve { store: None }
         );
-        assert_eq!(
-            request_stamp(Some(&real), Seen::File(failed)),
-            RequestStamp::Serve { learn: None }
-        );
-        // The file is gone: start again. With no stamp, wait.
         assert_eq!(
             request_stamp(Some(&real), Seen::Missing),
             RequestStamp::Restart
@@ -845,6 +1107,24 @@ mod tests {
         assert_eq!(
             request_stamp(Some(&real), Seen::File(other_path)),
             RequestStamp::Wait
+        );
+
+        // A known id learns a change time. A failed open does not.
+        let unread = file([9, 1, 2, 0], true);
+        let learned = stamp_learning_change(&unread, &real).expect("the time is copied");
+        assert_eq!(learned.node[3], 100);
+        assert!(learned.change_known);
+        assert!(may_store_started(Some(&unread), &learned));
+        assert_eq!(stamp_learning_change(&stored, &real), None);
+        let genuine_zero = {
+            let mut zero = file([9, 1, 2, 0], true);
+            zero.change_known = true;
+            zero
+        };
+        assert_eq!(
+            stamp_learning_change(&genuine_zero, &real),
+            None,
+            "a change time of zero that was read is not unread"
         );
     }
 

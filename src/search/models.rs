@@ -552,13 +552,23 @@ mod tests {
         unknown.node = [9, 9, 9, change];
         unknown.node_known = false;
         if change == 0 {
-            assert!(!own(&a).runs_on(None, Some(&unknown)));
+            // The volume reported change time 0 and the id could not be read.
+            // That is still this file: size and modified time match.
+            assert!(unknown.change_known);
+            assert!(own(&a).runs_on(None, Some(&unknown)));
         } else {
             assert!(own(&a).runs_on(None, Some(&unknown)));
             unknown.node[3] = change.wrapping_add(1);
             assert!(!own(&a).runs_on(None, Some(&unknown)));
             unknown.node[3] = change;
         }
+        let mut failed = unknown.clone();
+        failed.node = [0; 4];
+        failed.change_known = false;
+        assert!(
+            !own(&a).runs_on(None, Some(&failed)),
+            "a failed open is not this file"
+        );
         unknown.size = unknown.size.saturating_add(1);
         assert!(!own(&a).runs_on(None, Some(&unknown)));
         // Gone: not this model.

@@ -19,7 +19,9 @@ use super::{
     query::SearchIntent,
 };
 use crate::ai_connection::ChatRequest;
-use crate::llm::launch::{request_stamp, ModelFile, RequestStamp, Seen};
+use crate::llm::launch::{
+    hold_for_unopened, request_stamp, ModelFile, RequestStamp, Seen, UnopenedHold,
+};
 
 /// Files read between two commits while catching up.
 const COMMIT_EVERY: usize = 64;
@@ -99,23 +101,16 @@ impl Models for LocalModels {
         .map_err(|e| e.message(true))?;
         let started = ep.model_file();
         // A file of the user's, and the server was started on one. A failed
-        // attribute open left no stamp: this request reads again and remembers
-        // a real reading, without restarting (issue #43).
+        // attribute open kept the size and modified time. This request reads
+        // again: the same metadata does not restart, and a real reading is
+        // stored only when it matches that metadata (issue #43).
         if model.feature.is_none() && ep.feature().is_none() {
             if let Some(path) = model.file.as_deref() {
                 let seen = ModelFile::see(path);
-                let now = match &seen {
-                    Seen::File(stamp) if !stamp.open_failed() => Some(stamp.clone()),
-                    _ => None,
-                };
                 match request_stamp(started, seen) {
-                    RequestStamp::Serve { learn } => {
-                        if let Some(stamp) = learn {
+                    RequestStamp::Serve { store } => {
+                        if let Some(stamp) = store {
                             sup.remember_started_file(Role::Embed, &stamp);
-                        } else if started.is_some_and(|s| s.node_known && s.node[3] == 0) {
-                            if let Some(now) = now.as_ref() {
-                                sup.adopt_model_change_time(Role::Embed, now);
-                            }
                         }
                     }
                     RequestStamp::Wait => {
@@ -1039,12 +1034,31 @@ impl Worker {
         if model.file.is_none() {
             return false;
         }
-        let now = model.file.as_deref().and_then(ModelFile::of);
-        // Attributes did not open, and the file is still there. Not a different
-        // file: the next refresh reads again. The key is not read on every tick.
-        if now.is_none() && model.file.as_deref().is_some_and(|path| path.is_file()) {
-            return false;
+        let seen = model.file.as_deref().map(ModelFile::see);
+        self.refresh_seen(ix, todo, seen)
+    }
+
+    /// [`refresh_model_key`](Self::refresh_model_key) once `seen` is known.
+    /// Tests pass a failed open without asking the operating system to fail one.
+    fn refresh_seen(&mut self, ix: &mut FolderIndex, todo: &mut Todo, seen: Option<Seen>) -> bool {
+        // The attribute open failed. The same size and modified time are not
+        // read again on this tick. A change of either one is: the key would
+        // otherwise stay the old model's (issue #43).
+        if let Some(Seen::Unopened(meta)) = &seen {
+            let baseline = self
+                .keyed_file
+                .as_ref()
+                .map(ModelFile::meta)
+                .or_else(|| self.refused_stamp.as_ref().map(ModelFile::meta));
+            if hold_for_unopened(baseline.as_ref(), meta.as_ref()) == UnopenedHold::Wait {
+                return false;
+            }
         }
+        let now = match seen {
+            Some(Seen::File(stamp)) => Some(stamp),
+            Some(Seen::Unopened(Some(meta))) => Some(meta.into_stamp()),
+            _ => None,
+        };
         if Self::same_model_file(self.keyed_file.as_ref(), now.as_ref()) {
             // A known id whose change time was missing matches every later one.
             // Keep the first real reading so the next rewrite is visible.
@@ -2662,6 +2676,7 @@ mod tests {
         let mut failed = known.clone();
         failed.node = [0; 4];
         failed.node_known = false;
+        failed.change_known = false;
         assert_ne!(known, failed);
         assert!(!known.same_as(&failed));
         assert!(!Worker::same_model_file(Some(&known), Some(&failed)));
@@ -2876,6 +2891,7 @@ mod tests {
         let mut unknown = known.clone();
         unknown.node = [0; 4];
         unknown.node_known = false;
+        unknown.change_known = false;
         w.remember_stamp(Some(unknown));
         let kept = w.keyed_file.clone().unwrap();
         assert!(kept.node_known);
@@ -2892,6 +2908,61 @@ mod tests {
         w.remember_stamp(Some(with_change));
         assert_eq!(w.keyed_file.as_ref().unwrap().node[3], 42);
         assert!(!w.keyed_file.as_ref().unwrap().node_known);
+    }
+
+    /// `None` from a failed read does not drop the stamp of a user file. A
+    /// pinned model has no file, so `None` there still clears (issue #43).
+    #[test]
+    fn a_missing_reading_does_not_drop_the_stored_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.gguf");
+        std::fs::write(&path, b"model").unwrap();
+        let (mut w, _rx) = worker(dir.path(), dir.path().join("search"));
+        let known = ModelFile::of(&path).unwrap();
+        w.keyed_file = Some(known.clone());
+        w.settings.model = Some(own_model(&path));
+        w.remember_stamp(None);
+        assert!(
+            w.keyed_file.as_ref().unwrap().same_as(&known),
+            "the stored stamp stays"
+        );
+        let mut pinned = own_model(&path);
+        pinned.file = None;
+        w.settings.model = Some(pinned);
+        w.remember_stamp(None);
+        assert!(w.keyed_file.is_none(), "a pinned model clears the stamp");
+    }
+
+    /// While the attribute open fails, the same size does not read the key.
+    /// A new size does, so the old model's vectors are not kept (issue #43).
+    #[test]
+    fn a_failed_open_rereads_the_key_only_when_the_size_changes() {
+        let s = setup();
+        let file = s._tmp.path().join("own.gguf");
+        std::fs::write(&file, b"model one").unwrap();
+        let m = own_model(&file);
+        let (mut w, rx) = worker(&s.root, s.data.clone());
+        w.models = Fake::new("");
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        w.handle(Cmd::SetModel(Some(m)), &mut ix, &mut todo);
+        w.rescan(&mut ix, &mut todo);
+        drain(&mut w, &mut ix, &mut todo, &rx);
+        let stamp = w.keyed_file.clone().expect("the file was stamped");
+
+        super::super::models::reset_index_key_reads();
+        assert!(!w.refresh_seen(&mut ix, &mut todo, Some(Seen::Unopened(Some(stamp.meta())))));
+        assert_eq!(super::super::models::index_key_reads(), 0);
+
+        let mut bigger = stamp.meta();
+        bigger.size += 1;
+        super::super::models::reset_index_key_reads();
+        let _ = w.refresh_seen(&mut ix, &mut todo, Some(Seen::Unopened(Some(bigger))));
+        assert_eq!(
+            super::super::models::index_key_reads(),
+            1,
+            "a new size reads the key"
+        );
     }
 
     /// The stamp kept with the key is the file from before it was read. A rewrite
@@ -2995,6 +3066,7 @@ mod tests {
         let mut unknown = real.clone();
         unknown.node = [0; 4];
         unknown.node_known = false;
+        unknown.change_known = false;
         w.keyed_file = None;
         w.remember_stamp(Some(unknown));
         assert!(w.keyed_file.is_none());
@@ -3015,6 +3087,7 @@ mod tests {
         let mut unknown = real.clone();
         unknown.node = [0; 4];
         unknown.node_known = false;
+        unknown.change_known = false;
         w.keyed_file = None;
         w.remember_stamp(Some(unknown));
         w.reread_key_after = Some(Instant::now() - Duration::from_secs(1));
@@ -3039,6 +3112,7 @@ mod tests {
             modified: Some(modified),
             node: [0; 4],
             node_known: false,
+            change_known: false,
         };
         w.refused_stamp = Some(seen.clone());
         w.reread_key_after = Some(Instant::now() + Duration::from_secs(30));
@@ -3069,6 +3143,7 @@ mod tests {
         let mut unknown = ModelFile::of(&path).unwrap();
         unknown.node = [0; 4];
         unknown.node_known = false;
+        unknown.change_known = false;
         w.remember_stamp(Some(unknown.clone()));
         let until = w.reread_key_after.expect("a refused stamp sets a deadline");
         let left = until.saturating_duration_since(Instant::now());
@@ -3100,6 +3175,7 @@ mod tests {
         let real = ModelFile::of(&file).unwrap();
         let mut missing = real.clone();
         missing.node[3] = 0;
+        missing.change_known = false;
         w.keyed_file = Some(missing);
         super::super::models::reset_index_key_reads();
         let changed = w.refresh_model_key(&mut ix, &mut todo);

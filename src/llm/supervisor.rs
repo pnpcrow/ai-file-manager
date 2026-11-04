@@ -676,13 +676,11 @@ impl RuntimeSupervisor {
         }
     }
 
-    /// Remembers `now` as the file `role`'s server started with, when the
-    /// start could not read one (issue #43). The server keeps running; the
-    /// next request compares against this reading instead of an unknown stamp.
+    /// Remembers `now` as the file `role`'s server started with, when that is
+    /// allowed ([`may_store_started`](launch::may_store_started)). A failed
+    /// open's metadata can be replaced by a real reading of the same size and
+    /// modified time. A different file is left as it is (issue #43).
     pub(crate) fn remember_started_file(&self, role: Role, now: &ModelFile) {
-        if now.open_failed() {
-            return;
-        }
         let mut g = self.shared.lock();
         let Some(ready) = g
             .ready
@@ -691,7 +689,7 @@ impl RuntimeSupervisor {
         else {
             return;
         };
-        if ready.file.as_ref().is_none_or(ModelFile::open_failed) {
+        if launch::may_store_started(ready.file.as_ref(), now) {
             ready.file = Some(now.clone());
         }
     }
@@ -1778,12 +1776,13 @@ impl Worker {
         let port = free_port().map_err(|e| StartFail::Other(format!("no free port: {}", e)))?;
         let key = SecretString::new(random_key().map_err(StartFail::Other)?);
         // Read before the start, so a file replaced while it loads is not taken
-        // for the one loaded. A failed attribute open is not stored: `[0; 4]`
-        // would match a later real file. The next request reads it again.
+        // for the one loaded. A failed attribute open keeps the path, size and
+        // modified time, not a `[0; 4]` node. The next request reads the id
+        // again and restarts when that size or time changed.
         let file = launch
             .feature
             .is_none()
-            .then(|| launch::startup_stamp(ModelFile::of(&launch.model)))
+            .then(|| launch::startup_stamp(ModelFile::see(&launch.model)))
             .flatten();
         let args = launch.args(port, self.cfg().sleep_idle_secs);
         let mut cmd = (self.cfg().launcher)(launch, &args);
@@ -2276,6 +2275,7 @@ mod tests {
         assert_ne!(real.node[3], 0, "the change time was read");
         let mut missing = real.clone();
         missing.node[3] = 0;
+        missing.change_known = false;
 
         let mut cfg = SupervisorConfig::new(layout.clone());
         cfg.request_timeout = Duration::from_millis(200);
@@ -2319,6 +2319,97 @@ mod tests {
             .expect("the server stamp");
         assert_eq!(stored.node[3], real.node[3]);
         assert!(stored.node_known);
+    }
+
+    /// A failed open stores metadata. The next embed reads the file and, when
+    /// the size and modified time match, replaces that metadata. A different
+    /// file does not. Dropping the write, or always overwriting, fails this
+    /// (issue #43).
+    #[test]
+    fn a_reread_after_a_failed_open_updates_the_running_stamp() {
+        use crate::search::engine::{LocalModels, Models};
+        use crate::search::models::EmbedModel;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = crate::llm::store::Layout::new(tmp.path().join("data"));
+        let model_path = tmp.path().join("m.gguf");
+        std::fs::write(&model_path, b"model one").unwrap();
+        let real = ModelFile::of(&model_path).expect("model file");
+        let started = real.meta().into_stamp();
+        assert!(started.open_failed());
+
+        let mut cfg = SupervisorConfig::new(layout.clone());
+        cfg.request_timeout = Duration::from_millis(200);
+        let sup = register(cfg);
+        struct Stop(Arc<RuntimeSupervisor>);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                self.0.shutdown();
+            }
+        }
+        let _stop = Stop(sup.clone());
+        {
+            let mut g = sup.shared.lock();
+            g.state = RuntimeState::Ready(Role::Embed);
+            g.ready = Some(Ready {
+                role: Role::Embed,
+                feature: None,
+                file: Some(started),
+                port: 1,
+                key: SecretString::default(),
+                caps: Capabilities {
+                    embeddings: true,
+                    ..Capabilities::default()
+                },
+            });
+        }
+        let models = LocalModels { layout };
+        let model = EmbedModel {
+            file: Some(model_path),
+            feature: None,
+            ..EmbedModel::default()
+        };
+        let _ = models.embed(&model, &["hello".into()], false);
+        let stored = sup
+            .shared
+            .lock()
+            .ready
+            .as_ref()
+            .and_then(|r| r.file.clone())
+            .expect("the server stamp");
+        assert!(
+            stored.same_as(&real),
+            "the re-read replaced the metadata from the failed open"
+        );
+        assert!(!stored.open_failed());
+
+        let mut other = real.clone();
+        other.size = other.size.saturating_add(1);
+        sup.remember_started_file(Role::Embed, &other);
+        let kept = sup
+            .shared
+            .lock()
+            .ready
+            .as_ref()
+            .and_then(|r| r.file.clone())
+            .expect("the stamp stays");
+        assert!(
+            kept.same_as(&real),
+            "a different file does not replace the running stamp"
+        );
+
+        let _ = models.embed(&model, &["again".into()], false);
+        let again = sup
+            .shared
+            .lock()
+            .ready
+            .as_ref()
+            .and_then(|r| r.file.clone())
+            .expect("still stored");
+        assert!(
+            again.same_as(&real),
+            "the same file on the next request does not restart the stamp"
+        );
     }
 
     fn blob(sha: &str) -> BlobRef {
