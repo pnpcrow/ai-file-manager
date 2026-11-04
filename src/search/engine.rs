@@ -106,7 +106,7 @@ impl Models for LocalModels {
         // stored only when it matches that metadata (issue #43).
         if model.feature.is_none() && ep.feature().is_none() {
             if let Some(path) = model.file.as_deref() {
-                let seen = ModelFile::see(path);
+                let seen = seen_for_request(path);
                 match request_stamp(started, seen.clone()) {
                     RequestStamp::Serve { store } => {
                         if let Some(stamp) = store {
@@ -1656,6 +1656,24 @@ fn spawn_question_thread(
 thread_local! {
     static KEY_READ_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         const { std::cell::RefCell::new(None) };
+    static NEXT_MODEL_SEEN: std::cell::RefCell<Option<Seen>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The next embed reads `seen` instead of the file. Used when the disk cannot
+/// produce that reading (a failed open kept as [`Seen::File`]).
+#[cfg(test)]
+pub(crate) fn override_next_seen(seen: Seen) {
+    NEXT_MODEL_SEEN.with(|slot| *slot.borrow_mut() = Some(seen));
+}
+
+/// This embed's reading of the model file. Tests may substitute one reading.
+fn seen_for_request(path: &Path) -> Seen {
+    #[cfg(test)]
+    if let Some(seen) = NEXT_MODEL_SEEN.with(|slot| slot.borrow_mut().take()) {
+        return seen;
+    }
+    ModelFile::see(path)
 }
 
 /// Runs the test hook, if one is set, while a model key is about to be read.
