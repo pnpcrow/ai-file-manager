@@ -239,6 +239,30 @@ impl I18n {
     pub fn cs_close(&self) -> &'static str {
         self.pick(["닫기", "Close", "閉じる", "关闭", "Cerrar", "Schließen"])
     }
+    /// Shown after the folder changes, while a question is still unsearched.
+    pub fn cs_search_again_prompt(&self) -> &'static str {
+        self.pick([
+            "폴더가 바뀌었습니다. 같은 검색을 이 폴더에서 다시 할까요?",
+            "The folder changed. Run the same search in this folder?",
+            "フォルダーが変わりました。同じ検索をこのフォルダーでやり直しますか？",
+            "文件夹已更改。要在此文件夹中重新进行相同的搜索吗？",
+            "La carpeta cambió. ¿Repetir la misma búsqueda en esta carpeta?",
+            "Der Ordner hat sich geändert. Dieselbe Suche in diesem Ordner erneut ausführen?",
+        ])
+    }
+    pub fn cs_search_again_yes(&self) -> &'static str {
+        self.pick([
+            "다시 찾기",
+            "Search again",
+            "再検索",
+            "重新搜索",
+            "Buscar de nuevo",
+            "Erneut suchen",
+        ])
+    }
+    pub fn cs_search_again_no(&self) -> &'static str {
+        self.pick(["아니요", "No", "いいえ", "不", "No", "Nein"])
+    }
 
     // AI settings
     pub fn cs_route_external_why(&self) -> &'static str {
@@ -743,7 +767,7 @@ mod tests {
             I18n::cs_dictionary,
             I18n::cs_dictionary_note,
         ];
-        let more: [fn(&I18n) -> &'static str; 28] = [
+        let more: [fn(&I18n) -> &'static str; 31] = [
             I18n::cs_reader_none,
             I18n::cs_reading_question,
             I18n::cs_chip_by_model,
@@ -772,6 +796,9 @@ mod tests {
             I18n::cs_index_place,
             I18n::cs_limits,
             I18n::cs_use_this_folder,
+            I18n::cs_search_again_prompt,
+            I18n::cs_search_again_yes,
+            I18n::cs_search_again_no,
         ];
         let langs = [
             Language::Korean,
