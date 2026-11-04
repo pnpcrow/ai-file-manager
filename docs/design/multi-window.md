@@ -465,12 +465,12 @@ Each tab has its own `TabSearch`: the question, the folder it was turned on
 for, and `current`, the id of the search it is waiting on. `sync` delivers
 an answer to the tab whose `current` equals that id.
 
-`Engine::search` (`src/search/engine.rs`) also stores one `latest` id for the
-whole engine. `is_latest` skips the model read for any older id. A second
-window searching the same folder therefore drops the first window's model
-read. The index stays shared. The follow-up is to treat `latest` per tab:
-a tab replaces only its own search. Another tab's search waits. The single
-runtime still runs one model read at a time, because there is one server.
+`Engine::search` (`src/search/engine.rs`) stores the latest search id of each
+tab. A tab replaces only its own id. An older id of that tab is not read by
+the model, and the answer already sent is sent again with `reading` cleared.
+Another tab's search waits: its model read is not skipped, and its result is
+not replaced. The index stays shared. The single runtime still runs one model
+read at a time, because there is one server.
 
 Those engines do not block each other. `ContentSearch` holds them in a `Vec`
 (`src/search_ui.rs`, the `engines` field around line 118, and
@@ -1030,8 +1030,9 @@ Other limits that bind this app:
   All current callbacks run on the UI thread.
 - **Widget ids follow the index.** Scroll and focus can jump when windows
   are reordered. PR 1.
-- **One `latest` search per folder.** The second window cancels the first
-  window's model read. PR 2.
+- **One model read at a time per folder.** Each tab keeps its own latest
+  search. A second window does not cancel the first window's model read.
+  The two reads share one server, so the second waits.
 - **Quick Look cursor.** Keys in the preview move window 0. PR 3.
 - **Shared settings UI.** It opens on the root without raising it. PR 4.
 - **AI result after close.** The server keeps the request. The UI must drop
@@ -1085,7 +1086,7 @@ it stays serial.
 | Follow-up | Test |
 |---|---|
 | PR 1 | Open three windows, close the root, and check that the surviving window's pane scroll id contains its `window_id` and not the old index. In one `Context::run`, put `close_requested` on the root and on the first child inside that pass's `RawInput.viewports` (the map `ctx.input` reads). That child's `window_id` is not the new root. If it was the only other window, `CancelClose` is not sent. |
-| PR 2 | Two tabs, one engine, two `search` calls. The first id is still read by the model after the second is issued. A third call with the first tab's id replaced does skip the model. |
+| PR 2 | `two_tabs_one_engine_the_first_search_is_still_read`: two tabs, one engine, two `search` calls. The first id is still read by the model after the second is issued. A third call with the first tab's id replaced does skip the model. |
 | PR 3 | Quick Look opened from a non-root window: `pending_cursor_delta` changes that window's `selected_idx` and leaves window 0's. Closing the opener closes the preview. |
 | PR 4 | Organize opened from a child on folder A stores `(window_id, A)`. The root folder's entries are not in `organize_proposals`. Switching that window's active pane to folder B clears the proposals and does not put B's paths into the plan. A new generate then pins `(window_id, B)` and the plan's `target_path`s are under B. Closing the opener clears the proposals, cancels the classify job, and sets `open_modal` false. Conflict scan from that child: folder A holds a colliding pair, the root folder holds a different pair, and `scan_folder_for_conflicts` records only A's paths. `OverwriteWithSource` on that item names A's files. Open only via `AiConflict` from that child (no generate), then scan: the opener is already that child, and the scan records A's paths, not the root's. A copy or move conflict from `perform_copy_or_move` is tagged `CopyMove` and keeps its `src` and `dst` after a scan's `clear` and after the pin breaks. The organize undo stack still has the pairs apply pushed. Theme editor opened from a child whose selection is a font file: "Use selected font" takes that file, and the root window's selection is not written into `selected_file`. A separate case: AI settings opened from a child still sends `Focus` for the root, as in `a_dialog_opened_in_a_second_window_brings_the_main_window_forward`. |
 | PR 5 | A fake in-flight request whose window id was closed does not change `status_text`. `shutdown_all` is not called. The supervisor's `in_flight` count is unchanged by the close. |
@@ -1113,7 +1114,7 @@ patched eframe is no longer the registry crate.
 | PR | Suggested message | Change |
 |---|---|---|
 | 1 | `fix(ui): key window chrome by window id` | Panel, scroll, and focus ids in `render_secondary_windows` and the root chrome use `window_id`. Before root handover, read `ctx.input(|i| i.raw.viewports.get(&id).map(|v| v.close_requested()))` and mark that child closed. `input_for` is the previous pass and does not see this frame's close (section 3). |
-| 2 | `fix(search): let two windows search one folder` | `Engine`'s single `latest` stops covering every tab. One engine per folder stays. A tab cancels only its own id. |
+| 2 | `fix(search): let two windows search one folder` | `Engine` keeps the latest search id per tab. One engine per folder stays. A tab cancels only its own id. |
 | 3 | `fix(preview): move the cursor in the window that opened Quick Look` | Store the opener `window_id` when Quick Look opens. `pending_cursor_delta` moves that window, not index 0 (`app.rs` around 4018-4024). Closing the opener closes the preview. This PR does not change the organize plan. |
 | 4 | `fix(app): bind the organize window to the window that opened it` | At every site that sets `open_modal` true (766, 776, 780, 784, 480), store `win_idx` as the opener; reopening from another window replaces the opener and clears the previous pair's results. The menu (1316) and the sidebar (2045) reach 780 with that `win_idx`. `render_window` at 1352 does not pick `windows[0]`. The four callers `generate_organize_plan`, `generate_rename_plan`, `scan_folder_for_conflicts` (`ai_needle3.rs` 1258 and 2058), and `drive_image_names` (1346) then pin `(window_id, folder)` and use it, including the hint at 1377 and `render_image_names_bar` at 1839. `OverwriteWithSource` from a scan uses `copy_path_recursive` and has no undo (`apply_conflict_resolutions`, 1158-1190). Scan items and copy/move items need a `Scan` / `CopyMove` tag (or separate lists), because `ConflictItemAnalysis` (284-299) has neither and `clear()` at 1259 would wipe both. The undo stacks (661, 987) keep their own paths and are not cleared. The theme editor stores the same kind of opener and reads that window's selection for "Use selected font", not `selected_entry(0)` (`app.rs` 4049). AI settings only raise the root (`DialogHandoff`). |
 | 5 | `fix(ai): drop a result for a window that has closed` | Remember the window id on the UI side of a request. Ignore the result when that window is gone. Do not call `stop_all` or `shutdown_all`. The HTTP call runs to the end. `ureq` 2 has no cancel token, and killing `llama-server` would cancel every window. This is the chosen behavior. |

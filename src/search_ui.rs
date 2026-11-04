@@ -81,7 +81,9 @@ pub struct TabSearch {
     pub question: String,
     /// The folder searched: where the search was turned on.
     pub root: PathBuf,
-    /// The last search sent; answers to older ones are dropped.
+    /// This tab's latest search. The engine keeps one latest id per tab, so
+    /// another tab's search does not replace it. Answers for an older id of
+    /// this tab are dropped.
     current: Option<u64>,
     /// No answer to `current` yet.
     searching: bool,
@@ -147,6 +149,8 @@ impl ContentSearch {
         for (_, e) in &self.engines {
             while let Some(a) = e.take_answer() {
                 // The rules' answer and then the reader's come with the same id.
+                // Applied only to the tab whose latest search is that id, so one
+                // tab's newer result does not replace another's.
                 if let Some(t) = self.tabs.values_mut().find(|t| t.current == Some(a.id)) {
                     t.searching = false;
                     t.answer = Some(a);

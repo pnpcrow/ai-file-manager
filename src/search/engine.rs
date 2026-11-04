@@ -2,9 +2,9 @@
 //! (file watcher with a debouncer, plus a size-and-time scan at start), embeds files
 //! when a meaning-search model is picked, and answers questions. Local only.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -305,8 +305,11 @@ pub struct Engine {
     root: PathBuf,
     tx: Sender<Cmd>,
     shared: Arc<Mutex<Shared>>,
-    /// The id of the latest search asked for; an older one is not read by the model.
-    latest: Arc<AtomicU64>,
+    /// The latest search id of each tab. Written before the command is sent, so a
+    /// read that finishes can see a replacement from the same tab. An older id of
+    /// that tab is not read by the model. Another tab's id stays, and that search
+    /// waits for the one server.
+    latest: Arc<Mutex<HashMap<u64, u64>>>,
     /// Set when the engine is dropped: a child process reading a file is killed.
     stop_reading: Arc<AtomicBool>,
 }
@@ -321,7 +324,7 @@ impl Engine {
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Mutex::new(Shared::default()));
         let root = settings.root.clone();
-        let latest = Arc::new(AtomicU64::new(0));
+        let latest = Arc::new(Mutex::new(HashMap::new()));
         let stop_reading = Arc::new(AtomicBool::new(false));
         let w = Worker {
             settings,
@@ -337,7 +340,7 @@ impl Engine {
             refused_stamp: None,
             reread_key_after: None,
             reading_question: None,
-            queued_question: None,
+            queued_questions: Vec::new(),
             deferred_embeds: Vec::new(),
             question_reads_since_embed: 0,
             #[cfg(test)]
@@ -360,6 +363,15 @@ impl Engine {
         &self.root
     }
 
+    /// Records `id` as the latest search of `tab`. A later call for the same tab
+    /// replaces it. Another tab is left as it is.
+    fn note_latest(&self, tab: u64, id: u64) {
+        self.latest
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(tab, id);
+    }
+
     /// Reads `question` with the rules and answers at once; when the question reader
     /// is on and the rules left a cue, a second answer with the same id adds what the
     /// model read.
@@ -367,9 +379,9 @@ impl Engine {
     /// `tab` is the tab asking. While a read is in flight the question vector waits,
     /// and a later search from the same tab replaces that waiting vector, or drops
     /// it when the new search needs no vector: the tab shows only its latest
-    /// search. Another tab keeps its own.
+    /// search. Another tab keeps its own, including the model read.
     pub fn search(&self, id: u64, question: &str, tab: u64) {
-        self.latest.store(id, Ordering::SeqCst);
+        self.note_latest(tab, id);
         let _ = self.tx.send(Cmd::Search {
             id,
             tab,
@@ -387,7 +399,7 @@ impl Engine {
         by_model: Filled,
         tab: u64,
     ) {
-        self.latest.store(id, Ordering::SeqCst);
+        self.note_latest(tab, id);
         let _ = self.tx.send(Cmd::SearchFor {
             id,
             tab,
@@ -439,7 +451,8 @@ struct Worker {
     wake: Arc<dyn Fn() + Send + Sync>,
     shared: Arc<Mutex<Shared>>,
     tx: Sender<Cmd>,
-    latest: Arc<AtomicU64>,
+    /// Same map as [`Engine::latest`].
+    latest: Arc<Mutex<HashMap<u64, u64>>>,
     stop_reading: Arc<AtomicBool>,
     /// The last question text embedded and its vector: the model and edits change
     /// only filters, so a question is embedded once.
@@ -457,11 +470,13 @@ struct Worker {
     /// When that file's key may be read again.
     reread_key_after: Option<Instant>,
     /// The question the reader thread is asking the model. At most one: the local
-    /// server answers one chat at a time, and the next question waits.
+    /// server answers one chat at a time, and the next questions wait.
     reading_question: Option<PendingQuestion>,
-    /// The latest question waiting for [`Self::reading_question`] to finish. An
-    /// older waiting question has already been ended with the rules' answer.
-    queued_question: Option<PendingQuestion>,
+    /// Questions waiting for [`Self::reading_question`] to finish, at most one per
+    /// tab, in the order they arrived. A later search from the same tab replaces
+    /// that entry and the one it replaced has already been ended with the rules'
+    /// answer. Another tab keeps its place.
+    queued_questions: Vec<PendingQuestion>,
     /// Question vectors skipped because a read was in flight, the newest one
     /// of each tab, in the order those searches arrived. That tab shows only
     /// its latest search, so an earlier vector from it is replaced and not
@@ -470,10 +485,11 @@ struct Worker {
     /// flush follows search order. The question-vector cache holds one text.
     /// An in-place replace leaves another tab between two searches of that
     /// text, the second misses the cache, and it is embedded again. Another
-    /// tab keeps its own. A folder has a single [`Engine::latest`], and one
-    /// slot for the whole folder is how the second tab used to stay `Off`.
+    /// tab keeps its own. Each tab has its own latest id. One slot for the
+    /// whole folder is how the second tab used to stay `Off`, and one latest
+    /// id for the folder is how that tab's model read used to be skipped.
     /// Embedded together after that read, before the next one starts,
-    /// including a tab that is no longer latest. Embedding during the read
+    /// including a tab that is not the one read next. Embedding during the read
     /// would swap the one server off the reader after
     /// [`crate::llm::supervisor::SupervisorConfig::swap_wait`] (10s) while the
     /// read may still be inside [`READER_ANSWER`] (15s).
@@ -1153,7 +1169,7 @@ impl Worker {
     fn handle(&mut self, cmd: Cmd, ix: &mut FolderIndex, todo: &mut Todo) {
         match cmd {
             Cmd::Search { id, tab, question } => {
-                self.dismiss_stale_question();
+                self.dismiss_stale_questions();
                 self.commit(ix, todo);
                 self.refresh_model_key(ix, todo);
                 self.search(ix, todo, tab, id, &question);
@@ -1168,7 +1184,7 @@ impl Worker {
                 intent,
                 by_model,
             } => {
-                self.dismiss_stale_question();
+                self.dismiss_stale_questions();
                 self.commit(ix, todo);
                 self.refresh_model_key(ix, todo);
                 let answer = self.answer(ix, tab, id, &question, intent, by_model, false);
@@ -1236,28 +1252,35 @@ impl Worker {
         (self.wake)();
     }
 
-    fn is_latest(&self, id: u64) -> bool {
-        self.latest.load(Ordering::SeqCst) == id
+    fn is_latest(&self, tab: u64, id: u64) -> bool {
+        self.latest
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&tab)
+            .copied()
+            == Some(id)
     }
 
-    /// A question waiting to be read is no longer the latest: end its spinner now,
-    /// instead of when the read in flight finishes.
-    fn dismiss_stale_question(&mut self) {
-        let Some(waiting) = self.queued_question.take() else {
-            return;
-        };
-        if self.is_latest(waiting.id) {
-            self.queued_question = Some(waiting);
-        } else {
-            self.send(unread(&waiting.first));
+    /// A question waiting to be read is no longer the latest of its tab: end its
+    /// spinner now, instead of when the read in flight finishes. Another tab's
+    /// waiting question stays.
+    fn dismiss_stale_questions(&mut self) {
+        let queued = std::mem::take(&mut self.queued_questions);
+        for waiting in queued {
+            if self.is_latest(waiting.tab, waiting.id) {
+                self.queued_questions.push(waiting);
+            } else {
+                self.send(unread(&waiting.first));
+            }
         }
     }
 
     /// The rules' answer first. When the model may add something, it is asked on
     /// its own thread (`aifm-qreader`), so file reading and a newer question do not
-    /// wait. A newer question drops the model's answer, and an answer that does not
-    /// wait for it ends the older search (its tab may be another one). A question
-    /// that arrives during a read waits its turn; only the latest waiting one is kept.
+    /// wait. A newer question from the same tab drops the model's answer, and that
+    /// older search ends with the rules. Another tab's question waits its turn.
+    /// A question that arrives during a read waits; each tab keeps its latest
+    /// waiting one.
     ///
     /// The question vector is embedded here only when no read is in flight. A read
     /// already running keeps the extract server; embedding would ask for the embed
@@ -1274,7 +1297,7 @@ impl Worker {
         if !ask {
             return;
         }
-        if !self.is_latest(id) {
+        if !self.is_latest(tab, id) {
             self.send(unread(&first));
             return;
         }
@@ -1295,16 +1318,19 @@ impl Worker {
     /// Asks the model `job`, or holds it while another question is being read.
     fn begin_question(&mut self, ix: &mut FolderIndex, todo: &mut Todo, job: PendingQuestion) {
         if self.reading_question.is_some() {
-            // Nothing is waiting. [`dismiss_stale_question`] already ended a
-            // question that is not the latest, and this one is started only
-            // when it is the latest, so the two ids are not both here.
+            // This tab is not already waiting. [`dismiss_stale_questions`] ended
+            // its previous question when that id stopped being the tab's latest,
+            // and this one is started only when it is. Another tab's question
+            // stays in the list.
             debug_assert!(
-                self.queued_question.is_none(),
-                "a queued question survived dismiss_stale_question"
+                self.queued_questions.iter().all(|q| q.tab != job.tab),
+                "this tab's queued question survived dismiss_stale_questions"
             );
-            if let Some(old) = self.queued_question.replace(job) {
+            if let Some(i) = self.queued_questions.iter().position(|q| q.tab == job.tab) {
+                let old = self.queued_questions.remove(i);
                 self.send(unread(&old.first));
             }
+            self.queued_questions.push(job);
             return;
         }
         self.launch_question(ix, todo, job);
@@ -1355,7 +1381,7 @@ impl Worker {
             return;
         }
         let job = self.reading_question.take().expect("checked");
-        let answer = if self.is_latest(id) {
+        let answer = if self.is_latest(job.tab, id) {
             match result.and_then(|text| intent::merge(&job.rules, &text, &job.question, job.today))
             {
                 // Nothing added, or the answer was thrown away: the rules stand.
@@ -1411,27 +1437,25 @@ impl Worker {
     /// under one.
     fn launch_queued(&mut self, ix: &mut FolderIndex, todo: &mut Todo) {
         self.embed_deferred_questions(ix, todo);
-        let Some(next) = self.queued_question.take() else {
-            return;
-        };
-        if self.is_latest(next.id) {
-            self.launch_question(ix, todo, next);
-        } else {
+        while !self.queued_questions.is_empty() {
+            let next = self.queued_questions.remove(0);
+            if self.is_latest(next.tab, next.id) {
+                self.launch_question(ix, todo, next);
+                return;
+            }
             self.send(unread(&next.first));
         }
     }
 
     /// The newest question vector each tab skipped in [`Self::answer`] while a
     /// read was in flight. Words were already sent. This sends each of those
-    /// searches again with its vector, still before the next read starts,
-    /// including a tab another search has replaced as [`Engine::latest`]. An
-    /// earlier search from the same tab is not here: that tab shows only its
+    /// searches again with its vector, still before the next read starts.
+    /// An earlier search from the same tab is not here: that tab shows only its
     /// latest, and embedding the one it replaced would delay the next read.
-    /// The one that is still queued keeps that vector on its rules answer, so
+    /// A question that is still queued keeps that vector on its rules answer, so
     /// a reader result that adds nothing does not put the words-only answer
-    /// back. The others are not going to be read: their vector arrives with
-    /// the reader already finished, or the spinner would come back for a
-    /// question the reader skipped.
+    /// back. A search that is not going to be read has `reading` cleared, or
+    /// the spinner would come back for a question the reader skipped.
     fn embed_deferred_questions(&mut self, ix: &mut FolderIndex, todo: &mut Todo) {
         let pending = std::mem::take(&mut self.deferred_embeds);
         if pending.is_empty() {
@@ -1451,7 +1475,11 @@ impl Worker {
                 pending.by_model,
                 pending.reading,
             );
-            if let Some(queued) = self.queued_question.as_mut().filter(|q| q.id == pending.id) {
+            if let Some(queued) = self
+                .queued_questions
+                .iter_mut()
+                .find(|q| q.id == pending.id)
+            {
                 queued.first = answer.clone();
             } else {
                 answer.reading = false;
@@ -1547,16 +1575,22 @@ impl Worker {
                     });
                     (None, Meaning::Pending)
                 } else {
-                    // [`Self::complete_question`] only calls answer when this
-                    // read is the latest ([`Self::is_latest`]), and `latest`
-                    // never decreases. Every search deferred during the read
-                    // has a newer id. [`Self::search`], [`Cmd::SearchFor`], and
-                    // [`Self::embed_deferred_questions`] also reach this embed,
-                    // and are safe for a different reason: deferred entries are
-                    // flushed when the read ends ([`Self::abandon_question`]
-                    // and [`Self::launch_queued`]). `deferred_embeds` is empty
-                    // here.
-                    debug_assert!(self.deferred_embeds.is_empty());
+                    // No read is in flight, so the one server can embed. Another
+                    // tab may still have a vector waiting: that search is read
+                    // later, and the vector is embedded in this same gap
+                    // ([`Self::launch_queued`]). This tab has none waiting. A
+                    // newer search from it would make this id not the latest,
+                    // and [`Self::complete_question`] would not embed.
+                    // [`Self::search`], [`Cmd::SearchFor`], and
+                    // [`Self::embed_deferred_questions`] reach this branch
+                    // after the gap has flushed, or with the list already
+                    // taken. One latest id for the whole folder used to make
+                    // the list empty here, because any deferred search had a
+                    // newer id.
+                    debug_assert!(
+                        self.deferred_embeds.iter().all(|d| d.tab != tab),
+                        "this tab's vector is still deferred while its latest read embeds"
+                    );
                     match self.models.embed(&m, std::slice::from_ref(&text), true) {
                         Err(e) if e == MODEL_CHANGING => {
                             self.model_moved = true;
@@ -1707,7 +1741,8 @@ impl Drop for KeyReadHook {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
     use crate::search::query::SortKey;
 
@@ -1925,7 +1960,7 @@ mod tests {
             wake: Arc::new(|| {}),
             shared: Arc::new(Mutex::new(Shared::default())),
             tx,
-            latest: Arc::new(AtomicU64::new(0)),
+            latest: Arc::new(Mutex::new(HashMap::new())),
             stop_reading: Arc::new(AtomicBool::new(false)),
             question_vector: None,
             model_moved: false,
@@ -1933,7 +1968,7 @@ mod tests {
             refused_stamp: None,
             reread_key_after: None,
             reading_question: None,
-            queued_question: None,
+            queued_questions: Vec::new(),
             deferred_embeds: Vec::new(),
             question_reads_since_embed: 0,
             fail_question_thread: false,
@@ -1968,7 +2003,7 @@ mod tests {
             wake: Arc::new(|| {}),
             shared: Arc::new(Mutex::new(Shared::default())),
             tx,
-            latest: Arc::new(AtomicU64::new(0)),
+            latest: Arc::new(Mutex::new(HashMap::new())),
             stop_reading: Arc::new(AtomicBool::new(false)),
             question_vector: None,
             model_moved: false,
@@ -1976,7 +2011,7 @@ mod tests {
             refused_stamp: None,
             reread_key_after: None,
             reading_question: None,
-            queued_question: None,
+            queued_questions: Vec::new(),
             deferred_embeds: Vec::new(),
             question_reads_since_embed: 0,
             fail_question_thread: false,
@@ -3708,8 +3743,10 @@ mod tests {
         assert_eq!(names(&a), vec!["pets.txt"]);
     }
 
+    /// Another tab's search does not drop the model answer of the read in
+    /// flight. The same tab's later search does.
     #[test]
-    fn a_newer_question_drops_the_model_answer_to_an_older_one() {
+    fn another_tabs_search_does_not_drop_the_model_answer() {
         let s = setup();
         let fake = Fake::new(READS_NEWEST);
         let e = start(&s, Some(model()), fake.clone(), true);
@@ -3718,8 +3755,9 @@ mod tests {
         // The model adds an order to question 1.
         e.search(1, "고양이 무거운 거", 1);
         hold.entered();
-        // While the model reads question 1, question 2 comes. Its rules' answer does
-        // not wait for that read.
+        // While the model reads question 1, question 2 comes from another tab.
+        // Its rules' answer does not wait for that read, and it does not cancel
+        // question 1.
         e.search(2, "예산", 2);
         let mut got = Vec::new();
         wait_until("question 2", || {
@@ -3736,8 +3774,6 @@ mod tests {
         );
         hold.release();
         assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
-        // Question 1 (maybe another tab's) still ends: its rules' answer, not reading,
-        // and not the model's order.
         wait_until("question 1 to end", || {
             if let Some(a) = e.take_answer() {
                 got.push(a);
@@ -3749,7 +3785,10 @@ mod tests {
             .filter(|a| a.id == 1)
             .map(|a| (a.reading, a.by_model.any(), a.intent.sort))
             .collect();
-        assert_eq!(ones, [(true, false, None), (false, false, None)]);
+        assert_eq!(
+            ones,
+            [(true, false, None), (false, true, Some(SortKey::Newest))]
+        );
         let second = got.iter().find(|a| a.id == 2).unwrap();
         assert!(!second.reading && second.intent.sort.is_none());
         // "예산" is a different question, so it is not the cached vector. Its
@@ -3762,6 +3801,30 @@ mod tests {
         });
         assert_eq!(fake.embeds_during_read.load(Ordering::SeqCst), 0);
         assert!(e.take_answer().is_none());
+        // The same tab's later search drops question 1's successor, not tab 2.
+        let hold = fake.hold_next_read();
+        e.search(3, "고양이 무거운 거", 1);
+        hold.entered();
+        e.search(4, "회의 무거운 거", 1);
+        hold.release();
+        wait_until("question 4 to end", || {
+            if let Some(a) = e.take_answer() {
+                got.push(a);
+            }
+            got.iter().any(|a| a.id == 4 && !a.reading)
+                && got.iter().any(|a| a.id == 3 && !a.reading)
+        });
+        let third: Vec<(bool, bool)> = got
+            .iter()
+            .filter(|a| a.id == 3)
+            .map(|a| (a.reading, a.by_model.any()))
+            .collect();
+        assert_eq!(third, [(true, false), (false, false)]);
+        let fourth = got.iter().rfind(|a| a.id == 4).unwrap();
+        assert!(!fourth.reading && fourth.by_model.sort);
+        let second_still = got.iter().rfind(|a| a.id == 2).unwrap();
+        assert_eq!(second_still.meaning, Meaning::Used);
+        assert!(!second_still.by_model.any());
     }
 
     /// A slow question read runs off the worker: a file is read while the model is
@@ -3780,7 +3843,7 @@ mod tests {
         while w.step(&mut ix, &mut todo) {}
         assert_eq!(ix.file_count(), 3);
         let hold = fake.hold_next_read();
-        w.latest.store(1, Ordering::SeqCst);
+        set_latest(&w, 1, 1);
         w.handle(
             Cmd::Search {
                 id: 1,
@@ -3848,7 +3911,7 @@ mod tests {
         assert!(!todo.embed.is_empty(), "files are waiting to be embedded");
         assert_eq!(fake.embeds.load(Ordering::SeqCst), 0);
         let hold = fake.hold_next_read();
-        w.latest.store(1, Ordering::SeqCst);
+        set_latest(&w, 1, 1);
         w.handle(
             Cmd::Search {
                 id: 1,
@@ -3914,6 +3977,14 @@ mod tests {
         (w, rx, fake, ix, todo)
     }
 
+    /// Records `id` as the latest search of `tab`.
+    fn set_latest(w: &Worker, tab: u64, id: u64) {
+        w.latest
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(tab, id);
+    }
+
     /// Starts a question read and waits until it is in flight.
     fn ask_held(
         w: &mut Worker,
@@ -3923,7 +3994,7 @@ mod tests {
         id: u64,
     ) -> Gate {
         let hold = fake.hold_next_read();
-        w.latest.store(id, Ordering::SeqCst);
+        set_latest(w, id, id);
         w.handle(
             Cmd::Search {
                 id,
@@ -3973,7 +4044,7 @@ mod tests {
             assert_eq!(fake.embeds_during_read.load(Ordering::SeqCst), 0);
             let next_id = done + 1;
             let done_n = usize::try_from(done).unwrap();
-            w.latest.store(next_id, Ordering::SeqCst);
+            set_latest(&w, next_id, next_id);
             w.handle(
                 Cmd::Search {
                     id: next_id,
@@ -3983,7 +4054,10 @@ mod tests {
                 &mut ix,
                 &mut todo,
             );
-            assert!(w.queued_question.as_ref().is_some_and(|q| q.id == next_id));
+            assert_eq!(
+                w.queued_questions.iter().map(|q| q.id).collect::<Vec<_>>(),
+                vec![next_id]
+            );
             let next = fake.hold_next_read();
             finish_held(&mut w, &mut ix, &mut todo, &rx, hold);
             next.entered();
@@ -4125,7 +4199,7 @@ mod tests {
         );
         assert_eq!(fake.embeds_during_read.load(Ordering::SeqCst), 0);
 
-        w.latest.store(2, Ordering::SeqCst);
+        set_latest(&w, 2, 2);
         w.handle(
             Cmd::Search {
                 id: 2,
@@ -4176,13 +4250,14 @@ mod tests {
         let _ = next;
     }
 
-    /// Two tabs share one engine, and the engine has one `latest`. While a read
-    /// is in flight, tab 1 searches B and tab 2 searches C. B is not latest.
-    /// The tab is carried on the search, and it is not the search id. Both
-    /// still get a vector after the read. A cache hit for a third search
-    /// must not drop either of them: clearing every deferred tab except the one
-    /// just answered is the overwrite this guards against. On main both vectors
-    /// were embedded during the read, so B ended [`Meaning::Used`].
+    /// Two tabs share one engine. Each tab keeps its own latest search. While a
+    /// read is in flight, tab 1 searches B and tab 2 searches C. The tab is
+    /// carried on the search, and it is not the search id. Both get a vector
+    /// after the read, and both stay waiting on the reader: tab 2's search does
+    /// not suppress tab 1. A cache hit for a third tab must not drop either of
+    /// them. Clearing every deferred tab except the one just answered is the
+    /// overwrite this guards against. On main both vectors were embedded during
+    /// the read, so B ended [`Meaning::Used`].
     #[test]
     fn two_tabs_searching_one_folder_each_get_a_question_vector() {
         let s = setup();
@@ -4190,8 +4265,8 @@ mod tests {
         let hold = ask_held(&mut w, &mut ix, &mut todo, &fake, 1);
         let embeds = fake.embeds.load(Ordering::SeqCst);
 
-        // Both commands are handled after tab 2 has become the latest search.
-        w.latest.store(3, Ordering::SeqCst);
+        // Tab 1's new search replaces the read in flight. Tab 2 keeps its own.
+        set_latest(&w, 1, 2);
         w.handle(
             Cmd::Search {
                 id: 2,
@@ -4201,6 +4276,7 @@ mod tests {
             &mut ix,
             &mut todo,
         );
+        set_latest(&w, 2, 3);
         w.handle(
             Cmd::Search {
                 id: 3,
@@ -4210,6 +4286,7 @@ mod tests {
             &mut ix,
             &mut todo,
         );
+        set_latest(&w, 9, 4);
         // Same text as the read already in flight: a cache hit, no embed.
         // A third tab, so the hit is not either search above.
         w.handle(
@@ -4243,9 +4320,9 @@ mod tests {
         let answers: Vec<Answer> = w.shared.lock().unwrap().answers.iter().cloned().collect();
         let last = |id: u64| answers.iter().rfind(|a| a.id == id).unwrap();
         assert_eq!(last(2).meaning, Meaning::Used);
-        assert!(!last(2).reading, "tab 1 is not the question being read");
+        assert!(last(2).reading, "tab 1's latest search is still read");
         assert_eq!(last(3).meaning, Meaning::Used);
-        assert!(last(3).reading);
+        assert!(last(3).reading, "tab 2's search is still read");
         let _ = next;
     }
 
@@ -4270,8 +4347,8 @@ mod tests {
         };
         let questions_before = question_embeds();
 
-        // Both are tab 8, and the later one is already the latest search.
-        w.latest.store(3, Ordering::SeqCst);
+        // Both are tab 8, and the later one is already that tab's latest search.
+        set_latest(&w, 8, 3);
         w.handle(
             Cmd::Search {
                 id: 2,
@@ -4341,8 +4418,8 @@ mod tests {
         let hold = ask_held(&mut w, &mut ix, &mut todo, &fake, 1);
         let embeds = fake.embeds.load(Ordering::SeqCst);
 
-        // Latest is already the other tab. Tab 10 asks twice; tab 11 once.
-        w.latest.store(4, Ordering::SeqCst);
+        // Tab 10's later search is already that tab's latest. Tab 11 keeps its own.
+        set_latest(&w, 10, 3);
         w.handle(
             Cmd::Search {
                 id: 2,
@@ -4361,6 +4438,7 @@ mod tests {
             &mut ix,
             &mut todo,
         );
+        set_latest(&w, 11, 4);
         w.handle(
             Cmd::Search {
                 id: 4,
@@ -4398,9 +4476,9 @@ mod tests {
             "the replaced search was given a vector"
         );
         assert_eq!(last(3).meaning, Meaning::Used);
-        assert!(!last(3).reading, "tab 10 is not the question being read");
+        assert!(last(3).reading, "tab 10's latest search is still read");
         assert_eq!(last(4).meaning, Meaning::Used);
-        assert!(last(4).reading);
+        assert!(last(4).reading, "tab 11's search is still read");
         let _ = next;
     }
 
@@ -4427,8 +4505,12 @@ mod tests {
         };
         let questions_before = question_embeds();
 
-        // Latest is already the last search. Tabs are not the search ids.
-        w.latest.store(5, Ordering::SeqCst);
+        // Each tab's own latest is already stored. Tabs are not the search ids.
+        // Tab 22's later search replaces the one that would sit between the
+        // two budget searches.
+        set_latest(&w, 20, 2);
+        set_latest(&w, 22, 5);
+        set_latest(&w, 21, 4);
         w.handle(
             Cmd::Search {
                 id: 2,
@@ -4538,7 +4620,9 @@ mod tests {
         };
 
         // The read in flight already embedded "고양이", so that text is a hit.
-        w.latest.store(4, Ordering::SeqCst);
+        // Tab 30's later search is already its latest. Tab 31 keeps its own.
+        set_latest(&w, 30, 4);
+        set_latest(&w, 31, 3);
         w.handle(
             Cmd::Search {
                 id: 2,
@@ -4581,7 +4665,8 @@ mod tests {
         );
 
         // A failure answers without deferring too. Tab 31 must still be there.
-        w.latest.store(6, Ordering::SeqCst);
+        // Tab 32's later search is already its latest.
+        set_latest(&w, 32, 6);
         w.handle(
             Cmd::Search {
                 id: 5,
@@ -4635,7 +4720,7 @@ mod tests {
         let answers: Vec<Answer> = w.shared.lock().unwrap().answers.iter().cloned().collect();
         let last = |id: u64| answers.iter().rfind(|a| a.id == id).unwrap();
         assert_eq!(last(3).meaning, Meaning::Used);
-        assert!(!last(3).reading, "tab 31 is not the question being read");
+        assert!(last(3).reading, "tab 31's search is still read");
         for id in [2, 5] {
             assert!(
                 answers
@@ -4674,8 +4759,10 @@ mod tests {
             w.deferred_embeds.iter().map(|d| (d.tab, d.id)).collect()
         };
 
-        // Latest is the filter-only search, so neither semantic search is read.
-        w.latest.store(4, Ordering::SeqCst);
+        // The filter is already tab 40's latest, so that tab's older search is
+        // not read. Tab 41 keeps its own.
+        set_latest(&w, 40, 4);
+        set_latest(&w, 41, 3);
         w.handle(
             Cmd::Search {
                 id: 2,
@@ -4708,7 +4795,11 @@ mod tests {
         assert_eq!(fake.embeds.load(Ordering::SeqCst), embeds);
         assert_eq!(fake.embeds_during_read.load(Ordering::SeqCst), 0);
         assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
-        assert!(w.queued_question.is_none());
+        assert_eq!(
+            w.queued_questions.iter().map(|q| q.id).collect::<Vec<_>>(),
+            vec![3],
+            "tab 41's search was dropped with tab 40's filter"
+        );
         assert_eq!(
             kept(&w),
             vec![(41, 3)],
@@ -4722,8 +4813,10 @@ mod tests {
             "the filter was not answered with meaning off"
         );
 
+        let next = fake.hold_next_read();
         finish_held(&mut w, &mut ix, &mut todo, &rx, hold);
-        assert!(w.reading_question.is_none() && w.queued_question.is_none());
+        next.entered();
+        assert_eq!(w.reading_question.as_ref().map(|q| q.id), Some(3));
         assert_eq!(
             fake.embeds.load(Ordering::SeqCst),
             embeds + 1,
@@ -4743,7 +4836,8 @@ mod tests {
         let answers: Vec<Answer> = w.shared.lock().unwrap().answers.iter().cloned().collect();
         let last = |id: u64| answers.iter().rfind(|a| a.id == id).unwrap();
         assert_eq!(last(3).meaning, Meaning::Used);
-        assert!(!last(3).reading, "tab 41 is not the question being read");
+        assert!(last(3).reading, "tab 41's search is still read");
+        let _ = next;
         assert_eq!(last(4).meaning, Meaning::Off);
         assert!(
             answers
@@ -4754,16 +4848,17 @@ mod tests {
         );
     }
 
-    /// [`Worker::complete_question`] delivers the model's answer only when that
-    /// read is still the latest, and the question vector is embedded on that
-    /// delivery. `latest` never decreases, so a search deferred during the read
-    /// has a newer id and does not reach this branch: the older read ends on
-    /// the rules, and that newer vector is embedded only after the read.
+    /// [`Worker::complete_question`] delivers the model's answer when that read
+    /// is still the latest for its tab, and the question vector is embedded on
+    /// that delivery. Another tab's search deferred during the read stays in
+    /// the list: it is not embedded as this answer, and it is not dropped.
+    /// Both vectors are embedded in the gap before the next read. One latest
+    /// id for the folder used to skip this delivery whenever any newer search
+    /// existed.
     ///
     /// The embed before each of these reads fails, so the vector is not cached.
     /// A cache hit would skip the delivery this is about. The model's order on
-    /// the latest read, and the older read staying on its failed vector, are
-    /// what shows which branch ran.
+    /// each tab's latest read is what shows which branch ran.
     #[test]
     fn the_latest_read_answers_with_nothing_deferred() {
         let s = setup();
@@ -4802,7 +4897,7 @@ mod tests {
         );
 
         finish_held(&mut w, &mut ix, &mut todo, &rx, hold);
-        assert!(w.reading_question.is_none() && w.queued_question.is_none());
+        assert!(w.reading_question.is_none() && w.queued_questions.is_empty());
         assert!(w.deferred_embeds.is_empty());
         assert_eq!(
             fake.embeds.load(Ordering::SeqCst),
@@ -4829,12 +4924,13 @@ mod tests {
             }
         );
 
-        // A newer search is deferred while this read is in flight. It must not
-        // be embedded when the older read's answer arrives: that read is no
-        // longer latest, so its delivery never reaches the embed above.
+        // Another tab defers a search while this read is in flight. This read
+        // is still the latest for its tab, so its answer embeds its own
+        // vector. The other tab's vector stays deferred until that gap, and
+        // is not dropped.
         fake.fail.store(true, Ordering::SeqCst);
         let hold = fake.hold_next_read();
-        w.latest.store(2, Ordering::SeqCst);
+        set_latest(&w, 2, 2);
         w.handle(
             Cmd::Search {
                 id: 2,
@@ -4849,7 +4945,7 @@ mod tests {
         assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
         let embeds = fake.embeds.load(Ordering::SeqCst);
         let embedded_before = question_embeds();
-        w.latest.store(3, Ordering::SeqCst);
+        set_latest(&w, 3, 3);
         w.handle(
             Cmd::Search {
                 id: 3,
@@ -4883,39 +4979,28 @@ mod tests {
         assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
         assert_eq!(
             fake.embeds.load(Ordering::SeqCst),
-            embeds + 1,
-            "the newer search was embedded with the older read's answer"
+            embeds + 2,
+            "one tab's vector was dropped or embedded in place of the other's"
         );
         assert_eq!(fake.embeds_during_read.load(Ordering::SeqCst), 0);
         let added = &question_embeds()[embedded_before.len()..];
-        assert_eq!(added.len(), 1, "{added:?}");
+        assert_eq!(added.len(), 2, "{added:?}");
         assert!(
-            added[0].contains("예산"),
-            "the newer search was not the one embedded after the read: {added:?}"
-        );
-        assert!(
-            added.iter().all(|t| !t.contains("회의")),
-            "the older read embedded its vector on the way out: {added:?}"
+            added[0].contains("회의") && added[1].contains("예산"),
+            "the older read's answer embedded the other tab's question: {added:?}"
         );
         let answers: Vec<Answer> = w.shared.lock().unwrap().answers.iter().cloned().collect();
         let last = |id: u64| answers.iter().rfind(|a| a.id == id).unwrap();
         let older = last(2);
         assert!(!older.reading);
-        assert_eq!(older.meaning, Meaning::Failed("model down".into()));
-        assert!(older.intent.sort.is_none());
+        assert_eq!(older.meaning, Meaning::Used);
+        assert_eq!(older.intent.sort, Some(SortKey::Newest));
         assert!(
-            !older.by_model.any(),
-            "the older read took the latest-read answer path"
-        );
-        assert!(
-            answers
-                .iter()
-                .filter(|a| a.id == 2)
-                .all(|a| !a.by_model.any() && a.intent.sort.is_none()),
-            "the older read was given the model's answer"
+            older.by_model.sort,
+            "the other tab's search suppressed this tab's model answer"
         );
         assert_eq!(last(3).meaning, Meaning::Used);
-        assert!(last(3).reading, "the newer search is the one read next");
+        assert!(last(3).reading, "the other tab's search is still read");
         let _ = next;
     }
 
@@ -4931,7 +5016,7 @@ mod tests {
         let embeds = fake.embeds.load(Ordering::SeqCst);
         let tab = 10;
 
-        w.latest.store(3, Ordering::SeqCst);
+        set_latest(&w, tab, 3);
         w.handle(
             Cmd::Search {
                 id: 2,
@@ -4966,7 +5051,7 @@ mod tests {
         );
 
         finish_held(&mut w, &mut ix, &mut todo, &rx, hold);
-        assert!(w.reading_question.is_none() && w.queued_question.is_none());
+        assert!(w.reading_question.is_none() && w.queued_questions.is_empty());
         assert_eq!(
             fake.embeds.load(Ordering::SeqCst),
             embeds + 1,
@@ -5013,7 +5098,7 @@ mod tests {
             }
         }
         let hold = ask_held(&mut w, &mut ix, &mut todo, &fake, 1);
-        w.latest.store(2, Ordering::SeqCst);
+        set_latest(&w, 2, 2);
         w.handle(
             Cmd::Search {
                 id: 2,
@@ -5224,8 +5309,9 @@ mod tests {
         );
     }
 
-    /// A question left waiting is ended as soon as a newer search arrives, while
-    /// the read in flight is still going, and it is not asked afterwards.
+    /// A question left waiting is ended as soon as the same tab searches again,
+    /// while the read in flight is still going, and it is not asked afterwards.
+    /// Another tab's search leaves that question waiting.
     #[test]
     fn a_stale_queued_question_gets_unread_right_away_and_reads_does_not_increase() {
         let s = setup();
@@ -5236,7 +5322,7 @@ mod tests {
         let mut ix = w.open().unwrap();
         let mut todo = Todo::default();
         let hold = fake.hold_next_read();
-        w.latest.store(1, Ordering::SeqCst);
+        set_latest(&w, 1, 1);
         w.handle(
             Cmd::Search {
                 id: 1,
@@ -5247,7 +5333,7 @@ mod tests {
             &mut todo,
         );
         hold.entered();
-        w.latest.store(2, Ordering::SeqCst);
+        set_latest(&w, 2, 2);
         w.handle(
             Cmd::Search {
                 id: 2,
@@ -5257,12 +5343,31 @@ mod tests {
             &mut ix,
             &mut todo,
         );
-        assert!(w.queued_question.as_ref().is_some_and(|q| q.id == 2));
-        w.latest.store(3, Ordering::SeqCst);
+        assert_eq!(
+            w.queued_questions.iter().map(|q| q.id).collect::<Vec<_>>(),
+            vec![2]
+        );
+        // Another tab, and not a model read. Tab 2's question stays.
+        set_latest(&w, 9, 9);
+        w.handle(
+            Cmd::Search {
+                id: 9,
+                tab: 9,
+                question: "예산".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        assert_eq!(
+            w.queued_questions.iter().map(|q| q.id).collect::<Vec<_>>(),
+            vec![2],
+            "another tab ended the waiting question"
+        );
+        set_latest(&w, 2, 3);
         w.handle(
             Cmd::Search {
                 id: 3,
-                tab: 3,
+                tab: 2,
                 question: "예산".into(),
             },
             &mut ix,
@@ -5272,17 +5377,18 @@ mod tests {
         let closed = |id: u64, answers: &[Answer]| {
             answers.iter().filter(|a| a.id == id && !a.reading).count()
         };
-        assert_eq!(closed(2, &early), 1, "question 2 ended with the new search");
+        assert_eq!(closed(2, &early), 1, "question 2 ended with the same tab");
         assert!(early
             .iter()
             .filter(|a| a.id == 2)
             .all(|a| !a.by_model.any()));
         assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
         assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
-        assert!(w.queued_question.is_none());
-        // Latest moved, and that search is not handled yet: the waiting question
-        // is ended from the in-flight result, not by starting another read.
-        w.latest.store(4, Ordering::SeqCst);
+        assert!(w.queued_questions.is_empty());
+        // The same tab moves on again before this command is handled: the
+        // waiting question is ended from the in-flight result, not by starting
+        // another read. The read in flight is another tab and is still applied.
+        set_latest(&w, 4, 4);
         w.handle(
             Cmd::Search {
                 id: 4,
@@ -5292,12 +5398,15 @@ mod tests {
             &mut ix,
             &mut todo,
         );
-        assert!(w.queued_question.as_ref().is_some_and(|q| q.id == 4));
-        w.latest.store(5, Ordering::SeqCst);
+        assert_eq!(
+            w.queued_questions.iter().map(|q| q.id).collect::<Vec<_>>(),
+            vec![4]
+        );
+        set_latest(&w, 4, 5);
         hold.release();
         let cmd = rx.recv_timeout(Duration::from_secs(5)).expect("question 1");
         w.handle(cmd, &mut ix, &mut todo);
-        assert!(w.reading_question.is_none() && w.queued_question.is_none());
+        assert!(w.reading_question.is_none() && w.queued_questions.is_empty());
         assert_eq!(
             fake.reads.load(Ordering::SeqCst),
             1,
@@ -5306,10 +5415,18 @@ mod tests {
         let late: Vec<Answer> = w.shared.lock().unwrap().answers.drain(..).collect();
         assert_eq!(closed(4, &late), 1);
         assert!(late.iter().filter(|a| a.id == 4).all(|a| !a.by_model.any()));
+        let first = late.iter().rfind(|a| a.id == 1).unwrap();
+        assert!(!first.reading);
+        assert_eq!(first.intent.sort, Some(SortKey::Newest));
+        assert!(
+            first.by_model.sort,
+            "the in-flight tab lost its model answer"
+        );
     }
 
-    /// A chip edit ([`Cmd::SearchFor`]) ends a waiting question at once, while the
-    /// read in flight is still going. That question is not asked afterwards.
+    /// A chip edit ([`Cmd::SearchFor`]) ends a waiting question of the same tab
+    /// at once, while the read in flight is still going. That question is not
+    /// asked afterwards. A chip edit on another tab leaves it waiting.
     #[test]
     fn a_chip_search_ends_a_stale_queued_question_right_away() {
         let s = setup();
@@ -5320,7 +5437,7 @@ mod tests {
         let mut ix = w.open().unwrap();
         let mut todo = Todo::default();
         let hold = fake.hold_next_read();
-        w.latest.store(1, Ordering::SeqCst);
+        set_latest(&w, 1, 1);
         w.handle(
             Cmd::Search {
                 id: 1,
@@ -5331,7 +5448,7 @@ mod tests {
             &mut todo,
         );
         hold.entered();
-        w.latest.store(2, Ordering::SeqCst);
+        set_latest(&w, 2, 2);
         w.handle(
             Cmd::Search {
                 id: 2,
@@ -5341,12 +5458,32 @@ mod tests {
             &mut ix,
             &mut todo,
         );
-        assert!(w.queued_question.as_ref().is_some_and(|q| q.id == 2));
-        w.latest.store(3, Ordering::SeqCst);
+        assert_eq!(
+            w.queued_questions.iter().map(|q| q.id).collect::<Vec<_>>(),
+            vec![2]
+        );
+        set_latest(&w, 9, 9);
+        w.handle(
+            Cmd::SearchFor {
+                id: 9,
+                tab: 9,
+                question: "예산".into(),
+                intent: parse("예산", today()),
+                by_model: Filled::default(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        assert_eq!(
+            w.queued_questions.iter().map(|q| q.id).collect::<Vec<_>>(),
+            vec![2],
+            "a chip edit on another tab ended the waiting question"
+        );
+        set_latest(&w, 2, 3);
         w.handle(
             Cmd::SearchFor {
                 id: 3,
-                tab: 3,
+                tab: 2,
                 question: "예산".into(),
                 intent: parse("예산", today()),
                 by_model: Filled::default(),
@@ -5368,13 +5505,13 @@ mod tests {
             .filter(|a| a.id == 2)
             .all(|a| !a.by_model.any()));
         assert!(early.iter().any(|a| a.id == 3 && !a.reading));
-        assert!(w.queued_question.is_none());
+        assert!(w.queued_questions.is_empty());
         assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
         assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
         hold.release();
         let cmd = rx.recv_timeout(Duration::from_secs(5)).expect("question 1");
         w.handle(cmd, &mut ix, &mut todo);
-        assert!(w.reading_question.is_none() && w.queued_question.is_none());
+        assert!(w.reading_question.is_none() && w.queued_questions.is_empty());
         assert_eq!(
             fake.reads.load(Ordering::SeqCst),
             1,
@@ -5382,6 +5519,12 @@ mod tests {
         );
         let late: Vec<Answer> = w.shared.lock().unwrap().answers.drain(..).collect();
         assert_eq!(closed(2, &late), 0, "question 2 was already ended");
+        let first = late.iter().rfind(|a| a.id == 1).unwrap();
+        assert_eq!(first.intent.sort, Some(SortKey::Newest));
+        assert!(
+            first.by_model.sort,
+            "the in-flight tab lost its model answer"
+        );
     }
 
     /// A panic in the reader still ends the search, so the spinner does not stay.
@@ -5428,7 +5571,10 @@ mod tests {
         assert_eq!(fake.max_in_flight.load(Ordering::SeqCst), 1);
         let first = got.iter().filter(|a| a.id == 1).collect::<Vec<_>>();
         assert_eq!(first.len(), 2);
-        assert!(first[0].reading && first[1].intent.sort.is_none());
+        assert!(first[0].reading && !first[0].by_model.any());
+        assert_eq!(first[1].intent.sort, Some(SortKey::Newest));
+        assert!(first[1].by_model.sort);
+        assert!(!first[1].reading);
         let second = got.iter().filter(|a| a.id == 2).collect::<Vec<_>>();
         assert_eq!(second.len(), 2);
         assert!(second[0].reading && second[0].intent.sort.is_none());
@@ -5436,10 +5582,11 @@ mod tests {
         assert!(second[1].by_model.sort);
     }
 
-    /// Two questions waiting on one read: only the later one is asked, and the earlier
-    /// waiting one is ended with the rules.
+    /// Two questions waiting on one read from the same tab: only the later one
+    /// is asked, and the earlier waiting one is ended with the rules. A question
+    /// waiting on another tab is still asked.
     #[test]
-    fn only_the_latest_waiting_question_is_read() {
+    fn only_the_latest_waiting_question_of_a_tab_is_read() {
         let s = setup();
         let fake = Fake::new(READS_NEWEST);
         *fake.oldest_word.lock().unwrap() = Some("회의".into());
@@ -5448,7 +5595,7 @@ mod tests {
         let hold = fake.hold_next_read();
         e.search(1, "고양이 무거운 거", 1);
         hold.entered();
-        e.search(2, "예산 무거운 거", 2);
+        e.search(2, "예산 무거운 거", 1);
         let mut got = Vec::new();
         // Question 2 is accepted (queued) before question 3 replaces it. Both of
         // its answers would already be here if it had lost to question 3 first.
@@ -5463,7 +5610,18 @@ mod tests {
             "question 2 ended before it was waiting"
         );
         assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
-        e.search(3, "회의 무거운 거", 3);
+        e.search(4, "반려묘 무거운 거", 2);
+        wait_until("question 4 to be accepted", || {
+            if let Some(a) = e.take_answer() {
+                got.push(a);
+            }
+            got.iter().any(|a| a.id == 4 && a.reading)
+        });
+        assert!(
+            got.iter().all(|a| a.id != 2 || a.reading),
+            "the other tab ended question 2"
+        );
+        e.search(3, "회의 무거운 거", 1);
         // Question 2 is ended before question 1's read finishes, and is not asked.
         wait_until("question 2 to end", || {
             if let Some(a) = e.take_answer() {
@@ -5473,14 +5631,19 @@ mod tests {
         });
         assert_eq!(fake.reads.load(Ordering::SeqCst), 1, "2 was not asked");
         assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
+        assert!(
+            got.iter().all(|a| a.id != 4 || a.reading),
+            "replacing tab 1 ended tab 2"
+        );
         hold.release();
-        wait_until("question 3 to end", || {
+        wait_until("questions 3 and 4 to end", || {
             if let Some(a) = e.take_answer() {
                 got.push(a);
             }
             got.iter().any(|a| a.id == 3 && !a.reading)
+                && got.iter().any(|a| a.id == 4 && !a.reading)
         });
-        assert_eq!(fake.reads.load(Ordering::SeqCst), 2);
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 3);
         assert_eq!(fake.max_in_flight.load(Ordering::SeqCst), 1);
         let closed = |id| {
             got.iter()
@@ -5493,6 +5656,86 @@ mod tests {
         assert_eq!(
             closed(3),
             [(true, false, None), (false, true, Some(SortKey::Oldest))]
+        );
+        assert_eq!(
+            closed(4),
+            [(true, false, None), (false, true, Some(SortKey::Newest))]
+        );
+    }
+
+    /// Two tabs, one engine, two searches. The first id is still read after the
+    /// second is issued. Replacing the first tab's id skips that model answer
+    /// and leaves the other tab's result in place.
+    #[test]
+    fn two_tabs_one_engine_the_first_search_is_still_read() {
+        let s = setup();
+        let fake = Fake::new(READS_NEWEST);
+        *fake.oldest_word.lock().unwrap() = Some("회의".into());
+        let e = start(&s, None, fake.clone(), true);
+        wait(&e, "read", |s| s.phase == Phase::Ready && s.files == 3);
+        let hold = fake.hold_next_read();
+        e.search(1, "고양이 무거운 거", 1);
+        hold.entered();
+        e.search(2, "회의 무거운 거", 2);
+        let mut got = Vec::new();
+        wait_until("question 2 to be accepted", || {
+            if let Some(a) = e.take_answer() {
+                got.push(a);
+            }
+            got.iter().any(|a| a.id == 2 && a.reading)
+        });
+        assert_eq!(
+            fake.reads.load(Ordering::SeqCst),
+            1,
+            "the first id was not read"
+        );
+        assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
+        assert!(
+            got.iter().any(|a| a.id == 1 && a.reading),
+            "the first tab's spinner was cleared by the second tab"
+        );
+        // The first tab searches again. That id is skipped. Tab 2 is not.
+        e.search(3, "예산 무거운 거", 1);
+        wait_until("question 3 to be accepted", || {
+            if let Some(a) = e.take_answer() {
+                got.push(a);
+            }
+            got.iter().any(|a| a.id == 3 && a.reading)
+        });
+        assert!(
+            got.iter().all(|a| a.id != 2 || a.reading),
+            "tab 1's newer search ended tab 2"
+        );
+        hold.release();
+        wait_until("questions 2 and 3 to end", || {
+            if let Some(a) = e.take_answer() {
+                got.push(a);
+            }
+            got.iter().any(|a| a.id == 1 && !a.reading)
+                && got.iter().any(|a| a.id == 2 && !a.reading)
+                && got.iter().any(|a| a.id == 3 && !a.reading)
+        });
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 3);
+        assert_eq!(fake.max_in_flight.load(Ordering::SeqCst), 1);
+        let closed = |id| {
+            got.iter()
+                .filter(|a| a.id == id)
+                .map(|a| (a.reading, a.by_model.any(), a.intent.sort))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(closed(1), [(true, false, None), (false, false, None)]);
+        assert_eq!(
+            closed(2),
+            [(true, false, None), (false, true, Some(SortKey::Oldest))]
+        );
+        assert_eq!(
+            closed(3),
+            [(true, false, None), (false, true, Some(SortKey::Newest))]
+        );
+        assert_eq!(
+            got.iter().filter(|a| a.id == 2).count(),
+            2,
+            "tab 1's newer result overwrote tab 2"
         );
     }
 
@@ -5507,7 +5750,7 @@ mod tests {
         w.settings.read_questions = true;
         let mut ix = w.open().unwrap();
         let mut todo = Todo::default();
-        w.latest.store(1, Ordering::SeqCst);
+        set_latest(&w, 1, 1);
         w.handle(
             Cmd::Search {
                 id: 1,
@@ -5551,7 +5794,7 @@ mod tests {
         w.fail_question_thread = true;
         let mut ix = w.open().unwrap();
         let mut todo = Todo::default();
-        w.latest.store(1, Ordering::SeqCst);
+        set_latest(&w, 1, 1);
         w.handle(
             Cmd::Search {
                 id: 1,
@@ -5570,7 +5813,7 @@ mod tests {
 
         // One read is in flight. The next question waits, then cannot start.
         w.fail_question_thread = false;
-        w.latest.store(2, Ordering::SeqCst);
+        set_latest(&w, 2, 2);
         w.handle(
             Cmd::Search {
                 id: 2,
@@ -5582,7 +5825,7 @@ mod tests {
         );
         assert!(w.reading_question.is_some());
         w.fail_question_thread = true;
-        w.latest.store(3, Ordering::SeqCst);
+        set_latest(&w, 3, 3);
         w.handle(
             Cmd::Search {
                 id: 3,
@@ -5592,13 +5835,13 @@ mod tests {
             &mut ix,
             &mut todo,
         );
-        assert!(w.queued_question.is_some());
+        assert!(w.queued_questions.iter().any(|q| q.id == 3));
         hold.release();
         let cmd = rx
             .recv_timeout(Duration::from_secs(5))
             .expect("question 2's read");
         w.handle(cmd, &mut ix, &mut todo);
-        assert!(w.reading_question.is_none() && w.queued_question.is_none());
+        assert!(w.reading_question.is_none() && w.queued_questions.is_empty());
         assert_eq!(
             fake.reads.load(Ordering::SeqCst),
             1,
@@ -5622,23 +5865,30 @@ mod tests {
         let fake = Fake::new(READS_NEWEST);
         let e = start(&s, Some(model()), fake.clone(), true);
         wait(&e, "vectors", |s| s.phase == Phase::Ready && s.vectors == 3);
-        // Question 1's vector is held, so question 2 is the latest before the model
-        // would be asked to read question 1.
+        // Question 1's vector is held. Question 2 is another tab, so question 1
+        // is still read once the vector is in.
         let hold = fake.hold_next_embed();
         e.search(1, "고양이 최근에 바뀐 순", 1);
         hold.entered();
         e.search(2, "예산", 2);
         hold.release();
-        let until = Instant::now() + Duration::from_secs(30);
         let mut got = Vec::new();
-        while !got.iter().any(|(id, _)| *id == 2) {
+        wait_until("both searches to finish", || {
             if let Some(a) = e.take_answer() {
-                got.push((a.id, a.reading));
+                got.push(a);
             }
-            assert!(Instant::now() < until);
-        }
-        assert_eq!(got, [(1, true), (1, false), (2, false)]);
-        assert_eq!(fake.reads.load(Ordering::SeqCst), 0);
+            got.iter().any(|a| a.id == 1 && !a.reading)
+                && got.iter().any(|a| a.id == 2 && a.meaning == Meaning::Used)
+        });
+        let pairs: Vec<(u64, bool)> = got.iter().map(|a| (a.id, a.reading)).collect();
+        assert_eq!(pairs, [(1, true), (2, false), (1, false), (2, false)]);
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
+        let first = got.iter().rfind(|a| a.id == 1).unwrap();
+        assert!(!first.reading);
+        assert_eq!(first.intent.sort, Some(SortKey::Newest));
+        let second = got.iter().rfind(|a| a.id == 2).unwrap();
+        assert_eq!(second.meaning, Meaning::Used);
+        assert!(!second.reading);
     }
 
     #[test]
