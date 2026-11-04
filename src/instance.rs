@@ -483,6 +483,12 @@ pub struct Primary {
     wrote_info: bool,
     /// Replies still being written. Drop waits for these before the lock is given back.
     inflight: Arc<AtomicUsize>,
+    /// Called at the end of [`Drop::drop`], before the lock file field is destroyed.
+    /// That field drop is what releases the OS lock, and it happens after `drop`
+    /// returns, so a stamp taken after `drop(primary)` can be later than the next
+    /// process's open.
+    #[cfg(test)]
+    pub(crate) on_releasing: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Primary {
@@ -512,6 +518,8 @@ impl Primary {
             thread: None,
             wrote_info: false,
             inflight: inflight.clone(),
+            #[cfg(test)]
+            on_releasing: None,
         };
         let token = match random_hex(32) {
             Ok(t) => t,
@@ -622,6 +630,13 @@ impl Drop for Primary {
         let replies = Instant::now() + ANSWER_LIMIT;
         while self.inflight.load(Ordering::SeqCst) > 0 && Instant::now() < replies {
             std::thread::sleep(Duration::from_millis(10));
+        }
+        // The OS lock is the `_lock` field, destroyed after this function returns.
+        // Sample here so a test's "released" time is still before the next process
+        // can take the lock and finish opening.
+        #[cfg(test)]
+        if let Some(hook) = self.on_releasing.take() {
+            hook();
         }
         if self.wrote_info {
             let _ = std::fs::remove_file(&self.info_file);
@@ -1617,14 +1632,19 @@ mod tests {
     #[test]
     fn a_launch_waits_for_a_closing_main_process_and_takes_over_after_it() {
         let (_tmp, layout) = layout();
-        let p = primary(&layout);
+        let mut p = primary(&layout);
         p.begin_closing();
         let (ended_tx, ended_rx) = mpsc::channel();
         // The old process ends later than the usual wait for an answer.
+        // Stamp inside Drop, before the lock file is destroyed. A stamp after
+        // `drop(p)` returns is after that field drop, and the next process can
+        // finish opening before this thread is scheduled again.
+        p.on_releasing = Some(Box::new(move || {
+            ended_tx.send(Instant::now()).unwrap();
+        }));
         let end = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(600));
             drop(p);
-            ended_tx.send(Instant::now()).unwrap();
         });
         let r = start_within(
             Some(&layout),
