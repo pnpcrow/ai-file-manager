@@ -581,11 +581,19 @@ fn starts_on_first_use_and_answers_with_the_key() {
     assert!(!args
         .split(' ')
         .any(|a| a.len() == 64 && a.bytes().all(|c| c.is_ascii_hexdigit())));
-    assert!(eventually(5, || sup
-        .status()
-        .log_tail
-        .iter()
-        .any(|l| l.contains("server is listening"))));
+    // Stdout and stderr are copied into the log on different threads, and the
+    // tail is published before the line is written to the file. Waiting until
+    // one stdout line is in the tail does not mean an earlier stderr line is
+    // in the file yet.
+    assert!(
+        eventually(5, || {
+            fs::read_to_string(w.layout.runtime_log()).is_ok_and(|t| {
+                t.contains("server is listening") && t.contains("fake llama-server: echo [")
+            })
+        }),
+        "the server output was not in the log yet:\n{}",
+        fs::read_to_string(w.layout.runtime_log()).unwrap_or_default()
+    );
     let log = fs::read_to_string(w.layout.runtime_log()).unwrap();
     assert!(log.contains("starting the script server"));
     // Output that repeats the key is logged without it.
