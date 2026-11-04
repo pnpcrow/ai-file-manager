@@ -379,13 +379,25 @@ impl Engine {
     /// The id is cleared before the command is sent: a newer search can record
     /// its own id in between, and the worker does not clear the map again.
     /// A read already in flight is left to finish; its answer is then the rules
-    /// only, because this id is no longer the latest.
+    /// only, because this id is no longer the latest. A question vector that
+    /// tab left waiting is dropped with the queued question, so it is not
+    /// embedded after the tab is gone.
     pub fn forget_tab(&self, tab: u64) {
         self.latest
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&tab);
         let _ = self.tx.send(Cmd::ForgetTab(tab));
+    }
+
+    /// The latest search id recorded for `tab`, if that tab has one.
+    #[cfg(test)]
+    pub(crate) fn latest_id(&self, tab: u64) -> Option<u64> {
+        self.latest
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&tab)
+            .copied()
     }
 
     /// Reads `question` with the rules and answers at once; when the question reader
@@ -1518,7 +1530,11 @@ impl Worker {
     /// Ends questions this tab left waiting. [`Engine::forget_tab`] has already
     /// cleared the latest id, before this command was sent. Clearing it again
     /// here would drop a newer search that replaced the closed one.
+    /// The question vector is dropped first. Left in the list, it would be
+    /// embedded when the read in flight finishes and sent as [`Meaning::Used`]
+    /// after the unread reply.
     fn forget_tab(&mut self, tab: u64) {
+        self.drop_deferred_tab(tab);
         let queued = std::mem::take(&mut self.queued_questions);
         for waiting in queued {
             if waiting.tab == tab {
@@ -1542,9 +1558,9 @@ impl Worker {
     }
 
     /// This tab's search was answered without a vector left waiting (a cache
-    /// hit, nothing left to embed, or the model failed). The older vector it
-    /// had deferred would be embedded after the read for a result the tab
-    /// will not show. Another tab's vector stays.
+    /// hit, nothing left to embed, or the model failed), or the tab was closed.
+    /// The older vector it had deferred would be embedded after the read for a
+    /// result the tab will not show. Another tab's vector stays.
     fn drop_deferred_tab(&mut self, tab: u64) {
         self.deferred_embeds.retain(|d| d.tab != tab);
     }
@@ -5768,6 +5784,136 @@ mod tests {
         let last = answers(&e, 1, "closed in flight").pop().unwrap();
         assert!(!last.reading && !last.by_model.any());
         assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
+    }
+
+    /// [`Engine::search`] then [`Engine::forget_tab`], not a `Cmd::ForgetTab`
+    /// handed to the worker. The closed tab's question was waiting on another
+    /// read. A `reading` false reply arrives while that read is still held, and
+    /// the read count does not increase.
+    #[test]
+    fn forgetting_a_queued_tab_replies_unread_and_is_not_read() {
+        let s = setup();
+        let fake = Fake::new(READS_NEWEST);
+        let e = start(&s, None, fake.clone(), true);
+        wait(&e, "read", |st| st.phase == Phase::Ready && st.files == 3);
+        let hold = fake.hold_next_read();
+        e.search(1, "고양이 무거운 거", 1);
+        hold.entered();
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
+        e.search(2, "예산 무거운 거", 2);
+        let mut got = Vec::new();
+        wait_until("question 2 to be accepted", || {
+            if let Some(a) = e.take_answer() {
+                got.push(a);
+            }
+            got.iter().any(|a| a.id == 2 && a.reading)
+        });
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(e.latest_id(2), Some(2));
+        e.forget_tab(2);
+        assert_eq!(e.latest_id(2), None, "the closed tab is still the latest");
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut ended = false;
+        while Instant::now() < until {
+            if let Some(a) = e.take_answer() {
+                got.push(a);
+            }
+            if got.iter().any(|a| a.id == 2 && !a.reading) {
+                ended = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            ended,
+            "no reading=false reply while the other read is in flight"
+        );
+        assert!(got.iter().filter(|a| a.id == 2).all(|a| !a.by_model.any()));
+        assert_eq!(
+            fake.reads.load(Ordering::SeqCst),
+            1,
+            "forgetting the tab read its question"
+        );
+        assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
+        hold.release();
+        wait_until("the open tab to finish", || {
+            if let Some(a) = e.take_answer() {
+                got.push(a);
+            }
+            got.iter().any(|a| a.id == 1 && !a.reading)
+        });
+        assert_eq!(
+            fake.reads.load(Ordering::SeqCst),
+            1,
+            "the closed tab was read after the other one finished"
+        );
+    }
+
+    /// Closing a tab drops the question vector it deferred while a read was in
+    /// flight. Without that, the flush after the read embeds the closed tab and
+    /// a later reply for its id is [`Meaning::Used`], after the unread one.
+    #[test]
+    fn a_closed_tabs_deferred_vector_is_not_used_after_unread() {
+        let s = setup();
+        let (mut w, rx, fake, mut ix, mut todo) = waiting_to_embed(&s);
+        let hold = ask_held(&mut w, &mut ix, &mut todo, &fake, 1);
+        set_latest(&w, 2, 2);
+        w.handle(
+            Cmd::Search {
+                id: 2,
+                tab: 2,
+                question: "예산 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        set_latest(&w, 3, 3);
+        w.handle(
+            Cmd::Search {
+                id: 3,
+                tab: 3,
+                question: "회의 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        assert!(w.deferred_embeds.iter().any(|d| d.id == 2));
+        assert!(w.queued_questions.iter().any(|q| q.tab == 2));
+        // [`Engine::forget_tab`] clears the latest id, then the worker runs.
+        w.latest.lock().unwrap().remove(&2);
+        w.handle(Cmd::ForgetTab(2), &mut ix, &mut todo);
+        assert!(
+            w.deferred_embeds.iter().all(|d| d.tab != 2),
+            "the closed tab's vector is still deferred"
+        );
+        assert!(
+            w.deferred_embeds.iter().any(|d| d.tab == 3),
+            "the open tab's vector was dropped too"
+        );
+        let early: Vec<Answer> = w.shared.lock().unwrap().answers.iter().cloned().collect();
+        assert!(
+            early
+                .iter()
+                .any(|a| a.id == 2 && !a.reading && a.meaning != Meaning::Used),
+            "the closed tab was not ended unread"
+        );
+        let next = fake.hold_next_read();
+        finish_held(&mut w, &mut ix, &mut todo, &rx, hold);
+        next.entered();
+        let answers: Vec<Answer> = w.shared.lock().unwrap().answers.iter().cloned().collect();
+        assert!(
+            answers
+                .iter()
+                .filter(|a| a.id == 2)
+                .all(|a| a.meaning != Meaning::Used),
+            "a closed tab's id was Used after unread"
+        );
+        assert_eq!(
+            answers.iter().rfind(|a| a.id == 3).map(|a| &a.meaning),
+            Some(&Meaning::Used),
+            "the open tab's deferred vector was not embedded"
+        );
+        let _ = next;
     }
 
     /// A panic in the reader still ends the search, so the spinner does not stay.
