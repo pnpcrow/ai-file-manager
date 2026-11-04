@@ -481,6 +481,19 @@ pub(crate) fn startup_stamp(seen: Seen) -> Option<ModelFile> {
     }
 }
 
+/// The stamp a start keeps. A reading from this start wins. When this start
+/// cannot see the file, `remembered` is the file from the request that
+/// restarted the previous server, and only when the caller has already
+/// checked that it is the same path. The next request compares against it.
+/// Without that, a start that keeps missing the file restarts on every
+/// request.
+pub(crate) fn stamp_for_start(seen: Seen, remembered: Option<&ModelFile>) -> Option<ModelFile> {
+    match seen {
+        Seen::Missing => remembered.cloned(),
+        other => startup_stamp(other),
+    }
+}
+
 /// `stored` is the stamp from server start. A failed open is stored as
 /// metadata only. `seen` is this request's reading.
 ///
@@ -490,7 +503,9 @@ pub(crate) fn startup_stamp(seen: Seen) -> Option<ModelFile> {
 /// the metadata from the start. Repeated failed opens with that same
 /// metadata do not restart. A file that was missing at the start, and is a
 /// real reading now, restarts the server too: the process that started
-/// without it is not this file. The reading is not stored on that process.
+/// without it is not this file. The caller keeps that reading for the next
+/// start ([`stamp_for_start`]). A start that misses the file again compares
+/// against it, so the race does not restart on every request.
 pub(crate) fn request_stamp(stored: Option<&ModelFile>, seen: Seen) -> RequestStamp {
     let seen = match seen {
         Seen::File(stamp) if stamp.open_failed() => Seen::Unopened(Some(stamp.meta())),
@@ -515,9 +530,11 @@ pub(crate) fn request_stamp(stored: Option<&ModelFile>, seen: Seen) -> RequestSt
         // already restarts the server; this request only waits.
         (Some(_), Seen::File(_)) => RequestStamp::Wait,
         // Missing at the start, and a real file now. Restart the server that
-        // started without it. Do not learn the file onto that process: the
-        // next start reads it. A failed open was turned into [`Seen::Unopened`]
-        // above, so metadata alone does not take this path.
+        // started without it. The caller keeps this reading for the next
+        // start: if that start misses the file too, the next request
+        // compares against it instead of restarting again. A failed open
+        // was turned into [`Seen::Unopened`] above, so metadata alone does
+        // not take this path.
         (None, Seen::File(_)) => RequestStamp::Restart,
         (_, Seen::Unopened(_)) => RequestStamp::Serve { store: None },
         (Some(_), Seen::Missing) => RequestStamp::Restart,
@@ -1170,6 +1187,27 @@ mod tests {
             RequestStamp::Serve { store: None },
             "metadata with no reading is not a file appearing"
         );
+    }
+
+    /// A start that cannot see the file keeps the reading from the request
+    /// that restarted the previous server. Its own reading wins when it has
+    /// one. Dropping the `Missing` arm restarts on every request of the race.
+    #[test]
+    fn a_missing_start_keeps_the_reading_from_the_restart() {
+        let real = file([9, 1, 2, 100], true);
+        let mut other = real.clone();
+        other.size += 1;
+        assert_eq!(stamp_for_start(Seen::Missing, None), None);
+        let kept = stamp_for_start(Seen::Missing, Some(&real)).expect("the reading is kept");
+        assert!(kept.same_as(&real));
+        let own =
+            stamp_for_start(Seen::File(other.clone()), Some(&real)).expect("this start's file");
+        assert!(own.same_as(&other), "a reading from this start wins");
+        let failed = file([0; 4], false);
+        let meta = stamp_for_start(Seen::Unopened(Some(failed.meta())), Some(&real))
+            .expect("a failed open keeps its metadata");
+        assert!(meta.open_failed());
+        assert_eq!(meta.size, failed.size);
     }
 
     /// Each guard in [`may_store_started`] refuses a different stamp.

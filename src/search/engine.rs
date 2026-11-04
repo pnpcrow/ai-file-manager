@@ -107,7 +107,7 @@ impl Models for LocalModels {
         if model.feature.is_none() && ep.feature().is_none() {
             if let Some(path) = model.file.as_deref() {
                 let seen = ModelFile::see(path);
-                match request_stamp(started, seen) {
+                match request_stamp(started, seen.clone()) {
                     RequestStamp::Serve { store } => {
                         if let Some(stamp) = store {
                             sup.remember_started_file(Role::Embed, &stamp);
@@ -122,9 +122,16 @@ impl Models for LocalModels {
                         // replaced under the same name, or it was missing when
                         // the server started and it is here now. Only that
                         // server is started again. The window stays open and
-                        // this request waits on the preparing state.
+                        // this request waits on the preparing state. The
+                        // reading is kept for the next start: a start that
+                        // misses the file again compares against it, instead
+                        // of restarting on every request.
+                        let remember = match seen {
+                            Seen::File(stamp) if !stamp.open_failed() => Some(stamp),
+                            _ => None,
+                        };
                         drop(ep);
-                        sup.model_changed(Role::Embed);
+                        sup.model_changed_with(Role::Embed, remember.as_ref());
                         return Err(MODEL_CHANGING.into());
                     }
                 }
@@ -1047,11 +1054,12 @@ impl Worker {
         // The attribute open failed. The same size and modified time are not
         // read again on this tick. A change of either one is: the key would
         // otherwise stay the old model's (issue #43). The metadata stored
-        // after the last such read is the baseline. The stamp the key was
-        // built from stays the old file: [`ModelFile::of`] is `None` while
-        // the open fails, and [`remember_stamp`](Self::remember_stamp) of
-        // `None` leaves it. Comparing that old stamp would read the key on
-        // every tick.
+        // after the last such read is the baseline. While the key stays the
+        // same, the stamp it was built from stays too: [`ModelFile::of`] is
+        // `None` while the open fails, and [`remember_stamp`](Self::remember_stamp)
+        // of `None` leaves it. Comparing that old stamp would read the key on
+        // every tick. A changed key drops it, or the file returning to the
+        // old size would match and the key would not be read.
         if let Some(Seen::Unopened(meta)) = &seen {
             let baseline = self
                 .refused_stamp
@@ -1087,6 +1095,7 @@ impl Worker {
         // file. [`set_model_with_key`](FolderIndex::set_model_with_key) does not
         // read it again.
         let (stamped, key) = self.stamp_and_key();
+        let saw_file = stamped.is_some();
         let Some(key) = key else {
             return false;
         };
@@ -1105,6 +1114,15 @@ impl Worker {
             // The key changed once. The open is still failing, so the next
             // ticks with this size and time must not read it again.
             self.note_unopened(failed);
+            // The re-read did not open the file, so `remember_stamp(None)`
+            // left the previous stamp. This key is not that file. A later
+            // reading of the old size would match and the key would not be
+            // read. Drop it. The metadata `note_unopened` just stored is
+            // what keeps the next failed opens of this size from reading
+            // the key on every tick.
+            if !saw_file {
+                self.keyed_file = None;
+            }
         }
         true
     }
@@ -3022,6 +3040,108 @@ mod tests {
         );
     }
 
+    /// The key changed while the attribute open was failing. Later ticks with
+    /// that same size and time do not read it again. Dropping
+    /// [`Worker::note_unopened`] on the key-changed branch reads it on every
+    /// tick. The failed metadata is not the real file's size, so the stamp
+    /// stored from the re-read cannot be what holds those ticks.
+    #[test]
+    fn a_changed_key_during_a_failed_open_is_not_read_on_every_tick() {
+        let s = setup();
+        let file = s._tmp.path().join("own.gguf");
+        std::fs::write(&file, b"model one").unwrap();
+        let m = own_model(&file);
+        let (mut w, rx) = worker(&s.root, s.data.clone());
+        w.models = Fake::new("");
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        w.handle(Cmd::SetModel(Some(m.clone())), &mut ix, &mut todo);
+        w.rescan(&mut ix, &mut todo);
+        drain(&mut w, &mut ix, &mut todo, &rx);
+        let old_key = ix.model_key().unwrap().to_string();
+
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&file, b"model two, a different file").unwrap();
+        let real = ModelFile::of(&file).unwrap();
+        assert_ne!(m.index_key().as_deref(), Some(old_key.as_str()));
+        let mut failed = real.meta();
+        failed.size = real.size.saturating_add(50);
+
+        super::super::models::reset_index_key_reads();
+        assert!(w.refresh_seen(
+            &mut ix,
+            &mut todo,
+            Some(Seen::Unopened(Some(failed.clone())))
+        ));
+        assert_ne!(ix.model_key().unwrap(), old_key);
+        assert_eq!(
+            super::super::models::index_key_reads(),
+            1,
+            "the changed key is read once"
+        );
+        for _ in 0..5 {
+            assert!(!w.refresh_seen(
+                &mut ix,
+                &mut todo,
+                Some(Seen::Unopened(Some(failed.clone())))
+            ));
+        }
+        assert_eq!(
+            super::super::models::index_key_reads(),
+            1,
+            "the same failed open does not read the key again"
+        );
+    }
+
+    /// The key changed while the open was failing, and the re-read could not
+    /// open the file, so no stamp came back. The old stamp is not kept. If it
+    /// were, the file returning to that size would match and the key would
+    /// not be read. Nothing here waits on the server's model-change path.
+    #[test]
+    fn a_failed_open_that_changes_the_key_is_read_when_the_old_size_returns() {
+        let s = setup();
+        let file = s._tmp.path().join("own.gguf");
+        let bytes = b"model one";
+        std::fs::write(&file, bytes).unwrap();
+        let m = own_model(&file);
+        let (mut w, rx) = worker(&s.root, s.data.clone());
+        w.models = Fake::new("");
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        w.handle(Cmd::SetModel(Some(m.clone())), &mut ix, &mut todo);
+        w.rescan(&mut ix, &mut todo);
+        drain(&mut w, &mut ix, &mut todo, &rx);
+        let old = w.keyed_file.clone().expect("the file was stamped");
+        let old_key = ix.model_key().unwrap().to_string();
+
+        // Gone, so `ModelFile::of` is `None` while the key can still be
+        // computed. A missing file is not the old key.
+        std::fs::remove_file(&file).unwrap();
+        let mut failed = old.meta();
+        failed.size = old.size.saturating_add(1);
+        assert_ne!(m.index_key().as_deref(), Some(old_key.as_str()));
+        assert!(w.refresh_seen(&mut ix, &mut todo, Some(Seen::Unopened(Some(failed)))));
+        assert!(
+            w.keyed_file.as_ref().is_none_or(|k| !k.same_as(&old)),
+            "the old stamp is not the file this key was built from"
+        );
+        let missing_key = ix.model_key().unwrap().to_string();
+        assert_ne!(missing_key, old_key);
+
+        // Back at the old size. The reading is the stamp the first key was
+        // built from. Keeping that stamp would not read the key.
+        std::fs::write(&file, bytes).unwrap();
+        super::super::models::reset_index_key_reads();
+        let _ = w.refresh_seen(&mut ix, &mut todo, Some(Seen::File(old)));
+        assert_eq!(
+            super::super::models::index_key_reads(),
+            1,
+            "the old size is read again"
+        );
+        assert_eq!(ix.model_key(), m.index_key().as_deref());
+        assert_ne!(ix.model_key().unwrap(), missing_key);
+    }
+
     /// The model file was missing when the server started and is here now.
     /// The window stays on the preparing wait: no model-failed banner, the
     /// files stay queued, and only the runtime server is reloaded.
@@ -3089,6 +3209,85 @@ mod tests {
             assert!(!w.step(&mut ix, &mut todo));
             assert_eq!(sup.test_stop_state().0, 1);
         }
+    }
+
+    /// The start keeps missing the file and every request sees it. The server
+    /// restarts once for that appearance, and once more when the file really
+    /// changes, not on every request. A restart on every request would wait
+    /// past [`MODEL_CHANGE_CAP`] and show the failure banner. The reading is
+    /// the one the first request stored.
+    #[test]
+    fn a_start_that_keeps_missing_the_file_restarts_once() {
+        use crate::llm::launch::{stamp_for_start, Role};
+        use crate::llm::store::Layout;
+        use crate::llm::supervisor::{self, SupervisorConfig};
+
+        let s = setup();
+        let file = s._tmp.path().join("own.gguf");
+        std::fs::write(&file, b"model one").unwrap();
+        let real = ModelFile::of(&file).unwrap();
+        let m = own_model(&file);
+        let layout = Layout::new(s._tmp.path().join("runtime"));
+        let mut cfg = SupervisorConfig::new(layout.clone());
+        cfg.request_timeout = Duration::from_millis(200);
+        let sup = supervisor::register(cfg);
+        struct Stop(Arc<supervisor::RuntimeSupervisor>);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                self.0.shutdown();
+            }
+        }
+        let _stop = Stop(sup.clone());
+        sup.ready_for_test(None, None);
+
+        let models = LocalModels { layout };
+        let err = models
+            .embed(&m, &["hello".into()], false)
+            .expect_err("the server that started without the file is not serving");
+        assert_eq!(err, MODEL_CHANGING);
+        assert_eq!(sup.test_stop_state().0, 1, "one restart");
+        let remembered = sup
+            .restart_file_for_test(Role::Embed)
+            .expect("the reading taken at the restart is kept");
+        assert!(remembered.same_as(&real));
+
+        let mut restarts = 1u32;
+        for _ in 0..99 {
+            // Each new start races and sees nothing. It keeps the reading
+            // from the restart, and the request sees the file.
+            let stored = stamp_for_start(Seen::Missing, Some(&remembered));
+            match request_stamp(stored.as_ref(), Seen::File(real.clone())) {
+                RequestStamp::Restart => restarts += 1,
+                RequestStamp::Serve { .. } => {}
+                RequestStamp::Wait => panic!("a visible file is not a wait"),
+            }
+        }
+        assert_eq!(restarts, 1, "the race restarts once, not on every request");
+
+        let mut changed = real.clone();
+        changed.size += 1;
+        let stored = stamp_for_start(Seen::Missing, Some(&remembered));
+        match request_stamp(stored.as_ref(), Seen::File(changed.clone())) {
+            RequestStamp::Restart => restarts += 1,
+            other => panic!("a real change restarts, got {other:?}"),
+        }
+        let stored = stamp_for_start(Seen::Missing, Some(&changed));
+        for _ in 0..99 {
+            match request_stamp(stored.as_ref(), Seen::File(changed.clone())) {
+                RequestStamp::Restart => restarts += 1,
+                RequestStamp::Serve { .. } => {}
+                RequestStamp::Wait => panic!("a visible file is not a wait"),
+            }
+        }
+        assert_eq!(restarts, 2, "one restart for each real change");
+        assert!(
+            MODEL_CHANGE_WAIT.saturating_mul(restarts) < MODEL_CHANGE_CAP,
+            "these restarts stay inside the wait"
+        );
+        assert!(
+            MODEL_CHANGE_WAIT.saturating_mul(100) >= MODEL_CHANGE_CAP,
+            "a restart on every request would show the failure banner"
+        );
     }
 
     /// The stamp kept with the key is the file from before it was read. A rewrite
