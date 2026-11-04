@@ -422,6 +422,9 @@ struct Inner {
     paused: usize,
     /// Closing was asked for.
     closing: bool,
+    /// A file read by the request that restarted a role. The next start of
+    /// that role uses it when the start itself cannot see the file.
+    restart_file: Option<(Role, ModelFile)>,
 }
 
 struct Shared {
@@ -514,6 +517,7 @@ impl RuntimeSupervisor {
                 stop_withdrawn: BTreeSet::new(),
                 paused: 0,
                 closing: false,
+                restart_file: None,
             }),
             cv: Condvar::new(),
             tx: Mutex::new(tx),
@@ -713,6 +717,25 @@ impl RuntimeSupervisor {
     /// running or starting server of the role is ended, and failures of the previous
     /// model do not count against the new one.
     pub fn model_changed(&self, role: Role) {
+        self.model_changed_with(role, None);
+    }
+
+    /// [`model_changed`](Self::model_changed) with `seen`, the file this request
+    /// read. The next start uses it when that start cannot see the file, so a
+    /// race that misses the file at start does not restart on every request.
+    /// `None` drops a reading kept for this role.
+    pub(crate) fn model_changed_with(&self, role: Role, seen: Option<&ModelFile>) {
+        {
+            let mut g = self.shared.lock();
+            match seen {
+                Some(file) => g.restart_file = Some((role, file.clone())),
+                None => {
+                    if g.restart_file.as_ref().is_some_and(|(r, _)| *r == role) {
+                        g.restart_file = None;
+                    }
+                }
+            }
+        }
         let (running, failed) = {
             let g = self.shared.lock();
             (
@@ -871,6 +894,16 @@ impl RuntimeSupervisor {
         g.unload_asked = 0;
         g.shut_down = false;
         g.closing = false;
+    }
+
+    /// The file kept for `role`'s next start, when a request restarted it.
+    #[cfg(test)]
+    pub(crate) fn restart_file_for_test(&self, role: Role) -> Option<ModelFile> {
+        let g = self.shared.lock();
+        g.restart_file
+            .as_ref()
+            .filter(|(r, _)| *r == role)
+            .map(|(_, file)| file.clone())
     }
 
     /// Reload count, unload count, whether the app is closing, and whether
@@ -1803,18 +1836,36 @@ impl Worker {
             .unwrap_or_else(|e| e.into_inner()) = file;
     }
 
+    /// The reading kept for `role`'s next start, if it is for `role`.
+    fn take_restart_file(&self, role: Role) -> Option<ModelFile> {
+        let mut g = self.shared.lock();
+        match g.restart_file.take() {
+            Some((r, file)) if r == role => Some(file),
+            other => {
+                g.restart_file = other;
+                None
+            }
+        }
+    }
+
     fn spawn_and_wait(&mut self, launch: &ServerLaunch) -> Result<Running, StartFail> {
         let port = free_port().map_err(|e| StartFail::Other(format!("no free port: {}", e)))?;
         let key = SecretString::new(random_key().map_err(StartFail::Other)?);
         // Read before the start, so a file replaced while it loads is not taken
         // for the one loaded. A failed attribute open keeps the path, size and
         // modified time, not a `[0; 4]` node. The next request reads the id
-        // again and restarts when that size or time changed.
-        let file = launch
-            .feature
-            .is_none()
-            .then(|| launch::startup_stamp(ModelFile::see(&launch.model)))
-            .flatten();
+        // again and restarts when that size or time changed. A start that
+        // cannot see the file keeps the reading from the request that
+        // restarted it, when that reading is this path.
+        let file = if launch.feature.is_none() {
+            let seen = ModelFile::see(&launch.model);
+            let remembered = self
+                .take_restart_file(launch.role)
+                .filter(|file| file.path == launch.model);
+            launch::stamp_for_start(seen, remembered.as_ref())
+        } else {
+            None
+        };
         let args = launch.args(port, self.cfg().sleep_idle_secs);
         let mut cmd = (self.cfg().launcher)(launch, &args);
         cmd.env("LLAMA_API_KEY", key.expose())
