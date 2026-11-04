@@ -70,11 +70,13 @@ fn role() {
                 .ok()
                 .and_then(|n| n.parse().ok())
                 .unwrap_or(0);
-            // Stay the main process until every peer has forwarded. Giving up
-            // on a clock lets a launch that is still starting take the lock
-            // after this one exits and become a second main process.
+            // Stay the main process until every peer has forwarded. Returning
+            // before that drops the lock, and a launch that is still starting
+            // becomes a second main process. Fifty seconds only stops a hang:
+            // hitting it fails this stand-in instead of returning.
+            let until = Instant::now() + Duration::from_secs(50);
             let mut got = 0;
-            while got < expect {
+            while got < expect && Instant::now() < until {
                 if let Some(Command::OpenWindow { dir, .. }) =
                     p.recv_timeout(Duration::from_millis(100))
                 {
@@ -82,6 +84,12 @@ fn role() {
                     got += 1;
                 }
             }
+            if got != expect {
+                // stdout is what the parent launch captures; the panic below is
+                // the failure. Both say how many peers arrived.
+                println!("peers forwarded {got}/{expect}");
+            }
+            assert!(got == expect, "peers forwarded {got}/{expect}");
         }
         Start::Forwarded => println!("FORWARDED"),
         Start::Refused(r) => println!("REFUSED {}", r.message(false)),
