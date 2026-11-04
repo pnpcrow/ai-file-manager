@@ -543,19 +543,32 @@ mod tests {
             assert_eq!(rewritten.modified, running_a.modified);
             assert!(!own(&a).runs_on(None, Some(&running_a)));
         }
-        // An id that could not be read is not a different file, so a failed open
-        // does not by itself restart the server. The change time still is, and a
-        // different size still is (히나타, PR #36).
+        // An id that could not be read is not a different file when its change
+        // time was read, so that alone does not restart the server. A failed
+        // open (no change time) is not the same file (issue #43). A different
+        // change time still is, and a different size still is (히나타, PR #36).
         let mut unknown = ModelFile::of(&a).unwrap();
         let change = unknown.node[3];
         unknown.node = [9, 9, 9, change];
         unknown.node_known = false;
-        assert!(own(&a).runs_on(None, Some(&unknown)));
-        if change != 0 {
+        if change == 0 {
+            // The volume reported change time 0 and the id could not be read.
+            // That is still this file: size and modified time match.
+            assert!(unknown.change_known);
+            assert!(own(&a).runs_on(None, Some(&unknown)));
+        } else {
+            assert!(own(&a).runs_on(None, Some(&unknown)));
             unknown.node[3] = change.wrapping_add(1);
             assert!(!own(&a).runs_on(None, Some(&unknown)));
             unknown.node[3] = change;
         }
+        let mut failed = unknown.clone();
+        failed.node = [0; 4];
+        failed.change_known = false;
+        assert!(
+            !own(&a).runs_on(None, Some(&failed)),
+            "a failed open is not this file"
+        );
         unknown.size = unknown.size.saturating_add(1);
         assert!(!own(&a).runs_on(None, Some(&unknown)));
         // Gone: not this model.
