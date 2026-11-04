@@ -676,6 +676,26 @@ impl RuntimeSupervisor {
         }
     }
 
+    /// Remembers `now` as the file `role`'s server started with, when the
+    /// start could not read one (issue #43). The server keeps running; the
+    /// next request compares against this reading instead of an unknown stamp.
+    pub(crate) fn remember_started_file(&self, role: Role, now: &ModelFile) {
+        if now.open_failed() {
+            return;
+        }
+        let mut g = self.shared.lock();
+        let Some(ready) = g
+            .ready
+            .as_mut()
+            .filter(|r| r.role == role && r.feature.is_none())
+        else {
+            return;
+        };
+        if ready.file.as_ref().is_none_or(ModelFile::open_failed) {
+            ready.file = Some(now.clone());
+        }
+    }
+
     /// On Windows, a model file remembered with no change time matches every
     /// later one. Once a real change time is read for the same id, size and
     /// modified time, keep it, so the next rewrite restarts the server.
@@ -1758,11 +1778,12 @@ impl Worker {
         let port = free_port().map_err(|e| StartFail::Other(format!("no free port: {}", e)))?;
         let key = SecretString::new(random_key().map_err(StartFail::Other)?);
         // Read before the start, so a file replaced while it loads is not taken
-        // for the one loaded.
+        // for the one loaded. A failed attribute open is not stored: `[0; 4]`
+        // would match a later real file. The next request reads it again.
         let file = launch
             .feature
             .is_none()
-            .then(|| ModelFile::of(&launch.model))
+            .then(|| launch::startup_stamp(ModelFile::of(&launch.model)))
             .flatten();
         let args = launch.args(port, self.cfg().sleep_idle_secs);
         let mut cmd = (self.cfg().launcher)(launch, &args);

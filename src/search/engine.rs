@@ -19,7 +19,7 @@ use super::{
     query::SearchIntent,
 };
 use crate::ai_connection::ChatRequest;
-use crate::llm::launch::ModelFile;
+use crate::llm::launch::{request_stamp, ModelFile, RequestStamp, Seen};
 
 /// Files read between two commits while catching up.
 const COMMIT_EVERY: usize = 64;
@@ -98,6 +98,41 @@ impl Models for LocalModels {
         }
         .map_err(|e| e.message(true))?;
         let started = ep.model_file();
+        // A file of the user's, and the server was started on one. A failed
+        // attribute open left no stamp: this request reads again and remembers
+        // a real reading, without restarting (issue #43).
+        if model.feature.is_none() && ep.feature().is_none() {
+            if let Some(path) = model.file.as_deref() {
+                let seen = ModelFile::see(path);
+                let now = match &seen {
+                    Seen::File(stamp) if !stamp.open_failed() => Some(stamp.clone()),
+                    _ => None,
+                };
+                match request_stamp(started, seen) {
+                    RequestStamp::Serve { learn } => {
+                        if let Some(stamp) = learn {
+                            sup.remember_started_file(Role::Embed, &stamp);
+                        } else if started.is_some_and(|s| s.node_known && s.node[3] == 0) {
+                            if let Some(now) = now.as_ref() {
+                                sup.adopt_model_change_time(Role::Embed, now);
+                            }
+                        }
+                    }
+                    RequestStamp::Wait => {
+                        drop(ep);
+                        return Err(MODEL_CHANGING.into());
+                    }
+                    RequestStamp::Restart => {
+                        // Replaced under the same name: the server still runs
+                        // the old bytes, so it is started again.
+                        drop(ep);
+                        sup.model_changed(Role::Embed);
+                        return Err(MODEL_CHANGING.into());
+                    }
+                }
+                return ep.embeddings(texts).map_err(|e| e.to_string());
+            }
+        }
         // One read of a file of the user's. Reusing it below avoids reading the
         // file again while its change time is still missing.
         let now = if model.feature.is_none() {
@@ -924,21 +959,31 @@ impl Worker {
         }
     }
 
-    /// Stores `stamped` unless its id is unknown and it has no change time. That
-    /// stamp would count as the same file later ([`ModelFile::same_as`] ignores an
-    /// unknown id), so a rewrite of the same size and time would be missed. The
-    /// next read tries again. A change time with an unknown id is kept: it still
-    /// tells that rewrite apart.
+    /// Stores `stamped` unless it is a failed open (no id and no change time).
+    /// That stamp is not a reading ([`ModelFile::same_as`] does not treat it as
+    /// the same file), so keeping it would read the key on the next tick as if
+    /// the file had changed. The next read tries again. A change time with an
+    /// unknown id is kept: it still tells a rewrite apart.
     fn remember_stamp(&mut self, stamped: Option<ModelFile>) {
-        if stamped
-            .as_ref()
-            .is_some_and(|s| !s.node_known && s.node[3] == 0)
-        {
+        if stamped.as_ref().is_some_and(ModelFile::open_failed) {
             // Kept so the next ticks can see it is the same file without reading
             // the key. A later tick past [`STAMP_REREAD_WAIT`] tries again, in
             // case the id or the change time can be read then.
             self.refused_stamp = stamped;
             self.reread_key_after = Some(Instant::now() + STAMP_REREAD_WAIT);
+            return;
+        }
+        // `ModelFile::of` is `None` when the attribute open fails. That must
+        // not drop a stamp already stored for this user file. A pinned model
+        // has no file, so `None` there still clears.
+        if stamped.is_none()
+            && self.keyed_file.is_some()
+            && self
+                .settings
+                .model
+                .as_ref()
+                .is_some_and(|model| model.file.is_some())
+        {
             return;
         }
         self.refused_stamp = None;
@@ -995,6 +1040,11 @@ impl Worker {
             return false;
         }
         let now = model.file.as_deref().and_then(ModelFile::of);
+        // Attributes did not open, and the file is still there. Not a different
+        // file: the next refresh reads again. The key is not read on every tick.
+        if now.is_none() && model.file.as_deref().is_some_and(|path| path.is_file()) {
+            return false;
+        }
         if Self::same_model_file(self.keyed_file.as_ref(), now.as_ref()) {
             // A known id whose change time was missing matches every later one.
             // Keep the first real reading so the next rewrite is visible.
@@ -2599,20 +2649,28 @@ mod tests {
         );
     }
 
-    /// An id that could not be read is not another file. `==` would say it is,
-    /// because the unknown node is zeros (히나타, PR #36).
+    /// An id that could not be read is not another file when its change time
+    /// was read. A failed open, with no change time, is not the same file
+    /// (issue #43). `==` would call the unknown node a difference because it
+    /// is zeros (히나타, PR #36).
     #[test]
     fn an_unknown_file_id_is_not_another_model_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("m.gguf");
         std::fs::write(&path, b"model").unwrap();
         let known = ModelFile::of(&path).unwrap();
-        let mut unknown = known.clone();
-        unknown.node = [0; 4];
-        unknown.node_known = false;
-        assert_ne!(known, unknown);
-        assert!(known.same_as(&unknown));
-        assert!(Worker::same_model_file(Some(&known), Some(&unknown)));
+        let mut failed = known.clone();
+        failed.node = [0; 4];
+        failed.node_known = false;
+        assert_ne!(known, failed);
+        assert!(!known.same_as(&failed));
+        assert!(!Worker::same_model_file(Some(&known), Some(&failed)));
+        if known.node[3] != 0 {
+            let mut unknown = known.clone();
+            unknown.node_known = false;
+            assert!(known.same_as(&unknown));
+            assert!(Worker::same_model_file(Some(&known), Some(&unknown)));
+        }
         assert!(!Worker::same_model_file(Some(&known), None));
         // No file on either side is the same file, not a change (히나타, PR #36).
         assert!(Worker::same_model_file(None, None));
