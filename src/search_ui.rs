@@ -212,6 +212,14 @@ impl ContentSearch {
         self.engines.last().map(|(_, e)| e)
     }
 
+    /// Search was closed on `tab`. The engine for `root` drops that tab, so a
+    /// question still waiting is not read.
+    fn forget_tab(&mut self, tab: u64, root: &Path) {
+        if let Some((_, e)) = self.engines.iter().find(|(_, e)| e.root() == root) {
+            e.forget_tab(tab);
+        }
+    }
+
     /// The "내용·의미" switch beside the filter box. True when it was switched.
     pub fn toggle(&mut self, ui: &mut egui::Ui, tab: u64, dir: &Path, i18n: &I18n) -> bool {
         let on = self.is_on(tab);
@@ -316,6 +324,7 @@ impl ContentSearch {
         let meaning_on = self.want.model.is_some();
         let mut action = None;
         let mut edited = false;
+        let mut close_search = false;
         let t = self.tabs.get_mut(&tab)?;
         ui_kit::card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -329,6 +338,7 @@ impl ContentSearch {
                 }
                 if ui.small_button(i18n.cs_close()).clicked() {
                     t.on = false;
+                    close_search = true;
                 }
             });
             if let Some(s) = &status {
@@ -377,6 +387,11 @@ impl ContentSearch {
         });
         if edited {
             self.search_edited(tab, ui.ctx());
+        }
+        if close_search {
+            // The panel is gone. End a question the model has not started, or
+            // the closed tab's search would still be read.
+            self.forget_tab(tab, &root);
         }
         action
     }

@@ -279,6 +279,8 @@ enum Cmd {
         intent: SearchIntent,
         by_model: Filled,
     },
+    /// The tab closed. A question it left waiting is ended with the rules.
+    ForgetTab(u64),
     SetModel(Option<EmbedModel>),
     ReadQuestions(bool),
     Changed(Vec<PathBuf>),
@@ -370,6 +372,20 @@ impl Engine {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(tab, id);
+    }
+
+    /// The tab closed. Drops its latest id and ends a question still waiting
+    /// for the reader, so the model is not asked for a tab that is gone.
+    /// The id is cleared before the command is sent: a newer search can record
+    /// its own id in between, and the worker does not clear the map again.
+    /// A read already in flight is left to finish; its answer is then the rules
+    /// only, because this id is no longer the latest.
+    pub fn forget_tab(&self, tab: u64) {
+        self.latest
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&tab);
+        let _ = self.tx.send(Cmd::ForgetTab(tab));
     }
 
     /// Reads `question` with the rules and answers at once; when the question reader
@@ -1241,6 +1257,7 @@ impl Worker {
                 }
             }
             Cmd::QuestionRead { id, result } => self.complete_question(ix, todo, id, result),
+            Cmd::ForgetTab(tab) => self.forget_tab(tab),
             Cmd::Stop => {}
         }
     }
@@ -1326,6 +1343,9 @@ impl Worker {
                 self.queued_questions.iter().all(|q| q.tab != job.tab),
                 "this tab's queued question survived dismiss_stale_questions"
             );
+            // Release builds omit the assert. The remove stays so a question
+            // still queued for this tab is ended here, and the model is asked
+            // only for the one just started.
             if let Some(i) = self.queued_questions.iter().position(|q| q.tab == job.tab) {
                 let old = self.queued_questions.remove(i);
                 self.send(unread(&old.first));
@@ -1475,6 +1495,10 @@ impl Worker {
                 pending.by_model,
                 pending.reading,
             );
+            // Ids are one sequence for the whole process (`ContentSearch`), so
+            // each id is used once and matching the queued question by id is
+            // enough. A `ContentSearch` per window would reuse ids, and this
+            // find would have to key on `(tab, id)`.
             if let Some(queued) = self
                 .queued_questions
                 .iter_mut()
@@ -1487,6 +1511,20 @@ impl Worker {
             self.send(answer);
             if self.model_moved {
                 self.follow_model_file(ix, todo);
+            }
+        }
+    }
+
+    /// Ends questions this tab left waiting. [`Engine::forget_tab`] has already
+    /// cleared the latest id, before this command was sent. Clearing it again
+    /// here would drop a newer search that replaced the closed one.
+    fn forget_tab(&mut self, tab: u64) {
+        let queued = std::mem::take(&mut self.queued_questions);
+        for waiting in queued {
+            if waiting.tab == tab {
+                self.send(unread(&waiting.first));
+            } else {
+                self.queued_questions.push(waiting);
             }
         }
     }
@@ -5525,6 +5563,211 @@ mod tests {
             first.by_model.sort,
             "the in-flight tab lost its model answer"
         );
+    }
+
+    /// Tabs waiting on one read are asked in the order they arrived: 1, then 2,
+    /// then 3. The last arrival is not served first.
+    #[test]
+    fn queued_tabs_are_read_in_arrival_order() {
+        let s = setup();
+        let (mut w, rx) = worker(&s.root, s.data.clone());
+        let fake = Fake::new(READS_NEWEST);
+        w.models = fake.clone();
+        w.settings.read_questions = true;
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        let hold = fake.hold_next_read();
+        set_latest(&w, 9, 9);
+        w.handle(
+            Cmd::Search {
+                id: 9,
+                tab: 9,
+                question: "고양이 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        hold.entered();
+        for (id, question) in [
+            (1, "고양이 무거운 거"),
+            (2, "예산 무거운 거"),
+            (3, "회의 무거운 거"),
+        ] {
+            set_latest(&w, id, id);
+            w.handle(
+                Cmd::Search {
+                    id,
+                    tab: id,
+                    question: question.into(),
+                },
+                &mut ix,
+                &mut todo,
+            );
+        }
+        assert_eq!(
+            w.queued_questions.iter().map(|q| q.tab).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        hold.release();
+        let mut order = Vec::new();
+        loop {
+            let cmd = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("question read");
+            w.handle(cmd, &mut ix, &mut todo);
+            match w.reading_question.as_ref().map(|q| q.tab) {
+                Some(tab) => order.push(tab),
+                None => break,
+            }
+        }
+        assert_eq!(order, vec![1, 2, 3]);
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 4);
+    }
+
+    /// The tab's latest id is already a newer search when this command is
+    /// handled. The older search ends with the rules, and the read count does
+    /// not increase.
+    #[test]
+    fn a_search_handled_after_a_newer_id_is_not_read() {
+        let s = setup();
+        let (mut w, _rx) = worker(&s.root, s.data.clone());
+        let fake = Fake::new(READS_NEWEST);
+        w.models = fake.clone();
+        w.settings.read_questions = true;
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        let hold = fake.hold_next_read();
+        set_latest(&w, 1, 2);
+        w.handle(
+            Cmd::Search {
+                id: 1,
+                tab: 1,
+                question: "고양이 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        // The reader increments the count before it reports that it started.
+        // A check that was removed lets this command start that thread.
+        let started = hold.entered.recv_timeout(Duration::from_millis(500));
+        assert_eq!(
+            fake.reads.load(Ordering::SeqCst),
+            0,
+            "the older id increased the read count"
+        );
+        assert!(started.is_err(), "the older id was read");
+        assert!(w.reading_question.is_none());
+        assert!(w.queued_questions.is_empty());
+        let got: Vec<(u64, bool)> = w
+            .shared
+            .lock()
+            .unwrap()
+            .answers
+            .iter()
+            .map(|a| (a.id, a.reading))
+            .collect();
+        assert_eq!(got, vec![(1, true), (1, false)]);
+    }
+
+    /// Closing a tab ends the question it already left waiting, before the
+    /// read in flight finishes, and the model is not asked. Another tab's
+    /// waiting question is still read afterwards.
+    #[test]
+    fn a_closed_tabs_queued_question_is_unread_and_not_read() {
+        let s = setup();
+        let (mut w, rx) = worker(&s.root, s.data.clone());
+        let fake = Fake::new(READS_NEWEST);
+        w.models = fake.clone();
+        w.settings.read_questions = true;
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        let hold = fake.hold_next_read();
+        set_latest(&w, 1, 1);
+        w.handle(
+            Cmd::Search {
+                id: 1,
+                tab: 1,
+                question: "고양이 무거운 거".into(),
+            },
+            &mut ix,
+            &mut todo,
+        );
+        hold.entered();
+        for (id, question) in [(2, "예산 무거운 거"), (3, "회의 무거운 거")] {
+            set_latest(&w, id, id);
+            w.handle(
+                Cmd::Search {
+                    id,
+                    tab: id,
+                    question: question.into(),
+                },
+                &mut ix,
+                &mut todo,
+            );
+        }
+        assert_eq!(
+            w.queued_questions.iter().map(|q| q.tab).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        // [`Engine::forget_tab`] clears the latest id, then the worker ends
+        // what that tab had already queued.
+        w.latest.lock().unwrap().remove(&2);
+        w.handle(Cmd::ForgetTab(2), &mut ix, &mut todo);
+        assert_eq!(w.latest.lock().unwrap().get(&2).copied(), None);
+        assert_eq!(w.latest.lock().unwrap().get(&3).copied(), Some(3));
+        assert_eq!(
+            w.queued_questions.iter().map(|q| q.tab).collect::<Vec<_>>(),
+            vec![3],
+            "the closed tab is still waiting to be read"
+        );
+        let early: Vec<Answer> = w.shared.lock().unwrap().answers.iter().cloned().collect();
+        assert_eq!(
+            early.iter().filter(|a| a.id == 2 && !a.reading).count(),
+            1,
+            "the closed tab was not ended while the other read is in flight"
+        );
+        assert!(early
+            .iter()
+            .filter(|a| a.id == 2)
+            .all(|a| !a.by_model.any()));
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
+        hold.release();
+        let cmd = rx.recv_timeout(Duration::from_secs(5)).expect("tab 1");
+        w.handle(cmd, &mut ix, &mut todo);
+        assert_eq!(w.reading_question.as_ref().map(|q| q.tab), Some(3));
+        let cmd = rx.recv_timeout(Duration::from_secs(5)).expect("tab 3");
+        w.handle(cmd, &mut ix, &mut todo);
+        assert!(w.reading_question.is_none());
+        assert!(w.queued_questions.is_empty());
+        assert_eq!(
+            fake.reads.load(Ordering::SeqCst),
+            2,
+            "the closed tab was read"
+        );
+        let late: Vec<Answer> = w.shared.lock().unwrap().answers.iter().cloned().collect();
+        let third = late.iter().rfind(|a| a.id == 3 && !a.reading).unwrap();
+        assert!(third.by_model.sort, "the other queued tab was not read");
+        assert!(late.iter().filter(|a| a.id == 2).all(|a| !a.by_model.any()));
+    }
+
+    /// A read already in flight when the tab closes is not applied: the latest
+    /// id was cleared, so the model's answer is dropped.
+    #[test]
+    fn a_closed_tabs_in_flight_read_is_not_applied() {
+        let s = setup();
+        let fake = Fake::new(READS_NEWEST);
+        let e = start(&s, None, fake.clone(), true);
+        wait(&e, "read", |st| st.phase == Phase::Ready && st.files == 3);
+        let hold = fake.hold_next_read();
+        e.search(1, "고양이 무거운 거", 1);
+        hold.entered();
+        assert_eq!(e.latest.lock().unwrap().get(&1).copied(), Some(1));
+        e.forget_tab(1);
+        assert_eq!(e.latest.lock().unwrap().get(&1).copied(), None);
+        hold.release();
+        let last = answers(&e, 1, "closed in flight").pop().unwrap();
+        assert!(!last.reading && !last.by_model.any());
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
     }
 
     /// A panic in the reader still ends the search, so the spinner does not stay.
