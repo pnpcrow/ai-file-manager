@@ -1580,8 +1580,11 @@ impl AiCommanderApp {
                 {
                     if win_idx == 0 {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    } else if let Some(w) = self.window_mgr.windows.get_mut(win_idx) {
-                        w.open = false;
+                    } else {
+                        self.end_searches_in_window(win_idx);
+                        if let Some(w) = self.window_mgr.windows.get_mut(win_idx) {
+                            w.open = false;
+                        }
                     }
                 }
                 let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
@@ -2463,7 +2466,11 @@ impl AiCommanderApp {
             });
 
             if let Some(c_idx) = tab_to_close {
-                self.window_mgr.windows[win_idx].panes[pane_idx].close_tab(c_idx);
+                if let Some(closed) =
+                    self.window_mgr.windows[win_idx].panes[pane_idx].close_tab(c_idx)
+                {
+                    self.content_search.end_tab(closed.id);
+                }
             }
             if let Some(dup_dir) = tab_to_duplicate {
                 self.window_mgr
@@ -3644,12 +3651,28 @@ impl AiCommanderApp {
         egui::ViewportId::from_hash_of(format!("commander_secondary_win_{}", window_id))
     }
 
+    /// Search on every tab of this window is over (the window is closing).
+    fn end_searches_in_window(&mut self, win_idx: usize) {
+        let Some(win) = self.window_mgr.windows.get(win_idx) else {
+            return;
+        };
+        let tabs: Vec<u64> = win
+            .panes
+            .iter()
+            .flat_map(|pane| pane.tabs.iter().map(|tab| tab.id))
+            .collect();
+        for tab in tabs {
+            self.content_search.end_tab(tab);
+        }
+    }
+
     /// The main viewport was asked to close. While other windows are open, the next
     /// one moves into it (with its position and size) instead, and the app keeps
     /// running; closing the last window ends the app.
     fn close_root(&mut self, ctx: &egui::Context) {
         use crate::tabs_windows::Closed;
         self.before_closing_root();
+        self.end_searches_in_window(0);
         if let Closed::RootHandedOver { new_root } = self.window_mgr.close_window(0) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             let (outer, inner) = ctx.input_for(Self::secondary_viewport(new_root), |i| {
@@ -3690,6 +3713,10 @@ impl AiCommanderApp {
     /// end (accepted, so their launches already exited) go to `relaunch`, which starts
     /// the app again for them once the lock is free.
     fn finish_exit(&mut self, end_ai: impl FnOnce(), mut relaunch: impl FnMut(Option<PathBuf>)) {
+        let n = self.window_mgr.windows.len();
+        for idx in 0..n {
+            self.end_searches_in_window(idx);
+        }
         let left = match &self.instance {
             Some(p) => p.begin_closing(),
             None => Vec::new(),
@@ -3739,6 +3766,7 @@ impl AiCommanderApp {
                     self.last_active = win_idx;
                 }
                 if ctx.input(|i| i.viewport().close_requested()) {
+                    self.end_searches_in_window(win_idx);
                     self.window_mgr.close_window(win_idx);
                 }
                 self.handle_keyboard_shortcuts(ctx, win_idx);

@@ -220,6 +220,35 @@ impl ContentSearch {
         }
     }
 
+    /// Search on `tab` is going away: the panel was closed, it was toggled off,
+    /// the file tab or its window closed, or the folder is about to change.
+    /// The engine for the folder drops the tab. `current` and `answer` are
+    /// cleared, so opening the search again does not flash the old result.
+    /// Search is off afterwards.
+    pub fn end_tab(&mut self, tab: u64) {
+        let root = self.tabs.get(&tab).map(|t| t.root.clone());
+        if let Some(t) = self.tabs.get_mut(&tab) {
+            t.on = false;
+            t.current = None;
+            t.answer = None;
+            t.searching = false;
+            t.editing = None;
+        }
+        if let Some(root) = root.as_deref() {
+            self.forget_tab(tab, root);
+        }
+    }
+
+    /// Keep searching, in `dir` instead of the folder the tab was using.
+    /// The previous engine forgets the tab, and the old result is cleared.
+    fn use_folder(&mut self, tab: u64, dir: &Path) {
+        self.end_tab(tab);
+        if let Some(t) = self.tabs.get_mut(&tab) {
+            t.on = true;
+            t.root = dir.to_path_buf();
+        }
+    }
+
     /// The "내용·의미" switch beside the filter box. True when it was switched.
     pub fn toggle(&mut self, ui: &mut egui::Ui, tab: u64, dir: &Path, i18n: &I18n) -> bool {
         let on = self.is_on(tab);
@@ -229,9 +258,11 @@ impl ContentSearch {
         if !r.clicked() {
             return false;
         }
-        let t = self.tabs.entry(tab).or_default();
-        t.on = !on;
-        if t.on {
+        if on {
+            self.end_tab(tab);
+        } else {
+            let t = self.tabs.entry(tab).or_default();
+            t.on = true;
             t.root = dir.to_path_buf();
             // Start reading the folder now, so the first question is quick.
             self.checked = None;
@@ -325,73 +356,73 @@ impl ContentSearch {
         let mut action = None;
         let mut edited = false;
         let mut close_search = false;
-        let t = self.tabs.get_mut(&tab)?;
+        let mut use_dir = false;
         ui_kit::card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(format!("📁 {}", root.display())).small());
                 if dir != root && ui.small_button(i18n.cs_use_this_folder()).clicked() {
-                    t.root = dir.to_path_buf();
-                    t.answer = None;
-                    t.current = None;
-                    t.searching = false;
-                    t.editing = None;
+                    use_dir = true;
                 }
                 if ui.small_button(i18n.cs_close()).clicked() {
-                    t.on = false;
                     close_search = true;
                 }
             });
-            if let Some(s) = &status {
-                status_lines(ui, s, i18n);
-                if !s.has_dictionary {
-                    ui_kit::hint(ui, i18n.cs_no_dictionary());
-                }
+            // Leaving this folder, or closing the panel. The result is cleared
+            // before the rest of the card draws it.
+            if use_dir {
+                self.use_folder(tab, dir);
             }
-            if !meaning_on {
-                ui.horizontal_wrapped(|ui| {
-                    ui_kit::hint(ui, i18n.cs_no_model());
-                    if ui.link(i18n.cs_open_settings()).clicked() {
-                        action = Some(PanelAction::OpenSettings);
+            if close_search {
+                self.end_tab(tab);
+            }
+            if let Some(t) = self.tabs.get_mut(&tab) {
+                if let Some(s) = &status {
+                    status_lines(ui, s, i18n);
+                    if !s.has_dictionary {
+                        ui_kit::hint(ui, i18n.cs_no_dictionary());
                     }
-                });
-            }
-            if let Some(a) = &mut t.answer {
-                if let Some(edit) = conditions(ui, a, &mut t.editing, &mut t.word, i18n) {
-                    chips::apply(
-                        &mut a.intent,
-                        &mut a.by_model,
-                        edit,
-                        crate::search::query::today(),
-                    );
-                    // The reader's answer to the old search no longer counts.
-                    a.reading = false;
-                    edited = true;
                 }
-            }
-            if t.searching {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new());
-                    ui_kit::hint(ui, i18n.cs_searching());
-                });
-            } else if t.answer.as_ref().is_some_and(|a| a.reading) {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new());
-                    ui_kit::hint(ui, i18n.cs_reading_question());
-                });
-            }
-            if let Some(a) = &t.answer {
-                if let Some(path) = results(ui, a, &root, i18n) {
-                    action = Some(PanelAction::Reveal(path));
+                if !meaning_on {
+                    ui.horizontal_wrapped(|ui| {
+                        ui_kit::hint(ui, i18n.cs_no_model());
+                        if ui.link(i18n.cs_open_settings()).clicked() {
+                            action = Some(PanelAction::OpenSettings);
+                        }
+                    });
+                }
+                if let Some(a) = &mut t.answer {
+                    if let Some(edit) = conditions(ui, a, &mut t.editing, &mut t.word, i18n) {
+                        chips::apply(
+                            &mut a.intent,
+                            &mut a.by_model,
+                            edit,
+                            crate::search::query::today(),
+                        );
+                        // The reader's answer to the old search no longer counts.
+                        a.reading = false;
+                        edited = true;
+                    }
+                }
+                if t.searching {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new());
+                        ui_kit::hint(ui, i18n.cs_searching());
+                    });
+                } else if t.answer.as_ref().is_some_and(|a| a.reading) {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new());
+                        ui_kit::hint(ui, i18n.cs_reading_question());
+                    });
+                }
+                if let Some(a) = &t.answer {
+                    if let Some(path) = results(ui, a, &root, i18n) {
+                        action = Some(PanelAction::Reveal(path));
+                    }
                 }
             }
         });
         if edited {
             self.search_edited(tab, ui.ctx());
-        }
-        if close_search {
-            // The panel is gone. End a question the model has not started, or
-            // the closed tab's search would still be read.
-            self.forget_tab(tab, &root);
         }
         action
     }
@@ -1225,5 +1256,145 @@ mod tests {
         // No local AI (emergency mode): nothing.
         let mut none = ModelInstallerHub::new(None);
         assert_eq!(Want::of(&cfg, &mut none).model, None);
+    }
+
+    fn sample_answer(id: u64) -> Answer {
+        Answer {
+            id,
+            question: "고양이".into(),
+            intent: crate::search::query::SearchIntent::default(),
+            hits: Vec::new(),
+            meaning: Meaning::Off,
+            by_model: Default::default(),
+            reading: true,
+            took: Duration::ZERO,
+        }
+    }
+
+    fn engine_for(root: &Path, search: &Path, models: Arc<dyn engine::Models>) -> Engine {
+        Engine::start(
+            engine::Settings {
+                root: root.to_path_buf(),
+                search_root: search.to_path_buf(),
+                dictionary: None,
+                model: None,
+                read_questions: false,
+            },
+            models,
+            Arc::new(|| {}),
+        )
+    }
+
+    /// Closing the search forgets the tab on that folder's engine only, and
+    /// clears the result a later open would have shown.
+    #[test]
+    fn ending_a_tab_forgets_it_on_its_folder_and_clears_the_result() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("docs");
+        let other = tmp.path().join("other");
+        let search = tmp.path().join("search");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(&search).unwrap();
+        let models: Arc<dyn engine::Models> = Arc::new(NoModels);
+        let here = engine_for(&docs, &search, models.clone());
+        let there = engine_for(&other, &search, models);
+        here.search(3, "고양이", 7);
+        there.search(3, "고양이", 7);
+        assert_eq!(here.latest_id(7), Some(3));
+        assert_eq!(there.latest_id(7), Some(3));
+        let mut cs = ContentSearch::default();
+        cs.engines.push((Instant::now(), here));
+        cs.engines.push((Instant::now(), there));
+        cs.tabs.insert(
+            7,
+            TabSearch {
+                on: true,
+                question: "고양이".into(),
+                root: docs.clone(),
+                current: Some(3),
+                searching: true,
+                answer: Some(sample_answer(3)),
+                editing: Some(Pick::Sort),
+                word: "말고".into(),
+            },
+        );
+        cs.end_tab(7);
+        let t = &cs.tabs[&7];
+        assert!(!t.on);
+        assert!(t.current.is_none());
+        assert!(t.answer.is_none());
+        assert!(!t.searching);
+        assert!(t.editing.is_none());
+        assert_eq!(t.question, "고양이");
+        let latest = |root: &Path| {
+            cs.engines
+                .iter()
+                .find(|(_, e)| e.root() == root)
+                .unwrap()
+                .1
+                .latest_id(7)
+        };
+        assert_eq!(latest(&docs), None, "the folder's engine still has the tab");
+        assert_eq!(
+            latest(&other),
+            Some(3),
+            "another folder's engine was forgotten"
+        );
+    }
+
+    /// "Use this folder" forgets the previous engine and does not keep the old
+    /// result, and search stays on at the new folder.
+    #[test]
+    fn moving_the_folder_forgets_the_previous_engine() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("docs");
+        let other = tmp.path().join("other");
+        let search = tmp.path().join("search");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(&search).unwrap();
+        let models: Arc<dyn engine::Models> = Arc::new(NoModels);
+        let here = engine_for(&docs, &search, models.clone());
+        let there = engine_for(&other, &search, models);
+        here.search(4, "예산", 8);
+        there.search(4, "예산", 8);
+        let mut cs = ContentSearch::default();
+        cs.engines.push((Instant::now(), here));
+        cs.engines.push((Instant::now(), there));
+        cs.tabs.insert(
+            8,
+            TabSearch {
+                on: true,
+                question: "예산".into(),
+                root: docs.clone(),
+                current: Some(4),
+                searching: true,
+                answer: Some(sample_answer(4)),
+                editing: Some(Pick::Add),
+                word: String::new(),
+            },
+        );
+        cs.use_folder(8, &other);
+        let t = &cs.tabs[&8];
+        assert!(t.on);
+        assert_eq!(t.root, other);
+        assert!(t.current.is_none());
+        assert!(t.answer.is_none());
+        assert!(!t.searching);
+        let latest = |root: &Path| {
+            cs.engines
+                .iter()
+                .find(|(_, e)| e.root() == root)
+                .unwrap()
+                .1
+                .latest_id(8)
+        };
+        assert_eq!(latest(&docs), None, "the previous engine still has the tab");
+        assert_eq!(
+            latest(&other),
+            Some(4),
+            "the folder being opened was forgotten"
+        );
     }
 }

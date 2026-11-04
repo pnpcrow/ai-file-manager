@@ -1639,6 +1639,80 @@ mod tests {
         assert!(matches!(peer.join().unwrap(), Start::Forwarded));
     }
 
+    /// Drop does not sit out the cap after a reply has been written: the
+    /// in-flight count is decremented, so a reply of a few hundred milliseconds
+    /// comes back well before two seconds. A reply held for five seconds, with
+    /// the channel thread stuck in accept for the same shutdown, still returns
+    /// within 2.5 seconds. That is one shared deadline. A second deadline is
+    /// about four seconds, and a reply wait with no cap is about five.
+    #[test]
+    fn a_reply_held_for_five_seconds_does_not_hold_drop() {
+        // The count has to fall when the reply finishes. Leaving the decrement
+        // out keeps the count above zero, and drop waits out the whole cap.
+        {
+            let (_tmp, layout) = layout();
+            let p = primary(&layout);
+            let (entered_tx, entered_rx) = mpsc::channel();
+            p.set_before_reply(move || {
+                let _ = entered_tx.send(());
+                std::thread::sleep(Duration::from_millis(400));
+            });
+            let other = Layout::new(layout.root.clone());
+            let peer = std::thread::spawn(move || start(Some(&other), &open(abs())));
+            assert!(p.recv_timeout(Duration::from_secs(2)).is_some());
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("the reply write was not held");
+            let started = Instant::now();
+            drop(p);
+            let took = started.elapsed();
+            let _ = peer.join();
+            assert!(
+                took >= Duration::from_millis(250),
+                "drop did not wait for the reply: {took:?}"
+            );
+            assert!(
+                took < Duration::from_millis(1500),
+                "drop waited out the cap after the reply was written: {took:?}"
+            );
+        }
+        // Five seconds is past the cap. The socket is removed first so wake
+        // cannot connect and the channel thread stays in accept: the join uses
+        // the whole cap. The reply wait then has no time left on that same
+        // deadline.
+        {
+            let (_tmp, layout) = layout();
+            let p = primary(&layout);
+            let endpoint = p.endpoint.clone().expect("the channel is open");
+            let (entered_tx, entered_rx) = mpsc::channel();
+            p.set_before_reply(move || {
+                let _ = std::fs::remove_file(&endpoint);
+                let _ = entered_tx.send(());
+                std::thread::sleep(Duration::from_secs(5));
+            });
+            let other = Layout::new(layout.root.clone());
+            let peer = std::thread::spawn(move || start(Some(&other), &open(abs())));
+            assert!(p.recv_timeout(Duration::from_secs(2)).is_some());
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("the reply write was not held");
+            let started = Instant::now();
+            drop(p);
+            let took = started.elapsed();
+            assert!(
+                took < Duration::from_millis(2500),
+                "drop held the lock for {took:?}"
+            );
+            assert!(
+                took >= Duration::from_millis(1500),
+                "drop returned without waiting out the cap: {took:?}"
+            );
+            // The reply is still held. The launch gives up on its own; joining
+            // it here does not count toward how long drop took.
+            let _ = peer.join();
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_loose_socket_folder_is_made_private() {
