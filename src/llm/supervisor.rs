@@ -850,6 +850,37 @@ impl RuntimeSupervisor {
         self.shared.cv.notify_all();
     }
 
+    /// An embed server already up, with `file` as the stamp from its start.
+    /// No process is running. Tests use it to see what one request does.
+    #[cfg(test)]
+    pub(crate) fn ready_for_test(&self, feature: Option<Feature>, file: Option<ModelFile>) {
+        let mut g = self.shared.lock();
+        g.state = RuntimeState::Ready(Role::Embed);
+        g.ready = Some(Ready {
+            role: Role::Embed,
+            feature,
+            file,
+            port: 1,
+            key: SecretString::default(),
+            caps: Capabilities {
+                embeddings: true,
+                ..Capabilities::default()
+            },
+        });
+        g.stop_asked = 0;
+        g.unload_asked = 0;
+        g.shut_down = false;
+        g.closing = false;
+    }
+
+    /// Reload count, unload count, whether the app is closing, and whether
+    /// the supervisor has shut down.
+    #[cfg(test)]
+    pub(crate) fn test_stop_state(&self) -> (u64, u64, bool, bool) {
+        let g = self.shared.lock();
+        (g.stop_asked, g.unload_asked, g.closing, g.shut_down)
+    }
+
     /// Ends the server and the supervisor thread. Later requests get
     /// [`RuntimeError::ShutDown`].
     pub fn shutdown(&self) {
@@ -2409,6 +2440,161 @@ mod tests {
         assert!(
             again.same_as(&real),
             "the same file on the next request does not restart the stamp"
+        );
+    }
+
+    /// The server started with no model file. The file is here now, so that
+    /// server is started again and this request waits. The windows stay open:
+    /// nothing is unloaded and the app is not closing.
+    #[test]
+    fn a_model_file_that_appears_restarts_only_the_server() {
+        use crate::search::engine::{LocalModels, Models};
+        use crate::search::models::{EmbedModel, MODEL_CHANGING};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = crate::llm::store::Layout::new(tmp.path().join("data"));
+        let model_path = tmp.path().join("m.gguf");
+        std::fs::write(&model_path, b"model one").unwrap();
+        let mut cfg = SupervisorConfig::new(layout.clone());
+        cfg.request_timeout = Duration::from_millis(200);
+        let sup = register(cfg);
+        struct Stop(Arc<RuntimeSupervisor>);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                self.0.shutdown();
+            }
+        }
+        let _stop = Stop(sup.clone());
+        sup.ready_for_test(None, None);
+
+        let models = LocalModels {
+            layout: layout.clone(),
+        };
+        let model = EmbedModel {
+            file: Some(model_path.clone()),
+            feature: None,
+            ..EmbedModel::default()
+        };
+        let err = models
+            .embed(&model, &["hello".into()], false)
+            .expect_err("the server that started without the file is not serving");
+        assert_eq!(err, MODEL_CHANGING);
+        let (stops, unloads, closing, shut_down) = sup.test_stop_state();
+        assert_eq!(stops, 1, "the runtime server is reloaded once");
+        assert_eq!(unloads, 0, "unload all is not asked");
+        assert!(!closing, "the windows stay open");
+        assert!(!shut_down, "the app is not closing");
+        assert!(
+            sup.shared
+                .lock()
+                .ready
+                .as_ref()
+                .and_then(|r| r.file.as_ref())
+                .is_none(),
+            "the file is not stored on the server that started without it"
+        );
+    }
+
+    /// A pinned server has a feature. A user file is not that server, and the
+    /// file check must not reload it.
+    #[test]
+    fn a_pinned_server_is_not_restarted_for_a_user_file() {
+        use crate::search::engine::{LocalModels, Models};
+        use crate::search::models::{EmbedModel, MODEL_CHANGING};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = crate::llm::store::Layout::new(tmp.path().join("data"));
+        let model_path = tmp.path().join("m.gguf");
+        std::fs::write(&model_path, b"model one").unwrap();
+        let mut cfg = SupervisorConfig::new(layout.clone());
+        cfg.request_timeout = Duration::from_millis(200);
+        let sup = register(cfg);
+        struct Stop(Arc<RuntimeSupervisor>);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                self.0.shutdown();
+            }
+        }
+        let _stop = Stop(sup.clone());
+        sup.ready_for_test(Some(Feature::EmbedGemma2), None);
+
+        let models = LocalModels { layout };
+        let model = EmbedModel {
+            file: Some(model_path),
+            feature: None,
+            ..EmbedModel::default()
+        };
+        let err = models
+            .embed(&model, &["hello".into()], false)
+            .expect_err("a pinned server is not this file");
+        assert_eq!(err, MODEL_CHANGING);
+        let (stops, unloads, closing, shut_down) = sup.test_stop_state();
+        assert_eq!(stops, 0, "a pinned server is not reloaded for a user file");
+        assert_eq!((unloads, closing, shut_down), (0, false, false));
+    }
+
+    /// [`remember_started_file`] writes only the running user-file server.
+    /// Another role, or a pinned feature, is left as it is.
+    #[test]
+    fn remember_started_file_checks_the_role_and_the_feature() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = crate::llm::store::Layout::new(tmp.path().join("data"));
+        let model_path = tmp.path().join("m.gguf");
+        std::fs::write(&model_path, b"model one").unwrap();
+        let real = ModelFile::of(&model_path).expect("model file");
+        let started = real.meta().into_stamp();
+        let sup = register(SupervisorConfig::new(layout));
+        struct Stop(Arc<RuntimeSupervisor>);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                self.0.shutdown();
+            }
+        }
+        let _stop = Stop(sup.clone());
+        sup.ready_for_test(None, Some(started.clone()));
+
+        sup.remember_started_file(Role::Extract, &real);
+        let kept = sup
+            .shared
+            .lock()
+            .ready
+            .as_ref()
+            .unwrap()
+            .file
+            .clone()
+            .unwrap();
+        assert!(kept.open_failed(), "another role is not this server");
+
+        {
+            let mut g = sup.shared.lock();
+            g.ready.as_mut().unwrap().feature = Some(Feature::EmbedGemma2);
+        }
+        sup.remember_started_file(Role::Embed, &real);
+        let kept = sup
+            .shared
+            .lock()
+            .ready
+            .as_ref()
+            .unwrap()
+            .file
+            .clone()
+            .unwrap();
+        assert!(kept.open_failed(), "a pinned server keeps its stamp");
+
+        sup.ready_for_test(None, Some(started));
+        sup.remember_started_file(Role::Embed, &real);
+        let stored = sup
+            .shared
+            .lock()
+            .ready
+            .as_ref()
+            .unwrap()
+            .file
+            .clone()
+            .unwrap();
+        assert!(
+            stored.same_as(&real),
+            "the running user-file server takes the matching reading"
         );
     }
 

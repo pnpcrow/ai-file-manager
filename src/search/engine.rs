@@ -118,8 +118,11 @@ impl Models for LocalModels {
                         return Err(MODEL_CHANGING.into());
                     }
                     RequestStamp::Restart => {
-                        // Replaced under the same name: the server still runs
-                        // the old bytes, so it is started again.
+                        // The running server is not on this file. It was
+                        // replaced under the same name, or it was missing when
+                        // the server started and it is here now. Only that
+                        // server is started again. The window stays open and
+                        // this request waits on the preparing state.
                         drop(ep);
                         sup.model_changed(Role::Embed);
                         return Err(MODEL_CHANGING.into());
@@ -1043,20 +1046,29 @@ impl Worker {
     fn refresh_seen(&mut self, ix: &mut FolderIndex, todo: &mut Todo, seen: Option<Seen>) -> bool {
         // The attribute open failed. The same size and modified time are not
         // read again on this tick. A change of either one is: the key would
-        // otherwise stay the old model's (issue #43).
+        // otherwise stay the old model's (issue #43). The metadata stored
+        // after the last such read is the baseline. The stamp the key was
+        // built from stays the old file: [`ModelFile::of`] is `None` while
+        // the open fails, and [`remember_stamp`](Self::remember_stamp) of
+        // `None` leaves it. Comparing that old stamp would read the key on
+        // every tick.
         if let Some(Seen::Unopened(meta)) = &seen {
             let baseline = self
-                .keyed_file
+                .refused_stamp
                 .as_ref()
                 .map(ModelFile::meta)
-                .or_else(|| self.refused_stamp.as_ref().map(ModelFile::meta));
+                .or_else(|| self.keyed_file.as_ref().map(ModelFile::meta));
             if hold_for_unopened(baseline.as_ref(), meta.as_ref()) == UnopenedHold::Wait {
                 return false;
             }
         }
+        let failed = match &seen {
+            Some(Seen::Unopened(Some(meta))) => Some(meta.clone().into_stamp()),
+            _ => None,
+        };
         let now = match seen {
             Some(Seen::File(stamp)) => Some(stamp),
-            Some(Seen::Unopened(Some(meta))) => Some(meta.into_stamp()),
+            Some(Seen::Unopened(Some(_))) => failed.clone(),
             _ => None,
         };
         if Self::same_model_file(self.keyed_file.as_ref(), now.as_ref()) {
@@ -1079,11 +1091,31 @@ impl Worker {
             return false;
         };
         if ix.model_key() == Some(key.as_str()) {
-            self.remember_stamp(stamped);
+            // The key did not change. A failed open still has to be remembered,
+            // or the next tick compares the old stamp and reads the key again.
+            if let Some(failed) = failed {
+                self.note_unopened(failed);
+            } else {
+                self.remember_stamp(stamped);
+            }
             return false;
         }
         self.apply_model_key(ix, todo, stamped, Some(key));
+        if let Some(failed) = failed {
+            // The key changed once. The open is still failing, so the next
+            // ticks with this size and time must not read it again.
+            self.note_unopened(failed);
+        }
         true
+    }
+
+    /// Remembers a failed attribute open's path, size and modified time.
+    /// Later ticks with that same metadata do not read the key. The stamp the
+    /// key was built from is left as it is. There is no wait: a real reading
+    /// on the next tick is stored at once.
+    fn note_unopened(&mut self, failed: ModelFile) {
+        self.refused_stamp = Some(failed);
+        self.reread_key_after = None;
     }
 
     /// After [`MODEL_CHANGING`]: when the user's model file was replaced, its key
@@ -2957,12 +2989,106 @@ mod tests {
         let mut bigger = stamp.meta();
         bigger.size += 1;
         super::super::models::reset_index_key_reads();
-        let _ = w.refresh_seen(&mut ix, &mut todo, Some(Seen::Unopened(Some(bigger))));
+        for _ in 0..5 {
+            let _ = w.refresh_seen(
+                &mut ix,
+                &mut todo,
+                Some(Seen::Unopened(Some(bigger.clone()))),
+            );
+        }
         assert_eq!(
             super::super::models::index_key_reads(),
             1,
-            "a new size reads the key"
+            "the same failed open reads the key once, not on every tick"
         );
+        assert_eq!(
+            w.refused_stamp.as_ref().map(|s| s.size),
+            Some(bigger.size),
+            "the failed open's size is the baseline for the next tick"
+        );
+        assert!(
+            w.keyed_file.as_ref().unwrap().same_as(&stamp),
+            "the stamp the key was built from stays until a real reading"
+        );
+
+        let mut later = bigger.clone();
+        later.size += 1;
+        super::super::models::reset_index_key_reads();
+        let _ = w.refresh_seen(&mut ix, &mut todo, Some(Seen::Unopened(Some(later))));
+        assert_eq!(
+            super::super::models::index_key_reads(),
+            1,
+            "a further size change reads the key again"
+        );
+    }
+
+    /// The model file was missing when the server started and is here now.
+    /// The window stays on the preparing wait: no model-failed banner, the
+    /// files stay queued, and only the runtime server is reloaded.
+    #[test]
+    fn a_model_that_appears_keeps_the_window_waiting() {
+        use crate::llm::store::Layout;
+        use crate::llm::supervisor::{self, SupervisorConfig};
+
+        let s = setup();
+        let file = s._tmp.path().join("own.gguf");
+        std::fs::write(&file, b"model one").unwrap();
+        let m = own_model(&file);
+        let layout = Layout::new(s._tmp.path().join("runtime"));
+        let mut cfg = SupervisorConfig::new(layout.clone());
+        cfg.request_timeout = Duration::from_millis(200);
+        let sup = supervisor::register(cfg);
+        struct Stop(Arc<supervisor::RuntimeSupervisor>);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                self.0.shutdown();
+            }
+        }
+        let _stop = Stop(sup.clone());
+        sup.ready_for_test(None, None);
+
+        let (mut w, rx) = worker(&s.root, s.data.clone());
+        w.models = Arc::new(LocalModels { layout });
+        let mut ix = w.open().unwrap();
+        let mut todo = Todo::default();
+        w.handle(Cmd::SetModel(Some(m)), &mut ix, &mut todo);
+        w.rescan(&mut ix, &mut todo);
+        let mut spins = 0;
+        while !todo.read.is_empty() || todo.in_child.is_some() {
+            spins += 1;
+            assert!(spins < 30, "the files were not read");
+            if !w.step(&mut ix, &mut todo) && todo.in_child.is_some() {
+                let cmd = rx.recv_timeout(Duration::from_secs(5)).expect("a read");
+                w.handle(cmd, &mut ix, &mut todo);
+            }
+        }
+        assert!(!todo.embed.is_empty(), "files are waiting to be embedded");
+        assert!(w.step(&mut ix, &mut todo), "one embed runs");
+
+        let status = w.shared.lock().unwrap().status.clone();
+        assert_eq!(status.embed_error, None, "the wait is not a model failure");
+        assert!(
+            matches!(
+                status.phase,
+                Phase::Reading { .. } | Phase::Embedding { .. } | Phase::WaitingToEmbed
+            ),
+            "the window stays on a waiting phase, got {:?}",
+            status.phase
+        );
+        assert!(!todo.embed.is_empty(), "the files stay queued");
+        let again_at = todo.embed_after.expect("the embed waits, then tries again");
+        assert!(again_at <= Instant::now() + MODEL_CHANGE_WAIT);
+        assert!(again_at > Instant::now());
+
+        let (stops, unloads, closing, shut_down) = sup.test_stop_state();
+        assert_eq!(stops, 1, "the runtime server is reloaded once");
+        assert_eq!(unloads, 0, "unload all is not asked");
+        assert!(!closing && !shut_down, "the window process stays open");
+        // Still inside the wait, so another step does not start the server.
+        if again_at > Instant::now() {
+            assert!(!w.step(&mut ix, &mut todo));
+            assert_eq!(sup.test_stop_state().0, 1);
+        }
     }
 
     /// The stamp kept with the key is the file from before it was read. A rewrite

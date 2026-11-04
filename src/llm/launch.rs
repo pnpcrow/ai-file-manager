@@ -488,7 +488,9 @@ pub(crate) fn startup_stamp(seen: Seen) -> Option<ModelFile> {
 /// keeps serving and does not copy a change time onto the failed open. A
 /// real reading is stored only when its path, size and modified time match
 /// the metadata from the start. Repeated failed opens with that same
-/// metadata do not restart.
+/// metadata do not restart. A file that was missing at the start, and is a
+/// real reading now, restarts the server too: the process that started
+/// without it is not this file. The reading is not stored on that process.
 pub(crate) fn request_stamp(stored: Option<&ModelFile>, seen: Seen) -> RequestStamp {
     let seen = match seen {
         Seen::File(stamp) if stamp.open_failed() => Seen::Unopened(Some(stamp.meta())),
@@ -512,9 +514,11 @@ pub(crate) fn request_stamp(stored: Option<&ModelFile>, seen: Seen) -> RequestSt
         // Another path is another model. The caller that switched models
         // already restarts the server; this request only waits.
         (Some(_), Seen::File(_)) => RequestStamp::Wait,
-        // No metadata from the start. Do not learn a file whose size was
-        // never seen.
-        (None, Seen::File(_)) => RequestStamp::Serve { store: None },
+        // Missing at the start, and a real file now. Restart the server that
+        // started without it. Do not learn the file onto that process: the
+        // next start reads it. A failed open was turned into [`Seen::Unopened`]
+        // above, so metadata alone does not take this path.
+        (None, Seen::File(_)) => RequestStamp::Restart,
         (_, Seen::Unopened(_)) => RequestStamp::Serve { store: None },
         (Some(_), Seen::Missing) => RequestStamp::Restart,
         (None, Seen::Missing) => RequestStamp::Wait,
@@ -1076,10 +1080,12 @@ mod tests {
             UnopenedHold::Reread
         );
 
-        // No metadata was stored. Do not learn whatever size shows up first.
+        // No metadata was stored, and a real file is here now. The server
+        // that started without it is started again. The file is not learned
+        // onto that process.
         assert_eq!(
             request_stamp(None, Seen::File(bigger)),
-            RequestStamp::Serve { store: None }
+            RequestStamp::Restart
         );
 
         // After the real stamp is stored, the same file keeps serving and a
@@ -1126,6 +1132,118 @@ mod tests {
             None,
             "a change time of zero that was read is not unread"
         );
+    }
+
+    /// The server started with no file. A real reading now is not that
+    /// process: the server is started again, and the file is not stored on
+    /// it. A failed open passed as [`Seen::File`] is metadata only, so the
+    /// same size keeps serving. Dropping that conversion restarts on it.
+    #[test]
+    fn a_file_missing_at_the_start_restarts_when_it_appears() {
+        let real = file([9, 1, 2, 100], true);
+        let failed = file([0; 4], false);
+        assert!(failed.open_failed());
+        assert_eq!(failed.size, real.size);
+        assert_eq!(
+            request_stamp(None, Seen::File(real.clone())),
+            RequestStamp::Restart
+        );
+        assert_eq!(
+            request_stamp(None, Seen::File(failed.clone())),
+            RequestStamp::Serve { store: None },
+            "a failed open is not a file the server can start on"
+        );
+        assert_eq!(
+            request_stamp(Some(&real), Seen::File(failed.clone())),
+            RequestStamp::Serve { store: None },
+            "the same size, read as a failed open, keeps the running server"
+        );
+        let mut bigger = failed.clone();
+        bigger.size += 1;
+        assert_eq!(
+            request_stamp(Some(&real), Seen::File(bigger.clone())),
+            RequestStamp::Restart,
+            "a failed open whose size changed is still a different file"
+        );
+        assert_eq!(
+            request_stamp(None, Seen::Unopened(Some(real.meta()))),
+            RequestStamp::Serve { store: None },
+            "metadata with no reading is not a file appearing"
+        );
+    }
+
+    /// Each guard in [`may_store_started`] refuses a different stamp.
+    /// Replacing one comparison with the other value stores that stamp.
+    #[test]
+    fn may_store_started_refuses_a_different_file() {
+        let failed = file([0; 4], false);
+        let real = file([9, 1, 2, 100], true);
+        let unread = file([9, 1, 2, 0], true);
+        let learned = stamp_learning_change(&unread, &real).expect("the time is copied");
+        let mut bigger = real.clone();
+        bigger.size += 1;
+        let mut later = real.clone();
+        later.modified = Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(9));
+        let mut other_path = real.clone();
+        other_path.path = "other.gguf".into();
+        let mut other_id = learned.clone();
+        other_id.node[0] = 8;
+        let mut no_change = unread.clone();
+        no_change.node[3] = 50;
+        assert!(
+            !no_change.change_known,
+            "the change time is set and still unread"
+        );
+        let already = real.clone();
+        assert!(already.change_known);
+
+        let cases: [(&str, Option<&ModelFile>, &ModelFile, bool); 12] = [
+            ("nothing stored, a real reading", None, &real, true),
+            ("nothing stored, a failed open", None, &failed, false),
+            ("failed open, same place", Some(&failed), &real, true),
+            ("failed open, other size", Some(&failed), &bigger, false),
+            ("failed open, other time", Some(&failed), &later, false),
+            ("failed open, other path", Some(&failed), &other_path, false),
+            (
+                "failed open stored over itself",
+                Some(&failed),
+                &failed,
+                false,
+            ),
+            (
+                "known id learns a change time",
+                Some(&unread),
+                &learned,
+                true,
+            ),
+            (
+                "the new stamp has no change time",
+                Some(&unread),
+                &no_change,
+                false,
+            ),
+            (
+                "other size is not the learned file",
+                Some(&unread),
+                &bigger,
+                false,
+            ),
+            (
+                "other id is not the learned file",
+                Some(&unread),
+                &other_id,
+                false,
+            ),
+            (
+                "a change time already stored stays",
+                Some(&already),
+                &learned,
+                false,
+            ),
+        ];
+        for (name, current, now, allow) in cases {
+            assert_eq!(may_store_started(current, now), allow, "{name}");
+        }
     }
 
     /// A known id with no change time matches every later change time on
