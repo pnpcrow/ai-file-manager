@@ -222,18 +222,12 @@ impl ContentSearch {
 
     /// Search on `tab` is going away: the panel was closed, it was toggled off,
     /// the file tab or its window closed, or the folder is about to change.
-    /// The engine for the folder drops the tab. `current` and `answer` are
-    /// cleared, so opening the search again does not flash the old result.
-    /// Search is off afterwards.
+    /// The engine for the folder drops the tab, and the tab's entry is removed,
+    /// so a closed tab does not stay in the map and opening search again does
+    /// not flash the old result.
     pub fn end_tab(&mut self, tab: u64) {
         let root = self.tabs.get(&tab).map(|t| t.root.clone());
-        if let Some(t) = self.tabs.get_mut(&tab) {
-            t.on = false;
-            t.current = None;
-            t.answer = None;
-            t.searching = false;
-            t.editing = None;
-        }
+        self.tabs.remove(&tab);
         if let Some(root) = root.as_deref() {
             self.forget_tab(tab, root);
         }
@@ -241,12 +235,22 @@ impl ContentSearch {
 
     /// Keep searching, in `dir` instead of the folder the tab was using.
     /// The previous engine forgets the tab, and the old result is cleared.
+    /// The question the user typed stays. Search stays on, and no new search
+    /// starts at `dir`.
     fn use_folder(&mut self, tab: u64, dir: &Path) {
+        let Some((question, word)) = self
+            .tabs
+            .get(&tab)
+            .map(|t| (t.question.clone(), t.word.clone()))
+        else {
+            return;
+        };
         self.end_tab(tab);
-        if let Some(t) = self.tabs.get_mut(&tab) {
-            t.on = true;
-            t.root = dir.to_path_buf();
-        }
+        let t = self.tabs.entry(tab).or_default();
+        t.on = true;
+        t.root = dir.to_path_buf();
+        t.question = question;
+        t.word = word;
     }
 
     /// The "내용·의미" switch beside the filter box. True when it was switched.
@@ -360,7 +364,14 @@ impl ContentSearch {
         ui_kit::card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(format!("📁 {}", root.display())).small());
-                if dir != root && ui.small_button(i18n.cs_use_this_folder()).clicked() {
+                // Drawn only for another folder: this folder has nothing to switch to.
+                let different = folder_is_different(dir, &root);
+                let clicked = if different {
+                    ui.small_button(i18n.cs_use_this_folder()).clicked()
+                } else {
+                    false
+                };
+                if use_offered_folder(different, clicked) {
                     use_dir = true;
                 }
                 if ui.small_button(i18n.cs_close()).clicked() {
@@ -378,11 +389,11 @@ impl ContentSearch {
             if let Some(t) = self.tabs.get_mut(&tab) {
                 if let Some(s) = &status {
                     status_lines(ui, s, i18n);
-                    if !s.has_dictionary {
+                    if dictionary_missing(s.has_dictionary) {
                         ui_kit::hint(ui, i18n.cs_no_dictionary());
                     }
                 }
-                if !meaning_on {
+                if meaning_model_missing(meaning_on) {
                     ui.horizontal_wrapped(|ui| {
                         ui_kit::hint(ui, i18n.cs_no_model());
                         if ui.link(i18n.cs_open_settings()).clicked() {
@@ -425,6 +436,82 @@ impl ContentSearch {
             self.search_edited(tab, ui.ctx());
         }
         action
+    }
+}
+
+/// The pane is showing a folder other than the one this search was started in.
+fn folder_is_different(pane: &Path, searched: &Path) -> bool {
+    pane != searched
+}
+
+/// "Use this folder" runs when the pane is on another folder and the button was
+/// clicked. A click in the same folder does nothing, and a different folder does
+/// not switch on its own.
+fn use_offered_folder(different: bool, clicked: bool) -> bool {
+    different && clicked
+}
+
+/// The dictionary hint is for a search that has no dictionary.
+fn dictionary_missing(has_dictionary: bool) -> bool {
+    !has_dictionary
+}
+
+/// The model hint is for a search with no meaning-search model.
+fn meaning_model_missing(meaning_on: bool) -> bool {
+    !meaning_on
+}
+
+#[cfg(test)]
+impl ContentSearch {
+    /// Runs a search of `tab` in `root`, so that folder's engine holds the tab.
+    /// `index` is where the engine keeps its files (a temp dir in tests).
+    pub(crate) fn start_search_for_test(&mut self, tab: u64, root: &Path, index: &Path) {
+        if !self.engines.iter().any(|(_, e)| e.root() == root) {
+            let models: Arc<dyn Models> = Arc::new(NoModels);
+            let engine = Engine::start(
+                Settings {
+                    root: root.to_path_buf(),
+                    search_root: index.to_path_buf(),
+                    dictionary: None,
+                    model: None,
+                    read_questions: false,
+                },
+                models,
+                Arc::new(|| {}),
+            );
+            self.engines.push((Instant::now(), engine));
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        self.engines
+            .iter()
+            .find(|(_, e)| e.root() == root)
+            .expect("the folder's engine")
+            .1
+            .search(id, "고양이", tab);
+        self.tabs.insert(
+            tab,
+            TabSearch {
+                on: true,
+                question: "고양이".into(),
+                root: root.to_path_buf(),
+                current: Some(id),
+                searching: true,
+                answer: None,
+                editing: None,
+                word: String::new(),
+            },
+        );
+    }
+
+    /// Whether any engine still has a latest search for `tab`.
+    pub(crate) fn engine_holds(&self, tab: u64) -> bool {
+        self.engines.iter().any(|(_, e)| e.latest_id(tab).is_some())
+    }
+
+    /// Whether `tab` still has a search entry.
+    pub(crate) fn keeps_tab(&self, tab: u64) -> bool {
+        self.tabs.contains_key(&tab)
     }
 }
 
@@ -1320,13 +1407,7 @@ mod tests {
             },
         );
         cs.end_tab(7);
-        let t = &cs.tabs[&7];
-        assert!(!t.on);
-        assert!(t.current.is_none());
-        assert!(t.answer.is_none());
-        assert!(!t.searching);
-        assert!(t.editing.is_none());
-        assert_eq!(t.question, "고양이");
+        assert!(!cs.tabs.contains_key(&7), "the closed tab stays in the map");
         let latest = |root: &Path| {
             cs.engines
                 .iter()
@@ -1372,16 +1453,19 @@ mod tests {
                 searching: true,
                 answer: Some(sample_answer(4)),
                 editing: Some(Pick::Add),
-                word: String::new(),
+                word: "말고".into(),
             },
         );
         cs.use_folder(8, &other);
         let t = &cs.tabs[&8];
         assert!(t.on);
         assert_eq!(t.root, other);
+        assert_eq!(t.question, "예산");
+        assert_eq!(t.word, "말고");
         assert!(t.current.is_none());
         assert!(t.answer.is_none());
         assert!(!t.searching);
+        assert!(t.editing.is_none());
         let latest = |root: &Path| {
             cs.engines
                 .iter()
@@ -1396,5 +1480,80 @@ mod tests {
             Some(4),
             "the folder being opened was forgotten"
         );
+    }
+
+    /// A closed tab leaves the map. Another tab's entry stays. Ending a tab
+    /// that was never there removes nothing.
+    #[test]
+    fn ending_a_tab_drops_its_entry() {
+        let mut cs = ContentSearch::default();
+        cs.tabs.insert(
+            7,
+            TabSearch {
+                on: true,
+                question: "고양이".into(),
+                root: PathBuf::from("/docs"),
+                current: Some(3),
+                searching: true,
+                answer: Some(sample_answer(3)),
+                editing: Some(Pick::Sort),
+                word: "말고".into(),
+            },
+        );
+        cs.tabs.insert(
+            8,
+            TabSearch {
+                on: true,
+                question: "예산".into(),
+                ..TabSearch::default()
+            },
+        );
+        cs.end_tab(7);
+        assert!(!cs.tabs.contains_key(&7), "the closed tab stays in the map");
+        let other = &cs.tabs[&8];
+        assert!(other.on);
+        assert_eq!(other.question, "예산");
+        cs.end_tab(7);
+        assert!(cs.tabs.contains_key(&8), "another tab was removed");
+    }
+
+    /// Switching a tab that has no search does not create one.
+    #[test]
+    fn moving_a_tab_that_has_no_search_does_not_start_one() {
+        let mut cs = ContentSearch::default();
+        cs.use_folder(3, Path::new("/other"));
+        assert!(!cs.tabs.contains_key(&3));
+    }
+
+    /// "Use this folder" needs both a different folder and a click.
+    /// `||` would accept either, and `==` would accept the same folder.
+    #[test]
+    fn use_this_folder_needs_a_different_folder_and_a_click() {
+        let here = Path::new("/docs");
+        let there = Path::new("/other");
+        assert!(folder_is_different(there, here));
+        assert!(!folder_is_different(here, here));
+        assert!(use_offered_folder(true, true));
+        // Not clicked: `||` would still switch.
+        assert!(!use_offered_folder(true, false));
+        // Same folder: `||` would switch on the click alone.
+        assert!(!use_offered_folder(false, true));
+        assert!(!use_offered_folder(false, false));
+    }
+
+    /// The dictionary hint is the missing case. Dropping `!` shows it when a
+    /// dictionary is installed.
+    #[test]
+    fn the_dictionary_hint_shows_only_when_there_is_no_dictionary() {
+        assert!(dictionary_missing(false));
+        assert!(!dictionary_missing(true));
+    }
+
+    /// The model hint is the missing case. Dropping `!` shows it when a model
+    /// is selected.
+    #[test]
+    fn the_model_hint_shows_only_when_meaning_search_has_no_model() {
+        assert!(meaning_model_missing(false));
+        assert!(!meaning_model_missing(true));
     }
 }

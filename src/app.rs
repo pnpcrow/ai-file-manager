@@ -5677,3 +5677,210 @@ mod font_setting_tests {
         assert!(app.status_text.starts_with("⚠"), "{}", app.status_text);
     }
 }
+
+#[cfg(test)]
+mod search_end_tests {
+    use super::AiCommanderApp;
+    use crate::config::AppConfig;
+    use eframe::egui;
+
+    /// Two windows on one folder, each with a search the engine holds.
+    fn two_windows() -> (tempfile::TempDir, AiCommanderApp, u64, u64) {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("docs");
+        let index = tmp.path().join("index");
+        std::fs::create_dir(&docs).unwrap();
+        std::fs::create_dir(&index).unwrap();
+        let mut app = AiCommanderApp::with_config(docs, AppConfig::default());
+        let root = app.window_mgr.windows[0].panes[0].tabs[0]
+            .current_dir
+            .clone();
+        let first = app.window_mgr.windows[0].panes[0].tabs[0].id;
+        let idx = app.open_window(0, Some(root.clone()));
+        let second = app.window_mgr.windows[idx].panes[0].tabs[0].id;
+        app.content_search
+            .start_search_for_test(first, &root, &index);
+        app.content_search
+            .start_search_for_test(second, &root, &index);
+        assert!(app.content_search.engine_holds(first));
+        assert!(app.content_search.engine_holds(second));
+        (tmp, app, first, second)
+    }
+
+    /// One frame of the file pane. This is the path that closes a tab.
+    fn pane_frame(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) {
+        // Keeps widget labels, so the tab can be found after the frame.
+        ctx.style_mut(|s| s.debug.show_interactive_widgets = true);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.render_single_pane(ui, ctx, 0, 0);
+            });
+        });
+    }
+
+    /// Where a widget with this label was drawn in the last frame.
+    fn labeled_rect(ctx: &egui::Context, title: &str) -> egui::Rect {
+        let found: Vec<(String, egui::Rect)> = ctx.viewport(|vp| {
+            let w = &vp.prev_pass.widgets;
+            w.layers()
+                .flat_map(|(_, rects)| rects.iter())
+                .filter_map(|r| {
+                    let label = w.info(r.id).and_then(|i| i.label.clone())?;
+                    Some((label, r.rect))
+                })
+                .collect()
+        });
+        let hits: Vec<_> = found.iter().filter(|(label, _)| label == title).collect();
+        assert_eq!(hits.len(), 1, "{title} among {found:?}");
+        hits[0].1
+    }
+
+    /// Closing a file tab from the tab bar forgets that tab on the engine.
+    /// The other tab's search stays.
+    #[test]
+    fn closing_a_file_tab_releases_its_search() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = tmp.path().join("keep-open");
+        let drop_dir = tmp.path().join("drop-tab");
+        let index = tmp.path().join("index");
+        std::fs::create_dir(&keep).unwrap();
+        std::fs::create_dir(&drop_dir).unwrap();
+        std::fs::create_dir(&index).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.layout.show_breadcrumbs = false;
+        let mut app = AiCommanderApp::with_config(keep, cfg);
+        app.window_mgr.create_tab_in_window(0, 0, &drop_dir, false);
+        let (keep_id, drop_id, keep_root, drop_root) = {
+            let pane = &app.window_mgr.windows[0].panes[0];
+            let id_of = |title: &str| pane.tabs.iter().find(|t| t.title() == title).unwrap().id;
+            let root_of = |id: u64| {
+                pane.tabs
+                    .iter()
+                    .find(|t| t.id == id)
+                    .unwrap()
+                    .current_dir
+                    .clone()
+            };
+            let keep_id = id_of("keep-open");
+            let drop_id = id_of("drop-tab");
+            (keep_id, drop_id, root_of(keep_id), root_of(drop_id))
+        };
+        app.content_search
+            .start_search_for_test(keep_id, &keep_root, &index);
+        app.content_search
+            .start_search_for_test(drop_id, &drop_root, &index);
+        assert!(app.content_search.engine_holds(drop_id));
+
+        let ctx = egui::Context::default();
+        pane_frame(&mut app, &ctx, vec![], 0.0);
+        let at = labeled_rect(&ctx, "drop-tab").center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Middle,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        pane_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)], 1.0);
+        pane_frame(&mut app, &ctx, vec![button(true)], 1.1);
+        pane_frame(&mut app, &ctx, vec![button(false)], 1.2);
+
+        let still = app.window_mgr.windows[0].panes[0]
+            .tabs
+            .iter()
+            .any(|t| t.id == drop_id);
+        assert!(!still, "the file tab is still open");
+        assert!(
+            !app.content_search.engine_holds(drop_id),
+            "the engine still holds the closed tab"
+        );
+        assert!(
+            !app.content_search.keeps_tab(drop_id),
+            "the closed tab stays in the map"
+        );
+        assert!(
+            app.content_search.engine_holds(keep_id),
+            "the other tab was forgotten"
+        );
+        assert!(app.content_search.keeps_tab(keep_id));
+    }
+
+    /// Ending searches in one window forgets that window's tab only.
+    #[test]
+    fn ending_searches_in_a_window_releases_that_windows_tabs() {
+        let (_tmp, mut app, first, second) = two_windows();
+        app.end_searches_in_window(1);
+        assert!(
+            !app.content_search.engine_holds(second),
+            "the window's tab is still held"
+        );
+        assert!(
+            !app.content_search.keeps_tab(second),
+            "the window's tab stays in the map"
+        );
+        assert!(
+            app.content_search.engine_holds(first),
+            "the other window was forgotten"
+        );
+        assert!(app.content_search.keeps_tab(first));
+    }
+
+    /// Closing the main window forgets the search on the window that closed.
+    /// The window that takes its place keeps its search.
+    #[test]
+    fn closing_the_root_window_releases_its_search() {
+        let (_tmp, mut app, first, second) = two_windows();
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.close_root(ctx));
+        assert!(
+            !app.content_search.engine_holds(first),
+            "the closed window's tab is still held"
+        );
+        assert!(!app.content_search.keeps_tab(first));
+        assert!(
+            app.content_search.engine_holds(second),
+            "the window that stays was forgotten"
+        );
+        assert_eq!(
+            app.window_mgr.windows[0].panes[0].tabs[0].id, second,
+            "the next window did not become the main one"
+        );
+    }
+
+    /// The app ending forgets the search in every window.
+    #[test]
+    fn finishing_the_app_releases_every_windows_search() {
+        let (_tmp, mut app, first, second) = two_windows();
+        app.finish_exit(|| {}, |_| {});
+        assert!(
+            !app.content_search.engine_holds(first),
+            "the first window's tab is still held"
+        );
+        assert!(
+            !app.content_search.engine_holds(second),
+            "the second window's tab is still held"
+        );
+        assert!(!app.content_search.keeps_tab(first));
+        assert!(!app.content_search.keeps_tab(second));
+    }
+}
