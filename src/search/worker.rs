@@ -2,25 +2,33 @@
 //! with [`WORKER_ARG`]. Whatever a file does to the reader (crash, run out of memory or
 //! stack, hang) ends only the child; the file is then found by name only.
 //!
-//! The child gets the file's kind, its timeout and its bytes on stdin and writes its
-//! answer on stdout after [`ANSWER_MARK`]. It may use at most [`CHILD_MEMORY`] of
-//! address space (unix: `RLIMIT_AS`, which macOS does not enforce; Windows: a job
-//! object's process memory limit), and is killed after the timeout it is given. It
-//! also ends itself after three times that, and on Linux when the thread that
-//! started it ends, in case nobody is left to kill it. It gets only the environment
-//! that loading the program may need ([`KEPT_ENV`]).
+//! The child gets the file's kind, its timeout and its bytes on stdin. Once it has
+//! them it writes [`READY_MARK`], and only then does the timeout start: loading the
+//! program is not the document hanging. It writes its answer on stdout after
+//! [`ANSWER_MARK`]. It may use at most [`CHILD_MEMORY`] of address space (unix:
+//! `RLIMIT_AS`, which macOS does not enforce; Windows: a job object's process memory
+//! limit), and is killed after the timeout it is given. It also ends itself after
+//! three times that, and on Linux when the thread that started it ends, in case
+//! nobody is left to kill it. It gets only the environment that loading the program
+//! may need ([`KEPT_ENV`]).
 
 use super::extract::{ExtractError, Kind, MAX_CHARS, MAX_DOC_BYTES};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The first argument that makes the program read one document and exit.
 pub const WORKER_ARG: &str = "--extract-worker";
 /// What comes before the child's answer, so other output is never taken for one.
 const ANSWER_MARK: &[u8] = b"\0AIFM-EXTRACT-ANSWER-1\0";
+/// What the child writes once it has the document and is about to read it.
+const READY_MARK: &[u8] = b"\0AIFM-EXTRACT-READY-1\0";
+/// How long the child may take to start and write [`READY_MARK`]. A short document
+/// timeout must not run out while the program is still being loaded (the test
+/// harness, under a busy machine). Past this the child is killed like a hang.
+pub(crate) const CHILD_STARTUP: Duration = Duration::from_secs(60);
 /// Most address space the child may use.
 pub const CHILD_MEMORY: u64 = 2 << 30;
 /// Longest answer read from the child: [`MAX_CHARS`] characters as JSON.
@@ -92,6 +100,12 @@ fn serve() {
         .lock()
         .take(MAX_DOC_BYTES + 1)
         .read_to_end(&mut input);
+    // The parent starts the document timeout when it sees this, not at spawn.
+    {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(READY_MARK);
+        let _ = out.flush();
+    }
     #[cfg(test)]
     tests::act_up(&input);
     let answer = match (read, input.split_first()) {
@@ -159,13 +173,23 @@ fn child_command() -> std::io::Result<Command> {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    // A test tells the hanging child where to say it has reached its loop.
+    #[cfg(test)]
+    if let Some(path) = tests::READY_PATH.with(|p| p.borrow().clone()) {
+        cmd.env(tests::READY_ENV, path);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        // Captured before the fork: in the child, `getppid` is this or, once the
+        // parent is gone, whoever inherited the child.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let parent_pid = std::process::id() as libc::pid_t;
         // SAFETY: runs in the child between fork and exec and only calls
-        // async-signal-safe functions; errors are ignored (the timeout still holds).
+        // async-signal-safe functions. `spawn` returns at the fork, so the parent
+        // may already be dead; the death signal is not delivered backwards.
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 let limit = libc::rlimit {
                     rlim_cur: CHILD_MEMORY as libc::rlim_t,
                     rlim_max: CHILD_MEMORY as libc::rlim_t,
@@ -173,7 +197,14 @@ fn child_command() -> std::io::Result<Command> {
                 libc::setrlimit(libc::RLIMIT_AS, &limit);
                 // Ends with the thread that started it (the search worker).
                 #[cfg(any(target_os = "linux", target_os = "android"))]
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent_pid {
+                        libc::_exit(1);
+                    }
+                }
                 Ok(())
             });
         }
@@ -186,17 +217,28 @@ fn child_command() -> std::io::Result<Command> {
     Ok(cmd)
 }
 
+/// What the thread reading the child's stdout reports.
+enum ChildOut {
+    /// [`READY_MARK`] has been seen; the document timeout starts.
+    Ready,
+    /// The child closed its stdout, or the answer cap was reached.
+    Done(Vec<u8>),
+}
+
 /// The text of a PDF or docx, read by a child process that is given at most `timeout`.
 /// A child that ends without an answer (a crash, out of memory or stack) gives
 /// [`ExtractError::Unreadable`]; one that takes too long is killed and gives
 /// [`ExtractError::TimedOut`]. Setting `stop` (the search closing) kills it at once
 /// and gives [`ExtractError::NoReader`], so the file is read again another time.
+/// The timeout starts when the child writes [`READY_MARK`], not when it is spawned.
 pub fn read_in_child(
     kind: Kind,
     bytes: Vec<u8>,
     timeout: Duration,
     stop: &AtomicBool,
 ) -> Result<String, ExtractError> {
+    #[cfg(test)]
+    tests::clear_wait_after_ready();
     let no_reader = |e: std::io::Error| ExtractError::NoReader(e.to_string());
     let mut child = child_command()
         .map_err(no_reader)?
@@ -204,7 +246,7 @@ pub fn read_in_child(
         .map_err(no_reader)?;
     #[cfg(windows)]
     let _job = win::limit(&child);
-    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+    let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
         let _ = child.kill();
         let _ = child.wait();
         return Err(ExtractError::NoReader("no pipe to the reader".into()));
@@ -218,18 +260,59 @@ pub fn read_in_child(
     let (tx, rx) = mpsc::channel();
     let reader = std::thread::spawn(move || {
         let mut out = Vec::new();
-        let _ = stdout.take(MAX_ANSWER_BYTES).read_to_end(&mut out);
-        let _ = tx.send(out);
+        let mut buf = [0u8; 8192];
+        let mut saw_ready = false;
+        loop {
+            if out.len() as u64 >= MAX_ANSWER_BYTES {
+                break;
+            }
+            let room = (MAX_ANSWER_BYTES as usize).saturating_sub(out.len());
+            let cap = buf.len().min(room);
+            let n = match stdout.read(&mut buf[..cap]) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            let from = out.len().saturating_sub(READY_MARK.len());
+            out.extend_from_slice(&buf[..n]);
+            if !saw_ready
+                && out[from..]
+                    .windows(READY_MARK.len())
+                    .any(|w| w == READY_MARK)
+            {
+                saw_ready = true;
+                let _ = tx.send(ChildOut::Ready);
+            }
+        }
+        let _ = tx.send(ChildOut::Done(out));
     });
-    let end = std::time::Instant::now() + timeout;
+    // `Err(true)` is the search closing; `Err(false)` is a timeout.
+    let startup_end = Instant::now() + CHILD_STARTUP;
+    let mut ready_at: Option<Instant> = None;
     let out = loop {
-        let left = end.saturating_duration_since(std::time::Instant::now());
         if stop.load(Ordering::SeqCst) {
             break Err(true);
         }
+        let deadline = match ready_at {
+            Some(t) => t + timeout,
+            None => startup_end,
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            // An answer that arrived as the clock ran out is still that answer.
+            match rx.try_recv() {
+                Ok(ChildOut::Ready) => {
+                    ready_at = Some(Instant::now());
+                    continue;
+                }
+                Ok(ChildOut::Done(buf)) => break Ok(buf),
+                Err(_) => break Err(false),
+            }
+        }
         match rx.recv_timeout(left.min(STOP_CHECK)) {
-            Ok(out) => break Ok(out),
-            Err(_) if left.is_zero() => break Err(false),
+            Ok(ChildOut::Ready) => ready_at = Some(Instant::now()),
+            Ok(ChildOut::Done(buf)) => break Ok(buf),
             Err(_) => {}
         }
     };
@@ -239,6 +322,10 @@ pub fn read_in_child(
     let status = child.wait();
     let _ = writer.join();
     let _ = reader.join();
+    #[cfg(test)]
+    if let Some(t) = ready_at {
+        tests::note_wait_after_ready(t.elapsed());
+    }
     let out = match out {
         Ok(out) => out,
         Err(true) => return Err(ExtractError::NoReader("the search was closed".into())),
@@ -324,11 +411,30 @@ pub(crate) mod tests {
     pub const CHILD_ENV: &str = "AIFM_EXTRACT_CHILD";
     /// Set (to its own path) for a test program that deletes itself, then reads.
     const DELETED_ENV: &str = "AIFM_EXTRACT_DELETED";
+    /// Set to a path the hanging child creates once it is in its loop.
+    pub const READY_ENV: &str = "AIFM_EXTRACT_READY";
 
     thread_local! {
         /// The program [`read_in_child`] starts on this thread, when a test sets one.
         pub static PROGRAM: std::cell::RefCell<Option<std::path::PathBuf>> =
             const { std::cell::RefCell::new(None) };
+        /// Passed to the child as [`READY_ENV`] when a test sets one.
+        pub static READY_PATH: std::cell::RefCell<Option<std::path::PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+        /// How long the last [`read_in_child`] waited after [`READY_MARK`].
+        static WAIT_AFTER_READY: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn clear_wait_after_ready() {
+        WAIT_AFTER_READY.with(|w| w.set(None));
+    }
+
+    pub(super) fn note_wait_after_ready(waited: Duration) {
+        WAIT_AFTER_READY.with(|w| w.set(Some(waited)));
+    }
+
+    fn wait_after_ready() -> Option<Duration> {
+        WAIT_AFTER_READY.with(|w| w.get())
     }
 
     /// The child side of [`read_in_child`] in tests: the test program started again
@@ -373,6 +479,11 @@ pub(crate) mod tests {
             }
             std::hint::black_box(deeper(0));
         } else if what.starts_with(b"HANG") {
+            // After the harness has finished writing, so a later broken pipe is not
+            // what ends this process.
+            if let Some(path) = std::env::var_os(READY_ENV) {
+                let _ = std::fs::write(path, b"1");
+            }
             loop {
                 std::thread::sleep(Duration::from_secs(1));
             }
@@ -424,9 +535,15 @@ pub(crate) mod tests {
                 "{what}: {r:?}"
             );
         }
-        let started = std::time::Instant::now();
         assert_eq!(read(b"%TEST-HANG"), Err(ExtractError::TimedOut));
-        assert!(started.elapsed() < Duration::from_secs(10));
+        // From when the child had the document, not from spawn: loading the test
+        // harness under load is not the reader hanging. Self-exit is three times
+        // the timeout; ten seconds is still that timeout, not the self-exit.
+        let waited = wait_after_ready();
+        assert!(
+            waited.is_some_and(|d| d < Duration::from_secs(10)),
+            "the hang was not cut off at its timeout ({waited:?})"
+        );
     }
 
     /// Closing the search kills a child still reading, without waiting for its
@@ -515,12 +632,26 @@ pub(crate) mod tests {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     const PARENT_ENV: &str = "AIFM_EXTRACT_PARENT";
 
+    /// State and start time (clock ticks since boot) from `/proc`, when `pid` is
+    /// that same process. A reused pid has another start time.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn proc_born(pid: u32) -> Option<(char, u64)> {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rest = text.rsplit_once(')')?.1;
+        let state = rest.split_whitespace().next()?.chars().next()?;
+        // Field 22 is starttime; 19 tokens after the state token.
+        let start = rest.split_whitespace().nth(19)?.parse().ok()?;
+        Some((state, start))
+    }
+
     /// On Linux a child whose app dies (killed, so it cannot clean up) is ended at
     /// once, not left until it ends itself.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn a_child_ends_with_its_app() {
         use std::io::BufRead;
+        let ready_dir = tempfile::tempdir().unwrap();
+        let ready = ready_dir.path().join("hanging");
         let mut parent = Command::new(std::env::current_exe().unwrap())
             .args([
                 "search::worker::tests::parent_entry",
@@ -531,36 +662,49 @@ pub(crate) mod tests {
                 "-q",
             ])
             .env(PARENT_ENV, "1")
+            .env(READY_ENV, &ready)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut line = String::new();
+        let (line_tx, line_rx) = mpsc::channel();
         let mut out = std::io::BufReader::new(parent.stdout.take().unwrap());
-        while !line.starts_with("CHILD ") {
-            line.clear();
-            if out.read_line(&mut line).unwrap() == 0 {
-                break;
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if out.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if line.starts_with("CHILD ") {
+                    let _ = line_tx.send(line);
+                    break;
+                }
             }
-        }
+        });
+        let line = line_rx
+            .recv_timeout(CHILD_STARTUP)
+            .expect("the child pid was not reported");
         let pid: u32 = line.trim().strip_prefix("CHILD ").unwrap().parse().unwrap();
-        let stat = format!("/proc/{pid}/stat");
-        let alive = || {
-            std::fs::read_to_string(&stat).is_ok_and(|s| {
-                // The state follows the name in parentheses; a zombie is gone.
-                s.rsplit(')')
-                    .next()
-                    .is_some_and(|r| !r.trim_start().starts_with('Z'))
-            })
-        };
+        let born = proc_born(pid).map(|(_, start)| start);
+        // The same process, and not a zombie left for its parent to collect.
+        let alive = || matches!(proc_born(pid), Some((state, start)) if Some(start) == born && state != 'Z');
         assert!(alive(), "the child runs");
-        // Let the child get past its start: until then it writes the test runner's
-        // lines to the app and would die of a broken pipe without the death signal.
-        std::thread::sleep(Duration::from_secs(1));
+        // In the hang, the harness has stopped writing. Dying then is the death
+        // signal, not a broken pipe from those lines. The deadline is the startup
+        // budget: a fixed second is not enough when the machine is busy.
+        let until = Instant::now() + CHILD_STARTUP;
+        while !ready.exists() && Instant::now() < until {
+            assert!(alive(), "the child died before it hung");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ready.exists(), "the child never started hanging");
         assert!(alive(), "the child hangs");
         parent.kill().unwrap();
         parent.wait().unwrap();
-        let started = std::time::Instant::now();
-        while alive() && started.elapsed() < Duration::from_secs(5) {
+        // Well under the child's own timeout (60s, and three times that to end
+        // itself). A child the death signal does not reach is still here.
+        let until = Instant::now() + Duration::from_secs(30);
+        while alive() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!alive(), "the child outlived its app");
@@ -574,11 +718,15 @@ pub(crate) mod tests {
         if std::env::var_os(PARENT_ENV).is_none() {
             return;
         }
+        if let Some(path) = std::env::var_os(READY_ENV) {
+            READY_PATH.with(|p| *p.borrow_mut() = Some(path.into()));
+        }
         // Long enough that only the app's death can end the child in the test's time.
         // Never waited for: this process is killed, and the child with it.
         #[allow(clippy::zombie_processes)]
         let child = hanging_child(Duration::from_secs(60));
         println!("CHILD {}", child.id());
+        let _ = std::io::stdout().flush();
         loop {
             std::thread::sleep(Duration::from_secs(1));
         }
