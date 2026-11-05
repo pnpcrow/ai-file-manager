@@ -304,13 +304,22 @@ impl SearchConfig {
 
     /// The question reader to use, `None` when reading questions is off. An unknown
     /// or non-reader id (a file edited by hand) reads as the default, Qwen3-4B.
+    /// An empty id is a choice that was cleared (the active model was removed):
+    /// nothing is named, so the caller uses the first reader that is installed.
     pub fn reader(&self) -> Option<Feature> {
+        if !self.read_questions_with_model {
+            return None;
+        }
+        let id = self.question_reader.trim();
+        if id.is_empty() {
+            return None;
+        }
         let readers = crate::llm::launch::Role::Extract.features();
-        self.read_questions_with_model.then(|| {
-            Feature::from_id(&self.question_reader)
+        Some(
+            Feature::from_id(id)
                 .filter(|f| readers.contains(f))
-                .unwrap_or(Feature::QueryQwen3)
-        })
+                .unwrap_or(Feature::QueryQwen3),
+        )
     }
 
     /// Picks the question reader; `None` turns reading questions off and keeps the

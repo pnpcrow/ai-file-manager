@@ -793,16 +793,15 @@ impl Default for MenuBarConfig {
                     visible: false,
                 },
             ],
-            custom_entries: vec![
-                CustomMenuEntry {
-                    id: "custom_git_status".to_string(),
-                    label: "Git Status".to_string(),
-                    tooltip: "현재 폴더의 Git 저장소 상태(git status -sb)를 터미널에 출력합니다".to_string(),
-                    show_in_menubar: true,
-                    show_in_toolbar: false,
-                    command: CustomMenuCommandType::ShellCommand("git status -sb".to_string()),
-                },
-            ],
+            custom_entries: vec![CustomMenuEntry {
+                id: "custom_git_status".to_string(),
+                label: "Git Status".to_string(),
+                tooltip: "현재 폴더의 Git 저장소 상태(git status -sb)를 터미널에 출력합니다"
+                    .to_string(),
+                show_in_menubar: true,
+                show_in_toolbar: false,
+                command: CustomMenuCommandType::ShellCommand("git status -sb".to_string()),
+            }],
         }
     }
 }
@@ -959,18 +958,18 @@ impl ThemeColors {
         Self {
             name: "Material You Dark (M3)".to_string(),
             is_dark: true,
-            bg_primary: [17, 19, 24],       // M3 Surface #111318
-            bg_secondary: [29, 32, 38],     // M3 Surface Container #1D2026
-            bg_panel: [23, 25, 31],         // M3 Surface Container Low #17191F
-            bg_selected: [40, 71, 119],     // M3 Primary/Secondary Container #284777
-            bg_hover: [38, 43, 52],         // M3 Surface Container High #262B34
-            text_primary: [226, 226, 233],  // M3 On Surface #E2E2E9
-            text_secondary: [196, 198, 208],// M3 On Surface Variant #C4C6D0
-            accent: [168, 199, 250],        // M3 Primary #A8C7FA
-            border: [68, 71, 78],           // M3 Outline Variant #44474E
-            success: [109, 213, 140],       // M3 Tertiary Green
-            warning: [255, 185, 81],        // M3 Warning Amber
-            danger: [255, 180, 171],        // M3 Error #FFB4AB
+            bg_primary: [17, 19, 24],        // M3 Surface #111318
+            bg_secondary: [29, 32, 38],      // M3 Surface Container #1D2026
+            bg_panel: [23, 25, 31],          // M3 Surface Container Low #17191F
+            bg_selected: [40, 71, 119],      // M3 Primary/Secondary Container #284777
+            bg_hover: [38, 43, 52],          // M3 Surface Container High #262B34
+            text_primary: [226, 226, 233],   // M3 On Surface #E2E2E9
+            text_secondary: [196, 198, 208], // M3 On Surface Variant #C4C6D0
+            accent: [168, 199, 250],         // M3 Primary #A8C7FA
+            border: [68, 71, 78],            // M3 Outline Variant #44474E
+            success: [109, 213, 140],        // M3 Tertiary Green
+            warning: [255, 185, 81],         // M3 Warning Amber
+            danger: [255, 180, 171],         // M3 Error #FFB4AB
             font_size: 14.0,
             row_height: 28.0,
             icon_scale: 1.05,
@@ -984,15 +983,15 @@ impl ThemeColors {
         Self {
             name: "Material You Light (M3)".to_string(),
             is_dark: false,
-            bg_primary: [249, 249, 255],    // M3 Surface #F9F9FF
-            bg_secondary: [237, 237, 244],  // M3 Surface Container #EDEDF4
-            bg_panel: [243, 243, 250],      // M3 Surface Container Low #F3F3FA
-            bg_selected: [214, 227, 255],   // M3 Secondary Container #D6E3FF
-            bg_hover: [226, 226, 236],      // M3 Surface Container High
-            text_primary: [25, 28, 32],     // M3 On Surface #191C20
-            text_secondary: [68, 71, 78],   // M3 On Surface Variant #44474E
-            accent: [40, 94, 167],          // M3 Primary #285EA7
-            border: [196, 198, 208],        // M3 Outline Variant #C4C6D0
+            bg_primary: [249, 249, 255],   // M3 Surface #F9F9FF
+            bg_secondary: [237, 237, 244], // M3 Surface Container #EDEDF4
+            bg_panel: [243, 243, 250],     // M3 Surface Container Low #F3F3FA
+            bg_selected: [214, 227, 255],  // M3 Secondary Container #D6E3FF
+            bg_hover: [226, 226, 236],     // M3 Surface Container High
+            text_primary: [25, 28, 32],    // M3 On Surface #191C20
+            text_secondary: [68, 71, 78],  // M3 On Surface Variant #44474E
+            accent: [40, 94, 167],         // M3 Primary #285EA7
+            border: [196, 198, 208],       // M3 Outline Variant #C4C6D0
             success: [20, 108, 46],
             warning: [181, 106, 0],
             danger: [186, 26, 26],
@@ -1668,6 +1667,17 @@ pub struct AiConfig {
     /// A pending adoption is then kept for the next start.
     #[serde(skip)]
     pub parked_key_unreadable: bool,
+    /// The model chosen for classification, image understanding and script
+    /// generation, keyed by the role alias (`classify`, `vision`, `script`).
+    /// Meaning search and question reading stay on the search settings.
+    /// Missing in files saved before this existed.
+    #[serde(default)]
+    pub active_models: BTreeMap<String, String>,
+    /// Whether classification also looks at images. `None` in a file that never
+    /// had the toggle: on when d1's image part is installed, so a setup that
+    /// already classified with images keeps doing so.
+    #[serde(default)]
+    pub classify_see_images: Option<bool>,
 }
 
 /// The API key of one connection while the app runs.
@@ -1719,6 +1729,10 @@ struct AiConfigWire {
     legacy_key_parked: bool,
     legacy_key_origin: Option<String>,
     parked_key_adopted_by: Option<String>,
+    #[serde(default)]
+    active_models: BTreeMap<String, String>,
+    #[serde(default)]
+    classify_see_images: Option<bool>,
 }
 
 impl Default for AiConfigWire {
@@ -1746,6 +1760,8 @@ impl Default for AiConfigWire {
             legacy_key_parked: false,
             legacy_key_origin: None,
             parked_key_adopted_by: None,
+            active_models: BTreeMap::new(),
+            classify_see_images: None,
         }
     }
 }
@@ -1786,6 +1802,8 @@ impl From<AiConfigWire> for AiConfig {
             parked_key_offer: None,
             parked_key_declined: false,
             parked_key_unreadable: false,
+            active_models: w.active_models,
+            classify_see_images: w.classify_see_images,
         }
     }
 }
@@ -1816,6 +1834,8 @@ impl Default for AiConfig {
             parked_key_offer: None,
             parked_key_declined: false,
             parked_key_unreadable: false,
+            active_models: BTreeMap::new(),
+            classify_see_images: None,
         }
     }
 }

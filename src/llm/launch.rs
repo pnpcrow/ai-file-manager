@@ -1,10 +1,11 @@
 //! What to run for each role: the `llama-server` command line built from the installed
 //! files (plan, section 3.3). Reads the disk only to check that the files are there.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use super::manifest::Feature;
+use super::manifest::{Feature, ModelKind};
 use super::store::{is_runtime_dir_name, is_sha256_hex, BlobRef, FileSet, InstalledState, Layout};
 
 /// One job a local model does. At most one role's server runs at a time.
@@ -58,7 +59,8 @@ impl Role {
     }
 
     /// The installed features that can serve this role, best first. Classification
-    /// with images also covers plain classification.
+    /// with images also covers plain classification: that entry is the vision
+    /// projector for d1, not a second model the user picks.
     pub fn features(self) -> &'static [Feature] {
         match self {
             Role::Classify => &[Feature::ClassifyImages, Feature::Classify],
@@ -66,6 +68,18 @@ impl Role {
             Role::Script => &[Feature::Script],
             Role::Embed => &[Feature::EmbedGemma2, Feature::EmbedQwen3, Feature::EmbedLfm],
             Role::Extract => &[Feature::QueryQwen3, Feature::QueryGemma4],
+        }
+    }
+
+    /// Kinds of model this purpose may run. Every feature of the purpose is one of
+    /// these; a saved id of another kind is ignored.
+    pub fn allowed_kinds(self) -> &'static [ModelKind] {
+        match self {
+            Role::Classify => &[ModelKind::Decision],
+            Role::Vision => &[ModelKind::VisionGeneration],
+            Role::Script => &[ModelKind::Generation],
+            Role::Embed => &[ModelKind::Embedding],
+            Role::Extract => &[ModelKind::Generation],
         }
     }
 
@@ -794,6 +808,438 @@ pub fn plan_launch_for(
     Ok(launch)
 }
 
+/// Saved models for classify, vision and script, plus the image toggle.
+/// Meaning search and question reading keep their own settings.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PurposePrefs {
+    /// Role alias → [`Feature::id`]. Embed and extract are not stored here.
+    pub active_models: BTreeMap<String, String>,
+    /// `None` until the user moves the “also look at images” toggle. `None` with
+    /// the vision part installed is the old behaviour (classification sees images).
+    pub see_images: Option<bool>,
+}
+
+/// One meaning-search entry the install list can offer: a pinned model or a GGUF
+/// the user added in the search settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbedEntry {
+    pub id: String,
+    pub label: String,
+    pub feature: Option<Feature>,
+    /// A file of the user's, not a pinned feature.
+    pub own: bool,
+}
+
+/// The model a purpose will run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveModel {
+    Feature(Feature),
+    /// [`EmbedEntry::id`] of a GGUF the user added.
+    Own(String),
+}
+
+/// What removing the active model of a purpose switches that purpose to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovalNotice {
+    pub role: Role,
+    /// `None` when nothing compatible is left.
+    pub next: Option<ActiveModel>,
+}
+
+impl RemovalNotice {
+    /// The name of the model that will be used next.
+    pub fn next_label(&self) -> Option<String> {
+        match &self.next {
+            Some(ActiveModel::Feature(f)) => Some(f.short_name().to_string()),
+            Some(ActiveModel::Own(id)) => Some(id.clone()),
+            None => None,
+        }
+    }
+}
+
+/// The saved choices the install list reads and writes. Embed and the question
+/// reader are the search settings; the others are [`PurposePrefs::active_models`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ModelChoice {
+    pub active_models: BTreeMap<String, String>,
+    pub see_images: Option<bool>,
+    pub embed_model: String,
+    pub question_reader: String,
+    pub embed_entries: Vec<EmbedEntry>,
+}
+
+/// A borrowed view of [`ModelChoice`] over the live settings.
+pub struct SelectionView<'a> {
+    pub active_models: &'a BTreeMap<String, String>,
+    pub embed_model: &'a str,
+    pub question_reader: &'a str,
+    pub embed_entries: &'a [EmbedEntry],
+}
+
+impl ModelChoice {
+    pub fn view(&self) -> SelectionView<'_> {
+        SelectionView {
+            active_models: &self.active_models,
+            embed_model: &self.embed_model,
+            question_reader: &self.question_reader,
+            embed_entries: &self.embed_entries,
+        }
+    }
+
+    pub fn resolve(&self, role: Role, installed: &[Feature]) -> Option<ActiveModel> {
+        resolve(role, installed, &self.view())
+    }
+
+    /// Forgets the saved model of every purpose that was running `removed`, and
+    /// reports what each of those purposes uses next. A purpose whose saved id is
+    /// cleared does not return to `removed` when that model is installed again.
+    pub fn forget_removed(&mut self, removed: Feature, present: &[Feature]) -> Vec<RemovalNotice> {
+        let roles = roles_using(removed, present, &self.view());
+        let left: Vec<Feature> = present.iter().copied().filter(|f| *f != removed).collect();
+        let mut notices = Vec::new();
+        for role in roles {
+            clear_role(
+                role,
+                &mut self.active_models,
+                &mut self.embed_model,
+                &mut self.question_reader,
+            );
+            notices.push(RemovalNotice {
+                role,
+                next: resolve(role, &left, &self.view()),
+            });
+        }
+        notices
+    }
+}
+
+/// Drops the saved id for `role`. The next launch uses the first installed
+/// compatible model, or nothing when none is installed.
+pub fn clear_role(
+    role: Role,
+    active_models: &mut BTreeMap<String, String>,
+    embed_model: &mut String,
+    question_reader: &mut String,
+) {
+    match role {
+        Role::Classify | Role::Vision | Role::Script => {
+            active_models.remove(role.alias());
+        }
+        Role::Embed => embed_model.clear(),
+        Role::Extract => question_reader.clear(),
+    }
+}
+
+/// Whether classification should look at images. A missing choice follows the
+/// install: on when the vision part is already there (the old d1+image path).
+pub fn see_images(saved: Option<bool>, images_installed: bool) -> bool {
+    saved.unwrap_or(images_installed)
+}
+
+/// How classify is launched. The pickable model is always d1; the toggle only
+/// decides whether the vision projector is loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClassifyFiles {
+    /// The text-only d1 install.
+    Text,
+    /// d1 plus its vision projector (the old “d1 + images” install).
+    Images,
+    /// The projector install is the only copy of d1, and the toggle is off:
+    /// those files, without the projector.
+    TextFromBundle,
+}
+
+/// Which files classification runs. `None` when d1 is not installed at all.
+pub fn classify_files(saved: Option<bool>, installed: &[Feature]) -> Option<ClassifyFiles> {
+    let images = installed.contains(&Feature::ClassifyImages);
+    let text = installed.contains(&Feature::Classify);
+    if !images && !text {
+        return None;
+    }
+    if see_images(saved, images) && images {
+        Some(ClassifyFiles::Images)
+    } else if text {
+        Some(ClassifyFiles::Text)
+    } else {
+        Some(ClassifyFiles::TextFromBundle)
+    }
+}
+
+/// Features whose record is in `state` (installed, waiting for an update, or damaged).
+pub fn recorded_features(state: &InstalledState) -> Vec<Feature> {
+    Feature::ALL
+        .into_iter()
+        .filter(|f| state.features.contains_key(f.id()))
+        .collect()
+}
+
+/// Installed models the picker may offer, in the purpose's preferred order.
+/// Classification offers d1 only, and only when d1's weights are installed
+/// (the text install or the image bundle). The image bundle is not its own row.
+pub fn choices(role: Role, installed: &[Feature]) -> Vec<Feature> {
+    if role == Role::Classify {
+        let present = installed
+            .iter()
+            .any(|f| matches!(f, Feature::Classify | Feature::ClassifyImages));
+        return if present {
+            vec![Feature::Classify]
+        } else {
+            Vec::new()
+        };
+    }
+    role.features()
+        .iter()
+        .copied()
+        .filter(|f| installed.contains(f) && role.allowed_kinds().contains(&f.kind()))
+        .collect()
+}
+
+/// [`choices`] plus, for meaning search, GGUF files the user added.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PickerEntry {
+    Feature(Feature),
+    Own(String),
+}
+
+pub fn picker_entries(
+    role: Role,
+    installed: &[Feature],
+    own_embed_ids: &[String],
+) -> Vec<PickerEntry> {
+    let mut out: Vec<PickerEntry> = choices(role, installed)
+        .into_iter()
+        .map(PickerEntry::Feature)
+        .collect();
+    if role == Role::Embed {
+        for id in own_embed_ids {
+            if !id.is_empty() {
+                out.push(PickerEntry::Own(id.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// A purpose group starts open when it already has a model. Nothing else is
+/// remembered on disk; the window keeps a toggle only for the rest of the run.
+pub fn group_starts_open(installed_count: usize) -> bool {
+    installed_count > 0
+}
+
+/// How many models the group header counts: pickable installed models, and for
+/// meaning search the user's own GGUF entries as well.
+pub fn group_installed_count(role: Role, installed: &[Feature], own_embeds: usize) -> usize {
+    let n = choices(role, installed).len();
+    if role == Role::Embed {
+        n + own_embeds
+    } else {
+        n
+    }
+}
+
+/// The model `role` runs given what is installed and what was saved.
+/// A saved id that is missing, not installed or the wrong kind is ignored, and
+/// the first installed compatible model is used instead.
+pub fn resolve(
+    role: Role,
+    installed: &[Feature],
+    saved: &SelectionView<'_>,
+) -> Option<ActiveModel> {
+    match role {
+        Role::Classify => {
+            classify_model_present(installed).then_some(ActiveModel::Feature(Feature::Classify))
+        }
+        Role::Embed => resolve_embed(installed, saved),
+        Role::Extract => resolve_feature(role, installed, nonempty(saved.question_reader))
+            .map(ActiveModel::Feature),
+        Role::Vision | Role::Script => resolve_feature(
+            role,
+            installed,
+            saved.active_models.get(role.alias()).map(String::as_str),
+        )
+        .map(ActiveModel::Feature),
+    }
+}
+
+fn nonempty(id: &str) -> Option<&str> {
+    let id = id.trim();
+    (!id.is_empty()).then_some(id)
+}
+
+fn classify_model_present(installed: &[Feature]) -> bool {
+    installed
+        .iter()
+        .any(|f| matches!(f, Feature::Classify | Feature::ClassifyImages))
+}
+
+fn resolve_feature(role: Role, installed: &[Feature], saved: Option<&str>) -> Option<Feature> {
+    if let Some(id) = saved.and_then(nonempty) {
+        if let Some(f) = Feature::from_id(id) {
+            if installed.contains(&f)
+                && role.features().contains(&f)
+                && role.allowed_kinds().contains(&f.kind())
+                && f != Feature::ClassifyImages
+            {
+                return Some(f);
+            }
+        }
+    }
+    choices(role, installed).into_iter().next()
+}
+
+fn resolve_embed(installed: &[Feature], saved: &SelectionView<'_>) -> Option<ActiveModel> {
+    if let Some(id) = nonempty(saved.embed_model) {
+        if let Some(entry) = saved.embed_entries.iter().find(|e| e.id == id) {
+            if entry.own {
+                return Some(ActiveModel::Own(entry.id.clone()));
+            }
+            if let Some(f) = entry.feature {
+                if installed.contains(&f) && role_allows(Role::Embed, f) {
+                    return Some(ActiveModel::Feature(f));
+                }
+            }
+        }
+    }
+    choices(Role::Embed, installed)
+        .into_iter()
+        .next()
+        .map(ActiveModel::Feature)
+}
+
+fn role_allows(role: Role, feature: Feature) -> bool {
+    role.features().contains(&feature) && role.allowed_kinds().contains(&feature.kind())
+}
+
+/// Purposes whose running model is `removed`.
+fn roles_using(removed: Feature, present: &[Feature], saved: &SelectionView<'_>) -> Vec<Role> {
+    Role::ALL
+        .into_iter()
+        .filter(|role| uses_feature(*role, removed, present, saved))
+        .collect()
+}
+
+fn uses_feature(
+    role: Role,
+    removed: Feature,
+    present: &[Feature],
+    saved: &SelectionView<'_>,
+) -> bool {
+    match resolve(role, present, saved) {
+        Some(ActiveModel::Feature(f)) if f == removed => true,
+        // d1 is one model. The image bundle is that model when it is the only
+        // copy of the weights; removing it then clears the classify choice.
+        // d1 is one model. The image bundle is that model when it is the only
+        // copy of the weights; removing it then clears the classify choice.
+        Some(ActiveModel::Feature(Feature::Classify))
+            if role == Role::Classify
+                && removed == Feature::ClassifyImages
+                && !present.contains(&Feature::Classify) =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Notices for the remove confirmation: each purpose that loses its model, and
+/// the model it will use afterwards (once the saved choice is cleared).
+pub fn removal_notices(
+    removed: Feature,
+    present: &[Feature],
+    saved: &SelectionView<'_>,
+) -> Vec<RemovalNotice> {
+    let mut choice = ModelChoice {
+        active_models: saved.active_models.clone(),
+        see_images: None,
+        embed_model: saved.embed_model.to_string(),
+        question_reader: saved.question_reader.to_string(),
+        embed_entries: saved.embed_entries.to_vec(),
+    };
+    choice.forget_removed(removed, present)
+}
+
+/// Launches classification. `see_images` is the saved toggle (`None` when the
+/// user has never moved it).
+pub fn plan_classify(
+    layout: &Layout,
+    state: &InstalledState,
+    see_images_saved: Option<bool>,
+) -> Result<ServerLaunch, NotReady> {
+    let installed = recorded_features(state);
+    match classify_files(see_images_saved, &installed) {
+        None => Err(NotReady::NotInstalled),
+        Some(ClassifyFiles::Text) => {
+            launch_recorded(layout, state, Role::Classify, Feature::Classify)
+        }
+        Some(ClassifyFiles::Images) => {
+            launch_recorded(layout, state, Role::Classify, Feature::ClassifyImages)
+        }
+        Some(ClassifyFiles::TextFromBundle) => {
+            let mut launch =
+                launch_recorded(layout, state, Role::Classify, Feature::ClassifyImages)?;
+            launch.mmproj = None;
+            Ok(launch)
+        }
+    }
+}
+
+/// Launches `role` on the saved feature when that feature is installed and a
+/// kind this purpose allows. Otherwise the first installed feature, as
+/// [`plan_launch`] does.
+pub fn plan_saved(
+    layout: &Layout,
+    state: &InstalledState,
+    role: Role,
+    saved: Option<&str>,
+) -> Result<ServerLaunch, NotReady> {
+    if let Some(f) = saved.and_then(Feature::from_id) {
+        if role.features().contains(&f) && role.allowed_kinds().contains(&f.kind()) {
+            if let Some(rec) = state.features.get(f.id()) {
+                return launch_for(layout, state, role, f, &rec.current);
+            }
+        }
+    }
+    plan_launch(layout, state, role)
+}
+
+/// [`plan_launch_for`] after the per-purpose choice. Classify follows the image
+/// toggle. Vision and script follow `prefs` and otherwise the first installed
+/// model. Meaning search and the question reader are unchanged: they still come
+/// from `embed` and `reader`.
+pub fn plan_with_prefs(
+    layout: &Layout,
+    state: &InstalledState,
+    role: Role,
+    embed: Option<&EmbedChoice>,
+    reader: Option<Feature>,
+    prefs: &PurposePrefs,
+) -> Result<ServerLaunch, NotReady> {
+    match role {
+        Role::Classify => plan_classify(layout, state, prefs.see_images),
+        Role::Vision | Role::Script => plan_saved(
+            layout,
+            state,
+            role,
+            prefs.active_models.get(role.alias()).map(String::as_str),
+        ),
+        Role::Embed | Role::Extract => plan_launch_for(layout, state, role, embed, reader),
+    }
+}
+
+fn launch_recorded(
+    layout: &Layout,
+    state: &InstalledState,
+    role: Role,
+    feature: Feature,
+) -> Result<ServerLaunch, NotReady> {
+    let set = &state
+        .features
+        .get(feature.id())
+        .ok_or(NotReady::NotInstalled)?
+        .current;
+    launch_for(layout, state, role, feature, set)
+}
+
 /// A model file outside the app's store, run with any installed runtime.
 fn launch_file(
     layout: &Layout,
@@ -1341,5 +1787,339 @@ mod tests {
             assert_eq!(stored.node[3], 0);
             assert!(!stored.same_as(&read));
         }
+    }
+
+    fn installed(features: &[Feature]) -> Vec<Feature> {
+        features.to_vec()
+    }
+
+    fn choice_with(embed: &str, reader: &str) -> ModelChoice {
+        use crate::search::models::builtin_models;
+        ModelChoice {
+            embed_model: embed.to_string(),
+            question_reader: reader.to_string(),
+            embed_entries: builtin_models()
+                .into_iter()
+                .map(|m| {
+                    let feature = m.pinned_feature();
+                    EmbedEntry {
+                        id: m.id,
+                        label: m.label,
+                        feature,
+                        own: false,
+                    }
+                })
+                .collect(),
+            ..ModelChoice::default()
+        }
+    }
+
+    #[test]
+    fn every_purpose_only_offers_models_of_a_kind_it_allows() {
+        for role in Role::ALL {
+            assert!(!role.allowed_kinds().is_empty(), "{role:?}");
+            for feature in role.features() {
+                assert!(
+                    role.allowed_kinds().contains(&feature.kind()),
+                    "{role:?} lists {} ({:?}) which it does not allow",
+                    feature.id(),
+                    feature.kind()
+                );
+            }
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for role in Role::ALL {
+            for feature in role.features() {
+                seen.insert(*feature);
+            }
+        }
+        assert_eq!(seen.len(), Feature::ALL.len());
+        for feature in Feature::ALL {
+            assert!(seen.contains(&feature), "{}", feature.id());
+        }
+        assert_eq!(
+            Feature::Classify.kind().endpoint(),
+            super::super::manifest::Endpoint::SystemOne
+        );
+        assert_eq!(
+            Feature::ClassifyImages.kind().endpoint(),
+            super::super::manifest::Endpoint::SystemOne
+        );
+        assert_eq!(
+            Feature::EmbedGemma2.kind().endpoint(),
+            super::super::manifest::Endpoint::Embeddings
+        );
+        assert_eq!(
+            Feature::Script.kind().endpoint(),
+            super::super::manifest::Endpoint::ChatCompletions
+        );
+        assert_eq!(
+            Feature::Vision.kind().endpoint(),
+            super::super::manifest::Endpoint::ChatCompletions
+        );
+    }
+
+    #[test]
+    fn the_picker_lists_only_installed_models_of_the_right_kind() {
+        let installed = installed(&[
+            Feature::Classify,
+            Feature::ClassifyImages,
+            Feature::QueryQwen3,
+            Feature::EmbedGemma2,
+            Feature::Script,
+        ]);
+        assert_eq!(
+            choices(Role::Classify, &installed),
+            vec![Feature::Classify],
+            "d1+images is not a second model"
+        );
+        assert_eq!(choices(Role::Vision, &installed), Vec::<Feature>::new());
+        assert_eq!(choices(Role::Script, &installed), vec![Feature::Script]);
+        assert_eq!(choices(Role::Embed, &installed), vec![Feature::EmbedGemma2]);
+        assert_eq!(
+            choices(Role::Extract, &installed),
+            vec![Feature::QueryQwen3]
+        );
+        // Only the image bundle: d1 is still the one model, and it is installed.
+        assert_eq!(
+            choices(Role::Classify, &[Feature::ClassifyImages]),
+            vec![Feature::Classify]
+        );
+        let own = vec!["my-embed".to_string()];
+        let picks = picker_entries(Role::Embed, &installed, &own);
+        assert!(picks.contains(&PickerEntry::Feature(Feature::EmbedGemma2)));
+        assert!(picks.contains(&PickerEntry::Own("my-embed".into())));
+        assert!(!picks.iter().any(|p| matches!(
+            p,
+            PickerEntry::Feature(Feature::QueryQwen3 | Feature::Script)
+        )));
+        assert!(picker_entries(Role::Classify, &installed, &own)
+            .iter()
+            .all(|p| matches!(p, PickerEntry::Feature(Feature::Classify))));
+    }
+
+    #[test]
+    fn an_old_config_keeps_its_search_models_and_turns_images_on_for_d1() {
+        let ai: crate::config::AiConfig =
+            serde_json::from_str(r#"{"local_ai_enabled":true}"#).unwrap();
+        assert!(ai.active_models.is_empty());
+        assert_eq!(ai.classify_see_images, None);
+        assert!(see_images(ai.classify_see_images, true));
+        assert!(!see_images(None, false));
+        assert!(!see_images(Some(false), true));
+        assert!(see_images(Some(true), false));
+        let app: crate::config::AppConfig = serde_json::from_str(
+            r#"{"search":{"embed_model":"my-model","question_reader":"query-gemma4-e4b"}}"#,
+        )
+        .unwrap();
+        assert_eq!(app.search.embed_model, "my-model");
+        assert_eq!(app.search.question_reader, "query-gemma4-e4b");
+        assert!(app.ai.active_models.is_empty());
+        assert_eq!(app.ai.classify_see_images, None);
+        assert_eq!(
+            classify_files(None, &[Feature::ClassifyImages]),
+            Some(ClassifyFiles::Images)
+        );
+    }
+
+    #[test]
+    fn deleting_the_active_model_clears_that_choice_and_does_not_restore_it() {
+        use crate::search::models::{EGEMMA2_ID, QWEN3_ID};
+        let mut saved = choice_with(QWEN3_ID, Feature::QueryGemma4.id());
+        saved
+            .active_models
+            .insert(Role::Script.alias().into(), Feature::Script.id().into());
+        let present = [
+            Feature::EmbedGemma2,
+            Feature::EmbedQwen3,
+            Feature::QueryQwen3,
+            Feature::QueryGemma4,
+            Feature::Script,
+        ];
+        let notices = saved.forget_removed(Feature::EmbedQwen3, &present);
+        assert_eq!(saved.embed_model, "");
+        assert_eq!(
+            saved.question_reader,
+            Feature::QueryGemma4.id(),
+            "another purpose keeps its model"
+        );
+        assert_eq!(
+            saved
+                .active_models
+                .get(Role::Script.alias())
+                .map(String::as_str),
+            Some(Feature::Script.id())
+        );
+        assert_eq!(
+            notices,
+            vec![RemovalNotice {
+                role: Role::Embed,
+                next: Some(ActiveModel::Feature(Feature::EmbedGemma2)),
+            }]
+        );
+        // Installing Qwen again does not make it the chosen model.
+        assert_eq!(
+            saved.resolve(Role::Embed, &present),
+            Some(ActiveModel::Feature(Feature::EmbedGemma2))
+        );
+        // A saved id of the wrong kind is ignored.
+        saved
+            .active_models
+            .insert(Role::Vision.alias().into(), Feature::QueryQwen3.id().into());
+        assert_eq!(
+            saved.resolve(Role::Vision, &[Feature::Vision, Feature::QueryQwen3]),
+            Some(ActiveModel::Feature(Feature::Vision))
+        );
+        // Nothing left: the purpose has no model.
+        let mut only = choice_with(EGEMMA2_ID, "");
+        let gone = only.forget_removed(Feature::EmbedGemma2, &[Feature::EmbedGemma2]);
+        assert_eq!(only.embed_model, "");
+        assert_eq!(
+            gone,
+            vec![RemovalNotice {
+                role: Role::Embed,
+                next: None,
+            }]
+        );
+        assert_eq!(only.resolve(Role::Embed, &[]), None);
+        // Removing the image part leaves d1 when the text model is still installed,
+        // and clears classification when that part was the only copy of d1.
+        let mut images = ModelChoice::default();
+        assert!(images
+            .forget_removed(
+                Feature::ClassifyImages,
+                &[Feature::Classify, Feature::ClassifyImages]
+            )
+            .is_empty());
+        let only_bundle =
+            images.forget_removed(Feature::ClassifyImages, &[Feature::ClassifyImages]);
+        assert_eq!(
+            only_bundle,
+            vec![RemovalNotice {
+                role: Role::Classify,
+                next: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn the_image_toggle_uses_the_projector_only_when_it_is_on_and_installed() {
+        let both = [Feature::Classify, Feature::ClassifyImages];
+        assert_eq!(
+            classify_files(None, &both),
+            Some(ClassifyFiles::Images),
+            "an old install that has the image part keeps seeing images"
+        );
+        assert_eq!(
+            classify_files(Some(true), &both),
+            Some(ClassifyFiles::Images)
+        );
+        assert_eq!(
+            classify_files(Some(false), &both),
+            Some(ClassifyFiles::Text)
+        );
+        assert_eq!(
+            classify_files(Some(true), &[Feature::Classify]),
+            Some(ClassifyFiles::Text),
+            "the toggle cannot see images until the part is installed"
+        );
+        assert_eq!(
+            classify_files(Some(false), &[Feature::ClassifyImages]),
+            Some(ClassifyFiles::TextFromBundle)
+        );
+        assert_eq!(
+            classify_files(None, &[Feature::ClassifyImages]),
+            Some(ClassifyFiles::Images)
+        );
+        assert_eq!(classify_files(Some(true), &[]), None);
+    }
+
+    #[test]
+    fn a_group_starts_open_only_when_it_has_a_model() {
+        assert!(!group_starts_open(0));
+        assert!(group_starts_open(1));
+        assert!(group_starts_open(2));
+        assert_eq!(
+            group_installed_count(Role::Classify, &[Feature::ClassifyImages], 0),
+            1
+        );
+        assert_eq!(group_installed_count(Role::Vision, &[], 0), 0);
+        assert_eq!(
+            group_installed_count(Role::Embed, &[Feature::EmbedGemma2, Feature::EmbedQwen3], 1),
+            3
+        );
+    }
+
+    #[test]
+    fn install_list_phrases_differ_in_every_language() {
+        use crate::config::Language;
+        use crate::i18n::I18n;
+        let phrases: Vec<Vec<&str>> = Language::all()
+            .iter()
+            .map(|lang| I18n::new(*lang).install_group_phrases())
+            .collect();
+        let n = phrases[0].len();
+        assert!(n > 10);
+        let ko = I18n::new(crate::config::Language::Korean);
+        let en = I18n::new(crate::config::Language::English);
+        assert!(
+            ko.see_images_toggle()
+                .chars()
+                .any(|c| ('가'..='힣').contains(&c)),
+            "the Korean image toggle is {}",
+            ko.see_images_toggle()
+        );
+        assert!(
+            !en.see_images_toggle()
+                .chars()
+                .any(|c| ('가'..='힣').contains(&c)),
+            "the English image toggle is {}",
+            en.see_images_toggle()
+        );
+        for i in 0..n {
+            for a in 0..phrases.len() {
+                assert!(!phrases[a][i].trim().is_empty(), "phrase {i}");
+                for b in (a + 1)..phrases.len() {
+                    assert_ne!(
+                        phrases[a][i], phrases[b][i],
+                        "phrase {i} is the same in two languages: {}",
+                        phrases[a][i]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_saved_model_falls_back_and_a_bad_id_is_not_used() {
+        let mut saved = choice_with("", Feature::QueryGemma4.id());
+        let present = [Feature::QueryQwen3, Feature::EmbedLfm];
+        assert_eq!(
+            saved.resolve(Role::Embed, &present),
+            Some(ActiveModel::Feature(Feature::EmbedLfm))
+        );
+        // Gemma is named but not installed, so the installed reader is used.
+        assert_eq!(
+            saved.resolve(Role::Extract, &present),
+            Some(ActiveModel::Feature(Feature::QueryQwen3))
+        );
+        saved
+            .active_models
+            .insert(Role::Script.alias().into(), "not-a-model".into());
+        assert_eq!(
+            saved.resolve(Role::Script, &[Feature::Script]),
+            Some(ActiveModel::Feature(Feature::Script))
+        );
+        let layout =
+            super::super::store::Layout::new(std::env::temp_dir().join("aifm-purpose-none"));
+        let state = super::super::store::InstalledState::default();
+        assert!(matches!(
+            plan_classify(&layout, &state, Some(true)),
+            Err(NotReady::NotInstalled)
+        ));
+        assert!(matches!(
+            plan_saved(&layout, &state, Role::Vision, Some(Feature::Script.id())),
+            Err(NotReady::NotInstalled)
+        ));
     }
 }

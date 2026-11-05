@@ -1236,7 +1236,9 @@ impl Needle3Engine {
                     if item.exact_sha256_match {
                         ConflictDecision::Skip
                     } else if item.content_similarity >= 0.80 {
-                        if item.source_modified >= item.dest_modified || item.source_size > item.dest_size {
+                        if item.source_modified >= item.dest_modified
+                            || item.source_size > item.dest_size
+                        {
                             ConflictDecision::OverwriteWithSource
                         } else {
                             ConflictDecision::Skip
@@ -1299,7 +1301,10 @@ impl Needle3Engine {
 
                 if same_canonical_stem || same_non_zero_size {
                     let item = Self::analyze_conflict(&f2.path, &f1.path, false, is_ko);
-                    if same_canonical_stem || item.exact_sha256_match || item.content_similarity >= 0.80 {
+                    if same_canonical_stem
+                        || item.exact_sha256_match
+                        || item.content_similarity >= 0.80
+                    {
                         self.pending_conflicts.push(item);
                     }
                 }
@@ -1311,7 +1316,8 @@ impl Needle3Engine {
 
         self.status_message = Some(if is_ko {
             if self.pending_conflicts.is_empty() {
-                "✅ 현재 폴더에서 중복되거나 이름이 충돌하는 파일 쌍이 발견되지 않았습니다.".to_string()
+                "✅ 현재 폴더에서 중복되거나 이름이 충돌하는 파일 쌍이 발견되지 않았습니다."
+                    .to_string()
             } else {
                 format!(
                     "🔍 현재 폴더에서 중복/유사 충돌 후보 {}건을 찾아 해시·유사도 분석을 마쳤습니다.",
@@ -1336,6 +1342,7 @@ impl Needle3Engine {
         current_dir: &Path,
         entries: &[FileEntry],
         ai_cfg: &mut AiConfig,
+        search: &mut crate::search::models::SearchConfig,
         i18n: &I18n,
         inert: bool,
     ) -> bool {
@@ -1443,7 +1450,8 @@ impl Needle3Engine {
                         }
                     }
                     3 => {
-                        self.runtime.render(ui, ctx, i18n);
+                        search.ensure_builtins();
+                        self.runtime.render(ui, ctx, i18n, ai_cfg, search);
                     }
                     _ => {}
                 }
@@ -2404,7 +2412,10 @@ pub fn compute_needle3_smart_name(
         // Named by `image_name_plan`, not here: the name stays.
         SmartRenameMode::ImageContent => raw_stem.clone(),
         SmartRenameMode::SequentialNumbered => {
-            let stem_head = base_words.first().cloned().unwrap_or_else(|| "item".to_string());
+            let stem_head = base_words
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "item".to_string());
             format!("{}_{:03}", stem_head.to_lowercase(), seq_index)
         }
     };
@@ -2592,7 +2603,9 @@ fn compute_image_perceptual_similarity(p1: &Path, p2: &Path) -> f32 {
 }
 
 fn compute_ahash_64(img: &image::DynamicImage) -> u64 {
-    let small = img.resize_exact(8, 8, image::imageops::FilterType::Triangle).to_luma8();
+    let small = img
+        .resize_exact(8, 8, image::imageops::FilterType::Triangle)
+        .to_luma8();
     let pixels = small.as_raw();
     if pixels.len() < 64 {
         return 0;
@@ -2648,10 +2661,7 @@ pub fn ensure_unique_destination(dest: &Path) -> PathBuf {
         return dest.to_path_buf();
     }
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    let stem = dest
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
+    let stem = dest.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
     let ext = dest.extension().and_then(|e| e.to_str()).unwrap_or("");
 
     for i in 1..10000 {

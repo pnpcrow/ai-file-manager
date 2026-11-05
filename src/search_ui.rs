@@ -39,21 +39,25 @@ impl Want {
     fn of(cfg: &AppConfig, hub: &mut ModelInstallerHub) -> Want {
         let layout = hub.layout.clone();
         let dictionary = layout.as_ref().and_then(kodic::installed);
-        let model = match (cfg.ai.route(AiFeature::Embed), &layout) {
-            (FeatureRoute::Local, Some(_)) => cfg
-                .search
-                .selected()
-                .filter(|m| match m.pinned_feature() {
-                    Some(f) => hub.local_model_line(f).is_ready(),
-                    None => m.file.as_ref().is_some_and(|p| p.is_file()),
-                })
-                .cloned(),
-            _ => None,
-        };
-        let reader = cfg
+        let picked = cfg
+            .search
+            .selected()
+            .cloned()
+            .filter(|m| match m.pinned_feature() {
+                Some(f) => hub.local_model_line(f).is_ready(),
+                None => m.file.as_ref().is_some_and(|p| p.is_file()),
+            });
+        let named = cfg
             .search
             .reader()
             .filter(|&f| layout.is_some() && hub.local_model_line(f).is_ready());
+        let model = match (cfg.ai.route(AiFeature::Embed), &layout) {
+            (FeatureRoute::Local, Some(_)) => picked.or_else(|| first_ready_embed(cfg, hub)),
+            _ => None,
+        };
+        // A saved model that is not installed falls back to the first one that
+        // is. Reading stays off until the user turns it on.
+        let reader = named.or_else(|| first_ready_reader(cfg, hub));
         Want {
             layout,
             dictionary,
@@ -61,6 +65,37 @@ impl Want {
             reader,
         }
     }
+}
+
+/// The first pinned meaning-search model that is installed, in catalog order.
+fn first_ready_embed(cfg: &AppConfig, hub: &mut ModelInstallerHub) -> Option<EmbedModel> {
+    for feature in crate::llm::launch::Role::Embed.features() {
+        if !hub.local_model_line(*feature).is_ready() {
+            continue;
+        }
+        if let Some(model) = cfg
+            .search
+            .embed_models
+            .iter()
+            .find(|m| m.pinned_feature() == Some(*feature))
+        {
+            return Some(model.clone());
+        }
+    }
+    None
+}
+
+/// The first installed question reader, when reading questions is on and the
+/// saved reader is missing. Off stays off.
+fn first_ready_reader(cfg: &AppConfig, hub: &mut ModelInstallerHub) -> Option<Feature> {
+    if !cfg.search.read_questions_with_model || hub.layout.is_none() {
+        return None;
+    }
+    crate::llm::launch::Role::Extract
+        .features()
+        .iter()
+        .copied()
+        .find(|f| hub.local_model_line(*f).is_ready())
 }
 
 /// Models for when the local AI is unavailable (emergency mode): words only.

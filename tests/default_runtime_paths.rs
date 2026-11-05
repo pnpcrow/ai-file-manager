@@ -44,8 +44,10 @@ fn test_default_installer_hub_writes_nothing() {
     let draw = |hub: &mut ModelInstallerHub| {
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                hub.render(ui, ctx, &I18n::new(Language::Korean));
-                hub.render(ui, ctx, &I18n::new(Language::English));
+                let mut ai = ai_file_manager::config::AiConfig::default();
+                let mut search = ai_file_manager::search::models::SearchConfig::default();
+                hub.render(ui, ctx, &I18n::new(Language::Korean), &mut ai, &mut search);
+                hub.render(ui, ctx, &I18n::new(Language::English), &mut ai, &mut search);
             });
         });
     };

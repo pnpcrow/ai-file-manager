@@ -3,7 +3,7 @@ use crate::fs_engine::FileCategory;
 use crate::i18n::I18n;
 use crate::llm::fetch::{self, Fetcher};
 use crate::llm::installer::{self, FeatureStatus, InstallJob, InstallOutcome, InstallPlan};
-use crate::llm::launch::Role;
+use crate::llm::launch::{self, Role};
 use crate::llm::legacy::{self, LegacyModels};
 use crate::llm::lock;
 use crate::llm::manifest::{self, ArtifactKind, Feature, Manifest};
@@ -863,8 +863,13 @@ pub fn consent_summary(plan: &InstallPlan, is_ko: bool) -> [ConsentBox; 3] {
 pub enum HubDialog {
     /// The consent screen for an install or update.
     Consent(Box<InstallPlan>),
-    /// "Remove <feature>?" with the bytes deleting its files would free.
-    Remove { feature: Feature, freed: u64 },
+    /// "Remove <feature>?" with the bytes deleting its files would free, and
+    /// which purpose will switch model when this one was the one in use.
+    Remove {
+        feature: Feature,
+        freed: u64,
+        next: Vec<launch::RemovalNotice>,
+    },
 }
 
 /// The local AI tab: one card per feature, installed on demand, and the local server's
@@ -887,6 +892,10 @@ pub struct ModelInstallerHub {
     start_tried: Option<Instant>,
     trial: Option<Trial>,
     change: Option<PendingChange>,
+    /// Purposes whose saved model is dropped once the removal in progress succeeds.
+    armed_clears: Vec<Role>,
+    /// Purposes to forget, waiting for the caller that holds the settings.
+    pending_clears: Vec<Role>,
 }
 
 impl Default for ModelInstallerHub {
@@ -912,6 +921,8 @@ impl ModelInstallerHub {
             start_tried: None,
             trial: None,
             change: None,
+            armed_clears: Vec::new(),
+            pending_clears: Vec::new(),
         }
     }
 
@@ -947,9 +958,30 @@ impl ModelInstallerHub {
         let Some(done) = p.result.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
+        if matches!(done, Ok(FileChangeDone::Removed { .. })) {
+            self.pending_clears.append(&mut self.armed_clears);
+        } else {
+            self.armed_clears.clear();
+        }
         self.banner = Some(change_banner(p.feature, &done, is_ko));
         self.change = None;
         self.refresh();
+    }
+
+    /// Forgets the saved model of each purpose whose removal just finished.
+    pub fn apply_pending_clears(
+        &mut self,
+        ai: &mut crate::config::AiConfig,
+        search: &mut crate::search::models::SearchConfig,
+    ) {
+        for role in self.pending_clears.drain(..) {
+            launch::clear_role(
+                role,
+                &mut ai.active_models,
+                &mut search.embed_model,
+                &mut search.question_reader,
+            );
+        }
     }
 
     /// The install record, re-read at most every [`STATUS_TTL`]. A missing file reads
@@ -1151,8 +1183,15 @@ impl ModelInstallerHub {
         });
     }
 
-    /// Renders the tab.
-    pub fn render(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, i18n: &I18n) {
+    /// Renders the tab. `ai` and `search` hold the model chosen for each purpose.
+    pub fn render(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        i18n: &I18n,
+        ai: &mut crate::config::AiConfig,
+        search: &mut crate::search::models::SearchConfig,
+    ) {
         let is_ko = i18n.is_ko();
         if self.start_once() {
             ctx.request_repaint_after(STATUS_TTL);
@@ -1212,14 +1251,16 @@ impl ModelInstallerHub {
 
         self.render_job(ui, ctx, i18n);
         self.render_runtime(ui, ctx, &layout, i18n);
+        self.apply_pending_clears(ai, search);
+        let entries = embed_entries(search);
 
         egui::ScrollArea::vertical()
             .max_height(320.0)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for feature in Feature::ALL {
-                    self.render_card(ui, ctx, &layout, &state, feature, i18n);
-                    ui.add_space(3.0);
+                for role in Role::ALL {
+                    self.render_group(ui, ctx, &layout, &state, role, i18n, ai, search, &entries);
+                    ui.add_space(4.0);
                 }
             });
 
@@ -1266,10 +1307,17 @@ impl ModelInstallerHub {
     /// Collects finished work and draws the open dialog as a modal over the whole
     /// window. Called every frame, so an install asked for from any screen (the AI
     /// settings or this tab) gets its consent screen.
-    pub fn render_dialogs(&mut self, ctx: &egui::Context, i18n: &I18n) {
+    pub fn render_dialogs(
+        &mut self,
+        ctx: &egui::Context,
+        i18n: &I18n,
+        ai: &mut crate::config::AiConfig,
+        search: &mut crate::search::models::SearchConfig,
+    ) {
         let is_ko = i18n.is_ko();
         self.poll_job(is_ko);
         self.poll_change(is_ko);
+        self.apply_pending_clears(ai, search);
         let Some(dialog) = self.dialog.clone() else {
             return;
         };
@@ -1277,13 +1325,17 @@ impl ModelInstallerHub {
             HubDialog::Consent(plan) => ui_kit::modal(ctx, "ai_install_consent", 640.0, |ui| {
                 self.render_consent(ui, ctx, &plan, i18n)
             }),
-            HubDialog::Remove { feature, freed } => {
+            HubDialog::Remove {
+                feature,
+                freed,
+                next,
+            } => {
                 let Some(layout) = self.layout.clone() else {
                     self.dialog = None;
                     return;
                 };
                 ui_kit::modal(ctx, "ai_remove_files", 460.0, |ui| {
-                    self.render_remove(ui, &layout, feature, freed, i18n)
+                    self.render_remove(ui, &layout, feature, freed, &next, i18n)
                 })
             }
         };
@@ -1829,6 +1881,7 @@ impl ModelInstallerHub {
         layout: &Layout,
         feature: Feature,
         freed: u64,
+        next: &[launch::RemovalNotice],
         i18n: &I18n,
     ) {
         let is_ko = i18n.is_ko();
@@ -1852,6 +1905,21 @@ impl ModelInstallerHub {
             "Se conservan los archivos y el entorno que usa otra función.",
             "Dateien und Laufzeit, die eine andere Funktion nutzt, bleiben erhalten.",
         ]));
+        let warn = crate::ui_kit::Palette::of(ui).warning;
+        for notice in next {
+            let purpose = i18n.purpose_name(notice.role);
+            let line = match notice.next_label() {
+                Some(name) => i18n
+                    .remove_switches()
+                    .replace("{purpose}", purpose)
+                    .replace("{next}", &name),
+                None if matches!(notice.role, Role::Classify | Role::Extract) => {
+                    i18n.remove_rules_only().replace("{purpose}", purpose)
+                }
+                None => i18n.remove_no_model().replace("{purpose}", purpose),
+            };
+            ui.colored_label(warn, line);
+        }
         // Close comes first (also the first Tab stop) and holds the focus when the
         // dialog opens, so Enter or Space right away closes it; the other two answer a
         // click, Enter or Space once Tab reaches them, and a screen reader's press.
@@ -1894,12 +1962,337 @@ impl ModelInstallerHub {
             }
         });
         if let Some(delete) = choice {
+            let roles: Vec<Role> = next.iter().map(|n| n.role).collect();
+            let busy = self.busy();
             self.dialog = None;
             self.begin_change(layout, FileChange::Remove { feature, delete }, ui.ctx());
+            if !busy && self.change.is_some() {
+                self.armed_clears = roles;
+            }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn render_group(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        layout: &Layout,
+        state: &Result<InstalledState, String>,
+        role: Role,
+        i18n: &I18n,
+        ai: &mut crate::config::AiConfig,
+        search: &mut crate::search::models::SearchConfig,
+        entries: &[launch::EmbedEntry],
+    ) {
+        let installed = state
+            .as_ref()
+            .ok()
+            .map(launch::recorded_features)
+            .unwrap_or_default();
+        let own: Vec<launch::EmbedEntry> = entries.iter().filter(|e| e.own).cloned().collect();
+        let count = launch::group_installed_count(role, &installed, own.len());
+        let active = {
+            let view = launch::SelectionView {
+                active_models: &ai.active_models,
+                embed_model: &search.embed_model,
+                question_reader: &search.question_reader,
+                embed_entries: entries,
+            };
+            launch::resolve(role, &installed, &view)
+        };
+        let active_name = active_label(active.as_ref(), entries);
+        let summary = if count == 0 {
+            if matches!(role, Role::Classify | Role::Extract) {
+                i18n.rules_only_short().to_string()
+            } else {
+                i18n.nothing_installed().to_string()
+            }
+        } else if let Some(name) = &active_name {
+            i18n.installed_using()
+                .replace("{n}", &count.to_string())
+                .replace("{name}", name)
+        } else {
+            i18n.installed_count().replace("{n}", &count.to_string())
+        };
+        let picks = launch::picker_entries(
+            role,
+            &installed,
+            &own.iter().map(|e| e.id.clone()).collect::<Vec<_>>(),
+        );
+        let id = ui.make_persistent_id(("aifm-install-purpose", role.alias()));
+        let open = launch::group_starts_open(count);
+        let p = crate::ui_kit::Palette::of(ui);
+        let header_tone = if count == 0 {
+            ui_kit::Tone::Neutral
+        } else {
+            ui_kit::Tone::Success
+        };
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, open)
+            .show_header(ui, |ui| {
+                ui.strong(i18n.purpose_name(role));
+                ui.label(
+                    egui::RichText::new(i18n.purpose_blurb(role))
+                        .small()
+                        .color(p.text_2),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui_kit::chip(ui, summary, header_tone);
+                });
+            })
+            .body(|ui| {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    self.render_picker(
+                        ui,
+                        role,
+                        &picks,
+                        active.as_ref(),
+                        entries,
+                        i18n,
+                        ai,
+                        search,
+                    );
+                    if role == Role::Classify {
+                        self.render_image_toggle(ui, ctx, layout, state, i18n, ai, search);
+                    }
+                    let rows = if role == Role::Classify {
+                        vec![Feature::Classify]
+                    } else {
+                        role.features().to_vec()
+                    };
+                    for feature in rows {
+                        self.render_card(
+                            ui,
+                            ctx,
+                            layout,
+                            state,
+                            role,
+                            feature,
+                            active.as_ref(),
+                            entries,
+                            i18n,
+                            ai,
+                            search,
+                        );
+                    }
+                    if role == Role::Embed {
+                        self.render_own_row(ui, &own, active.as_ref(), i18n, search);
+                    }
+                });
+            });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_picker(
+        &mut self,
+        ui: &mut egui::Ui,
+        role: Role,
+        picks: &[launch::PickerEntry],
+        active: Option<&launch::ActiveModel>,
+        entries: &[launch::EmbedEntry],
+        i18n: &I18n,
+        ai: &mut crate::config::AiConfig,
+        search: &mut crate::search::models::SearchConfig,
+    ) {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(i18n.use_model_label())
+                    .small()
+                    .color(crate::ui_kit::Palette::of(ui).text_2),
+            );
+            if picks.is_empty() {
+                ui.add_enabled(false, egui::Button::new(i18n.install_needed()).small());
+                return;
+            }
+            if picks.len() == 1 {
+                ui.label(picker_label(&picks[0], entries));
+                return;
+            }
+            let selected = active
+                .map(|m| active_label(Some(m), entries).unwrap_or_default())
+                .unwrap_or_else(|| i18n.install_needed().to_string());
+            egui::ComboBox::from_id_salt(("aifm-active-model", role.alias()))
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    for pick in picks {
+                        let label = picker_label(pick, entries);
+                        let on = active.is_some_and(|m| pick_is(pick, m));
+                        if ui.selectable_label(on, label).clicked() && !on {
+                            self.choose_model(role, pick, entries, ai, search);
+                        }
+                    }
+                });
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_image_toggle(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        layout: &Layout,
+        state: &Result<InstalledState, String>,
+        i18n: &I18n,
+        ai: &mut crate::config::AiConfig,
+        search: &mut crate::search::models::SearchConfig,
+    ) {
+        let bundle = self.feature_status(layout, state, Feature::ClassifyImages);
+        let installed = bundle != FeatureStatus::NotInstalled;
+        let mut on = launch::see_images(ai.classify_see_images, installed);
+        if ui.checkbox(&mut on, i18n.see_images_toggle()).changed() {
+            ai.classify_see_images = Some(on);
+        }
+        ui.small(
+            egui::RichText::new(i18n.shared_model_file())
+                .small()
+                .color(crate::ui_kit::Palette::of(ui).text_3),
+        );
+        if installed {
+            if on {
+                ui.small(i18n.see_images_ready());
+            }
+            self.render_feature_actions(
+                ui,
+                ctx,
+                layout,
+                state,
+                Feature::ClassifyImages,
+                i18n,
+                ai,
+                search,
+            );
+        } else if on {
+            let p = crate::ui_kit::Palette::of(ui);
+            ui.colored_label(p.warning, i18n.see_images_missing());
+            let idle = !self.busy() && state.is_ok();
+            if ui
+                .add_enabled(
+                    idle,
+                    egui::Button::new(i18n.pick([
+                        "설치…",
+                        "Install…",
+                        "インストール…",
+                        "安装…",
+                        "Instalar…",
+                        "Installieren…",
+                    ]))
+                    .small(),
+                )
+                .clicked()
+            {
+                self.ask_install(Feature::ClassifyImages);
+            }
+        }
+    }
+
+    fn render_own_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        own: &[launch::EmbedEntry],
+        active: Option<&launch::ActiveModel>,
+        i18n: &I18n,
+        search: &mut crate::search::models::SearchConfig,
+    ) {
+        let Some(first) = own.first() else {
+            return;
+        };
+        let selected_own = active.and_then(|m| match m {
+            launch::ActiveModel::Own(id) => own.iter().find(|e| &e.id == id),
+            _ => None,
+        });
+        let shown = selected_own.unwrap_or(first);
+        let on = selected_own.is_some();
+        ui.horizontal(|ui| {
+            ui.set_min_height(28.0);
+            if ui.radio(on, shown_label(shown, i18n)).clicked() && !on {
+                search.embed_model = shown.id.clone();
+            }
+            ui_kit::chip(
+                ui,
+                i18n.kind_badge(crate::llm::manifest::ModelKind::Embedding),
+                ui_kit::Tone::Neutral,
+            );
+            ui.small(
+                egui::RichText::new(i18n.edit_own_model())
+                    .small()
+                    .color(crate::ui_kit::Palette::of(ui).text_3),
+            );
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        layout: &Layout,
+        state: &Result<InstalledState, String>,
+        role: Role,
+        feature: Feature,
+        active: Option<&launch::ActiveModel>,
+        entries: &[launch::EmbedEntry],
+        i18n: &I18n,
+        ai: &mut crate::config::AiConfig,
+        search: &mut crate::search::models::SearchConfig,
+    ) {
+        let status = self.feature_status(layout, state, feature);
+        let on = active.is_some_and(|m| m == &launch::ActiveModel::Feature(feature));
+        // The image bundle is d1's only copy: the row is that model, already installed.
+        let weights_via_bundle = feature == Feature::Classify
+            && status == FeatureStatus::NotInstalled
+            && self.feature_status(layout, state, Feature::ClassifyImages)
+                != FeatureStatus::NotInstalled;
+        let shown = if weights_via_bundle {
+            FeatureStatus::Installed
+        } else {
+            status.clone()
+        };
+        let p = crate::ui_kit::Palette::of(ui);
+        ui.horizontal(|ui| {
+            ui.set_min_height(28.0);
+            if ui.radio(on, feature.short_name()).clicked()
+                && !on
+                && shown != FeatureStatus::NotInstalled
+            {
+                self.choose_model(
+                    role,
+                    &launch::PickerEntry::Feature(feature),
+                    entries,
+                    ai,
+                    search,
+                );
+            }
+            ui_kit::chip(ui, i18n.kind_badge(feature.kind()), ui_kit::Tone::Neutral);
+            ui.small(installer::gb(feature.size(&self.manifest)));
+            let (lic_name, summary) = manifest::license_of(feature, i18n.is_ko());
+            let lfm = feature.is_lfm_licensed();
+            ui.colored_label(
+                if lfm { p.warning } else { p.text_3 },
+                if lfm { "LFM" } else { "Apache-2.0" },
+            )
+            .on_hover_text(format!("{lic_name}\n{summary}"));
+            let (color, text) = status_colors(&shown, &p, i18n);
+            ui.colored_label(color, text);
+            if !weights_via_bundle {
+                self.render_feature_actions(ui, ctx, layout, state, feature, i18n, ai, search);
+            }
+        });
+    }
+
+    fn feature_status(
+        &self,
+        layout: &Layout,
+        state: &Result<InstalledState, String>,
+        feature: Feature,
+    ) -> FeatureStatus {
+        match state {
+            Ok(st) => installer::feature_status(layout, &self.manifest, st, feature),
+            Err(_) => FeatureStatus::NotInstalled,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_feature_actions(
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
@@ -1907,74 +2300,282 @@ impl ModelInstallerHub {
         state: &Result<InstalledState, String>,
         feature: Feature,
         i18n: &I18n,
+        ai: &mut crate::config::AiConfig,
+        search: &mut crate::search::models::SearchConfig,
     ) {
-        let is_ko = i18n.is_ko();
-        let status = match state {
-            Ok(st) => installer::feature_status(layout, &self.manifest, st, feature),
-            Err(_) => FeatureStatus::NotInstalled,
-        };
+        let status = self.feature_status(layout, state, feature);
         let has_previous = state
             .as_ref()
             .ok()
             .and_then(|s| s.record(feature))
             .is_some_and(|r| r.previous.is_some());
         let idle = !self.busy() && state.is_ok();
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(feature.label(is_ko));
-                let p = crate::ui_kit::Palette::of(ui);
-                let (color, text) = match &status {
-                    FeatureStatus::NotInstalled => (p.text_3, i18n.pick(["설치 안 됨", "Not installed", "未インストール", "未安装", "No instalado", "Nicht installiert"]).to_string()),
-                    FeatureStatus::Installed => (p.success, i18n.pick(["설치됨", "Installed", "インストール済み", "已安装", "Instalado", "Installiert"]).to_string()),
-                    FeatureStatus::UpdateAvailable => (p.warning, i18n.pick(["업데이트 있음", "Update available", "アップデートあり", "有可用更新", "Actualización disponible", "Update verfügbar"]).to_string()),
-                    FeatureStatus::Damaged(f) => (p.danger, format!("{}: {}", i18n.pick(["손상됨", "Damaged", "破損", "已损坏", "Dañado", "Beschädigt"]), f)),
-                };
-                ui.colored_label(color, text);
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.add_enabled_ui(idle, |ui| {
-                    if self.paused == Some(feature)
-                        && ui.button(i18n.pick(["이어 받기", "Resume", "再開", "继续下载", "Reanudar", "Fortsetzen"])).clicked()
-                    {
-                        self.start_install(feature, ctx);
+        ui.add_enabled_ui(idle, |ui| {
+            if self.paused == Some(feature)
+                && ui
+                    .button(i18n.pick([
+                        "이어 받기",
+                        "Resume",
+                        "再開",
+                        "继续下载",
+                        "Reanudar",
+                        "Fortsetzen",
+                    ]))
+                    .clicked()
+            {
+                self.start_install(feature, ctx);
+            }
+            let install_label = match &status {
+                FeatureStatus::NotInstalled => Some(i18n.pick([
+                    "설치…",
+                    "Install…",
+                    "インストール…",
+                    "安装…",
+                    "Instalar…",
+                    "Installieren…",
+                ])),
+                FeatureStatus::UpdateAvailable => Some(i18n.pick([
+                    "⬆ 업데이트…",
+                    "⬆ Update…",
+                    "⬆ アップデート…",
+                    "⬆ 更新…",
+                    "⬆ Actualizar…",
+                    "⬆ Aktualisieren…",
+                ])),
+                FeatureStatus::Damaged(_) => Some(i18n.pick([
+                    "다시 설치…",
+                    "Reinstall…",
+                    "再インストール…",
+                    "重新安装…",
+                    "Reinstalar…",
+                    "Neu installieren…",
+                ])),
+                FeatureStatus::Installed => None,
+            };
+            if let Some(l) = install_label {
+                if ui.button(l).clicked() {
+                    self.ask_install(feature);
+                }
+            }
+            if status != FeatureStatus::NotInstalled {
+                if ui
+                    .button(i18n.pick([
+                        "제거…",
+                        "Remove…",
+                        "削除…",
+                        "移除…",
+                        "Quitar…",
+                        "Entfernen…",
+                    ]))
+                    .clicked()
+                {
+                    if let Ok(st) = state {
+                        let freed =
+                            installer::bytes_freed_by_removing(layout, &self.manifest, st, feature);
+                        let present = launch::recorded_features(st);
+                        let entries = embed_entries(search);
+                        let view = launch::SelectionView {
+                            active_models: &ai.active_models,
+                            embed_model: &search.embed_model,
+                            question_reader: &search.question_reader,
+                            embed_entries: &entries,
+                        };
+                        let next = launch::removal_notices(feature, &present, &view);
+                        self.dialog = Some(HubDialog::Remove { feature, freed, next });
                     }
-                    let install_label = match &status {
-                        FeatureStatus::NotInstalled => Some(i18n.pick(["설치…", "Install…", "インストール…", "安装…", "Instalar…", "Installieren…"])),
-                        FeatureStatus::UpdateAvailable => Some(i18n.pick(["⬆ 업데이트…", "⬆ Update…", "⬆ アップデート…", "⬆ 更新…", "⬆ Actualizar…", "⬆ Aktualisieren…"])),
-                        FeatureStatus::Damaged(_) => Some(i18n.pick(["다시 설치…", "Reinstall…", "再インストール…", "重新安装…", "Reinstalar…", "Neu installieren…"])),
-                        FeatureStatus::Installed => None,
-                    };
-                    if let Some(l) = install_label {
-                        if ui.button(l).clicked() {
-                            self.ask_install(feature);
-                        }
+                }
+                if ui
+                    .button(i18n.pick([
+                        "다시 검증",
+                        "Verify again",
+                        "再検証",
+                        "重新验证",
+                        "Verificar de nuevo",
+                        "Erneut prüfen",
+                    ]))
+                    .on_hover_text(i18n.pick([
+                        "모든 파일의 SHA-256을 다시 계산합니다. 큰 파일은 시간이 걸립니다. 맞지 않는 파일은 지웁니다.",
+                        "Recomputes the SHA-256 of every file. Large files take a while. Files that do not match are deleted.",
+                        "すべてのファイルの SHA-256 を再計算します。大きなファイルは時間がかかります。一致しないファイルは削除します。",
+                        "重新计算所有文件的 SHA-256。大文件需要一些时间。不匹配的文件会被删除。",
+                        "Vuelve a calcular el SHA-256 de cada archivo. Los grandes tardan un poco. Los que no coinciden se borran.",
+                        "Berechnet die SHA-256 aller Dateien neu. Große Dateien dauern etwas. Nicht passende Dateien werden gelöscht.",
+                    ]))
+                    .clicked()
+                {
+                    if let Ok(st) = state {
+                        let state = Box::new(st.clone());
+                        self.begin_change(layout, FileChange::Reverify { feature, state }, ctx);
                     }
-                    if status != FeatureStatus::NotInstalled {
-                        if ui.button(i18n.pick(["제거…", "Remove…", "削除…", "移除…", "Quitar…", "Entfernen…"])).clicked() {
-                            if let Ok(st) = state {
-                                let freed = installer::bytes_freed_by_removing(layout, &self.manifest, st, feature);
-                                self.dialog = Some(HubDialog::Remove { feature, freed });
-                            }
-                        }
-                        if ui
-                            .button(i18n.pick(["다시 검증", "Verify again", "再検証", "重新验证", "Verificar de nuevo", "Erneut prüfen"]))
-                            .on_hover_text(i18n.pick(["모든 파일의 SHA-256을 다시 계산합니다. 큰 파일은 시간이 걸립니다. 맞지 않는 파일은 지웁니다.", "Recomputes the SHA-256 of every file. Large files take a while. Files that do not match are deleted.", "すべてのファイルの SHA-256 を再計算します。大きなファイルは時間がかかります。一致しないファイルは削除します。", "重新计算所有文件的 SHA-256。大文件需要一些时间。不匹配的文件会被删除。", "Vuelve a calcular el SHA-256 de cada archivo. Los grandes tardan un poco. Los que no coinciden se borran.", "Berechnet die SHA-256 aller Dateien neu. Große Dateien dauern etwas. Nicht passende Dateien werden gelöscht."]))
-                            .clicked()
-                        {
-                            if let Ok(st) = state {
-                                let state = Box::new(st.clone());
-                                self.begin_change(layout, FileChange::Reverify { feature, state }, ctx);
-                            }
-                        }
-                    }
-                    if has_previous
-                        && ui.button(i18n.pick(["이전 버전으로", "Roll back", "前のバージョンへ", "回退到上一版本", "Volver a la versión anterior", "Zur vorigen Version"])).clicked()
-                    {
-                        self.begin_change(layout, FileChange::RollBack(feature), ctx);
-                    }
-                });
-            });
+                }
+            }
+            if has_previous
+                && ui
+                    .button(i18n.pick([
+                        "이전 버전으로",
+                        "Roll back",
+                        "前のバージョンへ",
+                        "回退到上一版本",
+                        "Volver a la versión anterior",
+                        "Zur vorigen Version",
+                    ]))
+                    .clicked()
+            {
+                self.begin_change(layout, FileChange::RollBack(feature), ctx);
+            }
         });
+    }
+
+    fn choose_model(
+        &mut self,
+        role: Role,
+        pick: &launch::PickerEntry,
+        entries: &[launch::EmbedEntry],
+        ai: &mut crate::config::AiConfig,
+        search: &mut crate::search::models::SearchConfig,
+    ) {
+        match pick {
+            launch::PickerEntry::Own(id) => {
+                if role == Role::Embed {
+                    search.embed_model = id.clone();
+                }
+            }
+            launch::PickerEntry::Feature(feature) => match role {
+                Role::Embed => {
+                    if let Some(id) = entries
+                        .iter()
+                        .find(|e| e.feature == Some(*feature))
+                        .map(|e| e.id.clone())
+                    {
+                        search.embed_model = id;
+                    }
+                }
+                Role::Extract => search.question_reader = feature.id().into(),
+                Role::Classify | Role::Vision | Role::Script => {
+                    ai.active_models
+                        .insert(role.alias().to_string(), feature.id().to_string());
+                }
+            },
+        }
+    }
+}
+
+fn embed_entries(search: &crate::search::models::SearchConfig) -> Vec<launch::EmbedEntry> {
+    search
+        .embed_models
+        .iter()
+        .filter(|m| m.problem().is_none())
+        .map(|m| launch::EmbedEntry {
+            id: m.id.clone(),
+            label: m.label.clone(),
+            feature: m.pinned_feature(),
+            own: m.file.is_some() && m.feature.is_none(),
+        })
+        .collect()
+}
+
+fn picker_label(pick: &launch::PickerEntry, entries: &[launch::EmbedEntry]) -> String {
+    match pick {
+        launch::PickerEntry::Feature(f) => f.short_name().to_string(),
+        launch::PickerEntry::Own(id) => entries
+            .iter()
+            .find(|e| &e.id == id)
+            .map(|e| {
+                if e.label.is_empty() {
+                    e.id.clone()
+                } else {
+                    e.label.clone()
+                }
+            })
+            .unwrap_or_else(|| id.clone()),
+    }
+}
+
+fn active_label(
+    active: Option<&launch::ActiveModel>,
+    entries: &[launch::EmbedEntry],
+) -> Option<String> {
+    active.map(|m| match m {
+        launch::ActiveModel::Feature(f) => f.short_name().to_string(),
+        launch::ActiveModel::Own(id) => {
+            picker_label(&launch::PickerEntry::Own(id.clone()), entries)
+        }
+    })
+}
+
+fn pick_is(pick: &launch::PickerEntry, active: &launch::ActiveModel) -> bool {
+    match (pick, active) {
+        (launch::PickerEntry::Feature(f), launch::ActiveModel::Feature(g)) => f == g,
+        (launch::PickerEntry::Own(id), launch::ActiveModel::Own(other)) => id == other,
+        _ => false,
+    }
+}
+
+fn shown_label(entry: &launch::EmbedEntry, i18n: &I18n) -> String {
+    if entry.label.is_empty() {
+        i18n.own_model_row().to_string()
+    } else {
+        entry.label.clone()
+    }
+}
+
+fn status_colors(
+    status: &FeatureStatus,
+    p: &crate::ui_kit::Palette,
+    i18n: &I18n,
+) -> (egui::Color32, String) {
+    match status {
+        FeatureStatus::NotInstalled => (
+            p.text_3,
+            i18n.pick([
+                "설치 안 됨",
+                "Not installed",
+                "未インストール",
+                "未安装",
+                "No instalado",
+                "Nicht installiert",
+            ])
+            .to_string(),
+        ),
+        FeatureStatus::Installed => (
+            p.success,
+            i18n.pick([
+                "설치됨",
+                "Installed",
+                "インストール済み",
+                "已安装",
+                "Instalado",
+                "Installiert",
+            ])
+            .to_string(),
+        ),
+        FeatureStatus::UpdateAvailable => (
+            p.warning,
+            i18n.pick([
+                "업데이트 있음",
+                "Update available",
+                "アップデートあり",
+                "有可用更新",
+                "Actualización disponible",
+                "Update verfügbar",
+            ])
+            .to_string(),
+        ),
+        FeatureStatus::Damaged(f) => (
+            p.danger,
+            format!(
+                "{}: {}",
+                i18n.pick([
+                    "손상됨",
+                    "Damaged",
+                    "破損",
+                    "已损坏",
+                    "Dañado",
+                    "Beschädigt",
+                ]),
+                f
+            ),
+        ),
     }
 }
 
@@ -2217,7 +2818,14 @@ mod tests {
             ..Default::default()
         };
         ctx.run(input, |ctx| {
-            hub.render_dialogs(ctx, &I18n::new(crate::config::Language::Korean))
+            let mut ai = crate::config::AiConfig::default();
+            let mut search = crate::search::models::SearchConfig::default();
+            hub.render_dialogs(
+                ctx,
+                &I18n::new(crate::config::Language::Korean),
+                &mut ai,
+                &mut search,
+            )
         })
     }
 
@@ -2230,11 +2838,19 @@ mod tests {
         hub.dialog = Some(HubDialog::Remove {
             feature: Feature::Classify,
             freed: 1,
+            next: Vec::new(),
         });
         let ctx = egui::Context::default();
         keys_frame(&mut hub, &ctx, &[]);
         let heard = crate::ui_kit::heard(&ctx, |ctx| {
-            hub.render_dialogs(ctx, &I18n::new(crate::config::Language::Korean))
+            let mut ai = crate::config::AiConfig::default();
+            let mut search = crate::search::models::SearchConfig::default();
+            hub.render_dialogs(
+                ctx,
+                &I18n::new(crate::config::Language::Korean),
+                &mut ai,
+                &mut search,
+            )
         });
         for name in ["끄기만 하기", "끄고 파일도 지우기"] {
             assert!(
@@ -2259,6 +2875,7 @@ mod tests {
                 hub.dialog = Some(HubDialog::Remove {
                     feature: Feature::Classify,
                     freed: 1,
+                    next: Vec::new(),
                 });
                 let ctx = egui::Context::default();
                 keys_frame(&mut hub, &ctx, &[]);
@@ -2290,6 +2907,7 @@ mod tests {
             hub.dialog = Some(HubDialog::Remove {
                 feature: Feature::Classify,
                 freed: 1,
+                next: Vec::new(),
             });
             (tmp, hub, egui::Context::default())
         };
@@ -2344,7 +2962,14 @@ mod tests {
                 ..Default::default()
             };
             let _ = ctx.run(input, |ctx| {
-                hub.render_dialogs(ctx, &I18n::new(crate::config::Language::Korean))
+                let mut ai = crate::config::AiConfig::default();
+                let mut search = crate::search::models::SearchConfig::default();
+                hub.render_dialogs(
+                    ctx,
+                    &I18n::new(crate::config::Language::Korean),
+                    &mut ai,
+                    &mut search,
+                )
             });
         }
     }
@@ -2359,6 +2984,7 @@ mod tests {
             hub.dialog = Some(HubDialog::Remove {
                 feature: Feature::Classify,
                 freed: 1,
+                next: Vec::new(),
             });
             let ctx = egui::Context::default();
             keys_frame(&mut hub, &ctx, &[]);

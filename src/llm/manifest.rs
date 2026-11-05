@@ -7,6 +7,47 @@
 //!
 //! This module only describes files; it downloads and runs nothing.
 
+/// What a model is for. This is the catalog's single source for which HTTP path a
+/// model answers on: a decision model has no text generation (`/v1/systemone`), an
+/// embedding model answers `/v1/embeddings`, and the others answer chat.
+///
+/// The post-update probe stays the role check added for decision models (classify
+/// on `/v1/systemone`, every other role on chat). That probe is not a second copy
+/// of this table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModelKind {
+    /// lfm3-d1: a choice, not generated text.
+    Decision,
+    /// Chat, including script generation and reading a search question.
+    Generation,
+    /// A chat model that also reads images (LFM3-VL).
+    VisionGeneration,
+    /// Vectors for meaning search.
+    Embedding,
+}
+
+/// The HTTP path a [`ModelKind`] is asked on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Endpoint {
+    /// `POST /v1/systemone`.
+    SystemOne,
+    /// `POST /v1/chat/completions`.
+    ChatCompletions,
+    /// `POST /v1/embeddings`.
+    Embeddings,
+}
+
+impl ModelKind {
+    /// Where a request for this kind goes.
+    pub fn endpoint(self) -> Endpoint {
+        match self {
+            ModelKind::Decision => Endpoint::SystemOne,
+            ModelKind::Embedding => Endpoint::Embeddings,
+            ModelKind::Generation | ModelKind::VisionGeneration => Endpoint::ChatCompletions,
+        }
+    }
+}
+
 /// A feature that needs local files. Each one is installed and removed on its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Feature {
@@ -92,6 +133,40 @@ impl Feature {
             self,
             Feature::EmbedGemma2 | Feature::EmbedQwen3 | Feature::QueryQwen3 | Feature::QueryGemma4
         )
+    }
+
+    /// The kind of model this feature installs. Classification with images is the
+    /// same decision model plus its vision projector, not a second kind.
+    pub fn kind(self) -> ModelKind {
+        match self {
+            Feature::Classify | Feature::ClassifyImages => ModelKind::Decision,
+            Feature::Vision => ModelKind::VisionGeneration,
+            Feature::Script | Feature::QueryQwen3 | Feature::QueryGemma4 => ModelKind::Generation,
+            Feature::EmbedGemma2 | Feature::EmbedQwen3 | Feature::EmbedLfm => ModelKind::Embedding,
+        }
+    }
+
+    /// A short name for the install list. The long [`label`](Self::label) stays on
+    /// the consent screen.
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Feature::Classify | Feature::ClassifyImages => "d1",
+            Feature::Vision => "LFM3-VL",
+            Feature::Script => "LFM3",
+            Feature::EmbedGemma2 => "EmbeddingGemma 2",
+            Feature::EmbedQwen3 => "Qwen3-Embedding",
+            Feature::EmbedLfm => "LFM2.5-Embedding",
+            Feature::QueryQwen3 => "Qwen3-4B",
+            Feature::QueryGemma4 => "Gemma 4 E4B",
+        }
+    }
+
+    /// Sum of the pinned file sizes (model, projector, license).
+    pub fn size(self, manifest: &Manifest) -> u64 {
+        manifest
+            .feature(self)
+            .map(|spec| spec.files.iter().map(|a| a.size).sum())
+            .unwrap_or(0)
     }
 }
 

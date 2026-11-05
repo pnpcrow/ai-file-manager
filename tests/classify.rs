@@ -874,7 +874,8 @@ impl Window {
             files,
         } = self;
         let _ = ctx.run(Default::default(), |ctx| {
-            engine.render_window(ctx, dir, files, cfg, i18n, false);
+            let mut search = ai_file_manager::search::models::SearchConfig::default();
+            engine.render_window(ctx, dir, files, cfg, &mut search, i18n, false);
         });
         start.elapsed()
     }
