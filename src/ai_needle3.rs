@@ -221,10 +221,26 @@ impl SmartRenameMode {
     }
 }
 
+/// One rename condition folded onto a file name.
+///
+/// PR-4 previews zero or one of these (the rename bar is that one step).
+/// PR-4b stacks them, at most ten in total (Elektro, 2026-11-05), and folds the
+/// list with [`fold_rename_steps`]. Collision suffixes stay outside the fold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RenameStep {
+    mode: SmartRenameMode,
+    prefix: String,
+    find: String,
+    replace: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct RenameProposal {
+    /// Path on disk. Unchanged until Apply.
     pub original_path: PathBuf,
+    /// Name on disk. Unchanged until Apply.
     pub original_name: String,
+    /// Final suggestion after folding the steps onto [`Self::original_name`].
     pub proposed_name: String,
     pub proposed_path: PathBuf,
     pub confidence: f32,
@@ -232,6 +248,13 @@ pub struct RenameProposal {
     pub selected: bool,
     /// Skipped at apply time when the target exists then (names from an AI).
     pub never_overwrite: bool,
+    /// This row's name was already changed before the suggestion shown here.
+    ///
+    /// PR-4 sets this when the file was Applied earlier in this session (memory
+    /// only, while the app is up). PR-4b also sets it when an earlier stacked
+    /// step already changed the disk name. The preview grid is the only place
+    /// it is shown.
+    pub prior_step_changed: bool,
 }
 
 // ============================================================================
@@ -325,6 +348,15 @@ pub struct Needle3Engine {
     pub rename_custom_replace: String,
     pub rename_proposals: Vec<RenameProposal>,
     pub rename_undo_stack: Vec<Vec<(PathBuf, PathBuf)>>,
+    /// Stacked steps for the preview. Empty means the bar (mode, prefix, find,
+    /// replace) is the single step. PR-4 never stores more than one; PR-4b appends.
+    rename_steps: Vec<RenameStep>,
+    /// Apply was clicked and is waiting for confirm. Disk and proposals stay.
+    rename_apply_armed: bool,
+    /// Files this process has already renamed with Apply, at their current path.
+    /// Memory only: nothing is written to disk for the mark. Undo moves the path
+    /// but does not forget that the session applied a rename (Elektro #4).
+    rename_session_paths: HashSet<PathBuf>,
     /// Names the image model suggested, per image (or why it gave none).
     image_names: HashMap<PathBuf, Result<String, String>>,
     image_names_job: Option<vision::Running>,
@@ -363,6 +395,9 @@ impl Default for Needle3Engine {
             rename_custom_replace: String::new(),
             rename_proposals: Vec::new(),
             rename_undo_stack: Vec::new(),
+            rename_steps: Vec::new(),
+            rename_apply_armed: false,
+            rename_session_paths: HashSet::new(),
             image_names: HashMap::new(),
             image_names_job: None,
             image_names_note: None,
@@ -682,12 +717,16 @@ impl Needle3Engine {
     // Feature 2: Smart Batch Rename
     // ------------------------------------------------------------------------
     pub fn generate_rename_plan(&mut self, entries: &[FileEntry], is_ko: bool) {
+        // Editing the preview drops a confirmation that was about the old rows.
+        self.rename_apply_armed = false;
         if self.rename_mode == SmartRenameMode::ImageContent {
             self.rename_proposals =
                 image_name_plan(entries, &self.image_names, &self.rename_proposals, is_ko);
+            self.stamp_session_priors();
             return;
         }
         self.rename_proposals.clear();
+        let steps = self.steps_to_fold();
         let mut used_names = HashSet::new();
 
         let actionable: Vec<&FileEntry> = entries
@@ -696,15 +735,12 @@ impl Needle3Engine {
             .collect();
 
         for (idx, entry) in actionable.iter().enumerate() {
-            let (mut new_name, conf, reason) = compute_needle3_smart_name(
-                entry,
-                idx + 1,
-                self.rename_mode,
-                &self.rename_custom_prefix,
-                &self.rename_custom_find,
-                &self.rename_custom_replace,
-                is_ko,
-            );
+            // Steps fold onto the disk name. A collision suffix is decided once,
+            // after that fold (Elektro: used_names at the end, not per step).
+            let folded = fold_rename_steps(entry, idx + 1, &steps, is_ko);
+            let mut new_name = folded.name;
+            let conf = folded.confidence;
+            let reason = folded.reason;
 
             // Prevent name collisions within batch
             if used_names.contains(&new_name.to_lowercase()) {
@@ -727,6 +763,8 @@ impl Needle3Engine {
             let parent = entry.path.parent().unwrap_or_else(|| Path::new("."));
             let proposed_path = parent.join(&new_name);
             let changed = new_name != entry.name;
+            let prior_step_changed =
+                folded.prior_step_changed || self.rename_session_paths.contains(&entry.path);
 
             self.rename_proposals.push(RenameProposal {
                 original_path: entry.path.clone(),
@@ -737,8 +775,45 @@ impl Needle3Engine {
                 reason,
                 selected: changed,
                 never_overwrite: false,
+                prior_step_changed,
             });
         }
+    }
+
+    /// The steps a preview folds. PR-4 passes zero or one: none stored means the
+    /// bar is the single step, and a stored step (the seam PR-4b will grow) is
+    /// folded on its own. Only the first stored step is used until the stack UI exists.
+    fn steps_to_fold(&self) -> Vec<RenameStep> {
+        match self.rename_steps.first() {
+            Some(step) => vec![step.clone()],
+            None => vec![self.bar_step()],
+        }
+    }
+
+    fn bar_step(&self) -> RenameStep {
+        RenameStep {
+            mode: self.rename_mode,
+            prefix: self.rename_custom_prefix.clone(),
+            find: self.rename_custom_find.clone(),
+            replace: self.rename_custom_replace.clone(),
+        }
+    }
+
+    /// Session Applies mark the row. Stacked steps set the flag themselves.
+    fn stamp_session_priors(&mut self) {
+        for i in 0..self.rename_proposals.len() {
+            let path = self.rename_proposals[i].original_path.clone();
+            if self.rename_session_paths.contains(&path) {
+                self.rename_proposals[i].prior_step_changed = true;
+            }
+        }
+    }
+
+    /// Remember that Apply moved `from` to `to`. The set holds the file's current
+    /// path, so a later preview of the renamed file still matches.
+    fn note_session_rename(&mut self, from: &Path, to: &Path) {
+        self.rename_session_paths.remove(from);
+        self.rename_session_paths.insert(to.to_path_buf());
     }
 
     /// Keeps the image model's names (or why it gave none) for the next plans.
@@ -958,7 +1033,9 @@ impl Needle3Engine {
     /// On Unix the system sets the change time (ctime) on every rename, and no
     /// program can set it back, so ctime is not kept.
     pub fn execute_rename_plan(&mut self, is_ko: bool) -> usize {
+        self.rename_apply_armed = false;
         let mut undo_pairs = Vec::new();
+        let mut moved = Vec::new();
         let mut count = 0usize;
 
         for prop in &self.rename_proposals {
@@ -970,8 +1047,13 @@ impl Needle3Engine {
             }
             if move_path(&prop.original_path, &prop.proposed_path).is_ok() {
                 undo_pairs.push((prop.proposed_path.clone(), prop.original_path.clone()));
+                moved.push((prop.original_path.clone(), prop.proposed_path.clone()));
                 count += 1;
             }
+        }
+
+        for (from, to) in moved {
+            self.note_session_rename(&from, &to);
         }
 
         if !undo_pairs.is_empty() {
@@ -987,14 +1069,22 @@ impl Needle3Engine {
     }
 
     pub fn undo_last_rename(&mut self, is_ko: bool) -> usize {
+        // The names on disk are about to move; a pending confirm would write the old plan.
+        self.rename_apply_armed = false;
         let Some(pairs) = self.rename_undo_stack.pop() else {
             return 0;
         };
         let mut restored = 0;
+        let mut moved = Vec::new();
         for (cur, orig) in pairs {
             if move_path(&cur, &orig).is_ok() {
                 restored += 1;
+                moved.push((cur, orig));
             }
+        }
+        // The file is back at its earlier path and still counts as applied this session.
+        for (cur, orig) in moved {
+            self.note_session_rename(&cur, &orig);
         }
         self.status_message = Some(if is_ko {
             format!("↩ {}개 파일 이름을 원래대로 복원했습니다.", restored)
@@ -1002,6 +1092,26 @@ impl Needle3Engine {
             format!("↩ Reverted {} filenames.", restored)
         });
         restored
+    }
+
+    /// The Apply button. Arms confirmation and does not rename.
+    /// Disk and proposals stay until [`Self::confirm_rename_apply`].
+    pub fn arm_rename_apply(&mut self) {
+        self.rename_apply_armed = !self.rename_proposals.is_empty();
+    }
+
+    /// Writes the armed preview to disk. A call without a preceding
+    /// [`Self::arm_rename_apply`] (cancel, or Apply never clicked) changes nothing.
+    pub fn confirm_rename_apply(&mut self, is_ko: bool) -> usize {
+        if !self.rename_apply_armed {
+            return 0;
+        }
+        self.execute_rename_plan(is_ko)
+    }
+
+    /// Drops the confirmation. Disk and proposals stay as they are.
+    pub fn cancel_rename_apply(&mut self) {
+        self.rename_apply_armed = false;
     }
 
     // ------------------------------------------------------------------------
@@ -1904,7 +2014,37 @@ impl Needle3Engine {
                 self.generate_rename_plan(entries, is_ko);
             }
 
-            if !self.rename_proposals.is_empty()
+            if self.rename_apply_armed {
+                let confirm_clicked = crate::ui_kit::primary_button(
+                    ui,
+                    true,
+                    i18n.pick([
+                        "확인 후 적용",
+                        "Confirm and apply",
+                        "確認して適用",
+                        "确认并应用",
+                        "Confirmar y aplicar",
+                        "Bestätigen und anwenden",
+                    ]),
+                )
+                .clicked();
+                if confirm_clicked && self.confirm_rename_apply(is_ko) > 0 {
+                    changed = true;
+                }
+                if ui
+                    .button(i18n.pick([
+                        "취소",
+                        "Cancel",
+                        "キャンセル",
+                        "取消",
+                        "Cancelar",
+                        "Abbrechen",
+                    ]))
+                    .clicked()
+                {
+                    self.cancel_rename_apply();
+                }
+            } else if !self.rename_proposals.is_empty()
                 && crate::ui_kit::primary_button(
                     ui,
                     true,
@@ -1919,9 +2059,8 @@ impl Needle3Engine {
                 )
                 .clicked()
             {
-                if self.execute_rename_plan(is_ko) > 0 {
-                    changed = true;
-                }
+                // Preview first. Disk changes only after Confirm.
+                self.arm_rename_apply();
             }
 
             if !self.rename_undo_stack.is_empty()
@@ -1942,29 +2081,51 @@ impl Needle3Engine {
             }
         });
 
+        if self.rename_apply_armed {
+            ui.colored_label(
+                crate::ui_kit::Palette::of(ui).warning,
+                i18n.pick([
+                    "확인하면 아래 표의 지금 이름 → 바뀔 이름으로 바뀝니다. 취소하면 디스크와 미리보기는 그대로입니다.",
+                    "Confirm writes the table below (name now → new name). Cancel leaves the disk and the preview as they are.",
+                    "確認すると下の表の今の名前 → 変わる名前に変わります。キャンセルするとディスクとプレビューはそのままです。",
+                    "确认后将按下表把当前名称改为新名称。取消则磁盘和预览保持不变。",
+                    "Confirmar escribe la tabla de abajo (nombre actual → nombre nuevo). Cancelar deja el disco y la vista previa como están.",
+                    "Bestätigen schreibt die Tabelle unten (Name jetzt → neuer Name). Abbrechen lässt Datenträger und Vorschau unverändert.",
+                ]),
+            );
+        }
+
         ui.separator();
         egui::ScrollArea::vertical().show(ui, |ui| {
             egui::Grid::new("needle3_rename_grid")
                 .striped(true)
-                .num_columns(5)
+                .num_columns(6)
                 .spacing([12.0, 6.0])
                 .show(ui, |ui| {
                     ui.strong("✔");
                     ui.strong(i18n.pick([
-                        "현재 이름",
-                        "Current Name",
-                        "現在の名前",
+                        "지금 이름",
+                        "Name now",
+                        "今の名前",
                         "当前名称",
                         "Nombre actual",
-                        "Aktueller Name",
+                        "Name jetzt",
                     ]));
                     ui.strong(i18n.pick([
-                        "정리 후 이름",
-                        "Proposed Clean Name",
-                        "整理後の名前",
-                        "整理后的名称",
-                        "Nombre propuesto",
-                        "Vorgeschlagener Name",
+                        "바뀔 이름",
+                        "New name",
+                        "変わる名前",
+                        "将改成的名称",
+                        "Nombre nuevo",
+                        "Neuer Name",
+                    ]));
+                    ui.strong(i18n.pick([
+                        "이전 변경",
+                        "Prior change",
+                        "以前の変更",
+                        "先前更改",
+                        "Cambio previo",
+                        "Vorherige Änderung",
                     ]));
                     ui.strong(i18n.pick([
                         "신뢰도",
@@ -1997,6 +2158,21 @@ impl Needle3Engine {
                             crate::ui_kit::Palette::of(ui).accent_text,
                             &prop.proposed_name,
                         );
+                        if prop.prior_step_changed {
+                            ui.colored_label(
+                                crate::ui_kit::Palette::of(ui).warning,
+                                i18n.pick([
+                                    "이전 적용",
+                                    "Prior apply",
+                                    "以前の適用",
+                                    "先前已应用",
+                                    "Aplicado antes",
+                                    "Zuvor angewendet",
+                                ]),
+                            );
+                        } else {
+                            ui.label("");
+                        }
                         if prop.never_overwrite {
                             // A chat model gives no probability.
                             ui.label("—");
@@ -2442,6 +2618,107 @@ pub fn compute_needle3_smart_name(
     (final_name, 0.94, reason)
 }
 
+/// What folding [`RenameStep`]s onto a disk name produced.
+struct FoldedRename {
+    name: String,
+    confidence: f32,
+    reason: String,
+    /// A step before the last one already changed the disk name.
+    /// Zero or one step leaves this false. PR-4b sets it for stacked steps.
+    /// A session Apply is OR-ed on later; it is not decided here.
+    prior_step_changed: bool,
+}
+
+/// One step: `entry.name` in, the suggested name out.
+///
+/// The file's date, extension and kind stay inputs of this step, matching a
+/// single pass of [`compute_needle3_smart_name`]. Collision suffixes are not
+/// applied here.
+fn apply_step(
+    entry: &FileEntry,
+    seq_index: usize,
+    step: &RenameStep,
+    is_ko: bool,
+) -> (String, f32, String) {
+    compute_needle3_smart_name(
+        entry,
+        seq_index,
+        step.mode,
+        &step.prefix,
+        &step.find,
+        &step.replace,
+        is_ko,
+    )
+}
+
+/// `proposed = fold(steps, disk_name, apply_step)`.
+///
+/// PR-4 calls this with zero or one step. An empty list keeps the disk name.
+/// One step matches today's single pass. Later steps see the previous step's
+/// name and the same file facts otherwise. `prior_step_changed` is true only
+/// when the name entering the last step is already not the disk name, which
+/// cannot happen for zero or one step.
+fn fold_rename_steps(
+    entry: &FileEntry,
+    seq_index: usize,
+    steps: &[RenameStep],
+    is_ko: bool,
+) -> FoldedRename {
+    let Some((first, rest)) = steps.split_first() else {
+        return FoldedRename {
+            name: entry.name.clone(),
+            confidence: 1.0,
+            reason: String::new(),
+            prior_step_changed: false,
+        };
+    };
+    let (mut name, mut confidence, mut reason) = apply_step(entry, seq_index, first, is_ko);
+    let mut prior_step_changed = false;
+    for (i, step) in rest.iter().enumerate() {
+        let last = i + 1 == rest.len();
+        if last {
+            prior_step_changed = name != entry.name;
+        }
+        let input = entry_with_name(entry, &name);
+        let (next, conf, why) = apply_step(&input, seq_index, step, is_ko);
+        name = next;
+        confidence = conf;
+        reason = why;
+    }
+    FoldedRename {
+        name,
+        confidence,
+        reason,
+        prior_step_changed,
+    }
+}
+
+/// `entry` with a new file name, so the next stacked step reads that name.
+fn entry_with_name(entry: &FileEntry, name: &str) -> FileEntry {
+    let path = entry
+        .path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(name);
+    let extension = if entry.is_dir {
+        String::new()
+    } else {
+        Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let category = FileCategory::from_path(&path, entry.is_dir);
+    FileEntry {
+        name: name.to_string(),
+        path,
+        extension,
+        category,
+        ..entry.clone()
+    }
+}
+
 /// `stem` without copy and duplicate markers: "Copy of ", " - 복사본", "(1)".
 fn without_noise(stem: &str) -> String {
     let mut cleaned = stem.to_string();
@@ -2712,6 +2989,7 @@ pub fn image_name_plan(
             reason: String::new(),
             selected: false,
             never_overwrite: true,
+            prior_step_changed: false,
         };
         let answer =
             (!entry.is_dir && vision::is_image(&entry.path)).then(|| names.get(&entry.path));
@@ -3259,5 +3537,214 @@ mod tests {
             SmartRenameMode::SemanticTaggedClean,
         );
         assert_eq!(renamed, "[File]_2026_10_28_notes.txt");
+    }
+
+    fn step(mode: SmartRenameMode, prefix: &str, find: &str, replace: &str) -> RenameStep {
+        RenameStep {
+            mode,
+            prefix: prefix.to_string(),
+            find: find.to_string(),
+            replace: replace.to_string(),
+        }
+    }
+
+    /// One folded step matches today's single pass. Zero steps keep the disk name.
+    /// A prior stacked step cannot exist in that range, so the fold flag stays off.
+    #[test]
+    fn one_step_fold_matches_the_single_pass_rename() {
+        let samples = [
+            (
+                "Quarterly report.pdf",
+                "2026-10-28 09:00",
+                SmartRenameMode::DatePrefixedClean,
+                "",
+                "",
+                "",
+            ),
+            (
+                "notes_2026.txt",
+                "2026-10-28 09:00",
+                SmartRenameMode::AutoClean,
+                "",
+                "2026",
+                "1999-2026",
+            ),
+            (
+                "My File (1).txt",
+                "-",
+                SmartRenameMode::SnakeCase,
+                "pre_",
+                "",
+                "",
+            ),
+        ];
+        for (name, modified, mode, prefix, find, replace) in samples {
+            let entry = file(name, modified);
+            let one = step(mode, prefix, find, replace);
+            let folded = fold_rename_steps(&entry, 3, std::slice::from_ref(&one), false);
+            let direct = compute_needle3_smart_name(&entry, 3, mode, prefix, find, replace, false);
+            assert_eq!(folded.name, direct.0, "{name} {mode:?}");
+            assert_eq!(folded.confidence, direct.1, "{name}");
+            assert_eq!(folded.reason, direct.2, "{name}");
+            assert!(
+                !folded.prior_step_changed,
+                "one step is not a prior step ({name})"
+            );
+        }
+        let entry = file("notes.txt", "2026-10-28 09:00");
+        let none = fold_rename_steps(&entry, 1, &[], false);
+        assert_eq!(none.name, entry.name);
+        assert!(!none.prior_step_changed);
+    }
+
+    /// A stored step (the 0..=1 seam) is what the plan folds; the bar is not a second pass.
+    #[test]
+    fn a_stored_step_is_folded_instead_of_the_bar() {
+        let (dir, entries) = folder(&["notes_2026.txt"]);
+        let mut n3 = Needle3Engine {
+            rename_mode: SmartRenameMode::AutoClean,
+            rename_custom_find: "nope".into(),
+            rename_custom_replace: "zz".into(),
+            ..Default::default()
+        };
+        n3.rename_steps = vec![step(SmartRenameMode::AutoClean, "", "2026", "1999")];
+        n3.generate_rename_plan(&entries, false);
+        assert_eq!(
+            proposal(&n3, "notes_2026.txt").proposed_name,
+            "notes_1999.txt"
+        );
+        assert!(!proposal(&n3, "notes_2026.txt").prior_step_changed);
+        assert!(dir.path().join("notes_2026.txt").is_file());
+        assert!(!dir.path().join("notes_1999.txt").exists());
+    }
+
+    /// Two files that fold to one name get a single suffix after the fold.
+    #[test]
+    fn collision_suffix_is_applied_once_after_the_fold() {
+        let (dir, _) = folder(&["Copy of notes.txt", "notes.txt"]);
+        let entries = vec![
+            FileEntry::from_path(dir.path().join("Copy of notes.txt")).unwrap(),
+            FileEntry::from_path(dir.path().join("notes.txt")).unwrap(),
+        ];
+        let mut n3 = Needle3Engine {
+            rename_mode: SmartRenameMode::AutoClean,
+            ..Default::default()
+        };
+        n3.generate_rename_plan(&entries, false);
+        let names: Vec<&str> = n3
+            .rename_proposals
+            .iter()
+            .map(|p| p.proposed_name.as_str())
+            .collect();
+        assert_eq!(names, ["notes.txt", "notes_2.txt"]);
+        assert!(n3.rename_proposals.iter().all(|p| !p.prior_step_changed));
+        assert!(dir.path().join("Copy of notes.txt").is_file());
+        assert!(dir.path().join("notes.txt").is_file());
+    }
+
+    fn proposal<'a>(n3: &'a Needle3Engine, name: &str) -> &'a RenameProposal {
+        n3.rename_proposals
+            .iter()
+            .find(|p| p.original_name == name)
+            .unwrap_or_else(|| panic!("no row for {name}"))
+    }
+
+    /// Find/replace preview is name-now → name-next, disk stays until confirm,
+    /// and a second confirm still rewrites an already changed name.
+    #[test]
+    fn find_replace_preview_waits_for_confirm_and_reapplies() {
+        let (dir, entries) = folder(&["notes_2026.txt", "other.txt"]);
+        let mut n3 = Needle3Engine {
+            rename_mode: SmartRenameMode::AutoClean,
+            rename_custom_find: "2026".into(),
+            rename_custom_replace: "1999-2026".into(),
+            ..Default::default()
+        };
+        n3.generate_rename_plan(&entries, true);
+
+        let planned = {
+            let notes = proposal(&n3, "notes_2026.txt");
+            assert_eq!(notes.original_name, "notes_2026.txt");
+            assert_eq!(notes.proposed_name, "notes_1999_2026.txt");
+            assert_ne!(notes.original_path, notes.proposed_path);
+            assert!(!notes.prior_step_changed);
+            assert!(!notes.proposed_path.exists());
+            notes.proposed_name.clone()
+        };
+        assert!(!proposal(&n3, "other.txt").prior_step_changed);
+
+        let disk = dir.path().join("notes_2026.txt");
+        assert_eq!(fs::read(&disk).unwrap(), b"x");
+
+        n3.arm_rename_apply();
+        assert_eq!(fs::read(&disk).unwrap(), b"x");
+        assert!(!dir.path().join("notes_1999_2026.txt").exists());
+        n3.cancel_rename_apply();
+        assert_eq!(fs::read(&disk).unwrap(), b"x");
+        assert_eq!(proposal(&n3, "notes_2026.txt").proposed_name, planned);
+        assert_eq!(n3.confirm_rename_apply(true), 0);
+        assert_eq!(fs::read(&disk).unwrap(), b"x");
+
+        // Regenerating the preview is not a confirm.
+        n3.arm_rename_apply();
+        n3.generate_rename_plan(&entries, true);
+        assert_eq!(n3.confirm_rename_apply(true), 0);
+        assert_eq!(fs::read(&disk).unwrap(), b"x");
+        assert_eq!(proposal(&n3, "notes_2026.txt").proposed_name, planned);
+
+        n3.arm_rename_apply();
+        assert_eq!(n3.confirm_rename_apply(true), 1);
+        let once = dir.path().join("notes_1999_2026.txt");
+        assert_eq!(fs::read(&once).unwrap(), b"x");
+        assert!(!disk.exists());
+        assert!(dir.path().join("other.txt").is_file());
+
+        let again_entries = vec![
+            FileEntry::from_path(once.clone()).unwrap(),
+            FileEntry::from_path(dir.path().join("other.txt")).unwrap(),
+        ];
+        n3.generate_rename_plan(&again_entries, true);
+        {
+            let notes = proposal(&n3, "notes_1999_2026.txt");
+            assert!(notes.prior_step_changed);
+            assert_eq!(notes.original_name, "notes_1999_2026.txt");
+            assert_eq!(notes.proposed_name, "notes_1999_1999_2026.txt");
+        }
+        assert!(!proposal(&n3, "other.txt").prior_step_changed);
+        assert!(once.is_file());
+        assert!(!dir.path().join("notes_1999_1999_2026.txt").exists());
+
+        n3.arm_rename_apply();
+        assert!(once.is_file());
+        assert_eq!(n3.confirm_rename_apply(true), 1);
+        let twice = dir.path().join("notes_1999_1999_2026.txt");
+        assert_eq!(fs::read(&twice).unwrap(), b"x");
+        assert!(!once.exists());
+    }
+
+    /// Undo puts the bytes back and the session still remembers the Apply.
+    #[test]
+    fn a_session_apply_stays_marked_after_undo() {
+        let (dir, entries) = folder(&["notes_2026.txt"]);
+        let mut n3 = Needle3Engine {
+            rename_mode: SmartRenameMode::AutoClean,
+            rename_custom_find: "2026".into(),
+            rename_custom_replace: "1999".into(),
+            ..Default::default()
+        };
+        n3.generate_rename_plan(&entries, false);
+        assert!(!proposal(&n3, "notes_2026.txt").prior_step_changed);
+        n3.arm_rename_apply();
+        assert_eq!(n3.confirm_rename_apply(false), 1);
+        assert_eq!(n3.undo_last_rename(false), 1);
+        assert!(dir.path().join("notes_2026.txt").is_file());
+        assert!(!dir.path().join("notes_1999.txt").exists());
+        n3.generate_rename_plan(&entries, false);
+        assert!(proposal(&n3, "notes_2026.txt").prior_step_changed);
+        assert_eq!(
+            proposal(&n3, "notes_2026.txt").proposed_name,
+            "notes_1999.txt"
+        );
+        assert!(dir.path().join("notes_2026.txt").is_file());
     }
 }
