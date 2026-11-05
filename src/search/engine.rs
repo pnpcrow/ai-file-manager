@@ -75,7 +75,11 @@ pub trait Models: Send + Sync {
         for_question: bool,
     ) -> Result<Vec<Vec<f32>>, String>;
     /// The question-reading model's answer.
-    fn read_question(&self, req: &ChatRequest) -> Result<String, String>;
+    ///
+    /// `stop` is set when that tab's search is turned off or the tab is closed.
+    /// The call returns then, instead of waiting out the load and answer
+    /// timeouts. The answer is thrown away: the tab's latest id is already gone.
+    fn read_question(&self, req: &ChatRequest, stop: &AtomicBool) -> Result<String, String>;
 }
 
 /// The models of the local AI server.
@@ -169,16 +173,35 @@ impl Models for LocalModels {
         ep.embeddings(texts).map_err(|e| e.to_string())
     }
 
-    fn read_question(&self, req: &ChatRequest) -> Result<String, String> {
-        use crate::ai_connection::AiEndpoint;
+    fn read_question(&self, req: &ChatRequest, stop: &AtomicBool) -> Result<String, String> {
         use crate::llm::launch::Role;
+        if stop.load(Ordering::SeqCst) {
+            return Err("the question reader was stopped".into());
+        }
         let sup = crate::llm::supervisor::for_layout(&self.layout);
+        // Both waits notice `stop`. Together they are the ~25s a read used to
+        // keep running after the tab was forgotten.
         let ep = sup
-            .endpoint_within(Role::Extract, READER_LOAD)
-            .map_err(|e| e.message(true))?;
+            .endpoint_within_stopping(Role::Extract, READER_LOAD, stop)
+            .map_err(|e| {
+                if stop.load(Ordering::SeqCst) {
+                    "the question reader was stopped".into()
+                } else {
+                    e.message(true)
+                }
+            })?;
+        if stop.load(Ordering::SeqCst) {
+            return Err("the question reader was stopped".into());
+        }
         ep.with_timeout(READER_ANSWER)
-            .chat(req)
-            .map_err(|e| e.to_string())
+            .chat_stopping(req, stop)
+            .map_err(|e| {
+                if stop.load(Ordering::SeqCst) {
+                    "the question reader was stopped".into()
+                } else {
+                    e.to_string()
+                }
+            })
     }
 }
 
@@ -342,6 +365,7 @@ impl Engine {
             refused_stamp: None,
             reread_key_after: None,
             reading_question: None,
+            read_stop: Arc::new(AtomicBool::new(false)),
             queued_questions: Vec::new(),
             deferred_embeds: Vec::new(),
             question_reads_since_embed: 0,
@@ -374,14 +398,16 @@ impl Engine {
             .insert(tab, id);
     }
 
-    /// The tab closed. Drops its latest id and ends a question still waiting
-    /// for the reader, so the model is not asked for a tab that is gone.
+    /// The tab closed, or search on it was turned off. Drops its latest id and
+    /// ends a question still waiting for the reader, so the model is not asked
+    /// for a tab that is gone.
     /// The id is cleared before the command is sent: a newer search can record
     /// its own id in between, and the worker does not clear the map again.
-    /// A read already in flight is left to finish; its answer is then the rules
-    /// only, because this id is no longer the latest. A question vector that
-    /// tab left waiting is dropped with the queued question, so it is not
-    /// embedded after the tab is gone.
+    /// A read already in flight for this tab is stopped, so it does not keep
+    /// the model for the rest of its timeout. The answer is the rules only,
+    /// because this id is no longer the latest. A read for another tab is left
+    /// running. A question vector that this tab left waiting is dropped with
+    /// the queued question, so it is not embedded after the tab is gone.
     pub fn forget_tab(&self, tab: u64) {
         self.latest
             .lock()
@@ -468,7 +494,8 @@ impl Drop for Engine {
     fn drop(&mut self) {
         self.stop_reading.store(true, Ordering::SeqCst);
         let _ = self.tx.send(Cmd::Stop);
-        // The question-reader thread is not joined; it ends on its own timeout
+        // The question-reader thread is not joined. Forgetting the tab stops
+        // that read; a read nobody stopped still ends on its own timeout
         // (about 25s) or when the reply is ignored.
     }
 }
@@ -500,6 +527,9 @@ struct Worker {
     /// The question the reader thread is asking the model. At most one: the local
     /// server answers one chat at a time, and the next questions wait.
     reading_question: Option<PendingQuestion>,
+    /// Set to stop [`Self::reading_question`]. Replaced when the next read
+    /// starts, so a thread that is still leaving does not stop the next one.
+    read_stop: Arc<AtomicBool>,
     /// Questions waiting for [`Self::reading_question`] to finish, at most one per
     /// tab, in the order they arrived. A later search from the same tab replaces
     /// that entry and the one it replaced has already been ended with the rules'
@@ -1372,9 +1402,12 @@ impl Worker {
     fn launch_question(&mut self, ix: &mut FolderIndex, todo: &mut Todo, job: PendingQuestion) {
         let id = job.id;
         let req = intent::request(&job.question, job.today);
+        // A new flag, so stopping the previous read does not stop this one.
+        let stop = Arc::new(AtomicBool::new(false));
+        self.read_stop = Arc::clone(&stop);
         self.reading_question = Some(job);
         let spawned = self.question_thread_ok()
-            && spawn_question_thread(id, req, Arc::clone(&self.models), self.tx.clone());
+            && spawn_question_thread(id, req, Arc::clone(&self.models), self.tx.clone(), stop);
         if !spawned {
             self.abandon_question(ix, todo);
         }
@@ -1527,14 +1560,20 @@ impl Worker {
         }
     }
 
-    /// Ends questions this tab left waiting. [`Engine::forget_tab`] has already
-    /// cleared the latest id, before this command was sent. Clearing it again
-    /// here would drop a newer search that replaced the closed one.
+    /// Ends questions this tab left waiting, and stops a read it already has in
+    /// flight. [`Engine::forget_tab`] has already cleared the latest id, before
+    /// this command was sent. Clearing it again here would drop a newer search
+    /// that replaced the closed one.
     /// The question vector is dropped first. Left in the list, it would be
     /// embedded when the read in flight finishes and sent as [`Meaning::Used`]
     /// after the unread reply.
+    /// Another tab's read is left running. The next read starts only after this
+    /// one has returned, so the one local server is not asked twice.
     fn forget_tab(&mut self, tab: u64) {
         self.drop_deferred_tab(tab);
+        if self.reading_question.as_ref().is_some_and(|q| q.tab == tab) {
+            self.read_stop.store(true, Ordering::SeqCst);
+        }
         let queued = std::mem::take(&mut self.queued_questions);
         for waiting in queued {
             if waiting.tab == tab {
@@ -1714,12 +1753,13 @@ impl Drop for QuestionReply {
 }
 
 /// Asks the model on a thread named `aifm-qreader` and sends [`Cmd::QuestionRead`].
-/// False when the thread cannot be started.
+/// False when the thread cannot be started. `stop` makes the model call return.
 fn spawn_question_thread(
     id: u64,
     req: ChatRequest,
     models: Arc<dyn Models>,
     tx: Sender<Cmd>,
+    stop: Arc<AtomicBool>,
 ) -> bool {
     std::thread::Builder::new()
         .name("aifm-qreader".into())
@@ -1730,7 +1770,7 @@ fn spawn_question_thread(
                 result: None,
             };
             let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                models.read_question(&req)
+                models.read_question(&req, &stop)
             }));
             reply.result = Some(match read {
                 Ok(r) => r,
@@ -1903,6 +1943,29 @@ mod tests {
         let _ = release.recv();
     }
 
+    /// True when `stop` is set before the test releases the gate. A release, or
+    /// the gate being dropped, is not a stop.
+    fn wait_until_release(
+        gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+        stop: &AtomicBool,
+    ) -> bool {
+        let Some((entered, release)) = gate else {
+            return stop.load(Ordering::SeqCst);
+        };
+        let _ = entered.send(());
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                return true;
+            }
+            match release.recv_timeout(Duration::from_millis(20)) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return stop.load(Ordering::SeqCst);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
     impl Models for Fake {
         fn embed(
             &self,
@@ -1958,7 +2021,7 @@ mod tests {
                 .collect())
         }
 
-        fn read_question(&self, req: &ChatRequest) -> Result<String, String> {
+        fn read_question(&self, req: &ChatRequest, stop: &AtomicBool) -> Result<String, String> {
             if self.panic_read.load(Ordering::SeqCst) {
                 panic!("question reader");
             }
@@ -1968,9 +2031,17 @@ mod tests {
             // Drop the lock before waiting. The guard would otherwise live for
             // the whole wait, and arming the next hold would deadlock.
             let read_gate = self.read_hold.lock().unwrap().take();
-            wait_out(read_gate);
-            std::thread::sleep(Duration::from_millis(self.read_ms.load(Ordering::SeqCst)));
+            // A stopped read still reports the model's text. The worker must
+            // throw that away because the tab is no longer the latest, and a
+            // test can see it if the worker forgets to.
+            let stopped = wait_until_release(read_gate, stop);
+            if !stopped {
+                std::thread::sleep(Duration::from_millis(self.read_ms.load(Ordering::SeqCst)));
+            }
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            if stopped {
+                return Ok(self.reading.clone());
+            }
             let oldest = self
                 .oldest_word
                 .lock()
@@ -2022,6 +2093,7 @@ mod tests {
             refused_stamp: None,
             reread_key_after: None,
             reading_question: None,
+            read_stop: Arc::new(AtomicBool::new(false)),
             queued_questions: Vec::new(),
             deferred_embeds: Vec::new(),
             question_reads_since_embed: 0,
@@ -2065,6 +2137,7 @@ mod tests {
             refused_stamp: None,
             reread_key_after: None,
             reading_question: None,
+            read_stop: Arc::new(AtomicBool::new(false)),
             queued_questions: Vec::new(),
             deferred_embeds: Vec::new(),
             question_reads_since_embed: 0,
@@ -5784,6 +5857,81 @@ mod tests {
         let last = answers(&e, 1, "closed in flight").pop().unwrap();
         assert!(!last.reading && !last.by_model.any());
         assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
+    }
+
+    /// Forgetting a tab stops the question read it has in flight. The model is
+    /// not held until the test lets the call finish, the model's text is not
+    /// applied, and another tab's waiting question is still read afterwards.
+    #[test]
+    fn forgetting_a_tab_stops_its_in_flight_question_read() {
+        let s = setup();
+        let fake = Fake::new(READS_NEWEST);
+        *fake.oldest_word.lock().unwrap() = Some("회의".into());
+        let e = start(&s, None, fake.clone(), true);
+        wait(&e, "read", |st| st.phase == Phase::Ready && st.files == 3);
+        let hold = fake.hold_next_read();
+        e.search(1, "고양이 무거운 거", 1);
+        hold.entered();
+        e.search(2, "회의 무거운 거", 2);
+        let mut got = Vec::new();
+        wait_until("question 2 to be accepted", || {
+            if let Some(a) = e.take_answer() {
+                got.push(a);
+            }
+            got.iter().any(|a| a.id == 2 && a.reading)
+        });
+        assert_eq!(fake.in_flight.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
+        let started = Instant::now();
+        e.forget_tab(1);
+        let until = started + Duration::from_secs(2);
+        let mut stopped = false;
+        while Instant::now() < until {
+            if let Some(a) = e.take_answer() {
+                got.push(a);
+            }
+            if got.iter().any(|a| a.id == 1 && !a.reading) {
+                stopped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            stopped,
+            "the question read was still running after the tab was forgotten ({:?})",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stopping the read took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            got.iter()
+                .filter(|a| a.id == 1 && !a.reading)
+                .all(|a| !a.by_model.any()),
+            "the stopped read was applied"
+        );
+        // `hold` is still alive, so the read did not end because the gate closed.
+        wait_until("the other tab to finish", || {
+            if let Some(a) = e.take_answer() {
+                got.push(a);
+            }
+            got.iter().any(|a| a.id == 2 && !a.reading)
+        });
+        drop(hold);
+        assert_eq!(
+            fake.reads.load(Ordering::SeqCst),
+            2,
+            "the other tab was not read"
+        );
+        let second = got.iter().rfind(|a| a.id == 2 && !a.reading).unwrap();
+        assert_eq!(second.intent.sort, Some(SortKey::Oldest));
+        assert!(second.by_model.sort, "the other tab lost its model answer");
+        assert!(
+            got.iter().filter(|a| a.id == 1).all(|a| !a.by_model.any()),
+            "a late model answer was applied to the forgotten tab"
+        );
     }
 
     /// [`Engine::search`] then [`Engine::forget_tab`], not a `Cmd::ForgetTab`

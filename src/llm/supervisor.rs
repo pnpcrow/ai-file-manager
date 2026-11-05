@@ -22,6 +22,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
@@ -569,7 +570,7 @@ impl RuntimeSupervisor {
     /// ready, so call it from a worker thread, never the UI thread. Not installed means
     /// an error at once and no server.
     pub fn endpoint(&self, role: Role) -> Result<LocalRuntimeEndpoint, RuntimeError> {
-        self.wait_endpoint(role, None)
+        self.wait_endpoint(role, None, None)
     }
 
     /// Like [`endpoint`](Self::endpoint), but waits at most `wait`: a model still
@@ -580,13 +581,27 @@ impl RuntimeSupervisor {
         role: Role,
         wait: Duration,
     ) -> Result<LocalRuntimeEndpoint, RuntimeError> {
-        self.wait_endpoint(role, Some(wait))
+        self.wait_endpoint(role, Some(wait), None)
+    }
+
+    /// Like [`endpoint_within`](Self::endpoint_within), but returns as soon as
+    /// `stop` is set. The error is [`RuntimeError::Preparing`] in that case too:
+    /// the caller tells a stop from a model that is still loading by checking
+    /// `stop`. The server keeps loading; only this wait ends.
+    pub fn endpoint_within_stopping(
+        &self,
+        role: Role,
+        wait: Duration,
+        stop: &AtomicBool,
+    ) -> Result<LocalRuntimeEndpoint, RuntimeError> {
+        self.wait_endpoint(role, Some(wait), Some(stop))
     }
 
     fn wait_endpoint(
         &self,
         role: Role,
         wait: Option<Duration>,
+        stop: Option<&AtomicBool>,
     ) -> Result<LocalRuntimeEndpoint, RuntimeError> {
         let sh = &self.shared;
         let cfg = &sh.cfg;
@@ -596,6 +611,9 @@ impl RuntimeSupervisor {
         let mut g = sh.lock();
         let mut asked: Option<u64> = None;
         loop {
+            if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+                return Err(RuntimeError::Preparing(role));
+            }
             if g.shut_down {
                 return Err(RuntimeError::ShutDown);
             }
@@ -609,6 +627,9 @@ impl RuntimeSupervisor {
             // the start asked for below is queued after its stop.
             if !g.swapping && !g.stop_waiting() {
                 if let Some(r) = g.ready.as_ref().filter(|r| r.role == role) {
+                    if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+                        return Err(RuntimeError::Preparing(role));
+                    }
                     let feature = r.feature;
                     let file = r.file.clone();
                     let target = target(role, feature, r.port, r.key.clone(), r.caps.clone(), cfg);
@@ -643,9 +664,16 @@ impl RuntimeSupervisor {
                     RuntimeError::Timeout(role)
                 });
             }
+            // A question read that can be stopped looks again often, so turning
+            // search off does not sit out the rest of the load wait. A ready
+            // server still wakes this at once.
+            let mut slice = deadline - now;
+            if stop.is_some() {
+                slice = slice.min(crate::ai_connection::GUARD_POLL);
+            }
             g = sh
                 .cv
-                .wait_timeout(g, deadline - now)
+                .wait_timeout(g, slice)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
@@ -1088,6 +1116,13 @@ impl LocalRuntimeEndpoint {
     /// How long one request may take.
     pub fn timeout(&self) -> Duration {
         self.client.target().timeout
+    }
+
+    /// [`AiEndpoint::chat`], returning once `stop` is set. The socket is closed,
+    /// so the server drops the request instead of answering for the rest of the
+    /// timeout.
+    pub fn chat_stopping(&self, req: &ChatRequest, stop: &AtomicBool) -> Result<String, AiError> {
+        self.watch(self.client.chat_stopping(req, stop))
     }
 
     fn watch<T>(&self, r: Result<T, AiError>) -> Result<T, AiError> {
