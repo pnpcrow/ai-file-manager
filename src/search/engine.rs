@@ -2153,7 +2153,13 @@ mod tests {
             if todo.in_child.is_none() {
                 return;
             }
-            let cmd = rx.recv_timeout(Duration::from_secs(30)).expect("an answer");
+            // The child may still be starting (`CHILD_STARTUP`); the document
+            // timeout is on top of that. This waits for the answer, and fails
+            // when the child never gives one.
+            let wait = super::super::worker::CHILD_STARTUP
+                + super::super::extract::PDF_TIMEOUT
+                + Duration::from_secs(5);
+            let cmd = rx.recv_timeout(wait).expect("an answer");
             w.handle(cmd, ix, todo);
         }
     }
