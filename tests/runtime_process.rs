@@ -249,6 +249,16 @@ fn the_image_toggle_loads_the_projector_only_when_classification_should_see_imag
         "no saved toggle keeps the old image path"
     );
     assert_eq!(
+        Role::Classify.features().first().copied(),
+        Some(Feature::Classify),
+        "features() lists the text model first"
+    );
+    assert_ne!(
+        Role::Classify.features().first().copied(),
+        migrated.feature,
+        "the unset toggle is not that first feature"
+    );
+    assert_eq!(
         plan_launch(&w.layout, &state, Role::Classify).unwrap(),
         migrated,
         "no prefs uses the same default as the unset image toggle"

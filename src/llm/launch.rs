@@ -58,12 +58,18 @@ impl Role {
         }
     }
 
-    /// The installed features that can serve this role, best first. Classification
-    /// with images also covers plain classification: that entry is the vision
-    /// projector for d1, not a second model the user picks.
+    /// The installed features that can serve this role, best first.
+    ///
+    /// Classification is the exception. Its slice lists the text model before
+    /// the image bundle, and that order is not the launch default. The unset
+    /// image toggle still loads the projector when that part is installed;
+    /// [`plan_launch`] follows the toggle, not this slice. The bundle is the
+    /// vision projector for d1, not a second model the user picks.
     pub fn features(self) -> &'static [Feature] {
         match self {
-            Role::Classify => &[Feature::ClassifyImages, Feature::Classify],
+            // Text first so a walk of this slice is not [`plan_classify`] with
+            // no saved toggle. [`plan_launch`] has to call that path itself.
+            Role::Classify => &[Feature::Classify, Feature::ClassifyImages],
             Role::Vision => &[Feature::Vision],
             Role::Script => &[Feature::Script],
             Role::Embed => &[Feature::EmbedGemma2, Feature::EmbedQwen3, Feature::EmbedLfm],
@@ -2011,6 +2017,21 @@ mod tests {
         );
     }
 
+    /// `features()` lists the text model first. The unset toggle does not: with
+    /// both copies installed it still loads the projector. [`plan_launch`] has
+    /// to follow the toggle. A walk of `features()` would not.
+    #[test]
+    fn classify_features_are_not_the_unset_toggle_order() {
+        assert_eq!(
+            Role::Classify.features().first().copied(),
+            Some(Feature::Classify)
+        );
+        assert_eq!(
+            classify_files(None, &[Feature::Classify, Feature::ClassifyImages]),
+            Some(ClassifyFiles::Images)
+        );
+    }
+
     #[test]
     fn the_image_toggle_uses_the_projector_only_when_it_is_on_and_installed() {
         let both = [Feature::Classify, Feature::ClassifyImages];
@@ -2146,7 +2167,7 @@ mod tests {
                 .get(Role::Classify.alias())
                 .map(String::as_str),
             Some(Feature::ClassifyImages.id()),
-            "an old classify entry loads and is not dropped"
+            "loading does not migrate a leftover classify key"
         );
         assert_eq!(
             ai.active_models

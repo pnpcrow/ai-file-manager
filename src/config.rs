@@ -1669,10 +1669,11 @@ pub struct AiConfig {
     pub parked_key_unreadable: bool,
     /// The model chosen for image understanding and script generation, keyed by
     /// the role alias (`vision`, `script`). Classification is the image toggle
-    /// ([`Self::classify_see_images`]). A leftover `classify` key from an older
-    /// file is kept and ignored: loading it is not an error and it is not
-    /// rewritten. Meaning search and question reading stay on the search
-    /// settings. Missing in files saved before this existed.
+    /// ([`Self::classify_see_images`]). A leftover `classify` key is ignored on
+    /// read. Nothing migrates it: delete clears that role, and a save that
+    /// writes this map may leave the key out. Meaning search and question
+    /// reading stay on the search settings. Missing in files saved before this
+    /// existed.
     #[serde(default)]
     pub active_models: BTreeMap<String, String>,
     /// Whether classification also looks at images. `None` in a file that never

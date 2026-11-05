@@ -2455,8 +2455,7 @@ impl ModelInstallerHub {
                     ai.active_models
                         .insert(role.alias().to_string(), feature.id().to_string());
                 }
-                // Classification is the image toggle. Do not record it here, and
-                // do not rewrite a leftover `classify` entry from an older file.
+                // Classification is the image toggle, so choosing it writes nothing.
                 Role::Classify => {}
             },
         }
