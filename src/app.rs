@@ -3896,6 +3896,35 @@ impl eframe::App for AiCommanderApp {
 }
 
 impl AiCommanderApp {
+    /// Tells the local runtime which model each purpose should start, and stops
+    /// a running server whose purpose just changed model.
+    fn publish_purpose_models(&self) {
+        use crate::llm::launch::{PurposePrefs, Role};
+        use crate::llm::supervisor::{self, PurposePrefChange};
+        let change = supervisor::publish_purpose_prefs(PurposePrefs {
+            active_models: self.config.ai.active_models.clone(),
+            see_images: self.config.ai.classify_see_images,
+        });
+        if change == PurposePrefChange::default() {
+            return;
+        }
+        let Some(root) = self.needle3.runtime.layout.as_ref().map(|l| l.root.clone()) else {
+            return;
+        };
+        let Some(sup) = supervisor::existing(&root) else {
+            return;
+        };
+        if change.classify {
+            sup.model_changed(Role::Classify);
+        }
+        if change.vision {
+            sup.model_changed(Role::Vision);
+        }
+        if change.script {
+            sup.model_changed(Role::Script);
+        }
+    }
+
     /// One frame of the app; [`eframe::App::update`] without the frame handle.
     fn frame(&mut self, ctx: &egui::Context) {
         // The built-in light or dark theme follows the system's setting, if chosen.
@@ -3909,6 +3938,7 @@ impl AiCommanderApp {
         }
 
         self.tty_mgr.poll_all(ctx);
+        self.publish_purpose_models();
         self.content_search
             .sync(&self.config, &mut self.needle3.runtime);
         self.poll_instance();
@@ -4064,13 +4094,22 @@ impl AiCommanderApp {
             &active_dir_0,
             &entries_snapshot,
             &mut self.config.ai,
+            &mut self.config.search,
             &i18n,
             inert,
         ) {
             self.window_mgr.refresh_all_windows(show_hidden);
         }
+        // A removal this frame may have cleared a saved model. Publish it before
+        // the next launch, which can be this same frame's dialogs.
+        self.publish_purpose_models();
         // The local AI's install consent and remove dialogs, over the whole window.
-        self.needle3.runtime.render_dialogs(ctx, &i18n);
+        self.needle3.runtime.render_dialogs(
+            ctx,
+            &i18n,
+            &mut self.config.ai,
+            &mut self.config.search,
+        );
 
         // Live Theme & Layout Editor Studio
         let prev_show_hidden = self.config.layout.show_hidden_files;
@@ -4507,6 +4546,7 @@ mod shortcut_guard_tests {
         app.needle3.runtime.dialog = Some(HubDialog::Remove {
             feature: Feature::Classify,
             freed: 0,
+            next: Vec::new(),
         });
         press(&mut app, &[egui::Key::F8]);
         assert!(matches!(app.modal, ModalDialog::None));

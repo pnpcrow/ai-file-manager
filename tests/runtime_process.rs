@@ -8,7 +8,8 @@ use ai_file_manager::ai_connection::{AiEndpoint, ChatRequest};
 use ai_file_manager::ai_runtime::{change_files, change_files_within, FileChange, FileChangeDone};
 use ai_file_manager::llm::child::{self, PidRecord};
 use ai_file_manager::llm::launch::{
-    plan_launch, plan_launch_for, plan_launch_with, EmbedChoice, EmbedSource, NotReady, Role,
+    plan_classify, plan_launch, plan_launch_for, plan_launch_with, EmbedChoice, EmbedSource,
+    NotReady, Role,
 };
 use ai_file_manager::llm::lock::{self, InstallLock, RuntimeLock};
 use ai_file_manager::llm::manifest::Feature;
@@ -227,6 +228,36 @@ fn gone(pid: u32) -> bool {
 
 fn pid_of(sup: &RuntimeSupervisor) -> u32 {
     sup.status().pid.expect("a server runs")
+}
+
+#[test]
+fn the_image_toggle_loads_the_projector_only_when_classification_should_see_images() {
+    let w = world(&[Feature::Classify, Feature::ClassifyImages]);
+    let state = InstalledState::load(&w.layout).unwrap();
+    let with = plan_classify(&w.layout, &state, Some(true)).unwrap();
+    assert_eq!(with.feature, Some(Feature::ClassifyImages));
+    assert!(with.mmproj.is_some(), "images on uses the projector");
+    let without = plan_classify(&w.layout, &state, Some(false)).unwrap();
+    assert_eq!(without.feature, Some(Feature::Classify));
+    assert!(
+        without.mmproj.is_none(),
+        "images off stays on the text model"
+    );
+    let migrated = plan_classify(&w.layout, &state, None).unwrap();
+    assert!(
+        migrated.mmproj.is_some(),
+        "no saved toggle keeps the old image path"
+    );
+    let only = world(&[Feature::ClassifyImages]);
+    let state = InstalledState::load(&only.layout).unwrap();
+    let off = plan_classify(&only.layout, &state, Some(false)).unwrap();
+    assert_eq!(off.feature, Some(Feature::ClassifyImages));
+    assert!(
+        off.mmproj.is_none(),
+        "the only copy of d1 still runs without the projector"
+    );
+    let on = plan_classify(&only.layout, &state, None).unwrap();
+    assert!(on.mmproj.is_some());
 }
 
 #[test]

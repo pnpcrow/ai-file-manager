@@ -1,4 +1,6 @@
 use crate::config::Language;
+use crate::llm::launch::Role;
+use crate::llm::manifest::ModelKind;
 
 #[derive(Debug, Clone, Copy)]
 pub struct I18n {
@@ -2029,6 +2031,327 @@ impl I18n {
         ])
     }
 
+    /// The purpose name on the install list.
+    pub fn purpose_name(&self, role: Role) -> &'static str {
+        match role {
+            Role::Classify => self.pick([
+                "분류",
+                "Classification",
+                "分類",
+                "分类",
+                "Clasificación",
+                "Klassifikation",
+            ]),
+            Role::Vision => self.pick([
+                "이미지 이해",
+                "Image understanding",
+                "画像の理解",
+                "图像理解",
+                "Comprensión de imágenes",
+                "Bildverstehen",
+            ]),
+            Role::Script => self.pick([
+                "스크립트 생성",
+                "Script generation",
+                "スクリプト生成",
+                "脚本生成",
+                "Generación de scripts",
+                "Skripterzeugung",
+            ]),
+            Role::Embed => self.pick([
+                "의미 검색",
+                "Meaning search",
+                "意味検索",
+                "语义搜索",
+                "Búsqueda por significado",
+                "Bedeutungssuche",
+            ]),
+            Role::Extract => self.pick([
+                "검색 질문 이해",
+                "Question reading",
+                "質問の読み取り",
+                "问题理解",
+                "Lectura de la pregunta",
+                "Fragenlesen",
+            ]),
+        }
+    }
+
+    /// One line under the purpose name.
+    pub fn purpose_blurb(&self, role: Role) -> &'static str {
+        match role {
+            Role::Classify => self.pick([
+                "파일을 폴더로 나눕니다",
+                "Sorts files into folders",
+                "ファイルをフォルダーに分けます",
+                "把文件分到文件夹",
+                "Ordena los archivos en carpetas",
+                "Sortiert Dateien in Ordner",
+            ]),
+            Role::Vision => self.pick([
+                "그림이 무엇인지 읽습니다",
+                "Reads what a picture shows",
+                "絵が何かを読みます",
+                "读出图片里是什么",
+                "Lee lo que muestra una imagen",
+                "Liest, was ein Bild zeigt",
+            ]),
+            Role::Script => self.pick([
+                "정리 작업을 스크립트로 만듭니다",
+                "Writes a script for the tidy-up",
+                "整理作業をスクリプトにします",
+                "把整理工作写成脚本",
+                "Escribe un script para ordenar",
+                "Schreibt ein Skript fürs Aufräumen",
+            ]),
+            Role::Embed => self.pick([
+                "내용의 뜻으로 찾습니다",
+                "Finds files by what they mean",
+                "内容の意味で探します",
+                "按内容的意思查找",
+                "Busca por el significado del contenido",
+                "Findet Dateien nach ihrer Bedeutung",
+            ]),
+            Role::Extract => self.pick([
+                "질문을 검색 조건으로 읽습니다",
+                "Reads a question into search filters",
+                "質問を検索条件として読みます",
+                "把问题读成搜索条件",
+                "Lee la pregunta como filtros de búsqueda",
+                "Liest eine Frage als Suchfilter",
+            ]),
+        }
+    }
+
+    /// The short kind badge on a model row.
+    pub fn kind_badge(&self, kind: ModelKind) -> &'static str {
+        match kind {
+            ModelKind::Decision => self.pick([
+                "결정",
+                "Decision",
+                "決定",
+                "决策",
+                "Decisión",
+                "Entscheidung",
+            ]),
+            ModelKind::Generation => {
+                self.pick(["생성", "Generate", "生成", "生成式", "Generar", "Erzeugen"])
+            }
+            ModelKind::VisionGeneration => {
+                self.pick(["비전", "Vision", "画像", "视觉", "Visión", "Sehen"])
+            }
+            ModelKind::Embedding => self.pick([
+                "임베딩",
+                "Embed",
+                "埋込み",
+                "嵌入",
+                "Incrustar",
+                "Einbetten",
+            ]),
+        }
+    }
+
+    pub fn use_model_label(&self) -> &'static str {
+        self.pick([
+            "사용할 모델",
+            "Model to use",
+            "使うモデル",
+            "要使用的模型",
+            "Modelo a usar",
+            "Zu nutzendes Modell",
+        ])
+    }
+
+    pub fn install_needed(&self) -> &'static str {
+        self.pick([
+            "설치 필요",
+            "Install one to use it",
+            "使うにはインストール",
+            "需要安装后才能使用",
+            "Hay que instalarlo para usarlo",
+            "Zum Nutzen zuerst installieren",
+        ])
+    }
+
+    pub fn see_images_toggle(&self) -> &'static str {
+        self.pick([
+            "Also look at images",
+            "이미지도 보기",
+            "画像も見る",
+            "同时查看图片",
+            "Mirar también las imágenes",
+            "Bilder mit ansehen",
+        ])
+    }
+
+    pub fn see_images_missing(&self) -> &'static str {
+        self.pick([
+            "이미지 부품이 없어 그림은 보지 못합니다. 설치하면 분류할 때 그림도 봅니다.",
+            "The image part is missing, so pictures are not seen. Install it to let classification look at pictures.",
+            "画像部品がないため、絵は見ません。インストールすると分類時に絵も見ます。",
+            "缺少图像部件，因此不会看图片。安装后分类时也会看图片。",
+            "Falta la parte de imagen, así que no se ven las imágenes. Instálala para que la clasificación también las mire.",
+            "Der Bildteil fehlt, daher werden Bilder nicht angesehen. Installieren Sie ihn, damit die Klassifikation Bilder mit ansieht.",
+        ])
+    }
+
+    pub fn see_images_ready(&self) -> &'static str {
+        self.pick([
+            "이미지 부품이 설치되어 있어 분류할 때 그림도 봅니다.",
+            "The image part is installed, so classification can look at pictures.",
+            "画像部品がインストール済みで、分類時に絵も見ます。",
+            "图像部件已安装，分类时也会看图片。",
+            "La parte de imagen está instalada, así que la clasificación puede mirar las imágenes.",
+            "Der Bildteil ist installiert, daher kann die Klassifikation Bilder ansehen.",
+        ])
+    }
+
+    pub fn shared_model_file(&self) -> &'static str {
+        self.pick([
+            "이미지 부품은 d1과 같은 모델 파일을 씁니다",
+            "The image part uses the same model file as d1",
+            "画像部品は d1 と同じモデルファイルを使います",
+            "图像部件与 d1 共用同一模型文件",
+            "La parte de imagen usa el mismo archivo de modelo que d1",
+            "Der Bildteil nutzt dieselbe Modelldatei wie d1",
+        ])
+    }
+
+    pub fn edit_own_model(&self) -> &'static str {
+        self.pick([
+            "사용자 모델은 검색 설정에서 편집합니다",
+            "Edit your own model in the search settings",
+            "自分のモデルは検索設定で編集します",
+            "在搜索设置中编辑自有模型",
+            "Edite su propio modelo en los ajustes de búsqueda",
+            "Das eigene Modell wird in den Sucheinstellungen bearbeitet",
+        ])
+    }
+
+    pub fn own_model_row(&self) -> &'static str {
+        self.pick([
+            "사용자 모델",
+            "Your model",
+            "自分のモデル",
+            "自有模型",
+            "Su modelo",
+            "Eigenes Modell",
+        ])
+    }
+
+    pub fn rules_only_short(&self) -> &'static str {
+        self.pick([
+            "규칙만으로 동작",
+            "Rules only",
+            "ルールのみで動作",
+            "仅按规则运行",
+            "Solo con reglas",
+            "Nur mit Regeln",
+        ])
+    }
+
+    pub fn nothing_installed(&self) -> &'static str {
+        self.pick([
+            "설치 안 됨",
+            "Nothing installed",
+            "未インストール",
+            "尚未安装",
+            "Nada instalado",
+            "Nichts installiert",
+        ])
+    }
+
+    /// `{n}` and `{name}` are replaced by the caller.
+    pub fn installed_using(&self) -> &'static str {
+        self.pick([
+            "{n}개 설치 · 사용: {name}",
+            "{n} installed · using {name}",
+            "{n}件インストール · 使用: {name}",
+            "已安装 {n} 个 · 使用：{name}",
+            "{n} instalados · en uso: {name}",
+            "{n} installiert · aktiv: {name}",
+        ])
+    }
+
+    pub fn installed_count(&self) -> &'static str {
+        self.pick([
+            "{n}개 설치",
+            "{n} installed",
+            "{n}件インストール",
+            "已安装 {n} 个",
+            "{n} instalados",
+            "{n} installiert",
+        ])
+    }
+
+    pub fn remove_switches(&self) -> &'static str {
+        self.pick([
+            "‘{purpose}’에서 쓰는 중입니다. 제거하면 다음은 ‘{next}’입니다.",
+            "In use for {purpose}. After removal, {next} is used.",
+            "「{purpose}」で使用中です。削除すると次は「{next}」です。",
+            "正用于“{purpose}”。移除后将改用“{next}”。",
+            "En uso para {purpose}. Tras quitarlo se usará {next}.",
+            "Wird für {purpose} genutzt. Danach wird {next} verwendet.",
+        ])
+    }
+
+    pub fn remove_rules_only(&self) -> &'static str {
+        self.pick([
+            "‘{purpose}’에서 쓰는 중입니다. 제거하면 규칙만으로 동작합니다.",
+            "In use for {purpose}. After removal it runs on rules only.",
+            "「{purpose}」で使用中です。削除するとルールだけで動きます。",
+            "正用于“{purpose}”。移除后将只按规则运行。",
+            "En uso para {purpose}. Tras quitarlo funcionará solo con reglas.",
+            "Wird für {purpose} genutzt. Danach läuft es nur mit Regeln.",
+        ])
+    }
+
+    pub fn remove_no_model(&self) -> &'static str {
+        self.pick([
+            "‘{purpose}’에서 쓰는 중입니다. 제거하면 쓸 모델이 없습니다.",
+            "In use for {purpose}. After removal no model is left.",
+            "「{purpose}」で使用中です。削除すると使えるモデルがありません。",
+            "正用于“{purpose}”。移除后将没有可用模型。",
+            "En uso para {purpose}. Tras quitarlo no quedará ningún modelo.",
+            "Wird für {purpose} genutzt. Danach ist kein Modell mehr da.",
+        ])
+    }
+
+    /// Every new install-list sentence, in a stable order, for the translation test.
+    pub fn install_group_phrases(&self) -> Vec<&'static str> {
+        let mut v = Vec::new();
+        for role in Role::ALL {
+            v.push(self.purpose_name(role));
+            v.push(self.purpose_blurb(role));
+        }
+        for kind in [
+            ModelKind::Decision,
+            ModelKind::Generation,
+            ModelKind::VisionGeneration,
+            ModelKind::Embedding,
+        ] {
+            v.push(self.kind_badge(kind));
+        }
+        v.extend([
+            self.use_model_label(),
+            self.install_needed(),
+            self.see_images_toggle(),
+            self.see_images_missing(),
+            self.see_images_ready(),
+            self.shared_model_file(),
+            self.edit_own_model(),
+            self.own_model_row(),
+            self.rules_only_short(),
+            self.nothing_installed(),
+            self.installed_using(),
+            self.installed_count(),
+            self.remove_switches(),
+            self.remove_rules_only(),
+            self.remove_no_model(),
+        ]);
+        v
+    }
+
     pub fn font_failed(&self) -> &'static str {
         self.pick([
             "이 글꼴은 쓸 수 없어 기본 글꼴(Pretendard)로 표시합니다",
@@ -2381,7 +2704,7 @@ mod u2_tests {
                     "render_job",
                     "render_consent",
                     "render_remove",
-                    "render_card",
+                    "render_feature_actions",
                 ],
             ),
             (

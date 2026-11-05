@@ -1268,10 +1268,14 @@ fn a_launch_during_another_install_is_counted_later() {
     let mut draw = || {
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
+                let mut ai = ai_file_manager::config::AiConfig::default();
+                let mut search = ai_file_manager::search::models::SearchConfig::default();
                 hub.render(
                     ui,
                     ctx,
                     &ai_file_manager::i18n::I18n::new(ai_file_manager::config::Language::Korean),
+                    &mut ai,
+                    &mut search,
                 )
             });
         });

@@ -38,7 +38,7 @@ use crate::secrets::SecretString;
 
 use super::child::{self, PidRecord};
 use super::installer;
-use super::launch::{self, EmbedChoice, ModelFile, NotReady, Role, ServerLaunch};
+use super::launch::{self, EmbedChoice, ModelFile, NotReady, PurposePrefs, Role, ServerLaunch};
 use super::lock::{RuntimeLock, RUNTIME_BUSY};
 use super::manifest::Feature;
 use super::store::{FileSet, InstalledState, Layout};
@@ -1657,6 +1657,28 @@ impl Worker {
         }
     }
 
+    /// A saved model that is missing or the wrong kind is not an error: the
+    /// purpose uses the first installed model that fits. Say so in the log.
+    fn note_ignored_model(&self, role: Role, state: &InstalledState, prefs: &PurposePrefs) {
+        if !matches!(role, Role::Vision | Role::Script) {
+            return;
+        }
+        let Some(id) = prefs.active_models.get(role.alias()) else {
+            return;
+        };
+        let ok = Feature::from_id(id).is_some_and(|f| {
+            role.features().contains(&f)
+                && role.allowed_kinds().contains(&f.kind())
+                && state.features.contains_key(f.id())
+        });
+        if !ok {
+            self.shared.log(&format!(
+                "[app] ignoring saved model '{id}' for {}; it is missing or not for this purpose",
+                role.alias()
+            ));
+        }
+    }
+
     fn start(&mut self, role: Role, check_update: bool) {
         {
             let mut g = self.shared.lock();
@@ -1698,18 +1720,26 @@ impl Worker {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let reader = *self.shared.reader.lock().unwrap_or_else(|e| e.into_inner());
-        let launch =
-            match launch::plan_launch_for(self.layout(), &state, role, embed.as_ref(), reader) {
-                Ok(l) => l,
-                Err(NotReady::NotInstalled) => {
-                    self.release();
-                    return self.finish(role, Err(RuntimeError::NotInstalled(role)));
-                }
-                Err(NotReady::Broken(why)) => {
-                    self.release();
-                    return self.finish(role, Err(RuntimeError::Broken(role, why)));
-                }
-            };
+        let prefs = current_purpose_prefs();
+        self.note_ignored_model(role, &state, &prefs);
+        let launch = match launch::plan_with_prefs(
+            self.layout(),
+            &state,
+            role,
+            embed.as_ref(),
+            reader,
+            &prefs,
+        ) {
+            Ok(l) => l,
+            Err(NotReady::NotInstalled) => {
+                self.release();
+                return self.finish(role, Err(RuntimeError::NotInstalled(role)));
+            }
+            Err(NotReady::Broken(why)) => {
+                self.release();
+                return self.finish(role, Err(RuntimeError::Broken(role, why)));
+            }
+        };
         let mut last = String::new();
         for _ in 0..PORT_TRIES {
             match self.spawn_and_wait(&launch) {
@@ -2343,6 +2373,46 @@ fn serves_alias(port: u16, key: &SecretString, alias: &str) -> bool {
 }
 
 static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Arc<RuntimeSupervisor>>>> = OnceLock::new();
+
+fn purpose_slot() -> &'static Mutex<PurposePrefs> {
+    static SLOT: OnceLock<Mutex<PurposePrefs>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(PurposePrefs::default()))
+}
+
+/// The purpose choices the next launch will read. The install list publishes
+/// them; a launch that happens first still sees the default (no saved model,
+/// image toggle unset), which is the previous behaviour.
+pub fn current_purpose_prefs() -> PurposePrefs {
+    purpose_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Which purposes need their server started again because the saved model changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PurposePrefChange {
+    pub classify: bool,
+    pub vision: bool,
+    pub script: bool,
+}
+
+/// Remembers `prefs` for the next launch. Returns which purposes changed, so a
+/// running server of that purpose can be stopped and started on the new model.
+pub fn publish_purpose_prefs(prefs: PurposePrefs) -> PurposePrefChange {
+    let mut slot = purpose_slot().lock().unwrap_or_else(|e| e.into_inner());
+    let old = slot.clone();
+    *slot = prefs.clone();
+    PurposePrefChange {
+        classify: old.see_images != prefs.see_images
+            || old.active_models.get(Role::Classify.alias())
+                != prefs.active_models.get(Role::Classify.alias()),
+        vision: old.active_models.get(Role::Vision.alias())
+            != prefs.active_models.get(Role::Vision.alias()),
+        script: old.active_models.get(Role::Script.alias())
+            != prefs.active_models.get(Role::Script.alias()),
+    }
+}
 
 fn registry() -> MutexGuard<'static, HashMap<PathBuf, Arc<RuntimeSupervisor>>> {
     REGISTRY
