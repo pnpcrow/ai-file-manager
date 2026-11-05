@@ -373,6 +373,9 @@ pub struct Needle3Engine {
     /// but does not forget that the session applied a rename (Elektro #4).
     /// A folder change or a Needle3 tab change does not clear the set.
     rename_session_paths: HashSet<PathBuf>,
+    /// Folders whose `.*.aifm-rename-*` leftovers were already reclaimed this
+    /// process. The rename tab scans the open folder once, not its children.
+    rename_orphan_dirs: HashSet<PathBuf>,
     /// Names the image model suggested, per image (or why it gave none).
     image_names: HashMap<PathBuf, Result<String, String>>,
     image_names_job: Option<vision::Running>,
@@ -415,6 +418,7 @@ impl Default for Needle3Engine {
             rename_step_edit: None,
             rename_apply_armed: false,
             rename_session_paths: HashSet::new(),
+            rename_orphan_dirs: HashSet::new(),
             image_names: HashMap::new(),
             image_names_job: None,
             image_names_note: None,
@@ -782,8 +786,9 @@ impl Needle3Engine {
             let parent = entry.path.parent().unwrap_or_else(|| Path::new("."));
             let proposed_path = parent.join(&new_name);
             let changed = new_name != entry.name;
-            let prior_step_changed =
-                folded.prior_step_changed || self.rename_session_paths.contains(&entry.path);
+            // `session_has`, not `HashSet::contains`: Windows compares these
+            // paths ASCII-case-insensitively, the same way image rows do.
+            let prior_step_changed = folded.prior_step_changed || self.session_has(&entry.path);
 
             self.rename_proposals.push(RenameProposal {
                 original_path: entry.path.clone(),
@@ -919,6 +924,28 @@ impl Needle3Engine {
     fn note_session_rename(&mut self, from: &Path, to: &Path) {
         self.rename_session_paths.retain(|p| !paths_equal(p, from));
         self.rename_session_paths.insert(to.to_path_buf());
+    }
+
+    /// Reclaims rename temps in `dir` once per folder this process.
+    /// Returns whether the disk changed. A folder that cannot be read is left
+    /// unchecked so a later visit can try again. See [`reclaim_orphans_in`].
+    fn reclaim_rename_orphans(&mut self, dir: &Path, is_ko: bool) -> bool {
+        if self
+            .rename_orphan_dirs
+            .iter()
+            .any(|seen| paths_equal(seen, dir))
+        {
+            return false;
+        }
+        let Some(report) = reclaim_orphans_in(dir) else {
+            return false;
+        };
+        self.rename_orphan_dirs.insert(dir.to_path_buf());
+        if report.restored.is_empty() && report.quarantined.is_empty() {
+            return false;
+        }
+        self.status_message = Some(rename_orphan_status(is_ko, &report));
+        true
     }
 
     /// Keeps the image model's names (or why it gave none) for the next plans.
@@ -1606,6 +1633,13 @@ impl Needle3Engine {
 
         let mut disk_changed = false;
         let mut open = self.open_modal;
+
+        // A crash mid-rename leaves `.{name}.aifm-rename-*` in this folder.
+        // Reclaim those on the next visit to the rename tab (the next launch's
+        // first time this folder is opened there). Other tabs do not scan.
+        if open && self.active_tab == 1 && self.reclaim_rename_orphans(current_dir, is_ko) {
+            disk_changed = true;
+        }
 
         egui::Window::new(i18n.needle3_title())
             .open(&mut open)
@@ -3015,6 +3049,160 @@ fn fresh_staging_path(src: &Path, taken: &[PathBuf]) -> PathBuf {
         }
     }
     parent.join(format!(".{base}.aifm-rename-overflow"))
+}
+
+/// What [`reclaim_rename_orphans`] did in one folder.
+struct OrphanReclaim {
+    /// Intended names put back, or already holding these bytes so the temp went away.
+    restored: Vec<String>,
+    /// Intended name and the aside name, when the intended name had other bytes.
+    quarantined: Vec<(String, String)>,
+}
+
+/// Puts back `.*.aifm-rename-*` left in `dir` by a crash during Apply.
+///
+/// The temp name is `.{intended}.aifm-rename-{n}` ([`fresh_staging_path`]). That
+/// intended name is the file the batch had parked. It is restored when the name
+/// is free, or when that file already has the same bytes (the temp is removed).
+/// Different bytes stay on disk under a quarantine name and are reported.
+/// Children of `dir` are not scanned. [`move_path`] runs only through
+/// [`rename_onto_free`], so an occupied name is never replaced.
+fn reclaim_orphans_in(dir: &Path) -> Option<OrphanReclaim> {
+    let rd = fs::read_dir(dir).ok()?;
+    let mut orphans = Vec::new();
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if intended_name_from_orphan(&name).is_some() {
+            orphans.push(entry.path());
+        }
+    }
+    orphans.sort();
+    let mut report = OrphanReclaim {
+        restored: Vec::new(),
+        quarantined: Vec::new(),
+    };
+    for orphan in orphans {
+        let Some(name) = orphan.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(intended) = intended_name_from_orphan(name) else {
+            continue;
+        };
+        reclaim_one_orphan(dir, &orphan, intended, &mut report);
+    }
+    Some(report)
+}
+
+fn reclaim_one_orphan(dir: &Path, orphan: &Path, intended: &str, report: &mut OrphanReclaim) {
+    let target = dir.join(intended);
+    if target.parent() != Some(dir) {
+        return;
+    }
+    if !target.exists() {
+        if rename_onto_free(orphan, &target).is_ok() {
+            report.restored.push(intended.to_string());
+            return;
+        }
+    } else if same_file_bytes(orphan, &target) && fs::remove_file(orphan).is_ok() {
+        report.restored.push(intended.to_string());
+        return;
+    }
+    let qpath = quarantine_path(dir, intended);
+    let qname = qpath
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| format!("{intended}.aifm-orphan"));
+    if rename_onto_free(orphan, &qpath).is_ok() {
+        report.quarantined.push((intended.to_string(), qname));
+    }
+}
+
+/// `.{intended}.aifm-rename-{n}` or `.{intended}.aifm-rename-overflow`.
+/// Anything else, including a name in a different shape, is not an orphan.
+fn intended_name_from_orphan(file_name: &str) -> Option<&str> {
+    let rest = file_name.strip_prefix('.')?;
+    let mark = ".aifm-rename-";
+    let idx = rest.rfind(mark)?;
+    if idx == 0 {
+        return None;
+    }
+    let intended = &rest[..idx];
+    let suffix = &rest[idx + mark.len()..];
+    if intended.is_empty() || intended == "." || intended == ".." || intended.contains(['/', '\\'])
+    {
+        return None;
+    }
+    let suffix_ok =
+        suffix == "overflow" || (!suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()));
+    suffix_ok.then_some(intended)
+}
+
+fn quarantine_path(dir: &Path, intended: &str) -> PathBuf {
+    let first = dir.join(format!("{intended}.aifm-orphan"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..10_000u32 {
+        let path = dir.join(format!("{intended}.aifm-orphan-{n}"));
+        if !path.exists() {
+            return path;
+        }
+    }
+    dir.join(format!("{intended}.aifm-orphan-overflow"))
+}
+
+fn same_file_bytes(a: &Path, b: &Path) -> bool {
+    match (fs::read(a), fs::read(b)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+fn rename_orphan_status(is_ko: bool, report: &OrphanReclaim) -> String {
+    let restored = report.restored.join(", ");
+    let aside = report
+        .quarantined
+        .iter()
+        .map(|(intended, name)| format!("{intended} → {name}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    match (report.restored.is_empty(), report.quarantined.is_empty()) {
+        (false, true) => {
+            if is_ko {
+                format!("↩ 이름 바꾸기 임시 파일을 원래 이름으로 되돌렸습니다: {restored}")
+            } else {
+                format!("↩ Restored rename temporary files to the intended name: {restored}")
+            }
+        }
+        (true, false) => {
+            if is_ko {
+                format!("⚠ 원래 이름이 이미 있어 임시 파일을 따로 옮겨 두었습니다: {aside}")
+            } else {
+                format!(
+                    "⚠ The intended name is already in use. Moved the temporary file aside: {aside}"
+                )
+            }
+        }
+        _ => {
+            if is_ko {
+                format!(
+                    "↩ 임시 파일을 되돌렸습니다: {restored}. ⚠ 이미 있는 이름은 따로 옮겼습니다: {aside}"
+                )
+            } else {
+                format!(
+                    "↩ Restored rename temporary files: {restored}. ⚠ Moved aside because the name is already in use: {aside}"
+                )
+            }
+        }
+    }
 }
 
 /// Same file. Windows paths compare case-insensitively; other platforms do not.
@@ -4612,8 +4800,10 @@ mod tests {
     }
 
     /// Suffixes are decided once, after every step. A suffix between steps
-    /// would turn `same_2` into `P_same2` when `_` is removed; the final pass
-    /// keeps `P_same_2`.
+    /// would turn `same_2` into `same2` when `_` is removed; the final pass
+    /// keeps `same_2`. Confirm is a peer chain (`Copy of same.txt` → `same.txt`,
+    /// `same.txt` → `same_2.txt`): both byte strings survive. A bare sequential
+    /// `move_path` would write COPY over ORIG before ORIG is parked.
     #[test]
     fn collision_suffix_runs_once_after_the_full_stack() {
         let dir = tempfile::tempdir().unwrap();
@@ -4630,7 +4820,8 @@ mod tests {
             ..Default::default()
         };
         assert!(n3.add_rename_step(&entries, false));
-        n3.rename_custom_prefix = "P_".into();
+        // This step deletes `_`. It would eat a suffix written between steps.
+        n3.rename_custom_prefix.clear();
         n3.rename_custom_find = "_".into();
         n3.rename_custom_replace.clear();
         assert!(n3.add_rename_step(&entries, false));
@@ -4639,7 +4830,8 @@ mod tests {
             .iter()
             .map(|p| p.proposed_name.as_str())
             .collect();
-        assert_eq!(names, ["P_same.txt", "P_same_2.txt"]);
+        assert_eq!(names, ["same.txt", "same_2.txt"]);
+        assert_ne!(names[1], "same2.txt");
         assert!(proposal(&n3, "Copy of same.txt").prior_step_changed);
         assert!(!proposal(&n3, "same.txt").prior_step_changed);
         assert_eq!(fs::read(&copy).unwrap(), b"COPY");
@@ -4648,18 +4840,18 @@ mod tests {
 
         n3.arm_rename_apply();
         assert_eq!(fs::read(&copy).unwrap(), b"COPY");
+        assert_eq!(fs::read(&same).unwrap(), b"ORIG");
         assert_eq!(n3.confirm_rename_apply(false), 2);
-        assert_eq!(fs::read(dir.path().join("P_same.txt")).unwrap(), b"COPY");
-        assert_eq!(fs::read(dir.path().join("P_same_2.txt")).unwrap(), b"ORIG");
+        assert_eq!(fs::read(dir.path().join("same.txt")).unwrap(), b"COPY");
+        assert_eq!(fs::read(dir.path().join("same_2.txt")).unwrap(), b"ORIG");
         assert!(!copy.exists());
-        assert!(!same.exists());
-        assert_eq!(names_on_disk(dir.path()), ["P_same.txt", "P_same_2.txt"]);
+        assert_eq!(names_on_disk(dir.path()), ["same.txt", "same_2.txt"]);
         assert_eq!(n3.rename_undo_stack.len(), 1);
         assert_eq!(n3.undo_last_rename(false), 2);
         assert_eq!(fs::read(&copy).unwrap(), b"COPY");
         assert_eq!(fs::read(&same).unwrap(), b"ORIG");
-        assert!(!dir.path().join("P_same.txt").exists());
-        assert!(!dir.path().join("P_same_2.txt").exists());
+        assert!(!dir.path().join("same_2.txt").exists());
+        assert!(n3.rename_undo_stack.is_empty());
     }
 
     /// Session Apply and an earlier stacked step each set the flag, including
@@ -4835,5 +5027,456 @@ mod tests {
         n3.generate_rename_plan(&entries, false);
         assert_eq!(proposal(&n3, "notes.txt").proposed_name, folded.name);
         assert_eq!(names_on_disk(dir.path()), ["notes.txt"]);
+    }
+
+    fn frame_rename_tab(n3: &mut Needle3Engine, dir: &Path, tab: usize) -> bool {
+        n3.open_modal = true;
+        n3.active_tab = tab;
+        let ctx = egui::Context::default();
+        let changed = std::cell::Cell::new(false);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let mut ai = crate::config::AiConfig::default();
+        let mut search = crate::search::models::SearchConfig::default();
+        let i18n = I18n::new(crate::config::Language::English);
+        let _ = ctx.run(input, |ctx| {
+            changed.set(n3.render_window(ctx, dir, &[], &mut ai, &mut search, &i18n, false));
+        });
+        changed.get()
+    }
+
+    /// A temp left after a crash is put back when the rename tab opens.
+    /// The organize tab does not scan. Same bytes already at the intended name
+    /// drop the temp; a normal file in the folder stays.
+    #[test]
+    fn a_staged_rename_orphan_is_restored_when_the_rename_tab_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let orphan = dir.path().join(".notes.txt.aifm-rename-0");
+        fs::write(&orphan, b"HELLO").unwrap();
+        fs::write(dir.path().join("other.txt"), b"SAME").unwrap();
+        let same = dir.path().join(".other.txt.aifm-rename-overflow");
+        fs::write(&same, b"SAME").unwrap();
+        fs::write(dir.path().join("keep.txt"), b"KEEP").unwrap();
+
+        let mut n3 = Needle3Engine::default();
+        assert!(!frame_rename_tab(&mut n3, dir.path(), 0));
+        assert!(orphan.is_file());
+        assert!(same.is_file());
+        assert!(n3.status_message.is_none());
+
+        assert!(frame_rename_tab(&mut n3, dir.path(), 1));
+        assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"HELLO");
+        assert!(!orphan.exists());
+        assert_eq!(fs::read(dir.path().join("other.txt")).unwrap(), b"SAME");
+        assert!(!same.exists());
+        assert_eq!(fs::read(dir.path().join("keep.txt")).unwrap(), b"KEEP");
+        let status = n3.status_message.clone().unwrap();
+        assert!(status.contains("notes.txt"), "{status}");
+        assert!(status.contains("other.txt"), "{status}");
+        assert!(!status.to_lowercase().contains("aside"), "{status}");
+
+        n3.status_message = None;
+        assert!(!frame_rename_tab(&mut n3, dir.path(), 1));
+        assert!(n3.status_message.is_none());
+        assert_eq!(fs::read(dir.path().join("keep.txt")).unwrap(), b"KEEP");
+    }
+
+    /// Different bytes at the intended name are not replaced. The temp moves
+    /// aside and the status names that file. A later visit leaves it there.
+    #[test]
+    fn a_conflicting_rename_orphan_is_moved_aside_with_a_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("notes.txt"), b"KEEP").unwrap();
+        let orphan = dir.path().join(".notes.txt.aifm-rename-1");
+        fs::write(&orphan, b"TEMP").unwrap();
+        let mut n3 = Needle3Engine::default();
+        assert!(n3.reclaim_rename_orphans(dir.path(), false));
+        assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"KEEP");
+        assert!(!orphan.exists());
+        let aside = dir.path().join("notes.txt.aifm-orphan");
+        assert_eq!(fs::read(&aside).unwrap(), b"TEMP");
+        let status = n3.status_message.clone().unwrap();
+        assert!(status.contains("notes.txt.aifm-orphan"), "{status}");
+        assert!(status.contains("already"), "{status}");
+        assert!(status.contains("aside"), "{status}");
+
+        let mut again = Needle3Engine::default();
+        assert!(!again.reclaim_rename_orphans(dir.path(), false));
+        assert_eq!(fs::read(&aside).unwrap(), b"TEMP");
+        assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"KEEP");
+        assert!(again.status_message.is_none());
+
+        let dir_ko = tempfile::tempdir().unwrap();
+        fs::write(dir_ko.path().join("notes.txt"), b"KEEP").unwrap();
+        fs::write(dir_ko.path().join(".notes.txt.aifm-rename-0"), b"TEMP").unwrap();
+        let mut nko = Needle3Engine::default();
+        assert!(nko.reclaim_rename_orphans(dir_ko.path(), true));
+        let status = nko.status_message.unwrap();
+        assert!(status.contains("따로"), "{status}");
+        assert!(status.contains("notes.txt.aifm-orphan"), "{status}");
+        assert_eq!(
+            fs::read(dir_ko.path().join("notes.txt.aifm-orphan")).unwrap(),
+            b"TEMP"
+        );
+        assert_eq!(fs::read(dir_ko.path().join("notes.txt")).unwrap(), b"KEEP");
+    }
+
+    /// A matching name in a child folder, or a name that is not the temp shape,
+    /// is not a leftover of this folder's rename.
+    #[test]
+    fn a_rename_orphan_in_another_folder_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        let buried = nested.join(".notes.txt.aifm-rename-0");
+        fs::write(&buried, b"BURIED").unwrap();
+        let lookalike = dir.path().join("notes.txt.aifm-rename-0");
+        fs::write(&lookalike, b"PLAIN").unwrap();
+        let weird = dir.path().join(".notes.txt.aifm-rename-nope");
+        fs::write(&weird, b"WEIRD").unwrap();
+        fs::write(dir.path().join("stay.txt"), b"STAY").unwrap();
+        let mut n3 = Needle3Engine::default();
+        assert!(!n3.reclaim_rename_orphans(dir.path(), false));
+        assert!(n3.status_message.is_none());
+        assert_eq!(fs::read(&buried).unwrap(), b"BURIED");
+        assert_eq!(fs::read(&lookalike).unwrap(), b"PLAIN");
+        assert_eq!(fs::read(&weird).unwrap(), b"WEIRD");
+        assert_eq!(fs::read(dir.path().join("stay.txt")).unwrap(), b"STAY");
+        assert!(!dir.path().join("notes.txt").exists());
+    }
+
+    /// Deleting a step above the one being edited keeps that step under the
+    /// edit, and the preview is the remaining fold. A later delete does not
+    /// move an earlier edit. Deleting the edited step clears it.
+    #[test]
+    fn deleting_an_earlier_step_keeps_the_later_edit_on_that_step() {
+        let (dir, entries) = folder(&["notes_2026.txt"]);
+        let src = dir.path().join("notes_2026.txt");
+        let mut n3 = Needle3Engine {
+            rename_mode: SmartRenameMode::AutoClean,
+            rename_custom_find: "2026".into(),
+            rename_custom_replace: "1999".into(),
+            ..Default::default()
+        };
+        assert!(n3.add_rename_step(&entries, false));
+        n3.rename_custom_find.clear();
+        n3.rename_custom_replace.clear();
+        n3.rename_custom_prefix = "p_".into();
+        assert!(n3.add_rename_step(&entries, false));
+        n3.rename_custom_prefix.clear();
+        n3.rename_custom_find = "notes".into();
+        n3.rename_custom_replace = "memo".into();
+        assert!(n3.add_rename_step(&entries, false));
+        assert_eq!(
+            proposal(&n3, "notes_2026.txt").proposed_name,
+            "p_memo_1999.txt"
+        );
+        assert!(n3.begin_rename_step_edit(2));
+        assert!(n3.delete_rename_step(0, &entries, false));
+        assert_eq!(n3.rename_steps.len(), 2);
+        assert_eq!(n3.rename_step_edit, Some(1));
+        assert_eq!(n3.rename_steps[0].prefix, "p_");
+        assert!(n3.rename_steps[0].find.is_empty());
+        assert_eq!(n3.rename_steps[1].find, "notes");
+        assert_eq!(n3.rename_steps[1].replace, "memo");
+        assert_eq!(
+            proposal(&n3, "notes_2026.txt").proposed_name,
+            "p_memo_2026.txt"
+        );
+        assert_eq!(fs::read(&src).unwrap(), b"x");
+        assert!(n3.rename_undo_stack.is_empty());
+
+        n3.rename_custom_replace = "letter".into();
+        n3.note_rename_bar_changed(&entries, false);
+        assert_eq!(n3.rename_step_edit, Some(1));
+        assert_eq!(n3.rename_steps[0].prefix, "p_");
+        assert!(n3.rename_steps[0].replace.is_empty());
+        assert_eq!(n3.rename_steps[1].replace, "letter");
+        assert_eq!(
+            proposal(&n3, "notes_2026.txt").proposed_name,
+            "p_letter_2026.txt"
+        );
+        assert_eq!(names_on_disk(dir.path()), ["notes_2026.txt"]);
+
+        let (dir2, entries2) = folder(&["notes_2026.txt"]);
+        let mut later = Needle3Engine {
+            rename_mode: SmartRenameMode::AutoClean,
+            rename_custom_find: "2026".into(),
+            rename_custom_replace: "1999".into(),
+            ..Default::default()
+        };
+        assert!(later.add_rename_step(&entries2, false));
+        later.rename_custom_find.clear();
+        later.rename_custom_replace.clear();
+        later.rename_custom_prefix = "p_".into();
+        assert!(later.add_rename_step(&entries2, false));
+        later.rename_custom_prefix.clear();
+        later.rename_custom_find = "notes".into();
+        later.rename_custom_replace = "memo".into();
+        assert!(later.add_rename_step(&entries2, false));
+        assert!(later.begin_rename_step_edit(0));
+        assert!(later.delete_rename_step(2, &entries2, false));
+        assert_eq!(later.rename_step_edit, Some(0));
+        assert_eq!(later.rename_steps[0].replace, "1999");
+        later.rename_custom_replace = "2001".into();
+        later.note_rename_bar_changed(&entries2, false);
+        assert_eq!(later.rename_steps[0].replace, "2001");
+        assert_eq!(later.rename_steps[1].prefix, "p_");
+        assert_eq!(
+            proposal(&later, "notes_2026.txt").proposed_name,
+            "p_notes_2001.txt"
+        );
+        assert!(dir2.path().join("notes_2026.txt").is_file());
+
+        assert!(n3.begin_rename_step_edit(1));
+        assert!(n3.delete_rename_step(1, &entries, false));
+        assert_eq!(n3.rename_step_edit, None);
+        assert_eq!(n3.rename_steps.len(), 1);
+        assert_eq!(n3.rename_steps[0].prefix, "p_");
+        assert_eq!(
+            proposal(&n3, "notes_2026.txt").proposed_name,
+            "p_notes_2026.txt"
+        );
+    }
+
+    fn add_step_button(n3: &mut Needle3Engine) -> (bool, bool) {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let i18n = I18n::new(crate::config::Language::English);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 900.0),
+            )),
+            time: Some(1.0),
+            ..Default::default()
+        };
+        let entries = Vec::new();
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                n3.render_rename_steps(ui, &entries, &i18n);
+            });
+        });
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let add = update.nodes.iter().find_map(|(_, node)| {
+            (node.role() == egui::accesskit::Role::Button && node.name()? == "Add step")
+                .then(|| node.is_disabled())
+        });
+        let warning = update.nodes.iter().any(|(_, node)| {
+            node.name()
+                .is_some_and(|name| name.contains("At most 10 steps"))
+        });
+        (add.expect("Add step button"), warning)
+    }
+
+    /// At 10 steps the Add control is disabled and the cap warning is shown.
+    /// Nine steps still offer Add. The 11th is already refused by `add_rename_step`.
+    #[test]
+    fn add_step_is_disabled_when_the_stack_is_full() {
+        let mut full = Needle3Engine {
+            rename_steps: vec![step(SmartRenameMode::AutoClean, "", "", ""); MAX_RENAME_STEPS],
+            ..Default::default()
+        };
+        let (disabled, warning) = add_step_button(&mut full);
+        assert!(disabled);
+        assert!(warning);
+        assert_eq!(full.rename_steps.len(), MAX_RENAME_STEPS);
+
+        let mut nine = Needle3Engine {
+            rename_steps: vec![step(SmartRenameMode::AutoClean, "", "", ""); MAX_RENAME_STEPS - 1],
+            ..Default::default()
+        };
+        let (disabled, warning) = add_step_button(&mut nine);
+        assert!(!disabled);
+        assert!(!warning);
+    }
+
+    /// AutoClean / find-replace reads the session through `session_has`.
+    /// A mutant that makes `session_has` return false fails this and
+    /// `a_session_apply_stays_marked_after_undo`. On Windows a different ASCII
+    /// case is the same file; elsewhere it is not.
+    #[test]
+    fn find_replace_generate_marks_a_session_path_the_way_the_platform_does() {
+        let (_dir, entries) = folder(&["notes_2026.txt"]);
+        let path = entries[0].path.clone();
+        let mut n3 = Needle3Engine {
+            rename_mode: SmartRenameMode::AutoClean,
+            rename_custom_find: "2026".into(),
+            rename_custom_replace: "1999".into(),
+            ..Default::default()
+        };
+        let other_case = path.parent().unwrap().join("NOTES_2026.TXT");
+        n3.rename_session_paths.insert(other_case);
+        n3.generate_rename_plan(&entries, false);
+        #[cfg(windows)]
+        assert!(proposal(&n3, "notes_2026.txt").prior_step_changed);
+        #[cfg(not(windows))]
+        assert!(!proposal(&n3, "notes_2026.txt").prior_step_changed);
+
+        n3.rename_session_paths.insert(path);
+        n3.generate_rename_plan(&entries, false);
+        assert!(proposal(&n3, "notes_2026.txt").prior_step_changed);
+        assert_eq!(
+            proposal(&n3, "notes_2026.txt").proposed_name,
+            "notes_1999.txt"
+        );
+    }
+
+    /// The session set stores the file's current path. A second Apply drops the
+    /// previous one and leaves an unrelated mark in place.
+    #[test]
+    fn a_later_rename_forgets_the_previous_session_path() {
+        let mut n3 = Needle3Engine::default();
+        let a = PathBuf::from("/tmp/a.txt");
+        let b = PathBuf::from("/tmp/b.txt");
+        let c = PathBuf::from("/tmp/c.txt");
+        let other = PathBuf::from("/tmp/other.txt");
+        n3.note_session_rename(Path::new("/tmp/old.txt"), &a);
+        n3.note_session_rename(Path::new("/tmp/x.txt"), &other);
+        n3.note_session_rename(&a, &b);
+        assert!(n3.session_has(&b));
+        assert!(n3.session_has(&other));
+        assert!(!n3.session_has(&a));
+        assert_eq!(n3.rename_session_paths.len(), 2);
+        n3.note_session_rename(&b, &c);
+        assert!(n3.session_has(&c));
+        assert!(!n3.session_has(&b));
+        assert!(n3.session_has(&other));
+        assert_eq!(n3.rename_session_paths.len(), 2);
+        #[cfg(windows)]
+        {
+            let upper = PathBuf::from(r"C:\dir\Notes.TXT");
+            let lower = PathBuf::from(r"C:\dir\notes.txt");
+            let next = PathBuf::from(r"C:\dir\next.txt");
+            n3.note_session_rename(Path::new(r"C:\dir\old.txt"), &upper);
+            n3.note_session_rename(&lower, &next);
+            assert!(n3.session_has(&next));
+            assert!(!n3.session_has(&upper));
+            assert!(!n3.session_has(&lower));
+        }
+    }
+
+    /// An unticked row is not renamed. `||` flipped to `&&` on the skip would
+    /// rename it because the paths differ.
+    #[test]
+    fn an_unticked_rename_is_not_applied() {
+        let (dir, _) = folder(&["a.txt", "b.txt"]);
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        fs::write(&a, b"AAA").unwrap();
+        fs::write(&b, b"BBB").unwrap();
+        let mut skipped = planned_rename(&a, &dir.path().join("a2.txt"));
+        skipped.selected = false;
+        let mut n3 = Needle3Engine {
+            rename_proposals: vec![skipped, planned_rename(&b, &dir.path().join("b2.txt"))],
+            ..Default::default()
+        };
+        n3.arm_rename_apply();
+        assert_eq!(n3.confirm_rename_apply(false), 1);
+        assert_eq!(fs::read(&a).unwrap(), b"AAA");
+        assert!(!dir.path().join("a2.txt").exists());
+        assert_eq!(fs::read(dir.path().join("b2.txt")).unwrap(), b"BBB");
+        assert!(!b.exists());
+    }
+
+    /// A failed undo stays on the stack as the pairs that did not move, so a
+    /// later undo can finish them. The file that did move is not undone twice.
+    #[test]
+    fn a_failed_undo_stays_on_the_stack_for_a_later_retry() {
+        let (dir, _) = folder(&["a.txt", "b.txt"]);
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        fs::write(&a, b"AAA").unwrap();
+        fs::write(&b, b"BBB").unwrap();
+        let a2 = dir.path().join("a2.txt");
+        let b2 = dir.path().join("b2.txt");
+        let mut n3 = Needle3Engine {
+            rename_proposals: vec![planned_rename(&a, &a2), planned_rename(&b, &b2)],
+            ..Default::default()
+        };
+        n3.arm_rename_apply();
+        assert_eq!(n3.confirm_rename_apply(false), 2);
+        fs::write(&a, b"BLOCK").unwrap();
+        assert_eq!(n3.undo_last_rename(false), 1);
+        assert_eq!(fs::read(&b).unwrap(), b"BBB");
+        assert!(!b2.exists());
+        assert_eq!(fs::read(&a2).unwrap(), b"AAA");
+        assert_eq!(fs::read(&a).unwrap(), b"BLOCK");
+        assert_eq!(n3.rename_undo_stack.len(), 1);
+        let status = n3.status_message.clone().unwrap();
+        assert!(status.contains("a2.txt"), "{status}");
+        assert!(status.contains("a.txt"), "{status}");
+        assert!(!status.contains("b2.txt"), "{status}");
+        fs::remove_file(&a).unwrap();
+        assert_eq!(n3.undo_last_rename(false), 1);
+        assert_eq!(fs::read(&a).unwrap(), b"AAA");
+        assert!(!a2.exists());
+        assert_eq!(fs::read(&b).unwrap(), b"BBB");
+        assert!(!b2.exists());
+        assert!(n3.rename_undo_stack.is_empty());
+    }
+
+    /// Staging skips a temp that is already on disk and one this batch already
+    /// chose. Those bytes stay. The rename still lands on a free temp.
+    #[test]
+    fn staging_skips_temps_that_exist_or_were_already_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("notes.txt");
+        fs::write(&src, b"NOTES").unwrap();
+        let occupied = dir.path().join(".notes.txt.aifm-rename-0");
+        fs::write(&occupied, b"KEEP0").unwrap();
+        let taken = dir.path().join(".notes.txt.aifm-rename-1");
+        let got = fresh_staging_path(&src, &[taken]);
+        assert_eq!(got, dir.path().join(".notes.txt.aifm-rename-2"));
+        assert_eq!(fs::read(&occupied).unwrap(), b"KEEP0");
+
+        fs::write(dir.path().join(".notes.txt.aifm-rename-1"), b"KEEP1").unwrap();
+        fs::write(dir.path().join(".notes.txt.aifm-rename-2"), b"KEEP2").unwrap();
+        let done = dir.path().join("done.txt");
+        let mut n3 = Needle3Engine {
+            rename_proposals: vec![planned_rename(&src, &done)],
+            ..Default::default()
+        };
+        n3.arm_rename_apply();
+        assert_eq!(n3.confirm_rename_apply(false), 1);
+        assert_eq!(fs::read(&done).unwrap(), b"NOTES");
+        assert!(!src.exists());
+        assert_eq!(fs::read(&occupied).unwrap(), b"KEEP0");
+        assert_eq!(
+            fs::read(dir.path().join(".notes.txt.aifm-rename-1")).unwrap(),
+            b"KEEP1"
+        );
+        assert_eq!(
+            fs::read(dir.path().join(".notes.txt.aifm-rename-2")).unwrap(),
+            b"KEEP2"
+        );
+    }
+
+    /// `rename_onto_free` moves onto a free path and refuses one that exists,
+    /// including when the caller did not check first.
+    #[test]
+    fn rename_onto_free_moves_only_when_the_destination_is_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.txt");
+        let free = dir.path().join("free.txt");
+        let busy = dir.path().join("busy.txt");
+        fs::write(&src, b"SRC").unwrap();
+        fs::write(&busy, b"BUSY").unwrap();
+        assert!(rename_onto_free(&src, &busy).is_err());
+        assert_eq!(fs::read(&src).unwrap(), b"SRC");
+        assert_eq!(fs::read(&busy).unwrap(), b"BUSY");
+        assert!(rename_onto_free(&src, &free).is_ok());
+        assert_eq!(fs::read(&free).unwrap(), b"SRC");
+        assert!(!src.exists());
+        assert!(rename_onto_free(&free, &free).is_ok());
+        assert_eq!(fs::read(&free).unwrap(), b"SRC");
     }
 }
