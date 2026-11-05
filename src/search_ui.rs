@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -69,7 +70,7 @@ impl Models for NoModels {
     fn embed(&self, _: &EmbedModel, _: &[String], _: bool) -> Result<Vec<Vec<f32>>, String> {
         Err("local AI is off".into())
     }
-    fn read_question(&self, _: &ChatRequest) -> Result<String, String> {
+    fn read_question(&self, _: &ChatRequest, _: &AtomicBool) -> Result<String, String> {
         Err("local AI is off".into())
     }
 }
@@ -276,9 +277,10 @@ impl ContentSearch {
         }
     }
 
-    /// The search switch was turned off. The engine drops the tab and the
-    /// result is cleared, so turning the switch back on does not flash the old
-    /// result. The question the user was typing stays.
+    /// The search switch was turned off. The engine drops the tab, stops a
+    /// question read still in flight, and the result is cleared, so turning the
+    /// switch back on does not flash the old result or a late answer. The
+    /// question the user was typing stays.
     /// Closing the file tab still goes through [`ContentSearch::end_tab`], which
     /// drops the entry. Doing that here would throw the question away.
     fn pause(&mut self, tab: u64) {
@@ -1239,6 +1241,7 @@ fn reader_label(f: Feature) -> &'static str {
 mod tests {
     use super::*;
     use crate::search::models::QWEN3_ID;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn own_models_get_unique_ids_from_their_names() {
@@ -1964,5 +1967,136 @@ mod tests {
         cs.end_tab(8);
         assert!(!cs.keeps_tab(8), "closing the tab kept the entry");
         assert!(cs.keeps_tab(9), "another tab was removed");
+    }
+
+    /// A question read that blocks until it is stopped.
+    struct HoldRead {
+        in_flight: AtomicUsize,
+        reads: AtomicUsize,
+        finished: AtomicBool,
+    }
+
+    impl HoldRead {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                in_flight: AtomicUsize::new(0),
+                reads: AtomicUsize::new(0),
+                finished: AtomicBool::new(false),
+            })
+        }
+    }
+
+    impl Models for HoldRead {
+        fn embed(&self, _: &EmbedModel, _: &[String], _: bool) -> Result<Vec<Vec<f32>>, String> {
+            Err("no model".into())
+        }
+
+        fn read_question(&self, _: &ChatRequest, stop: &AtomicBool) -> Result<String, String> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.in_flight.fetch_add(1, Ordering::SeqCst);
+            let end = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < end && !stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            self.finished.store(true, Ordering::SeqCst);
+            // A successful payload. Turning search off must not show it.
+            Ok(r#"{"date":"none","n":0,"month":0,"year":0,"kind":"none","sort":"newest","exclude":[]}"#.into())
+        }
+    }
+
+    /// Turning the switch off while a question is being read stops that read.
+    /// The typed question stays, a late answer is not shown, and turning the
+    /// switch back on does not search again.
+    #[test]
+    fn turning_search_off_stops_the_question_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("docs");
+        let search = tmp.path().join("search");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::create_dir_all(&search).unwrap();
+        let hold = HoldRead::new();
+        let engine = Engine::start(
+            Settings {
+                root: docs.clone(),
+                search_root: search,
+                dictionary: None,
+                model: None,
+                read_questions: true,
+            },
+            hold.clone(),
+            Arc::new(|| {}),
+        );
+        let mut cs = ContentSearch::default();
+        cs.engines.push((Instant::now(), engine));
+        cs.tabs.insert(
+            8,
+            TabSearch {
+                on: true,
+                question: "고양이 무거운 거".into(),
+                root: docs.clone(),
+                ..TabSearch::default()
+            },
+        );
+        let ctx = egui::Context::default();
+        cs.ask(8, &ctx);
+        let until = Instant::now() + Duration::from_secs(5);
+        while hold.in_flight.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < until, "the question read did not start");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(hold.reads.load(Ordering::SeqCst), 1);
+        let i18n = I18n::new(crate::config::Language::English);
+        let started = Instant::now();
+        press_toggle(&mut cs, 8, &docs, &i18n, &ctx, 1.0);
+        let off = &cs.tabs[&8];
+        assert!(!off.on);
+        assert_eq!(off.question, "고양이 무거운 거");
+        assert!(off.answer.is_none());
+        assert!(off.current.is_none());
+        assert!(!off.searching);
+        let until = started + Duration::from_secs(2);
+        while !hold.finished.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < until,
+                "the question read was still running after the switch was turned off"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stopping the read took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(hold.in_flight.load(Ordering::SeqCst), 0);
+        let mut hub = ModelInstallerHub::new(None);
+        let cfg = AppConfig::default();
+        let until = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < until {
+            cs.sync(&cfg, &mut hub);
+            assert!(
+                cs.tabs[&8].answer.is_none(),
+                "a late answer was shown after the switch was turned off"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            cs.engines.len(),
+            1,
+            "collecting the late answer dropped the engine"
+        );
+        press_toggle(&mut cs, 8, &docs, &i18n, &ctx, 20.0);
+        cs.sync(&cfg, &mut hub);
+        let on = &cs.tabs[&8];
+        assert!(on.on, "search stayed off");
+        assert_eq!(on.question, "고양이 무거운 거");
+        assert!(on.answer.is_none(), "turning search on showed an answer");
+        assert!(on.current.is_none(), "turning search on started a search");
+        assert!(!on.searching);
+        assert_eq!(
+            hold.reads.load(Ordering::SeqCst),
+            1,
+            "turning search on read the question again"
+        );
     }
 }
