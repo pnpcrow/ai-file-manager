@@ -1931,6 +1931,68 @@ mod screen_reader_tests {
         );
     }
 
+    /// Checking the box is a layout change, so the studio saves. A checkbox
+    /// that flips the flag without reporting `changed` would not.
+    #[test]
+    fn hiding_the_orphan_notice_reports_a_layout_change() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut cfg = AppConfig::default();
+        let mut theme = ThemeLayoutEditorState {
+            open: true,
+            active_tab: 1,
+            ..ThemeLayoutEditorState::default()
+        };
+        let label = "이름 바꾸기 임시 파일 회수 안내 숨기기";
+        let screen = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 2400.0),
+        ));
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = theme.render_window(ctx, &mut cfg, false);
+            },
+        );
+        let id = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on")
+            .nodes
+            .into_iter()
+            .find(|(_, n)| {
+                n.role() == Role::CheckBox
+                    && n.name().map(|s| s.to_string()).as_deref() == Some(label)
+            })
+            .map(|(id, _)| id)
+            .expect("hide-notice checkbox");
+        let mut changed = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![egui::Event::AccessKitActionRequest(
+                    egui::accesskit::ActionRequest {
+                        action: egui::accesskit::Action::Default,
+                        target: id,
+                        data: None,
+                    },
+                )],
+                ..Default::default()
+            },
+            |ctx| {
+                changed = theme.render_window(ctx, &mut cfg, false);
+            },
+        );
+        assert!(
+            changed,
+            "checking the box must be returned as a change so the settings are saved"
+        );
+        assert!(cfg.layout.notice_hide.rename_orphan);
+    }
+
     /// The number beside icon scale steps by a hundredth of 0.8–1.8. A step of 1
     /// sends 1.2 to the top of the range in one click (히나타, PR #38).
     #[test]

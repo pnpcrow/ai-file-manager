@@ -18,6 +18,7 @@ use eframe::egui;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -376,8 +377,13 @@ pub struct Needle3Engine {
     /// The folder already scanned for the rename tab's current visit. Cleared
     /// when that tab is hidden and after Apply or Undo, so opening the tab
     /// again looks for temps a later Apply left behind. A scan that found
-    /// nothing still counts, but only until the visit ends.
+    /// nothing, or one that could not move a temp, still counts until the
+    /// visit ends, so an open tab does not scan every frame.
     rename_orphan_visit: Option<PathBuf>,
+    /// Temps this process already failed to put back or move aside. Not
+    /// cleared when the visit ends: a later visit skips them instead of
+    /// reading them again. The next launch starts empty and may try once more.
+    rename_orphan_failed: HashSet<String>,
     /// Temps already described in a status line this process. The same file
     /// is not announced again. A new temp still is.
     rename_orphan_announced: HashSet<String>,
@@ -427,6 +433,7 @@ impl Default for Needle3Engine {
             rename_apply_armed: false,
             rename_session_paths: HashSet::new(),
             rename_orphan_visit: None,
+            rename_orphan_failed: HashSet::new(),
             rename_orphan_announced: HashSet::new(),
             rename_orphan_notice: None,
             image_names: HashMap::new(),
@@ -937,16 +944,19 @@ impl Needle3Engine {
     }
 
     /// Reclaims rename temps in `dir`. Returns whether the disk changed.
-    /// A folder that cannot be read is left unchecked so a later visit can try
-    /// again. A finished scan, including one that found nothing, is remembered
-    /// only for the current rename-tab visit ([`Self::end_rename_orphan_visit`]).
+    /// A folder that cannot be read is left unchecked so a later frame can try
+    /// again. Any scan that could read the folder, including one that found
+    /// nothing or could not move a temp, is remembered for this visit
+    /// ([`Self::end_rename_orphan_visit`]). A temp that could not be moved is
+    /// remembered for the whole process and is not tried again.
     /// See [`reclaim_orphans_in`].
     fn reclaim_rename_orphans(&mut self, dir: &Path, is_ko: bool, hide_notice: bool) -> bool {
-        let Some(report) = reclaim_orphans_in(dir) else {
+        let Some(report) = reclaim_orphans_in(dir, &self.rename_orphan_failed) else {
             return false;
         };
-        if !report.unfinished {
-            self.rename_orphan_visit = Some(dir.to_path_buf());
+        self.rename_orphan_visit = Some(dir.to_path_buf());
+        for id in &report.failed {
+            self.rename_orphan_failed.insert(id.clone());
         }
         let disk_changed = !report.restored.is_empty() || !report.quarantined.is_empty();
         if !disk_changed {
@@ -964,13 +974,23 @@ impl Needle3Engine {
             self.rename_orphan_announced.insert(id.clone());
         }
         let status = rename_orphan_status(is_ko, &report);
+        // Apply or Undo just wrote its own line. Reclaim still happened;
+        // replacing that line would hide it.
+        let keep_other = self
+            .status_message
+            .as_ref()
+            .is_some_and(|cur| self.rename_orphan_notice.as_ref() != Some(cur));
+        if keep_other {
+            return true;
+        }
         self.rename_orphan_notice = Some(status.clone());
         self.status_message = Some(status);
         true
     }
 
     /// Forgets the current visit and drops the orphan line if it is still the
-    /// status on screen. Another status (Apply, Undo) stays.
+    /// status on screen. Another status (Apply, Undo) stays. Temps this
+    /// process failed to move stay in `rename_orphan_failed`.
     fn end_rename_orphan_visit(&mut self) {
         self.rename_orphan_visit = None;
         self.drop_orphan_notice();
@@ -3117,7 +3137,10 @@ struct OrphanReclaim {
     /// Identity of each temp this pass restored or moved aside, so the same
     /// file is not announced again.
     acted: Vec<String>,
-    /// A temp is still in place because the move failed. The visit stays open.
+    /// Temps that could not be moved. Remembered for the process, not only
+    /// this visit.
+    failed: Vec<String>,
+    /// A temp is still in place because the move failed.
     unfinished: bool,
 }
 
@@ -3129,7 +3152,7 @@ struct OrphanReclaim {
 /// Different bytes stay on disk under a quarantine name and are reported.
 /// Children of `dir` are not scanned. [`move_path`] runs only through
 /// [`rename_onto_free`], so an occupied name is never replaced.
-fn reclaim_orphans_in(dir: &Path) -> Option<OrphanReclaim> {
+fn reclaim_orphans_in(dir: &Path, already_failed: &HashSet<String>) -> Option<OrphanReclaim> {
     let rd = fs::read_dir(dir).ok()?;
     let mut orphans = Vec::new();
     for entry in rd.flatten() {
@@ -3151,6 +3174,7 @@ fn reclaim_orphans_in(dir: &Path) -> Option<OrphanReclaim> {
         restored: Vec::new(),
         quarantined: Vec::new(),
         acted: Vec::new(),
+        failed: Vec::new(),
         unfinished: false,
     };
     for orphan in orphans {
@@ -3160,15 +3184,23 @@ fn reclaim_orphans_in(dir: &Path) -> Option<OrphanReclaim> {
         let Some(intended) = intended_name_from_orphan(name) else {
             continue;
         };
-        reclaim_one_orphan(dir, &orphan, intended, &mut report);
+        reclaim_one_orphan(dir, &orphan, intended, already_failed, &mut report);
     }
     Some(report)
 }
 
-fn reclaim_one_orphan(dir: &Path, orphan: &Path, intended: &str, report: &mut OrphanReclaim) {
+fn reclaim_one_orphan(
+    dir: &Path,
+    orphan: &Path,
+    intended: &str,
+    already_failed: &HashSet<String>,
+    report: &mut OrphanReclaim,
+) {
     let target = dir.join(intended);
-    // `==` misses a Windows path that differs only by case, so a temp whose
-    // parent is this folder would be skipped. [`paths_equal`] folds that.
+    // `target` is `dir.join(intended)`. On Linux that parent compares equal
+    // to `dir` with `==`, and [`paths_equal`] is `==` there. On Windows `==`
+    // is case-sensitive, so a folder that differs only by case would be
+    // skipped. `paths_equal` folds that.
     let Some(parent) = target.parent() else {
         return;
     };
@@ -3176,6 +3208,10 @@ fn reclaim_one_orphan(dir: &Path, orphan: &Path, intended: &str, report: &mut Or
         return;
     }
     let fingerprint = temp_fingerprint(orphan);
+    // This process already failed to move this temp. Do not read it again.
+    if already_failed.contains(&fingerprint) {
+        return;
+    }
     if !target.exists() {
         if rename_onto_free(orphan, &target).is_ok() {
             report.restored.push(intended.to_string());
@@ -3197,6 +3233,7 @@ fn reclaim_one_orphan(dir: &Path, orphan: &Path, intended: &str, report: &mut Or
         report.acted.push(fingerprint);
         return;
     }
+    report.failed.push(fingerprint);
     report.unfinished = true;
 }
 
@@ -3248,11 +3285,72 @@ fn quarantine_path(dir: &Path, intended: &str) -> PathBuf {
     dir.join(format!("{intended}.aifm-orphan-overflow"))
 }
 
+#[cfg(test)]
+thread_local! {
+    static SAME_FILE_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn same_file_reads() -> u32 {
+    SAME_FILE_READS.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn reset_same_file_reads() {
+    SAME_FILE_READS.with(|c| c.set(0));
+}
+
+/// Whether `a` and `b` have the same bytes. Lengths are compared first.
+/// The contents are read in chunks, so a large pair is not loaded whole.
 fn same_file_bytes(a: &Path, b: &Path) -> bool {
-    match (fs::read(a), fs::read(b)) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => false,
+    #[cfg(test)]
+    SAME_FILE_READS.with(|c| c.set(c.get().saturating_add(1)));
+    let Ok(meta_a) = fs::metadata(a) else {
+        return false;
+    };
+    let Ok(meta_b) = fs::metadata(b) else {
+        return false;
+    };
+    if !meta_a.is_file() || !meta_b.is_file() || meta_a.len() != meta_b.len() {
+        return false;
     }
+    let Ok(mut file_a) = fs::File::open(a) else {
+        return false;
+    };
+    let Ok(mut file_b) = fs::File::open(b) else {
+        return false;
+    };
+    let mut buf_a = [0u8; 64 * 1024];
+    let mut buf_b = [0u8; 64 * 1024];
+    loop {
+        let read_a = match read_chunk(&mut file_a, &mut buf_a) {
+            Ok(n) => n,
+            Err(_) => return false,
+        };
+        let read_b = match read_chunk(&mut file_b, &mut buf_b) {
+            Ok(n) => n,
+            Err(_) => return false,
+        };
+        if read_a != read_b || buf_a[..read_a] != buf_b[..read_b] {
+            return false;
+        }
+        if read_a == 0 {
+            return true;
+        }
+    }
+}
+
+fn read_chunk(file: &mut fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
 }
 
 fn rename_orphan_status(is_ko: bool, report: &OrphanReclaim) -> String {
@@ -5328,11 +5426,203 @@ mod tests {
         assert!(!frame_rename_tab(&mut n3, dir.path(), 1));
         assert!(orphan.is_file());
         assert_eq!(n3.execute_rename_plan(false), 0);
+        let apply_status = n3.status_message.clone().unwrap();
         assert!(frame_rename_tab(&mut n3, dir.path(), 1));
         assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"HELLO");
+        // The Apply line is newer than the reclaim. It stays.
+        assert_eq!(n3.status_message.as_deref(), Some(apply_status.as_str()));
+        assert!(
+            !apply_status.to_lowercase().contains("aifm"),
+            "{apply_status}"
+        );
+    }
+
+    /// Puts owner write back so the temp directory can be removed.
+    #[cfg(unix)]
+    struct ResetDirMode(PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for ResetDirMode {
+        fn drop(&mut self) {
+            let Ok(meta) = fs::metadata(&self.0) else {
+                return;
+            };
+            let mut perms = meta.permissions();
+            use std::os::unix::fs::PermissionsExt;
+            perms.set_mode(0o755);
+            let _ = fs::set_permissions(&self.0, perms);
+        }
+    }
+
+    /// A directory that cannot be written still counts as scanned. The failed
+    /// temp is not read again on the next frame, nor on a later visit.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_quarantine_is_not_retried_while_the_tab_stays_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("notes.txt"), b"KEEP").unwrap();
+        let orphan = dir.path().join(".notes.txt.aifm-rename-0");
+        fs::write(&orphan, b"TEMP-BYTES").unwrap();
+        let mut perms = fs::metadata(dir.path()).unwrap().permissions();
+        perms.set_mode(0o555);
+        fs::set_permissions(dir.path(), perms).unwrap();
+        let _writable = ResetDirMode(dir.path().to_path_buf());
+
+        reset_same_file_reads();
+        let mut n3 = Needle3Engine::default();
+        assert!(!frame_rename_tab(&mut n3, dir.path(), 1));
+        assert!(orphan.is_file());
+        assert!(n3.rename_orphan_visit.is_some());
+        assert!(n3.rename_orphan_failed.contains(&temp_fingerprint(&orphan)));
+        let reads = same_file_reads();
+        assert!(reads >= 1, "the first scan compares the occupied name");
+
+        assert!(!frame_rename_tab(&mut n3, dir.path(), 1));
+        assert_eq!(same_file_reads(), reads);
+        assert!(orphan.is_file());
+        assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"KEEP");
+
+        assert!(!frame_rename_tab(&mut n3, dir.path(), 0));
+        assert!(n3.rename_orphan_visit.is_none());
+        assert!(!n3.rename_orphan_failed.is_empty());
+        assert!(!frame_rename_tab(&mut n3, dir.path(), 1));
+        assert_eq!(
+            same_file_reads(),
+            reads,
+            "a later visit skips the temp this process already failed"
+        );
+        assert!(orphan.is_file());
+
+        let mut perms = fs::metadata(dir.path()).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(dir.path(), perms).unwrap();
+        let other = dir.path().join(".other.txt.aifm-rename-0");
+        fs::write(&other, b"NEW").unwrap();
+        assert!(!frame_rename_tab(&mut n3, dir.path(), 0));
+        assert!(frame_rename_tab(&mut n3, dir.path(), 1));
+        assert_eq!(fs::read(dir.path().join("other.txt")).unwrap(), b"NEW");
+        assert!(orphan.is_file(), "the failed temp is not tried again");
+        assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"KEEP");
         let status = n3.status_message.clone().unwrap();
+        assert!(status.contains("other.txt"), "{status}");
         assert!(status.to_lowercase().contains("aifm"), "{status}");
-        assert!(status.to_lowercase().contains("restored"), "{status}");
+    }
+
+    /// Undo, closing the window, and a different folder each end or replace
+    /// the visit. A path that cannot be listed is not marked. Hiding the
+    /// notice still reclaims. The fingerprint includes length and path.
+    #[test]
+    fn orphan_visits_follow_the_tab_and_failed_temps_stay_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut n3 = Needle3Engine::default();
+        assert!(!frame_rename_tab(&mut n3, dir.path(), 1));
+        assert!(n3.rename_orphan_visit.is_some());
+
+        n3.rename_undo_stack
+            .push(vec![(dir.path().join("gone-a"), dir.path().join("gone-b"))]);
+        let _ = n3.undo_last_rename(false);
+        assert!(n3.rename_orphan_visit.is_none());
+        let undo_status = n3.status_message.clone();
+        n3.end_rename_orphan_visit();
+        assert_eq!(n3.status_message, undo_status);
+
+        n3.rename_orphan_notice = Some("orphan-line".into());
+        n3.status_message = Some("orphan-line".into());
+        n3.rename_orphan_visit = Some(dir.path().to_path_buf());
+        n3.end_rename_orphan_visit();
+        assert!(n3.status_message.is_none());
+        assert!(n3.rename_orphan_visit.is_none());
+
+        n3.rename_orphan_visit = Some(dir.path().to_path_buf());
+        n3.open_modal = false;
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let notices = NoticeHide::default();
+        let mut ai = crate::config::AiConfig::default();
+        let mut search = crate::search::models::SearchConfig::default();
+        let i18n = I18n::new(crate::config::Language::English);
+        let _ = ctx.run(input, |ctx| {
+            let _ = n3.render_window(
+                ctx,
+                dir.path(),
+                &[],
+                &mut ai,
+                &mut search,
+                &i18n,
+                false,
+                &notices,
+            );
+        });
+        assert!(n3.rename_orphan_visit.is_none());
+
+        let not_a_dir = dir.path().join("notes.txt");
+        fs::write(&not_a_dir, b"x").unwrap();
+        assert!(!n3.reclaim_rename_orphans(&not_a_dir, false, false));
+        assert!(n3.rename_orphan_visit.is_none());
+
+        let other = tempfile::tempdir().unwrap();
+        fs::write(other.path().join(".notes.txt.aifm-rename-0"), b"HI").unwrap();
+        assert!(!frame_rename_tab(&mut n3, dir.path(), 1));
+        assert!(frame_rename_tab(&mut n3, other.path(), 1));
+        assert_eq!(fs::read(other.path().join("notes.txt")).unwrap(), b"HI");
+        assert!(n3
+            .rename_orphan_visit
+            .as_ref()
+            .is_some_and(|p| paths_equal(p, other.path())));
+
+        let hidden = tempfile::tempdir().unwrap();
+        fs::write(hidden.path().join(".kept.txt.aifm-rename-1"), b"KEEP").unwrap();
+        let mut hidden_n = Needle3Engine::default();
+        assert!(frame_rename_tab_hiding(
+            &mut hidden_n,
+            hidden.path(),
+            1,
+            true
+        ));
+        assert_eq!(fs::read(hidden.path().join("kept.txt")).unwrap(), b"KEEP");
+        assert!(hidden_n.status_message.is_none());
+
+        let short = dir.path().join(".a.txt.aifm-rename-0");
+        let long = dir.path().join(".a.txt.aifm-rename-1");
+        let elsewhere = dir.path().join(".b.txt.aifm-rename-0");
+        fs::write(&short, b"hello").unwrap();
+        fs::write(&long, b"hello!").unwrap();
+        fs::write(&elsewhere, b"hello").unwrap();
+        let stamp = fs::metadata(&short).unwrap().modified().unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&long)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&elsewhere)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        assert_ne!(temp_fingerprint(&short), temp_fingerprint(&long));
+        assert_ne!(temp_fingerprint(&short), temp_fingerprint(&elsewhere));
+
+        let mut big_a = vec![7u8; 70_000];
+        let big_b = big_a.clone();
+        let left = dir.path().join("left.bin");
+        let right = dir.path().join("right.bin");
+        fs::write(&left, &big_a).unwrap();
+        fs::write(&right, &big_b).unwrap();
+        assert!(same_file_bytes(&left, &right));
+        big_a[69_999] = 9;
+        fs::write(&right, &big_a).unwrap();
+        assert!(!same_file_bytes(&left, &right));
+        fs::write(&right, b"short").unwrap();
+        assert!(!same_file_bytes(&left, &right));
     }
 
     /// The same temp announced once is not announced again, even if a later
@@ -5494,12 +5784,14 @@ mod tests {
             restored: Vec::new(),
             quarantined: Vec::new(),
             acted: Vec::new(),
+            failed: Vec::new(),
             unfinished: false,
         };
         reclaim_one_orphan(
             dir.path(),
             &orphan,
             &intended.display().to_string(),
+            &HashSet::new(),
             &mut report,
         );
         assert!(report.restored.is_empty());
