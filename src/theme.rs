@@ -1276,6 +1276,39 @@ impl ThemeLayoutEditorState {
                 .changed();
         });
 
+        ui.separator();
+        ui.heading(i18n.pick([
+            "안내 숨기기",
+            "Hide notices",
+            "案内を隠す",
+            "隐藏提示",
+            "Ocultar avisos",
+            "Hinweise ausblenden",
+        ]));
+        ui.small(i18n.pick([
+            "체크한 안내는 표시하지 않습니다. 파일 회수는 그대로 합니다.",
+            "Checked notices are not shown. Reclaim still runs.",
+            "チェックした案内は表示しません。ファイルの回収はそのまま行います。",
+            "勾选的提示不再显示。文件仍会收回。",
+            "Los avisos marcados no se muestran. La recuperación sigue haciéndose.",
+            "Markierte Hinweise werden nicht angezeigt. Die Wiederherstellung läuft weiter.",
+        ]));
+        ui.horizontal_wrapped(|ui| {
+            changed |= ui
+                .checkbox(
+                    &mut layout.notice_hide.rename_orphan,
+                    i18n.pick([
+                        "이름 바꾸기 임시 파일 회수 안내 숨기기",
+                        "Hide the rename temporary-file reclaim notice",
+                        "名前変更の一時ファイル回収の案内を隠す",
+                        "隐藏重命名临时文件收回提示",
+                        "Ocultar el aviso de recuperación de temporales de renombrado",
+                        "Hinweis zur Rückholung temporärer Umbenennungsdateien ausblenden",
+                    ]),
+                )
+                .changed();
+        });
+
         changed
     }
 
@@ -1857,6 +1890,44 @@ mod screen_reader_tests {
                 .iter()
                 .any(|(r, n, _)| *r == Role::CheckBox && n == "새 폴더"),
             "toolbar: {heard:?}"
+        );
+    }
+
+    /// The hide-notices group is one checkbox per notice, bound to the layout
+    /// flag. Checking it is what the rename tab reads.
+    #[test]
+    fn the_hide_notices_group_toggles_the_rename_orphan_line() {
+        let ctx = egui::Context::default();
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.layout.notice_hide.rename_orphan);
+        let mut theme = ThemeLayoutEditorState {
+            open: true,
+            active_tab: 1,
+            ..ThemeLayoutEditorState::default()
+        };
+        let label = "이름 바꾸기 임시 파일 회수 안내 숨기기";
+        let heard = crate::ui_kit::heard(&ctx, |ctx| {
+            let _ = theme.render_window(ctx, &mut cfg, false);
+        });
+        assert!(
+            heard.iter().any(|(_, n, _)| n == "안내 숨기기"),
+            "heading: {heard:?}"
+        );
+        assert!(
+            heard.iter().any(|(r, n, t)| {
+                *r == Role::CheckBox && n == label && *t == Some(egui::accesskit::Toggled::False)
+            }),
+            "{heard:?}"
+        );
+        cfg.layout.notice_hide.rename_orphan = true;
+        let heard = crate::ui_kit::heard(&ctx, |ctx| {
+            let _ = theme.render_window(ctx, &mut cfg, false);
+        });
+        assert!(
+            heard.iter().any(|(r, n, t)| {
+                *r == Role::CheckBox && n == label && *t == Some(egui::accesskit::Toggled::True)
+            }),
+            "{heard:?}"
         );
     }
 

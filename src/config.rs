@@ -114,6 +114,21 @@ pub struct LayoutConfig {
     /// When true (default), buttons use a modern borderless flat/ghost design with smooth hover highlights.
     #[serde(default = "default_true")]
     pub borderless_buttons: bool,
+    /// Which status lines the user has chosen to hide. Missing in files saved
+    /// before the group existed: every notice is shown.
+    #[serde(default)]
+    pub notice_hide: NoticeHide,
+}
+
+/// Flags for the settings group "안내 숨기기". Each field hides one notice.
+/// Add a field here when another notice should be optional; the default is to
+/// show it. The work behind the notice still runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct NoticeHide {
+    /// The rename tab's line when a `.{name}.aifm-rename-*` file is restored
+    /// or moved aside. The file is still reclaimed. Default: shown.
+    pub rename_orphan: bool,
 }
 
 impl Default for LayoutConfig {
@@ -139,6 +154,7 @@ impl Default for LayoutConfig {
             split_ratio: 0.5,
             show_button_labels: false,
             borderless_buttons: true,
+            notice_hide: NoticeHide::default(),
         }
     }
 }
@@ -3551,8 +3567,27 @@ mod tests {
         assert_eq!(layout.tty_position, DockPosition::Bottom);
         assert_eq!(layout.ai_sidebar_width, 420.0);
         assert!(layout.show_nav_sidebar && layout.show_preview_pane);
+        assert!(
+            !layout.notice_hide.rename_orphan,
+            "a file from before the hide-notices group still shows notices"
+        );
         let saved = serde_json::to_string(&layout).unwrap();
         assert!(!saved.contains("ai_sidebar_position"), "{saved}");
+    }
+
+    /// Hiding one notice is saved with the other layout settings and does not
+    /// hide a notice the file never mentioned.
+    #[test]
+    fn hiding_the_rename_orphan_notice_roundtrips() {
+        let mut layout = LayoutConfig::default();
+        assert!(!layout.notice_hide.rename_orphan);
+        layout.notice_hide.rename_orphan = true;
+        let saved = serde_json::to_string(&layout).unwrap();
+        let loaded: LayoutConfig = serde_json::from_str(&saved).unwrap();
+        assert!(loaded.notice_hide.rename_orphan);
+        let partial = r#"{"notice_hide":{}}"#;
+        let loaded: LayoutConfig = serde_json::from_str(partial).unwrap();
+        assert!(!loaded.notice_hide.rename_orphan);
     }
 
     /// A new install follows the system theme; a file saved before the setting
