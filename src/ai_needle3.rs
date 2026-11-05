@@ -221,11 +221,17 @@ impl SmartRenameMode {
     }
 }
 
+/// How many rename conditions one preview may stack (Elektro, 2026-11-05).
+///
+/// An 11th step is refused by [`Needle3Engine::add_rename_step`] and ignored by
+/// [`fold_rename_steps`]. Empty `rename_steps` is not zero conditions: the bar
+/// is that one step. See [`Needle3Engine::steps_to_fold`].
+const MAX_RENAME_STEPS: usize = 10;
+
 /// One rename condition folded onto a file name.
 ///
-/// PR-4 previews zero or one of these (the rename bar is that one step).
-/// PR-4b stacks them, at most ten in total (Elektro, 2026-11-05), and folds the
-/// list with [`fold_rename_steps`]. Collision suffixes stay outside the fold.
+/// Every [`SmartRenameMode`] is allowed, including find/replace and prefix.
+/// [`fold_rename_steps`] runs the list. Collision suffixes stay outside the fold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RenameStep {
     mode: SmartRenameMode,
@@ -250,10 +256,11 @@ pub struct RenameProposal {
     pub never_overwrite: bool,
     /// This row's name was already changed before the suggestion shown here.
     ///
-    /// PR-4 sets this when the file was Applied earlier in this session (memory
-    /// only, while the app is up). PR-4b also sets it when an earlier stacked
-    /// step already changed the disk name. The preview grid is the only place
-    /// it is shown.
+    /// The flag is the OR of two marks. A session Apply remembers the file in
+    /// `rename_session_paths` while the process is up (a folder or tab switch
+    /// does not clear it). An earlier stacked step sets it when the name
+    /// entering the last folded step is no longer the disk name. The preview
+    /// grid is the only place it is shown.
     pub prior_step_changed: bool,
 }
 
@@ -348,14 +355,23 @@ pub struct Needle3Engine {
     pub rename_custom_replace: String,
     pub rename_proposals: Vec<RenameProposal>,
     pub rename_undo_stack: Vec<Vec<(PathBuf, PathBuf)>>,
-    /// Stacked steps for the preview. Empty means the bar (mode, prefix, find,
-    /// replace) is the single step. PR-4 never stores more than one; PR-4b appends.
+    /// Stacked steps for the preview, length 0..=[`MAX_RENAME_STEPS`].
+    ///
+    /// Empty means the bar (mode, prefix, find, replace) is the single step.
+    /// The grid then tracks the bar, and nothing is stored. That is the PR-4
+    /// preview. Once a step is stored, this list is the whole fold: the bar is
+    /// only a draft until Add step or an edit writes it in. Add, edit, and
+    /// delete refresh the preview and do not rename.
     rename_steps: Vec<RenameStep>,
+    /// `Some(index)` while the bar is editing `rename_steps[index]`.
+    /// Bar changes write through and refresh the preview. They do not rename.
+    rename_step_edit: Option<usize>,
     /// Apply was clicked and is waiting for confirm. Disk and proposals stay.
     rename_apply_armed: bool,
     /// Files this process has already renamed with Apply, at their current path.
     /// Memory only: nothing is written to disk for the mark. Undo moves the path
     /// but does not forget that the session applied a rename (Elektro #4).
+    /// A folder change or a Needle3 tab change does not clear the set.
     rename_session_paths: HashSet<PathBuf>,
     /// Names the image model suggested, per image (or why it gave none).
     image_names: HashMap<PathBuf, Result<String, String>>,
@@ -396,6 +412,7 @@ impl Default for Needle3Engine {
             rename_proposals: Vec::new(),
             rename_undo_stack: Vec::new(),
             rename_steps: Vec::new(),
+            rename_step_edit: None,
             rename_apply_armed: false,
             rename_session_paths: HashSet::new(),
             image_names: HashMap::new(),
@@ -719,7 +736,9 @@ impl Needle3Engine {
     pub fn generate_rename_plan(&mut self, entries: &[FileEntry], is_ko: bool) {
         // Editing the preview drops a confirmation that was about the old rows.
         self.rename_apply_armed = false;
-        if self.rename_mode == SmartRenameMode::ImageContent {
+        // Image names are the empty-stack bar only. A stored step, including
+        // ImageContent, goes through `apply_step` (that mode keeps the stem).
+        if self.rename_steps.is_empty() && self.rename_mode == SmartRenameMode::ImageContent {
             self.rename_proposals =
                 image_name_plan(entries, &self.image_names, &self.rename_proposals, is_ko);
             self.stamp_session_priors();
@@ -780,14 +799,94 @@ impl Needle3Engine {
         }
     }
 
-    /// The steps a preview folds. PR-4 passes zero or one: none stored means the
-    /// bar is the single step, and a stored step (the seam PR-4b will grow) is
-    /// folded on its own. Only the first stored step is used until the stack UI exists.
+    /// The steps a preview folds: the bar, or the stored list, and never more
+    /// than [`MAX_RENAME_STEPS`].
+    ///
+    /// Empty `rename_steps` means the bar is the one step. Change the bar and
+    /// the grid updates; nothing is stored. That is the single-step preview.
+    /// A non-empty list is the whole fold. The bar is not an extra step until
+    /// [`Self::add_rename_step`] or an edit stores it. Steps past the cap are
+    /// left out here, and [`fold_rename_steps`] drops them again.
     fn steps_to_fold(&self) -> Vec<RenameStep> {
-        match self.rename_steps.first() {
-            Some(step) => vec![step.clone()],
-            None => vec![self.bar_step()],
+        if self.rename_steps.is_empty() {
+            vec![self.bar_step()]
+        } else {
+            self.rename_steps
+                .iter()
+                .take(MAX_RENAME_STEPS)
+                .cloned()
+                .collect()
         }
+    }
+
+    /// Appends the bar to the stack and refreshes the preview.
+    ///
+    /// The first add stores the bar that was already the live step, so the
+    /// names stay the same. The next add folds the new bar onto those names.
+    /// At [`MAX_RENAME_STEPS`] this is a no-op: the list, the preview, and the
+    /// disk stay, and the status line says the 11th was not added.
+    /// Does not call [`Self::execute_rename_plan`] or undo.
+    fn add_rename_step(&mut self, entries: &[FileEntry], is_ko: bool) -> bool {
+        if self.rename_steps.len() >= MAX_RENAME_STEPS {
+            self.status_message = Some(if is_ko {
+                "이름 바꾸기 단계는 최대 10개입니다. 11번째는 추가하지 않았습니다.".to_string()
+            } else {
+                "A rename stack holds at most 10 steps. The 11th was not added.".to_string()
+            });
+            return false;
+        }
+        self.rename_steps.push(self.bar_step());
+        self.rename_step_edit = None;
+        self.generate_rename_plan(entries, is_ko);
+        true
+    }
+
+    /// Loads step `index` into the bar. Later bar edits write back into it.
+    fn begin_rename_step_edit(&mut self, index: usize) -> bool {
+        let Some(step) = self.rename_steps.get(index) else {
+            return false;
+        };
+        self.rename_mode = step.mode;
+        self.rename_custom_prefix = step.prefix.clone();
+        self.rename_custom_find = step.find.clone();
+        self.rename_custom_replace = step.replace.clone();
+        self.rename_step_edit = Some(index);
+        true
+    }
+
+    /// Stops editing. The stored step and the disk stay as they are.
+    fn finish_rename_step_edit(&mut self) {
+        self.rename_step_edit = None;
+    }
+
+    /// Copies the bar into the step being edited, then rebuilds the preview.
+    /// With no edit in progress the stored list is left alone, so a draft bar
+    /// does not become an extra fold. Does not rename.
+    fn note_rename_bar_changed(&mut self, entries: &[FileEntry], is_ko: bool) {
+        if let Some(index) = self.rename_step_edit {
+            if index < self.rename_steps.len() {
+                self.rename_steps[index] = self.bar_step();
+            } else {
+                self.rename_step_edit = None;
+            }
+        }
+        self.generate_rename_plan(entries, is_ko);
+    }
+
+    /// Drops step `index` and refreshes the preview from what remains.
+    /// An empty list falls back to the bar as the one step. Does not rename.
+    fn delete_rename_step(&mut self, index: usize, entries: &[FileEntry], is_ko: bool) -> bool {
+        if index >= self.rename_steps.len() {
+            return false;
+        }
+        self.rename_steps.remove(index);
+        self.rename_step_edit = match self.rename_step_edit {
+            Some(editing) if editing == index => None,
+            Some(editing) if editing > index => Some(editing - 1),
+            other => other,
+        };
+        self.generate_rename_plan(entries, is_ko);
+        true
     }
 
     fn bar_step(&self) -> RenameStep {
@@ -875,7 +974,9 @@ impl Needle3Engine {
                 self.add_image_names(out.answers);
                 self.image_names_note = out.note;
                 self.image_names_install_hint = out.install_hint;
-                if self.rename_mode == SmartRenameMode::ImageContent {
+                // A stack is not replaced by image names when a run finishes.
+                if self.rename_steps.is_empty() && self.rename_mode == SmartRenameMode::ImageContent
+                {
                     self.generate_rename_plan(entries, is_ko);
                 }
             }
@@ -1907,6 +2008,155 @@ impl Needle3Engine {
         }
     }
 
+    /// Step list: add, edit, and delete refresh the preview only.
+    /// Confirm Apply, later, is what writes the final names.
+    fn render_rename_steps(&mut self, ui: &mut egui::Ui, entries: &[FileEntry], i18n: &I18n) {
+        let is_ko = i18n.is_ko();
+        let step_count = self.rename_steps.len();
+        let editing = self.rename_step_edit;
+        let summaries: Vec<String> = self
+            .rename_steps
+            .iter()
+            .map(|step| rename_step_summary(step, i18n))
+            .collect();
+        let edit_label = i18n.pick(["편집", "Edit", "編集", "编辑", "Editar", "Bearbeiten"]);
+        let delete_label = i18n.pick(["삭제", "Delete", "削除", "删除", "Eliminar", "Löschen"]);
+        let done_label = i18n.pick([
+            "편집 끝",
+            "Done editing",
+            "編集を終える",
+            "完成编辑",
+            "Terminar edición",
+            "Bearbeiten beenden",
+        ]);
+
+        let mut add_clicked = false;
+        let mut done_clicked = false;
+        let mut edit_clicked = None;
+        let mut delete_clicked = None;
+
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(i18n.pick([
+                    "쌓인 단계",
+                    "Stacked steps",
+                    "積み重ねた段階",
+                    "已堆叠的步骤",
+                    "Pasos apilados",
+                    "Gestapelte Schritte",
+                ]));
+                ui.label(
+                    i18n.pick([
+                        "단계 {}/10",
+                        "Steps {}/10",
+                        "段階 {}/10",
+                        "步骤 {}/10",
+                        "Pasos {}/10",
+                        "Schritte {}/10",
+                    ])
+                    .replace("{}", &step_count.to_string()),
+                );
+            });
+            let hint = if let Some(index) = editing {
+                i18n.pick([
+                    "{}단계를 편집 중입니다. 조건을 바꾸면 미리보기만 다시 그려지고 디스크는 그대로입니다.",
+                    "Editing step {}. Changes refresh the preview only. The disk stays as it is.",
+                    "{}段階を編集中です。条件を変えるとプレビューだけが更新され、ディスクはそのままです。",
+                    "正在编辑第 {} 步。更改只会刷新预览，磁盘保持不变。",
+                    "Editando el paso {}. Los cambios solo actualizan la vista previa. El disco sigue igual.",
+                    "Schritt {} wird bearbeitet. Änderungen aktualisieren nur die Vorschau. Der Datenträger bleibt.",
+                ])
+                .replace("{}", &(index + 1).to_string())
+            } else if step_count == 0 {
+                i18n.pick([
+                    "목록이 비어 있으면 위 조건이 미리보기의 한 단계입니다. 단계 추가로 그 조건을 고정하고, 조건을 바꾼 뒤 다시 추가하면 미리보기 이름에 다음 단계가 접힙니다. 적용 전에는 디스크가 바뀌지 않습니다.",
+                    "An empty list means the bar above is the preview's one step. Add step stores that bar. Change the bar and add again to fold the next condition onto the preview names. The disk does not change until you confirm apply.",
+                    "一覧が空のときは、上の条件がプレビューの1段階です。段階を追加するとその条件が固定されます。条件を変えてもう一度追加すると、プレビューの名前に次の段階が折り込まれます。確認して適用するまでディスクは変わりません。",
+                    "列表为空时，上面的条件就是预览的唯一步骤。添加步骤会记下该条件。改完条件再添加，就会把下一步叠到预览名称上。确认应用之前，磁盘不会改变。",
+                    "Si la lista está vacía, la barra de arriba es el único paso de la vista previa. Añadir paso guarda esa barra. Cambia la barra y añade otra vez para plegar la siguiente condición sobre los nombres de la vista previa. El disco no cambia hasta confirmar.",
+                    "Eine leere Liste heißt: die Leiste oben ist der eine Schritt der Vorschau. Schritt hinzufügen speichert diese Leiste. Leiste ändern und erneut hinzufügen faltet die nächste Bedingung auf die Vorschaunamen. Der Datenträger ändert sich erst nach dem Bestätigen.",
+                ])
+                .to_string()
+            } else {
+                i18n.pick([
+                    "막대의 조건은 다음 단계입니다. 단계 추가가 미리보기 이름에 접습니다. 그 사이에는 파일을 바꾸지 않습니다.",
+                    "The bar is the next step. Add step folds it onto the preview names. Nothing is renamed in between.",
+                    "上の条件が次の段階です。段階を追加するとプレビューの名前に折り込まれます。その間ファイルは変わりません。",
+                    "上面的条件是下一步。添加步骤会把它叠到预览名称上。中间不会改文件。",
+                    "La barra es el paso siguiente. Añadir paso lo pliega sobre los nombres de la vista previa. Entre medias no se renombra nada.",
+                    "Die Leiste ist der nächste Schritt. Hinzufügen faltet ihn auf die Vorschaunamen. Dazwischen wird nichts umbenannt.",
+                ])
+                .to_string()
+            };
+            ui.small(hint);
+
+            for (idx, summary) in summaries.iter().enumerate() {
+                ui.push_id(idx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let row = format!("{}. {summary}", idx + 1);
+                        if editing == Some(idx) {
+                            ui.colored_label(crate::ui_kit::Palette::of(ui).warning, row);
+                        } else {
+                            ui.label(row);
+                        }
+                        if editing == Some(idx) {
+                            if ui.button(done_label).clicked() {
+                                done_clicked = true;
+                            }
+                        } else if ui.button(edit_label).clicked() {
+                            edit_clicked = Some(idx);
+                        }
+                        if ui.button(delete_label).clicked() {
+                            delete_clicked = Some(idx);
+                        }
+                    });
+                });
+            }
+
+            if editing.is_none() {
+                ui.horizontal_wrapped(|ui| {
+                    let add = ui.add_enabled(
+                        step_count < MAX_RENAME_STEPS,
+                        egui::Button::new(i18n.pick([
+                            "단계 추가",
+                            "Add step",
+                            "段階を追加",
+                            "添加步骤",
+                            "Añadir paso",
+                            "Schritt hinzufügen",
+                        ])),
+                    );
+                    if add.clicked() {
+                        add_clicked = true;
+                    }
+                    if step_count >= MAX_RENAME_STEPS {
+                        ui.colored_label(
+                            crate::ui_kit::Palette::of(ui).warning,
+                            i18n.pick([
+                                "단계는 최대 10개입니다. 11번째는 추가되지 않습니다.",
+                                "At most 10 steps. An 11th step is not added.",
+                                "段階は最大10個です。11個目は追加されません。",
+                                "最多 10 个步骤。不会添加第 11 个。",
+                                "Como máximo 10 pasos. No se añade un undécimo.",
+                                "Höchstens 10 Schritte. Ein 11. Schritt wird nicht hinzugefügt.",
+                            ]),
+                        );
+                    }
+                });
+            }
+        });
+
+        if let Some(idx) = delete_clicked {
+            self.delete_rename_step(idx, entries, is_ko);
+        } else if let Some(idx) = edit_clicked {
+            self.begin_rename_step_edit(idx);
+        } else if done_clicked {
+            self.finish_rename_step_edit();
+        } else if add_clicked {
+            self.add_rename_step(entries, is_ko);
+        }
+    }
+
     fn render_rename_tab(&mut self, ui: &mut egui::Ui, entries: &[FileEntry], i18n: &I18n) -> bool {
         let is_ko = i18n.is_ko();
         let mut changed = false;
@@ -1948,7 +2198,7 @@ impl Needle3Engine {
                                 _ => SmartRenameMode::AutoClean,
                             }
                         };
-                        self.generate_rename_plan(entries, is_ko);
+                        self.note_rename_bar_changed(entries, is_ko);
                     }
                 }
             });
@@ -1976,12 +2226,12 @@ impl Needle3Engine {
                     .selectable_value(&mut self.rename_mode, mode, mode.name(i18n))
                     .clicked()
                 {
-                    self.generate_rename_plan(entries, is_ko);
+                    self.note_rename_bar_changed(entries, is_ko);
                 }
             }
         });
 
-        if self.rename_mode == SmartRenameMode::ImageContent {
+        if self.rename_steps.is_empty() && self.rename_mode == SmartRenameMode::ImageContent {
             self.render_image_names_bar(ui, entries, i18n);
         }
 
@@ -1998,14 +2248,14 @@ impl Needle3Engine {
                 .add(egui::TextEdit::singleline(&mut self.rename_custom_prefix).desired_width(90.0))
                 .changed()
             {
-                self.generate_rename_plan(entries, is_ko);
+                self.note_rename_bar_changed(entries, is_ko);
             }
             ui.label(i18n.pick(["찾기:", "Find:", "検索:", "查找:", "Buscar:", "Suchen:"]));
             if ui
                 .add(egui::TextEdit::singleline(&mut self.rename_custom_find).desired_width(90.0))
                 .changed()
             {
-                self.generate_rename_plan(entries, is_ko);
+                self.note_rename_bar_changed(entries, is_ko);
             }
             ui.label(i18n.pick([
                 "바꾸기:",
@@ -2021,9 +2271,11 @@ impl Needle3Engine {
                 )
                 .changed()
             {
-                self.generate_rename_plan(entries, is_ko);
+                self.note_rename_bar_changed(entries, is_ko);
             }
         });
+
+        self.render_rename_steps(ui, entries, i18n);
 
         ui.horizontal(|ui| {
             if ui
@@ -2037,7 +2289,7 @@ impl Needle3Engine {
                 ]))
                 .clicked()
             {
-                self.generate_rename_plan(entries, is_ko);
+                self.note_rename_bar_changed(entries, is_ko);
             }
 
             if self.rename_apply_armed {
@@ -2188,12 +2440,12 @@ impl Needle3Engine {
                             ui.colored_label(
                                 crate::ui_kit::Palette::of(ui).warning,
                                 i18n.pick([
-                                    "이전 적용",
-                                    "Prior apply",
-                                    "以前の適用",
-                                    "先前已应用",
-                                    "Aplicado antes",
-                                    "Zuvor angewendet",
+                                    "이미 변경",
+                                    "Already changed",
+                                    "変更済み",
+                                    "已更改",
+                                    "Ya cambiado",
+                                    "Schon geändert",
                                 ]),
                             );
                         } else {
@@ -2844,19 +3096,39 @@ fn apply_step(
     )
 }
 
-/// `proposed = fold(steps, disk_name, apply_step)`.
+fn rename_step_summary(step: &RenameStep, i18n: &I18n) -> String {
+    let mut text = step.mode.name(i18n).to_string();
+    if !step.prefix.is_empty() {
+        text.push_str(" · ");
+        text.push_str(&step.prefix);
+    }
+    if !step.find.is_empty() {
+        text.push_str(" · ");
+        text.push_str(&step.find);
+        text.push_str(" → ");
+        text.push_str(&step.replace);
+    }
+    text
+}
+
+/// `proposed = fold(steps, disk_name, apply_step)`, for 0..=[`MAX_RENAME_STEPS`] steps.
 ///
-/// PR-4 calls this with zero or one step. An empty list keeps the disk name.
-/// One step matches today's single pass. Later steps see the previous step's
-/// name and the same file facts otherwise. `prior_step_changed` is true only
-/// when the name entering the last step is already not the disk name, which
-/// cannot happen for zero or one step.
+/// An empty list keeps the disk name. That list is not the bar: `steps_to_fold`
+/// turns an empty `rename_steps` into the bar before calling this. One step
+/// matches a single pass. Later steps see the previous step's name and the
+/// same file facts otherwise. A slice longer than the cap is folded only
+/// through the cap; the extra steps do nothing.
+///
+/// `prior_step_changed` is true when the name entering the last folded step
+/// is already not the disk name. Zero or one step leaves it false. A session
+/// Apply is OR-ed on in `generate_rename_plan`, not here.
 fn fold_rename_steps(
     entry: &FileEntry,
     seq_index: usize,
     steps: &[RenameStep],
     is_ko: bool,
 ) -> FoldedRename {
+    let steps = &steps[..steps.len().min(MAX_RENAME_STEPS)];
     let Some((first, rest)) = steps.split_first() else {
         return FoldedRename {
             name: entry.name.clone(),
@@ -3790,7 +4062,8 @@ mod tests {
         assert!(!none.prior_step_changed);
     }
 
-    /// A stored step (the 0..=1 seam) is what the plan folds; the bar is not a second pass.
+    /// A stored list is what the plan folds; the bar is not an extra pass.
+    /// One stored step replaces the bar instead of running after it.
     #[test]
     fn a_stored_step_is_folded_instead_of_the_bar() {
         let (dir, entries) = folder(&["notes_2026.txt"]);
@@ -4114,5 +4387,453 @@ mod tests {
         assert!(n3.session_has(&other_case));
         #[cfg(not(windows))]
         assert!(!n3.session_has(&other_case));
+    }
+
+    fn names_on_disk(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert!(
+            names.iter().all(|n| !n.contains("aifm-rename")),
+            "a rename parked a temp name: {names:?}"
+        );
+        names
+    }
+
+    /// Hand trace, not a second call to the folder under test:
+    /// SnakeCase("My Report (1).pdf") = my_report.pdf
+    /// (noise "(1)" drops, words lowercased and joined with `_`).
+    /// AutoClean find "report"→"report_final" prefix "v2_" = v2_my_report_final.pdf.
+    /// KebabCase of that = v2-my-report-final.pdf.
+    ///
+    /// A fold that keeps only the first step yields my_report.pdf. The last
+    /// step alone on the disk name yields my-report.pdf. Calling
+    /// `execute_rename_plan` from add would move the file or push undo.
+    #[test]
+    fn three_stacked_steps_match_hand_computed_names_and_leave_the_disk() {
+        let (dir, entries) = folder(&["My Report (1).pdf"]);
+        let disk = dir.path().join("My Report (1).pdf");
+        let mut n3 = Needle3Engine {
+            rename_mode: SmartRenameMode::SnakeCase,
+            ..Default::default()
+        };
+        assert!(n3.add_rename_step(&entries, false));
+        assert_eq!(
+            proposal(&n3, "My Report (1).pdf").proposed_name,
+            "my_report.pdf"
+        );
+        assert!(!proposal(&n3, "My Report (1).pdf").prior_step_changed);
+        assert_eq!(names_on_disk(dir.path()), ["My Report (1).pdf"]);
+        assert!(n3.rename_undo_stack.is_empty());
+        assert!(!n3.rename_apply_armed);
+
+        n3.rename_mode = SmartRenameMode::AutoClean;
+        n3.rename_custom_prefix = "v2_".into();
+        n3.rename_custom_find = "report".into();
+        n3.rename_custom_replace = "report_final".into();
+        assert!(n3.add_rename_step(&entries, false));
+        assert_eq!(
+            proposal(&n3, "My Report (1).pdf").proposed_name,
+            "v2_my_report_final.pdf"
+        );
+        assert!(proposal(&n3, "My Report (1).pdf").prior_step_changed);
+        assert_eq!(
+            proposal(&n3, "My Report (1).pdf").original_name,
+            disk.file_name().unwrap().to_string_lossy()
+        );
+        assert!(n3.rename_undo_stack.is_empty());
+        assert!(!dir.path().join("my_report.pdf").exists());
+
+        n3.rename_mode = SmartRenameMode::KebabCase;
+        n3.rename_custom_prefix.clear();
+        n3.rename_custom_find.clear();
+        n3.rename_custom_replace.clear();
+        assert!(n3.add_rename_step(&entries, false));
+        let row = proposal(&n3, "My Report (1).pdf");
+        assert_eq!(row.original_name, "My Report (1).pdf");
+        assert_eq!(row.proposed_name, "v2-my-report-final.pdf");
+        assert!(row.prior_step_changed);
+        assert_eq!(row.original_path, disk);
+        assert_eq!(fs::read(&disk).unwrap(), b"x");
+        assert_eq!(names_on_disk(dir.path()), ["My Report (1).pdf"]);
+        assert!(n3.rename_undo_stack.is_empty());
+        assert_eq!(n3.rename_proposals.len(), 1);
+
+        let steps = [
+            step(SmartRenameMode::SnakeCase, "", "", ""),
+            step(SmartRenameMode::AutoClean, "v2_", "report", "report_final"),
+            step(SmartRenameMode::KebabCase, "", "", ""),
+        ];
+        let folded = fold_rename_steps(&entries[0], 1, &steps, false);
+        assert_eq!(folded.name, "v2-my-report-final.pdf");
+        assert_ne!(folded.name, "my_report.pdf");
+        assert_ne!(folded.name, "my-report.pdf");
+        assert!(folded.prior_step_changed);
+
+        n3.rename_mode = SmartRenameMode::ImageContent;
+        n3.generate_rename_plan(&entries, false);
+        assert_eq!(
+            proposal(&n3, "My Report (1).pdf").proposed_name,
+            "v2-my-report-final.pdf"
+        );
+        assert_eq!(fs::read(&disk).unwrap(), b"x");
+    }
+
+    /// The same find/replace twice grows the name. Apply writes that final
+    /// name once: the one-step name never appears on disk, and undo is one batch.
+    #[test]
+    fn stacked_find_and_replace_applies_once_and_is_not_idempotent() {
+        let (dir, entries) = folder(&["notes_2026.txt"]);
+        let src = dir.path().join("notes_2026.txt");
+        let mut n3 = Needle3Engine {
+            rename_mode: SmartRenameMode::AutoClean,
+            rename_custom_find: "2026".into(),
+            rename_custom_replace: "1999-2026".into(),
+            ..Default::default()
+        };
+        assert!(n3.add_rename_step(&entries, false));
+        assert_eq!(
+            proposal(&n3, "notes_2026.txt").proposed_name,
+            "notes_1999_2026.txt"
+        );
+        assert!(n3.add_rename_step(&entries, false));
+        assert_eq!(
+            proposal(&n3, "notes_2026.txt").proposed_name,
+            "notes_1999_1999_2026.txt"
+        );
+        assert!(proposal(&n3, "notes_2026.txt").prior_step_changed);
+        assert_eq!(fs::read(&src).unwrap(), b"x");
+        assert!(!dir.path().join("notes_1999_2026.txt").exists());
+        assert!(!dir.path().join("notes_1999_1999_2026.txt").exists());
+        assert!(n3.rename_undo_stack.is_empty());
+
+        n3.arm_rename_apply();
+        assert_eq!(fs::read(&src).unwrap(), b"x");
+        assert_eq!(n3.confirm_rename_apply(false), 1);
+        let final_path = dir.path().join("notes_1999_1999_2026.txt");
+        assert_eq!(fs::read(&final_path).unwrap(), b"x");
+        assert!(!src.exists());
+        assert!(!dir.path().join("notes_1999_2026.txt").exists());
+        assert_eq!(n3.rename_undo_stack.len(), 1);
+        assert_eq!(names_on_disk(dir.path()), ["notes_1999_1999_2026.txt"]);
+    }
+
+    /// Edit and delete change the preview only. Cancel and regenerate do too.
+    /// Confirm Apply is the first time the disk name changes.
+    #[test]
+    fn editing_or_deleting_a_step_refreshes_the_preview_until_confirm() {
+        let (dir, entries) = folder(&["notes_2026.txt"]);
+        let src = dir.path().join("notes_2026.txt");
+        let mut n3 = Needle3Engine {
+            rename_mode: SmartRenameMode::AutoClean,
+            rename_custom_find: "2026".into(),
+            rename_custom_replace: "1999".into(),
+            ..Default::default()
+        };
+        assert!(n3.add_rename_step(&entries, false));
+        n3.rename_custom_find.clear();
+        n3.rename_custom_replace.clear();
+        n3.rename_custom_prefix = "p_".into();
+        assert!(n3.add_rename_step(&entries, false));
+        assert_eq!(
+            proposal(&n3, "notes_2026.txt").proposed_name,
+            "p_notes_1999.txt"
+        );
+        assert_eq!(names_on_disk(dir.path()), ["notes_2026.txt"]);
+
+        assert!(n3.begin_rename_step_edit(0));
+        n3.rename_custom_replace = "2000".into();
+        n3.note_rename_bar_changed(&entries, false);
+        assert_eq!(n3.rename_steps[0].replace, "2000");
+        assert_eq!(
+            proposal(&n3, "notes_2026.txt").proposed_name,
+            "p_notes_2000.txt"
+        );
+        assert_eq!(fs::read(&src).unwrap(), b"x");
+        assert!(n3.rename_undo_stack.is_empty());
+        assert!(!dir.path().join("p_notes_1999.txt").exists());
+        assert!(!dir.path().join("p_notes_2000.txt").exists());
+
+        n3.arm_rename_apply();
+        assert!(n3.delete_rename_step(1, &entries, false));
+        assert_eq!(n3.rename_steps.len(), 1);
+        assert_eq!(
+            proposal(&n3, "notes_2026.txt").proposed_name,
+            "notes_2000.txt"
+        );
+        assert_eq!(n3.confirm_rename_apply(false), 0);
+        assert_eq!(fs::read(&src).unwrap(), b"x");
+
+        n3.arm_rename_apply();
+        n3.cancel_rename_apply();
+        assert_eq!(n3.confirm_rename_apply(false), 0);
+        assert_eq!(
+            proposal(&n3, "notes_2026.txt").proposed_name,
+            "notes_2000.txt"
+        );
+        n3.arm_rename_apply();
+        n3.generate_rename_plan(&entries, false);
+        assert_eq!(n3.confirm_rename_apply(false), 0);
+        assert_eq!(fs::read(&src).unwrap(), b"x");
+        assert_eq!(
+            proposal(&n3, "notes_2026.txt").proposed_name,
+            "notes_2000.txt"
+        );
+
+        n3.finish_rename_step_edit();
+        n3.rename_custom_prefix.clear();
+        n3.rename_custom_find = "notes".into();
+        n3.rename_custom_replace = "memo".into();
+        n3.note_rename_bar_changed(&entries, false);
+        assert_eq!(
+            proposal(&n3, "notes_2026.txt").proposed_name,
+            "notes_2000.txt",
+            "a draft bar is not an extra step"
+        );
+        assert_eq!(n3.rename_steps[0].replace, "2000");
+
+        assert!(n3.delete_rename_step(0, &entries, false));
+        assert!(n3.rename_steps.is_empty());
+        assert_eq!(
+            proposal(&n3, "notes_2026.txt").proposed_name,
+            "memo_2026.txt"
+        );
+        assert_eq!(names_on_disk(dir.path()), ["notes_2026.txt"]);
+        assert!(!dir.path().join("notes_2000.txt").exists());
+
+        n3.arm_rename_apply();
+        assert_eq!(n3.confirm_rename_apply(false), 1);
+        assert_eq!(fs::read(dir.path().join("memo_2026.txt")).unwrap(), b"x");
+        assert!(!src.exists());
+        assert_eq!(n3.rename_undo_stack.len(), 1);
+        assert_eq!(names_on_disk(dir.path()), ["memo_2026.txt"]);
+    }
+
+    /// Suffixes are decided once, after every step. A suffix between steps
+    /// would turn `same_2` into `P_same2` when `_` is removed; the final pass
+    /// keeps `P_same_2`.
+    #[test]
+    fn collision_suffix_runs_once_after_the_full_stack() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("Copy of same.txt");
+        let same = dir.path().join("same.txt");
+        fs::write(&copy, b"COPY").unwrap();
+        fs::write(&same, b"ORIG").unwrap();
+        let entries = vec![
+            FileEntry::from_path(copy.clone()).unwrap(),
+            FileEntry::from_path(same.clone()).unwrap(),
+        ];
+        let mut n3 = Needle3Engine {
+            rename_mode: SmartRenameMode::AutoClean,
+            ..Default::default()
+        };
+        assert!(n3.add_rename_step(&entries, false));
+        n3.rename_custom_prefix = "P_".into();
+        n3.rename_custom_find = "_".into();
+        n3.rename_custom_replace.clear();
+        assert!(n3.add_rename_step(&entries, false));
+        let names: Vec<&str> = n3
+            .rename_proposals
+            .iter()
+            .map(|p| p.proposed_name.as_str())
+            .collect();
+        assert_eq!(names, ["P_same.txt", "P_same_2.txt"]);
+        assert!(proposal(&n3, "Copy of same.txt").prior_step_changed);
+        assert!(!proposal(&n3, "same.txt").prior_step_changed);
+        assert_eq!(fs::read(&copy).unwrap(), b"COPY");
+        assert_eq!(fs::read(&same).unwrap(), b"ORIG");
+        assert!(n3.rename_undo_stack.is_empty());
+
+        n3.arm_rename_apply();
+        assert_eq!(fs::read(&copy).unwrap(), b"COPY");
+        assert_eq!(n3.confirm_rename_apply(false), 2);
+        assert_eq!(fs::read(dir.path().join("P_same.txt")).unwrap(), b"COPY");
+        assert_eq!(fs::read(dir.path().join("P_same_2.txt")).unwrap(), b"ORIG");
+        assert!(!copy.exists());
+        assert!(!same.exists());
+        assert_eq!(names_on_disk(dir.path()), ["P_same.txt", "P_same_2.txt"]);
+        assert_eq!(n3.rename_undo_stack.len(), 1);
+        assert_eq!(n3.undo_last_rename(false), 2);
+        assert_eq!(fs::read(&copy).unwrap(), b"COPY");
+        assert_eq!(fs::read(&same).unwrap(), b"ORIG");
+        assert!(!dir.path().join("P_same.txt").exists());
+        assert!(!dir.path().join("P_same_2.txt").exists());
+    }
+
+    /// Session Apply and an earlier stacked step each set the flag, including
+    /// when only one of them is true. A tab change and a preview of another
+    /// folder leave `rename_session_paths` in place.
+    #[test]
+    fn prior_flag_ors_stacked_steps_with_the_session_apply() {
+        let (dir, entries) = folder(&["notes_2026.txt", "fresh.txt"]);
+        let mut n3 = Needle3Engine {
+            rename_mode: SmartRenameMode::AutoClean,
+            rename_custom_find: "2026".into(),
+            rename_custom_replace: "1999".into(),
+            ..Default::default()
+        };
+        n3.generate_rename_plan(&entries, false);
+        assert!(!proposal(&n3, "notes_2026.txt").prior_step_changed);
+        n3.arm_rename_apply();
+        assert_eq!(n3.confirm_rename_apply(false), 1);
+        let renamed = dir.path().join("notes_1999.txt");
+        assert!(renamed.is_file());
+        assert!(n3.session_has(&renamed));
+
+        n3.rename_steps
+            .push(step(SmartRenameMode::AutoClean, "", "zzzz", "qqqq"));
+        n3.active_tab = 0;
+        n3.active_tab = 2;
+        let (other_dir, other_entries) = folder(&["elsewhere.txt"]);
+        n3.generate_rename_plan(&other_entries, false);
+        assert!(n3.session_has(&renamed));
+        assert!(!n3.session_has(&other_dir.path().join("elsewhere.txt")));
+        assert_eq!(n3.rename_session_paths.len(), 1);
+        assert_eq!(n3.rename_steps.len(), 1);
+        n3.active_tab = 1;
+        n3.rename_steps.clear();
+
+        let again = vec![
+            FileEntry::from_path(renamed.clone()).unwrap(),
+            FileEntry::from_path(dir.path().join("fresh.txt")).unwrap(),
+        ];
+        n3.rename_custom_find = "zzzz".into();
+        n3.rename_custom_replace = "qqqq".into();
+        assert!(n3.add_rename_step(&again, false));
+        n3.rename_custom_find = "notes".into();
+        n3.rename_custom_replace = "memo".into();
+        assert!(n3.add_rename_step(&again, false));
+        assert_eq!(
+            proposal(&n3, "notes_1999.txt").proposed_name,
+            "memo_1999.txt"
+        );
+        assert!(proposal(&n3, "notes_1999.txt").prior_step_changed);
+        let no_stack_prior = fold_rename_steps(
+            &file("notes_1999.txt", "-"),
+            1,
+            &[
+                step(SmartRenameMode::AutoClean, "", "zzzz", "qqqq"),
+                step(SmartRenameMode::AutoClean, "", "notes", "memo"),
+            ],
+            false,
+        );
+        assert_eq!(no_stack_prior.name, "memo_1999.txt");
+        assert!(!no_stack_prior.prior_step_changed);
+        assert!(!proposal(&n3, "fresh.txt").prior_step_changed);
+        assert_eq!(proposal(&n3, "fresh.txt").proposed_name, "fresh.txt");
+        assert!(renamed.is_file());
+        assert!(!dir.path().join("memo_1999.txt").exists());
+
+        let (dir2, entries2) = folder(&["notes_2026.txt"]);
+        let mut n2 = Needle3Engine {
+            rename_mode: SmartRenameMode::AutoClean,
+            rename_custom_find: "2026".into(),
+            rename_custom_replace: "1999".into(),
+            ..Default::default()
+        };
+        assert!(n2.add_rename_step(&entries2, false));
+        n2.rename_custom_find = "notes".into();
+        n2.rename_custom_replace = "memo".into();
+        assert!(n2.add_rename_step(&entries2, false));
+        assert!(n2.rename_session_paths.is_empty());
+        assert!(proposal(&n2, "notes_2026.txt").prior_step_changed);
+        assert_eq!(
+            proposal(&n2, "notes_2026.txt").proposed_name,
+            "memo_1999.txt"
+        );
+        assert!(dir2.path().join("notes_2026.txt").is_file());
+        assert!(n2.rename_undo_stack.is_empty());
+
+        n3.rename_steps.clear();
+        n3.rename_custom_find = "1999".into();
+        n3.rename_custom_replace = "2000".into();
+        assert!(n3.add_rename_step(&again, false));
+        n3.rename_custom_find = "notes".into();
+        n3.rename_custom_replace = "memo".into();
+        assert!(n3.add_rename_step(&again, false));
+        assert!(proposal(&n3, "notes_1999.txt").prior_step_changed);
+        assert_eq!(
+            proposal(&n3, "notes_1999.txt").proposed_name,
+            "memo_2000.txt"
+        );
+        assert!(renamed.is_file());
+        assert!(!dir.path().join("memo_2000.txt").exists());
+    }
+
+    /// Eleven conditions are not stored and not folded. Ten `a`→`ab` passes
+    /// yield `a` plus ten `b`s; an eleventh `b` would mean the cap was ignored.
+    #[test]
+    fn an_eleventh_rename_step_is_refused_and_not_folded() {
+        let (dir, entries) = folder(&["a.txt"]);
+        let mut n3 = Needle3Engine {
+            rename_mode: SmartRenameMode::AutoClean,
+            rename_custom_find: "a".into(),
+            rename_custom_replace: "ab".into(),
+            ..Default::default()
+        };
+        for n in 1..=MAX_RENAME_STEPS {
+            assert!(n3.add_rename_step(&entries, false), "step {n}");
+            assert_eq!(n3.rename_steps.len(), n);
+            assert!(n3.rename_undo_stack.is_empty());
+            assert!(dir.path().join("a.txt").is_file());
+        }
+        let ten = format!("a{}.txt", "b".repeat(MAX_RENAME_STEPS));
+        assert_eq!(proposal(&n3, "a.txt").proposed_name, ten);
+        assert!(!n3.add_rename_step(&entries, false));
+        let status = n3.status_message.clone().unwrap();
+        assert!(status.contains("10") && status.contains("11th"), "{status}");
+        assert!(!n3.add_rename_step(&entries, true));
+        let status = n3.status_message.clone().unwrap();
+        assert!(status.contains("10") && status.contains("11"), "{status}");
+        assert_eq!(n3.rename_steps.len(), MAX_RENAME_STEPS);
+        assert_eq!(proposal(&n3, "a.txt").proposed_name, ten);
+        assert!(!dir.path().join(&ten).exists());
+        assert_eq!(names_on_disk(dir.path()), ["a.txt"]);
+
+        n3.rename_steps
+            .push(step(SmartRenameMode::AutoClean, "", "a", "ab"));
+        n3.generate_rename_plan(&entries, false);
+        assert_eq!(proposal(&n3, "a.txt").proposed_name, ten);
+        let eleven = vec![step(SmartRenameMode::AutoClean, "", "a", "ab"); 11];
+        assert_eq!(
+            fold_rename_steps(&file("a.txt", "-"), 1, &eleven, false).name,
+            ten
+        );
+        assert_ne!(ten, format!("a{}.txt", "b".repeat(11)));
+    }
+
+    #[test]
+    fn every_smart_rename_mode_can_be_a_stacked_step() {
+        let (dir, entries) = folder(&["notes.txt"]);
+        let modes = [
+            SmartRenameMode::AutoClean,
+            SmartRenameMode::DatePrefixedClean,
+            SmartRenameMode::SemanticTaggedClean,
+            SmartRenameMode::DateTaggedClean,
+            SmartRenameMode::SnakeCase,
+            SmartRenameMode::KebabCase,
+            SmartRenameMode::TitleCase,
+            SmartRenameMode::SequentialNumbered,
+            SmartRenameMode::ImageContent,
+        ];
+        let mut n3 = Needle3Engine::default();
+        for mode in modes {
+            n3.rename_mode = mode;
+            n3.rename_custom_prefix.clear();
+            n3.rename_custom_find.clear();
+            n3.rename_custom_replace.clear();
+            assert!(n3.add_rename_step(&entries, false), "{mode:?}");
+            assert_eq!(n3.rename_steps.last().unwrap().mode, mode);
+            assert!(n3.rename_undo_stack.is_empty());
+        }
+        assert_eq!(n3.rename_steps.len(), modes.len());
+        assert!(dir.path().join("notes.txt").is_file());
+        let folded = fold_rename_steps(&entries[0], 1, &n3.rename_steps, false);
+        n3.rename_mode = SmartRenameMode::ImageContent;
+        n3.generate_rename_plan(&entries, false);
+        assert_eq!(proposal(&n3, "notes.txt").proposed_name, folded.name);
+        assert_eq!(names_on_disk(dir.path()), ["notes.txt"]);
     }
 }
