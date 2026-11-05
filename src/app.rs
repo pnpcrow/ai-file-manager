@@ -4097,6 +4097,7 @@ impl AiCommanderApp {
             &mut self.config.search,
             &i18n,
             inert,
+            &self.config.layout.notice_hide,
         ) {
             self.window_mgr.refresh_all_windows(show_hidden);
         }

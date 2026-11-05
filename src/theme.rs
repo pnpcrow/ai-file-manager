@@ -1276,6 +1276,39 @@ impl ThemeLayoutEditorState {
                 .changed();
         });
 
+        ui.separator();
+        ui.heading(i18n.pick([
+            "안내 숨기기",
+            "Hide notices",
+            "案内を隠す",
+            "隐藏提示",
+            "Ocultar avisos",
+            "Hinweise ausblenden",
+        ]));
+        ui.small(i18n.pick([
+            "체크한 안내는 표시하지 않습니다. 파일 회수는 그대로 합니다.",
+            "Checked notices are not shown. Reclaim still runs.",
+            "チェックした案内は表示しません。ファイルの回収はそのまま行います。",
+            "勾选的提示不再显示。文件仍会收回。",
+            "Los avisos marcados no se muestran. La recuperación sigue haciéndose.",
+            "Markierte Hinweise werden nicht angezeigt. Die Wiederherstellung läuft weiter.",
+        ]));
+        ui.horizontal_wrapped(|ui| {
+            changed |= ui
+                .checkbox(
+                    &mut layout.notice_hide.rename_orphan,
+                    i18n.pick([
+                        "이름 바꾸기 임시 파일 회수 안내 숨기기",
+                        "Hide the rename temporary-file reclaim notice",
+                        "名前変更の一時ファイル回収の案内を隠す",
+                        "隐藏重命名临时文件收回提示",
+                        "Ocultar el aviso de recuperación de temporales de renombrado",
+                        "Hinweis zur Rückholung temporärer Umbenennungsdateien ausblenden",
+                    ]),
+                )
+                .changed();
+        });
+
         changed
     }
 
@@ -1858,6 +1891,162 @@ mod screen_reader_tests {
                 .any(|(r, n, _)| *r == Role::CheckBox && n == "새 폴더"),
             "toolbar: {heard:?}"
         );
+    }
+
+    /// The hide-notices group is one checkbox per notice, bound to the layout
+    /// flag. Checking it is what the rename tab reads.
+    #[test]
+    fn the_hide_notices_group_toggles_the_rename_orphan_line() {
+        let ctx = egui::Context::default();
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.layout.notice_hide.rename_orphan);
+        let mut theme = ThemeLayoutEditorState {
+            open: true,
+            active_tab: 1,
+            ..ThemeLayoutEditorState::default()
+        };
+        let label = "이름 바꾸기 임시 파일 회수 안내 숨기기";
+        let heard = crate::ui_kit::heard(&ctx, |ctx| {
+            let _ = theme.render_window(ctx, &mut cfg, false);
+        });
+        assert!(
+            heard.iter().any(|(_, n, _)| n == "안내 숨기기"),
+            "heading: {heard:?}"
+        );
+        assert!(
+            heard.iter().any(|(r, n, t)| {
+                *r == Role::CheckBox && n == label && *t == Some(egui::accesskit::Toggled::False)
+            }),
+            "{heard:?}"
+        );
+        cfg.layout.notice_hide.rename_orphan = true;
+        let heard = crate::ui_kit::heard(&ctx, |ctx| {
+            let _ = theme.render_window(ctx, &mut cfg, false);
+        });
+        assert!(
+            heard.iter().any(|(r, n, t)| {
+                *r == Role::CheckBox && n == label && *t == Some(egui::accesskit::Toggled::True)
+            }),
+            "{heard:?}"
+        );
+    }
+
+    /// Checking the box is a layout change, so the studio saves. A checkbox
+    /// that flips the flag without reporting `changed` would not.
+    #[test]
+    fn hiding_the_orphan_notice_reports_a_layout_change() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut cfg = AppConfig::default();
+        let mut theme = ThemeLayoutEditorState {
+            open: true,
+            active_tab: 1,
+            ..ThemeLayoutEditorState::default()
+        };
+        let label = "이름 바꾸기 임시 파일 회수 안내 숨기기";
+        let screen = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 2400.0),
+        ));
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = theme.render_window(ctx, &mut cfg, false);
+            },
+        );
+        let id = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on")
+            .nodes
+            .into_iter()
+            .find(|(_, n)| {
+                n.role() == Role::CheckBox
+                    && n.name().map(|s| s.to_string()).as_deref() == Some(label)
+            })
+            .map(|(id, _)| id)
+            .expect("hide-notice checkbox");
+        let mut changed = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![egui::Event::AccessKitActionRequest(
+                    egui::accesskit::ActionRequest {
+                        action: egui::accesskit::Action::Default,
+                        target: id,
+                        data: None,
+                    },
+                )],
+                ..Default::default()
+            },
+            |ctx| {
+                changed = theme.render_window(ctx, &mut cfg, false);
+            },
+        );
+        assert!(
+            changed,
+            "checking the box must be returned as a change so the settings are saved"
+        );
+        assert!(cfg.layout.notice_hide.rename_orphan);
+
+        // A second control also changes in this frame. `|=` stays true.
+        // `^=` on the notice box would flip that true back to false.
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = theme.render_window(ctx, &mut cfg, false);
+            },
+        );
+        let checkbox = |name: &str| {
+            out.platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("AccessKit is on")
+                .nodes
+                .iter()
+                .find(|(_, n)| {
+                    n.role() == Role::CheckBox
+                        && n.name().map(|s| s.to_string()).as_deref() == Some(name)
+                })
+                .map(|(id, _)| *id)
+                .unwrap_or_else(|| panic!("checkbox {name}"))
+        };
+        let toolbar = checkbox("상단 툴바 표시");
+        let hide = checkbox(label);
+        let mut changed = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![
+                    egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                        action: egui::accesskit::Action::Default,
+                        target: toolbar,
+                        data: None,
+                    }),
+                    egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                        action: egui::accesskit::Action::Default,
+                        target: hide,
+                        data: None,
+                    }),
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                changed = theme.render_window(ctx, &mut cfg, false);
+            },
+        );
+        assert!(
+            changed,
+            "two toggles in one frame must still count as a save"
+        );
+        assert!(!cfg.layout.notice_hide.rename_orphan);
+        assert!(!cfg.layout.show_toolbar);
     }
 
     /// The number beside icon scale steps by a hundredth of 0.8–1.8. A step of 1
