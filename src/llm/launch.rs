@@ -155,11 +155,19 @@ pub enum NotReady {
 
 /// Picks the installed feature for `role` and checks its files are in place (exist with
 /// the recorded size; the hash is only checked by "verify again").
+///
+/// Classification has no saved model here. It uses the same default as the image
+/// toggle when the user has never moved it: the vision projector when that part
+/// is installed, otherwise the text model. That is what [`plan_with_prefs`] does
+/// with an empty [`PurposePrefs`].
 pub fn plan_launch(
     layout: &Layout,
     state: &InstalledState,
     role: Role,
 ) -> Result<ServerLaunch, NotReady> {
+    if role == Role::Classify {
+        return plan_classify(layout, state, None);
+    }
     let Some((feature, set)) = role
         .features()
         .iter()
@@ -808,11 +816,14 @@ pub fn plan_launch_for(
     Ok(launch)
 }
 
-/// Saved models for classify, vision and script, plus the image toggle.
+/// Saved models for vision and script, plus the image toggle.
 /// Meaning search and question reading keep their own settings.
+/// Classification is not a saved model: [`Self::see_images`] is the only choice,
+/// and a leftover `classify` entry in [`Self::active_models`] is ignored.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PurposePrefs {
-    /// Role alias → [`Feature::id`]. Embed and extract are not stored here.
+    /// Role alias → [`Feature::id`] for vision and script. Embed, extract, and
+    /// classify are not read from here.
     pub active_models: BTreeMap<String, String>,
     /// `None` until the user moves the “also look at images” toggle. `None` with
     /// the vision part installed is the old behaviour (classification sees images).
@@ -858,7 +869,8 @@ impl RemovalNotice {
 }
 
 /// The saved choices the install list reads and writes. Embed and the question
-/// reader are the search settings; the others are [`PurposePrefs::active_models`].
+/// reader are the search settings. Vision and script are
+/// [`PurposePrefs::active_models`]. Classification is [`Self::see_images`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ModelChoice {
     pub active_models: BTreeMap<String, String>,
@@ -1046,9 +1058,14 @@ pub fn resolve(
     saved: &SelectionView<'_>,
 ) -> Option<ActiveModel> {
     match role {
-        Role::Classify => {
-            classify_model_present(installed).then_some(ActiveModel::Feature(Feature::Classify))
-        }
+        // A leftover `classify` id, including `classify-images`, is not a second
+        // model. [`resolve_feature`] drops it and the purpose stays on d1.
+        Role::Classify => resolve_feature(
+            role,
+            installed,
+            saved.active_models.get(role.alias()).map(String::as_str),
+        )
+        .map(ActiveModel::Feature),
         Role::Embed => resolve_embed(installed, saved),
         Role::Extract => resolve_feature(role, installed, nonempty(saved.question_reader))
             .map(ActiveModel::Feature),
@@ -1064,12 +1081,6 @@ pub fn resolve(
 fn nonempty(id: &str) -> Option<&str> {
     let id = id.trim();
     (!id.is_empty()).then_some(id)
-}
-
-fn classify_model_present(installed: &[Feature]) -> bool {
-    installed
-        .iter()
-        .any(|f| matches!(f, Feature::Classify | Feature::ClassifyImages))
 }
 
 fn resolve_feature(role: Role, installed: &[Feature], saved: Option<&str>) -> Option<Feature> {
@@ -1126,8 +1137,6 @@ fn uses_feature(
 ) -> bool {
     match resolve(role, present, saved) {
         Some(ActiveModel::Feature(f)) if f == removed => true,
-        // d1 is one model. The image bundle is that model when it is the only
-        // copy of the weights; removing it then clears the classify choice.
         // d1 is one model. The image bundle is that model when it is the only
         // copy of the weights; removing it then clears the classify choice.
         Some(ActiveModel::Feature(Feature::Classify))
@@ -2121,5 +2130,93 @@ mod tests {
             plan_saved(&layout, &state, Role::Vision, Some(Feature::Script.id())),
             Err(NotReady::NotInstalled)
         ));
+    }
+
+    /// A file saved when classification was written into `active_models` still
+    /// loads, and that id is not the model. d1 stays the one choice, including
+    /// when the stored id is the image bundle.
+    #[test]
+    fn a_stored_classify_images_id_resolves_to_classify() {
+        let ai: crate::config::AiConfig = serde_json::from_str(
+            r#"{"active_models":{"classify":"classify-images","script":"script"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ai.active_models
+                .get(Role::Classify.alias())
+                .map(String::as_str),
+            Some(Feature::ClassifyImages.id()),
+            "an old classify entry loads and is not dropped"
+        );
+        assert_eq!(
+            ai.active_models
+                .get(Role::Script.alias())
+                .map(String::as_str),
+            Some(Feature::Script.id())
+        );
+
+        let mut saved = ModelChoice::default();
+        saved.active_models.insert(
+            Role::Classify.alias().into(),
+            Feature::ClassifyImages.id().into(),
+        );
+        let both = [Feature::Classify, Feature::ClassifyImages];
+        assert_eq!(
+            saved.resolve(Role::Classify, &both),
+            Some(ActiveModel::Feature(Feature::Classify))
+        );
+        assert_eq!(
+            resolve_feature(Role::Classify, &both, Some(Feature::ClassifyImages.id())),
+            Some(Feature::Classify),
+            "the image bundle is not a saved model of its own"
+        );
+        saved
+            .active_models
+            .insert(Role::Classify.alias().into(), Feature::Classify.id().into());
+        assert_eq!(
+            saved.resolve(Role::Classify, &[Feature::ClassifyImages]),
+            Some(ActiveModel::Feature(Feature::Classify)),
+            "the bundle alone is still d1"
+        );
+        saved
+            .active_models
+            .insert(Role::Vision.alias().into(), Feature::Vision.id().into());
+        assert_eq!(
+            saved.resolve(Role::Vision, &[Feature::Vision]),
+            Some(ActiveModel::Feature(Feature::Vision)),
+            "another purpose still uses its saved id"
+        );
+    }
+
+    /// Removing the model a purpose is using says which purpose, and what it
+    /// uses next. An empty list would hide that.
+    #[test]
+    fn removal_notices_name_the_model_the_purpose_uses_next() {
+        let mut saved = choice_with("", "");
+        saved
+            .active_models
+            .insert(Role::Script.alias().into(), Feature::Script.id().into());
+        saved
+            .active_models
+            .insert(Role::Vision.alias().into(), Feature::Vision.id().into());
+        let present = [Feature::Script, Feature::Vision];
+        assert_eq!(
+            removal_notices(Feature::Script, &present, &saved.view()),
+            vec![RemovalNotice {
+                role: Role::Script,
+                next: None,
+            }]
+        );
+        assert_eq!(
+            removal_notices(Feature::Vision, &present, &saved.view()),
+            vec![RemovalNotice {
+                role: Role::Vision,
+                next: None,
+            }]
+        );
+        assert!(
+            removal_notices(Feature::EmbedGemma2, &present, &saved.view()).is_empty(),
+            "a model no purpose is using has nothing to say"
+        );
     }
 }

@@ -2404,9 +2404,8 @@ pub fn publish_purpose_prefs(prefs: PurposePrefs) -> PurposePrefChange {
     let old = slot.clone();
     *slot = prefs.clone();
     PurposePrefChange {
-        classify: old.see_images != prefs.see_images
-            || old.active_models.get(Role::Classify.alias())
-                != prefs.active_models.get(Role::Classify.alias()),
+        // A leftover `classify` key is not a model change. The toggle is.
+        classify: old.see_images != prefs.see_images,
         vision: old.active_models.get(Role::Vision.alias())
             != prefs.active_models.get(Role::Vision.alias()),
         script: old.active_models.get(Role::Script.alias())
@@ -2472,6 +2471,72 @@ mod tests {
                 *shared.log_after_file.lock().unwrap() = None;
             }
         }
+    }
+
+    /// A changed image toggle or a changed vision/script model is a purpose
+    /// change. Publishing the same prefs again is not. A leftover classify id
+    /// is not either.
+    #[test]
+    fn a_purpose_change_is_reported_when_the_toggle_or_the_model_changes() {
+        use crate::llm::launch::PurposePrefs;
+        use crate::llm::manifest::Feature;
+
+        struct Restore(PurposePrefs);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = super::publish_purpose_prefs(self.0.clone());
+            }
+        }
+        let _restore = Restore(super::current_purpose_prefs());
+
+        let baseline = PurposePrefs::default();
+        let _ = super::publish_purpose_prefs(baseline.clone());
+
+        let mut images_on = baseline.clone();
+        images_on.see_images = Some(true);
+        let change = super::publish_purpose_prefs(images_on.clone());
+        assert!(change.classify, "the image toggle is a classify change");
+        assert!(!change.vision);
+        assert!(!change.script);
+        assert_eq!(
+            super::publish_purpose_prefs(images_on.clone()),
+            super::PurposePrefChange::default(),
+            "the same toggle again changes nothing"
+        );
+
+        let mut vision = images_on.clone();
+        vision
+            .active_models
+            .insert(Role::Vision.alias().into(), Feature::Vision.id().into());
+        let change = super::publish_purpose_prefs(vision.clone());
+        assert!(change.vision, "a new vision model is a vision change");
+        assert!(!change.classify);
+        assert!(!change.script);
+
+        let mut script = vision.clone();
+        script
+            .active_models
+            .insert(Role::Script.alias().into(), Feature::Script.id().into());
+        let change = super::publish_purpose_prefs(script.clone());
+        assert!(change.script, "a new script model is a script change");
+        assert!(!change.vision);
+        assert!(!change.classify);
+
+        let mut leftover = script.clone();
+        leftover.active_models.insert(
+            Role::Classify.alias().into(),
+            Feature::ClassifyImages.id().into(),
+        );
+        assert_eq!(
+            super::publish_purpose_prefs(leftover),
+            super::PurposePrefChange::default(),
+            "a leftover classify id is ignored"
+        );
+
+        let off = super::publish_purpose_prefs(baseline);
+        assert!(off.classify, "clearing the toggle is a classify change");
+        assert!(off.vision);
+        assert!(off.script);
     }
 
     #[test]
