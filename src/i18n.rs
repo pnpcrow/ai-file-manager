@@ -2693,6 +2693,7 @@ mod u2_tests {
                 &[
                     "render_organize_tab",
                     "render_rename_tab",
+                    "render_rename_steps",
                     "render_conflict_tab",
                     "render_image_names_bar",
                 ],
