@@ -28,9 +28,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::ai_connection::{
-    AiEndpoint, AiError, Capabilities, ChatRequest, ConnectionTarget, OpenAiCompatClient,
-    ThinkingOff,
+    endpoint_does_not_fit, AiEndpoint, AiError, Capabilities, ChatRequest, ConnectionTarget,
+    OpenAiCompatClient, ThinkingOff,
 };
+use crate::i18n::I18n;
 
 use crate::secrets::SecretString;
 
@@ -299,10 +300,18 @@ pub enum Notice {
     /// The updated version has not answered its check yet but is working; it is used
     /// and checked again at its next start.
     UpdateStillPreparing(Feature),
+    /// The server said the probe's address does not fit this model. The server is
+    /// kept; it is not stopped and started again.
+    EndpointMismatch,
 }
 
 impl Notice {
     pub fn message(&self, is_ko: bool) -> String {
+        self.text(&I18n::ko_or_en(is_ko))
+    }
+
+    pub fn text(&self, i18n: &I18n) -> String {
+        let is_ko = i18n.is_ko();
         match self {
             Notice::UpdateRolledBack(f) => {
                 if is_ko {
@@ -339,6 +348,7 @@ impl Notice {
                     )
                 }
             }
+            Notice::EndpointMismatch => i18n.classify_wrong_endpoint().to_string(),
         }
     }
 }
@@ -1137,6 +1147,8 @@ enum CheckFail {
     /// No answer yet, but the server is working.
     StillPreparing,
     Failed(String),
+    /// The model refused the probe because that address does not fit it.
+    EndpointMismatch(String),
 }
 
 /// What the request of the check after an update came back with.
@@ -1146,6 +1158,8 @@ enum CheckAnswer {
     /// The HTTP client gave up waiting.
     TimedOut(String),
     Failed(String),
+    /// [`endpoint_does_not_fit`]: not a broken server.
+    EndpointMismatch(String),
 }
 
 /// The check's request, which the supervisor thread can end: llama-server then drops
@@ -1183,11 +1197,56 @@ impl CheckConn {
     }
 }
 
-/// Sends the check's chat request to the server on `port` and reads the answer.
+/// One short request that shows the model of `role` can answer.
+///
+/// A decision model (lfm3-d1, [`Role::Classify`]) has no text generation.
+/// llama.cpp b11945 rejects `POST /v1/chat/completions` for it with
+/// "use /v1/systemone" (`server-context.cpp`, `can_generate()` false when
+/// `output_modalities` is only `decisions`). The probe therefore posts
+/// `/v1/systemone`. Every other role keeps the chat probe.
+pub(crate) fn probe_http(role: Role) -> (&'static str, serde_json::Value) {
+    match role {
+        Role::Classify => ("/v1/systemone", decision_probe_value()),
+        Role::Vision | Role::Script | Role::Embed | Role::Extract => {
+            ("/v1/chat/completions", chat_probe_value(role))
+        }
+    }
+}
+
+/// The `/v1/systemone` body of the classify probe. b11945 reads `state` plus a
+/// non-empty `questions` object; a `choice` needs a `criteria` object
+/// (`server-decision.cpp`). Two options, so a strict decision model accepts it
+/// too. The answer is `{ "answers": { "q": { "choice", "probabilities",
+/// "confidence" } } }`.
+pub(crate) fn decision_probe_value() -> serde_json::Value {
+    serde_json::json!({
+        "state": "Ready check.",
+        "questions": {
+            "q": {
+                "type": "choice",
+                "instructions": "Is the model ready?",
+                "criteria": { "yes": null, "no": null }
+            }
+        }
+    })
+}
+
+fn chat_probe_value(role: Role) -> serde_json::Value {
+    serde_json::json!({
+        "model": role.alias(),
+        "messages": [
+            { "role": "system", "content": "" },
+            { "role": "user", "content": "Reply with OK." }
+        ],
+        "max_tokens": 8
+    })
+}
+
+/// Sends the check's request to the server on `port` and reads the answer.
 fn check_request(
     port: u16,
     key: &str,
-    model: &str,
+    role: Role,
     timeout: Duration,
     conn: &CheckConn,
 ) -> CheckAnswer {
@@ -1199,17 +1258,11 @@ fn check_request(
     if !conn.keep(&stream) {
         return CheckAnswer::Failed("ended".into());
     }
-    let body = serde_json::json!({
-        "model": model,
-        "messages": [
-            { "role": "system", "content": "" },
-            { "role": "user", "content": "Reply with OK." }
-        ],
-        "max_tokens": 8
-    })
-    .to_string();
+    let (path, body) = probe_http(role);
+    let body = body.to_string();
     let request = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        path,
         port,
         key,
         body.len(),
@@ -1234,28 +1287,42 @@ fn check_request(
         }
         Err(e) => return CheckAnswer::Failed(e.to_string()),
     }
-    reply_to_check(&String::from_utf8_lossy(&reply), key)
+    reply_to_check(&String::from_utf8_lossy(&reply), key, role)
 }
 
-/// What the server's HTTP reply to the check says: answered only with status 200 and
-/// a chat message.
-fn reply_to_check(reply: &str, key: &str) -> CheckAnswer {
+/// The server's text with the key hidden, cut to 200 characters.
+fn clipped(text: &str, key: &str) -> String {
+    let text = if key.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(key, "***")
+    };
+    text.chars().take(200).collect()
+}
+
+/// What the server's HTTP reply to the check says.
+///
+/// A chat role counts only with status 200 and a chat message. A decision model
+/// counts with status 200 and an `answers` object (b11945's `/v1/systemone`
+/// response). An error that says the address does not fit the model is
+/// [`CheckAnswer::EndpointMismatch`], not a failed server.
+fn reply_to_check(reply: &str, key: &str, role: Role) -> CheckAnswer {
+    if endpoint_does_not_fit(reply) {
+        return CheckAnswer::EndpointMismatch(clipped(reply, key));
+    }
     let (head, text) = reply.split_once("\r\n\r\n").unwrap_or((reply, ""));
     let status = head.split_whitespace().nth(1).unwrap_or("");
-    let answered = serde_json::from_str::<serde_json::Value>(text)
-        .is_ok_and(|v| v["choices"][0]["message"].is_object());
+    let answered = serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| {
+        if role == Role::Classify {
+            v.get("answers").is_some_and(|a| a.is_object())
+        } else {
+            v["choices"][0]["message"].is_object()
+        }
+    });
     if status == "200" && answered {
         CheckAnswer::Answered
     } else {
-        // Hide the key before cutting, so no piece of it is left at the cut. An empty
-        // key hides nothing (replacing "" would put *** between every character).
-        let text = if key.is_empty() {
-            text.to_string()
-        } else {
-            text.replace(key, "***")
-        };
-        let text: String = text.chars().take(200).collect();
-        CheckAnswer::Failed(format!("HTTP {}: {}", status, text))
+        CheckAnswer::Failed(format!("HTTP {}: {}", status, clipped(text, key)))
     }
 }
 
@@ -1264,6 +1331,7 @@ fn reply_to_check(reply: &str, key: &str) -> CheckAnswer {
 fn judge_answer(answer: CheckAnswer, working: bool) -> Result<(), CheckFail> {
     match answer {
         CheckAnswer::Answered => Ok(()),
+        CheckAnswer::EndpointMismatch(why) => Err(CheckFail::EndpointMismatch(why)),
         CheckAnswer::TimedOut(_) if working => Err(CheckFail::StillPreparing),
         CheckAnswer::TimedOut(why) | CheckAnswer::Failed(why) => Err(CheckFail::Failed(why)),
     }
@@ -1664,11 +1732,14 @@ impl Worker {
         self.shared.cv.notify_all();
     }
 
-    /// After an update, checks once that the new version answers a chat request. If it
-    /// fails the previous version is restored and started instead; if it cannot be
-    /// restored the role is left failed and the new version is not started again
-    /// until "retry". A passed check is recorded (see [`passed_checks`]) so it runs once
-    /// per installed version, not on every launch while the previous version is kept.
+    /// After an update, checks once that the new version answers one short request
+    /// for its kind ([`probe_http`]). If it fails the previous version is restored
+    /// and started instead; if it cannot be restored the role is left failed and
+    /// the new version is not started again until "retry". An answer that says the
+    /// address does not fit the model is not a failure: the server stays, and it
+    /// is not started again. A passed check is recorded (see [`passed_checks`]) so
+    /// it runs once per installed version, not on every launch while the previous
+    /// version is kept.
     /// Returns whether the caller should go on publishing the running server; when it
     /// returns `false` the attempt has been finished here.
     fn check_update(&mut self, state: &InstalledState, launch: &ServerLaunch) -> bool {
@@ -1690,14 +1761,14 @@ impl Worker {
             .log(&format!("[app] checking {} after the update", feature.id()));
         let port = r.port;
         let key = r.key.expose().to_string();
-        let model = r.role.alias().to_string();
+        let role = r.role;
         let timeout = self.cfg().check_timeout;
         // On its own thread, so closing the app or "unload now" does not wait for it.
         let conn = Arc::new(CheckConn::default());
         let (tx, rx) = mpsc::channel();
         let c = conn.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(check_request(port, &key, &model, timeout, &c));
+            let _ = tx.send(check_request(port, &key, role, timeout, &c));
         });
         let answer = self.wait_for_check(&rx, port, &conn);
         // Not answered (still preparing, cancelled, or failed): end the request, so it
@@ -1730,6 +1801,18 @@ impl Worker {
                     feature.id()
                 ));
                 self.shared.lock().notice = Some(Notice::UpdateStillPreparing(feature));
+                return true;
+            }
+            // The model is up. Stopping it and starting it again asks the same
+            // wrong address and fails the same way (the classify log: listening,
+            // "use /v1/systemone", stopped, a new port, the same error).
+            Some(Err(CheckFail::EndpointMismatch(why))) => {
+                self.shared.log(&format!(
+                    "[app] {} says the endpoint does not fit the model ({}); keeping this server, not restarting",
+                    feature.id(),
+                    why
+                ));
+                self.shared.lock().notice = Some(Notice::EndpointMismatch);
                 return true;
             }
             Some(Err(CheckFail::Failed(why))) => why,
@@ -2387,36 +2470,99 @@ mod tests {
         let reply =
             |status: &str, body: &str| format!("HTTP/1.1 {} X\r\nA: b\r\n\r\n{}", status, body);
         assert_eq!(
-            reply_to_check(&reply("200", ok), "k"),
+            reply_to_check(&reply("200", ok), "k", Role::Script),
             CheckAnswer::Answered
         );
         assert_eq!(
-            reply_to_check(&reply("200", "{}"), "k"),
+            reply_to_check(&reply("200", "{}"), "k", Role::Script),
             CheckAnswer::Failed("HTTP 200: {}".into())
         );
         assert!(matches!(
-            reply_to_check(&reply("500", ok), "k"),
+            reply_to_check(&reply("500", ok), "k", Role::Script),
             CheckAnswer::Failed(_)
         ));
         assert_eq!(
-            reply_to_check(&reply("401", "bad key sk-1"), "sk-1"),
+            reply_to_check(&reply("401", "bad key sk-1"), "sk-1", Role::Script),
             CheckAnswer::Failed("HTTP 401: bad key ***".into())
         );
         assert_eq!(
-            reply_to_check("", "k"),
+            reply_to_check("", "k", Role::Script),
             CheckAnswer::Failed("HTTP : ".into())
         );
         // No key: the text is kept as it is.
         assert_eq!(
-            reply_to_check(&reply("401", "no key"), ""),
+            reply_to_check(&reply("401", "no key"), "", Role::Script),
             CheckAnswer::Failed("HTTP 401: no key".into())
         );
         // A key across the 200-character cut is still hidden, not half shown.
         let long = format!("{}sk-secret-1", "x".repeat(195));
         assert_eq!(
-            reply_to_check(&reply("401", &long), "sk-secret-1"),
+            reply_to_check(&reply("401", &long), "sk-secret-1", Role::Script),
             CheckAnswer::Failed(format!("HTTP 401: {}***", "x".repeat(195)))
         );
+    }
+
+    #[test]
+    fn the_probe_uses_systemone_for_a_decision_model_and_chat_for_the_rest() {
+        for role in [Role::Script, Role::Vision, Role::Embed, Role::Extract] {
+            let (path, body) = probe_http(role);
+            assert_eq!(path, "/v1/chat/completions", "{role:?}");
+            assert_eq!(body["model"], role.alias());
+            assert_eq!(body["messages"][1]["content"], "Reply with OK.");
+        }
+        let (path, body) = probe_http(Role::Classify);
+        assert_eq!(path, "/v1/systemone");
+        assert!(body["state"].as_str().is_some_and(|s| !s.is_empty()));
+        let q = &body["questions"]["q"];
+        assert_eq!(q["type"], "choice");
+        assert!(q["instructions"].as_str().is_some_and(|s| !s.is_empty()));
+        let criteria = q["criteria"].as_object().expect("criteria object");
+        assert!(criteria.len() >= 2, "{criteria:?}");
+    }
+
+    #[test]
+    fn a_systemone_answer_counts_and_an_endpoint_mismatch_is_not_a_failed_server() {
+        let answers = r#"{"model":"classify","answers":{"q":{"type":"choice","choice":"yes","probabilities":{"yes":0.8,"no":0.2},"confidence":0.6}},"usage":{"input_tokens":10,"output_tokens":0}}"#;
+        let reply =
+            |status: &str, body: &str| format!("HTTP/1.1 {} X\r\nA: b\r\n\r\n{}", status, body);
+        assert_eq!(
+            reply_to_check(&reply("200", answers), "k", Role::Classify),
+            CheckAnswer::Answered
+        );
+        // A decision answer is not a chat message.
+        assert!(matches!(
+            reply_to_check(&reply("200", answers), "k", Role::Script),
+            CheckAnswer::Failed(_)
+        ));
+        let err = r#"{"error":{"code":501,"message":"This model is a decision model without text generation, use /v1/systemone","type":"not_supported_error"}}"#;
+        assert!(matches!(
+            reply_to_check(&reply("501", err), "k", Role::Classify),
+            CheckAnswer::EndpointMismatch(_)
+        ));
+        assert!(matches!(
+            reply_to_check(&reply("501", err), "k", Role::Script),
+            CheckAnswer::EndpointMismatch(_)
+        ));
+        assert_eq!(
+            judge_answer(CheckAnswer::EndpointMismatch("x".into()), true),
+            Err(CheckFail::EndpointMismatch("x".into()))
+        );
+        // A plain failure still counts as a failure, so an update can roll back.
+        assert!(!crate::ai_connection::endpoint_does_not_fit(
+            r#"{"error":{"message":"broken"}}"#
+        ));
+        assert!(!crate::ai_connection::endpoint_does_not_fit(
+            r#"{"error":{"message":"Loading model","type":"unavailable_error","code":503}}"#
+        ));
+        assert!(crate::ai_connection::endpoint_does_not_fit(
+            "This model is not a decision model"
+        ));
+        assert!(crate::ai_connection::endpoint_does_not_fit(
+            "this server does not support chat/completions"
+        ));
+        assert!(crate::ai_connection::endpoint_does_not_fit(
+            "Infill is not supported by this model"
+        ));
     }
 
     #[test]

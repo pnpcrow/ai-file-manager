@@ -16,6 +16,8 @@
 //! - `wrongalias`: lists another model in `/v1/models`.
 //! - `dieonmodels`: answers `/health`, then exits when asked for `/v1/models`.
 //! - `badchat`: chat requests fail with 500.
+//! - `mismatch`: chat and `/v1/systemone` answer HTTP 501 with b11945's
+//!   "decision model without text generation, use /v1/systemone".
 //! - `slowchat:<ms>`: chat requests answer after that long.
 //! - `tricklechat:<ms>`: chat requests get a reply head, then one byte every `<ms>`,
 //!   never ending (a client must give up on its own).
@@ -70,6 +72,10 @@ fn hold(stream: TcpStream) {
 /// loads, `/health` included (measured on Linux x64, Oct 2026).
 pub const LOADING_BODY: &str =
     r#"{"error":{"message":"Loading model","type":"unavailable_error","code":503}}"#;
+
+/// What llama-server b11945 answers (HTTP 501) when a text-generation task is sent
+/// to a decision model that cannot generate text.
+pub const ENDPOINT_MISMATCH_BODY: &str = r#"{"error":{"code":501,"message":"This model is a decision model without text generation, use /v1/systemone","type":"not_supported_error"}}"#;
 
 pub const ARGS_ENV: &str = "AIFM_FAKE_ARGS";
 pub const MODE_ENV: &str = "AIFM_FAKE_MODE";
@@ -344,6 +350,11 @@ fn handle(stream: TcpStream, mode: &str, key: &str, alias: &str, ready: bool) {
                     std::process::id()
                 ),
             )
+        }
+        ("POST", "/v1/chat/completions" | "/v1/completions" | "/completion" | "/v1/systemone")
+            if mode == "mismatch" =>
+        {
+            (501, ENDPOINT_MISMATCH_BODY.to_string())
         }
         ("POST", "/v1/systemone") => match decide(&body) {
             Some(reply) => reply,

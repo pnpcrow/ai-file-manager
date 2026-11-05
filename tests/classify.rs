@@ -113,11 +113,11 @@ fn world(installed: bool) -> World {
 }
 
 /// The fake server's command: `decide` is its `/v1/systemone` behaviour.
-fn fake_command(args: &[String], decide: Option<&str>, log: &Path) -> Command {
+fn fake_command(args: &[String], decide: Option<&str>, log: &Path, mode: &str) -> Command {
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args(["fake_server", "--exact", "--nocapture", "--test-threads=1"])
         .env(fake::ARGS_ENV, serde_json::to_string(args).unwrap())
-        .env(fake::MODE_ENV, "ok")
+        .env(fake::MODE_ENV, mode)
         .env(fake::REQUEST_LOG_ENV, log);
     match decide {
         Some(d) => cmd.env(fake::DECIDE_ENV, d),
@@ -131,12 +131,20 @@ fn local_supervisor(
     w: &World,
     decide: &str,
 ) -> (Arc<supervisor::RuntimeSupervisor>, Arc<AtomicUsize>) {
+    local_supervisor_mode(w, decide, "ok")
+}
+
+fn local_supervisor_mode(
+    w: &World,
+    decide: &str,
+    mode: &str,
+) -> (Arc<supervisor::RuntimeSupervisor>, Arc<AtomicUsize>) {
     let starts = Arc::new(AtomicUsize::new(0));
     let seen = starts.clone();
-    let (decide, log) = (decide.to_string(), w.log());
+    let (decide, log, mode) = (decide.to_string(), w.log(), mode.to_string());
     let launcher: Launcher = Arc::new(move |_launch, args| {
         seen.fetch_add(1, Ordering::SeqCst);
-        fake_command(args, Some(&decide), &log)
+        fake_command(args, Some(&decide), &log, &mode)
     });
     let mut c = SupervisorConfig::new(w.layout.clone());
     c.launcher = launcher;
@@ -172,7 +180,7 @@ fn external(w: &World, decide: Option<&str>) -> External {
         .iter()
         .map(|s| s.to_string())
         .collect();
-    let child = fake_command(&args, decide, &w.log())
+    let child = fake_command(&args, decide, &w.log(), "ok")
         .env("LLAMA_API_KEY", KEY)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -235,6 +243,7 @@ fn job(n: usize, layout: Option<&Layout>) -> Job {
         hints: folder_hints(tpl),
         threshold: 0.65,
         is_ko: true,
+        lang: Language::Korean,
         layout: layout.cloned(),
     }
 }
@@ -286,6 +295,90 @@ fn local_d1_answers_go_into_the_plan_in_batches_of_32() {
         .filter(|r| *r == "POST /v1/systemone")
         .count();
     assert_eq!(decides, 2, "{:?}", w.requests());
+}
+
+/// A second installed copy, so the post-update probe runs on the next start.
+fn mark_classify_update(w: &World) {
+    let mut state = InstalledState::load(&w.layout).unwrap();
+    let data = b"d1-new";
+    let sha = hex::encode(Sha256::digest(data));
+    fs::create_dir_all(w.layout.blobs_dir()).unwrap();
+    fs::write(w.layout.blob(&sha), data).unwrap();
+    let lic = b"lic-new";
+    let lsha = hex::encode(Sha256::digest(lic));
+    fs::write(w.layout.blob(&lsha), lic).unwrap();
+    state.set_current(
+        Feature::Classify,
+        FileSet {
+            blobs: vec![
+                BlobRef {
+                    sha256: sha,
+                    size: data.len() as u64,
+                    name: "d1-2B-Q8_0.gguf".into(),
+                },
+                BlobRef {
+                    sha256: lsha,
+                    size: lic.len() as u64,
+                    name: "LICENSE".into(),
+                },
+            ],
+            runtime: Some(RUNTIME.into()),
+        },
+    );
+    state.save(&w.layout).unwrap();
+}
+
+fn posts(w: &World) -> Vec<String> {
+    w.requests()
+        .into_iter()
+        .filter(|r| r.starts_with("POST "))
+        .collect()
+}
+
+#[test]
+fn an_updated_decision_model_is_probed_on_systemone() {
+    let _g = serial();
+    let w = world(true);
+    mark_classify_update(&w);
+    let (sup, starts) = local_supervisor(&w, &format!("pick:{SCREENSHOTS}"));
+    let out = go(&job(3, Some(&w.layout)), Route::Local);
+    sup.shutdown();
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    let posts = posts(&w);
+    assert!(posts.iter().all(|r| r == "POST /v1/systemone"), "{posts:?}");
+    assert!(
+        posts.len() >= 2,
+        "the probe and the classify request: {posts:?}"
+    );
+    assert!(out.guesses.iter().all(|g| g.source == Source::D1Local));
+    assert_eq!(out.note, None);
+}
+
+#[test]
+fn an_endpoint_mismatch_does_not_restart_the_server_and_uses_the_rules() {
+    let _g = serial();
+    let w = world(true);
+    mark_classify_update(&w);
+    let (sup, starts) = local_supervisor_mode(&w, "first", "mismatch");
+    // Two batches, so a retry of every batch would be more than one extra call.
+    let out = go(&job(40, Some(&w.layout)), Route::Local);
+    sup.shutdown();
+    assert_eq!(
+        starts.load(Ordering::SeqCst),
+        1,
+        "the server must not be restarted"
+    );
+    let posts = posts(&w);
+    assert!(
+        posts.len() <= 2,
+        "called at most once more, not in a loop: {posts:?}"
+    );
+    assert!(posts.iter().all(|r| r == "POST /v1/systemone"), "{posts:?}");
+    assert_eq!(
+        out.note.as_deref(),
+        Some(I18n::new(Language::Korean).classify_wrong_endpoint())
+    );
+    assert!(out.guesses.iter().all(|g| g.source == Source::Rules));
 }
 
 #[test]

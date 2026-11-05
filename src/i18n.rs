@@ -2015,6 +2015,20 @@ impl I18n {
         ])
     }
 
+    /// The local model refused the request because that address does not fit its
+    /// kind (a decision model only answers `/v1/systemone`). Classification kept
+    /// the rule results and the server was not started again.
+    pub fn classify_wrong_endpoint(&self) -> &'static str {
+        self.pick([
+            "이 모델은 그 주소로 답할 수 없는 종류라서(결정 모델은 /v1/systemone), 서버를 다시 시작하지 않고 규칙으로 분류했습니다.",
+            "This model cannot answer at that address (a decision model uses /v1/systemone), so the server was not restarted and the rules were used.",
+            "このモデルはそのアドレスでは答えられない種類です（決定モデルは /v1/systemone）。サーバーは再起動せず、ルールで分類しました。",
+            "此模型无法在该地址作答（决策模型使用 /v1/systemone），因此未重启服务器，并改用规则分类。",
+            "Este modelo no puede responder en esa dirección (un modelo de decisión usa /v1/systemone), así que no se reinició el servidor y se usaron las reglas.",
+            "Dieses Modell kann unter dieser Adresse nicht antworten (ein Entscheidungsmodell nutzt /v1/systemone). Der Server wurde nicht neu gestartet, und es wurden die Regeln verwendet.",
+        ])
+    }
+
     pub fn font_failed(&self) -> &'static str {
         self.pick([
             "이 글꼴은 쓸 수 없어 기본 글꼴(Pretendard)로 표시합니다",
@@ -2039,6 +2053,23 @@ mod u2_tests {
         Language::Spanish,
         Language::German,
     ];
+
+    #[test]
+    fn the_wrong_endpoint_note_is_distinct_in_every_language() {
+        let notes: Vec<&str> = ALL
+            .iter()
+            .map(|l| I18n::new(*l).classify_wrong_endpoint())
+            .collect();
+        for note in &notes {
+            assert!(note.contains("/v1/systemone"), "{note}");
+            assert!(note.len() > 20, "{note}");
+        }
+        for (i, a) in notes.iter().enumerate() {
+            for b in &notes[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
 
     #[test]
     fn pick_follows_the_language_order() {

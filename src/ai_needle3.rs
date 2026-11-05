@@ -449,7 +449,8 @@ impl Needle3Engine {
     /// Starts the classification asked by `generate_organize_plan`. Only cheap work
     /// runs here (the route and the cached install record); the requests, the model
     /// start and its wait run on the worker.
-    fn start_organize_classify(&mut self, ctx: &egui::Context, ai_cfg: &AiConfig, is_ko: bool) {
+    fn start_organize_classify(&mut self, ctx: &egui::Context, ai_cfg: &AiConfig, i18n: &I18n) {
+        let is_ko = i18n.is_ko();
         let Some(pending) = self.organize_pending.take() else {
             return;
         };
@@ -487,6 +488,7 @@ impl Needle3Engine {
             hints: classify::folder_hints(tpl),
             threshold: ai_cfg.local_ai_confidence_threshold,
             is_ko,
+            lang: i18n.lang,
             layout: self.runtime.layout.clone(),
         };
         let consent = classify::ConsentScope::of(&route);
@@ -1355,7 +1357,7 @@ impl Needle3Engine {
 
         // Poll before starting, so a result is seen at the earliest one frame later.
         self.poll_organize_classify(ai_cfg, is_ko);
-        self.start_organize_classify(ctx, ai_cfg, is_ko);
+        self.start_organize_classify(ctx, ai_cfg, i18n);
         let route_label = Self::organize_route_label(ai_cfg, i18n);
 
         let mut disk_changed = false;

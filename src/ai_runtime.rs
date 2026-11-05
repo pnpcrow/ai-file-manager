@@ -1424,7 +1424,7 @@ impl ModelInstallerHub {
                     ui.small(e.message(is_ko));
                 }
                 if let Some(n) = &s.notice {
-                    ui.colored_label(crate::ui_kit::Palette::of(ui).warning, n.message(is_ko));
+                    ui.colored_label(crate::ui_kit::Palette::of(ui).warning, n.text(i18n));
                 }
             }
             self.render_trial(ui, ctx, layout, i18n);
@@ -1463,6 +1463,7 @@ impl ModelInstallerHub {
         i18n: &I18n,
     ) {
         let is_ko = i18n.is_ko();
+        let lang = i18n.lang;
         let running = self
             .trial
             .as_ref()
@@ -1509,6 +1510,22 @@ impl ModelInstallerHub {
                                                 .map(|v| {
                                                     let n = v.first().map_or(0, Vec::len);
                                                     format!("[{n}]")
+                                                });
+                                        }
+                                        if role == Role::Classify {
+                                            // lfm3-d1 does not generate text. The same
+                                            // body as the post-update probe.
+                                            return ep
+                                                .decide(&supervisor::decision_probe_value())
+                                                .map(|v| v.to_string())
+                                                .map_err(|e| {
+                                                    if e.wrong_endpoint() {
+                                                        I18n::new(lang)
+                                                            .classify_wrong_endpoint()
+                                                            .to_string()
+                                                    } else {
+                                                        e.to_string()
+                                                    }
                                                 });
                                         }
                                         ep.chat(&ChatRequest {
