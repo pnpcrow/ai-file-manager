@@ -803,16 +803,22 @@ impl Needle3Engine {
     fn stamp_session_priors(&mut self) {
         for i in 0..self.rename_proposals.len() {
             let path = self.rename_proposals[i].original_path.clone();
-            if self.rename_session_paths.contains(&path) {
+            if self.session_has(&path) {
                 self.rename_proposals[i].prior_step_changed = true;
             }
         }
     }
 
+    fn session_has(&self, path: &Path) -> bool {
+        self.rename_session_paths
+            .iter()
+            .any(|p| paths_equal(p, path))
+    }
+
     /// Remember that Apply moved `from` to `to`. The set holds the file's current
     /// path, so a later preview of the renamed file still matches.
     fn note_session_rename(&mut self, from: &Path, to: &Path) {
-        self.rename_session_paths.remove(from);
+        self.rename_session_paths.retain(|p| !paths_equal(p, from));
         self.rename_session_paths.insert(to.to_path_buf());
     }
 
@@ -1032,39 +1038,52 @@ impl Needle3Engine {
     /// modified time and, where the file system keeps one, its birth (creation) time.
     /// On Unix the system sets the change time (ctime) on every rename, and no
     /// program can set it back, so ctime is not kept.
+    ///
+    /// A batch is parked on temporary names, then moved to the final names only
+    /// when those paths are free. [`move_path`] replaces an existing file on Unix
+    /// (and its copy fallback overwrites everywhere), so applying
+    /// `Copy of notes.txt → notes.txt` before `notes.txt → notes_2.txt` would
+    /// destroy the second file's bytes. Paths that cannot move without replacing
+    /// a file outside the batch stay in the preview.
     pub fn execute_rename_plan(&mut self, is_ko: bool) -> usize {
         self.rename_apply_armed = false;
-        let mut undo_pairs = Vec::new();
-        let mut moved = Vec::new();
-        let mut count = 0usize;
-
+        let mut pairs = Vec::new();
         for prop in &self.rename_proposals {
-            if !prop.selected || prop.original_path == prop.proposed_path {
+            if !prop.selected || paths_equal(&prop.original_path, &prop.proposed_path) {
                 continue;
             }
+            // AI names still refuse a target that is on disk right now, including
+            // one this batch would otherwise vacate.
             if prop.never_overwrite && prop.proposed_path.exists() {
                 continue;
             }
-            if move_path(&prop.original_path, &prop.proposed_path).is_ok() {
-                undo_pairs.push((prop.proposed_path.clone(), prop.original_path.clone()));
-                moved.push((prop.original_path.clone(), prop.proposed_path.clone()));
-                count += 1;
-            }
+            pairs.push((prop.original_path.clone(), prop.proposed_path.clone()));
         }
 
-        for (from, to) in moved {
-            self.note_session_rename(&from, &to);
+        let batch = commit_rename_batch(&pairs);
+        for (from, to) in &batch.renamed {
+            self.note_session_rename(from, to);
         }
-
-        if !undo_pairs.is_empty() {
+        if !batch.renamed.is_empty() {
+            let undo_pairs = batch
+                .renamed
+                .iter()
+                .map(|(from, to)| (to.clone(), from.clone()))
+                .collect();
             self.rename_undo_stack.push(undo_pairs);
         }
-        self.rename_proposals.clear();
-        self.status_message = Some(if is_ko {
-            format!("✅ {}개 파일 이름을 일괄 정리했습니다.", count)
+        if batch.failed.is_empty() {
+            self.rename_proposals.clear();
         } else {
-            format!("✅ Renamed {} files.", count)
-        });
+            self.rename_proposals.retain(|prop| {
+                !batch
+                    .renamed
+                    .iter()
+                    .any(|(from, _)| paths_equal(from, &prop.original_path))
+            });
+        }
+        let count = batch.renamed.len();
+        self.status_message = Some(rename_apply_status(is_ko, count, &batch.failed));
         count
     }
 
@@ -1074,22 +1093,29 @@ impl Needle3Engine {
         let Some(pairs) = self.rename_undo_stack.pop() else {
             return 0;
         };
-        let mut restored = 0;
-        let mut moved = Vec::new();
-        for (cur, orig) in pairs {
-            if move_path(&cur, &orig).is_ok() {
-                restored += 1;
-                moved.push((cur, orig));
+        // Same free-path batch as Apply, so undoing a chain cannot replace a peer.
+        let batch = commit_rename_batch(&pairs);
+        // Back at the earlier path, and still counted as applied this session.
+        for (cur, orig) in &batch.renamed {
+            self.note_session_rename(cur, orig);
+        }
+        if !batch.failed.is_empty() {
+            self.rename_undo_stack.push(batch.failed.clone());
+        }
+        let restored = batch.renamed.len();
+        self.status_message = Some(if batch.failed.is_empty() {
+            if is_ko {
+                format!("↩ {restored}개 파일 이름을 원래대로 복원했습니다.")
+            } else {
+                format!("↩ Reverted {restored} filenames.")
             }
-        }
-        // The file is back at its earlier path and still counts as applied this session.
-        for (cur, orig) in moved {
-            self.note_session_rename(&cur, &orig);
-        }
-        self.status_message = Some(if is_ko {
-            format!("↩ {}개 파일 이름을 원래대로 복원했습니다.", restored)
         } else {
-            format!("↩ Reverted {} filenames.", restored)
+            let names = join_rename_pairs(&batch.failed);
+            if is_ko {
+                format!("↩ {restored}개 이름을 되돌렸습니다. 되돌리지 못한 파일: {names}")
+            } else {
+                format!("↩ Reverted {restored} filenames. Could not move back: {names}")
+            }
         });
         restored
     }
@@ -2618,6 +2644,173 @@ pub fn compute_needle3_smart_name(
     (final_name, 0.94, reason)
 }
 
+/// One Apply or Undo of many renames. `renamed` pairs did move (`from` → `to`).
+/// `failed` pairs were left at `from` because `to` was occupied by a file this
+/// batch does not vacate.
+struct RenameBatch {
+    renamed: Vec<(PathBuf, PathBuf)>,
+    failed: Vec<(PathBuf, PathBuf)>,
+}
+
+/// Moves `pairs` without replacing a file that is not itself moving in this batch.
+///
+/// Each source is first renamed onto a free temporary name in the same folder
+/// (so a chain or a swap no longer sits on another source). A final name that
+/// still exists belongs to something outside the batch: that row is put back
+/// on its original path and reported in [`RenameBatch::failed`]. [`move_path`]
+/// is only called when the destination does not exist.
+fn commit_rename_batch(pairs: &[(PathBuf, PathBuf)]) -> RenameBatch {
+    struct Staged {
+        from: PathBuf,
+        to: PathBuf,
+        temp: PathBuf,
+    }
+
+    let mut staged: Vec<Staged> = Vec::with_capacity(pairs.len());
+    for (from, to) in pairs {
+        if paths_equal(from, to) {
+            continue;
+        }
+        let taken: Vec<PathBuf> = staged.iter().map(|s| s.temp.clone()).collect();
+        let temp = fresh_staging_path(from, &taken);
+        if rename_onto_free(from, &temp).is_err() {
+            for done in staged.iter().rev() {
+                let _ = rename_onto_free(&done.temp, &done.from);
+            }
+            return RenameBatch {
+                renamed: Vec::new(),
+                failed: pairs.to_vec(),
+            };
+        }
+        staged.push(Staged {
+            from: from.clone(),
+            to: to.clone(),
+            temp,
+        });
+    }
+
+    // A row is blocked when its final name is taken, or when that name has to
+    // stay free so a blocked row can return to its original path.
+    let mut blocked = vec![false; staged.len()];
+    loop {
+        let mut changed = false;
+        for i in 0..staged.len() {
+            if blocked[i] {
+                continue;
+            }
+            let to = staged[i].to.clone();
+            let occupied = to.exists();
+            let held_for_restore = staged
+                .iter()
+                .enumerate()
+                .any(|(j, other)| blocked[j] && paths_equal(&other.from, &to));
+            if occupied || held_for_restore {
+                blocked[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut renamed = Vec::new();
+    let mut failed = Vec::new();
+    for (i, job) in staged.iter().enumerate() {
+        if !blocked[i] {
+            continue;
+        }
+        let _ = rename_onto_free(&job.temp, &job.from);
+        failed.push((job.from.clone(), job.to.clone()));
+    }
+    for (i, job) in staged.iter().enumerate() {
+        if blocked[i] {
+            continue;
+        }
+        // Re-check: a destination that appeared (or was restored) is not replaced.
+        if job.to.exists() || rename_onto_free(&job.temp, &job.to).is_err() {
+            if !job.from.exists() {
+                let _ = rename_onto_free(&job.temp, &job.from);
+            }
+            failed.push((job.from.clone(), job.to.clone()));
+        } else {
+            renamed.push((job.from.clone(), job.to.clone()));
+        }
+    }
+    RenameBatch { renamed, failed }
+}
+
+/// `move_path` only when `dst` is free. Unix rename replaces an existing file,
+/// and the copy fallback overwrites on every platform.
+fn rename_onto_free(src: &Path, dst: &Path) -> Result<(), String> {
+    if !paths_equal(src, dst) && dst.exists() {
+        return Err(format!("refuse to replace {}", dst.display()));
+    }
+    move_path(src, dst)
+}
+
+fn fresh_staging_path(src: &Path, taken: &[PathBuf]) -> PathBuf {
+    let parent = src.parent().unwrap_or_else(|| Path::new("."));
+    let base = src
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    for n in 0..10_000u32 {
+        let candidate = parent.join(format!(".{base}.aifm-rename-{n}"));
+        let used = taken.iter().any(|p| paths_equal(p, &candidate));
+        if !used && !candidate.exists() {
+            return candidate;
+        }
+    }
+    parent.join(format!(".{base}.aifm-rename-overflow"))
+}
+
+/// Same file. Windows paths compare case-insensitively; other platforms do not.
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn join_rename_pairs(pairs: &[(PathBuf, PathBuf)]) -> String {
+    pairs
+        .iter()
+        .map(|(from, to)| {
+            let name = |p: &Path| {
+                p.file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.display().to_string())
+            };
+            format!("{} → {}", name(from), name(to))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn rename_apply_status(is_ko: bool, renamed: usize, failed: &[(PathBuf, PathBuf)]) -> String {
+    if failed.is_empty() {
+        return if is_ko {
+            format!("✅ {renamed}개 파일 이름을 일괄 정리했습니다.")
+        } else {
+            format!("✅ Renamed {renamed} files.")
+        };
+    }
+    let names = join_rename_pairs(failed);
+    if is_ko {
+        format!("⚠ {renamed}개 이름을 바꿨습니다. 대상이 이미 있어 그대로 둔 파일: {names}")
+    } else {
+        format!(
+            "⚠ Renamed {renamed} files. Left in place because the target already exists: {names}"
+        )
+    }
+}
+
 /// What folding [`RenameStep`]s onto a disk name produced.
 struct FoldedRename {
     name: String,
@@ -3619,12 +3812,18 @@ mod tests {
     }
 
     /// Two files that fold to one name get a single suffix after the fold.
+    /// Confirm then moves both, and neither file's bytes are replaced: the first
+    /// row's target is still the second row's source until that source moves aside.
     #[test]
     fn collision_suffix_is_applied_once_after_the_fold() {
         let (dir, _) = folder(&["Copy of notes.txt", "notes.txt"]);
+        let copy = dir.path().join("Copy of notes.txt");
+        let notes = dir.path().join("notes.txt");
+        fs::write(&copy, b"COPY").unwrap();
+        fs::write(&notes, b"ORIG").unwrap();
         let entries = vec![
-            FileEntry::from_path(dir.path().join("Copy of notes.txt")).unwrap(),
-            FileEntry::from_path(dir.path().join("notes.txt")).unwrap(),
+            FileEntry::from_path(copy.clone()).unwrap(),
+            FileEntry::from_path(notes.clone()).unwrap(),
         ];
         let mut n3 = Needle3Engine {
             rename_mode: SmartRenameMode::AutoClean,
@@ -3638,8 +3837,98 @@ mod tests {
             .collect();
         assert_eq!(names, ["notes.txt", "notes_2.txt"]);
         assert!(n3.rename_proposals.iter().all(|p| !p.prior_step_changed));
-        assert!(dir.path().join("Copy of notes.txt").is_file());
-        assert!(dir.path().join("notes.txt").is_file());
+        assert_eq!(fs::read(&copy).unwrap(), b"COPY");
+        assert_eq!(fs::read(&notes).unwrap(), b"ORIG");
+
+        n3.arm_rename_apply();
+        assert_eq!(n3.confirm_rename_apply(false), 2);
+        let notes_2 = dir.path().join("notes_2.txt");
+        assert_eq!(fs::read(&notes).unwrap(), b"COPY");
+        assert_eq!(fs::read(&notes_2).unwrap(), b"ORIG");
+        assert!(!copy.exists());
+        assert!(dir.path().read_dir().unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains("aifm-rename")));
+
+        assert_eq!(n3.undo_last_rename(false), 2);
+        assert_eq!(fs::read(&copy).unwrap(), b"COPY");
+        assert_eq!(fs::read(&notes).unwrap(), b"ORIG");
+        assert!(!notes_2.exists());
+    }
+
+    /// A swap is a cycle: parking both files is what keeps each byte string.
+    #[test]
+    fn swapping_two_names_keeps_both_byte_strings() {
+        let (dir, _) = folder(&["a.txt", "b.txt"]);
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        fs::write(&a, b"AAA").unwrap();
+        fs::write(&b, b"BBB").unwrap();
+        let mut n3 = Needle3Engine {
+            rename_proposals: vec![planned_rename(&a, &b), planned_rename(&b, &a)],
+            ..Default::default()
+        };
+        n3.arm_rename_apply();
+        assert_eq!(n3.confirm_rename_apply(false), 2);
+        assert_eq!(fs::read(&a).unwrap(), b"BBB");
+        assert_eq!(fs::read(&b).unwrap(), b"AAA");
+        assert_eq!(n3.undo_last_rename(false), 2);
+        assert_eq!(fs::read(&a).unwrap(), b"AAA");
+        assert_eq!(fs::read(&b).unwrap(), b"BBB");
+    }
+
+    /// A target occupied by a file this batch does not move is not replaced,
+    /// and the row stays in the preview.
+    #[test]
+    fn an_occupied_target_outside_the_batch_is_not_replaced() {
+        let (dir, _) = folder(&["notes.txt", "taken.txt"]);
+        let notes = dir.path().join("notes.txt");
+        let taken = dir.path().join("taken.txt");
+        fs::write(&notes, b"ORIG").unwrap();
+        fs::write(&taken, b"OTHER").unwrap();
+        let mut n3 = Needle3Engine {
+            rename_proposals: vec![planned_rename(&notes, &taken)],
+            ..Default::default()
+        };
+        n3.arm_rename_apply();
+        assert_eq!(n3.confirm_rename_apply(false), 0);
+        assert_eq!(fs::read(&notes).unwrap(), b"ORIG");
+        assert_eq!(fs::read(&taken).unwrap(), b"OTHER");
+        assert_eq!(n3.rename_proposals.len(), 1);
+        assert_eq!(n3.rename_proposals[0].original_name, "notes.txt");
+        let status = n3.status_message.unwrap();
+        assert!(status.contains("taken.txt"), "{status}");
+        assert!(status.contains("notes.txt"), "{status}");
+    }
+
+    /// One row can land while another stays, and the preview keeps only the failure.
+    #[test]
+    fn a_free_rename_lands_when_another_target_is_taken() {
+        let (dir, _) = folder(&["a.txt", "b.txt", "taken.txt"]);
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        let taken = dir.path().join("taken.txt");
+        let a2 = dir.path().join("a2.txt");
+        fs::write(&a, b"AAA").unwrap();
+        fs::write(&b, b"BBB").unwrap();
+        fs::write(&taken, b"OTHER").unwrap();
+        let mut n3 = Needle3Engine {
+            rename_proposals: vec![planned_rename(&a, &a2), planned_rename(&b, &taken)],
+            ..Default::default()
+        };
+        n3.arm_rename_apply();
+        assert_eq!(n3.confirm_rename_apply(false), 1);
+        assert_eq!(fs::read(&a2).unwrap(), b"AAA");
+        assert!(!a.exists());
+        assert_eq!(fs::read(&b).unwrap(), b"BBB");
+        assert_eq!(fs::read(&taken).unwrap(), b"OTHER");
+        assert_eq!(n3.rename_proposals.len(), 1);
+        assert_eq!(n3.rename_proposals[0].original_name, "b.txt");
+        let status = n3.status_message.unwrap();
+        assert!(status.contains("taken.txt"), "{status}");
+        assert!(status.contains('1'), "{status}");
     }
 
     fn proposal<'a>(n3: &'a Needle3Engine, name: &str) -> &'a RenameProposal {
@@ -3647,6 +3936,20 @@ mod tests {
             .iter()
             .find(|p| p.original_name == name)
             .unwrap_or_else(|| panic!("no row for {name}"))
+    }
+
+    fn planned_rename(from: &Path, to: &Path) -> RenameProposal {
+        RenameProposal {
+            original_path: from.to_path_buf(),
+            original_name: from.file_name().unwrap().to_string_lossy().into_owned(),
+            proposed_name: to.file_name().unwrap().to_string_lossy().into_owned(),
+            proposed_path: to.to_path_buf(),
+            confidence: 1.0,
+            reason: String::new(),
+            selected: true,
+            never_overwrite: false,
+            prior_step_changed: false,
+        }
     }
 
     /// Find/replace preview is name-now → name-next, disk stays until confirm,
@@ -3746,5 +4049,70 @@ mod tests {
             "notes_1999.txt"
         );
         assert!(dir.path().join("notes_2026.txt").is_file());
+    }
+
+    /// Two stacked steps: the flag is about the name entering the last step,
+    /// which a one-step fold cannot set. PR-4b reads this same flag.
+    #[test]
+    fn two_step_fold_sets_prior_flag_when_an_earlier_step_changes_the_name() {
+        let entry = file("notes_2026.txt", "2026-10-28 09:00");
+        let changed_first = [
+            step(SmartRenameMode::AutoClean, "", "2026", "1999"),
+            step(SmartRenameMode::AutoClean, "", "notes", "memo"),
+        ];
+        let folded = fold_rename_steps(&entry, 1, &changed_first, false);
+        assert_eq!(folded.name, "memo_1999.txt");
+        assert!(folded.prior_step_changed);
+
+        let unchanged_first = [
+            step(SmartRenameMode::AutoClean, "", "zzzz", "qqqq"),
+            step(SmartRenameMode::AutoClean, "", "notes", "memo"),
+        ];
+        let folded = fold_rename_steps(&entry, 1, &unchanged_first, false);
+        assert_eq!(folded.name, "memo_2026.txt");
+        assert!(
+            !folded.prior_step_changed,
+            "a first step that leaves the disk name is not a prior change"
+        );
+    }
+
+    /// Image-content rows go through `stamp_session_priors`, not the step fold.
+    #[test]
+    fn an_image_plan_marks_a_file_renamed_earlier_this_session() {
+        let (dir, entries) = folder(&["shot_2026.jpg", "other.jpg"]);
+        let mut n3 = Needle3Engine {
+            rename_mode: SmartRenameMode::AutoClean,
+            rename_custom_find: "2026".into(),
+            rename_custom_replace: "1999".into(),
+            ..Default::default()
+        };
+        n3.generate_rename_plan(&entries, false);
+        n3.arm_rename_apply();
+        assert_eq!(n3.confirm_rename_apply(false), 1);
+        let renamed = dir.path().join("shot_1999.jpg");
+        let other = dir.path().join("other.jpg");
+        assert!(renamed.is_file());
+        let again = vec![
+            FileEntry::from_path(renamed).unwrap(),
+            FileEntry::from_path(other).unwrap(),
+        ];
+        n3.rename_mode = SmartRenameMode::ImageContent;
+        n3.generate_rename_plan(&again, false);
+        assert!(proposal(&n3, "shot_1999.jpg").prior_step_changed);
+        assert!(!proposal(&n3, "other.jpg").prior_step_changed);
+    }
+
+    #[test]
+    fn session_mark_matches_paths_the_way_the_platform_does() {
+        let mut n3 = Needle3Engine::default();
+        let kept = PathBuf::from("/tmp/Notes.TXT");
+        n3.note_session_rename(Path::new("/tmp/old.txt"), &kept);
+        assert!(n3.session_has(&kept));
+        assert!(!n3.session_has(Path::new("/tmp/old.txt")));
+        let other_case = PathBuf::from("/tmp/notes.txt");
+        #[cfg(windows)]
+        assert!(n3.session_has(&other_case));
+        #[cfg(not(windows))]
+        assert!(!n3.session_has(&other_case));
     }
 }
