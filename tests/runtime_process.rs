@@ -1354,6 +1354,42 @@ fn a_failed_check_after_an_update_rolls_back() {
 }
 
 #[test]
+fn a_not_supported_chat_error_still_rolls_script_and_vision_back() {
+    let _one = serial();
+    for (role, feature, files) in [
+        (
+            Role::Script,
+            Feature::Script,
+            vec![("LFM3-1.7B-QAD-Q4_0.gguf", &b"lfm3-new"[..])],
+        ),
+        (
+            Role::Vision,
+            Feature::Vision,
+            vec![
+                ("LFM3-VL-2B-QAD-Q4_0.gguf", &b"vl-new"[..]),
+                ("mmproj-LFM3-VL-2B-F16.gguf", &b"proj-new"[..]),
+            ],
+        ),
+    ] {
+        let w = world(&[feature]);
+        let mut state = InstalledState::load(&w.layout).unwrap();
+        state.set_current(feature, set(&w.layout, &files));
+        state.save(&w.layout).unwrap();
+        let seen = Arc::new(Launches::default());
+        let sup = RuntimeSupervisor::new(config(&w.layout, &["notsupported", "ok"], &seen));
+        let ep = sup.endpoint(role).unwrap();
+        assert_eq!(seen.count(), 2, "{role:?} was not restarted");
+        assert_eq!(
+            sup.take_notice(),
+            Some(Notice::UpdateRolledBack(feature)),
+            "{role:?}"
+        );
+        drop(ep);
+        assert!(sup.stop_all_and_wait(Duration::from_secs(5)));
+    }
+}
+
+#[test]
 fn a_passed_check_after_an_update_keeps_it() {
     let _one = serial();
     let w = world(&[Feature::Script]);

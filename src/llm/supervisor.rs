@@ -1338,18 +1338,21 @@ fn clipped(text: &str, key: &str) -> String {
 /// What the server's HTTP reply to the check says.
 ///
 /// A chat role counts only with status 200 and a chat message. A decision model
-/// counts with status 200 and an `answers` object (b11945's `/v1/systemone`
-/// response). An error that says the address does not fit the model is
-/// [`CheckAnswer::EndpointMismatch`], not a failed server.
+/// counts with status 200 and a non-empty `answers` object (b11945's
+/// `/v1/systemone` response). Only a classify probe treats "this address does
+/// not fit the model" as [`CheckAnswer::EndpointMismatch`]. The same words on a
+/// script or vision check stay a failure, so that update still rolls back.
 fn reply_to_check(reply: &str, key: &str, role: Role) -> CheckAnswer {
-    if endpoint_does_not_fit(reply) {
+    if role == Role::Classify && endpoint_does_not_fit(reply) {
         return CheckAnswer::EndpointMismatch(clipped(reply, key));
     }
     let (head, text) = reply.split_once("\r\n\r\n").unwrap_or((reply, ""));
     let status = head.split_whitespace().nth(1).unwrap_or("");
     let answered = serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| {
         if role == Role::Classify {
-            v.get("answers").is_some_and(|a| a.is_object())
+            v.get("answers")
+                .and_then(|a| a.as_object())
+                .is_some_and(|o| !o.is_empty())
         } else {
             v["choices"][0]["message"].is_object()
         }
@@ -2574,30 +2577,58 @@ mod tests {
             reply_to_check(&reply("501", err), "k", Role::Classify),
             CheckAnswer::EndpointMismatch(_)
         ));
+        // The same words on a chat role are a failed check, not a kept server.
+        for role in [Role::Script, Role::Vision] {
+            assert!(
+                matches!(
+                    reply_to_check(&reply("501", err), "k", role),
+                    CheckAnswer::Failed(_)
+                ),
+                "{role:?}"
+            );
+        }
+        let empty = r#"{"answers":{}}"#;
         assert!(matches!(
-            reply_to_check(&reply("501", err), "k", Role::Script),
+            reply_to_check(&reply("200", empty), "k", Role::Classify),
+            CheckAnswer::Failed(_)
+        ));
+        let infill = r#"{"error":{"message":"Infill is not supported by this model"}}"#;
+        assert!(matches!(
+            reply_to_check(&reply("501", infill), "", Role::Classify),
             CheckAnswer::EndpointMismatch(_)
         ));
+        for role in [Role::Script, Role::Vision] {
+            assert!(
+                matches!(
+                    reply_to_check(&reply("501", infill), "", role),
+                    CheckAnswer::Failed(_)
+                ),
+                "{role:?}"
+            );
+        }
         assert_eq!(
             judge_answer(CheckAnswer::EndpointMismatch("x".into()), true),
             Err(CheckFail::EndpointMismatch("x".into()))
         );
-        // A plain failure still counts as a failure, so an update can roll back.
-        assert!(!crate::ai_connection::endpoint_does_not_fit(
-            r#"{"error":{"message":"broken"}}"#
-        ));
-        assert!(!crate::ai_connection::endpoint_does_not_fit(
-            r#"{"error":{"message":"Loading model","type":"unavailable_error","code":503}}"#
-        ));
-        assert!(crate::ai_connection::endpoint_does_not_fit(
-            "This model is not a decision model"
-        ));
-        assert!(crate::ai_connection::endpoint_does_not_fit(
-            "this server does not support chat/completions"
-        ));
-        assert!(crate::ai_connection::endpoint_does_not_fit(
-            "Infill is not supported by this model"
-        ));
+    }
+
+    #[test]
+    fn an_endpoint_mismatch_notice_uses_the_classify_message() {
+        for lang in crate::config::Language::all() {
+            let i18n = I18n::new(*lang);
+            assert_eq!(
+                Notice::EndpointMismatch.text(&i18n),
+                i18n.classify_wrong_endpoint()
+            );
+        }
+        assert_eq!(
+            Notice::EndpointMismatch.message(true),
+            I18n::new(crate::config::Language::Korean).classify_wrong_endpoint()
+        );
+        assert_eq!(
+            Notice::EndpointMismatch.message(false),
+            I18n::new(crate::config::Language::English).classify_wrong_endpoint()
+        );
     }
 
     #[test]
