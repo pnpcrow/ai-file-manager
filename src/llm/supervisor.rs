@@ -2374,19 +2374,41 @@ fn serves_alias(port: u16, key: &SecretString, alias: &str) -> bool {
 
 static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Arc<RuntimeSupervisor>>>> = OnceLock::new();
 
+#[cfg(not(test))]
 fn purpose_slot() -> &'static Mutex<PurposePrefs> {
     static SLOT: OnceLock<Mutex<PurposePrefs>> = OnceLock::new();
     SLOT.get_or_init(|| Mutex::new(PurposePrefs::default()))
+}
+
+/// Runs `f` on the purpose choices the next launch will read.
+///
+/// The running app keeps one slot for the process: the window publishes it and
+/// the server thread reads it. Tests do not. A frame publishes on whichever
+/// thread is drawing, and one shared slot lets that publish fall in the middle
+/// of another test. Each test thread therefore has its own slot.
+fn with_purpose_prefs<R>(f: impl FnOnce(&mut PurposePrefs) -> R) -> R {
+    #[cfg(test)]
+    {
+        thread_local! {
+            static SLOT: Mutex<PurposePrefs> = Mutex::new(PurposePrefs::default());
+        }
+        SLOT.with(|slot| {
+            let mut prefs = slot.lock().unwrap_or_else(|e| e.into_inner());
+            f(&mut prefs)
+        })
+    }
+    #[cfg(not(test))]
+    {
+        let mut prefs = purpose_slot().lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut prefs)
+    }
 }
 
 /// The purpose choices the next launch will read. The install list publishes
 /// them; a launch that happens first still sees the default (no saved model,
 /// image toggle unset), which is the previous behaviour.
 pub fn current_purpose_prefs() -> PurposePrefs {
-    purpose_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
+    with_purpose_prefs(|prefs| prefs.clone())
 }
 
 /// Which purposes need their server started again because the saved model changed.
@@ -2400,18 +2422,18 @@ pub struct PurposePrefChange {
 /// Remembers `prefs` for the next launch. Returns which purposes changed, so a
 /// running server of that purpose can be stopped and started on the new model.
 pub fn publish_purpose_prefs(prefs: PurposePrefs) -> PurposePrefChange {
-    let mut slot = purpose_slot().lock().unwrap_or_else(|e| e.into_inner());
-    let old = slot.clone();
-    *slot = prefs.clone();
-    PurposePrefChange {
-        classify: old.see_images != prefs.see_images
-            || old.active_models.get(Role::Classify.alias())
-                != prefs.active_models.get(Role::Classify.alias()),
-        vision: old.active_models.get(Role::Vision.alias())
-            != prefs.active_models.get(Role::Vision.alias()),
-        script: old.active_models.get(Role::Script.alias())
-            != prefs.active_models.get(Role::Script.alias()),
-    }
+    with_purpose_prefs(|slot| {
+        let old = slot.clone();
+        *slot = prefs.clone();
+        PurposePrefChange {
+            // A leftover `classify` key is not a model change. The toggle is.
+            classify: old.see_images != prefs.see_images,
+            vision: old.active_models.get(Role::Vision.alias())
+                != prefs.active_models.get(Role::Vision.alias()),
+            script: old.active_models.get(Role::Script.alias())
+                != prefs.active_models.get(Role::Script.alias()),
+        }
+    })
 }
 
 fn registry() -> MutexGuard<'static, HashMap<PathBuf, Arc<RuntimeSupervisor>>> {
@@ -2472,6 +2494,117 @@ mod tests {
                 *shared.log_after_file.lock().unwrap() = None;
             }
         }
+    }
+
+    /// One thread's publish is invisible to another. A process-wide slot would
+    /// let a frame on a second thread replace this thread's toggle before the
+    /// assertion.
+    #[test]
+    fn purpose_prefs_stay_on_the_thread_that_published_them() {
+        use std::thread;
+        use std::time::Duration;
+
+        use crate::llm::launch::PurposePrefs;
+
+        struct Restore(PurposePrefs);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = super::publish_purpose_prefs(self.0.clone());
+            }
+        }
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let other = thread::spawn(move || {
+            let _restore = Restore(super::current_purpose_prefs());
+            let mut on = PurposePrefs::default();
+            on.see_images = Some(true);
+            let _ = super::publish_purpose_prefs(on);
+            let _ = ready_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            assert_eq!(
+                super::current_purpose_prefs().see_images,
+                Some(true),
+                "another thread's publish replaced this thread's toggle"
+            );
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the other thread published");
+        let _restore = Restore(super::current_purpose_prefs());
+        let mut off = PurposePrefs::default();
+        off.see_images = Some(false);
+        let _ = super::publish_purpose_prefs(off);
+        assert_eq!(super::current_purpose_prefs().see_images, Some(false));
+        let _ = release_tx.send(());
+        other.join().expect("the other thread");
+    }
+
+    /// A changed image toggle or a changed vision/script model is a purpose
+    /// change. Publishing the same prefs again is not. A leftover classify id
+    /// is not either. The slot is per thread, so a frame on another thread
+    /// cannot publish between these checks.
+    #[test]
+    fn a_purpose_change_is_reported_when_the_toggle_or_the_model_changes() {
+        use crate::llm::launch::PurposePrefs;
+        use crate::llm::manifest::Feature;
+
+        struct Restore(PurposePrefs);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = super::publish_purpose_prefs(self.0.clone());
+            }
+        }
+        let _restore = Restore(super::current_purpose_prefs());
+
+        let baseline = PurposePrefs::default();
+        let _ = super::publish_purpose_prefs(baseline.clone());
+
+        let mut images_on = baseline.clone();
+        images_on.see_images = Some(true);
+        let change = super::publish_purpose_prefs(images_on.clone());
+        assert!(change.classify, "the image toggle is a classify change");
+        assert!(!change.vision);
+        assert!(!change.script);
+        assert_eq!(
+            super::publish_purpose_prefs(images_on.clone()),
+            super::PurposePrefChange::default(),
+            "the same toggle again changes nothing"
+        );
+
+        let mut vision = images_on.clone();
+        vision
+            .active_models
+            .insert(Role::Vision.alias().into(), Feature::Vision.id().into());
+        let change = super::publish_purpose_prefs(vision.clone());
+        assert!(change.vision, "a new vision model is a vision change");
+        assert!(!change.classify);
+        assert!(!change.script);
+
+        let mut script = vision.clone();
+        script
+            .active_models
+            .insert(Role::Script.alias().into(), Feature::Script.id().into());
+        let change = super::publish_purpose_prefs(script.clone());
+        assert!(change.script, "a new script model is a script change");
+        assert!(!change.vision);
+        assert!(!change.classify);
+
+        let mut leftover = script.clone();
+        leftover.active_models.insert(
+            Role::Classify.alias().into(),
+            Feature::ClassifyImages.id().into(),
+        );
+        assert_eq!(
+            super::publish_purpose_prefs(leftover),
+            super::PurposePrefChange::default(),
+            "a leftover classify id is ignored"
+        );
+
+        let off = super::publish_purpose_prefs(baseline);
+        assert!(off.classify, "clearing the toggle is a classify change");
+        assert!(off.vision);
+        assert!(off.script);
     }
 
     #[test]

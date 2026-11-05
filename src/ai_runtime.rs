@@ -2451,10 +2451,12 @@ impl ModelInstallerHub {
                     }
                 }
                 Role::Extract => search.question_reader = feature.id().into(),
-                Role::Classify | Role::Vision | Role::Script => {
+                Role::Vision | Role::Script => {
                     ai.active_models
                         .insert(role.alias().to_string(), feature.id().to_string());
                 }
+                // Classification is the image toggle, so choosing it writes nothing.
+                Role::Classify => {}
             },
         }
     }
@@ -2592,6 +2594,89 @@ mod tests {
             RuntimeState::Restarting(role),
             RuntimeState::Failed(role),
         ]
+    }
+
+    /// Picking vision, script, or a search model writes that choice. Picking
+    /// classification does not: the image toggle is the only classify choice,
+    /// and a leftover classify id stays as it was.
+    #[test]
+    fn choosing_vision_script_or_embed_records_that_choice() {
+        let mut hub = ModelInstallerHub::new(None);
+        let mut ai = crate::config::AiConfig::default();
+        let mut search = crate::search::models::SearchConfig::default();
+        ai.active_models.insert(
+            Role::Classify.alias().into(),
+            Feature::ClassifyImages.id().into(),
+        );
+        let embed_id = crate::search::models::EGEMMA2_ID.to_string();
+        let entries = vec![launch::EmbedEntry {
+            id: embed_id.clone(),
+            label: String::new(),
+            feature: Some(Feature::EmbedGemma2),
+            own: false,
+        }];
+
+        hub.choose_model(
+            Role::Vision,
+            &launch::PickerEntry::Feature(Feature::Vision),
+            &entries,
+            &mut ai,
+            &mut search,
+        );
+        assert_eq!(
+            ai.active_models
+                .get(Role::Vision.alias())
+                .map(String::as_str),
+            Some(Feature::Vision.id())
+        );
+
+        hub.choose_model(
+            Role::Script,
+            &launch::PickerEntry::Feature(Feature::Script),
+            &entries,
+            &mut ai,
+            &mut search,
+        );
+        assert_eq!(
+            ai.active_models
+                .get(Role::Script.alias())
+                .map(String::as_str),
+            Some(Feature::Script.id())
+        );
+
+        hub.choose_model(
+            Role::Embed,
+            &launch::PickerEntry::Feature(Feature::EmbedGemma2),
+            &entries,
+            &mut ai,
+            &mut search,
+        );
+        assert_eq!(search.embed_model, embed_id);
+        hub.choose_model(
+            Role::Extract,
+            &launch::PickerEntry::Feature(Feature::QueryGemma4),
+            &entries,
+            &mut ai,
+            &mut search,
+        );
+        assert_eq!(search.question_reader, Feature::QueryGemma4.id());
+
+        hub.choose_model(
+            Role::Classify,
+            &launch::PickerEntry::Feature(Feature::Classify),
+            &entries,
+            &mut ai,
+            &mut search,
+        );
+        assert_eq!(
+            ai.active_models
+                .get(Role::Classify.alias())
+                .map(String::as_str),
+            Some(Feature::ClassifyImages.id()),
+            "choosing classification does not write active_models"
+        );
+        assert!(ai.active_models.contains_key(Role::Vision.alias()));
+        assert!(ai.active_models.contains_key(Role::Script.alias()));
     }
 
     #[test]

@@ -8,8 +8,8 @@ use ai_file_manager::ai_connection::{AiEndpoint, ChatRequest};
 use ai_file_manager::ai_runtime::{change_files, change_files_within, FileChange, FileChangeDone};
 use ai_file_manager::llm::child::{self, PidRecord};
 use ai_file_manager::llm::launch::{
-    plan_classify, plan_launch, plan_launch_for, plan_launch_with, EmbedChoice, EmbedSource,
-    NotReady, Role,
+    plan_classify, plan_launch, plan_launch_for, plan_launch_with, plan_with_prefs, EmbedChoice,
+    EmbedSource, NotReady, PurposePrefs, Role,
 };
 use ai_file_manager::llm::lock::{self, InstallLock, RuntimeLock};
 use ai_file_manager::llm::manifest::Feature;
@@ -248,6 +248,33 @@ fn the_image_toggle_loads_the_projector_only_when_classification_should_see_imag
         migrated.mmproj.is_some(),
         "no saved toggle keeps the old image path"
     );
+    assert_eq!(
+        Role::Classify.features().first().copied(),
+        Some(Feature::Classify),
+        "features() lists the text model first"
+    );
+    assert_ne!(
+        Role::Classify.features().first().copied(),
+        migrated.feature,
+        "the unset toggle is not that first feature"
+    );
+    assert_eq!(
+        plan_launch(&w.layout, &state, Role::Classify).unwrap(),
+        migrated,
+        "no prefs uses the same default as the unset image toggle"
+    );
+    assert_eq!(
+        plan_with_prefs(
+            &w.layout,
+            &state,
+            Role::Classify,
+            None,
+            None,
+            &PurposePrefs::default(),
+        )
+        .unwrap(),
+        migrated
+    );
     let only = world(&[Feature::ClassifyImages]);
     let state = InstalledState::load(&only.layout).unwrap();
     let off = plan_classify(&only.layout, &state, Some(false)).unwrap();
@@ -258,6 +285,34 @@ fn the_image_toggle_loads_the_projector_only_when_classification_should_see_imag
     );
     let on = plan_classify(&only.layout, &state, None).unwrap();
     assert!(on.mmproj.is_some());
+    assert_eq!(
+        plan_launch(&only.layout, &state, Role::Classify).unwrap(),
+        on
+    );
+    let text = world(&[Feature::Classify]);
+    let state = InstalledState::load(&text.layout).unwrap();
+    let plain = plan_classify(&text.layout, &state, None).unwrap();
+    assert_eq!(plain.feature, Some(Feature::Classify));
+    assert!(
+        plain.mmproj.is_none(),
+        "without the image part the unset toggle stays on the text model"
+    );
+    assert_eq!(
+        plan_launch(&text.layout, &state, Role::Classify).unwrap(),
+        plain
+    );
+    assert_eq!(
+        plan_with_prefs(
+            &text.layout,
+            &state,
+            Role::Classify,
+            None,
+            None,
+            &PurposePrefs::default(),
+        )
+        .unwrap(),
+        plain
+    );
 }
 
 #[test]
