@@ -16,6 +16,7 @@
 //! - `wrongalias`: lists another model in `/v1/models`.
 //! - `dieonmodels`: answers `/health`, then exits when asked for `/v1/models`.
 //! - `badchat`: chat requests fail with 500.
+//! - `notsupported`: chat answers HTTP 501 "Infill is not supported by this model".
 //! - `mismatch`: chat and `/v1/systemone` answer HTTP 501 with b11945's
 //!   "decision model without text generation, use /v1/systemone".
 //! - `slowchat:<ms>`: chat requests answer after that long.
@@ -375,6 +376,10 @@ fn handle(stream: TcpStream, mode: &str, key: &str, alias: &str, ready: bool) {
         ("POST", "/v1/chat/completions") if mode == "badchat" => {
             (500, r#"{"error":{"message":"broken"}}"#.to_string())
         }
+        ("POST", "/v1/chat/completions") if mode == "notsupported" => (
+            501,
+            r#"{"error":{"code":501,"message":"Infill is not supported by this model","type":"not_supported_error"}}"#.to_string(),
+        ),
         ("POST", "/v1/chat/completions") if std::env::var(CHAT_ENV).is_ok() => {
             append(BODY_LOG_ENV, &String::from_utf8_lossy(&body));
             if mode == "busychat" {

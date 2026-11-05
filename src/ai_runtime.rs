@@ -1454,6 +1454,45 @@ impl ModelInstallerHub {
         }
     }
 
+    /// What "Try it" asks. Classify is a decision model: chat would be refused.
+    fn trial_answer(
+        ep: &impl AiEndpoint,
+        role: Role,
+        lang: crate::config::Language,
+    ) -> Result<String, String> {
+        if role == Role::Embed {
+            // An embedding server has no chat: show the length of one vector instead.
+            return ep
+                .embeddings(&["OK".to_string()])
+                .map_err(|e| e.to_string())
+                .map(|v| {
+                    let n = v.first().map_or(0, Vec::len);
+                    format!("[{n}]")
+                });
+        }
+        if role == Role::Classify {
+            // lfm3-d1 does not generate text. The same body as the post-update probe.
+            return ep
+                .decide(&supervisor::decision_probe_value())
+                .map(|v| v.to_string())
+                .map_err(|e| {
+                    if e.wrong_endpoint() {
+                        I18n::new(lang).classify_wrong_endpoint().to_string()
+                    } else {
+                        e.to_string()
+                    }
+                });
+        }
+        ep.chat(&ChatRequest {
+            system: String::new(),
+            user: "Reply with OK.".into(),
+            image_data_url: None,
+            max_tokens: Some(16),
+            json_schema: None,
+        })
+        .map_err(|e| e.to_string())
+    }
+
     /// "Try it": loads a role's model and asks it for a short answer, in the background.
     fn render_trial(
         &mut self,
@@ -1497,46 +1536,10 @@ impl ModelInstallerHub {
                     let spawned = std::thread::Builder::new()
                         .name("llama-trial".into())
                         .spawn(move || {
-                            let answer =
-                                sup.endpoint(role)
-                                    .map_err(|e| e.message(is_ko))
-                                    .and_then(|ep| {
-                                        if role == Role::Embed {
-                                            // An embedding server has no chat: show the
-                                            // length of one vector instead.
-                                            return ep
-                                                .embeddings(&["OK".to_string()])
-                                                .map_err(|e| e.to_string())
-                                                .map(|v| {
-                                                    let n = v.first().map_or(0, Vec::len);
-                                                    format!("[{n}]")
-                                                });
-                                        }
-                                        if role == Role::Classify {
-                                            // lfm3-d1 does not generate text. The same
-                                            // body as the post-update probe.
-                                            return ep
-                                                .decide(&supervisor::decision_probe_value())
-                                                .map(|v| v.to_string())
-                                                .map_err(|e| {
-                                                    if e.wrong_endpoint() {
-                                                        I18n::new(lang)
-                                                            .classify_wrong_endpoint()
-                                                            .to_string()
-                                                    } else {
-                                                        e.to_string()
-                                                    }
-                                                });
-                                        }
-                                        ep.chat(&ChatRequest {
-                                            system: String::new(),
-                                            user: "Reply with OK.".into(),
-                                            image_data_url: None,
-                                            max_tokens: Some(16),
-                                            json_schema: None,
-                                        })
-                                        .map_err(|e| e.to_string())
-                                    });
+                            let answer = sup
+                                .endpoint(role)
+                                .map_err(|e| e.message(is_ko))
+                                .and_then(|ep| Self::trial_answer(&ep, role, lang));
                             *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(answer);
                             ctx.request_repaint();
                         });
@@ -2377,5 +2380,57 @@ mod tests {
         let line = hub.local_model_line(Feature::Classify);
         assert_eq!(line.model, LocalModel::Unavailable);
         assert!(line.size > 0 || hub.manifest.feature(Feature::Classify).is_none());
+    }
+
+    /// Records which call "Try it" made.
+    struct TrialLog {
+        calls: Mutex<Vec<&'static str>>,
+        caps: crate::ai_connection::Capabilities,
+    }
+
+    impl AiEndpoint for TrialLog {
+        fn chat(&self, _: &ChatRequest) -> Result<String, crate::ai_connection::AiError> {
+            self.calls.lock().unwrap().push("chat");
+            Ok("OK".into())
+        }
+
+        fn embeddings(&self, _: &[String]) -> Result<Vec<Vec<f32>>, crate::ai_connection::AiError> {
+            self.calls.lock().unwrap().push("embeddings");
+            Ok(vec![vec![1.0]])
+        }
+
+        fn decide(
+            &self,
+            req: &serde_json::Value,
+        ) -> Result<serde_json::Value, crate::ai_connection::AiError> {
+            assert!(req.get("questions").is_some(), "{req}");
+            self.calls.lock().unwrap().push("systemone");
+            Ok(serde_json::json!({"answers": {"q": {"choice": "yes"}}}))
+        }
+
+        fn caps(&self) -> &crate::ai_connection::Capabilities {
+            &self.caps
+        }
+
+        fn is_external(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn the_classify_trial_asks_systemone_and_the_others_do_not() {
+        let log = TrialLog {
+            calls: Mutex::new(Vec::new()),
+            caps: crate::ai_connection::Capabilities::default(),
+        };
+        let lang = crate::config::Language::English;
+        ModelInstallerHub::trial_answer(&log, Role::Classify, lang).unwrap();
+        ModelInstallerHub::trial_answer(&log, Role::Script, lang).unwrap();
+        ModelInstallerHub::trial_answer(&log, Role::Vision, lang).unwrap();
+        ModelInstallerHub::trial_answer(&log, Role::Embed, lang).unwrap();
+        assert_eq!(
+            log.calls.lock().unwrap().as_slice(),
+            ["systemone", "chat", "chat", "embeddings"]
+        );
     }
 }

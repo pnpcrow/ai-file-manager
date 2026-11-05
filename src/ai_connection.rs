@@ -347,18 +347,23 @@ pub fn endpoint_does_not_fit(text: &str) -> bool {
 }
 
 impl AiError {
-    /// [`endpoint_does_not_fit`] on the server's own text, not on our wrapper.
+    /// [`endpoint_does_not_fit`] on an HTTP error's status and body. A timeout,
+    /// a dropped connection, or an unreadable body is not this: those are still
+    /// ordinary failures.
     pub fn wrong_endpoint(&self) -> bool {
         let text = match self {
-            Self::Auth { body, .. }
-            | Self::RateLimited { body, .. }
-            | Self::Unsupported { body, .. }
-            | Self::Rejected { body, .. }
-            | Self::Server { body, .. } => body.as_str(),
-            Self::Timeout(t) | Self::Connect(t) | Self::BadResponse(t) => t.as_str(),
-            Self::Disconnected { .. } | Self::Stopped(_) => "",
+            Self::Auth { status, body }
+            | Self::Unsupported { status, body }
+            | Self::Rejected { status, body }
+            | Self::Server { status, body } => format!("{status} {body}"),
+            Self::RateLimited { body, .. } => format!("429 {body}"),
+            Self::Timeout(_)
+            | Self::Connect(_)
+            | Self::BadResponse(_)
+            | Self::Disconnected { .. }
+            | Self::Stopped(_) => return false,
         };
-        endpoint_does_not_fit(text)
+        endpoint_does_not_fit(&text)
     }
 
     /// Failures that say the server is unreachable or overloaded; repeated ones mark the
@@ -1533,5 +1538,72 @@ mod tests {
         closed
             .recv_timeout(Duration::from_secs(1))
             .expect("the server still held the socket");
+    }
+
+    #[test]
+    fn each_mismatch_phrase_matches_on_its_own_and_a_bare_not_supported_does_not() {
+        // One phrase each: an `||` changed to `&&` drops a phrase that stands alone.
+        for phrase in [
+            "without text generation",
+            "use /v1/systemone",
+            "not a decision model",
+            "does not support model",
+            "does not support endpoint",
+            "does not support chat/completions",
+            "does not support systemone",
+            "does not support text generation",
+            "not supported model",
+            "not supported endpoint",
+            "not supported chat/completions",
+            "not supported systemone",
+            "not supported text generation",
+        ] {
+            assert!(endpoint_does_not_fit(phrase), "{phrase}");
+        }
+        // Broadening to any "not supported" would accept this.
+        assert!(!endpoint_does_not_fit("feature X is not supported"));
+        assert!(!endpoint_does_not_fit("does not support"));
+        assert!(!endpoint_does_not_fit("the model is slow"));
+        assert!(!endpoint_does_not_fit(r#"{"error":{"message":"broken"}}"#));
+        assert!(!endpoint_does_not_fit(
+            r#"{"error":{"message":"Loading model","code":503}}"#
+        ));
+    }
+
+    #[test]
+    fn wrong_endpoint_reads_only_http_status_and_body() {
+        assert!(AiError::Unsupported {
+            status: 501,
+            body: "use /v1/systemone".into(),
+        }
+        .wrong_endpoint());
+        assert!(AiError::Server {
+            status: 500,
+            body: "without text generation".into(),
+        }
+        .wrong_endpoint());
+        assert!(AiError::Rejected {
+            status: 400,
+            body: "not a decision model".into(),
+        }
+        .wrong_endpoint());
+        assert!(AiError::Auth {
+            status: 401,
+            body: "does not support chat/completions".into(),
+        }
+        .wrong_endpoint());
+        assert!(AiError::RateLimited {
+            retry_after: None,
+            body: "not supported systemone".into(),
+        }
+        .wrong_endpoint());
+        assert!(!AiError::Unsupported {
+            status: 501,
+            body: "feature X is not supported".into(),
+        }
+        .wrong_endpoint());
+        assert!(!AiError::Timeout("use /v1/systemone".into()).wrong_endpoint());
+        assert!(!AiError::Connect("not a decision model".into()).wrong_endpoint());
+        assert!(!AiError::BadResponse("without text generation".into()).wrong_endpoint());
     }
 }
