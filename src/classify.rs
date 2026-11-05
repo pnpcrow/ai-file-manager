@@ -20,8 +20,9 @@ use crate::ai_connection::{
     SendGuard,
 };
 use crate::ai_runtime::{BuiltInOrganizeTemplate, LocalModel, ModelInstallerHub};
-use crate::config::{AiConfig, FeatureRoute};
+use crate::config::{AiConfig, FeatureRoute, Language};
 use crate::fs_engine::FileEntry;
+use crate::i18n::I18n;
 use crate::llm::installer::FeatureStatus;
 use crate::llm::launch::Role;
 use crate::llm::manifest::Feature;
@@ -634,6 +635,9 @@ pub struct Job {
     pub hints: Vec<(String, String)>,
     pub threshold: f32,
     pub is_ko: bool,
+    /// Language of the note shown when the model refuses the address. Other
+    /// lines still follow [`Self::is_ko`].
+    pub lang: Language,
     /// The data folder of the local runtime.
     pub layout: Option<Layout>,
 }
@@ -732,6 +736,7 @@ fn batches(
 ) {
     let is_ko = job.is_ko;
     let mut failed: Option<AiError> = None;
+    let mut wrong_endpoint = false;
     for (b, chunk) in job.files.chunks(BATCH_SIZE).enumerate() {
         if progress.cancel.load(Ordering::SeqCst) {
             out.cancelled = true;
@@ -753,7 +758,12 @@ fn batches(
                     out.cancelled = true;
                     return;
                 }
-                Err(e) => failed = Some(e),
+                Err(e) => {
+                    // One refusal is enough. The rest of the batches keep the
+                    // rules, and the server is not asked again.
+                    wrong_endpoint = e.wrong_endpoint();
+                    failed = Some(e);
+                }
             }
         }
         if out.consent_revoked {
@@ -793,20 +803,26 @@ fn batches(
         return;
     }
     if let Some(e) = failed {
-        out.note = Some(match (external, is_ko) {
-            (true, true) => format!("일부 규칙으로 처리됨(외부 서버 오류): {}", e.message(true)),
-            (true, false) => format!(
-                "Partly sorted by the rules (external server error): {}",
-                e.message(false)
-            ),
-            (false, true) => format!(
-                "일부 규칙으로 처리됨(로컬 AI 서버 오류): {}",
-                e.message(true)
-            ),
-            (false, false) => format!(
-                "Partly sorted by the rules (local AI server error): {}",
-                e.message(false)
-            ),
+        out.note = Some(if wrong_endpoint {
+            I18n::new(job.lang).classify_wrong_endpoint().to_string()
+        } else {
+            match (external, is_ko) {
+                (true, true) => {
+                    format!("일부 규칙으로 처리됨(외부 서버 오류): {}", e.message(true))
+                }
+                (true, false) => format!(
+                    "Partly sorted by the rules (external server error): {}",
+                    e.message(false)
+                ),
+                (false, true) => format!(
+                    "일부 규칙으로 처리됨(로컬 AI 서버 오류): {}",
+                    e.message(true)
+                ),
+                (false, false) => format!(
+                    "Partly sorted by the rules (local AI server error): {}",
+                    e.message(false)
+                ),
+            }
         });
     }
 }

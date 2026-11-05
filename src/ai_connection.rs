@@ -322,7 +322,45 @@ pub enum AiError {
     Stopped(Halt),
 }
 
+/// The server said this request does not fit the loaded model. llama.cpp b11945
+/// answers a text-generation task on a decision-only model (lfm3-d1's output is
+/// `decisions`, so `can_generate()` is false) with HTTP 501 and
+/// "This model is a decision model without text generation, use /v1/systemone"
+/// (`server-context.cpp`). The other way around is "This model is not a decision
+/// model". A crash or a wrong answer is not this: those still follow the usual
+/// retry and rollback.
+pub fn endpoint_does_not_fit(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    if t.contains("without text generation")
+        || t.contains("use /v1/systemone")
+        || t.contains("not a decision model")
+    {
+        return true;
+    }
+    let unsupported = t.contains("does not support") || t.contains("not supported");
+    unsupported
+        && (t.contains("model")
+            || t.contains("endpoint")
+            || t.contains("chat/completions")
+            || t.contains("systemone")
+            || t.contains("text generation"))
+}
+
 impl AiError {
+    /// [`endpoint_does_not_fit`] on the server's own text, not on our wrapper.
+    pub fn wrong_endpoint(&self) -> bool {
+        let text = match self {
+            Self::Auth { body, .. }
+            | Self::RateLimited { body, .. }
+            | Self::Unsupported { body, .. }
+            | Self::Rejected { body, .. }
+            | Self::Server { body, .. } => body.as_str(),
+            Self::Timeout(t) | Self::Connect(t) | Self::BadResponse(t) => t.as_str(),
+            Self::Disconnected { .. } | Self::Stopped(_) => "",
+        };
+        endpoint_does_not_fit(text)
+    }
+
     /// Failures that say the server is unreachable or overloaded; repeated ones mark the
     /// connection disconnected.
     pub fn counts_toward_disconnect(&self) -> bool {
