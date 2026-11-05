@@ -1991,6 +1991,62 @@ mod screen_reader_tests {
             "checking the box must be returned as a change so the settings are saved"
         );
         assert!(cfg.layout.notice_hide.rename_orphan);
+
+        // A second control also changes in this frame. `|=` stays true.
+        // `^=` on the notice box would flip that true back to false.
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = theme.render_window(ctx, &mut cfg, false);
+            },
+        );
+        let checkbox = |name: &str| {
+            out.platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("AccessKit is on")
+                .nodes
+                .iter()
+                .find(|(_, n)| {
+                    n.role() == Role::CheckBox
+                        && n.name().map(|s| s.to_string()).as_deref() == Some(name)
+                })
+                .map(|(id, _)| *id)
+                .unwrap_or_else(|| panic!("checkbox {name}"))
+        };
+        let toolbar = checkbox("상단 툴바 표시");
+        let hide = checkbox(label);
+        let mut changed = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![
+                    egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                        action: egui::accesskit::Action::Default,
+                        target: toolbar,
+                        data: None,
+                    }),
+                    egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                        action: egui::accesskit::Action::Default,
+                        target: hide,
+                        data: None,
+                    }),
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                changed = theme.render_window(ctx, &mut cfg, false);
+            },
+        );
+        assert!(
+            changed,
+            "two toggles in one frame must still count as a save"
+        );
+        assert!(!cfg.layout.notice_hide.rename_orphan);
+        assert!(!cfg.layout.show_toolbar);
     }
 
     /// The number beside icon scale steps by a hundredth of 0.8–1.8. A step of 1

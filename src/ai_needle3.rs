@@ -385,8 +385,14 @@ pub struct Needle3Engine {
     /// reading them again. The next launch starts empty and may try once more.
     rename_orphan_failed: HashSet<String>,
     /// Temps already described in a status line this process. The same file
-    /// is not announced again. A new temp still is.
+    /// is not announced again. A new temp still is. A reclaim that stayed
+    /// quiet because Apply or Undo still owned the status is not recorded
+    /// here, so a later visit can still say so.
     rename_orphan_announced: HashSet<String>,
+    /// The next scan of this visit should not replace `status_message`.
+    /// Set when Apply or Undo writes its line. Cleared when that scan runs
+    /// or the visit ends. It does not mute later visits.
+    rename_orphan_defer_notice: bool,
     /// The orphan line last written to `status_message`, so leaving the rename
     /// tab can drop that line without touching any other status.
     rename_orphan_notice: Option<String>,
@@ -435,6 +441,7 @@ impl Default for Needle3Engine {
             rename_orphan_visit: None,
             rename_orphan_failed: HashSet::new(),
             rename_orphan_announced: HashSet::new(),
+            rename_orphan_defer_notice: false,
             rename_orphan_notice: None,
             image_names: HashMap::new(),
             image_names_job: None,
@@ -955,6 +962,10 @@ impl Needle3Engine {
             return false;
         };
         self.rename_orphan_visit = Some(dir.to_path_buf());
+        // Apply/Undo asked this next scan to leave their line up. Consumed
+        // here, including when nothing moved, so it cannot mute a later visit.
+        // Temps we stay quiet about are not marked announced.
+        let defer_notice = std::mem::take(&mut self.rename_orphan_defer_notice);
         for id in &report.failed {
             self.rename_orphan_failed.insert(id.clone());
         }
@@ -967,22 +978,13 @@ impl Needle3Engine {
             .acted
             .iter()
             .any(|id| !self.rename_orphan_announced.contains(id));
-        if hide_notice || !fresh {
+        if hide_notice || !fresh || defer_notice {
             return true;
         }
         for id in &report.acted {
             self.rename_orphan_announced.insert(id.clone());
         }
         let status = rename_orphan_status(is_ko, &report);
-        // Apply or Undo just wrote its own line. Reclaim still happened;
-        // replacing that line would hide it.
-        let keep_other = self
-            .status_message
-            .as_ref()
-            .is_some_and(|cur| self.rename_orphan_notice.as_ref() != Some(cur));
-        if keep_other {
-            return true;
-        }
         self.rename_orphan_notice = Some(status.clone());
         self.status_message = Some(status);
         true
@@ -990,9 +992,11 @@ impl Needle3Engine {
 
     /// Forgets the current visit and drops the orphan line if it is still the
     /// status on screen. Another status (Apply, Undo) stays. Temps this
-    /// process failed to move stay in `rename_orphan_failed`.
+    /// process failed to move stay in `rename_orphan_failed`. A deferred
+    /// notice does not carry into the next visit.
     fn end_rename_orphan_visit(&mut self) {
         self.rename_orphan_visit = None;
+        self.rename_orphan_defer_notice = false;
         self.drop_orphan_notice();
     }
 
@@ -1271,8 +1275,10 @@ impl Needle3Engine {
         let count = batch.renamed.len();
         self.status_message = Some(rename_apply_status(is_ko, count, &batch.failed));
         // A failed rollback can leave `.{name}.aifm-rename-*` in the folder.
-        // The next paint of the rename tab scans again.
+        // The next paint of the rename tab scans again, but does not cover
+        // this line. A later visit may still announce what it reclaims.
         self.rename_orphan_visit = None;
+        self.rename_orphan_defer_notice = true;
         count
     }
 
@@ -1307,6 +1313,7 @@ impl Needle3Engine {
             }
         });
         self.rename_orphan_visit = None;
+        self.rename_orphan_defer_notice = true;
         restored
     }
 
@@ -3288,6 +3295,8 @@ fn quarantine_path(dir: &Path, intended: &str) -> PathBuf {
 #[cfg(test)]
 thread_local! {
     static SAME_FILE_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// How many compares got past the length check and opened the files.
+    static SAME_FILE_BODY_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -3298,6 +3307,12 @@ fn same_file_reads() -> u32 {
 #[cfg(test)]
 fn reset_same_file_reads() {
     SAME_FILE_READS.with(|c| c.set(0));
+    SAME_FILE_BODY_READS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn same_file_body_reads() -> u32 {
+    SAME_FILE_BODY_READS.with(|c| c.get())
 }
 
 /// Whether `a` and `b` have the same bytes. Lengths are compared first.
@@ -3314,6 +3329,8 @@ fn same_file_bytes(a: &Path, b: &Path) -> bool {
     if !meta_a.is_file() || !meta_b.is_file() || meta_a.len() != meta_b.len() {
         return false;
     }
+    #[cfg(test)]
+    SAME_FILE_BODY_READS.with(|c| c.set(c.get().saturating_add(1)));
     let Ok(mut file_a) = fs::File::open(a) else {
         return false;
     };
@@ -5435,6 +5452,73 @@ mod tests {
             !apply_status.to_lowercase().contains("aifm"),
             "{apply_status}"
         );
+        assert!(
+            n3.rename_orphan_announced.is_empty(),
+            "staying quiet for Apply must not mark the temp announced"
+        );
+    }
+
+    /// Apply keeps its line for that scan. Leaving the tab ends the defer, so
+    /// a user-made temp in another folder is announced once.
+    #[test]
+    fn the_next_visit_still_announces_a_reclaim_after_apply() {
+        let here = tempfile::tempdir().unwrap();
+        let mut n3 = Needle3Engine::default();
+        assert!(!frame_rename_tab(&mut n3, here.path(), 1));
+        let looked = here.path().join(".notes.txt.aifm-rename-3");
+        fs::write(&looked, b"HELLO").unwrap();
+        let looked_id = temp_fingerprint(&looked);
+        assert!(!frame_rename_tab(&mut n3, here.path(), 1));
+        assert!(looked.is_file());
+        assert_eq!(n3.execute_rename_plan(false), 0);
+        let apply_status = n3.status_message.clone().unwrap();
+        assert!(frame_rename_tab(&mut n3, here.path(), 1));
+        assert_eq!(fs::read(here.path().join("notes.txt")).unwrap(), b"HELLO");
+        assert_eq!(n3.status_message.as_deref(), Some(apply_status.as_str()));
+        assert!(!n3.rename_orphan_announced.contains(&looked_id));
+        assert!(!n3.rename_orphan_defer_notice);
+
+        assert!(!frame_rename_tab(&mut n3, here.path(), 0));
+        assert_eq!(n3.status_message.as_deref(), Some(apply_status.as_str()));
+        assert!(!n3.rename_orphan_defer_notice);
+
+        let other = tempfile::tempdir().unwrap();
+        fs::write(other.path().join("memo.txt"), b"KEEP").unwrap();
+        let aside_src = other.path().join(".memo.txt.aifm-rename-2");
+        fs::write(&aside_src, b"TEMP").unwrap();
+        assert!(frame_rename_tab(&mut n3, other.path(), 1));
+        assert!(!aside_src.exists());
+        assert_eq!(fs::read(other.path().join("memo.txt")).unwrap(), b"KEEP");
+        assert_eq!(
+            fs::read(other.path().join("memo.txt.aifm-orphan")).unwrap(),
+            b"TEMP"
+        );
+        let status = n3.status_message.clone().unwrap();
+        assert!(status.to_lowercase().contains("aifm"), "{status}");
+        assert!(status.contains("memo.txt.aifm-orphan"), "{status}");
+        assert!(
+            status.contains("aside") || status.contains("따로"),
+            "{status}"
+        );
+        assert_ne!(status, apply_status);
+        assert!(n3
+            .rename_orphan_announced
+            .iter()
+            .any(|id| id.contains("memo.txt.aifm-rename-2")));
+        assert!(!n3.rename_orphan_announced.contains(&looked_id));
+    }
+
+    /// Turning the notice off drops a line that is already on screen.
+    #[test]
+    fn hiding_the_orphan_notice_drops_a_line_already_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".notes.txt.aifm-rename-0"), b"HELLO").unwrap();
+        let mut n3 = Needle3Engine::default();
+        assert!(frame_rename_tab(&mut n3, dir.path(), 1));
+        assert!(n3.status_message.as_ref().unwrap().contains("notes.txt"));
+        assert!(!frame_rename_tab_hiding(&mut n3, dir.path(), 1, true));
+        assert!(n3.status_message.is_none());
+        assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"HELLO");
     }
 
     /// Puts owner write back so the temp directory can be removed.
@@ -5610,6 +5694,25 @@ mod tests {
             .unwrap();
         assert_ne!(temp_fingerprint(&short), temp_fingerprint(&long));
         assert_ne!(temp_fingerprint(&short), temp_fingerprint(&elsewhere));
+        // Same path and mtime, different length: the length is part of the id.
+        let again = dir.path().join(".len.txt.aifm-rename-0");
+        fs::write(&again, b"hello").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&again)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        let short_id = temp_fingerprint(&again);
+        fs::write(&again, b"hello!").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&again)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        assert_eq!(fs::metadata(&again).unwrap().modified().unwrap(), stamp);
+        assert_ne!(short_id, temp_fingerprint(&again));
 
         let mut big_a = vec![7u8; 70_000];
         let big_b = big_a.clone();
@@ -5622,7 +5725,19 @@ mod tests {
         fs::write(&right, &big_a).unwrap();
         assert!(!same_file_bytes(&left, &right));
         fs::write(&right, b"short").unwrap();
+        reset_same_file_reads();
         assert!(!same_file_bytes(&left, &right));
+        assert_eq!(
+            same_file_body_reads(),
+            0,
+            "a different length must not read the file bodies"
+        );
+        fs::write(&right, &big_a).unwrap();
+        assert!(!same_file_bytes(&left, &right));
+        assert!(
+            same_file_body_reads() >= 1,
+            "equal lengths still compare the bytes"
+        );
     }
 
     /// The same temp announced once is not announced again, even if a later
