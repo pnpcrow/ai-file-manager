@@ -11,6 +11,8 @@
 use crate::secrets::SecretString;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -531,13 +533,7 @@ impl OpenAiCompatClient {
                     .and_then(|v| v.trim().parse::<u64>().ok())
                     .map(Duration::from_secs);
                 let body = clean_error_text(&resp.into_string().unwrap_or_default(), key);
-                Err(match status {
-                    401 | 403 => AiError::Auth { status, body },
-                    429 => AiError::RateLimited { retry_after, body },
-                    404 | 405 | 501 => AiError::Unsupported { status, body },
-                    500..=599 => AiError::Server { status, body },
-                    _ => AiError::Rejected { status, body },
-                })
+                Err(error_status(status, body, retry_after))
             }
             Err(ureq::Error::Transport(t)) => {
                 let text = clean_error_text(&t.to_string(), key);
@@ -624,6 +620,69 @@ impl OpenAiCompatClient {
             })
             .collect())
     }
+
+    /// [`AiEndpoint::chat`], returning [`AiError::Stopped`] once `stop` is set.
+    /// The socket is closed then, so a local server drops the request instead of
+    /// filling the rest of [`ConnectionTarget::timeout`]. Question reads are
+    /// plain HTTP on `127.0.0.1`; anything else keeps the blocking call.
+    pub fn chat_stopping(&self, req: &ChatRequest, stop: &AtomicBool) -> Result<String, AiError> {
+        if stop.load(Ordering::SeqCst) {
+            return Err(AiError::Stopped(Halt::Cancelled));
+        }
+        let url = endpoint_url(&self.target.base_url, "chat/completions");
+        let parsed = match url::Url::parse(&url) {
+            Ok(u) if u.scheme() == "http" => u,
+            _ => return self.chat(req),
+        };
+        let addr = match parsed
+            .socket_addrs(|| Some(80))
+            .ok()
+            .and_then(|a| a.into_iter().next())
+        {
+            Some(addr) => addr,
+            None => {
+                return Err(AiError::Connect(
+                    "no address for the question reader".into(),
+                ))
+            }
+        };
+        let deadline = Instant::now() + self.target.timeout;
+        let mut stream = connect_stopping(addr, deadline, stop)?;
+        let body = self.chat_body(req).to_string();
+        let host = parsed.host_str().unwrap_or("127.0.0.1");
+        let port = parsed.port_or_known_default().unwrap_or(80);
+        let host_header = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        let mut path = parsed.path().to_string();
+        if path.is_empty() {
+            path = "/".into();
+        }
+        if let Some(q) = parsed.query() {
+            path = format!("{path}?{q}");
+        }
+        let key = self.target.key.expose().trim();
+        let auth = if key.is_empty() {
+            String::new()
+        } else {
+            format!("Authorization: Bearer {key}\r\n")
+        };
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host_header}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        write_stopping(
+            &mut stream,
+            request.as_bytes(),
+            deadline,
+            stop,
+            &self.target.key,
+        )?;
+        let raw = read_stopping(&mut stream, deadline, stop, &self.target.key)?;
+        parse_chat_response(&raw, &self.target.key)
+    }
 }
 
 /// One entry of `GET /models`.
@@ -637,22 +696,7 @@ pub struct ModelInfo {
 impl AiEndpoint for OpenAiCompatClient {
     fn chat(&self, req: &ChatRequest) -> Result<String, AiError> {
         let v = self.send("POST", "chat/completions", Some(self.chat_body(req)))?;
-        let content = &v["choices"][0]["message"]["content"];
-        if let Some(text) = content.as_str() {
-            return Ok(text.to_string());
-        }
-        // Some servers answer with content parts.
-        if let Some(parts) = content.as_array() {
-            let text: String = parts
-                .iter()
-                .filter_map(|p| p["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("");
-            return Ok(text);
-        }
-        Err(AiError::BadResponse(
-            "no choices[0].message.content in the answer".to_string(),
-        ))
+        chat_message(&v)
     }
 
     fn embeddings(&self, input: &[String]) -> Result<Vec<Vec<f32>>, AiError> {
@@ -1102,4 +1146,354 @@ pub fn turn_off_unsupported(caps: &mut Capabilities, feature: AiFeature, err: &A
         AiFeature::Script | AiFeature::Classify => return false,
     };
     std::mem::replace(flag, false)
+}
+
+/// A read or write to try again. The stop flag is looked at between them.
+fn io_again(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+    )
+}
+
+fn stopped_chat() -> AiError {
+    AiError::Stopped(Halt::Cancelled)
+}
+
+fn connect_stopping(
+    addr: std::net::SocketAddr,
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> Result<TcpStream, AiError> {
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return Err(stopped_chat());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(AiError::Timeout("could not connect in time".into()));
+        }
+        let slice = (deadline - now).min(GUARD_POLL);
+        match TcpStream::connect_timeout(&addr, slice) {
+            Ok(stream) => return Ok(stream),
+            Err(e) if io_again(&e) => {}
+            Err(e) => return Err(AiError::Connect(e.to_string())),
+        }
+    }
+}
+
+fn write_stopping(
+    stream: &mut TcpStream,
+    bytes: &[u8],
+    deadline: Instant,
+    stop: &AtomicBool,
+    key: &SecretString,
+) -> Result<(), AiError> {
+    stream
+        .set_write_timeout(Some(GUARD_POLL))
+        .map_err(|e| AiError::Connect(clean_error_text(&e.to_string(), key)))?;
+    let mut sent = 0;
+    while sent < bytes.len() {
+        if stop.load(Ordering::SeqCst) {
+            let _ = stream.shutdown(Shutdown::Both);
+            return Err(stopped_chat());
+        }
+        if Instant::now() >= deadline {
+            let _ = stream.shutdown(Shutdown::Both);
+            return Err(AiError::Timeout(
+                "could not send the question in time".into(),
+            ));
+        }
+        match stream.write(&bytes[sent..]) {
+            Ok(0) => return Err(AiError::Connect("the server closed the connection".into())),
+            Ok(n) => sent += n,
+            Err(e) if io_again(&e) => {}
+            Err(e) => return Err(AiError::Connect(clean_error_text(&e.to_string(), key))),
+        }
+    }
+    Ok(())
+}
+
+/// The largest chat answer kept. A question reading is a small JSON object.
+const MAX_CHAT_BYTES: usize = 1024 * 1024;
+
+fn read_stopping(
+    stream: &mut TcpStream,
+    deadline: Instant,
+    stop: &AtomicBool,
+    key: &SecretString,
+) -> Result<Vec<u8>, AiError> {
+    stream
+        .set_read_timeout(Some(GUARD_POLL))
+        .map_err(|e| AiError::Connect(clean_error_text(&e.to_string(), key)))?;
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            let _ = stream.shutdown(Shutdown::Both);
+            return Err(stopped_chat());
+        }
+        if Instant::now() >= deadline {
+            let _ = stream.shutdown(Shutdown::Both);
+            return Err(AiError::Timeout("no answer in time".into()));
+        }
+        if http_message_complete(&buf) {
+            return Ok(buf);
+        }
+        match stream.read(&mut tmp) {
+            Ok(0) => return Ok(buf),
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.len() > MAX_CHAT_BYTES {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    return Err(AiError::BadResponse("the answer is too large".into()));
+                }
+            }
+            Err(e) if io_again(&e) => {}
+            Err(e) => {
+                if stop.load(Ordering::SeqCst) {
+                    return Err(stopped_chat());
+                }
+                return Err(AiError::Connect(clean_error_text(&e.to_string(), key)));
+            }
+        }
+    }
+}
+
+/// Headers and a full body are in `buf`. A message with no length waits for
+/// the server to close the connection, so this stays false until then.
+fn http_message_complete(buf: &[u8]) -> bool {
+    let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&buf[..split]);
+    let body = &buf[split + 4..];
+    if header_value(&head, "transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+    {
+        return decode_chunked(body).is_some();
+    }
+    match header_value(&head, "content-length").and_then(|v| v.parse::<usize>().ok()) {
+        Some(n) => body.len() >= n,
+        None => false,
+    }
+}
+
+fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().find_map(|line| {
+        let (n, v) = line.split_once(':')?;
+        n.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+    })
+}
+
+fn decode_chunked(mut body: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let end = body.windows(2).position(|w| w == b"\r\n")?;
+        let line = std::str::from_utf8(&body[..end]).ok()?;
+        let size_hex = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16).ok()?;
+        body = &body[end + 2..];
+        if size == 0 {
+            return Some(out);
+        }
+        if body.len() < size + 2 || &body[size..size + 2] != b"\r\n" {
+            return None;
+        }
+        out.extend_from_slice(&body[..size]);
+        body = &body[size + 2..];
+    }
+}
+
+fn error_status(status: u16, body: String, retry_after: Option<Duration>) -> AiError {
+    match status {
+        401 | 403 => AiError::Auth { status, body },
+        429 => AiError::RateLimited { retry_after, body },
+        404 | 405 | 501 => AiError::Unsupported { status, body },
+        500..=599 => AiError::Server { status, body },
+        _ => AiError::Rejected { status, body },
+    }
+}
+
+fn chat_message(v: &serde_json::Value) -> Result<String, AiError> {
+    let content = &v["choices"][0]["message"]["content"];
+    if let Some(text) = content.as_str() {
+        return Ok(text.to_string());
+    }
+    // Some servers answer with content parts.
+    if let Some(parts) = content.as_array() {
+        let text: String = parts
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("");
+        return Ok(text);
+    }
+    Err(AiError::BadResponse(
+        "no choices[0].message.content in the answer".to_string(),
+    ))
+}
+
+fn parse_chat_response(buf: &[u8], key: &SecretString) -> Result<String, AiError> {
+    let split = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| AiError::BadResponse("no http headers in the answer".into()))?;
+    let head = String::from_utf8_lossy(&buf[..split]).into_owned();
+    let raw = &buf[split + 4..];
+    let body = if header_value(&head, "transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+    {
+        decode_chunked(raw).ok_or_else(|| AiError::BadResponse("broken chunked answer".into()))?
+    } else if let Some(n) = header_value(&head, "content-length").and_then(|v| v.parse().ok()) {
+        if raw.len() < n {
+            return Err(AiError::BadResponse("the answer ended early".into()));
+        }
+        raw[..n].to_vec()
+    } else {
+        raw.to_vec()
+    };
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| AiError::BadResponse("no http status in the answer".into()))?;
+    if status != 200 {
+        let retry_after = header_value(&head, "retry-after")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(Duration::from_secs);
+        let text = clean_error_text(&String::from_utf8_lossy(&body), key);
+        return Err(error_status(status, text, retry_after));
+    }
+    let v: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|e| AiError::BadResponse(clean_error_text(&e.to_string(), key)))?;
+    chat_message(&v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::thread;
+
+    fn target_at(port: u16) -> ConnectionTarget {
+        ConnectionTarget {
+            id: "question-reader".into(),
+            name: "question reader".into(),
+            base_url: format!("http://127.0.0.1:{port}"),
+            model: "reader".into(),
+            key: SecretString::new("test-key"),
+            timeout: Duration::from_secs(2),
+            thinking_off: ThinkingOff::None,
+            temperature: Some(0.0),
+            max_tokens: None,
+            caps: Capabilities::default(),
+        }
+    }
+
+    /// Reads one request, then either answers or holds the socket open.
+    fn accept_one(hold: bool) -> (u16, mpsc::Receiver<String>, mpsc::Receiver<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (req_tx, req_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 2048];
+            let until = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < until && !http_message_complete(&buf) {
+                match stream.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    Err(e) if io_again(&e) => {}
+                    Err(_) => break,
+                }
+            }
+            let _ = req_tx.send(String::from_utf8_lossy(&buf).into_owned());
+            if hold {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut one = [0u8; 1];
+                let _ = stream.read(&mut one);
+                let _ = done_tx.send(());
+            } else {
+                let body = br#"{"choices":[{"message":{"content":"ok-answer"}}]}"#;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = done_tx.send(());
+            }
+        });
+        (port, req_rx, done_rx)
+    }
+
+    #[test]
+    fn a_question_chat_reads_the_answer() {
+        let (port, req_rx, _done) = accept_one(false);
+        let client = OpenAiCompatClient::new(target_at(port));
+        let stop = AtomicBool::new(false);
+        let got = client
+            .chat_stopping(
+                &ChatRequest {
+                    user: "고양이 무거운 거".into(),
+                    ..ChatRequest::default()
+                },
+                &stop,
+            )
+            .unwrap();
+        assert_eq!(got, "ok-answer");
+        let sent = req_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(sent.contains("고양이 무거운 거"), "{sent}");
+        assert!(sent.contains("Bearer test-key"), "{sent}");
+        assert!(
+            sent.contains("\"temperature\":0.0") || sent.contains("\"temperature\":0"),
+            "{sent}"
+        );
+    }
+
+    /// Setting stop closes the socket. The call returns without the server's
+    /// answer, and the server sees the connection end.
+    #[test]
+    fn stopping_a_question_chat_closes_the_socket() {
+        let (port, req_rx, closed) = accept_one(true);
+        let client = OpenAiCompatClient::new(target_at(port));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_in = Arc::clone(&stop);
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let result = client.chat_stopping(
+                &ChatRequest {
+                    user: "고양이 무거운 거".into(),
+                    ..ChatRequest::default()
+                },
+                &stop_in,
+            );
+            let _ = tx.send(result);
+        });
+        let sent = req_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the request was not sent");
+        assert!(sent.contains("고양이 무거운 거"), "{sent}");
+        let started = Instant::now();
+        stop.store(true, Ordering::SeqCst);
+        let result = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the chat kept running after stop");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "stop took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(result, Err(AiError::Stopped(Halt::Cancelled)));
+        closed
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the server still held the socket");
+    }
 }
