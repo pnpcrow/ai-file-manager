@@ -2060,6 +2060,22 @@ mod tests {
             .collect();
         let n = phrases[0].len();
         assert!(n > 10);
+        let ko = I18n::new(crate::config::Language::Korean);
+        let en = I18n::new(crate::config::Language::English);
+        assert!(
+            ko.see_images_toggle()
+                .chars()
+                .any(|c| ('가'..='힣').contains(&c)),
+            "the Korean image toggle is {}",
+            ko.see_images_toggle()
+        );
+        assert!(
+            !en.see_images_toggle()
+                .chars()
+                .any(|c| ('가'..='힣').contains(&c)),
+            "the English image toggle is {}",
+            en.see_images_toggle()
+        );
         for i in 0..n {
             for a in 0..phrases.len() {
                 assert!(!phrases[a][i].trim().is_empty(), "phrase {i}");

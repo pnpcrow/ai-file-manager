@@ -2175,8 +2175,8 @@ impl I18n {
 
     pub fn see_images_toggle(&self) -> &'static str {
         self.pick([
-            "Also look at images",
             "이미지도 보기",
+            "Also look at images",
             "画像も見る",
             "同时查看图片",
             "Mirar también las imágenes",
