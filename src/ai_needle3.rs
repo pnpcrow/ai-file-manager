@@ -10,6 +10,7 @@ use crate::fs_engine::{
 };
 use crate::i18n::I18n;
 use crate::llm::manifest::Feature;
+use crate::notice_queue::{Dedup, NoticeClass, NoticeKind, NoticeQueue, Post};
 use crate::ui_icons::VectorIcon;
 use crate::ui_kit::{chip, Tone};
 use crate::vision::{self, Blocked, Limits, Task};
@@ -384,18 +385,6 @@ pub struct Needle3Engine {
     /// cleared when the visit ends: a later visit skips them instead of
     /// reading them again. The next launch starts empty and may try once more.
     rename_orphan_failed: HashSet<String>,
-    /// Temps already described in a status line this process. The same file
-    /// is not announced again. A new temp still is. A reclaim that stayed
-    /// quiet because Apply or Undo still owned the status is not recorded
-    /// here, so a later visit can still say so.
-    rename_orphan_announced: HashSet<String>,
-    /// The next scan of this visit should not replace `status_message`.
-    /// Set when Apply or Undo writes its line. Cleared when that scan runs
-    /// or the visit ends. It does not mute later visits.
-    rename_orphan_defer_notice: bool,
-    /// The orphan line last written to `status_message`, so leaving the rename
-    /// tab can drop that line without touching any other status.
-    rename_orphan_notice: Option<String>,
     /// Names the image model suggested, per image (or why it gave none).
     image_names: HashMap<PathBuf, Result<String, String>>,
     image_names_job: Option<vision::Running>,
@@ -408,7 +397,13 @@ pub struct Needle3Engine {
     // Conflict state
     pub active_conflict_template_idx: usize,
     pub pending_conflicts: Vec<ConflictItemAnalysis>,
-    pub status_message: Option<String>,
+    /// The one status line at the top of this window. Notices wait their
+    /// turn instead of replacing each other.
+    notice_queue: NoticeQueue,
+    /// `pending-notices.json`, when this session has a data folder.
+    notice_path: Option<PathBuf>,
+    /// The file was there but could not be read. Leave it alone.
+    notice_store_blocked: bool,
 }
 
 impl Default for Needle3Engine {
@@ -440,9 +435,6 @@ impl Default for Needle3Engine {
             rename_session_paths: HashSet::new(),
             rename_orphan_visit: None,
             rename_orphan_failed: HashSet::new(),
-            rename_orphan_announced: HashSet::new(),
-            rename_orphan_defer_notice: false,
-            rename_orphan_notice: None,
             image_names: HashMap::new(),
             image_names_job: None,
             image_names_note: None,
@@ -451,7 +443,62 @@ impl Default for Needle3Engine {
             image_names_ask: ImageNamesAsk::Nothing,
             active_conflict_template_idx: 0,
             pending_conflicts: Vec::new(),
-            status_message: None,
+            notice_queue: NoticeQueue::default(),
+            notice_path: None,
+            notice_store_blocked: false,
+        }
+    }
+}
+
+impl Needle3Engine {
+    /// Where unfinished attention notices are written. `None` in tests that
+    /// do not set a data folder, so they never touch a real file.
+    pub fn set_notice_path(&mut self, path: Option<PathBuf>) {
+        self.notice_path = path;
+    }
+
+    /// Loads notices saved at the last exit. They come back as text that has
+    /// not been painted and has not been finished. No file is moved, renamed,
+    /// or undone. A damaged file is set aside and the path is returned.
+    pub fn load_notice_file(&mut self, hide: &NoticeHide) -> Option<PathBuf> {
+        let path = self.notice_path.clone()?;
+        match crate::notice_queue::load_store(&path) {
+            crate::notice_queue::NoticeLoad::Missing => None,
+            crate::notice_queue::NoticeLoad::Unreadable => {
+                self.notice_store_blocked = true;
+                None
+            }
+            crate::notice_queue::NoticeLoad::Corrupt { aside } => Some(aside),
+            crate::notice_queue::NoticeLoad::Ready(notices) => {
+                self.notice_queue.restore(&notices, hide);
+                None
+            }
+        }
+    }
+
+    /// Writes the unfinished attention notices, or removes the file when
+    /// none remain. Plain successes are not in that set. Does not move files.
+    pub fn write_notice_file(&self) {
+        if self.notice_store_blocked {
+            return;
+        }
+        let Some(path) = &self.notice_path else {
+            return;
+        };
+        let _ = crate::notice_queue::write_store(path, &self.notice_queue.for_exit());
+    }
+
+    /// The notice the status slot is on now. Hidden notices and ones waiting
+    /// behind it are not this line. Being here is not the same as having
+    /// been painted.
+    pub fn status_line(&self) -> Option<&str> {
+        self.notice_queue.front_text()
+    }
+
+    fn post_notice(&mut self, post: Post) {
+        let may_persist = post.persist;
+        if self.notice_queue.accept(post) && may_persist {
+            self.write_notice_file();
         }
     }
 }
@@ -703,16 +750,24 @@ impl Needle3Engine {
     pub fn execute_organize_plan(&mut self, is_ko: bool) -> usize {
         // The AI may still change the plan: move nothing yet (the button is off too).
         if self.organize_classifying() {
-            self.status_message = Some(if is_ko {
-                "AI 분류가 끝난 뒤 실행하세요.".to_string()
-            } else {
-                "Run it after the AI classification ends.".to_string()
+            self.post_notice(Post {
+                kind: NoticeKind::OrganizeBlocked,
+                class: NoticeClass::Attention,
+                persist: false,
+                text: if is_ko {
+                    "AI 분류가 끝난 뒤 실행하세요.".to_string()
+                } else {
+                    "Run it after the AI classification ends.".to_string()
+                },
+                dedup: Dedup::WhileSameText,
+                suppress: false,
             });
             return 0;
         }
         self.organize_pending = None;
         let mut moved_pairs = Vec::new();
         let mut count = 0usize;
+        let mut failed_names = Vec::new();
 
         for prop in &self.organize_proposals {
             if !prop.selected {
@@ -725,6 +780,8 @@ impl Needle3Engine {
             if move_path(&prop.source_path, &final_target).is_ok() {
                 moved_pairs.push((final_target, prop.source_path.clone()));
                 count += 1;
+            } else {
+                failed_names.push(prop.file_name.clone());
             }
         }
 
@@ -732,10 +789,35 @@ impl Needle3Engine {
             self.organize_undo_stack.push(moved_pairs);
         }
         self.organize_proposals.clear();
-        self.status_message = Some(if is_ko {
-            format!("✅ {}개 파일을 폴더별로 분류했습니다.", count)
+        let (class, persist, text) = if failed_names.is_empty() {
+            (
+                NoticeClass::Success,
+                false,
+                if is_ko {
+                    format!("✅ {count}개 파일을 폴더별로 분류했습니다.")
+                } else {
+                    format!("✅ Organized {count} files into folders.")
+                },
+            )
         } else {
-            format!("✅ Organized {} files into folders.", count)
+            let names = failed_names.join(", ");
+            (
+                NoticeClass::Attention,
+                true,
+                if is_ko {
+                    format!("⚠ {count}개 파일을 분류했습니다. 옮기지 못한 파일: {names}")
+                } else {
+                    format!("⚠ Organized {count} files. Could not move: {names}")
+                },
+            )
+        };
+        self.post_notice(Post {
+            kind: NoticeKind::OrganizeDone,
+            class,
+            persist,
+            text,
+            dedup: Dedup::WhileSameText,
+            suppress: false,
         });
         count
     }
@@ -745,15 +827,45 @@ impl Needle3Engine {
             return 0;
         };
         let mut restored = 0;
+        let mut failed_names = Vec::new();
         for (current_loc, orig_loc) in pairs {
             if move_path(&current_loc, &orig_loc).is_ok() {
                 restored += 1;
+            } else {
+                failed_names.push(file_name_of(&orig_loc));
             }
         }
-        self.status_message = Some(if is_ko {
-            format!("↩ {}개 파일의 폴더 분류를 원래대로 되돌렸습니다.", restored)
+        let (class, persist, text) = if failed_names.is_empty() {
+            (
+                NoticeClass::Success,
+                false,
+                if is_ko {
+                    format!("↩ {restored}개 파일의 폴더 분류를 원래대로 되돌렸습니다.")
+                } else {
+                    format!("↩ Reverted {restored} organized files.")
+                },
+            )
         } else {
-            format!("↩ Reverted {} organized files.", restored)
+            let names = failed_names.join(", ");
+            (
+                NoticeClass::Attention,
+                true,
+                if is_ko {
+                    format!(
+                        "⚠ {restored}개 파일의 분류를 되돌렸습니다. 되돌리지 못한 파일: {names}"
+                    )
+                } else {
+                    format!("⚠ Reverted {restored} organized files. Could not move back: {names}")
+                },
+            )
+        };
+        self.post_notice(Post {
+            kind: NoticeKind::OrganizeUndo,
+            class,
+            persist,
+            text,
+            dedup: Dedup::WhileSameText,
+            suppress: false,
         });
         restored
     }
@@ -857,10 +969,17 @@ impl Needle3Engine {
     /// Does not call [`Self::execute_rename_plan`] or undo.
     fn add_rename_step(&mut self, entries: &[FileEntry], is_ko: bool) -> bool {
         if self.rename_steps.len() >= MAX_RENAME_STEPS {
-            self.status_message = Some(if is_ko {
-                "이름 바꾸기 단계는 최대 10개입니다. 11번째는 추가하지 않았습니다.".to_string()
-            } else {
-                "A rename stack holds at most 10 steps. The 11th was not added.".to_string()
+            self.post_notice(Post {
+                kind: NoticeKind::RenameStepLimit,
+                class: NoticeClass::Attention,
+                persist: false,
+                text: if is_ko {
+                    "이름 바꾸기 단계는 최대 10개입니다. 11번째는 추가하지 않았습니다.".to_string()
+                } else {
+                    "A rename stack holds at most 10 steps. The 11th was not added.".to_string()
+                },
+                dedup: Dedup::WhileSameText,
+                suppress: false,
             });
             return false;
         }
@@ -962,52 +1081,68 @@ impl Needle3Engine {
             return false;
         };
         self.rename_orphan_visit = Some(dir.to_path_buf());
-        // Apply/Undo asked this next scan to leave their line up. Consumed
-        // here, including when nothing moved, so it cannot mute a later visit.
-        // Temps we stay quiet about are not marked announced.
-        let defer_notice = std::mem::take(&mut self.rename_orphan_defer_notice);
         for id in &report.failed {
             self.rename_orphan_failed.insert(id.clone());
         }
         let disk_changed = !report.restored.is_empty() || !report.quarantined.is_empty();
-        if !disk_changed {
-            return false;
+        // The same temps are not queued again. Accepting them is not painting
+        // them and not finishing them. A hidden notice is still accepted, so
+        // clearing the hide setting can show it.
+        if disk_changed {
+            let attention = !report.quarantined.is_empty();
+            let keys = report
+                .acted
+                .iter()
+                .map(|id| format!("ok:{id}"))
+                .collect::<Vec<_>>();
+            self.post_notice(Post {
+                kind: NoticeKind::RenameOrphan,
+                class: if attention {
+                    NoticeClass::Attention
+                } else {
+                    NoticeClass::Success
+                },
+                persist: attention,
+                text: rename_orphan_status(is_ko, &report),
+                dedup: Dedup::Lifetime(keys),
+                suppress: hide_notice,
+            });
         }
-        // Hidden, or this process already described these same temps.
-        let fresh = report
-            .acted
-            .iter()
-            .any(|id| !self.rename_orphan_announced.contains(id));
-        if hide_notice || !fresh || defer_notice {
-            return true;
+        if report.unfinished {
+            let keys = report
+                .failed
+                .iter()
+                .map(|id| format!("fail:{id}"))
+                .collect::<Vec<_>>();
+            let names = report
+                .failed
+                .iter()
+                .map(|id| name_from_fingerprint(id))
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.post_notice(Post {
+                kind: NoticeKind::RenameOrphan,
+                class: NoticeClass::Attention,
+                persist: true,
+                text: if is_ko {
+                    format!(
+                        "⚠ aifm 임시 파일을 옮기지 못했습니다. 그 파일은 그대로 두었습니다: {names}"
+                    )
+                } else {
+                    format!("⚠ Could not move an aifm temp. Left it in place: {names}")
+                },
+                dedup: Dedup::Lifetime(keys),
+                suppress: hide_notice,
+            });
         }
-        for id in &report.acted {
-            self.rename_orphan_announced.insert(id.clone());
-        }
-        let status = rename_orphan_status(is_ko, &report);
-        self.rename_orphan_notice = Some(status.clone());
-        self.status_message = Some(status);
-        true
+        disk_changed
     }
 
-    /// Forgets the current visit and drops the orphan line if it is still the
-    /// status on screen. Another status (Apply, Undo) stays. Temps this
-    /// process failed to move stay in `rename_orphan_failed`. A deferred
-    /// notice does not carry into the next visit.
+    /// Forgets the current visit so the next time the rename tab is shown it
+    /// scans again. Notices already queued stay: leaving the tab is not
+    /// closing them, and it does not move any file.
     fn end_rename_orphan_visit(&mut self) {
         self.rename_orphan_visit = None;
-        self.rename_orphan_defer_notice = false;
-        self.drop_orphan_notice();
-    }
-
-    fn drop_orphan_notice(&mut self) {
-        if self
-            .rename_orphan_notice
-            .as_ref()
-            .is_some_and(|notice| self.status_message.as_ref() == Some(notice))
-        {
-            self.status_message = None;
-        }
     }
 
     /// Keeps the image model's names (or why it gave none) for the next plans.
@@ -1273,12 +1408,23 @@ impl Needle3Engine {
             });
         }
         let count = batch.renamed.len();
-        self.status_message = Some(rename_apply_status(is_ko, count, &batch.failed));
+        let failed = !batch.failed.is_empty();
+        self.post_notice(Post {
+            kind: NoticeKind::RenameApply,
+            class: if failed {
+                NoticeClass::Attention
+            } else {
+                NoticeClass::Success
+            },
+            persist: failed,
+            text: rename_apply_status(is_ko, count, &batch.failed),
+            dedup: Dedup::None,
+            suppress: false,
+        });
         // A failed rollback can leave `.{name}.aifm-rename-*` in the folder.
-        // The next paint of the rename tab scans again, but does not cover
-        // this line. A later visit may still announce what it reclaims.
+        // The next paint of the rename tab scans again. What it reclaims is
+        // queued behind this line; it does not replace it.
         self.rename_orphan_visit = None;
-        self.rename_orphan_defer_notice = true;
         count
     }
 
@@ -1298,22 +1444,33 @@ impl Needle3Engine {
             self.rename_undo_stack.push(batch.failed.clone());
         }
         let restored = batch.renamed.len();
-        self.status_message = Some(if batch.failed.is_empty() {
-            if is_ko {
-                format!("↩ {restored}개 파일 이름을 원래대로 복원했습니다.")
+        let failed = !batch.failed.is_empty();
+        self.post_notice(Post {
+            kind: NoticeKind::RenameUndo,
+            class: if failed {
+                NoticeClass::Attention
             } else {
-                format!("↩ Reverted {restored} filenames.")
-            }
-        } else {
-            let names = join_rename_pairs(&batch.failed);
-            if is_ko {
-                format!("↩ {restored}개 이름을 되돌렸습니다. 되돌리지 못한 파일: {names}")
+                NoticeClass::Success
+            },
+            persist: failed,
+            text: if !failed {
+                if is_ko {
+                    format!("↩ {restored}개 파일 이름을 원래대로 복원했습니다.")
+                } else {
+                    format!("↩ Reverted {restored} filenames.")
+                }
             } else {
-                format!("↩ Reverted {restored} filenames. Could not move back: {names}")
-            }
+                let names = join_rename_pairs(&batch.failed);
+                if is_ko {
+                    format!("↩ {restored}개 이름을 되돌렸습니다. 되돌리지 못한 파일: {names}")
+                } else {
+                    format!("↩ Reverted {restored} filenames. Could not move back: {names}")
+                }
+            },
+            dedup: Dedup::None,
+            suppress: false,
         });
         self.rename_orphan_visit = None;
-        self.rename_orphan_defer_notice = true;
         restored
     }
 
@@ -1492,6 +1649,7 @@ impl Needle3Engine {
 
     pub fn apply_conflict_resolutions(&mut self, is_ko: bool) -> usize {
         let mut resolved = 0usize;
+        let mut failed_names = Vec::new();
         let items = std::mem::take(&mut self.pending_conflicts);
 
         for item in items {
@@ -1507,6 +1665,8 @@ impl Needle3Engine {
                     };
                     if res.is_ok() {
                         resolved += 1;
+                    } else {
+                        failed_names.push(item.file_name);
                     }
                 }
                 ConflictDecision::KeepBothWithSuffix => {
@@ -1518,15 +1678,42 @@ impl Needle3Engine {
                     };
                     if res.is_ok() {
                         resolved += 1;
+                    } else {
+                        failed_names.push(item.file_name);
                     }
                 }
             }
         }
 
-        self.status_message = Some(if is_ko {
-            format!("✅ {}건의 파일 이름 충돌을 처리했습니다.", resolved)
+        let (class, persist, text) = if failed_names.is_empty() {
+            (
+                NoticeClass::Success,
+                false,
+                if is_ko {
+                    format!("✅ {resolved}건의 파일 이름 충돌을 처리했습니다.")
+                } else {
+                    format!("✅ Resolved {resolved} file conflicts.")
+                },
+            )
         } else {
-            format!("✅ Resolved {} file conflicts.", resolved)
+            let names = failed_names.join(", ");
+            (
+                NoticeClass::Attention,
+                true,
+                if is_ko {
+                    format!("⚠ {resolved}건의 충돌을 처리했습니다. 처리하지 못한 파일: {names}")
+                } else {
+                    format!("⚠ Resolved {resolved} file conflicts. Could not finish: {names}")
+                },
+            )
+        };
+        self.post_notice(Post {
+            kind: NoticeKind::ConflictResolved,
+            class,
+            persist,
+            text,
+            dedup: Dedup::WhileSameText,
+            suppress: false,
         });
         resolved
     }
@@ -1585,10 +1772,17 @@ impl Needle3Engine {
             item.chosen_decision = dec;
         }
 
-        self.status_message = Some(if is_ko {
-            format!("⚖ 내장 충돌 해결 템플릿 적용됨: {}", tpl.name_ko)
-        } else {
-            format!("⚖ Applied built-in conflict template: {}", tpl.name_en)
+        self.post_notice(Post {
+            kind: NoticeKind::ConflictTemplate,
+            class: NoticeClass::Success,
+            persist: false,
+            text: if is_ko {
+                format!("⚖ 내장 충돌 해결 템플릿 적용됨: {}", tpl.name_ko)
+            } else {
+                format!("⚖ Applied built-in conflict template: {}", tpl.name_en)
+            },
+            dedup: Dedup::WhileSameText,
+            suppress: false,
         });
     }
 
@@ -1647,23 +1841,44 @@ impl Needle3Engine {
         let tpl_idx = self.active_conflict_template_idx;
         self.apply_conflict_template(tpl_idx, is_ko);
 
-        self.status_message = Some(if is_ko {
-            if self.pending_conflicts.is_empty() {
-                "✅ 현재 폴더에서 중복되거나 이름이 충돌하는 파일 쌍이 발견되지 않았습니다."
-                    .to_string()
+        let found = self.pending_conflicts.len();
+        let (class, text) = if is_ko {
+            if found == 0 {
+                (
+                    NoticeClass::Success,
+                    "✅ 현재 폴더에서 중복되거나 이름이 충돌하는 파일 쌍이 발견되지 않았습니다."
+                        .to_string(),
+                )
             } else {
-                format!(
-                    "🔍 현재 폴더에서 중복/유사 충돌 후보 {}건을 찾아 해시·유사도 분석을 마쳤습니다.",
-                    self.pending_conflicts.len()
+                (
+                    NoticeClass::Attention,
+                    format!(
+                        "🔍 현재 폴더에서 중복/유사 충돌 후보 {found}건을 찾아 해시·유사도 분석을 마쳤습니다."
+                    ),
                 )
             }
-        } else if self.pending_conflicts.is_empty() {
-            "✅ No duplicate or colliding file pairs found in current folder.".to_string()
-        } else {
-            format!(
-                "🔍 Found and analyzed {} duplicate/colliding file pairs in current folder.",
-                self.pending_conflicts.len()
+        } else if found == 0 {
+            (
+                NoticeClass::Success,
+                "✅ No duplicate or colliding file pairs found in current folder.".to_string(),
             )
+        } else {
+            (
+                NoticeClass::Attention,
+                format!(
+                    "🔍 Found and analyzed {found} duplicate/colliding file pairs in current folder."
+                ),
+            )
+        };
+        // The rows are the work. This line only says they were found, and it
+        // is not kept after exit: the rows themselves are not saved.
+        self.post_notice(Post {
+            kind: NoticeKind::ConflictScan,
+            class,
+            persist: false,
+            text,
+            dedup: Dedup::WhileSameText,
+            suppress: false,
         });
     }
 
@@ -1709,7 +1924,8 @@ impl Needle3Engine {
         // folder, including a file the user named that way on purpose. Reclaim
         // it each time the rename tab is opened, not only on the first visit
         // of the process. Other tabs do not scan. The same outcome is not
-        // announced twice, and a hidden notice still reclaims.
+        // queued twice. A hidden notice still reclaims, and is not recorded
+        // as shown.
         if open && self.active_tab == 1 {
             let seen = self
                 .rename_orphan_visit
@@ -1717,9 +1933,6 @@ impl Needle3Engine {
                 .is_some_and(|p| paths_equal(p, current_dir));
             if !seen && self.reclaim_rename_orphans(current_dir, is_ko, notices.rename_orphan) {
                 disk_changed = true;
-            }
-            if notices.rename_orphan {
-                self.drop_orphan_notice();
             }
         } else {
             self.end_rename_orphan_visit();
@@ -1783,8 +1996,11 @@ impl Needle3Engine {
                 }
                 ui.add_space(6.0);
 
-                if let Some(msg) = &self.status_message {
-                    crate::ui_kit::toned(ui, msg.as_str(), Tone::Accent);
+                let painted = self.notice_queue.paint(ui, Instant::now(), i18n, notices);
+                if painted.persist_changed {
+                    self.write_notice_file();
+                }
+                if painted.drew {
                     ui.add_space(4.0);
                 }
 
@@ -3337,14 +3553,21 @@ fn same_file_bytes(a: &Path, b: &Path) -> bool {
     let Ok(mut file_b) = fs::File::open(b) else {
         return false;
     };
+    streams_match(&mut file_a, &mut file_b)
+}
+
+/// Byte-for-byte, in 64KiB chunks. A read error is "not the same". A short
+/// read is gathered before the two sides are compared, so one side returning
+/// a few bytes at a time still matches a side that returns them together.
+fn streams_match(a: &mut impl Read, b: &mut impl Read) -> bool {
     let mut buf_a = [0u8; 64 * 1024];
     let mut buf_b = [0u8; 64 * 1024];
     loop {
-        let read_a = match read_chunk(&mut file_a, &mut buf_a) {
+        let read_a = match read_chunk(a, &mut buf_a) {
             Ok(n) => n,
             Err(_) => return false,
         };
-        let read_b = match read_chunk(&mut file_b, &mut buf_b) {
+        let read_b = match read_chunk(b, &mut buf_b) {
             Ok(n) => n,
             Err(_) => return false,
         };
@@ -3357,7 +3580,7 @@ fn same_file_bytes(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn read_chunk(file: &mut fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+fn read_chunk(file: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut filled = 0;
     while filled < buf.len() {
         match file.read(&mut buf[filled..]) {
@@ -3424,6 +3647,19 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
     {
         a == b
     }
+}
+
+fn file_name_of(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// `{len}:{mtime}:{path}`. The path is everything after the second colon, so
+/// a Windows drive letter stays part of the path.
+fn name_from_fingerprint(id: &str) -> String {
+    let path = id.splitn(3, ':').nth(2).unwrap_or(id);
+    file_name_of(Path::new(path))
 }
 
 fn join_rename_pairs(pairs: &[(PathBuf, PathBuf)]) -> String {
@@ -4567,7 +4803,7 @@ mod tests {
         assert_eq!(fs::read(&taken).unwrap(), b"OTHER");
         assert_eq!(n3.rename_proposals.len(), 1);
         assert_eq!(n3.rename_proposals[0].original_name, "notes.txt");
-        let status = n3.status_message.unwrap();
+        let status = n3.status_line().unwrap().to_string();
         assert!(status.contains("taken.txt"), "{status}");
         assert!(status.contains("notes.txt"), "{status}");
     }
@@ -4595,7 +4831,7 @@ mod tests {
         assert_eq!(fs::read(&taken).unwrap(), b"OTHER");
         assert_eq!(n3.rename_proposals.len(), 1);
         assert_eq!(n3.rename_proposals[0].original_name, "b.txt");
-        let status = n3.status_message.unwrap();
+        let status = n3.status_line().unwrap().to_string();
         assert!(status.contains("taken.txt"), "{status}");
         assert!(status.contains('1'), "{status}");
     }
@@ -5182,11 +5418,24 @@ mod tests {
         let ten = format!("a{}.txt", "b".repeat(MAX_RENAME_STEPS));
         assert_eq!(proposal(&n3, "a.txt").proposed_name, ten);
         assert!(!n3.add_rename_step(&entries, false));
-        let status = n3.status_message.clone().unwrap();
+        let status = n3.status_line().unwrap().to_string();
         assert!(status.contains("10") && status.contains("11th"), "{status}");
         assert!(!n3.add_rename_step(&entries, true));
-        let status = n3.status_message.clone().unwrap();
-        assert!(status.contains("10") && status.contains("11"), "{status}");
+        let texts: Vec<String> = n3
+            .notice_queue
+            .views()
+            .into_iter()
+            .map(|view| view.text)
+            .collect();
+        assert!(
+            texts.iter().any(|text| text.contains("11th")),
+            "the English refusal stays: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("11번째")),
+            "the Korean refusal is queued behind it, not dropped: {texts:?}"
+        );
+        assert!(texts.iter().all(|text| text.contains("10")), "{texts:?}");
         assert_eq!(n3.rename_steps.len(), MAX_RENAME_STEPS);
         assert_eq!(proposal(&n3, "a.txt").proposed_name, ten);
         assert!(!dir.path().join(&ten).exists());
@@ -5296,7 +5545,7 @@ mod tests {
         assert!(!frame_rename_tab(&mut n3, dir.path(), 0));
         assert!(orphan.is_file());
         assert!(same.is_file());
-        assert!(n3.status_message.is_none());
+        assert!(n3.status_line().is_none());
 
         assert!(frame_rename_tab(&mut n3, dir.path(), 1));
         assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"HELLO");
@@ -5304,16 +5553,18 @@ mod tests {
         assert_eq!(fs::read(dir.path().join("other.txt")).unwrap(), b"SAME");
         assert!(!same.exists());
         assert_eq!(fs::read(dir.path().join("keep.txt")).unwrap(), b"KEEP");
-        let status = n3.status_message.clone().unwrap();
+        let status = n3.status_line().unwrap().to_string();
         assert!(status.contains("notes.txt"), "{status}");
         assert!(status.contains("other.txt"), "{status}");
         assert!(status.to_lowercase().contains("aifm"), "{status}");
         assert!(status.to_lowercase().contains("restored"), "{status}");
         assert!(!status.to_lowercase().contains("aside"), "{status}");
 
-        n3.status_message = None;
+        assert!(n3.notice_queue.front_rendered());
+        assert!(n3.notice_queue.complete_front());
         assert!(!frame_rename_tab(&mut n3, dir.path(), 1));
-        assert!(n3.status_message.is_none());
+        assert!(n3.status_line().is_none());
+        assert_eq!(n3.notice_queue.visible_len(), 0);
         assert_eq!(fs::read(dir.path().join("keep.txt")).unwrap(), b"KEEP");
     }
 
@@ -5331,7 +5582,7 @@ mod tests {
         assert!(!orphan.exists());
         let aside = dir.path().join("notes.txt.aifm-orphan");
         assert_eq!(fs::read(&aside).unwrap(), b"TEMP");
-        let status = n3.status_message.clone().unwrap();
+        let status = n3.status_line().unwrap().to_string();
         assert!(status.contains("notes.txt.aifm-orphan"), "{status}");
         assert!(status.contains("already"), "{status}");
         assert!(status.contains("aside"), "{status}");
@@ -5344,14 +5595,14 @@ mod tests {
         assert!(!again.reclaim_rename_orphans(dir.path(), false, false));
         assert_eq!(fs::read(&aside).unwrap(), b"TEMP");
         assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"KEEP");
-        assert!(again.status_message.is_none());
+        assert!(again.status_line().is_none());
 
         let dir_ko = tempfile::tempdir().unwrap();
         fs::write(dir_ko.path().join("notes.txt"), b"KEEP").unwrap();
         fs::write(dir_ko.path().join(".notes.txt.aifm-rename-0"), b"TEMP").unwrap();
         let mut nko = Needle3Engine::default();
         assert!(nko.reclaim_rename_orphans(dir_ko.path(), true, false));
-        let status = nko.status_message.unwrap();
+        let status = nko.status_line().unwrap().to_string();
         assert!(status.contains("따로"), "{status}");
         assert!(status.contains("aifm"), "{status}");
         assert!(!status.contains("되돌"), "{status}");
@@ -5379,7 +5630,7 @@ mod tests {
         fs::write(dir.path().join("stay.txt"), b"STAY").unwrap();
         let mut n3 = Needle3Engine::default();
         assert!(!n3.reclaim_rename_orphans(dir.path(), false, false));
-        assert!(n3.status_message.is_none());
+        assert!(n3.status_line().is_none());
         assert_eq!(fs::read(&buried).unwrap(), b"BURIED");
         assert_eq!(fs::read(&lookalike).unwrap(), b"PLAIN");
         assert_eq!(fs::read(&weird).unwrap(), b"WEIRD");
@@ -5396,28 +5647,32 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut n3 = Needle3Engine::default();
         assert!(!frame_rename_tab(&mut n3, dir.path(), 1));
-        assert!(n3.status_message.is_none());
+        assert!(n3.status_line().is_none());
 
         let orphan = dir.path().join(".notes.txt.aifm-rename-0");
         fs::write(&orphan, b"HELLO").unwrap();
         // Still this visit: a frame that stays on the tab does not scan again.
         assert!(!frame_rename_tab(&mut n3, dir.path(), 1));
         assert!(orphan.is_file());
-        assert!(n3.status_message.is_none());
+        assert!(n3.status_line().is_none());
 
         assert!(!frame_rename_tab(&mut n3, dir.path(), 0));
         assert!(frame_rename_tab(&mut n3, dir.path(), 1));
         assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"HELLO");
         assert!(!orphan.exists());
-        let status = n3.status_message.clone().unwrap();
+        let status = n3.status_line().unwrap().to_string();
         assert!(status.to_lowercase().contains("aifm"), "{status}");
         assert!(status.to_lowercase().contains("restored"), "{status}");
         assert!(!status.to_lowercase().contains("aside"), "{status}");
 
+        // Leaving the tab does not finish the notice and does not say it again.
         assert!(!frame_rename_tab(&mut n3, dir.path(), 0));
-        assert!(n3.status_message.is_none());
+        assert_eq!(n3.status_line(), Some(status.as_str()));
+        assert_eq!(n3.notice_queue.visible_len(), 1);
         assert!(!frame_rename_tab(&mut n3, dir.path(), 1));
-        assert!(n3.status_message.is_none());
+        assert_eq!(n3.notice_queue.visible_len(), 1);
+        assert!(n3.notice_queue.complete_front());
+        assert!(n3.status_line().is_none());
         assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"HELLO");
 
         let other = dir.path().join(".other.txt.aifm-rename-4");
@@ -5425,7 +5680,7 @@ mod tests {
         assert!(!frame_rename_tab(&mut n3, dir.path(), 0));
         assert!(frame_rename_tab(&mut n3, dir.path(), 1));
         assert_eq!(fs::read(dir.path().join("other.txt")).unwrap(), b"NEXT");
-        let status = n3.status_message.clone().unwrap();
+        let status = n3.status_line().unwrap().to_string();
         assert!(status.contains("other.txt"), "{status}");
         assert!(!status.contains("notes.txt"), "{status}");
         assert!(status.to_lowercase().contains("aifm"), "{status}");
@@ -5443,19 +5698,23 @@ mod tests {
         assert!(!frame_rename_tab(&mut n3, dir.path(), 1));
         assert!(orphan.is_file());
         assert_eq!(n3.execute_rename_plan(false), 0);
-        let apply_status = n3.status_message.clone().unwrap();
+        let apply_status = n3.status_line().unwrap().to_string();
         assert!(frame_rename_tab(&mut n3, dir.path(), 1));
         assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"HELLO");
         // The Apply line is newer than the reclaim. It stays.
-        assert_eq!(n3.status_message.as_deref(), Some(apply_status.as_str()));
+        assert_eq!(n3.status_line(), Some(apply_status.as_str()));
         assert!(
             !apply_status.to_lowercase().contains("aifm"),
             "{apply_status}"
         );
-        assert!(
-            n3.rename_orphan_announced.is_empty(),
-            "staying quiet for Apply must not mark the temp announced"
-        );
+        let queued = n3.notice_queue.views();
+        let reclaim = queued
+            .iter()
+            .find(|view| view.text.to_lowercase().contains("aifm"))
+            .expect("the reclaim waits behind Apply");
+        assert!(!reclaim.rendered, "waiting behind Apply is not shown");
+        assert_eq!(n3.notice_queue.completed_count(), 0);
+        assert!(n3.notice_queue.front_rendered());
     }
 
     /// Apply keeps its line for that scan. Leaving the tab ends the defer, so
@@ -5471,16 +5730,21 @@ mod tests {
         assert!(!frame_rename_tab(&mut n3, here.path(), 1));
         assert!(looked.is_file());
         assert_eq!(n3.execute_rename_plan(false), 0);
-        let apply_status = n3.status_message.clone().unwrap();
+        let apply_status = n3.status_line().unwrap().to_string();
         assert!(frame_rename_tab(&mut n3, here.path(), 1));
         assert_eq!(fs::read(here.path().join("notes.txt")).unwrap(), b"HELLO");
-        assert_eq!(n3.status_message.as_deref(), Some(apply_status.as_str()));
-        assert!(!n3.rename_orphan_announced.contains(&looked_id));
-        assert!(!n3.rename_orphan_defer_notice);
+        assert_eq!(n3.status_line(), Some(apply_status.as_str()));
+        assert!(n3
+            .notice_queue
+            .views()
+            .iter()
+            .any(|view| view.text.contains("notes.txt") && !view.rendered));
+        assert_eq!(n3.notice_queue.completed_count(), 0);
+        let _ = looked_id;
 
         assert!(!frame_rename_tab(&mut n3, here.path(), 0));
-        assert_eq!(n3.status_message.as_deref(), Some(apply_status.as_str()));
-        assert!(!n3.rename_orphan_defer_notice);
+        assert_eq!(n3.status_line(), Some(apply_status.as_str()));
+        assert!(n3.rename_orphan_visit.is_none());
 
         let other = tempfile::tempdir().unwrap();
         fs::write(other.path().join("memo.txt"), b"KEEP").unwrap();
@@ -5493,19 +5757,30 @@ mod tests {
             fs::read(other.path().join("memo.txt.aifm-orphan")).unwrap(),
             b"TEMP"
         );
-        let status = n3.status_message.clone().unwrap();
-        assert!(status.to_lowercase().contains("aifm"), "{status}");
-        assert!(status.contains("memo.txt.aifm-orphan"), "{status}");
-        assert!(
-            status.contains("aside") || status.contains("따로"),
-            "{status}"
+        assert_eq!(
+            n3.status_line(),
+            Some(apply_status.as_str()),
+            "the other folder's reclaim does not cover Apply"
         );
-        assert_ne!(status, apply_status);
-        assert!(n3
-            .rename_orphan_announced
-            .iter()
-            .any(|id| id.contains("memo.txt.aifm-rename-2")));
-        assert!(!n3.rename_orphan_announced.contains(&looked_id));
+        let memo = n3
+            .notice_queue
+            .views()
+            .into_iter()
+            .find(|view| view.text.contains("memo.txt.aifm-orphan"))
+            .expect("the other folder is queued");
+        assert!(!memo.rendered);
+        assert!(memo.text.to_lowercase().contains("aifm"), "{}", memo.text);
+        assert!(
+            memo.text.contains("aside") || memo.text.contains("따로"),
+            "{}",
+            memo.text
+        );
+        assert_ne!(memo.text, apply_status);
+        assert_eq!(n3.notice_queue.completed_count(), 0);
+        assert!(n3.notice_queue.complete_front());
+        let looked = n3.status_line().unwrap().to_string();
+        assert!(looked.contains("notes.txt"), "{looked}");
+        assert!(!n3.notice_queue.front_rendered());
     }
 
     /// Turning the notice off drops a line that is already on screen.
@@ -5515,9 +5790,15 @@ mod tests {
         fs::write(dir.path().join(".notes.txt.aifm-rename-0"), b"HELLO").unwrap();
         let mut n3 = Needle3Engine::default();
         assert!(frame_rename_tab(&mut n3, dir.path(), 1));
-        assert!(n3.status_message.as_ref().unwrap().contains("notes.txt"));
+        assert!(n3.status_line().unwrap().contains("notes.txt"));
+        assert!(n3.notice_queue.front_rendered());
+        let shown = n3.status_line().unwrap().to_string();
         assert!(!frame_rename_tab_hiding(&mut n3, dir.path(), 1, true));
-        assert!(n3.status_message.is_none());
+        assert!(n3.status_line().is_none());
+        assert_eq!(n3.notice_queue.completed_count(), 0);
+        assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"HELLO");
+        assert!(!frame_rename_tab(&mut n3, dir.path(), 1));
+        assert_eq!(n3.status_line(), Some(shown.as_str()));
         assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"HELLO");
     }
 
@@ -5588,9 +5869,22 @@ mod tests {
         assert_eq!(fs::read(dir.path().join("other.txt")).unwrap(), b"NEW");
         assert!(orphan.is_file(), "the failed temp is not tried again");
         assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"KEEP");
-        let status = n3.status_message.clone().unwrap();
-        assert!(status.contains("other.txt"), "{status}");
-        assert!(status.to_lowercase().contains("aifm"), "{status}");
+        let texts: Vec<String> = n3
+            .notice_queue
+            .views()
+            .into_iter()
+            .map(|view| view.text)
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("other.txt") && text.to_lowercase().contains("aifm")),
+            "the later reclaim is kept even if a failure is in front: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("aifm-rename-0")),
+            "the temp that could not be moved is still reported: {texts:?}"
+        );
     }
 
     /// Undo, closing the window, and a different folder each end or replace
@@ -5607,16 +5901,36 @@ mod tests {
             .push(vec![(dir.path().join("gone-a"), dir.path().join("gone-b"))]);
         let _ = n3.undo_last_rename(false);
         assert!(n3.rename_orphan_visit.is_none());
-        let undo_status = n3.status_message.clone();
+        let undo_status = n3.status_line().unwrap().to_string();
         n3.end_rename_orphan_visit();
-        assert_eq!(n3.status_message, undo_status);
+        assert_eq!(n3.status_line(), Some(undo_status.as_str()));
 
-        n3.rename_orphan_notice = Some("orphan-line".into());
-        n3.status_message = Some("orphan-line".into());
+        assert!(n3.notice_queue.accept(Post {
+            kind: NoticeKind::RenameOrphan,
+            class: NoticeClass::Attention,
+            persist: true,
+            text: "orphan-line".into(),
+            dedup: Dedup::None,
+            suppress: false,
+        }));
         n3.rename_orphan_visit = Some(dir.path().to_path_buf());
         n3.end_rename_orphan_visit();
-        assert!(n3.status_message.is_none());
+        assert_eq!(n3.status_line(), Some(undo_status.as_str()));
+        assert!(n3
+            .notice_queue
+            .views()
+            .iter()
+            .any(|view| view.text == "orphan-line"));
         assert!(n3.rename_orphan_visit.is_none());
+        n3.notice_queue.apply_hide(&NoticeHide {
+            rename_orphan: true,
+        });
+        assert_eq!(
+            n3.status_line(),
+            Some(undo_status.as_str()),
+            "hiding the reclaim leaves the undo line"
+        );
+        assert_eq!(n3.notice_queue.completed_count(), 0);
 
         n3.rename_orphan_visit = Some(dir.path().to_path_buf());
         n3.open_modal = false;
@@ -5671,7 +5985,7 @@ mod tests {
             true
         ));
         assert_eq!(fs::read(hidden.path().join("kept.txt")).unwrap(), b"KEEP");
-        assert!(hidden_n.status_message.is_none());
+        assert!(hidden_n.status_line().is_none());
 
         let short = dir.path().join(".a.txt.aifm-rename-0");
         let long = dir.path().join(".a.txt.aifm-rename-1");
@@ -5750,8 +6064,10 @@ mod tests {
         let stamp = fs::metadata(&orphan).unwrap().modified().unwrap();
         let mut n3 = Needle3Engine::default();
         assert!(n3.reclaim_rename_orphans(dir.path(), false, false));
-        assert!(n3.status_message.as_ref().unwrap().contains("notes.txt"));
-        n3.status_message = None;
+        assert!(n3.status_line().unwrap().contains("notes.txt"));
+        assert_eq!(n3.notice_queue.visible_len(), 1);
+        assert!(!n3.notice_queue.front_rendered());
+        assert_eq!(n3.notice_queue.completed_count(), 0);
 
         fs::write(&orphan, b"HELLO").unwrap();
         fs::File::options()
@@ -5762,7 +6078,8 @@ mod tests {
             .unwrap();
         assert_eq!(fs::metadata(&orphan).unwrap().modified().unwrap(), stamp);
         assert!(n3.reclaim_rename_orphans(dir.path(), false, false));
-        assert!(n3.status_message.is_none());
+        assert_eq!(n3.notice_queue.visible_len(), 1);
+        assert!(n3.status_line().unwrap().contains("notes.txt"));
         assert!(!orphan.exists());
 
         fs::remove_file(dir.path().join("notes.txt")).unwrap();
@@ -5776,9 +6093,11 @@ mod tests {
             .unwrap();
         assert!(n3.reclaim_rename_orphans(dir.path(), false, false));
         assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"AGAIN");
-        let status = n3.status_message.clone().unwrap();
-        assert!(status.contains("notes.txt"), "{status}");
-        assert!(status.to_lowercase().contains("aifm"), "{status}");
+        assert_eq!(n3.notice_queue.visible_len(), 2);
+        let again = n3.notice_queue.views().pop().unwrap();
+        assert!(again.text.contains("notes.txt"), "{}", again.text);
+        assert!(again.text.to_lowercase().contains("aifm"), "{}", again.text);
+        assert!(!again.rendered);
     }
 
     /// Hiding the notice still puts the temp back and does not write the line.
@@ -5790,10 +6109,16 @@ mod tests {
         let mut n3 = Needle3Engine::default();
         assert!(frame_rename_tab_hiding(&mut n3, dir.path(), 1, true));
         assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"HELLO");
-        assert!(n3.status_message.is_none());
+        assert!(n3.status_line().is_none());
+        assert!(!n3.notice_queue.views().iter().any(|view| view.rendered));
+        assert_eq!(n3.notice_queue.completed_count(), 0);
         assert!(!frame_rename_tab(&mut n3, dir.path(), 0));
         assert!(!frame_rename_tab(&mut n3, dir.path(), 1));
-        assert!(n3.status_message.is_none());
+        let status = n3.status_line().unwrap().to_string();
+        assert!(status.contains("notes.txt"), "{status}");
+        assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"HELLO");
+        assert!(n3.notice_queue.front_rendered());
+        assert_eq!(n3.notice_queue.completed_count(), 0);
     }
 
     /// Both aside slots taken: the temp moves to `*-3`, not onto an occupied name.
@@ -5819,7 +6144,7 @@ mod tests {
             b"OLD2"
         );
         assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"KEEP");
-        let status = n3.status_message.unwrap();
+        let status = n3.status_line().unwrap().to_string();
         assert!(status.contains("notes.txt.aifm-orphan-3"), "{status}");
         assert!(!status.to_lowercase().contains("restored"), "{status}");
     }
@@ -5840,7 +6165,7 @@ mod tests {
             fs::read(dir.path().join("b.txt.aifm-orphan")).unwrap(),
             b"TEMP"
         );
-        let status = n3.status_message.unwrap();
+        let status = n3.status_line().unwrap().to_string();
         assert!(status.to_lowercase().contains("restored"), "{status}");
         assert!(status.to_lowercase().contains("aside"), "{status}");
         assert!(status.contains("a.txt"), "{status}");
@@ -5853,7 +6178,7 @@ mod tests {
         fs::write(dir_ko.path().join(".b.txt.aifm-rename-0"), b"TEMP").unwrap();
         let mut nko = Needle3Engine::default();
         assert!(nko.reclaim_rename_orphans(dir_ko.path(), true, false));
-        let status = nko.status_message.unwrap();
+        let status = nko.status_line().unwrap().to_string();
         assert!(status.contains("되돌"), "{status}");
         assert!(status.contains("따로"), "{status}");
         assert!(status.contains("a.txt"), "{status}");
@@ -5881,7 +6206,7 @@ mod tests {
         fs::write(&dotdot, b"DOTDOT").unwrap();
         let mut n3 = Needle3Engine::default();
         assert!(!n3.reclaim_rename_orphans(dir.path(), false, false));
-        assert!(n3.status_message.is_none());
+        assert!(n3.status_line().is_none());
         assert_eq!(fs::read(&dot).unwrap(), b"DOT");
         assert_eq!(fs::read(&dotdot).unwrap(), b"DOTDOT");
         let mut names = fs::read_dir(dir.path())
@@ -6176,10 +6501,19 @@ mod tests {
         assert_eq!(fs::read(&a2).unwrap(), b"AAA");
         assert_eq!(fs::read(&a).unwrap(), b"BLOCK");
         assert_eq!(n3.rename_undo_stack.len(), 1);
-        let status = n3.status_message.clone().unwrap();
-        assert!(status.contains("a2.txt"), "{status}");
+        let status = n3
+            .notice_queue
+            .views()
+            .into_iter()
+            .map(|view| view.text)
+            .find(|text| text.contains("a2.txt"))
+            .expect("the undo failure waits behind the apply line");
         assert!(status.contains("a.txt"), "{status}");
         assert!(!status.contains("b2.txt"), "{status}");
+        assert!(
+            n3.status_line().unwrap().contains("Renamed"),
+            "apply stays until it is closed"
+        );
         fs::remove_file(&a).unwrap();
         assert_eq!(n3.undo_last_rename(false), 1);
         assert_eq!(fs::read(&a).unwrap(), b"AAA");
@@ -6243,5 +6577,378 @@ mod tests {
         assert!(!src.exists());
         assert!(rename_onto_free(&free, &free).is_ok());
         assert_eq!(fs::read(&free).unwrap(), b"SRC");
+    }
+
+    /// Apply queues its line and ends the visit. Leaving the tab without a
+    /// frame must not reclaim, must not mark that line shown or finished,
+    /// and the next open still reports the temp behind Apply.
+    #[test]
+    fn leaving_without_a_frame_after_apply_does_not_reclaim_or_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut n3 = Needle3Engine::default();
+        assert!(!frame_rename_tab(&mut n3, dir.path(), 1));
+        let orphan = dir.path().join(".notes.txt.aifm-rename-0");
+        fs::write(&orphan, b"HELLO").unwrap();
+        assert!(!frame_rename_tab(&mut n3, dir.path(), 1));
+        assert!(orphan.is_file());
+        assert_eq!(n3.execute_rename_plan(false), 0);
+        let apply = n3.status_line().unwrap().to_string();
+        assert!(!apply.to_lowercase().contains("aifm"), "{apply}");
+        assert!(!n3.notice_queue.front_rendered());
+        n3.active_tab = 0;
+        n3.end_rename_orphan_visit();
+        assert!(orphan.is_file(), "no frame, so the temp is not reclaimed");
+        assert_eq!(n3.notice_queue.completed_count(), 0);
+        assert!(!n3.notice_queue.front_rendered());
+        assert_eq!(n3.status_line(), Some(apply.as_str()));
+
+        assert!(frame_rename_tab(&mut n3, dir.path(), 1));
+        assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"HELLO");
+        assert!(!orphan.exists());
+        assert_eq!(n3.status_line(), Some(apply.as_str()));
+        let reclaim = n3
+            .notice_queue
+            .views()
+            .into_iter()
+            .find(|view| view.text.to_lowercase().contains("aifm"))
+            .expect("reclaim queued");
+        assert!(!reclaim.rendered);
+        assert_eq!(n3.notice_queue.completed_count(), 0);
+        assert_eq!(n3.notice_queue.place(), Some((1, 2)));
+    }
+
+    /// Undo stays in front of a reclaim until its hold elapses, and only after
+    /// it was painted. The reclaim is attention, so the timer does not close it.
+    #[test]
+    fn undo_keeps_its_line_until_the_hold_and_the_reclaim_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        fs::write(&a, b"AAA").unwrap();
+        let mut n3 = Needle3Engine {
+            rename_proposals: vec![planned_rename(&a, &b)],
+            ..Default::default()
+        };
+        n3.arm_rename_apply();
+        assert!(n3.status_line().is_none(), "confirm is not a notice");
+        assert_eq!(n3.confirm_rename_apply(false), 1);
+        assert!(!a.exists());
+        fs::write(dir.path().join("notes.txt"), b"KEEP").unwrap();
+        fs::write(dir.path().join(".notes.txt.aifm-rename-0"), b"TEMP").unwrap();
+        assert_eq!(n3.undo_last_rename(false), 1);
+        assert_eq!(fs::read(&a).unwrap(), b"AAA");
+        assert!(!b.exists());
+        assert!(!n3.notice_queue.front_rendered());
+
+        assert!(frame_rename_tab(&mut n3, dir.path(), 1));
+        assert_eq!(
+            fs::read(dir.path().join("notes.txt.aifm-orphan")).unwrap(),
+            b"TEMP"
+        );
+        assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"KEEP");
+        assert!(n3.status_line().unwrap().contains("Renamed"));
+        assert!(n3.notice_queue.complete_front());
+        assert!(n3.status_line().unwrap().contains("Reverted"));
+        assert!(
+            !n3.notice_queue.front_rendered(),
+            "undo was covered, so this frame did not paint it"
+        );
+        assert!(!n3
+            .notice_queue
+            .close_elapsed(std::time::Instant::now() + std::time::Duration::from_secs(3600)));
+
+        assert!(!frame_rename_tab(&mut n3, dir.path(), 1));
+        assert!(n3.notice_queue.front_rendered());
+        let shown = n3.notice_queue.front_rendered_at().unwrap();
+        assert!(!n3
+            .notice_queue
+            .close_elapsed(shown + std::time::Duration::from_secs(7)));
+        assert!(n3.status_line().unwrap().contains("Reverted"));
+        assert!(n3
+            .notice_queue
+            .close_elapsed(shown + crate::notice_queue::SUCCESS_HOLD));
+        let front = n3.status_line().unwrap().to_string();
+        assert!(
+            front.to_lowercase().contains("aside"),
+            "the reclaim was waiting: {front}"
+        );
+        assert!(!n3.notice_queue.front_rendered());
+        assert!(!n3
+            .notice_queue
+            .close_elapsed(std::time::Instant::now() + std::time::Duration::from_secs(3600)));
+        assert!(!frame_rename_tab(&mut n3, dir.path(), 1));
+        assert!(n3.notice_queue.front_rendered());
+        let shown = n3.notice_queue.front_rendered_at().unwrap();
+        assert!(!n3
+            .notice_queue
+            .close_elapsed(shown + std::time::Duration::from_secs(3600)));
+        assert_eq!(fs::read(&a).unwrap(), b"AAA");
+        assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"KEEP");
+    }
+
+    /// The slot paints the place in the sequence. Closing is a button, not
+    /// something that happens because another notice arrived.
+    #[test]
+    fn the_rename_window_paints_the_place_of_the_current_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".notes.txt.aifm-rename-0"), b"HELLO").unwrap();
+        let mut n3 = Needle3Engine::default();
+        n3.open_modal = true;
+        n3.active_tab = 1;
+        assert_eq!(n3.execute_rename_plan(false), 0);
+        let ctx = egui::Context::default();
+        let heard = crate::ui_kit::heard(&ctx, |ctx| {
+            let mut ai = crate::config::AiConfig::default();
+            let mut search = crate::search::models::SearchConfig::default();
+            let i18n = I18n::new(crate::config::Language::English);
+            let _ = n3.render_window(
+                ctx,
+                dir.path(),
+                &[],
+                &mut ai,
+                &mut search,
+                &i18n,
+                false,
+                &NoticeHide::default(),
+            );
+        });
+        let names: Vec<&str> = heard.iter().map(|(_, name, _)| name.as_str()).collect();
+        assert!(names.iter().any(|name| *name == "1/2"), "place: {names:?}");
+        assert!(names.iter().any(|name| *name == "Close"), "{names:?}");
+        assert!(names.iter().any(|name| *name == "Next"), "{names:?}");
+        assert!(
+            names.iter().any(|name| name.contains("Renamed")),
+            "{names:?}"
+        );
+        assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"HELLO");
+        assert!(n3.notice_queue.front_rendered());
+        assert!(n3.notice_queue.views().iter().any(|view| view
+            .text
+            .to_lowercase()
+            .contains("aifm")
+            && !view.rendered));
+    }
+
+    /// Exit keeps an unfinished failure and drops a success. Loading that
+    /// file restores the text only: the file on disk is not moved or renamed,
+    /// and a notice that was closed does not come back.
+    #[test]
+    fn exit_keeps_only_unfinished_attention_and_restore_does_not_touch_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("notes.txt");
+        fs::write(&notes, b"KEEP").unwrap();
+        let store = dir.path().join("pending-notices.json");
+        let mut n3 = Needle3Engine::default();
+        n3.set_notice_path(Some(store.clone()));
+        n3.post_notice(Post {
+            kind: NoticeKind::RenameApply,
+            class: NoticeClass::Attention,
+            persist: true,
+            text: "could not move notes.txt".into(),
+            dedup: Dedup::Lifetime(vec!["fail:notes".into()]),
+            suppress: false,
+        });
+        n3.post_notice(Post {
+            kind: NoticeKind::OrganizeDone,
+            class: NoticeClass::Success,
+            persist: false,
+            text: "organized fine".into(),
+            dedup: Dedup::None,
+            suppress: false,
+        });
+        n3.write_notice_file();
+        let raw = fs::read_to_string(&store).unwrap();
+        assert!(raw.contains("could not move notes.txt"), "{raw}");
+        assert!(!raw.contains("organized fine"), "{raw}");
+        assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
+
+        let mut next = Needle3Engine::default();
+        next.set_notice_path(Some(store.clone()));
+        assert!(next.load_notice_file(&NoticeHide::default()).is_none());
+        assert_eq!(next.status_line(), Some("could not move notes.txt"));
+        assert!(!next.notice_queue.front_rendered());
+        assert_eq!(next.notice_queue.completed_count(), 0);
+        assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
+        assert_eq!(names_on_disk(dir.path()).len(), 2);
+
+        let ctx = egui::Context::default();
+        let i18n = I18n::new(crate::config::Language::English);
+        let _ = ctx.run(notice_input(Vec::new()), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                next.notice_queue.paint(
+                    ui,
+                    std::time::Instant::now(),
+                    &i18n,
+                    &NoticeHide::default(),
+                );
+            });
+        });
+        assert!(next.notice_queue.front_rendered());
+        assert!(next.notice_queue.complete_front());
+        next.write_notice_file();
+        assert!(!store.exists());
+        assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
+
+        let mut third = Needle3Engine::default();
+        third.set_notice_path(Some(store));
+        assert!(third.load_notice_file(&NoticeHide::default()).is_none());
+        assert!(third.status_line().is_none());
+        assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
+    }
+
+    /// A damaged notice file is set aside. The folder's files stay, and the
+    /// engine does not invent a finished notice from it.
+    #[test]
+    fn a_damaged_notice_file_is_set_aside_without_moving_user_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("notes.txt");
+        fs::write(&notes, b"KEEP").unwrap();
+        let store = dir.path().join("pending-notices.json");
+        fs::write(&store, b"{not json").unwrap();
+        let mut n3 = Needle3Engine::default();
+        n3.set_notice_path(Some(store.clone()));
+        let aside = n3
+            .load_notice_file(&NoticeHide::default())
+            .expect("corrupt");
+        assert_eq!(fs::read(&aside).unwrap(), b"{not json");
+        assert!(!store.exists());
+        assert!(n3.status_line().is_none());
+        assert_eq!(n3.notice_queue.completed_count(), 0);
+        assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
+    }
+
+    #[test]
+    fn same_file_bytes_and_read_chunk_cover_the_remaining_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("left.bin");
+        let right = dir.path().join("right.bin");
+        let chunk = 64 * 1024;
+
+        let mut body = vec![3u8; chunk];
+        fs::write(&left, &body).unwrap();
+        fs::write(&right, &body).unwrap();
+        reset_same_file_reads();
+        assert!(same_file_bytes(&left, &right));
+        assert!(same_file_body_reads() >= 1);
+
+        body.push(4);
+        fs::write(&left, &body).unwrap();
+        fs::write(&right, &body).unwrap();
+        assert!(
+            same_file_bytes(&left, &right),
+            "one byte past a chunk still matches"
+        );
+
+        body[chunk - 1] = 9;
+        fs::write(&right, &body).unwrap();
+        assert!(
+            !same_file_bytes(&left, &right),
+            "last byte of the first chunk"
+        );
+        body[chunk - 1] = 3;
+        body[chunk] = 8;
+        fs::write(&right, &body).unwrap();
+        assert!(
+            !same_file_bytes(&left, &right),
+            "first byte of the second chunk"
+        );
+
+        fs::write(&left, b"").unwrap();
+        fs::write(&right, b"").unwrap();
+        reset_same_file_reads();
+        assert!(same_file_bytes(&left, &right));
+        assert!(
+            same_file_body_reads() >= 1,
+            "empty files still open after the length check"
+        );
+
+        let nested = dir.path().join("sub");
+        let other = dir.path().join("sub2");
+        fs::create_dir(&nested).unwrap();
+        fs::create_dir(&other).unwrap();
+        reset_same_file_reads();
+        assert!(!same_file_bytes(&nested, &other));
+        assert_eq!(
+            same_file_body_reads(),
+            0,
+            "a directory is not read as bytes"
+        );
+
+        reset_same_file_reads();
+        assert!(!same_file_bytes(&left, &dir.path().join("missing.bin")));
+        assert_eq!(same_file_body_reads(), 0);
+
+        let interrupted = std::io::Error::new(std::io::ErrorKind::Interrupted, "again");
+        let mut left_r = Script {
+            steps: vec![Err(interrupted), Ok(vec![1, 2]), Ok(vec![3, 4, 5, 6])],
+            at: 0,
+        };
+        let mut right_r = Script {
+            steps: vec![Ok(vec![1, 2, 3, 4, 5, 6])],
+            at: 0,
+        };
+        assert!(streams_match(&mut left_r, &mut right_r));
+
+        let mut broken = Script {
+            steps: vec![Err(std::io::Error::other("disk"))],
+            at: 0,
+        };
+        let mut fine = Script {
+            steps: vec![Ok(vec![1])],
+            at: 0,
+        };
+        assert!(!streams_match(&mut broken, &mut fine));
+
+        let mut short = Script {
+            steps: vec![Ok(vec![1, 2])],
+            at: 0,
+        };
+        let mut longer = Script {
+            steps: vec![Ok(vec![1, 2, 3])],
+            at: 0,
+        };
+        assert!(!streams_match(&mut short, &mut longer));
+
+        let mut buf = [0u8; 4];
+        let mut pieces = Script {
+            steps: vec![Ok(vec![9]), Ok(vec![8, 7]), Ok(vec![6])],
+            at: 0,
+        };
+        assert_eq!(read_chunk(&mut pieces, &mut buf).unwrap(), 4);
+        assert_eq!(buf, [9, 8, 7, 6]);
+    }
+
+    fn notice_input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 400.0),
+            )),
+            events,
+            ..Default::default()
+        }
+    }
+
+    struct Script {
+        steps: Vec<std::io::Result<Vec<u8>>>,
+        at: usize,
+    }
+
+    impl Read for Script {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.at >= self.steps.len() {
+                return Ok(0);
+            }
+            let step = std::mem::replace(&mut self.steps[self.at], Ok(Vec::new()));
+            self.at += 1;
+            match step {
+                Err(err) => Err(err),
+                Ok(data) => {
+                    let n = data.len().min(buf.len());
+                    buf[..n].copy_from_slice(&data[..n]);
+                    Ok(n)
+                }
+            }
+        }
     }
 }

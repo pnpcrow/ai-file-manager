@@ -1,0 +1,999 @@
+//! One status slot, many notices.
+//!
+//! The organize window used to keep a single string. A later result replaced
+//! that string, so the earlier one was gone even when nobody had seen it.
+//! This queue shows one notice at a time, in the order they happened, and
+//! keeps the rest until the user closes them or a plain success closes itself.
+//!
+//! Three moments stay distinct:
+//!
+//! - **Accepted.** The notice is in the queue. Inserting it is not showing it
+//!   and not finishing it. A duplicate of a result already accepted is refused
+//!   here; that memory is "this result already has a notice", not "the user
+//!   saw it".
+//! - **Shown.** The notice was the one actually painted. Notices waiting
+//!   behind it, and frames that never painted, are not shown.
+//! - **Done.** Close, Next, or the success timer ran on a notice that had
+//!   been shown. Only then is it finished.
+//!
+//! Hiding a kind is the user's setting. The notice stays in the queue, is not
+//! marked shown or done, and is painted again when the setting is cleared.
+//!
+//! On exit, a plain success is dropped. A failure or other notice that still
+//! needs the user, and has not been finished, is written out. Loading that
+//! file puts the text back in the queue. It does not move, rename, or undo
+//! any file.
+
+use crate::config::{write_file_atomically, NoticeHide};
+use crate::i18n::I18n;
+use crate::ui_kit::{self, Tone};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// How long a plain success stays once it has actually been painted.
+/// A failure, a refused action, or anything the user still has to look at
+/// never uses this timer.
+pub const SUCCESS_HOLD: Duration = Duration::from_secs(8);
+
+/// Which status line this is. Only some kinds can be hidden, and only some
+/// are worth keeping across a restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind {
+    OrganizeBlocked,
+    OrganizeDone,
+    OrganizeUndo,
+    RenameStepLimit,
+    RenameApply,
+    RenameUndo,
+    ConflictTemplate,
+    ConflictScan,
+    ConflictResolved,
+    RenameOrphan,
+}
+
+impl NoticeKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::OrganizeBlocked => "organize_blocked",
+            Self::OrganizeDone => "organize_done",
+            Self::OrganizeUndo => "organize_undo",
+            Self::RenameStepLimit => "rename_step_limit",
+            Self::RenameApply => "rename_apply",
+            Self::RenameUndo => "rename_undo",
+            Self::ConflictTemplate => "conflict_template",
+            Self::ConflictScan => "conflict_scan",
+            Self::ConflictResolved => "conflict_resolved",
+            Self::RenameOrphan => "rename_orphan",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        Some(match text {
+            "organize_blocked" => Self::OrganizeBlocked,
+            "organize_done" => Self::OrganizeDone,
+            "organize_undo" => Self::OrganizeUndo,
+            "rename_step_limit" => Self::RenameStepLimit,
+            "rename_apply" => Self::RenameApply,
+            "rename_undo" => Self::RenameUndo,
+            "conflict_template" => Self::ConflictTemplate,
+            "conflict_scan" => Self::ConflictScan,
+            "conflict_resolved" => Self::ConflictResolved,
+            "rename_orphan" => Self::RenameOrphan,
+            _ => return None,
+        })
+    }
+
+    /// Failures and unfinished work of this kind may be written out.
+    /// A blocked click or a step-limit warning dies with the session: the
+    /// job and the stack are not there after a restart, so the line would
+    /// describe something that no longer exists.
+    fn may_persist(self) -> bool {
+        matches!(
+            self,
+            Self::OrganizeDone
+                | Self::OrganizeUndo
+                | Self::RenameApply
+                | Self::RenameUndo
+                | Self::ConflictResolved
+                | Self::RenameOrphan
+        )
+    }
+
+    fn hidden_by(self, hide: &NoticeHide) -> bool {
+        matches!(self, Self::RenameOrphan) && hide.rename_orphan
+    }
+}
+
+/// Plain success may close itself and is dropped on exit.
+/// Attention stays until the user closes it, and is kept on exit when the
+/// kind is one that still means something next launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeClass {
+    Success,
+    Attention,
+}
+
+impl NoticeClass {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Attention => "attention",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "success" => Some(Self::Success),
+            "attention" => Some(Self::Attention),
+            _ => None,
+        }
+    }
+}
+
+/// How a new notice relates to one already accepted.
+#[derive(Debug, Clone)]
+pub enum Dedup {
+    /// Always queue it.
+    None,
+    /// Skip when the same kind and the same text are already in the queue
+    /// (including one the user has hidden). After it is finished, the same
+    /// text can be queued again.
+    WhileSameText,
+    /// Skip when every key was already accepted this process, even if that
+    /// notice was finished. Used for one reclaim of the same temp. Accepting
+    /// the key is not the same as painting or finishing the notice.
+    Lifetime(Vec<String>),
+}
+
+/// One notice to queue.
+pub struct Post {
+    pub kind: NoticeKind,
+    pub class: NoticeClass,
+    pub persist: bool,
+    pub text: String,
+    pub dedup: Dedup,
+    /// The hide setting at the moment the notice is accepted. Paint applies
+    /// the setting again, so a later change shows or hides it.
+    pub suppress: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Item {
+    kind: NoticeKind,
+    class: NoticeClass,
+    persist: bool,
+    text: String,
+    /// Lifetime keys accepted with this notice. Written out with it so the
+    /// next launch still treats that result as already having a notice.
+    keys: Vec<String>,
+    /// Painted as the visible notice at least once.
+    rendered: bool,
+    rendered_at: Option<Instant>,
+    /// Hidden by the user's setting. Not shown, not finished.
+    suppressed: bool,
+}
+
+/// What a test (or a log) can see without touching the queue's storage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoticeView {
+    pub text: String,
+    pub kind: NoticeKind,
+    pub class: NoticeClass,
+    pub rendered: bool,
+    pub suppressed: bool,
+    pub persist: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Stored {
+    kind: String,
+    class: String,
+    text: String,
+    #[serde(default)]
+    dedup: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StoreFile {
+    version: u32,
+    pending: Vec<Stored>,
+}
+
+const STORE_VERSION: u32 = 1;
+/// A damaged or enormous file is set aside instead of being parsed.
+const STORE_MAX_BYTES: u64 = 256 * 1024;
+
+/// What reading the exit file did. A file that cannot be trusted is never
+/// applied, and it is not overwritten with an empty list.
+#[derive(Debug)]
+pub enum NoticeLoad {
+    Missing,
+    /// Parsed. The caller decides what is still worth showing.
+    Ready(Vec<StoredNotice>),
+    /// The file is there but could not be read. Do not replace it.
+    Unreadable,
+    /// Not valid. Moved aside (or the path itself, if it could not be moved).
+    /// Nothing in it was queued, and no file operation was run.
+    Corrupt {
+        aside: PathBuf,
+    },
+}
+
+/// One notice restored from disk. Text and dedup keys only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredNotice {
+    pub kind: NoticeKind,
+    pub class: NoticeClass,
+    pub text: String,
+    pub dedup: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct NoticeQueue {
+    items: Vec<Item>,
+    /// Lifetime keys already accepted. Not a "shown" or "done" set.
+    seen: HashSet<String>,
+    /// How many notices were finished by close, next, or the success timer.
+    completed: usize,
+}
+
+impl NoticeQueue {
+    pub fn accept(&mut self, post: Post) -> bool {
+        if let Dedup::WhileSameText = post.dedup {
+            if self
+                .items
+                .iter()
+                .any(|item| item.kind == post.kind && item.text == post.text)
+            {
+                return false;
+            }
+        }
+        let keys = match &post.dedup {
+            Dedup::Lifetime(keys) if !keys.is_empty() => {
+                if keys.iter().all(|key| self.seen.contains(key)) {
+                    return false;
+                }
+                keys.clone()
+            }
+            Dedup::Lifetime(_) | Dedup::None | Dedup::WhileSameText => Vec::new(),
+        };
+        for key in &keys {
+            self.seen.insert(key.clone());
+        }
+        let persist =
+            post.persist && post.class == NoticeClass::Attention && post.kind.may_persist();
+        self.items.push(Item {
+            kind: post.kind,
+            class: post.class,
+            persist,
+            text: post.text,
+            keys,
+            rendered: false,
+            rendered_at: None,
+            suppressed: post.suppress
+                && post.kind.hidden_by(&NoticeHide {
+                    rename_orphan: true,
+                }),
+        });
+        true
+    }
+
+    /// The hide setting is applied as it is now. A hidden notice is not
+    /// marked shown or done. Clearing the setting makes it visible again,
+    /// still unpainted if it was never painted.
+    pub fn apply_hide(&mut self, hide: &NoticeHide) {
+        for item in &mut self.items {
+            item.suppressed = item.kind.hidden_by(hide);
+        }
+    }
+
+    /// The notice the slot would paint, if any. Waiting behind another, or
+    /// hidden, does not count.
+    pub fn front_text(&self) -> Option<&str> {
+        self.front_index()
+            .map(|index| self.items[index].text.as_str())
+    }
+
+    /// `1/3` among the notices the user can page through. Hidden ones are
+    /// not in that count: they are not in the sequence until the setting
+    /// shows them again.
+    pub fn place(&self) -> Option<(usize, usize)> {
+        let visible = self.visible_indices();
+        let front = self.front_index()?;
+        let position = visible.iter().position(|index| *index == front)? + 1;
+        Some((position, visible.len()))
+    }
+
+    pub fn visible_len(&self) -> usize {
+        self.visible_indices().len()
+    }
+
+    pub fn front_rendered(&self) -> bool {
+        self.front_index()
+            .is_some_and(|index| self.items[index].rendered)
+    }
+
+    pub fn front_rendered_at(&self) -> Option<Instant> {
+        self.front_index()
+            .and_then(|index| self.items[index].rendered_at)
+    }
+
+    pub fn completed_count(&self) -> usize {
+        self.completed
+    }
+
+    pub fn views(&self) -> Vec<NoticeView> {
+        self.items
+            .iter()
+            .map(|item| NoticeView {
+                text: item.text.clone(),
+                kind: item.kind,
+                class: item.class,
+                rendered: item.rendered,
+                suppressed: item.suppressed,
+                persist: item.persist,
+            })
+            .collect()
+    }
+
+    /// Close or Next. Does nothing when the front notice has not been
+    /// painted: a click that never happened, and a frame that never drew,
+    /// do not finish it.
+    pub fn complete_front(&mut self) -> bool {
+        let Some(index) = self.front_index() else {
+            return false;
+        };
+        if !self.items[index].rendered {
+            return false;
+        }
+        self.finish_at(index);
+        true
+    }
+
+    /// Closes a painted plain success whose hold has elapsed. Does not paint
+    /// anything, and does not finish a notice that is hidden or still waiting
+    /// behind another.
+    pub fn close_elapsed(&mut self, now: Instant) -> bool {
+        let Some(index) = self.front_index() else {
+            return false;
+        };
+        if !self.hold_elapsed(index, now) {
+            return false;
+        }
+        self.finish_at(index);
+        true
+    }
+
+    /// Paint the front notice and, if its hold has elapsed, finish it first.
+    /// Returns whether a line was drawn, and whether the set that would be
+    /// written on exit changed.
+    pub fn paint(
+        &mut self,
+        ui: &mut egui::Ui,
+        now: Instant,
+        i18n: &I18n,
+        hide: &NoticeHide,
+    ) -> PaintOutcome {
+        let before = self.for_exit();
+        self.apply_hide(hide);
+        self.close_elapsed(now);
+        let Some(index) = self.front_index() else {
+            return PaintOutcome {
+                drew: false,
+                persist_changed: self.for_exit() != before,
+            };
+        };
+        if self.items[index].rendered_at.is_none() {
+            self.items[index].rendered_at = Some(now);
+        }
+        self.items[index].rendered = true;
+        let text = self.items[index].text.clone();
+        let class = self.items[index].class;
+        let (position, total) = self.place().unwrap_or((1, 1));
+        let tone = match class {
+            NoticeClass::Attention => Tone::Warning,
+            NoticeClass::Success => Tone::Accent,
+        };
+        let close = i18n.pick(["닫기", "Close", "閉じる", "关闭", "Cerrar", "Schließen"]);
+        let next = i18n.pick(["다음", "Next", "次へ", "下一个", "Siguiente", "Weiter"]);
+        let mut finish = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("{position}/{total}"));
+            ui_kit::toned(ui, text, tone);
+            finish |= ui.small_button(close).clicked();
+            if total > 1 {
+                finish |= ui.small_button(next).clicked();
+            }
+        });
+        if finish {
+            // The line above was painted, so this close is a real one.
+            if let Some(front) = self.front_index() {
+                self.finish_at(front);
+            }
+        }
+        PaintOutcome {
+            drew: true,
+            persist_changed: self.for_exit() != before,
+        }
+    }
+
+    /// Attention notices that still need the user. A plain success is left
+    /// out, finished or not. Hidden is not finished: a hidden attention
+    /// notice is still here.
+    pub fn for_exit(&self) -> Vec<StoredNotice> {
+        self.items
+            .iter()
+            .filter(|item| item.persist && item.class == NoticeClass::Attention)
+            .map(|item| StoredNotice {
+                kind: item.kind,
+                class: item.class,
+                text: item.text.clone(),
+                dedup: item.keys.clone(),
+            })
+            .collect()
+    }
+
+    /// Puts saved notices back as not painted and not finished. `hide` is
+    /// the user's current setting. Nothing on disk is moved.
+    pub fn restore(&mut self, saved: &[StoredNotice], hide: &NoticeHide) {
+        for notice in saved {
+            if notice.class != NoticeClass::Attention || !notice.kind.may_persist() {
+                continue;
+            }
+            let keys = notice.dedup.clone();
+            if !keys.is_empty() && keys.iter().all(|key| self.seen.contains(key)) {
+                continue;
+            }
+            for key in &keys {
+                self.seen.insert(key.clone());
+            }
+            self.items.push(Item {
+                kind: notice.kind,
+                class: notice.class,
+                persist: true,
+                text: notice.text.clone(),
+                keys,
+                rendered: false,
+                rendered_at: None,
+                suppressed: notice.kind.hidden_by(hide),
+            });
+        }
+    }
+
+    fn visible_indices(&self) -> Vec<usize> {
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| !item.suppressed)
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn front_index(&self) -> Option<usize> {
+        self.visible_indices().into_iter().next()
+    }
+
+    fn hold_elapsed(&self, index: usize, now: Instant) -> bool {
+        let item = &self.items[index];
+        if item.class != NoticeClass::Success || !item.rendered {
+            return false;
+        }
+        item.rendered_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= SUCCESS_HOLD)
+    }
+
+    fn finish_at(&mut self, index: usize) {
+        self.items.remove(index);
+        self.completed = self.completed.saturating_add(1);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaintOutcome {
+    pub drew: bool,
+    pub persist_changed: bool,
+}
+
+/// Reads the exit file. A missing file is empty. A file that is not valid
+/// JSON of version 1 is moved aside and not applied. A file that cannot be
+/// read is left where it is.
+pub fn load_store(path: &Path) -> NoticeLoad {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return NoticeLoad::Missing,
+        Err(_) => return NoticeLoad::Unreadable,
+    };
+    if !meta.is_file() || meta.len() > STORE_MAX_BYTES {
+        return NoticeLoad::Corrupt {
+            aside: set_aside(path),
+        };
+    }
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
+        Err(_) => return NoticeLoad::Unreadable,
+    };
+    let parsed = serde_json::from_slice::<StoreFile>(&data)
+        .ok()
+        .filter(|file| file.version == STORE_VERSION);
+    let Some(file) = parsed else {
+        return NoticeLoad::Corrupt {
+            aside: set_aside(path),
+        };
+    };
+    let mut notices = Vec::new();
+    for stored in file.pending {
+        let Some(kind) = NoticeKind::parse(&stored.kind) else {
+            continue;
+        };
+        let Some(class) = NoticeClass::parse(&stored.class) else {
+            continue;
+        };
+        // A success does not survive exit. One written by hand is ignored,
+        // not treated as finished.
+        if class != NoticeClass::Attention || !kind.may_persist() {
+            continue;
+        }
+        if stored.text.is_empty() {
+            continue;
+        }
+        notices.push(StoredNotice {
+            kind,
+            class,
+            text: stored.text,
+            dedup: stored.dedup,
+        });
+    }
+    NoticeLoad::Ready(notices)
+}
+
+/// Writes the notices that must survive exit, or removes the file when
+/// there are none. Best effort: a failure leaves the previous file as it was
+/// (`write_file_atomically` does not replace it with a partial write).
+pub fn write_store(path: &Path, notices: &[StoredNotice]) -> Result<(), String> {
+    if notices.is_empty() {
+        if path.exists() {
+            std::fs::remove_file(path).map_err(|err| err.to_string())?;
+        }
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
+    }
+    let file = StoreFile {
+        version: STORE_VERSION,
+        pending: notices
+            .iter()
+            .filter(|notice| notice.class == NoticeClass::Attention && notice.kind.may_persist())
+            .map(|notice| Stored {
+                kind: notice.kind.as_str().to_string(),
+                class: notice.class.as_str().to_string(),
+                text: notice.text.clone(),
+                dedup: notice.dedup.clone(),
+            })
+            .collect(),
+    };
+    let json = serde_json::to_string_pretty(&file).map_err(|err| err.to_string())?;
+    write_file_atomically(path, json.as_bytes())
+}
+
+fn set_aside(path: &Path) -> PathBuf {
+    let mut aside = path.with_extension("json.corrupt");
+    if aside == path || aside.exists() {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        aside = path.with_file_name(format!(
+            "{}.{}.corrupt",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("notices"),
+            secs
+        ));
+    }
+    if std::fs::rename(path, &aside).is_ok() {
+        aside
+    } else {
+        path.to_path_buf()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn success(text: &str) -> Post {
+        Post {
+            kind: NoticeKind::OrganizeDone,
+            class: NoticeClass::Success,
+            persist: false,
+            text: text.to_string(),
+            dedup: Dedup::None,
+            suppress: false,
+        }
+    }
+
+    fn attention(text: &str) -> Post {
+        Post {
+            kind: NoticeKind::RenameApply,
+            class: NoticeClass::Attention,
+            persist: true,
+            text: text.to_string(),
+            dedup: Dedup::None,
+            suppress: false,
+        }
+    }
+
+    fn orphan(text: &str, keys: &[&str], suppress: bool, attention_line: bool) -> Post {
+        Post {
+            kind: NoticeKind::RenameOrphan,
+            class: if attention_line {
+                NoticeClass::Attention
+            } else {
+                NoticeClass::Success
+            },
+            persist: attention_line,
+            text: text.to_string(),
+            dedup: Dedup::Lifetime(keys.iter().map(|key| (*key).to_string()).collect()),
+            suppress,
+        }
+    }
+
+    fn hide_orphan(on: bool) -> NoticeHide {
+        NoticeHide { rename_orphan: on }
+    }
+
+    fn at(secs: u64) -> Instant {
+        Instant::now() + Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn notices_stay_in_order_with_a_place_in_the_sequence() {
+        let mut queue = NoticeQueue::default();
+        assert!(queue.accept(success("first")));
+        assert!(queue.accept(success("second")));
+        assert!(queue.accept(attention("third")));
+        assert_eq!(queue.place(), Some((1, 3)));
+        assert_eq!(queue.front_text(), Some("first"));
+        assert!(!queue.front_rendered());
+        assert_eq!(queue.completed_count(), 0);
+
+        let shown = at(10);
+        assert_eq!(queue.paint_front_for_test(shown), Some("first".to_string()));
+        assert!(queue.front_rendered());
+        assert!(!queue.views()[1].rendered);
+        assert!(!queue.views()[2].rendered);
+        assert!(queue.complete_front());
+        assert_eq!(queue.place(), Some((1, 2)));
+        assert_eq!(queue.front_text(), Some("second"));
+        assert!(!queue.front_rendered(), "the next one has not been painted");
+        assert_eq!(queue.completed_count(), 1);
+    }
+
+    #[test]
+    fn a_frame_that_does_not_paint_does_not_show_or_finish() {
+        let mut queue = NoticeQueue::default();
+        queue.accept(success("done"));
+        assert!(!queue.complete_front());
+        assert_eq!(queue.front_text(), Some("done"));
+        assert!(!queue.close_elapsed(at(10_000)));
+        assert!(!queue.front_rendered());
+        assert_eq!(queue.completed_count(), 0);
+        assert_eq!(queue.visible_len(), 1);
+    }
+
+    #[test]
+    fn a_notice_waiting_behind_another_is_not_shown_or_closed() {
+        let mut queue = NoticeQueue::default();
+        queue.accept(success("front"));
+        queue.accept(success("behind"));
+        let shown = at(1);
+        queue.paint_front_for_test(shown);
+        assert!(!queue.views()[1].rendered);
+        assert!(!queue.close_elapsed(shown + Duration::from_secs(7)));
+        assert!(queue.close_elapsed(shown + SUCCESS_HOLD));
+        assert_eq!(queue.front_text(), Some("behind"));
+        assert!(!queue.front_rendered());
+        assert_eq!(queue.completed_count(), 1);
+        assert!(!queue.close_elapsed(shown + Duration::from_secs(10_000)));
+    }
+
+    #[test]
+    fn attention_does_not_auto_close_and_a_success_waits_out_its_hold() {
+        let mut queue = NoticeQueue::default();
+        queue.accept(attention("failed"));
+        let shown = at(3);
+        queue.paint_front_for_test(shown);
+        assert!(!queue.close_elapsed(shown + Duration::from_secs(3600)));
+        assert_eq!(queue.front_text(), Some("failed"));
+        assert_eq!(queue.completed_count(), 0);
+
+        let mut queue = NoticeQueue::default();
+        queue.accept(success("ok"));
+        let shown = at(3);
+        queue.paint_front_for_test(shown);
+        assert!(!queue.close_elapsed(shown + Duration::from_secs(7)));
+        assert!(queue.close_elapsed(shown + SUCCESS_HOLD));
+        assert!(queue.front_text().is_none());
+        assert_eq!(queue.completed_count(), 1);
+    }
+
+    #[test]
+    fn hiding_is_not_a_shown_record_and_clearing_it_brings_the_notice_back() {
+        let mut queue = NoticeQueue::default();
+        assert!(queue.accept(orphan("restored notes", &["ok:1"], true, false)));
+        assert!(queue.front_text().is_none());
+        assert!(!queue.views()[0].rendered);
+        assert_eq!(queue.completed_count(), 0);
+        assert!(!queue.accept(orphan("restored notes", &["ok:1"], true, false)));
+        assert_eq!(
+            queue.views().len(),
+            1,
+            "the same result is not queued twice"
+        );
+
+        queue.apply_hide(&hide_orphan(false));
+        assert_eq!(queue.front_text(), Some("restored notes"));
+        assert!(!queue.front_rendered());
+        assert_eq!(queue.completed_count(), 0);
+
+        queue.paint_front_for_test(at(1));
+        queue.apply_hide(&hide_orphan(true));
+        assert!(queue.front_text().is_none());
+        assert_eq!(queue.completed_count(), 0);
+        assert!(queue.views()[0].rendered, "it really was painted before");
+        queue.apply_hide(&hide_orphan(false));
+        assert_eq!(queue.front_text(), Some("restored notes"));
+        assert!(queue.front_rendered());
+    }
+
+    #[test]
+    fn a_different_result_is_not_the_same_notice() {
+        let mut queue = NoticeQueue::default();
+        assert!(queue.accept(orphan("here", &["ok:here"], false, true)));
+        assert!(queue.accept(orphan("there", &["ok:there"], false, true)));
+        assert_eq!(queue.visible_len(), 2);
+        assert_eq!(queue.place(), Some((1, 2)));
+    }
+
+    #[test]
+    fn the_same_text_is_not_stacked_while_it_is_still_open() {
+        let mut queue = NoticeQueue::default();
+        let wait = || Post {
+            kind: NoticeKind::OrganizeBlocked,
+            class: NoticeClass::Attention,
+            persist: false,
+            text: "wait".into(),
+            dedup: Dedup::WhileSameText,
+            suppress: false,
+        };
+        assert!(queue.accept(wait()));
+        assert!(!queue.accept(wait()));
+        queue.paint_front_for_test(at(1));
+        assert!(queue.complete_front());
+        assert!(queue.accept(wait()));
+    }
+
+    #[test]
+    fn exit_keeps_unfinished_attention_and_drops_success() {
+        let mut queue = NoticeQueue::default();
+        queue.accept(success("ok"));
+        queue.accept(attention("could not rename"));
+        queue.accept(orphan("aside", &["ok:q"], true, true));
+        queue.accept(Post {
+            kind: NoticeKind::RenameStepLimit,
+            class: NoticeClass::Attention,
+            persist: true,
+            text: "11th".into(),
+            dedup: Dedup::None,
+            suppress: false,
+        });
+        queue.paint_front_for_test(at(1));
+        assert!(
+            queue.complete_front(),
+            "the success was painted, then closed"
+        );
+        let kept = queue.for_exit();
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().any(|n| n.text == "could not rename"));
+        assert!(kept
+            .iter()
+            .any(|n| n.text == "aside" && n.dedup == vec!["ok:q"]));
+        assert!(kept.iter().all(|n| n.class == NoticeClass::Attention));
+
+        let mut again = NoticeQueue::default();
+        again.restore(&kept, &hide_orphan(true));
+        assert_eq!(again.front_text(), Some("could not rename"));
+        assert!(again.views().iter().all(|view| !view.rendered));
+        assert!(again
+            .views()
+            .iter()
+            .any(|view| view.text == "aside" && view.suppressed));
+        assert_eq!(again.completed_count(), 0);
+        again.apply_hide(&hide_orphan(false));
+        assert_eq!(again.front_text(), Some("could not rename"));
+        assert_eq!(again.place(), Some((1, 2)));
+        assert!(!again.accept(orphan("aside", &["ok:q"], false, true)));
+    }
+
+    #[test]
+    fn a_finished_attention_notice_is_not_what_exit_writes() {
+        let mut queue = NoticeQueue::default();
+        queue.accept(attention("failed once"));
+        queue.paint_front_for_test(at(1));
+        assert!(queue.complete_front());
+        assert!(queue.for_exit().is_empty());
+        let mut again = NoticeQueue::default();
+        again.restore(&[], &NoticeHide::default());
+        assert!(again.front_text().is_none());
+    }
+
+    #[test]
+    fn the_painted_line_shows_its_place_and_the_buttons() {
+        let ctx = egui::Context::default();
+        let mut queue = NoticeQueue::default();
+        queue.accept(attention("needs you"));
+        queue.accept(success("later"));
+        let i18n = I18n::new(crate::config::Language::English);
+        let heard = crate::ui_kit::heard(&ctx, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                queue.paint(ui, at(1), &i18n, &NoticeHide::default());
+            });
+        });
+        let names: Vec<&str> = heard.iter().map(|(_, name, _)| name.as_str()).collect();
+        assert!(names.iter().any(|n| *n == "1/2"), "{names:?}");
+        assert!(names.iter().any(|n| n.contains("needs you")), "{names:?}");
+        assert!(names.iter().any(|n| *n == "Close"), "{names:?}");
+        assert!(names.iter().any(|n| *n == "Next"), "{names:?}");
+        assert!(queue.front_rendered());
+        assert!(!queue.views()[1].rendered);
+    }
+
+    #[test]
+    fn closing_from_the_button_finishes_only_the_painted_notice() {
+        let ctx = egui::Context::default();
+        let mut queue = NoticeQueue::default();
+        queue.accept(success("one"));
+        queue.accept(attention("two"));
+        let i18n = I18n::new(crate::config::Language::Korean);
+        let paint = |queue: &mut NoticeQueue, ctx: &egui::Context, events: Vec<egui::Event>| {
+            let _ = ctx.run(frame_input(events), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    queue.paint(ui, at(1), &i18n, &NoticeHide::default());
+                });
+            });
+        };
+        paint(&mut queue, &ctx, Vec::new());
+        let mut rects = Vec::new();
+        for _ in 0..6 {
+            paint(
+                &mut queue,
+                &ctx,
+                vec![egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                }],
+            );
+            if let Some(rect) = ctx
+                .memory(|memory| memory.focused())
+                .and_then(|id| ctx.read_response(id))
+                .filter(|response| response.sense.click)
+                .map(|response| response.rect)
+            {
+                if !rects.contains(&rect) {
+                    rects.push(rect);
+                }
+            }
+        }
+        assert!(rects.len() >= 2, "close and next: {rects:?}");
+        let pos = rects[0].center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        for event in [egui::Event::PointerMoved(pos), button(true), button(false)] {
+            paint(&mut queue, &ctx, vec![event]);
+        }
+        assert_eq!(queue.front_text(), Some("two"));
+        assert!(!queue.front_rendered(), "next has not been painted yet");
+        assert_eq!(queue.completed_count(), 1);
+        assert_eq!(queue.for_exit().len(), 1);
+    }
+
+    #[test]
+    fn a_damaged_store_is_set_aside_and_a_success_in_it_is_not_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pending-notices.json");
+        std::fs::write(&path, b"{not json").unwrap();
+        let loaded = load_store(&path);
+        let aside = match loaded {
+            NoticeLoad::Corrupt { aside } => {
+                assert_eq!(std::fs::read(&aside).unwrap(), b"{not json");
+                assert!(!path.exists());
+                aside
+            }
+            other => panic!("expected corrupt, got {other:?}"),
+        };
+        std::fs::write(&path, b"[1, 2").unwrap();
+        let again = load_store(&path);
+        match &again {
+            NoticeLoad::Corrupt { aside: second } => {
+                assert_ne!(second, &aside);
+                assert_eq!(std::fs::read(&aside).unwrap(), b"{not json");
+                assert_eq!(std::fs::read(second).unwrap(), b"[1, 2");
+            }
+            other => panic!("expected the second file set aside, got {other:?}"),
+        }
+
+        let good = r#"{"version":1,"pending":[
+            {"kind":"rename_apply","class":"success","text":"ok","dedup":["ok:1"]},
+            {"kind":"rename_apply","class":"attention","text":"left in place","dedup":["fail:2"]},
+            {"kind":"nope","class":"attention","text":"ignored","dedup":[]},
+            {"kind":"rename_step_limit","class":"attention","text":"11th","dedup":[]}
+        ]}"#;
+        std::fs::write(&path, good).unwrap();
+        let NoticeLoad::Ready(notices) = load_store(&path) else {
+            panic!("expected a readable file");
+        };
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].text, "left in place");
+        let mut queue = NoticeQueue::default();
+        let dir_files = std::fs::read_dir(dir.path()).unwrap().count();
+        queue.restore(&notices, &NoticeHide::default());
+        assert_eq!(queue.front_text(), Some("left in place"));
+        assert!(!queue.front_rendered());
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            dir_files,
+            "restoring a notice does not create or move files"
+        );
+        write_store(&path, &queue.for_exit()).unwrap();
+        let round = std::fs::read_to_string(&path).unwrap();
+        assert!(round.contains("left in place"));
+        assert!(!round.contains("\"success\""));
+        write_store(&path, &[]).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_directory_where_the_store_should_be_is_not_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pending-notices.json");
+        std::fs::create_dir(&path).unwrap();
+        assert!(matches!(load_store(&path), NoticeLoad::Corrupt { .. }));
+        assert!(
+            !matches!(load_store(&path), NoticeLoad::Ready(_)),
+            "a directory is not a list of notices"
+        );
+    }
+
+    impl NoticeQueue {
+        fn paint_front_for_test(&mut self, now: Instant) -> Option<String> {
+            self.apply_hide(&NoticeHide::default());
+            let index = self.front_index()?;
+            if self.items[index].rendered_at.is_none() {
+                self.items[index].rendered_at = Some(now);
+            }
+            self.items[index].rendered = true;
+            Some(self.items[index].text.clone())
+        }
+    }
+
+    fn frame_input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 400.0),
+            )),
+            events,
+            ..Default::default()
+        }
+    }
+}

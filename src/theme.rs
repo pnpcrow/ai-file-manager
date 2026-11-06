@@ -1286,12 +1286,12 @@ impl ThemeLayoutEditorState {
             "Hinweise ausblenden",
         ]));
         ui.small(i18n.pick([
-            "체크한 안내는 표시하지 않습니다. 파일 회수는 그대로 합니다.",
-            "Checked notices are not shown. Reclaim still runs.",
-            "チェックした案内は表示しません。ファイルの回収はそのまま行います。",
-            "勾选的提示不再显示。文件仍会收回。",
-            "Los avisos marcados no se muestran. La recuperación sigue haciéndose.",
-            "Markierte Hinweise werden nicht angezeigt. Die Wiederherstellung läuft weiter.",
+            "체크한 안내는 표시하지 않습니다. 숨김은 본 것으로 기록하지 않으며, 해제하면 아직 닫지 않은 안내가 다시 나옵니다. 파일 회수는 그대로 합니다.",
+            "Checked notices are not shown. Hiding does not record a notice as seen; clearing the check brings back one that is still open. Reclaim still runs.",
+            "チェックした案内は表示しません。非表示にしても「表示済み」とは記録せず、解除すればまだ閉じていない案内が戻ります。ファイルの回収はそのまま行います。",
+            "勾选的提示不会显示。隐藏不会记成已显示；取消勾选后，尚未关闭的提示会再出现。文件仍会收回。",
+            "Los avisos marcados no se muestran. Ocultarlos no los registra como vistos; al desmarcar, vuelve el aviso que sigue abierto. La recuperación sigue haciéndose.",
+            "Markierte Hinweise werden nicht angezeigt. Ausblenden zählt nicht als gesehen; nach dem Abwählen erscheint ein noch offener Hinweis wieder. Die Wiederherstellung läuft weiter.",
         ]));
         ui.horizontal_wrapped(|ui| {
             changed |= ui

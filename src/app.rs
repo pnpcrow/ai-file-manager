@@ -160,7 +160,12 @@ impl AiCommanderApp {
     }
 
     /// The app on `config` (tests pass one that was not read from the user's files).
-    pub fn with_config(initial_dir: PathBuf, config: AppConfig) -> Self {
+    pub fn with_config(initial_dir: PathBuf, mut config: AppConfig) -> Self {
+        let mut needle3 = Needle3Engine::default();
+        needle3.set_notice_path(config.notice_queue_path());
+        if let Some(aside) = needle3.load_notice_file(&config.layout.notice_hide) {
+            config.notices_corrupt = Some(aside);
+        }
         let status_text = match config.save_blocked_reason() {
             Some(reason) if config.language == Language::Korean => format!(
                 "⚠ 설정 파일을 읽지 못했고 백업도 만들지 못해, 원본을 지키려고 이번 실행에서는 설정을 저장하지 않습니다. ({})",
@@ -181,7 +186,6 @@ impl AiCommanderApp {
         let available_drives = list_available_drives();
         // One health for both, so a connection that failed in one waits in the other.
         let large_ai = LargeAiAgent::default();
-        let mut needle3 = Needle3Engine::default();
         needle3.health = large_ai.health.clone();
 
         Self {
@@ -3887,6 +3891,9 @@ impl eframe::App for AiCommanderApp {
     /// Other launches meanwhile hear "closing" and wait for the lock, which is given
     /// back only after the server ended.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Unfinished failures stay in the notice file. Successes are dropped.
+        // This writes the text of those notices; it does not rename or move files.
+        self.needle3.write_notice_file();
         self.finish_exit(crate::llm::supervisor::shutdown_all, relaunch_for);
     }
 
@@ -5923,5 +5930,29 @@ mod search_end_tests {
         );
         assert!(!app.content_search.keeps_tab(first));
         assert!(!app.content_search.keeps_tab(second));
+    }
+}
+
+#[cfg(test)]
+mod notice_store_tests {
+    use super::AiCommanderApp;
+    use crate::config::AppConfig;
+
+    /// A damaged notice file is set aside and named at startup. The folder's
+    /// files stay where they are, and nothing is treated as already finished.
+    #[test]
+    fn a_damaged_notice_file_is_named_at_startup_and_files_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("notes.txt");
+        std::fs::write(&notes, b"KEEP").unwrap();
+        let mut config = AppConfig::default();
+        config.data_dir = Some(dir.path().to_path_buf());
+        let store = config.notice_queue_path().unwrap();
+        std::fs::write(&store, b"{not json").unwrap();
+        let app = AiCommanderApp::with_config(dir.path().to_path_buf(), config);
+        assert!(app.status_text.contains("손상"), "{}", app.status_text);
+        assert!(app.needle3.status_line().is_none());
+        assert_eq!(std::fs::read(&notes).unwrap(), b"KEEP");
+        assert!(!store.exists());
     }
 }
