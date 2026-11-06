@@ -51,6 +51,9 @@ pub enum NoticeKind {
     ConflictScan,
     ConflictResolved,
     RenameOrphan,
+    /// The notice file itself could not be saved. Shown this session.
+    /// Not a failed move or rename, and not written out: the write is what failed.
+    NoticeStore,
 }
 
 impl NoticeKind {
@@ -66,6 +69,7 @@ impl NoticeKind {
             Self::ConflictScan => "conflict_scan",
             Self::ConflictResolved => "conflict_resolved",
             Self::RenameOrphan => "rename_orphan",
+            Self::NoticeStore => "notice_store",
         }
     }
 
@@ -81,14 +85,31 @@ impl NoticeKind {
             "conflict_scan" => Self::ConflictScan,
             "conflict_resolved" => Self::ConflictResolved,
             "rename_orphan" => Self::RenameOrphan,
+            "notice_store" => Self::NoticeStore,
             _ => return None,
         })
     }
 
-    /// Failures and unfinished work of this kind may be written out.
-    /// A blocked click or a step-limit warning dies with the session: the
-    /// job and the stack are not there after a restart, so the line would
-    /// describe something that no longer exists.
+    /// Disk outcomes that are still true after a restart may be written out.
+    ///
+    /// These three are attention while the process is running, and they are
+    /// omitted on exit because the thing they describe is gone:
+    ///
+    /// - [`Self::OrganizeBlocked`] is "run it after classification ends". The
+    ///   classification job lives only in this process. No file has been
+    ///   moved; the call returns before `move_path`. After a restart there
+    ///   is no job to wait for.
+    /// - [`Self::RenameStepLimit`] is "the 11th step was not added". The
+    ///   stack is memory. The disk is unchanged. After a restart the stack
+    ///   is empty, so the refusal has no step left to point at.
+    /// - [`Self::ConflictScan`] says how many pairs the scan found. Those
+    ///   rows live in `pending_conflicts`, which is not saved. A move that
+    ///   fails while resolving conflicts is [`Self::ConflictResolved`] and
+    ///   does persist. The scan line itself never moves a file.
+    ///
+    /// [`Self::NoticeStore`] is also omitted. It is the warning that this
+    /// save failed, shown in the current session. It is not a failed move,
+    /// and writing it out would be the save that just failed.
     fn may_persist(self) -> bool {
         matches!(
             self,
@@ -237,10 +258,25 @@ pub struct NoticeQueue {
     seen: HashSet<String>,
     /// How many notices were finished by close, next, or the success timer.
     completed: usize,
+    /// How many failure notices a later outcome of the same temp replaced.
+    /// This is not [`Self::completed`]: the user did not close them.
+    resolved: usize,
+    /// `fail:` keys a later `ok:` outcome has already answered. A new failure
+    /// of the same temp clears its key here, so a retry that fails again is
+    /// a current notice.
+    resolved_keys: HashSet<String>,
 }
 
 impl NoticeQueue {
     pub fn accept(&mut self, post: Post) -> bool {
+        if let Dedup::Lifetime(keys) = &post.dedup {
+            // A later success answers the failure for that same temp even
+            // when this success is itself a duplicate and is not queued.
+            self.resolve_failures_for_ok(keys);
+            for key in keys {
+                self.resolved_keys.remove(key);
+            }
+        }
         if let Dedup::WhileSameText = post.dedup {
             if self
                 .items
@@ -322,6 +358,12 @@ impl NoticeQueue {
 
     pub fn completed_count(&self) -> usize {
         self.completed
+    }
+
+    /// Failures a later outcome of the same temp answered. Close, Next, and
+    /// the success timer do not increment this.
+    pub fn resolved_count(&self) -> usize {
+        self.resolved
     }
 
     pub fn views(&self) -> Vec<NoticeView> {
@@ -443,6 +485,15 @@ impl NoticeQueue {
                 continue;
             }
             let keys = notice.dedup.clone();
+            // A failure this process already answered stays answered. That
+            // skip is not a user close: `completed` does not change.
+            if keys.iter().any(|key| self.resolved_keys.contains(key))
+                && keys
+                    .iter()
+                    .all(|key| self.resolved_keys.contains(key) || !key.starts_with("fail:"))
+            {
+                continue;
+            }
             if !keys.is_empty() && keys.iter().all(|key| self.seen.contains(key)) {
                 continue;
             }
@@ -487,6 +538,44 @@ impl NoticeQueue {
     fn finish_at(&mut self, index: usize) {
         self.items.remove(index);
         self.completed = self.completed.saturating_add(1);
+    }
+
+    /// `ok:{fingerprint}` answers `fail:{fingerprint}` for that temp.
+    /// The failure leaves the queue. `completed` stays as it was.
+    fn resolve_failures_for_ok(&mut self, ok_keys: &[String]) {
+        let fail_keys: HashSet<String> = ok_keys
+            .iter()
+            .filter_map(|key| key.strip_prefix("ok:"))
+            .map(|rest| format!("fail:{rest}"))
+            .collect();
+        if fail_keys.is_empty() {
+            return;
+        }
+        let mut kept = Vec::with_capacity(self.items.len());
+        for mut item in self.items.drain(..) {
+            let matched: Vec<String> = item
+                .keys
+                .iter()
+                .filter(|key| fail_keys.contains(*key))
+                .cloned()
+                .collect();
+            if matched.is_empty() {
+                kept.push(item);
+                continue;
+            }
+            for key in &matched {
+                self.seen.remove(key);
+                self.resolved_keys.insert(key.clone());
+            }
+            item.keys.retain(|key| !fail_keys.contains(key));
+            let still_failed = item.keys.iter().any(|key| key.starts_with("fail:"));
+            if still_failed {
+                kept.push(item);
+            } else {
+                self.resolved = self.resolved.saturating_add(1);
+            }
+        }
+        self.items = kept;
     }
 }
 
@@ -578,25 +667,91 @@ pub fn write_store(path: &Path, notices: &[StoredNotice]) -> Result<(), String> 
     write_file_atomically(path, json.as_bytes())
 }
 
+/// Where notices go when `pending-notices.json` itself cannot be read.
+/// A different file, so writing it does not replace the original.
+pub fn held_store_path(primary: &Path) -> PathBuf {
+    let name = primary
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("pending-notices.json");
+    let parent = primary
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    parent.join(format!("{name}.held"))
+}
+
+/// A free name for a damaged notice file.
+///
+/// `n == 0` is `{file}.corrupt`. Later names are `{file}.{secs}-{n}.corrupt`.
+/// Callers skip a name that already exists, so two copies made in the same
+/// second never share a path.
+fn aside_name(path: &Path, n: u32) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|file| file.to_str())
+        .unwrap_or("notices");
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if n == 0 {
+        return parent.join(format!("{name}.corrupt"));
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    parent.join(format!("{name}.{secs}-{n}.corrupt"))
+}
+
+/// Moves a damaged notice file to a new name. An existing aside is left
+/// byte for byte: the copy is created with `create_new`, and a name that
+/// is already there is skipped.
 fn set_aside(path: &Path) -> PathBuf {
-    let mut aside = path.with_extension("json.corrupt");
-    if aside == path || aside.exists() {
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_secs());
-        aside = path.with_file_name(format!(
-            "{}.{}.corrupt",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("notices"),
-            secs
-        ));
+    let bytes = std::fs::read(path).ok();
+    for n in 0..10_000u32 {
+        let aside = aside_name(path, n);
+        if aside == path || aside.exists() {
+            continue;
+        }
+        if let Some(bytes) = bytes.as_deref() {
+            match write_new(&aside, bytes) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(path);
+                    return aside;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return path.to_path_buf(),
+            }
+        } else {
+            match std::fs::rename(path, &aside) {
+                Ok(()) => return aside,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) if aside.exists() => continue,
+                Err(_) => return path.to_path_buf(),
+            }
+        }
     }
-    if std::fs::rename(path, &aside).is_ok() {
-        aside
-    } else {
-        path.to_path_buf()
+    path.to_path_buf()
+}
+
+/// Creates `path` only when it is absent, then writes `bytes` and flushes.
+fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
+    let mut file = options.open(path)?;
+    if let Err(err) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -843,10 +998,10 @@ mod tests {
             });
         });
         let names: Vec<&str> = heard.iter().map(|(_, name, _)| name.as_str()).collect();
-        assert!(names.iter().any(|n| *n == "1/2"), "{names:?}");
+        assert!(names.contains(&"1/2"), "{names:?}");
         assert!(names.iter().any(|n| n.contains("needs you")), "{names:?}");
-        assert!(names.iter().any(|n| *n == "Close"), "{names:?}");
-        assert!(names.iter().any(|n| *n == "Next"), "{names:?}");
+        assert!(names.contains(&"Close"), "{names:?}");
+        assert!(names.contains(&"Next"), "{names:?}");
         assert!(queue.front_rendered());
         assert!(!queue.views()[1].rendered);
     }
@@ -960,6 +1115,160 @@ mod tests {
         assert!(!round.contains("\"success\""));
         write_store(&path, &[]).unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn three_damaged_copies_in_the_same_second_keep_every_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pending-notices.json");
+        let mut kept = Vec::new();
+        for n in 0..4 {
+            let body = format!("body-{n}");
+            std::fs::write(&path, body.as_bytes()).unwrap();
+            let NoticeLoad::Corrupt { aside } = load_store(&path) else {
+                panic!("copy {n} was not set aside");
+            };
+            assert_eq!(std::fs::read(&aside).unwrap(), body.as_bytes(), "{aside:?}");
+            assert!(!kept.contains(&aside), "reused {aside:?}");
+            kept.push(aside);
+        }
+        assert!(kept.len() >= 3);
+        for (n, aside) in kept.iter().enumerate() {
+            assert_eq!(
+                std::fs::read(aside).unwrap(),
+                format!("body-{n}").into_bytes(),
+                "an earlier aside was overwritten: {aside:?}"
+            );
+        }
+        for n in 0..3u32 {
+            let seeded = aside_name(&path, n);
+            std::fs::write(&seeded, format!("seed-{n}")).unwrap();
+        }
+        std::fs::write(&path, b"fresh").unwrap();
+        let NoticeLoad::Corrupt { aside } = load_store(&path) else {
+            panic!("the fresh copy was not set aside");
+        };
+        assert_eq!(std::fs::read(&aside).unwrap(), b"fresh");
+        for n in 0..3u32 {
+            let seeded = aside_name(&path, n);
+            assert_eq!(
+                std::fs::read(&seeded).unwrap(),
+                format!("seed-{n}").into_bytes(),
+                "{seeded:?}"
+            );
+            assert_ne!(aside, seeded);
+        }
+    }
+
+    #[test]
+    fn a_later_success_answers_that_temps_failure_without_closing_it() {
+        let mut queue = NoticeQueue::default();
+        assert!(queue.accept(success("plain")));
+        assert!(queue.accept(orphan("could not move a", &["fail:a"], false, true)));
+        assert!(queue.accept(orphan("could not move b", &["fail:b"], false, true)));
+        queue.paint_front_for_test(at(1));
+        assert!(queue.complete_front());
+        assert_eq!(queue.completed_count(), 1);
+        assert_eq!(queue.resolved_count(), 0);
+
+        assert!(queue.accept(orphan("restored a", &["ok:a"], false, false)));
+        assert_eq!(queue.resolved_count(), 1);
+        assert_eq!(
+            queue.completed_count(),
+            1,
+            "answering a failure is not a user close"
+        );
+        let texts: Vec<String> = queue.views().into_iter().map(|view| view.text).collect();
+        assert!(
+            !texts.iter().any(|text| text.contains("could not move a")),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("could not move b")),
+            "{texts:?}"
+        );
+        assert!(queue
+            .for_exit()
+            .iter()
+            .all(|notice| notice.text != "could not move a"));
+
+        let saved = queue.for_exit();
+        let mut again = NoticeQueue::default();
+        again.restore(&saved, &NoticeHide::default());
+        let restored: Vec<String> = again.views().into_iter().map(|view| view.text).collect();
+        assert!(!restored
+            .iter()
+            .any(|text| text.contains("could not move a")));
+        assert!(restored
+            .iter()
+            .any(|text| text.contains("could not move b")));
+        assert_eq!(again.completed_count(), 0);
+
+        assert!(queue.accept(orphan("could not move a again", &["fail:a"], false, true)));
+        assert!(queue.views().iter().any(|view| view.text.contains("again")));
+        assert_eq!(queue.completed_count(), 1);
+    }
+
+    #[test]
+    fn a_second_failure_of_the_same_temp_keeps_the_open_failure() {
+        let mut queue = NoticeQueue::default();
+        assert!(queue.accept(orphan("could not move a", &["fail:a"], false, true)));
+        assert!(!queue.accept(orphan("could not move a", &["fail:a"], false, true)));
+        assert_eq!(queue.visible_len(), 1);
+        assert_eq!(queue.completed_count(), 0);
+        assert_eq!(queue.resolved_count(), 0);
+    }
+
+    /// Classification-still-running, the 11th rename step, and "found N
+    /// conflicts" describe objects that exist only in this process. A failed
+    /// move does not use those kinds: it stays in the exit file.
+    #[test]
+    fn session_only_attention_is_omitted_and_a_failed_move_is_not() {
+        let mut queue = NoticeQueue::default();
+        for (kind, text) in [
+            (NoticeKind::OrganizeBlocked, "wait for classify"),
+            (NoticeKind::RenameStepLimit, "11th was not added"),
+            (NoticeKind::ConflictScan, "found 3 pairs"),
+            (NoticeKind::NoticeStore, "could not save notices"),
+        ] {
+            assert!(queue.accept(Post {
+                kind,
+                class: NoticeClass::Attention,
+                persist: true,
+                text: text.into(),
+                dedup: Dedup::None,
+                suppress: false,
+            }));
+        }
+        assert!(queue.accept(Post {
+            kind: NoticeKind::OrganizeDone,
+            class: NoticeClass::Attention,
+            persist: true,
+            text: "could not move notes.txt".into(),
+            dedup: Dedup::None,
+            suppress: false,
+        }));
+        assert!(queue.accept(Post {
+            kind: NoticeKind::ConflictResolved,
+            class: NoticeClass::Attention,
+            persist: true,
+            text: "could not finish report.txt".into(),
+            dedup: Dedup::None,
+            suppress: false,
+        }));
+        let kept: Vec<String> = queue
+            .for_exit()
+            .into_iter()
+            .map(|notice| notice.text)
+            .collect();
+        assert_eq!(
+            kept,
+            vec![
+                "could not move notes.txt".to_string(),
+                "could not finish report.txt".to_string(),
+            ],
+            "{kept:?}"
+        );
     }
 
     #[test]

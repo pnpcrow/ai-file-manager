@@ -163,8 +163,13 @@ impl AiCommanderApp {
     pub fn with_config(initial_dir: PathBuf, mut config: AppConfig) -> Self {
         let mut needle3 = Needle3Engine::default();
         needle3.set_notice_path(config.notice_queue_path());
+        needle3.set_notice_language(config.language == Language::Korean);
         if let Some(aside) = needle3.load_notice_file(&config.layout.notice_hide) {
             config.notices_corrupt = Some(aside);
+        }
+        if let Some(path) = needle3.unreadable_notice_file() {
+            config.notices_unreadable = Some(path);
+            config.notices_held_restored = needle3.held_notices_restored();
         }
         let status_text = match config.save_blocked_reason() {
             Some(reason) if config.language == Language::Korean => format!(
@@ -3893,7 +3898,7 @@ impl eframe::App for AiCommanderApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Unfinished failures stay in the notice file. Successes are dropped.
         // This writes the text of those notices; it does not rename or move files.
-        self.needle3.write_notice_file();
+        let _ = self.needle3.write_notice_file();
         self.finish_exit(crate::llm::supervisor::shutdown_all, relaunch_for);
     }
 
@@ -5945,8 +5950,10 @@ mod notice_store_tests {
         let dir = tempfile::tempdir().unwrap();
         let notes = dir.path().join("notes.txt");
         std::fs::write(&notes, b"KEEP").unwrap();
-        let mut config = AppConfig::default();
-        config.data_dir = Some(dir.path().to_path_buf());
+        let config = AppConfig {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
         let store = config.notice_queue_path().unwrap();
         std::fs::write(&store, b"{not json").unwrap();
         let app = AiCommanderApp::with_config(dir.path().to_path_buf(), config);
@@ -5954,5 +5961,48 @@ mod notice_store_tests {
         assert!(app.needle3.status_line().is_none());
         assert_eq!(std::fs::read(&notes).unwrap(), b"KEEP");
         assert!(!store.exists());
+    }
+
+    /// A notice file that cannot be read stays in place. Notices kept beside
+    /// it are what startup says it loaded.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_notice_file_is_left_in_place_and_named_at_startup() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("notes.txt");
+        std::fs::write(&notes, b"KEEP").unwrap();
+        let config = AppConfig {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let store = config.notice_queue_path().unwrap();
+        std::fs::write(&store, b"ORIGINAL").unwrap();
+        let held = store.with_file_name("pending-notices.json.held");
+        std::fs::write(
+            &held,
+            r#"{"version":1,"pending":[{"kind":"rename_apply","class":"attention","text":"could not move report.txt","dedup":["fail:report"]}]}"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&store).unwrap().permissions();
+        perms.set_mode(0o000);
+        std::fs::set_permissions(&store, perms.clone()).unwrap();
+
+        let app = AiCommanderApp::with_config(dir.path().to_path_buf(), config);
+        assert!(
+            app.status_text.contains("그대로 두었습니다"),
+            "{}",
+            app.status_text
+        );
+        assert!(
+            app.status_text.contains("다시 불러왔습니다"),
+            "{}",
+            app.status_text
+        );
+        assert_eq!(app.needle3.status_line(), Some("could not move report.txt"));
+        perms.set_mode(0o600);
+        std::fs::set_permissions(&store, perms).unwrap();
+        assert_eq!(std::fs::read(&store).unwrap(), b"ORIGINAL");
+        assert_eq!(std::fs::read(&notes).unwrap(), b"KEEP");
     }
 }

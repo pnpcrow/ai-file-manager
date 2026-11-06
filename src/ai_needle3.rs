@@ -402,8 +402,18 @@ pub struct Needle3Engine {
     notice_queue: NoticeQueue,
     /// `pending-notices.json`, when this session has a data folder.
     notice_path: Option<PathBuf>,
-    /// The file was there but could not be read. Leave it alone.
+    /// The primary file was there but could not be read. It is not replaced.
+    /// New attention notices go to the `.held` file beside it.
     notice_store_blocked: bool,
+    /// The `.held` file contributed notices at load.
+    notice_held_restored: bool,
+    /// The last save of the notice file failed. `None` after a save that
+    /// wrote what it was asked to write.
+    notice_save_error: Option<String>,
+    /// The "could not save" warning is already in the queue.
+    notice_save_warned: bool,
+    /// Language for that warning. The app sets it from the user's settings.
+    notice_ko: bool,
 }
 
 impl Default for Needle3Engine {
@@ -446,6 +456,10 @@ impl Default for Needle3Engine {
             notice_queue: NoticeQueue::default(),
             notice_path: None,
             notice_store_blocked: false,
+            notice_held_restored: false,
+            notice_save_error: None,
+            notice_save_warned: false,
+            notice_ko: true,
         }
     }
 }
@@ -457,35 +471,134 @@ impl Needle3Engine {
         self.notice_path = path;
     }
 
+    /// Which language the "could not save notices" line uses.
+    pub fn set_notice_language(&mut self, korean: bool) {
+        self.notice_ko = korean;
+    }
+
+    /// The primary notice file, when this session could read neither its
+    /// bytes nor treat it as missing. The path is the original file.
+    pub fn unreadable_notice_file(&self) -> Option<PathBuf> {
+        self.notice_store_blocked
+            .then(|| self.notice_path.clone())
+            .flatten()
+    }
+
+    /// The `.held` file from an earlier session contributed notices at load.
+    pub fn held_notices_restored(&self) -> bool {
+        self.notice_held_restored
+    }
+
+    /// Why the last save failed, when it did. A successful save clears this.
+    pub fn notice_save_error(&self) -> Option<&str> {
+        self.notice_save_error.as_deref()
+    }
+
     /// Loads notices saved at the last exit. They come back as text that has
     /// not been painted and has not been finished. No file is moved, renamed,
     /// or undone. A damaged file is set aside and the path is returned.
+    ///
+    /// A primary file that cannot be read is left in place. Notices kept
+    /// beside it (`pending-notices.json.held`) are loaded as well.
     pub fn load_notice_file(&mut self, hide: &NoticeHide) -> Option<PathBuf> {
         let path = self.notice_path.clone()?;
+        let mut corrupt = None;
         match crate::notice_queue::load_store(&path) {
-            crate::notice_queue::NoticeLoad::Missing => None,
+            crate::notice_queue::NoticeLoad::Missing => {}
             crate::notice_queue::NoticeLoad::Unreadable => {
                 self.notice_store_blocked = true;
-                None
             }
-            crate::notice_queue::NoticeLoad::Corrupt { aside } => Some(aside),
+            crate::notice_queue::NoticeLoad::Corrupt { aside } => {
+                corrupt = Some(aside);
+            }
             crate::notice_queue::NoticeLoad::Ready(notices) => {
                 self.notice_queue.restore(&notices, hide);
-                None
+            }
+        }
+        let held = crate::notice_queue::held_store_path(&path);
+        match crate::notice_queue::load_store(&held) {
+            crate::notice_queue::NoticeLoad::Ready(notices) => {
+                if !notices.is_empty() {
+                    self.notice_held_restored = true;
+                }
+                self.notice_queue.restore(&notices, hide);
+            }
+            crate::notice_queue::NoticeLoad::Corrupt { aside } => {
+                if corrupt.is_none() {
+                    corrupt = Some(aside);
+                }
+            }
+            crate::notice_queue::NoticeLoad::Missing
+            | crate::notice_queue::NoticeLoad::Unreadable => {}
+        }
+        corrupt
+    }
+
+    /// Writes the unfinished attention notices. When the primary file could
+    /// not be read, the write goes to the `.held` file and the primary is
+    /// not opened for writing. `Err` means nothing was saved: the caller must
+    /// not treat that as a successful store. Does not move user files.
+    pub fn write_notice_file(&mut self) -> Result<(), String> {
+        let Some(path) = self.notice_write_path() else {
+            return Ok(());
+        };
+        match crate::notice_queue::write_store(&path, &self.notice_queue.for_exit()) {
+            Ok(()) => {
+                self.notice_save_error = None;
+                if !self.notice_store_blocked {
+                    self.remove_held_after_primary_write();
+                }
+                Ok(())
+            }
+            Err(err) => {
+                self.remember_save_failure(&err);
+                Err(err)
             }
         }
     }
 
-    /// Writes the unfinished attention notices, or removes the file when
-    /// none remain. Plain successes are not in that set. Does not move files.
-    pub fn write_notice_file(&self) {
+    fn notice_write_path(&self) -> Option<PathBuf> {
+        let primary = self.notice_path.clone()?;
         if self.notice_store_blocked {
-            return;
+            Some(crate::notice_queue::held_store_path(&primary))
+        } else {
+            Some(primary)
         }
-        let Some(path) = &self.notice_path else {
+    }
+
+    fn remove_held_after_primary_write(&self) {
+        let Some(primary) = &self.notice_path else {
             return;
         };
-        let _ = crate::notice_queue::write_store(path, &self.notice_queue.for_exit());
+        let held = crate::notice_queue::held_store_path(primary);
+        if held.exists() {
+            let _ = std::fs::remove_file(held);
+        }
+    }
+
+    fn remember_save_failure(&mut self, err: &str) {
+        self.notice_save_error = Some(err.to_string());
+        if self.notice_save_warned {
+            return;
+        }
+        self.notice_save_warned = true;
+        let text = if self.notice_ko {
+            format!(
+                "⚠ 중요 안내를 디스크에 저장하지 못했습니다. 읽지 못한 안내 파일은 그대로 두었고, 이번 실행의 새 중요 안내도 저장되지 않았습니다. ({err})"
+            )
+        } else {
+            format!(
+                "⚠ Could not save important notices. The notice file that could not be read was left as it was, and this session's new important notices were not written either. ({err})"
+            )
+        };
+        let _ = self.notice_queue.accept(Post {
+            kind: NoticeKind::NoticeStore,
+            class: NoticeClass::Attention,
+            persist: false,
+            text,
+            dedup: Dedup::WhileSameText,
+            suppress: false,
+        });
     }
 
     /// The notice the status slot is on now. Hidden notices and ones waiting
@@ -496,9 +609,10 @@ impl Needle3Engine {
     }
 
     fn post_notice(&mut self, post: Post) {
-        let may_persist = post.persist;
-        if self.notice_queue.accept(post) && may_persist {
-            self.write_notice_file();
+        let before = self.notice_queue.for_exit();
+        let _ = self.notice_queue.accept(post);
+        if self.notice_queue.for_exit() != before {
+            let _ = self.write_notice_file();
         }
     }
 }
@@ -749,6 +863,8 @@ impl Needle3Engine {
 
     pub fn execute_organize_plan(&mut self, is_ko: bool) -> usize {
         // The AI may still change the plan: move nothing yet (the button is off too).
+        // The line is not kept after exit. It names a job that exists only in
+        // this process, and no file has been moved.
         if self.organize_classifying() {
             self.post_notice(Post {
                 kind: NoticeKind::OrganizeBlocked,
@@ -969,6 +1085,8 @@ impl Needle3Engine {
     /// Does not call [`Self::execute_rename_plan`] or undo.
     fn add_rename_step(&mut self, entries: &[FileEntry], is_ko: bool) -> bool {
         if self.rename_steps.len() >= MAX_RENAME_STEPS {
+            // The stack is memory and the disk is unchanged, so this refusal
+            // is not written out: after a restart there is no 11th step.
             self.post_notice(Post {
                 kind: NoticeKind::RenameStepLimit,
                 class: NoticeClass::Attention,
@@ -1109,31 +1227,25 @@ impl Needle3Engine {
             });
         }
         if report.unfinished {
-            let keys = report
-                .failed
-                .iter()
-                .map(|id| format!("fail:{id}"))
-                .collect::<Vec<_>>();
-            let names = report
-                .failed
-                .iter()
-                .map(|id| name_from_fingerprint(id))
-                .collect::<Vec<_>>()
-                .join(", ");
-            self.post_notice(Post {
-                kind: NoticeKind::RenameOrphan,
-                class: NoticeClass::Attention,
-                persist: true,
-                text: if is_ko {
-                    format!(
-                        "⚠ aifm 임시 파일을 옮기지 못했습니다. 그 파일은 그대로 두었습니다: {names}"
-                    )
-                } else {
-                    format!("⚠ Could not move an aifm temp. Left it in place: {names}")
-                },
-                dedup: Dedup::Lifetime(keys),
-                suppress: hide_notice,
-            });
+            // One notice per temp, so a later success of one file answers
+            // only that file's failure.
+            for id in &report.failed {
+                let name = name_from_fingerprint(id);
+                self.post_notice(Post {
+                    kind: NoticeKind::RenameOrphan,
+                    class: NoticeClass::Attention,
+                    persist: true,
+                    text: if is_ko {
+                        format!(
+                            "⚠ aifm 임시 파일을 옮기지 못했습니다. 그 파일은 그대로 두었습니다: {name}"
+                        )
+                    } else {
+                        format!("⚠ Could not move an aifm temp. Left it in place: {name}")
+                    },
+                    dedup: Dedup::Lifetime(vec![format!("fail:{id}")]),
+                    suppress: hide_notice,
+                });
+            }
         }
         disk_changed
     }
@@ -1871,7 +1983,9 @@ impl Needle3Engine {
             )
         };
         // The rows are the work. This line only says they were found, and it
-        // is not kept after exit: the rows themselves are not saved.
+        // is not kept after exit: `pending_conflicts` is memory, so after a
+        // restart the sentence would name a list that is not there. A file
+        // that fails to move is reported by the resolve step, which does persist.
         self.post_notice(Post {
             kind: NoticeKind::ConflictScan,
             class,
@@ -1998,7 +2112,7 @@ impl Needle3Engine {
 
                 let painted = self.notice_queue.paint(ui, Instant::now(), i18n, notices);
                 if painted.persist_changed {
-                    self.write_notice_file();
+                    let _ = self.write_notice_file();
                 }
                 if painted.drew {
                     ui.add_space(4.0);
@@ -6692,9 +6806,11 @@ mod tests {
     fn the_rename_window_paints_the_place_of_the_current_notice() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join(".notes.txt.aifm-rename-0"), b"HELLO").unwrap();
-        let mut n3 = Needle3Engine::default();
-        n3.open_modal = true;
-        n3.active_tab = 1;
+        let mut n3 = Needle3Engine {
+            open_modal: true,
+            active_tab: 1,
+            ..Default::default()
+        };
         assert_eq!(n3.execute_rename_plan(false), 0);
         let ctx = egui::Context::default();
         let heard = crate::ui_kit::heard(&ctx, |ctx| {
@@ -6713,9 +6829,9 @@ mod tests {
             );
         });
         let names: Vec<&str> = heard.iter().map(|(_, name, _)| name.as_str()).collect();
-        assert!(names.iter().any(|name| *name == "1/2"), "place: {names:?}");
-        assert!(names.iter().any(|name| *name == "Close"), "{names:?}");
-        assert!(names.iter().any(|name| *name == "Next"), "{names:?}");
+        assert!(names.contains(&"1/2"), "place: {names:?}");
+        assert!(names.contains(&"Close"), "{names:?}");
+        assert!(names.contains(&"Next"), "{names:?}");
         assert!(
             names.iter().any(|name| name.contains("Renamed")),
             "{names:?}"
@@ -6756,7 +6872,7 @@ mod tests {
             dedup: Dedup::None,
             suppress: false,
         });
-        n3.write_notice_file();
+        assert!(n3.write_notice_file().is_ok());
         let raw = fs::read_to_string(&store).unwrap();
         assert!(raw.contains("could not move notes.txt"), "{raw}");
         assert!(!raw.contains("organized fine"), "{raw}");
@@ -6785,7 +6901,7 @@ mod tests {
         });
         assert!(next.notice_queue.front_rendered());
         assert!(next.notice_queue.complete_front());
-        next.write_notice_file();
+        assert!(next.write_notice_file().is_ok());
         assert!(!store.exists());
         assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
 
@@ -6932,6 +7048,237 @@ mod tests {
     struct Script {
         steps: Vec<std::io::Result<Vec<u8>>>,
         at: usize,
+    }
+
+    /// A failure saved last time is text until the user opens the rename tab.
+    /// Loading it does not move the temp. A later successful reclaim answers
+    /// that failure without counting it as closed. A different failure stays.
+    /// Failing again after that answer is a new open failure.
+    #[test]
+    fn a_reclaim_that_succeeds_later_answers_the_old_failure_without_closing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("keep.txt");
+        fs::write(&notes, b"KEEP").unwrap();
+        let orphan = dir.path().join(".notes.txt.aifm-rename-0");
+        fs::write(&orphan, b"HELLO").unwrap();
+        let fingerprint = temp_fingerprint(&orphan);
+        let store = dir.path().join("pending-notices.json");
+
+        let mut first = Needle3Engine::default();
+        first.set_notice_path(Some(store.clone()));
+        first.post_notice(Post {
+            kind: NoticeKind::RenameOrphan,
+            class: NoticeClass::Attention,
+            persist: true,
+            text: "could not move .notes.txt.aifm-rename-0".into(),
+            dedup: Dedup::Lifetime(vec![format!("fail:{fingerprint}")]),
+            suppress: false,
+        });
+        first.post_notice(Post {
+            kind: NoticeKind::RenameApply,
+            class: NoticeClass::Attention,
+            persist: true,
+            text: "could not rename other.txt".into(),
+            dedup: Dedup::Lifetime(vec!["fail:other".into()]),
+            suppress: false,
+        });
+        assert!(first.write_notice_file().is_ok());
+        assert_eq!(fs::read(&orphan).unwrap(), b"HELLO");
+        assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
+
+        let mut next = Needle3Engine::default();
+        next.set_notice_path(Some(store.clone()));
+        assert!(next.load_notice_file(&NoticeHide::default()).is_none());
+        assert_eq!(
+            fs::read(&orphan).unwrap(),
+            b"HELLO",
+            "load does not reclaim"
+        );
+        assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
+        assert!(next.status_line().unwrap().contains("could not move"));
+        assert_eq!(next.notice_queue.completed_count(), 0);
+        assert!(!next.notice_queue.front_rendered());
+
+        assert!(next.reclaim_rename_orphans(dir.path(), false, false));
+        assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"HELLO");
+        assert!(!orphan.exists());
+        assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
+        assert_eq!(next.notice_queue.completed_count(), 0);
+        assert!(next.notice_queue.resolved_count() >= 1);
+        let texts: Vec<String> = next
+            .notice_queue
+            .views()
+            .into_iter()
+            .map(|view| view.text)
+            .collect();
+        assert!(
+            !texts.iter().any(|text| text.contains("could not move")),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("could not rename other.txt")),
+            "{texts:?}"
+        );
+        assert!(next.write_notice_file().is_ok());
+
+        let mut third = Needle3Engine::default();
+        third.set_notice_path(Some(store));
+        assert!(third.load_notice_file(&NoticeHide::default()).is_none());
+        assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
+        assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"HELLO");
+        let restored: Vec<String> = third
+            .notice_queue
+            .views()
+            .into_iter()
+            .map(|view| view.text)
+            .collect();
+        assert!(
+            !restored.iter().any(|text| text.contains("could not move")),
+            "{restored:?}"
+        );
+        assert!(restored.iter().any(|text| text.contains("other.txt")));
+        assert_eq!(third.notice_queue.completed_count(), 0);
+
+        third.post_notice(Post {
+            kind: NoticeKind::RenameOrphan,
+            class: NoticeClass::Attention,
+            persist: true,
+            text: "could not move .notes.txt.aifm-rename-0 again".into(),
+            dedup: Dedup::Lifetime(vec![format!("fail:{fingerprint}")]),
+            suppress: false,
+        });
+        assert!(third
+            .notice_queue
+            .views()
+            .iter()
+            .any(|view| view.text.contains("again")));
+        assert_eq!(third.notice_queue.completed_count(), 0);
+    }
+
+    /// The primary notice file cannot be read. It stays byte for byte.
+    /// A new important notice is written beside it and comes back next time.
+    /// Loading either file does not move the user's file.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_notice_file_keeps_new_notices_beside_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("notes.txt");
+        fs::write(&notes, b"KEEP").unwrap();
+        let primary = dir.path().join("pending-notices.json");
+        fs::write(&primary, b"ORIGINAL-BYTES").unwrap();
+        let mut locked = fs::metadata(&primary).unwrap().permissions();
+        locked.set_mode(0o000);
+        fs::set_permissions(&primary, locked.clone()).unwrap();
+
+        let mut n3 = Needle3Engine::default();
+        n3.set_notice_path(Some(primary.clone()));
+        assert!(n3.load_notice_file(&NoticeHide::default()).is_none());
+        assert!(n3.unreadable_notice_file().is_some());
+        n3.post_notice(Post {
+            kind: NoticeKind::RenameApply,
+            class: NoticeClass::Attention,
+            persist: true,
+            text: "could not move report.txt".into(),
+            dedup: Dedup::Lifetime(vec!["fail:report".into()]),
+            suppress: false,
+        });
+        assert!(
+            n3.notice_save_error().is_none(),
+            "the beside-file write is a real save: {:?}",
+            n3.notice_save_error()
+        );
+        let held = dir.path().join("pending-notices.json.held");
+        assert!(held.is_file());
+        let mut open = fs::metadata(&primary).unwrap().permissions();
+        open.set_mode(0o600);
+        fs::set_permissions(&primary, open.clone()).unwrap();
+        assert_eq!(fs::read(&primary).unwrap(), b"ORIGINAL-BYTES");
+        assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
+        assert!(std::fs::read_to_string(&held)
+            .unwrap()
+            .contains("could not move report.txt"));
+
+        locked.set_mode(0o000);
+        fs::set_permissions(&primary, locked).unwrap();
+        let mut next = Needle3Engine::default();
+        next.set_notice_path(Some(primary.clone()));
+        assert!(next.load_notice_file(&NoticeHide::default()).is_none());
+        assert!(next.held_notices_restored());
+        assert_eq!(next.status_line(), Some("could not move report.txt"));
+        assert_eq!(next.notice_queue.completed_count(), 0);
+        assert!(!next.notice_queue.front_rendered());
+        open.set_mode(0o600);
+        fs::set_permissions(&primary, open).unwrap();
+        assert_eq!(fs::read(&primary).unwrap(), b"ORIGINAL-BYTES");
+        assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
+    }
+
+    /// When the beside-file cannot be written either, the user gets an
+    /// attention warning and the save is not reported as a success.
+    #[cfg(unix)]
+    #[test]
+    fn a_notice_that_cannot_be_saved_warns_and_leaves_the_original() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("notes.txt");
+        fs::write(&notes, b"KEEP").unwrap();
+        let primary = dir.path().join("pending-notices.json");
+        fs::write(&primary, b"ORIGINAL-BYTES").unwrap();
+        let mut locked = fs::metadata(&primary).unwrap().permissions();
+        locked.set_mode(0o000);
+        fs::set_permissions(&primary, locked.clone()).unwrap();
+        let mut frozen = fs::metadata(dir.path()).unwrap().permissions();
+        frozen.set_mode(0o555);
+        fs::set_permissions(dir.path(), frozen.clone()).unwrap();
+        let _thaw = ResetDirMode(dir.path().to_path_buf());
+
+        let mut n3 = Needle3Engine::default();
+        n3.set_notice_path(Some(primary.clone()));
+        assert!(n3.load_notice_file(&NoticeHide::default()).is_none());
+        n3.post_notice(Post {
+            kind: NoticeKind::RenameApply,
+            class: NoticeClass::Attention,
+            persist: true,
+            text: "could not move report.txt".into(),
+            dedup: Dedup::Lifetime(vec!["fail:report".into()]),
+            suppress: false,
+        });
+        let err = n3.write_notice_file().unwrap_err();
+        assert!(n3.notice_save_error().is_some(), "{err}");
+        assert_eq!(n3.notice_queue.completed_count(), 0);
+        let texts: Vec<String> = n3
+            .notice_queue
+            .views()
+            .into_iter()
+            .map(|view| view.text)
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("could not move report.txt")),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("저장하지 못했습니다")),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().all(|text| !text.contains("저장했습니다")),
+            "{texts:?}"
+        );
+
+        frozen.set_mode(0o755);
+        fs::set_permissions(dir.path(), frozen).unwrap();
+        locked.set_mode(0o600);
+        fs::set_permissions(&primary, locked).unwrap();
+        assert_eq!(fs::read(&primary).unwrap(), b"ORIGINAL-BYTES");
+        assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
+        assert!(!dir.path().join("pending-notices.json.held").exists());
     }
 
     impl Read for Script {
