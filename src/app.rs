@@ -460,6 +460,72 @@ impl AiCommanderApp {
             .and_then(|w| w.active_pane().active_tab().selected_entry().cloned())
     }
 
+    /// Quick Look was opened from `win_idx`. Later cursor keys move that window.
+    fn remember_quick_look_opener(&mut self, win_idx: usize) {
+        if let Some(id) = self.window_mgr.windows.get(win_idx).map(|w| w.window_id) {
+            self.preview.opener = Some(id);
+        }
+    }
+
+    /// The open window Quick Look was opened from.
+    fn quick_look_opener_index(&self) -> Option<usize> {
+        let opener = self.preview.opener?;
+        self.window_mgr
+            .windows
+            .iter()
+            .position(|w| w.open && w.window_id == opener)
+    }
+
+    /// Space, or the Quick Look button: open it from this window, or close it.
+    fn toggle_quick_look(&mut self, ctx: &egui::Context, win_idx: usize) {
+        let sel = self.selected_entry(win_idx);
+        self.preview.toggle(ctx, sel.as_ref());
+        if self.preview.open {
+            self.remember_quick_look_opener(win_idx);
+        }
+    }
+
+    /// Show `entry` in Quick Look, opened from `win_idx`.
+    /// `edit` starts the text editor, the same as F4.
+    fn open_quick_look(
+        &mut self,
+        ctx: &egui::Context,
+        win_idx: usize,
+        entry: &FileEntry,
+        edit: bool,
+    ) {
+        self.preview.open = true;
+        self.preview.load_entry(ctx, entry, true);
+        if edit {
+            if let crate::preview::PreviewContent::TextOrCode { is_editing, .. } =
+                &mut self.preview.content
+            {
+                *is_editing = true;
+            }
+        }
+        self.remember_quick_look_opener(win_idx);
+    }
+
+    /// The window that opened Quick Look is gone, so the preview closes too.
+    fn close_quick_look_if_opener_gone(&mut self) {
+        let Some(opener) = self.preview.opener else {
+            return;
+        };
+        let alive = self
+            .window_mgr
+            .windows
+            .iter()
+            .any(|w| w.open && w.window_id == opener);
+        if alive {
+            return;
+        }
+        self.preview.open = false;
+        self.preview.media_playing = false;
+        self.preview.pending_cursor_delta = 0;
+        self.preview.opener = None;
+        self.preview.describe.keep_only(None);
+    }
+
     /// Executes Copy (F5) or Move (F6) from `win_idx`/`pane_idx` to the opposite pane,
     /// running the rule-based conflict analysis if destination files already exist.
     pub fn perform_copy_or_move(&mut self, win_idx: usize, is_move: bool) {
@@ -609,24 +675,16 @@ impl AiCommanderApp {
         });
 
         if trigger_toggle_preview {
-            let sel = self.selected_entry(win_idx);
-            self.preview.toggle(ctx, sel.as_ref());
+            self.toggle_quick_look(ctx, win_idx);
         }
         if trigger_open_preview {
             if let Some(sel) = self.selected_entry(win_idx) {
-                self.preview.open = true;
-                self.preview.load_entry(ctx, &sel, true);
+                self.open_quick_look(ctx, win_idx, &sel, false);
             }
         }
         if trigger_edit_preview {
             if let Some(sel) = self.selected_entry(win_idx) {
-                self.preview.open = true;
-                self.preview.load_entry(ctx, &sel, true);
-                if let crate::preview::PreviewContent::TextOrCode { is_editing, .. } =
-                    &mut self.preview.content
-                {
-                    *is_editing = true;
-                }
+                self.open_quick_look(ctx, win_idx, &sel, true);
             }
         }
         if trigger_copy {
@@ -707,8 +765,7 @@ impl AiCommanderApp {
                 }
             }
             ToolbarActionKind::QuickPreview => {
-                let sel = self.selected_entry(win_idx);
-                self.preview.toggle(ctx, sel.as_ref());
+                self.toggle_quick_look(ctx, win_idx);
             }
             ToolbarActionKind::SearchFiles => {
                 self.modal = ModalDialog::FileSearchModal {
@@ -1774,16 +1831,14 @@ impl AiCommanderApp {
                     .add_sized([btn_w, 24.0], egui::Button::new(i18n.fn_preview()))
                     .clicked()
                 {
-                    let sel = self.selected_entry(win_idx);
-                    self.preview.toggle(ctx, sel.as_ref());
+                    self.toggle_quick_look(ctx, win_idx);
                 }
                 if ui
                     .add_sized([btn_w, 24.0], egui::Button::new(i18n.fn_f3_view()))
                     .clicked()
                 {
                     if let Some(sel) = self.selected_entry(win_idx) {
-                        self.preview.open = true;
-                        self.preview.load_entry(ctx, &sel, true);
+                        self.open_quick_look(ctx, win_idx, &sel, false);
                     }
                 }
                 if ui
@@ -1791,13 +1846,7 @@ impl AiCommanderApp {
                     .clicked()
                 {
                     if let Some(sel) = self.selected_entry(win_idx) {
-                        self.preview.open = true;
-                        self.preview.load_entry(ctx, &sel, true);
-                        if let crate::preview::PreviewContent::TextOrCode { is_editing, .. } =
-                            &mut self.preview.content
-                        {
-                            *is_editing = true;
-                        }
+                        self.open_quick_look(ctx, win_idx, &sel, true);
                     }
                 }
                 if ui
@@ -2212,8 +2261,7 @@ impl AiCommanderApp {
                 }
             }
             crate::explorer_ui::PreviewAction::QuickLook => {
-                self.preview.open = true;
-                self.preview.load_entry(ctx, &entry, true);
+                self.open_quick_look(ctx, win_idx, &entry, false);
             }
             crate::explorer_ui::PreviewAction::CopyPath => {
                 ctx.copy_text(entry.path.display().to_string());
@@ -3023,17 +3071,10 @@ impl AiCommanderApp {
                         .navigate_to(target, show_hidden);
                 }
                 DeferredPaneAction::OpenPreview(entry) => {
-                    self.preview.open = true;
-                    self.preview.load_entry(ctx, &entry, true);
+                    self.open_quick_look(ctx, win_idx, &entry, false);
                 }
                 DeferredPaneAction::OpenPreviewEdit(entry) => {
-                    self.preview.open = true;
-                    self.preview.load_entry(ctx, &entry, true);
-                    if let crate::preview::PreviewContent::TextOrCode { is_editing, .. } =
-                        &mut self.preview.content
-                    {
-                        *is_editing = true;
-                    }
+                    self.open_quick_look(ctx, win_idx, &entry, true);
                 }
                 DeferredPaneAction::OpenTtyInDir(dir) => {
                     self.tty_mgr.open_new_session_in_dir(dir);
@@ -4028,6 +4069,8 @@ impl AiCommanderApp {
         if ctx.input(|i| i.viewport().close_requested()) {
             self.close_root(ctx);
         }
+        // The root may have been handed over. If it had opened Quick Look, that preview closes.
+        self.close_quick_look_if_opener_gone();
         self.handle_keyboard_shortcuts(ctx, 0);
         // While a dialog is open, nothing behind it takes clicks, Tab or Enter.
         let inert = self.modal_open();
@@ -4156,14 +4199,19 @@ impl AiCommanderApp {
         ) {
             self.window_mgr.refresh_all_windows(show_hidden);
         }
+        // Arrow keys in Quick Look move the window that opened it.
+        // A preview opened from anywhere but the root leaves index 0 alone.
         if self.preview.pending_cursor_delta != 0 {
             let delta = self.preview.pending_cursor_delta;
             self.preview.pending_cursor_delta = 0;
-            if let Some(win) = self.window_mgr.windows.get_mut(0) {
-                win.active_pane_mut().active_tab_mut().move_cursor(delta);
+            if let Some(idx) = self.quick_look_opener_index() {
+                self.window_mgr.windows[idx]
+                    .active_pane_mut()
+                    .active_tab_mut()
+                    .move_cursor(delta);
+                let current_sel = self.selected_entry(idx);
+                self.preview.sync_with_selection(ctx, current_sel.as_ref());
             }
-            let current_sel = self.selected_entry(0);
-            self.preview.sync_with_selection(ctx, current_sel.as_ref());
         }
 
         // Local organize tools window (rule-based)
@@ -4216,6 +4264,8 @@ impl AiCommanderApp {
 
         // Secondary Multi-Window Viewports
         self.render_secondary_windows(ctx);
+        // A child closed in that pass is gone now. If it opened Quick Look, close that too.
+        self.close_quick_look_if_opener_gone();
 
         // Chromeless Window Outer Border & Edge/Corner Resize Handles
         ThemeEngine::render_chromeless_window_frame(
@@ -6429,5 +6479,151 @@ mod window_chrome_tests {
         assert_ne!(app.window_mgr.windows[0].window_id, child);
         assert!(!cmds.contains(&ViewportCommand::CancelClose), "{cmds:?}");
         assert!(!window_ids(&app).contains(&child));
+    }
+}
+
+#[cfg(test)]
+mod quick_look_cursor_tests {
+    use super::AiCommanderApp;
+    use crate::config::AppConfig;
+    use eframe::egui;
+
+    fn files_app(n: usize) -> (tempfile::TempDir, AiCommanderApp) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        std::fs::create_dir(&dir).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let mut app = AiCommanderApp::with_config(dir, AppConfig::default());
+        for _ in 1..n {
+            app.open_window(0, None);
+        }
+        (tmp, app)
+    }
+
+    /// One embedded frame. `close` are viewports whose `RawInput` has `close_requested`.
+    /// `embed_viewports` stays at the default, so this does not open an OS window.
+    fn run(app: &mut AiCommanderApp, ctx: &egui::Context, close: &[egui::ViewportId]) {
+        assert!(ctx.embed_viewports());
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 1000.0),
+            )),
+            ..Default::default()
+        };
+        for id in close {
+            input
+                .viewports
+                .entry(*id)
+                .or_default()
+                .events
+                .push(egui::ViewportEvent::Close);
+        }
+        let _ = ctx.run(input, |ctx| app.frame(ctx));
+    }
+
+    fn cursor(app: &AiCommanderApp, idx: usize) -> usize {
+        app.window_mgr.windows[idx]
+            .active_pane()
+            .active_tab()
+            .selected_idx
+    }
+
+    fn set_cursor(app: &mut AiCommanderApp, idx: usize, selected: usize) {
+        let tab = app.window_mgr.windows[idx]
+            .active_pane_mut()
+            .active_tab_mut();
+        assert!(
+            selected + 1 < tab.entries.len(),
+            "need room to move from {selected}, len {}",
+            tab.entries.len()
+        );
+        tab.selected_idx = selected;
+    }
+
+    /// The original root has closed, so index 0 is `window_id` 1 and the other
+    /// window is `window_id` 2. The id and the `Vec` index are not the same number.
+    fn after_the_root_is_handed_over() -> (tempfile::TempDir, AiCommanderApp, egui::Context) {
+        let (tmp, mut app) = files_app(3);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        run(&mut app, &ctx, &[egui::ViewportId::ROOT]);
+        assert_eq!(
+            app.window_mgr
+                .windows
+                .iter()
+                .map(|w| w.window_id)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        (tmp, app, ctx)
+    }
+
+    /// Quick Look from a window that is not at index 0. The arrow key moves that
+    /// window only.
+    #[test]
+    fn quick_look_from_another_window_moves_only_that_cursor() {
+        let (_tmp, mut app, ctx) = after_the_root_is_handed_over();
+        set_cursor(&mut app, 0, 1);
+        set_cursor(&mut app, 1, 1);
+        let opener = app.window_mgr.windows[1].window_id;
+        assert_ne!(opener, app.window_mgr.windows[0].window_id);
+        let entry = app.selected_entry(1).expect("a selected file");
+        app.open_quick_look(&ctx, 1, &entry, false);
+        assert_eq!(app.preview.opener, Some(opener));
+        assert!(app.preview.open);
+        app.preview.pending_cursor_delta = 1;
+
+        run(&mut app, &ctx, &[]);
+
+        assert_eq!(cursor(&app, 1), 2, "the opener's cursor moved");
+        assert_eq!(cursor(&app, 0), 1, "window 0 stayed");
+        assert_eq!(app.window_mgr.windows[1].window_id, opener);
+        assert!(app.preview.open);
+    }
+
+    /// Closing the window that opened Quick Look closes the preview.
+    /// The root cursor is left where it was.
+    #[test]
+    fn closing_the_window_that_opened_quick_look_closes_it() {
+        let (_tmp, mut app, ctx) = after_the_root_is_handed_over();
+        set_cursor(&mut app, 0, 1);
+        set_cursor(&mut app, 1, 1);
+        let opener = app.window_mgr.windows[1].window_id;
+        let entry = app.selected_entry(1).expect("a selected file");
+        app.open_quick_look(&ctx, 1, &entry, false);
+        assert!(app.preview.open);
+
+        run(
+            &mut app,
+            &ctx,
+            &[AiCommanderApp::secondary_viewport(opener)],
+        );
+
+        assert!(!app.preview.open, "the preview closed with its window");
+        assert!(app.preview.opener.is_none());
+        assert_eq!(cursor(&app, 0), 1, "window 0 stayed");
+        assert!(app.window_mgr.windows.iter().all(|w| w.window_id != opener));
+    }
+
+    /// Quick Look from the root still moves the root cursor, and not the other window.
+    #[test]
+    fn quick_look_from_the_root_moves_the_root_cursor() {
+        let (_tmp, mut app, ctx) = after_the_root_is_handed_over();
+        set_cursor(&mut app, 0, 1);
+        set_cursor(&mut app, 1, 1);
+        let root_id = app.window_mgr.windows[0].window_id;
+        let entry = app.selected_entry(0).expect("a selected file");
+        app.open_quick_look(&ctx, 0, &entry, false);
+        assert_eq!(app.preview.opener, Some(root_id));
+        app.preview.pending_cursor_delta = 1;
+
+        run(&mut app, &ctx, &[]);
+
+        assert_eq!(cursor(&app, 0), 2, "the root cursor moved");
+        assert_eq!(cursor(&app, 1), 1, "the other window stayed");
+        assert!(app.preview.open);
     }
 }

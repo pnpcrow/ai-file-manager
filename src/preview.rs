@@ -77,6 +77,9 @@ pub struct QuickLookPreview {
     pub text_search_query: String,
     pub status_banner: Option<String>,
     pub pending_cursor_delta: isize,
+    /// `window_id` of the window that opened Quick Look.
+    /// Arrow keys move that window's cursor.
+    pub opener: Option<usize>,
     pub describe: ImageDescription,
 }
 
@@ -247,6 +250,7 @@ impl Default for QuickLookPreview {
             text_search_query: String::new(),
             status_banner: None,
             pending_cursor_delta: 0,
+            opener: None,
             describe: ImageDescription::default(),
         }
     }
