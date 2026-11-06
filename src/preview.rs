@@ -461,8 +461,11 @@ impl QuickLookPreview {
                 win_open = false;
             }
             if !vp_ctx.wants_keyboard_input() {
-                vp_ctx.input(|i| {
-                    if i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Escape) {
+                vp_ctx.input_mut(|i| {
+                    // Space is spent here too, so a file window later in the frame
+                    // cannot open Quick Look again with the same press.
+                    let space = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+                    if space || i.key_pressed(egui::Key::Escape) {
                         win_open = false;
                     } else if i.key_pressed(egui::Key::ArrowDown) {
                         self.pending_cursor_delta = 1;
