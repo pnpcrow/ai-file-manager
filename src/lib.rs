@@ -17,6 +17,7 @@ pub mod instance;
 pub mod llm;
 pub mod lucide;
 pub mod model_download;
+pub mod notice_queue;
 pub mod notices;
 pub mod open_documents;
 pub mod preview;

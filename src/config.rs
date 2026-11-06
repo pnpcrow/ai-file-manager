@@ -2291,6 +2291,19 @@ pub struct AppConfig {
     /// here (or could not be moved and is this path).
     #[serde(skip)]
     pub pending_deletes_corrupt: Option<PathBuf>,
+    /// Set when the notice queue's exit file could not be parsed. The broken
+    /// file was moved here. Nothing in it was shown, and no file was moved.
+    #[serde(skip)]
+    pub notices_corrupt: Option<PathBuf>,
+    /// Set when the notice file exists but could not be read. The file is
+    /// left in place. New important notices from that session, if they could
+    /// be saved at all, are in the `.held` file beside it.
+    #[serde(skip)]
+    pub notices_unreadable: Option<PathBuf>,
+    /// The `.held` file contributed notices when the primary file could not
+    /// be read.
+    #[serde(skip)]
+    pub notices_held_restored: bool,
 }
 
 /// Timestamped backups (`config.json.<secs>.bak`) kept next to the config. The first
@@ -2328,6 +2341,9 @@ impl Default for AppConfig {
             in_place_backup_left: None,
             data_dir: None,
             pending_deletes_corrupt: None,
+            notices_corrupt: None,
+            notices_unreadable: None,
+            notices_held_restored: false,
         }
     }
 }
@@ -2934,13 +2950,69 @@ impl AppConfig {
         })
     }
 
+    /// `pending-notices.json` in [`Self::data_dir`]: attention notices the last
+    /// session had not finished. Plain successes are not stored there.
+    pub fn notice_queue_path(&self) -> Option<PathBuf> {
+        self.data_dir
+            .as_ref()
+            .map(|dir| dir.join("pending-notices.json"))
+    }
+
+    /// The notice for a notice-queue file that exists but could not be read.
+    /// The original stays where it is. This is not a claim that new notices
+    /// were saved.
+    pub fn notices_unreadable_notice(&self, is_ko: bool) -> Option<String> {
+        let path = self.notices_unreadable.as_ref()?;
+        Some(if self.notices_held_restored {
+            if is_ko {
+                format!(
+                    "⚠ 안내 파일을 읽지 못해 원본은 그대로 두었습니다: {}. 그때 따로 보관한 중요 안내만 다시 불러왔습니다. 파일을 옮기거나 이름을 바꾸지는 않았습니다.",
+                    path.display()
+                )
+            } else {
+                format!(
+                    "⚠ The notice file could not be read and was left in place: {}. Only the important notices kept beside it were loaded. No file was moved or renamed.",
+                    path.display()
+                )
+            }
+        } else if is_ko {
+            format!(
+                "⚠ 안내 파일을 읽지 못해 원본은 그대로 두었습니다: {}. 파일을 옮기거나 이름을 바꾸지는 않았습니다.",
+                path.display()
+            )
+        } else {
+            format!(
+                "⚠ The notice file could not be read and was left in place: {}. No file was moved or renamed.",
+                path.display()
+            )
+        })
+    }
+
+    /// The notice for a notice-queue file that could not be parsed.
+    pub fn notices_file_notice(&self, is_ko: bool) -> Option<String> {
+        let path = self.notices_corrupt.as_ref()?;
+        Some(if is_ko {
+            format!(
+                "안내 대기열 파일이 손상되어 따로 보관했습니다: {}. 그 안의 안내는 복원하지 않았고, 파일을 옮기거나 이름을 바꾸지 않았습니다.",
+                path.display()
+            )
+        } else {
+            format!(
+                "The saved notice list was damaged and was set aside: {}. Nothing was restored from it, and no file was moved or renamed.",
+                path.display()
+            )
+        })
+    }
+
     /// What to tell the user at startup about settings: an in-place save backup that was
-    /// left behind, a damaged pending-delete list and the key notices, together. `None`
-    /// when there is nothing.
+    /// left behind, a damaged pending-delete list, a damaged notice list and the key
+    /// notices, together. `None` when there is nothing.
     pub fn startup_notice(&self, is_ko: bool) -> Option<String> {
         let notices: Vec<String> = [
             self.in_place_backup_notice(is_ko),
             self.pending_deletes_notice(is_ko),
+            self.notices_file_notice(is_ko),
+            self.notices_unreadable_notice(is_ko),
             self.ai.key_notice(is_ko),
         ]
         .into_iter()
