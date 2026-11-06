@@ -77,6 +77,9 @@ pub struct QuickLookPreview {
     pub text_search_query: String,
     pub status_banner: Option<String>,
     pub pending_cursor_delta: isize,
+    /// `window_id` of the window that opened Quick Look.
+    /// Arrow keys move that window's cursor.
+    pub opener: Option<usize>,
     pub describe: ImageDescription,
 }
 
@@ -247,6 +250,7 @@ impl Default for QuickLookPreview {
             text_search_query: String::new(),
             status_banner: None,
             pending_cursor_delta: 0,
+            opener: None,
             describe: ImageDescription::default(),
         }
     }
@@ -260,8 +264,18 @@ impl QuickLookPreview {
                 self.load_entry(ctx, entry, true);
             }
         } else {
-            self.media_playing = false;
+            self.dismiss();
         }
+    }
+
+    /// Closes Quick Look. The window that opened it is forgotten, and a cursor
+    /// move that was waiting is dropped.
+    pub fn dismiss(&mut self) {
+        self.open = false;
+        self.media_playing = false;
+        self.pending_cursor_delta = 0;
+        self.opener = None;
+        self.describe.keep_only(None);
     }
 
     /// Called every frame or when selection changes in the active pane so Arrow keys / Mouse clicks
@@ -439,12 +453,19 @@ impl QuickLookPreview {
             .with_icon(std::sync::Arc::new(crate::icon::build_app_icon_data()));
 
         ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, class| {
-            if vp_ctx.input(|i| i.viewport().close_requested()) {
+            // Embedded Quick Look shares the root viewport, so this close flag is
+            // the main window's. The preview closes with the window that opened it.
+            if class != egui::ViewportClass::Embedded
+                && vp_ctx.input(|i| i.viewport().close_requested())
+            {
                 win_open = false;
             }
             if !vp_ctx.wants_keyboard_input() {
-                vp_ctx.input(|i| {
-                    if i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Escape) {
+                vp_ctx.input_mut(|i| {
+                    // Space is spent here too, so a file window later in the frame
+                    // cannot open Quick Look again with the same press.
+                    let space = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+                    if space || i.key_pressed(egui::Key::Escape) {
                         win_open = false;
                     } else if i.key_pressed(egui::Key::ArrowDown) {
                         self.pending_cursor_delta = 1;
@@ -493,8 +514,7 @@ impl QuickLookPreview {
         }
         self.open = win_open;
         if !self.open {
-            self.media_playing = false;
-            self.describe.keep_only(None);
+            self.dismiss();
         }
         disk_modified
     }
