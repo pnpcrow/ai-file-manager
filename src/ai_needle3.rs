@@ -420,6 +420,13 @@ pub struct Needle3Engine {
     notice_save_warned: bool,
     /// Language for that warning. The app sets it from the user's settings.
     notice_ko: bool,
+    /// Set when a damaged notice file could not be moved aside. The original
+    /// path must not be replaced.
+    notice_backup_error: Option<String>,
+    /// Test clock for the success auto-close. Production leaves this empty
+    /// and uses [`Instant::now`].
+    #[cfg(test)]
+    notice_clock: Option<Instant>,
 }
 
 impl Default for Needle3Engine {
@@ -471,6 +478,9 @@ impl Default for Needle3Engine {
             notice_save_error: None,
             notice_save_warned: false,
             notice_ko: true,
+            notice_backup_error: None,
+            #[cfg(test)]
+            notice_clock: None,
         }
     }
 }
@@ -505,6 +515,12 @@ impl Needle3Engine {
         self.notice_save_error.as_deref()
     }
 
+    /// Why a damaged notice file could not be moved aside, when that happened.
+    /// The original file is still at its path.
+    pub fn notice_backup_error(&self) -> Option<&str> {
+        self.notice_backup_error.as_deref()
+    }
+
     /// Loads notices saved at the last exit. They come back as text that has
     /// not been painted and has not been finished. No file is moved, renamed,
     /// or undone. A damaged file is set aside and the path is returned.
@@ -517,8 +533,17 @@ impl Needle3Engine {
         let held = crate::notice_queue::load_store(&crate::notice_queue::held_store_path(&path));
         let corrupt = match &primary {
             crate::notice_queue::NoticeLoad::Corrupt { aside } => Some(aside.clone()),
+            crate::notice_queue::NoticeLoad::CorruptUnmoved { error, .. } => {
+                self.notice_store_blocked = true;
+                self.notice_backup_error = Some(error.clone());
+                None
+            }
             _ => match &held {
                 crate::notice_queue::NoticeLoad::Corrupt { aside } => Some(aside.clone()),
+                crate::notice_queue::NoticeLoad::CorruptUnmoved { error, .. } => {
+                    self.notice_backup_error = Some(error.clone());
+                    None
+                }
                 _ => None,
             },
         };
@@ -692,11 +717,11 @@ impl Needle3Engine {
         self.notice_save_warned = true;
         let text = if self.notice_ko {
             format!(
-                "⚠ 중요 안내를 디스크에 저장하지 못했습니다. 읽지 못한 안내 파일은 그대로 두었고, 이번 실행의 새 중요 안내도 저장되지 않았습니다. ({err})"
+                "⚠ 안내를 디스크에 쓰지 못했습니다. 기존 안내 파일은 덮지 않았고, 이번 실행의 중요 안내가 저장되지 않았습니다. ({err})"
             )
         } else {
             format!(
-                "⚠ Could not save important notices. The notice file that could not be read was left as it was, and this session's new important notices were not written either. ({err})"
+                "⚠ Could not write the notice file. The existing file was not replaced, and this session's important notices were not saved. ({err})"
             )
         };
         let _ = self.notice_queue.accept(Post {
@@ -730,6 +755,14 @@ impl Needle3Engine {
     /// organize window draws it.
     pub fn front_notice_rendered(&self) -> bool {
         self.notice_queue.front_rendered()
+    }
+
+    fn notice_now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.notice_clock {
+            return now;
+        }
+        Instant::now()
     }
 
     fn post_notice(&mut self, post: Post) {
@@ -2074,9 +2107,6 @@ impl Needle3Engine {
             }
         }
 
-        let tpl_idx = self.active_conflict_template_idx;
-        self.apply_conflict_template(tpl_idx, is_ko);
-
         let found = self.pending_conflicts.len();
         let (class, text) = if is_ko {
             if found == 0 {
@@ -2118,6 +2148,10 @@ impl Needle3Engine {
             dedup: Dedup::WhileSameText,
             suppress: false,
         });
+        // The scan result is the notice the user came for. Applying the
+        // current template is the follow-up, so its success line waits behind.
+        let tpl_idx = self.active_conflict_template_idx;
+        self.apply_conflict_template(tpl_idx, is_ko);
     }
 
     /// Renders the local organize tools window (rule-based organize, rename, conflict resolver, model downloads)
@@ -2176,6 +2210,7 @@ impl Needle3Engine {
             self.end_rename_orphan_visit();
         }
 
+        let notice_now = self.notice_now();
         egui::Window::new(i18n.needle3_title())
             .open(&mut open)
             .resizable(true)
@@ -2234,7 +2269,7 @@ impl Needle3Engine {
                 }
                 ui.add_space(6.0);
 
-                let painted = self.notice_queue.paint(ui, Instant::now(), i18n, notices);
+                let painted = self.notice_queue.paint(ui, notice_now, i18n, notices);
                 if painted.persist_changed {
                     let _ = self.write_notice_file();
                 }
@@ -2267,6 +2302,14 @@ impl Needle3Engine {
             });
 
         self.open_modal = open;
+        // A painted success closes itself after its hold. Wake the window
+        // then even if the user does not move the pointer or press a key.
+        // An important notice does not ask for that wake.
+        if open {
+            if let Some(delay) = self.notice_queue.success_repaint_after(notice_now) {
+                ctx.request_repaint_after(delay);
+            }
+        }
         // Closed: the next frame cancels the classification (top of this function).
         if open && self.organize_pending.is_some() {
             // A new plan was made this frame: start its classification next frame.
@@ -7385,9 +7428,7 @@ mod tests {
             "{texts:?}"
         );
         assert!(
-            texts
-                .iter()
-                .any(|text| text.contains("저장하지 못했습니다")),
+            texts.iter().any(|text| text.contains("쓰지 못했습니다")),
             "{texts:?}"
         );
         assert!(
@@ -7402,6 +7443,102 @@ mod tests {
         assert_eq!(fs::read(&primary).unwrap(), b"ORIGINAL-BYTES");
         assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
         assert!(!dir.path().join("pending-notices.json.held").exists());
+    }
+
+    #[test]
+    fn a_shown_success_closes_on_a_later_frame_without_a_click() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut n3 = Needle3Engine {
+            open_modal: true,
+            ..Default::default()
+        };
+        let start = Instant::now();
+        n3.notice_clock = Some(start);
+        n3.post_notice(Post {
+            kind: NoticeKind::OrganizeDone,
+            class: NoticeClass::Success,
+            persist: false,
+            text: "organized fine".into(),
+            dedup: Dedup::None,
+            suppress: false,
+        });
+        n3.post_notice(Post {
+            kind: NoticeKind::RenameApply,
+            class: NoticeClass::Attention,
+            persist: true,
+            text: "could not move notes.txt".into(),
+            dedup: Dedup::None,
+            suppress: false,
+        });
+        let _ = render_notice_frame(&mut n3, dir.path());
+        assert_eq!(n3.status_line(), Some("organized fine"));
+        assert!(n3.front_notice_rendered());
+        let delay = n3
+            .notice_queue
+            .success_repaint_after(start)
+            .expect("a painted success schedules its own wake");
+        assert!(delay <= crate::notice_queue::SUCCESS_HOLD);
+        assert!(delay > Duration::from_secs(7));
+        n3.notice_clock = Some(start + Duration::from_secs(7));
+        let _ = render_notice_frame(&mut n3, dir.path());
+        assert_eq!(n3.status_line(), Some("organized fine"));
+        assert_eq!(n3.notice_queue.completed_count(), 0);
+        n3.notice_clock = Some(start + crate::notice_queue::SUCCESS_HOLD);
+        let _ = render_notice_frame(&mut n3, dir.path());
+        assert_eq!(n3.status_line(), Some("could not move notes.txt"));
+        assert!(n3.front_notice_rendered());
+        assert_eq!(n3.notice_queue.completed_count(), 1);
+        n3.notice_clock = Some(start + Duration::from_secs(3_600));
+        let _ = render_notice_frame(&mut n3, dir.path());
+        assert_eq!(n3.status_line(), Some("could not move notes.txt"));
+        assert_eq!(n3.notice_queue.completed_count(), 1);
+        assert!(n3
+            .notice_queue
+            .success_repaint_after(n3.notice_now())
+            .is_none());
+    }
+
+    fn render_notice_frame(n3: &mut Needle3Engine, dir: &Path) -> bool {
+        let ctx = egui::Context::default();
+        let changed = std::cell::Cell::new(false);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let mut ai = crate::config::AiConfig::default();
+        let mut search = crate::search::models::SearchConfig::default();
+        let i18n = I18n::new(crate::config::Language::English);
+        let _ = ctx.run(input, |ctx| {
+            changed.set(n3.render_window(
+                ctx,
+                dir,
+                &[],
+                &mut ai,
+                &mut search,
+                &i18n,
+                false,
+                &NoticeHide::default(),
+            ));
+        });
+        changed.get()
+    }
+
+    #[test]
+    fn a_conflict_scan_reports_its_result_before_the_template_line() {
+        let mut n3 = Needle3Engine::default();
+        n3.scan_folder_for_conflicts(&[], false);
+        let texts = n3.queued_notice_texts();
+        assert!(
+            texts[0].contains("No duplicate"),
+            "the scan result is first: {texts:?}"
+        );
+        assert!(
+            texts[1].contains("Applied built-in conflict template"),
+            "the template line waits behind the result: {texts:?}"
+        );
     }
 
     fn attention_json(text: &str, key: &str) -> String {

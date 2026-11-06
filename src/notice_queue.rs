@@ -272,10 +272,16 @@ pub enum NoticeLoad {
     Ready(StoreSnapshot),
     /// The file is there but could not be read. Do not replace it.
     Unreadable,
-    /// Not valid. Moved aside (or the path itself, if it could not be moved).
-    /// Nothing in it was queued, and no file operation was run.
+    /// Not valid. Moved aside. Nothing in it was queued, and no file
+    /// operation was run.
     Corrupt {
         aside: PathBuf,
+    },
+    /// Not valid, and it could not be moved aside. `path` is still the
+    /// original. Callers must not replace or delete it.
+    CorruptUnmoved {
+        path: PathBuf,
+        error: String,
     },
 }
 
@@ -337,7 +343,11 @@ impl NoticeQueue {
         }
         let persist =
             post.persist && post.class == NoticeClass::Attention && post.kind.may_persist();
-        self.items.push(Item {
+        // A notice-file failure is shown before an ordinary success so it is
+        // not stuck behind one. The success stays in the queue, still not
+        // finished, and still not shown if it has not been painted.
+        let urgent = post.kind == NoticeKind::NoticeStore && post.class == NoticeClass::Attention;
+        let item = Item {
             kind: post.kind,
             class: post.class,
             persist,
@@ -349,7 +359,12 @@ impl NoticeQueue {
                 && post.kind.hidden_by(&NoticeHide {
                     rename_orphan: true,
                 }),
-        });
+        };
+        if urgent {
+            self.items.insert(0, item);
+        } else {
+            self.items.push(item);
+        }
         true
     }
 
@@ -429,6 +444,25 @@ impl NoticeQueue {
         }
         self.finish_at(index);
         true
+    }
+
+    /// How long until the painted success in front should close itself.
+    /// `None` when the front notice is not a painted success, so an
+    /// important notice never schedules its own close. The organize window
+    /// asks egui to wake after this, with no pointer or key required.
+    pub fn success_repaint_after(&self, now: Instant) -> Option<Duration> {
+        let index = self.front_index()?;
+        let item = &self.items[index];
+        if item.class != NoticeClass::Success || !item.rendered {
+            return None;
+        }
+        let at = item.rendered_at?;
+        let elapsed = now.saturating_duration_since(at);
+        if elapsed >= SUCCESS_HOLD {
+            Some(Duration::ZERO)
+        } else {
+            Some(SUCCESS_HOLD.saturating_sub(elapsed))
+        }
     }
 
     /// Closes a painted plain success whose hold has elapsed. Does not paint
@@ -632,9 +666,7 @@ pub fn load_store(path: &Path) -> NoticeLoad {
         Err(_) => return NoticeLoad::Unreadable,
     };
     if !meta.is_file() || meta.len() > STORE_MAX_BYTES {
-        return NoticeLoad::Corrupt {
-            aside: set_aside(path),
-        };
+        return unreadable_or_aside(path);
     }
     let data = match std::fs::read(path) {
         Ok(data) => data,
@@ -644,9 +676,7 @@ pub fn load_store(path: &Path) -> NoticeLoad {
         .ok()
         .filter(|file| file.version == STORE_VERSION);
     let Some(file) = parsed else {
-        return NoticeLoad::Corrupt {
-            aside: set_aside(path),
-        };
+        return unreadable_or_aside(path);
     };
     let mut notices = Vec::new();
     for stored in file.pending {
@@ -857,48 +887,71 @@ fn aside_name(path: &Path, n: u32) -> PathBuf {
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     if n == 0 {
-        return parent.join(format!("{name}.corrupt"));
+        parent.join(format!("{name}.corrupt"))
+    } else {
+        // The counter, not the clock, keeps two copies from sharing a path.
+        // A burst in the same second still gets a new name for each try.
+        parent.join(format!("{name}.{n}.corrupt"))
     }
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs());
-    parent.join(format!("{name}.{secs}-{n}.corrupt"))
 }
 
-/// Moves a damaged notice file to a new name. An existing aside is left
-/// byte for byte: the copy is created with `create_new`, and a name that
-/// is already there is skipped.
-fn set_aside(path: &Path) -> PathBuf {
-    let bytes = std::fs::read(path).ok();
+fn unreadable_or_aside(path: &Path) -> NoticeLoad {
+    match set_aside(path) {
+        Ok(aside) => NoticeLoad::Corrupt { aside },
+        Err(error) => NoticeLoad::CorruptUnmoved {
+            path: path.to_path_buf(),
+            error,
+        },
+    }
+}
+
+/// Copies a damaged notice file to a new name, in 64KiB pieces, so a file
+/// larger than [`STORE_MAX_BYTES`] is not loaded whole. An existing aside is
+/// never opened. If no name can be taken, or the copy fails, the original
+/// path is left as it was and the error is returned. The original path is
+/// never returned as a successful aside.
+fn set_aside(path: &Path) -> Result<PathBuf, String> {
+    let mut last_error = String::from("no free aside name");
     for n in 0..10_000u32 {
         let aside = aside_name(path, n);
         if aside == path || aside.exists() {
+            last_error = format!("aside name is already in use: {}", aside.display());
             continue;
         }
-        if let Some(bytes) = bytes.as_deref() {
-            match write_new(&aside, bytes) {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(path);
-                    return aside;
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(_) => return path.to_path_buf(),
+        match copy_new(path, &aside) {
+            Ok(()) => {
+                // The copy is durable. Removing the original is best effort:
+                // if it fails, both copies exist and nothing was overwritten.
+                let _ = std::fs::remove_file(path);
+                return Ok(aside);
             }
-        } else {
-            match std::fs::rename(path, &aside) {
-                Ok(()) => return aside,
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(_) if aside.exists() => continue,
-                Err(_) => return path.to_path_buf(),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_error = err.to_string();
+                continue;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(format!(
+                    "permission denied while setting {} aside: {err}",
+                    path.display()
+                ));
+            }
+            Err(err) => {
+                return Err(format!("could not set {} aside: {err}", path.display()));
             }
         }
     }
-    path.to_path_buf()
+    Err(format!(
+        "could not set {} aside after 10000 names: {last_error}",
+        path.display()
+    ))
 }
 
-/// Creates `path` only when it is absent, then writes `bytes` and flushes.
-fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
+/// Copies `src` to a new file `dest`. At most 64KiB is in memory at once.
+/// `dest` is created only if it is absent. On failure the partial file is
+/// removed and `src` is not.
+fn copy_new(src: &Path, dest: &Path) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    let mut input = std::fs::File::open(src)?;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -906,10 +959,22 @@ fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path)?;
-    if let Err(err) = file.write_all(bytes).and_then(|_| file.sync_all()) {
-        drop(file);
-        let _ = std::fs::remove_file(path);
+    let mut output = options.open(dest)?;
+    let mut buf = [0u8; 64 * 1024];
+    let copied = loop {
+        let n = match input.read(&mut buf) {
+            Ok(0) => break Ok(()),
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => break Err(err),
+        };
+        if let Err(err) = output.write_all(&buf[..n]) {
+            break Err(err);
+        }
+    };
+    if let Err(err) = copied.and_then(|_| output.sync_all()) {
+        drop(output);
+        let _ = std::fs::remove_file(dest);
         return Err(err);
     }
     Ok(())
@@ -1515,11 +1580,114 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pending-notices.json");
         std::fs::create_dir(&path).unwrap();
-        assert!(matches!(load_store(&path), NoticeLoad::Corrupt { .. }));
         assert!(
-            !matches!(load_store(&path), NoticeLoad::Ready(_)),
-            "a directory is not a list of notices"
+            matches!(load_store(&path), NoticeLoad::CorruptUnmoved { .. }),
+            "a directory is not moved or parsed as notices"
         );
+        assert!(path.is_dir());
+    }
+
+    #[test]
+    fn exhausted_aside_names_leave_the_original_and_every_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pending-notices.json");
+        for n in 0..10_000u32 {
+            std::fs::write(aside_name(&path, n), format!("seed-{n}")).unwrap();
+        }
+        std::fs::write(&path, b"ORIGINAL").unwrap();
+        match load_store(&path) {
+            NoticeLoad::CorruptUnmoved { path: left, error } => {
+                assert_eq!(left, path);
+                assert!(
+                    error.contains("10000"),
+                    "the failure says the names ran out: {error}"
+                );
+            }
+            other => panic!("expected an explicit aside failure, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"ORIGINAL");
+        assert_eq!(std::fs::read(aside_name(&path, 0)).unwrap(), b"seed-0");
+        assert_eq!(
+            std::fs::read(aside_name(&path, 9_999)).unwrap(),
+            b"seed-9999"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_permission_error_does_not_replace_the_original_or_an_existing_backup() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pending-notices.json");
+        let backup = aside_name(&path, 0);
+        std::fs::write(&backup, b"KEEP-BACKUP").unwrap();
+        std::fs::write(&path, b"ORIGINAL").unwrap();
+        let mut frozen = std::fs::metadata(dir.path()).unwrap().permissions();
+        frozen.set_mode(0o555);
+        std::fs::set_permissions(dir.path(), frozen.clone()).unwrap();
+        let loaded = load_store(&path);
+        frozen.set_mode(0o755);
+        std::fs::set_permissions(dir.path(), frozen).unwrap();
+        match loaded {
+            NoticeLoad::CorruptUnmoved { path: left, error } => {
+                assert_eq!(left, path);
+                assert!(
+                    error.contains("permission"),
+                    "the failure names the permission error: {error}"
+                );
+            }
+            other => panic!("expected a permission failure, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"ORIGINAL");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"KEEP-BACKUP");
+    }
+
+    #[test]
+    fn an_oversized_notice_file_is_copied_aside_without_being_parsed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pending-notices.json");
+        let mut body = vec![b'x'; STORE_MAX_BYTES as usize + 1];
+        body[0] = b'{';
+        std::fs::write(&path, &body).unwrap();
+        let NoticeLoad::Corrupt { aside } = load_store(&path) else {
+            panic!("the oversized file should be set aside, not parsed");
+        };
+        assert_eq!(std::fs::read(&aside).unwrap(), body);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_store_failure_is_shown_before_a_success_and_does_not_finish_it() {
+        let mut queue = NoticeQueue::default();
+        assert!(queue.accept(success("organized fine")));
+        queue.paint_front_for_test(at(1));
+        assert!(queue.accept(Post {
+            kind: NoticeKind::NoticeStore,
+            class: NoticeClass::Attention,
+            persist: false,
+            text: "could not write the notice file".into(),
+            dedup: Dedup::WhileSameText,
+            suppress: false,
+        }));
+        assert_eq!(queue.front_text(), Some("could not write the notice file"));
+        let texts: Vec<String> = queue.views().into_iter().map(|view| view.text).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "could not write the notice file".to_string(),
+                "organized fine".to_string(),
+            ]
+        );
+        assert!(queue.views()[1].rendered, "the success was already painted");
+        assert_eq!(queue.completed_count(), 0);
+        queue.apply_hide(&hide_orphan(true));
+        assert_eq!(queue.front_text(), Some("could not write the notice file"));
+        assert!(!queue.close_elapsed(at(10_000)));
+        assert_eq!(queue.completed_count(), 0);
+        assert!(queue
+            .views()
+            .iter()
+            .any(|view| view.text == "organized fine"));
     }
 
     impl NoticeQueue {

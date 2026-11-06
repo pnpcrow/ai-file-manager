@@ -182,6 +182,18 @@ impl AiCommanderApp {
         if let Some(text) = config.notices_unreadable_notice(is_ko) {
             needle3.announce_persisted_issue("store:unreadable", text);
         }
+        if let Some(err) = needle3.notice_backup_error() {
+            let text = if is_ko {
+                format!(
+                    "⚠ 손상된 안내 파일을 따로 보관하지 못했습니다. 원본은 지우거나 덮지 않았습니다. ({err})"
+                )
+            } else {
+                format!(
+                    "⚠ Could not set the damaged notice file aside. The original was not deleted or replaced. ({err})"
+                )
+            };
+            needle3.announce_persisted_issue("store:backup", text);
+        }
         let status_text = match config.save_blocked_reason() {
             Some(reason) if config.language == Language::Korean => format!(
                 "⚠ 설정 파일을 읽지 못했고 백업도 만들지 못해, 원본을 지키려고 이번 실행에서는 설정을 저장하지 않습니다. ({})",
@@ -6031,7 +6043,18 @@ mod notice_store_tests {
             "{}",
             app.status_text
         );
-        assert_eq!(app.needle3.status_line(), Some("could not move report.txt"));
+        let queued = app.needle3.queued_notice_texts();
+        assert!(
+            app.needle3.status_line().unwrap().contains("읽지 못해"),
+            "the read failure is in front, not behind the saved warning: {queued:?}"
+        );
+        assert!(
+            queued
+                .iter()
+                .any(|text| text.contains("could not move report.txt")),
+            "the warning kept only in the side file is still in the queue: {queued:?}"
+        );
+        assert!(!app.needle3.front_notice_rendered());
         perms.set_mode(0o600);
         std::fs::set_permissions(&store, perms).unwrap();
         assert_eq!(std::fs::read(&store).unwrap(), b"ORIGINAL");
