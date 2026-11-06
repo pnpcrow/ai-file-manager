@@ -402,14 +402,24 @@ pub struct Needle3Engine {
     notice_queue: NoticeQueue,
     /// `pending-notices.json`, when this session has a data folder.
     notice_path: Option<PathBuf>,
-    /// The primary file was there but could not be read. It is not replaced.
-    /// New attention notices go to the `.held` file beside it.
+    /// The primary file must not be opened for writing. It could not be read,
+    /// or it is damaged and could not be moved aside. New attention notices
+    /// go to the `.held` file beside it.
     notice_store_blocked: bool,
+    /// The primary file could not be read. Distinct from
+    /// [`Self::notice_store_blocked`]: a damaged file left in place is blocked
+    /// too, but its startup sentence is the backup failure, not the read failure.
+    notice_read_failed: bool,
+    /// The side file itself could not be read or moved aside. Do not replace
+    /// or delete it. Together with a blocked primary, a save can only warn.
+    held_preserve: bool,
     /// The `.held` file contributed notices at load.
     notice_held_restored: bool,
     /// Bookkeeping from the files loaded this session.
     primary_generation: u64,
     absorbed_held: u64,
+    absorbed_zero: bool,
+    saw_generation_zero_held: bool,
     held_generation: u64,
     retired_ids: HashSet<String>,
     loaded_ids: HashSet<String>,
@@ -469,9 +479,13 @@ impl Default for Needle3Engine {
             notice_queue: NoticeQueue::default(),
             notice_path: None,
             notice_store_blocked: false,
+            notice_read_failed: false,
+            held_preserve: false,
             notice_held_restored: false,
             primary_generation: 0,
             absorbed_held: 0,
+            absorbed_zero: false,
+            saw_generation_zero_held: false,
             held_generation: 0,
             retired_ids: HashSet::new(),
             loaded_ids: HashSet::new(),
@@ -500,9 +514,25 @@ impl Needle3Engine {
     /// The primary notice file, when this session could read neither its
     /// bytes nor treat it as missing. The path is the original file.
     pub fn unreadable_notice_file(&self) -> Option<PathBuf> {
-        self.notice_store_blocked
+        self.notice_read_failed
             .then(|| self.notice_path.clone())
             .flatten()
+    }
+
+    /// The sentence for a damaged notice file that could not be moved aside.
+    /// `None` when that did not happen. The sentence says the original was
+    /// not replaced; saving it must not then replace the original.
+    pub fn backup_failure_notice(&self) -> Option<String> {
+        let err = self.notice_backup_error.as_deref()?;
+        Some(if self.notice_ko {
+            format!(
+                "⚠ 손상된 안내 파일을 따로 보관하지 못했습니다. 원본은 지우거나 덮지 않았습니다. ({err})"
+            )
+        } else {
+            format!(
+                "⚠ Could not set the damaged notice file aside. The original was not deleted or replaced. ({err})"
+            )
+        })
     }
 
     /// The `.held` file from an earlier session contributed notices at load.
@@ -534,7 +564,6 @@ impl Needle3Engine {
         let corrupt = match &primary {
             crate::notice_queue::NoticeLoad::Corrupt { aside } => Some(aside.clone()),
             crate::notice_queue::NoticeLoad::CorruptUnmoved { error, .. } => {
-                self.notice_store_blocked = true;
                 self.notice_backup_error = Some(error.clone());
                 None
             }
@@ -548,10 +577,21 @@ impl Needle3Engine {
             },
         };
         let plan = crate::notice_queue::plan_restore(&primary, &held);
-        self.notice_store_blocked = plan.primary_unreadable;
+        // The plan is the only source of the block. Assigning it from
+        // `primary_unreadable` alone clears a damaged file that could not
+        // be moved aside, and the next save then replaces that file.
+        self.notice_store_blocked = plan.primary_protected;
+        self.notice_read_failed = plan.primary_unreadable;
+        self.held_preserve = matches!(
+            held,
+            crate::notice_queue::NoticeLoad::Unreadable
+                | crate::notice_queue::NoticeLoad::CorruptUnmoved { .. }
+        );
         self.notice_held_restored = plan.held_contributed;
         self.primary_generation = plan.primary_generation;
         self.absorbed_held = plan.absorbed_held;
+        self.absorbed_zero = plan.absorbed_zero;
+        self.saw_generation_zero_held = plan.saw_generation_zero_held;
         self.held_generation = plan.held_generation;
         self.retired_ids = plan.retired.iter().cloned().collect();
         self.notice_queue.restore(&plan.notices, hide);
@@ -568,6 +608,13 @@ impl Needle3Engine {
     /// not opened for writing. `Err` means nothing was saved: the caller must
     /// not treat that as a successful store. Does not move user files.
     pub fn write_notice_file(&mut self) -> Result<(), String> {
+        if self.notice_store_blocked && self.held_preserve {
+            // Both copies stay as they are. There is no third file that can
+            // take this session's notices, so the warning lives in memory.
+            let err = "the notice file and its side file were both left unchanged".to_string();
+            self.remember_save_failure(&err);
+            return Err(err);
+        }
         let Some(path) = self.notice_write_path() else {
             return Ok(());
         };
@@ -585,7 +632,10 @@ impl Needle3Engine {
                 Ok(())
             }
             Err(err) => {
-                if !self.notice_store_blocked {
+                // A side file we could not read stays untouched. The primary
+                // write already failed without replacing it, so there is
+                // nowhere safe to put this session's notices.
+                if !self.notice_store_blocked && !self.held_preserve {
                     let held = crate::notice_queue::held_store_path(
                         self.notice_path.as_deref().unwrap_or(path.as_path()),
                     );
@@ -637,6 +687,7 @@ impl Needle3Engine {
         crate::notice_queue::StoreSnapshot {
             generation,
             absorbed_held: self.absorbed_held.max(self.held_generation),
+            absorbed_zero: self.absorbed_zero || self.saw_generation_zero_held,
             retired,
             notices,
         }
@@ -649,6 +700,7 @@ impl Needle3Engine {
             self.primary_generation = snapshot.generation;
             self.absorbed_held = snapshot.absorbed_held;
         }
+        self.absorbed_zero = snapshot.absorbed_zero;
         self.retired_ids = snapshot.retired.iter().cloned().collect();
         self.loaded_ids = snapshot
             .notices
@@ -698,7 +750,11 @@ impl Needle3Engine {
 
     /// Removes the side file after the primary commit. Failure leaves the
     /// side file in place; the primary generation is what keeps it stale.
+    /// A side file that could not be read or moved aside is not removed.
     fn discard_held_file(&self) -> Result<(), String> {
+        if self.held_preserve {
+            return Ok(());
+        }
         let Some(primary) = &self.notice_path else {
             return Ok(());
         };
@@ -7545,6 +7601,460 @@ mod tests {
         format!(
             r#"{{"kind":"rename_apply","class":"attention","text":"{text}","dedup":["{key}"]}}"#
         )
+    }
+
+    fn load_announced(path: &Path) -> Needle3Engine {
+        let mut n3 = Needle3Engine::default();
+        n3.set_notice_language(true);
+        n3.set_notice_path(Some(path.to_path_buf()));
+        assert!(
+            n3.load_notice_file(&NoticeHide::default()).is_none(),
+            "a backup that did not move the original does not return an aside path"
+        );
+        if let Some(text) = n3.backup_failure_notice() {
+            n3.announce_persisted_issue("store:backup", text);
+        }
+        n3
+    }
+
+    fn assert_notice_bytes(path: &Path, expected: &[u8]) {
+        assert_eq!(
+            fs::read(path).unwrap(),
+            expected,
+            "notice bytes at {} changed",
+            path.display()
+        );
+    }
+
+    /// Damaged original, and every aside name is already taken. Startup
+    /// queues the backup failure, auto-save and an explicit save both run,
+    /// and a new warning is kept beside the original. The original and the
+    /// existing backups stay byte for byte, including across restart.
+    #[test]
+    fn exhausted_aside_names_do_not_let_a_save_replace_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("keep.txt");
+        fs::write(&notes, b"KEEP").unwrap();
+        let store = dir.path().join("pending-notices.json");
+        let original = b"ORIGINAL-DAMAGED";
+        fs::write(&store, original).unwrap();
+        fs::write(dir.path().join("pending-notices.json.corrupt"), b"seed-0").unwrap();
+        fs::write(
+            dir.path().join("pending-notices.json.9999.corrupt"),
+            b"seed-9999",
+        )
+        .unwrap();
+        for n in 1..9_999u32 {
+            fs::write(
+                dir.path().join(format!("pending-notices.json.{n}.corrupt")),
+                format!("seed-{n}"),
+            )
+            .unwrap();
+        }
+
+        let mut n3 = load_announced(&store);
+        assert!(n3.unreadable_notice_file().is_none());
+        assert!(n3
+            .queued_notice_texts()
+            .iter()
+            .any(|text| text.contains("덮지 않았습니다")));
+        assert!(!n3.front_notice_rendered());
+        assert!(n3.write_notice_file().is_ok());
+        n3.post_notice(Post {
+            kind: NoticeKind::RenameApply,
+            class: NoticeClass::Attention,
+            persist: true,
+            text: "could not move report.txt".into(),
+            dedup: Dedup::Lifetime(vec!["fail:report".into()]),
+            suppress: false,
+        });
+        assert!(n3.write_notice_file().is_ok());
+        assert_notice_bytes(&store, original);
+        assert_notice_bytes(&dir.path().join("pending-notices.json.corrupt"), b"seed-0");
+        assert_notice_bytes(
+            &dir.path().join("pending-notices.json.9999.corrupt"),
+            b"seed-9999",
+        );
+        assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
+        let held = dir.path().join("pending-notices.json.held");
+        let held_bytes = fs::read_to_string(&held).unwrap();
+        assert!(
+            held_bytes.contains("could not move report.txt"),
+            "{held_bytes}"
+        );
+        assert!(held_bytes.contains("덮지 않았습니다"), "{held_bytes}");
+        assert!(
+            !fs::read_to_string(&store).unwrap().contains("덮지"),
+            "the original must not contain the sentence that says it was not overwritten"
+        );
+
+        for _ in 0..2 {
+            let again = load_announced(&store);
+            let texts = again.queued_notice_texts();
+            assert!(texts.iter().any(|text| text.contains("덮지 않았습니다")));
+            assert!(texts.iter().any(|text| text.contains("report.txt")));
+            assert_notice_bytes(&store, original);
+            assert_notice_bytes(&dir.path().join("pending-notices.json.corrupt"), b"seed-0");
+            assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
+        }
+    }
+
+    /// The directory cannot accept a backup name or a side file. The
+    /// original and the existing backup stay, and the failure is explicit.
+    #[cfg(unix)]
+    #[test]
+    fn a_permission_failure_does_not_let_a_save_replace_the_original() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("keep.txt");
+        fs::write(&notes, b"KEEP").unwrap();
+        let store = dir.path().join("pending-notices.json");
+        let backup = dir.path().join("pending-notices.json.corrupt");
+        let original = b"ORIGINAL-DAMAGED";
+        fs::write(&store, original).unwrap();
+        fs::write(&backup, b"KEEP-BACKUP").unwrap();
+        let mut frozen = fs::metadata(dir.path()).unwrap().permissions();
+        frozen.set_mode(0o555);
+        fs::set_permissions(dir.path(), frozen).unwrap();
+        let _thaw = ResetDirMode(dir.path().to_path_buf());
+
+        let mut n3 = load_announced(&store);
+        let err = n3.write_notice_file().unwrap_err();
+        assert!(n3.notice_save_error().is_some(), "{err}");
+        n3.post_notice(Post {
+            kind: NoticeKind::RenameApply,
+            class: NoticeClass::Attention,
+            persist: true,
+            text: "could not move report.txt".into(),
+            dedup: Dedup::Lifetime(vec!["fail:report".into()]),
+            suppress: false,
+        });
+        assert!(n3.write_notice_file().is_err());
+        let texts = n3.queued_notice_texts();
+        assert!(texts.iter().any(|text| text.contains("덮지 않았습니다")));
+        assert!(texts.iter().any(|text| text.contains("쓰지 못했습니다")));
+        assert!(texts.iter().any(|text| text.contains("report.txt")));
+        assert_notice_bytes(&store, original);
+        assert_notice_bytes(&backup, b"KEEP-BACKUP");
+        assert!(!dir.path().join("pending-notices.json.held").exists());
+        assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
+        assert!(
+            !fs::read_to_string(&store).unwrap().contains("덮지"),
+            "the warning must not have been written into the original"
+        );
+
+        let again = load_announced(&store);
+        assert!(again
+            .queued_notice_texts()
+            .iter()
+            .any(|text| text.contains("덮지 않았습니다")));
+        assert!(
+            !again
+                .queued_notice_texts()
+                .iter()
+                .any(|text| text.contains("report.txt")),
+            "a warning that could not be written does not reappear as a saved notice"
+        );
+        assert_notice_bytes(&store, original);
+        assert_notice_bytes(&backup, b"KEEP-BACKUP");
+        assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
+    }
+
+    /// Copying the damaged file fails before any byte is moved. The original
+    /// path stays what it was, the existing backup stays, and a new warning
+    /// is written beside it.
+    #[test]
+    fn a_copy_failure_does_not_let_a_save_replace_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("keep.txt");
+        fs::write(&notes, b"KEEP").unwrap();
+        let store = dir.path().join("pending-notices.json");
+        fs::create_dir(&store).unwrap();
+        let payload = store.join("payload");
+        fs::write(&payload, b"ORIGINAL-DAMAGED").unwrap();
+        let backup = dir.path().join("pending-notices.json.corrupt");
+        fs::write(&backup, b"KEEP-BACKUP").unwrap();
+
+        let mut n3 = load_announced(&store);
+        assert!(n3.backup_failure_notice().is_some());
+        assert!(n3.write_notice_file().is_ok());
+        n3.post_notice(Post {
+            kind: NoticeKind::RenameApply,
+            class: NoticeClass::Attention,
+            persist: true,
+            text: "could not move report.txt".into(),
+            dedup: Dedup::Lifetime(vec!["fail:report".into()]),
+            suppress: false,
+        });
+        assert!(n3.write_notice_file().is_ok());
+        assert!(store.is_dir(), "the original path is still the directory");
+        assert_eq!(fs::read(&payload).unwrap(), b"ORIGINAL-DAMAGED");
+        assert_notice_bytes(&backup, b"KEEP-BACKUP");
+        assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
+        let held = fs::read_to_string(dir.path().join("pending-notices.json.held")).unwrap();
+        assert!(held.contains("report.txt"), "{held}");
+        assert!(held.contains("덮지 않았습니다"), "{held}");
+
+        let again = load_announced(&store);
+        assert!(again
+            .queued_notice_texts()
+            .iter()
+            .any(|text| text.contains("report.txt")));
+        assert!(store.is_dir());
+        assert_eq!(fs::read(&payload).unwrap(), b"ORIGINAL-DAMAGED");
+        assert_notice_bytes(&backup, b"KEEP-BACKUP");
+    }
+
+    /// An old primary and a generation-0 side file. Resolving a failure and
+    /// saving must keep that failure from returning on later starts, including
+    /// when the old side file is still on disk. A warning that was only in
+    /// the side file stays.
+    #[test]
+    fn an_old_primary_and_generation_zero_side_file_do_not_revive_a_resolved_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("keep.txt");
+        fs::write(&notes, b"KEEP").unwrap();
+        let store = dir.path().join("pending-notices.json");
+        let held = dir.path().join("pending-notices.json.held");
+        let old_primary = format!(
+            r#"{{"version":1,"pending":[{},{}]}}"#,
+            attention_json("could not move a", "fail:a"),
+            attention_json("still open other", "fail:other"),
+        );
+        let old_held = format!(
+            r#"{{"version":1,"pending":[{},{}]}}"#,
+            attention_json("could not move a", "fail:a"),
+            attention_json("kept only in the side file", "fail:unique"),
+        );
+        fs::write(&store, &old_primary).unwrap();
+        fs::write(&held, &old_held).unwrap();
+
+        let mut n3 = Needle3Engine::default();
+        n3.set_notice_path(Some(store.clone()));
+        assert!(n3.load_notice_file(&NoticeHide::default()).is_none());
+        let first = n3.queued_notice_texts();
+        assert!(first.iter().any(|text| text.contains("could not move a")));
+        assert!(first.iter().any(|text| text.contains("still open other")));
+        assert!(first
+            .iter()
+            .any(|text| text.contains("kept only in the side file")));
+        n3.post_notice(Post {
+            kind: NoticeKind::RenameOrphan,
+            class: NoticeClass::Success,
+            persist: false,
+            text: "restored a".into(),
+            dedup: Dedup::Lifetime(vec!["ok:a".into()]),
+            suppress: false,
+        });
+        assert!(n3.write_notice_file().is_ok());
+        let committed = fs::read(&store).unwrap();
+        let committed_text = String::from_utf8(committed.clone()).unwrap();
+        assert!(
+            committed_text.contains("kept only in the side file"),
+            "{committed_text}"
+        );
+        assert!(committed_text.contains("absorbed_zero"), "{committed_text}");
+        fs::write(&held, &old_held).unwrap();
+
+        for _ in 0..2 {
+            let mut next = Needle3Engine::default();
+            next.set_notice_path(Some(store.clone()));
+            assert!(next.load_notice_file(&NoticeHide::default()).is_none());
+            let texts = next.queued_notice_texts();
+            assert!(
+                !texts.iter().any(|text| text.contains("could not move a")),
+                "{texts:?}"
+            );
+            assert!(texts.iter().any(|text| text.contains("still open other")));
+            assert!(texts
+                .iter()
+                .any(|text| text.contains("kept only in the side file")));
+            assert_eq!(
+                texts
+                    .iter()
+                    .filter(|text| text.contains("kept only"))
+                    .count(),
+                1,
+                "{texts:?}"
+            );
+            assert!(next.write_notice_file().is_ok());
+            fs::write(&held, &old_held).unwrap();
+            assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
+        }
+    }
+
+    /// The old primary already omitted a failure, and the generation-0 side
+    /// file still has it plus a warning the primary never stored. The warning
+    /// is kept. After this session resolves the failure and saves, the
+    /// leftover side file does not bring the failure back.
+    #[test]
+    fn a_generation_zero_side_file_keeps_its_own_warning_after_a_failure_is_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("keep.txt");
+        fs::write(&notes, b"KEEP").unwrap();
+        let store = dir.path().join("pending-notices.json");
+        let held = dir.path().join("pending-notices.json.held");
+        let old_primary = format!(
+            r#"{{"version":1,"pending":[{}]}}"#,
+            attention_json("still open other", "fail:other"),
+        );
+        let old_held = format!(
+            r#"{{"version":1,"pending":[{},{}]}}"#,
+            attention_json("could not move a", "fail:a"),
+            attention_json("kept only in the side file", "fail:unique"),
+        );
+        fs::write(&store, &old_primary).unwrap();
+        fs::write(&held, &old_held).unwrap();
+
+        let mut n3 = Needle3Engine::default();
+        n3.set_notice_path(Some(store.clone()));
+        assert!(n3.load_notice_file(&NoticeHide::default()).is_none());
+        let first = n3.queued_notice_texts();
+        assert!(
+            first.iter().any(|text| text.contains("could not move a")),
+            "without a retired record this copy is kept, not discarded: {first:?}"
+        );
+        assert!(first
+            .iter()
+            .any(|text| text.contains("kept only in the side file")));
+        n3.post_notice(Post {
+            kind: NoticeKind::RenameOrphan,
+            class: NoticeClass::Success,
+            persist: false,
+            text: "restored a".into(),
+            dedup: Dedup::Lifetime(vec!["ok:a".into()]),
+            suppress: false,
+        });
+        assert!(n3.write_notice_file().is_ok());
+        fs::write(&held, &old_held).unwrap();
+
+        for _ in 0..2 {
+            let mut next = Needle3Engine::default();
+            next.set_notice_path(Some(store.clone()));
+            assert!(next.load_notice_file(&NoticeHide::default()).is_none());
+            let texts = next.queued_notice_texts();
+            assert!(!texts.iter().any(|text| text.contains("could not move a")));
+            assert!(texts.iter().any(|text| text.contains("still open other")));
+            assert!(texts
+                .iter()
+                .any(|text| text.contains("kept only in the side file")));
+            assert!(next.write_notice_file().is_ok());
+            fs::write(&held, &old_held).unwrap();
+            assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
+        }
+    }
+
+    /// The primary can be read and cannot be written. The new warning and
+    /// the resolution go to the side file. A later start does not bring the
+    /// resolved failure back, and the primary bytes stay.
+    #[cfg(unix)]
+    #[test]
+    fn a_readable_primary_that_cannot_be_written_keeps_new_warnings_beside_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("keep.txt");
+        fs::write(&notes, b"KEEP").unwrap();
+        let store = dir.path().join("pending-notices.json");
+        let body = format!(
+            r#"{{"version":1,"pending":[{},{}]}}"#,
+            attention_json("could not move a", "fail:a"),
+            attention_json("still open other", "fail:other"),
+        );
+        fs::write(&store, &body).unwrap();
+        let mut readonly = fs::metadata(&store).unwrap().permissions();
+        readonly.set_mode(0o444);
+        fs::set_permissions(&store, readonly).unwrap();
+
+        let mut n3 = Needle3Engine::default();
+        n3.set_notice_path(Some(store.clone()));
+        assert!(n3.load_notice_file(&NoticeHide::default()).is_none());
+        assert!(n3.unreadable_notice_file().is_none());
+        n3.post_notice(Post {
+            kind: NoticeKind::RenameOrphan,
+            class: NoticeClass::Success,
+            persist: false,
+            text: "restored a".into(),
+            dedup: Dedup::Lifetime(vec!["ok:a".into()]),
+            suppress: false,
+        });
+        n3.post_notice(Post {
+            kind: NoticeKind::RenameApply,
+            class: NoticeClass::Attention,
+            persist: true,
+            text: "could not move c".into(),
+            dedup: Dedup::Lifetime(vec!["fail:c".into()]),
+            suppress: false,
+        });
+        assert!(n3.write_notice_file().is_ok());
+        assert_eq!(fs::read(&store).unwrap(), body.as_bytes());
+        assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
+        let held = dir.path().join("pending-notices.json.held");
+        assert!(held.is_file());
+
+        for _ in 0..2 {
+            let mut next = Needle3Engine::default();
+            next.set_notice_path(Some(store.clone()));
+            assert!(next.load_notice_file(&NoticeHide::default()).is_none());
+            let texts = next.queued_notice_texts();
+            assert!(!texts.iter().any(|text| text.contains("could not move a")));
+            assert!(texts.iter().any(|text| text.contains("still open other")));
+            assert!(texts.iter().any(|text| text.contains("could not move c")));
+            assert_eq!(fs::read(&store).unwrap(), body.as_bytes());
+            assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
+        }
+    }
+
+    /// When the primary and the side file both cannot be written, the new
+    /// warning stays in memory and neither file changes.
+    #[cfg(unix)]
+    #[test]
+    fn a_primary_and_side_file_that_cannot_be_written_stay_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("keep.txt");
+        fs::write(&notes, b"KEEP").unwrap();
+        let store = dir.path().join("pending-notices.json");
+        let body = format!(
+            r#"{{"version":1,"pending":[{}]}}"#,
+            attention_json("still open other", "fail:other"),
+        );
+        fs::write(&store, &body).unwrap();
+        let mut readonly = fs::metadata(&store).unwrap().permissions();
+        readonly.set_mode(0o444);
+        fs::set_permissions(&store, readonly).unwrap();
+        let mut frozen = fs::metadata(dir.path()).unwrap().permissions();
+        frozen.set_mode(0o555);
+        fs::set_permissions(dir.path(), frozen).unwrap();
+        let _thaw = ResetDirMode(dir.path().to_path_buf());
+
+        let mut n3 = Needle3Engine::default();
+        n3.set_notice_path(Some(store.clone()));
+        assert!(n3.load_notice_file(&NoticeHide::default()).is_none());
+        n3.post_notice(Post {
+            kind: NoticeKind::RenameApply,
+            class: NoticeClass::Attention,
+            persist: true,
+            text: "could not move c".into(),
+            dedup: Dedup::Lifetime(vec!["fail:c".into()]),
+            suppress: false,
+        });
+        let err = n3.write_notice_file().unwrap_err();
+        assert!(n3.notice_save_error().is_some(), "{err}");
+        assert!(n3
+            .queued_notice_texts()
+            .iter()
+            .any(|text| text.contains("쓰지 못했습니다")));
+        assert!(n3
+            .queued_notice_texts()
+            .iter()
+            .any(|text| text.contains("could not move c")));
+
+        let mut open = fs::metadata(dir.path()).unwrap().permissions();
+        open.set_mode(0o755);
+        fs::set_permissions(dir.path(), open).unwrap();
+        assert_eq!(fs::read(&store).unwrap(), body.as_bytes());
+        assert!(!dir.path().join("pending-notices.json.held").exists());
+        assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
     }
 
     /// Primary commit is the authority. A `.held` file from an older

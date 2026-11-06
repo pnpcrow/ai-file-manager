@@ -182,16 +182,7 @@ impl AiCommanderApp {
         if let Some(text) = config.notices_unreadable_notice(is_ko) {
             needle3.announce_persisted_issue("store:unreadable", text);
         }
-        if let Some(err) = needle3.notice_backup_error() {
-            let text = if is_ko {
-                format!(
-                    "⚠ 손상된 안내 파일을 따로 보관하지 못했습니다. 원본은 지우거나 덮지 않았습니다. ({err})"
-                )
-            } else {
-                format!(
-                    "⚠ Could not set the damaged notice file aside. The original was not deleted or replaced. ({err})"
-                )
-            };
+        if let Some(text) = needle3.backup_failure_notice() {
             needle3.announce_persisted_issue("store:backup", text);
         }
         let status_text = match config.save_blocked_reason() {
@@ -6059,5 +6050,60 @@ mod notice_store_tests {
         std::fs::set_permissions(&store, perms).unwrap();
         assert_eq!(std::fs::read(&store).unwrap(), b"ORIGINAL");
         assert_eq!(std::fs::read(&notes).unwrap(), b"KEEP");
+    }
+
+    /// Startup queues the backup failure and saves what it can. The damaged
+    /// original is not replaced by that sentence, and a later start still
+    /// sees the same bytes.
+    #[cfg(unix)]
+    #[test]
+    fn a_backup_failure_at_startup_does_not_rewrite_the_original() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("notes.txt");
+        std::fs::write(&notes, b"KEEP").unwrap();
+        let config = AppConfig {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let store = config.notice_queue_path().unwrap();
+        let backup = dir.path().join("pending-notices.json.corrupt");
+        std::fs::write(&store, b"ORIGINAL").unwrap();
+        std::fs::write(&backup, b"KEEP-BACKUP").unwrap();
+        let mut frozen = std::fs::metadata(dir.path()).unwrap().permissions();
+        frozen.set_mode(0o555);
+        std::fs::set_permissions(dir.path(), frozen.clone()).unwrap();
+        let mut app = AiCommanderApp::with_config(dir.path().to_path_buf(), config);
+        let queued = app.needle3.queued_notice_texts();
+        assert!(
+            queued.iter().any(|text| text.contains("덮지 않았습니다")),
+            "{queued:?}"
+        );
+        assert!(!app.needle3.front_notice_rendered());
+        assert!(app.needle3.write_notice_file().is_err());
+        frozen.set_mode(0o755);
+        std::fs::set_permissions(dir.path(), frozen).unwrap();
+        assert_eq!(std::fs::read(&store).unwrap(), b"ORIGINAL");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"KEEP-BACKUP");
+        assert_eq!(std::fs::read(&notes).unwrap(), b"KEEP");
+        assert!(!std::fs::read_to_string(&store).unwrap().contains("덮지"));
+
+        let mut frozen = std::fs::metadata(dir.path()).unwrap().permissions();
+        frozen.set_mode(0o555);
+        std::fs::set_permissions(dir.path(), frozen.clone()).unwrap();
+        let config = AppConfig {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let again = AiCommanderApp::with_config(dir.path().to_path_buf(), config);
+        assert!(again
+            .needle3
+            .queued_notice_texts()
+            .iter()
+            .any(|text| text.contains("덮지 않았습니다")));
+        frozen.set_mode(0o755);
+        std::fs::set_permissions(dir.path(), frozen).unwrap();
+        assert_eq!(std::fs::read(&store).unwrap(), b"ORIGINAL");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"KEEP-BACKUP");
     }
 }

@@ -228,10 +228,17 @@ struct Stored {
 /// closed). A newer `.held` generation still has warnings the primary commit
 /// does not, and those are merged. `retired` is the set of identities this
 /// snapshot has dropped, so a stale side file cannot bring them back.
+///
+/// `absorbed_zero` records that a generation-0 side file, the shape written
+/// before generations existed, was already considered by this commit. A
+/// later leftover of that same file is not merged again. Open warnings from
+/// it were copied into the commit first; this flag does not drop a side
+/// file this commit has never seen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreSnapshot {
     pub generation: u64,
     pub absorbed_held: u64,
+    pub absorbed_zero: bool,
     pub retired: Vec<String>,
     pub notices: Vec<StoredNotice>,
 }
@@ -241,6 +248,7 @@ impl StoreSnapshot {
         Self {
             generation: 0,
             absorbed_held: 0,
+            absorbed_zero: false,
             retired: Vec::new(),
             notices: Vec::new(),
         }
@@ -254,6 +262,9 @@ struct StoreFile {
     generation: u64,
     #[serde(default)]
     absorbed_held: u64,
+    /// A generation-0 side file was already folded into this commit.
+    #[serde(default)]
+    absorbed_zero: bool,
     #[serde(default)]
     retired: Vec<String>,
     pending: Vec<Stored>,
@@ -704,6 +715,7 @@ pub fn load_store(path: &Path) -> NoticeLoad {
     NoticeLoad::Ready(StoreSnapshot {
         generation: file.generation,
         absorbed_held: file.absorbed_held,
+        absorbed_zero: file.absorbed_zero,
         retired: file.retired,
         notices,
     })
@@ -726,7 +738,19 @@ pub struct RestorePlan {
     pub retired: Vec<String>,
     /// A newer `.held` file contributed at least one notice.
     pub held_contributed: bool,
+    /// The primary file could not be read. It must not be replaced, and the
+    /// startup line for this case is the read-failure sentence.
     pub primary_unreadable: bool,
+    /// The primary file must not be replaced or deleted. This is a file that
+    /// could not be read, or a damaged file that could not be moved aside.
+    /// A successful aside is not this: that path is free for a new file.
+    pub primary_protected: bool,
+    /// This commit already folded in a generation-0 side file.
+    pub absorbed_zero: bool,
+    /// This load saw a generation-0 side file. A successful save records
+    /// that on [`StoreSnapshot::absorbed_zero`]. Seeing the file is not
+    /// itself a save.
+    pub saw_generation_zero_held: bool,
 }
 
 pub fn plan_restore(primary: &NoticeLoad, held: &NoticeLoad) -> RestorePlan {
@@ -738,10 +762,19 @@ pub fn plan_restore(primary: &NoticeLoad, held: &NoticeLoad) -> RestorePlan {
         retired: Vec::new(),
         held_contributed: false,
         primary_unreadable: matches!(primary, NoticeLoad::Unreadable),
+        // Unreadable and "damaged but still at the original path" both refuse
+        // a later write. A file that was moved aside does not: its path is free.
+        primary_protected: matches!(
+            primary,
+            NoticeLoad::Unreadable | NoticeLoad::CorruptUnmoved { .. }
+        ),
+        absorbed_zero: false,
+        saw_generation_zero_held: false,
     };
     if let NoticeLoad::Ready(snapshot) = primary {
         plan.primary_generation = snapshot.generation;
         plan.absorbed_held = snapshot.absorbed_held;
+        plan.absorbed_zero = snapshot.absorbed_zero;
         plan.retired = snapshot.retired.clone();
         plan.notices = snapshot.notices.clone();
     }
@@ -752,24 +785,47 @@ pub fn plan_restore(primary: &NoticeLoad, held: &NoticeLoad) -> RestorePlan {
         return plan;
     };
     plan.held_generation = held_snapshot.generation;
-    if plan.primary_unreadable {
-        // The primary bytes are unavailable. The side file is the only
-        // readable copy of notices saved while it could not be written.
+    if held_snapshot.generation == 0 {
+        plan.saw_generation_zero_held = true;
+    }
+    if plan.primary_protected {
+        // No usable primary snapshot. The side file is the only readable
+        // copy of notices saved while the original could not be written.
         plan.notices = held_snapshot.notices.clone();
         plan.retired = held_snapshot.retired.clone();
+        plan.absorbed_zero = held_snapshot.absorbed_zero;
         plan.held_contributed = !held_snapshot.notices.is_empty();
         return plan;
     }
+    // A generation-0 side file has no ordering of its own. Once a commit has
+    // recorded that it folded that file in, merging it again would bring
+    // back a failure that commit already resolved. Open warnings were copied
+    // into the commit before the flag was written. A commit that has not
+    // seen the file still takes identities it does not already have.
+    if held_snapshot.generation == 0 && plan.absorbed_zero {
+        return plan;
+    }
     let stale = held_snapshot.generation > 0 && held_snapshot.generation <= plan.absorbed_held;
-    // Two files from before generations existed (both 0) are not ordered.
-    // Merge identities the primary does not already have. A primary that
-    // has absorbed this generation does not merge it.
     if stale {
         return plan;
     }
-    let pending_ids = identities_of(&plan.notices);
+    if held_snapshot.generation > plan.absorbed_held {
+        // A newer side file is the commit the primary write did not finish.
+        // Its retired set drops what that commit resolved, including a copy
+        // that is still open in the older primary. Its pending set is kept,
+        // even when the older primary had retired the same identity.
+        apply_newer_held(&mut plan, held_snapshot);
+        return plan;
+    }
+    add_missing(&mut plan, held_snapshot);
+    plan
+}
+
+/// Adds side-file notices whose identities are not already open or retired.
+fn add_missing(plan: &mut RestorePlan, held: &StoreSnapshot) {
+    let mut pending_ids = identities_of(&plan.notices);
     let retired: HashSet<&str> = plan.retired.iter().map(String::as_str).collect();
-    for notice in &held_snapshot.notices {
+    for notice in &held.notices {
         let ids = notice_identities(notice);
         let already = ids
             .iter()
@@ -777,10 +833,36 @@ pub fn plan_restore(primary: &NoticeLoad, held: &NoticeLoad) -> RestorePlan {
         if already {
             continue;
         }
+        for id in &ids {
+            pending_ids.insert(id.clone());
+        }
         plan.notices.push(notice.clone());
         plan.held_contributed = true;
     }
-    plan
+}
+
+/// Applies a newer side-file commit on top of a readable primary.
+fn apply_newer_held(plan: &mut RestorePlan, held: &StoreSnapshot) {
+    let held_pending = identities_of(&held.notices);
+    let held_retired: HashSet<&str> = held.retired.iter().map(String::as_str).collect();
+    plan.notices.retain(|notice| {
+        let ids = notice_identities(notice);
+        let covered = ids.iter().all(|id| held_retired.contains(id.as_str()));
+        let reopened = ids.iter().any(|id| held_pending.contains(id));
+        !covered || reopened
+    });
+    let mut retired: HashSet<String> = plan.retired.drain(..).collect();
+    for id in &held.retired {
+        if !held_pending.contains(id) {
+            retired.insert(id.clone());
+        }
+    }
+    for id in &held_pending {
+        retired.remove(id);
+    }
+    plan.retired = retired.into_iter().collect();
+    plan.retired.sort();
+    add_missing(plan, held);
 }
 
 /// Identities of one notice: its dedup keys, or the kind and text when it
@@ -836,8 +918,10 @@ pub fn write_store(path: &Path, snapshot: &StoreSnapshot) -> Result<(), String> 
             dedup: notice.dedup.clone(),
         })
         .collect();
-    let remember =
-        snapshot.generation > 0 || snapshot.absorbed_held > 0 || !snapshot.retired.is_empty();
+    let remember = snapshot.generation > 0
+        || snapshot.absorbed_held > 0
+        || snapshot.absorbed_zero
+        || !snapshot.retired.is_empty();
     if pending.is_empty() && !remember {
         if path.exists() {
             std::fs::remove_file(path).map_err(|err| err.to_string())?;
@@ -851,6 +935,7 @@ pub fn write_store(path: &Path, snapshot: &StoreSnapshot) -> Result<(), String> 
         version: STORE_VERSION,
         generation: snapshot.generation,
         absorbed_held: snapshot.absorbed_held,
+        absorbed_zero: snapshot.absorbed_zero,
         retired: snapshot.retired.clone(),
         pending,
     };
@@ -874,9 +959,9 @@ pub fn held_store_path(primary: &Path) -> PathBuf {
 
 /// A free name for a damaged notice file.
 ///
-/// `n == 0` is `{file}.corrupt`. Later names are `{file}.{secs}-{n}.corrupt`.
-/// Callers skip a name that already exists, so two copies made in the same
-/// second never share a path.
+/// `n == 0` is `{file}.corrupt`. Later tries are `{file}.{n}.corrupt`.
+/// The number is a counter, not a clock, so two tries in the same second
+/// do not share a path. Callers skip a name that already exists.
 fn aside_name(path: &Path, n: u32) -> PathBuf {
     let name = path
         .file_name()
@@ -1521,6 +1606,7 @@ mod tests {
         StoreSnapshot {
             generation,
             absorbed_held: absorbed,
+            absorbed_zero: false,
             retired: retired.iter().map(|s| (*s).to_string()).collect(),
             notices,
         }
@@ -1571,8 +1657,101 @@ mod tests {
         let only_held = snap(4, 0, &[], vec![noted("only beside", "fail:beside")]);
         let planned = plan_restore(&NoticeLoad::Unreadable, &NoticeLoad::Ready(only_held));
         assert!(planned.primary_unreadable);
+        assert!(planned.primary_protected);
         assert_eq!(planned.notices[0].text, "only beside");
         assert!(planned.held_contributed);
+    }
+
+    #[test]
+    fn a_damaged_file_left_in_place_is_protected_without_a_read_failure() {
+        let held = snap(2, 0, &[], vec![noted("kept beside", "fail:beside")]);
+        let planned = plan_restore(
+            &NoticeLoad::CorruptUnmoved {
+                path: PathBuf::from("pending-notices.json"),
+                error: "could not set aside".into(),
+            },
+            &NoticeLoad::Ready(held),
+        );
+        assert!(planned.primary_protected);
+        assert!(
+            !planned.primary_unreadable,
+            "failing to move a damaged file is not a read failure"
+        );
+        assert_eq!(planned.notices[0].text, "kept beside");
+    }
+
+    #[test]
+    fn a_generation_zero_side_file_keeps_a_new_warning_until_it_is_absorbed() {
+        let primary = snap(0, 0, &[], vec![noted("still open other", "fail:other")]);
+        let held = snap(
+            0,
+            0,
+            &[],
+            vec![
+                noted("could not move a", "fail:a"),
+                noted("kept only in the side file", "fail:unique"),
+            ],
+        );
+        let planned = plan_restore(
+            &NoticeLoad::Ready(primary.clone()),
+            &NoticeLoad::Ready(held.clone()),
+        );
+        let texts: Vec<&str> = planned.notices.iter().map(|n| n.text.as_str()).collect();
+        assert!(texts.contains(&"still open other"), "{texts:?}");
+        assert!(texts.contains(&"could not move a"), "{texts:?}");
+        assert!(texts.contains(&"kept only in the side file"), "{texts:?}");
+        assert!(planned.saw_generation_zero_held);
+        assert!(!planned.absorbed_zero);
+
+        let mut absorbed = primary.clone();
+        absorbed.generation = 1;
+        absorbed.absorbed_zero = true;
+        absorbed.retired = vec!["fail:a".into()];
+        absorbed.notices = vec![
+            noted("still open other", "fail:other"),
+            noted("kept only in the side file", "fail:unique"),
+        ];
+        let planned = plan_restore(&NoticeLoad::Ready(absorbed), &NoticeLoad::Ready(held));
+        let texts: Vec<&str> = planned.notices.iter().map(|n| n.text.as_str()).collect();
+        assert!(!texts.contains(&"could not move a"), "{texts:?}");
+        assert!(texts.contains(&"still open other"), "{texts:?}");
+        assert!(texts.contains(&"kept only in the side file"), "{texts:?}");
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|text| text.contains("kept only"))
+                .count(),
+            1,
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn a_newer_side_file_drops_a_failure_the_primary_still_has_open() {
+        let primary = snap(
+            1,
+            0,
+            &[],
+            vec![
+                noted("could not move a", "fail:a"),
+                noted("still open other", "fail:other"),
+            ],
+        );
+        let held = snap(
+            2,
+            0,
+            &["fail:a"],
+            vec![
+                noted("still open other", "fail:other"),
+                noted("could not move c", "fail:c"),
+            ],
+        );
+        let planned = plan_restore(&NoticeLoad::Ready(primary), &NoticeLoad::Ready(held));
+        let texts: Vec<&str> = planned.notices.iter().map(|n| n.text.as_str()).collect();
+        assert!(!texts.contains(&"could not move a"), "{texts:?}");
+        assert!(texts.contains(&"still open other"), "{texts:?}");
+        assert!(texts.contains(&"could not move c"), "{texts:?}");
+        assert!(planned.retired.iter().any(|id| id == "fail:a"));
     }
 
     #[test]
