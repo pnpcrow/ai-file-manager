@@ -107,9 +107,11 @@ impl NoticeKind {
     ///   fails while resolving conflicts is [`Self::ConflictResolved`] and
     ///   does persist. The scan line itself never moves a file.
     ///
-    /// [`Self::NoticeStore`] is also omitted. It is the warning that this
-    /// save failed, shown in the current session. It is not a failed move,
-    /// and writing it out would be the save that just failed.
+    /// [`Self::NoticeStore`] may be written when the caller asks. That is the
+    /// one-shot "the notice file was damaged" or "it could not be read"
+    /// result, which must stay until the user closes it. The warning that
+    /// this very save failed is posted with `persist: false`, so it is not
+    /// written by the save that just failed.
     fn may_persist(self) -> bool {
         matches!(
             self,
@@ -119,6 +121,7 @@ impl NoticeKind {
                 | Self::RenameUndo
                 | Self::ConflictResolved
                 | Self::RenameOrphan
+                | Self::NoticeStore
         )
     }
 
@@ -216,9 +219,43 @@ struct Stored {
     dedup: Vec<String>,
 }
 
+/// One committed snapshot of the notice file.
+///
+/// `generation` increases on every successful write. `absorbed_held` is the
+/// newest `.held` generation this primary snapshot already accounts for.
+/// A `.held` file at or below that generation is stale: its notices were
+/// either saved into this snapshot or deliberately left out (resolved or
+/// closed). A newer `.held` generation still has warnings the primary commit
+/// does not, and those are merged. `retired` is the set of identities this
+/// snapshot has dropped, so a stale side file cannot bring them back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreSnapshot {
+    pub generation: u64,
+    pub absorbed_held: u64,
+    pub retired: Vec<String>,
+    pub notices: Vec<StoredNotice>,
+}
+
+impl StoreSnapshot {
+    pub fn empty() -> Self {
+        Self {
+            generation: 0,
+            absorbed_held: 0,
+            retired: Vec::new(),
+            notices: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct StoreFile {
     version: u32,
+    #[serde(default)]
+    generation: u64,
+    #[serde(default)]
+    absorbed_held: u64,
+    #[serde(default)]
+    retired: Vec<String>,
     pending: Vec<Stored>,
 }
 
@@ -232,7 +269,7 @@ const STORE_MAX_BYTES: u64 = 256 * 1024;
 pub enum NoticeLoad {
     Missing,
     /// Parsed. The caller decides what is still worth showing.
-    Ready(Vec<StoredNotice>),
+    Ready(StoreSnapshot),
     /// The file is there but could not be read. Do not replace it.
     Unreadable,
     /// Not valid. Moved aside (or the path itself, if it could not be moved).
@@ -634,14 +671,144 @@ pub fn load_store(path: &Path) -> NoticeLoad {
             dedup: stored.dedup,
         });
     }
-    NoticeLoad::Ready(notices)
+    NoticeLoad::Ready(StoreSnapshot {
+        generation: file.generation,
+        absorbed_held: file.absorbed_held,
+        retired: file.retired,
+        notices,
+    })
 }
 
-/// Writes the notices that must survive exit, or removes the file when
-/// there are none. Best effort: a failure leaves the previous file as it was
-/// (`write_file_atomically` does not replace it with a partial write).
-pub fn write_store(path: &Path, notices: &[StoredNotice]) -> Result<(), String> {
-    if notices.is_empty() {
+/// How to rebuild the queue from a primary file and a side file.
+///
+/// The primary snapshot is authoritative for everything it lists and
+/// everything it has retired. A `.held` file is merged only when its
+/// generation is newer than `absorbed_held`: those are warnings saved
+/// because the primary write did not commit them. An older `.held` file
+/// is left on disk and not merged, so a resolved failure in it does not
+/// come back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestorePlan {
+    pub notices: Vec<StoredNotice>,
+    pub primary_generation: u64,
+    pub absorbed_held: u64,
+    pub held_generation: u64,
+    pub retired: Vec<String>,
+    /// A newer `.held` file contributed at least one notice.
+    pub held_contributed: bool,
+    pub primary_unreadable: bool,
+}
+
+pub fn plan_restore(primary: &NoticeLoad, held: &NoticeLoad) -> RestorePlan {
+    let mut plan = RestorePlan {
+        notices: Vec::new(),
+        primary_generation: 0,
+        absorbed_held: 0,
+        held_generation: 0,
+        retired: Vec::new(),
+        held_contributed: false,
+        primary_unreadable: matches!(primary, NoticeLoad::Unreadable),
+    };
+    if let NoticeLoad::Ready(snapshot) = primary {
+        plan.primary_generation = snapshot.generation;
+        plan.absorbed_held = snapshot.absorbed_held;
+        plan.retired = snapshot.retired.clone();
+        plan.notices = snapshot.notices.clone();
+    }
+    let Some(held_snapshot) = (match held {
+        NoticeLoad::Ready(snapshot) => Some(snapshot),
+        _ => None,
+    }) else {
+        return plan;
+    };
+    plan.held_generation = held_snapshot.generation;
+    if plan.primary_unreadable {
+        // The primary bytes are unavailable. The side file is the only
+        // readable copy of notices saved while it could not be written.
+        plan.notices = held_snapshot.notices.clone();
+        plan.retired = held_snapshot.retired.clone();
+        plan.held_contributed = !held_snapshot.notices.is_empty();
+        return plan;
+    }
+    let stale = held_snapshot.generation > 0 && held_snapshot.generation <= plan.absorbed_held;
+    // Two files from before generations existed (both 0) are not ordered.
+    // Merge identities the primary does not already have. A primary that
+    // has absorbed this generation does not merge it.
+    if stale {
+        return plan;
+    }
+    let pending_ids = identities_of(&plan.notices);
+    let retired: HashSet<&str> = plan.retired.iter().map(String::as_str).collect();
+    for notice in &held_snapshot.notices {
+        let ids = notice_identities(notice);
+        let already = ids
+            .iter()
+            .all(|id| pending_ids.contains(id) || retired.contains(id.as_str()));
+        if already {
+            continue;
+        }
+        plan.notices.push(notice.clone());
+        plan.held_contributed = true;
+    }
+    plan
+}
+
+/// Identities of one notice: its dedup keys, or the kind and text when it
+/// has none. A later snapshot uses these to tell "still open" from "dropped".
+pub fn notice_identities(notice: &StoredNotice) -> Vec<String> {
+    if notice.dedup.is_empty() {
+        vec![format!("text:{}:{}", notice.kind.as_str(), notice.text)]
+    } else {
+        notice.dedup.clone()
+    }
+}
+
+fn identities_of(notices: &[StoredNotice]) -> HashSet<String> {
+    notices.iter().flat_map(notice_identities).collect()
+}
+
+/// `loaded` were restored. `pending` are still open. Identities that left
+/// the queue are retired; identities that are open again are not.
+pub fn retire_between(
+    already_retired: &[String],
+    loaded: &[StoredNotice],
+    pending: &[StoredNotice],
+) -> Vec<String> {
+    let pending_ids = identities_of(pending);
+    let mut retired: HashSet<String> = already_retired.iter().cloned().collect();
+    for id in identities_of(loaded) {
+        if !pending_ids.contains(&id) {
+            retired.insert(id);
+        }
+    }
+    for id in &pending_ids {
+        retired.remove(id);
+    }
+    let mut out: Vec<String> = retired.into_iter().collect();
+    out.sort();
+    out
+}
+
+/// Writes the notices that must survive exit. An empty pending list is
+/// still written when it records a generation or retired identities, so
+/// deleting the file cannot forget that a failure was resolved.
+/// A completely empty snapshot removes the file. A failure leaves the
+/// previous file as it was.
+pub fn write_store(path: &Path, snapshot: &StoreSnapshot) -> Result<(), String> {
+    let pending: Vec<Stored> = snapshot
+        .notices
+        .iter()
+        .filter(|notice| notice.class == NoticeClass::Attention && notice.kind.may_persist())
+        .map(|notice| Stored {
+            kind: notice.kind.as_str().to_string(),
+            class: notice.class.as_str().to_string(),
+            text: notice.text.clone(),
+            dedup: notice.dedup.clone(),
+        })
+        .collect();
+    let remember =
+        snapshot.generation > 0 || snapshot.absorbed_held > 0 || !snapshot.retired.is_empty();
+    if pending.is_empty() && !remember {
         if path.exists() {
             std::fs::remove_file(path).map_err(|err| err.to_string())?;
         }
@@ -652,16 +819,10 @@ pub fn write_store(path: &Path, notices: &[StoredNotice]) -> Result<(), String> 
     }
     let file = StoreFile {
         version: STORE_VERSION,
-        pending: notices
-            .iter()
-            .filter(|notice| notice.class == NoticeClass::Attention && notice.kind.may_persist())
-            .map(|notice| Stored {
-                kind: notice.kind.as_str().to_string(),
-                class: notice.class.as_str().to_string(),
-                text: notice.text.clone(),
-                dedup: notice.dedup.clone(),
-            })
-            .collect(),
+        generation: snapshot.generation,
+        absorbed_held: snapshot.absorbed_held,
+        retired: snapshot.retired.clone(),
+        pending,
     };
     let json = serde_json::to_string_pretty(&file).map_err(|err| err.to_string())?;
     write_file_atomically(path, json.as_bytes())
@@ -1094,14 +1255,14 @@ mod tests {
             {"kind":"rename_step_limit","class":"attention","text":"11th","dedup":[]}
         ]}"#;
         std::fs::write(&path, good).unwrap();
-        let NoticeLoad::Ready(notices) = load_store(&path) else {
+        let NoticeLoad::Ready(snapshot) = load_store(&path) else {
             panic!("expected a readable file");
         };
-        assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].text, "left in place");
+        assert_eq!(snapshot.notices.len(), 1);
+        assert_eq!(snapshot.notices[0].text, "left in place");
         let mut queue = NoticeQueue::default();
         let dir_files = std::fs::read_dir(dir.path()).unwrap().count();
-        queue.restore(&notices, &NoticeHide::default());
+        queue.restore(&snapshot.notices, &NoticeHide::default());
         assert_eq!(queue.front_text(), Some("left in place"));
         assert!(!queue.front_rendered());
         assert_eq!(
@@ -1109,11 +1270,18 @@ mod tests {
             dir_files,
             "restoring a notice does not create or move files"
         );
-        write_store(&path, &queue.for_exit()).unwrap();
+        write_store(
+            &path,
+            &StoreSnapshot {
+                notices: queue.for_exit(),
+                ..StoreSnapshot::empty()
+            },
+        )
+        .unwrap();
         let round = std::fs::read_to_string(&path).unwrap();
         assert!(round.contains("left in place"));
         assert!(!round.contains("\"success\""));
-        write_store(&path, &[]).unwrap();
+        write_store(&path, &StoreSnapshot::empty()).unwrap();
         assert!(!path.exists());
     }
 
@@ -1229,7 +1397,6 @@ mod tests {
             (NoticeKind::OrganizeBlocked, "wait for classify"),
             (NoticeKind::RenameStepLimit, "11th was not added"),
             (NoticeKind::ConflictScan, "found 3 pairs"),
-            (NoticeKind::NoticeStore, "could not save notices"),
         ] {
             assert!(queue.accept(Post {
                 kind,
@@ -1240,6 +1407,15 @@ mod tests {
                 suppress: false,
             }));
         }
+        // The save-failure warning asks not to be written: the write just failed.
+        assert!(queue.accept(Post {
+            kind: NoticeKind::NoticeStore,
+            class: NoticeClass::Attention,
+            persist: false,
+            text: "could not save notices".into(),
+            dedup: Dedup::None,
+            suppress: false,
+        }));
         assert!(queue.accept(Post {
             kind: NoticeKind::OrganizeDone,
             class: NoticeClass::Attention,
@@ -1269,6 +1445,69 @@ mod tests {
             ],
             "{kept:?}"
         );
+    }
+
+    fn snap(
+        generation: u64,
+        absorbed: u64,
+        retired: &[&str],
+        notices: Vec<StoredNotice>,
+    ) -> StoreSnapshot {
+        StoreSnapshot {
+            generation,
+            absorbed_held: absorbed,
+            retired: retired.iter().map(|s| (*s).to_string()).collect(),
+            notices,
+        }
+    }
+
+    fn noted(text: &str, key: &str) -> StoredNotice {
+        StoredNotice {
+            kind: NoticeKind::RenameApply,
+            class: NoticeClass::Attention,
+            text: text.into(),
+            dedup: vec![key.into()],
+        }
+    }
+
+    #[test]
+    fn a_newer_held_file_keeps_its_unique_warning_and_a_stale_one_does_not() {
+        let primary = snap(
+            2,
+            1,
+            &["fail:a"],
+            vec![noted("still open other", "fail:other")],
+        );
+        let stale = snap(
+            1,
+            0,
+            &[],
+            vec![
+                noted("could not move a", "fail:a"),
+                noted("still open other", "fail:other"),
+            ],
+        );
+        let planned = plan_restore(
+            &NoticeLoad::Ready(primary.clone()),
+            &NoticeLoad::Ready(stale),
+        );
+        let texts: Vec<&str> = planned.notices.iter().map(|n| n.text.as_str()).collect();
+        assert_eq!(texts, vec!["still open other"]);
+        assert!(!planned.held_contributed);
+
+        let newer = snap(3, 0, &[], vec![noted("new warning", "fail:new")]);
+        let planned = plan_restore(&NoticeLoad::Ready(primary), &NoticeLoad::Ready(newer));
+        let texts: Vec<&str> = planned.notices.iter().map(|n| n.text.as_str()).collect();
+        assert!(texts.contains(&"still open other"), "{texts:?}");
+        assert!(texts.contains(&"new warning"), "{texts:?}");
+        assert!(!texts.contains(&"could not move a"), "{texts:?}");
+        assert!(planned.held_contributed);
+
+        let only_held = snap(4, 0, &[], vec![noted("only beside", "fail:beside")]);
+        let planned = plan_restore(&NoticeLoad::Unreadable, &NoticeLoad::Ready(only_held));
+        assert!(planned.primary_unreadable);
+        assert_eq!(planned.notices[0].text, "only beside");
+        assert!(planned.held_contributed);
     }
 
     #[test]

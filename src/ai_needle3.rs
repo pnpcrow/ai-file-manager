@@ -407,6 +407,12 @@ pub struct Needle3Engine {
     notice_store_blocked: bool,
     /// The `.held` file contributed notices at load.
     notice_held_restored: bool,
+    /// Bookkeeping from the files loaded this session.
+    primary_generation: u64,
+    absorbed_held: u64,
+    held_generation: u64,
+    retired_ids: HashSet<String>,
+    loaded_ids: HashSet<String>,
     /// The last save of the notice file failed. `None` after a save that
     /// wrote what it was asked to write.
     notice_save_error: Option<String>,
@@ -457,6 +463,11 @@ impl Default for Needle3Engine {
             notice_path: None,
             notice_store_blocked: false,
             notice_held_restored: false,
+            primary_generation: 0,
+            absorbed_held: 0,
+            held_generation: 0,
+            retired_ids: HashSet::new(),
+            loaded_ids: HashSet::new(),
             notice_save_error: None,
             notice_save_warned: false,
             notice_ko: true,
@@ -502,35 +513,28 @@ impl Needle3Engine {
     /// beside it (`pending-notices.json.held`) are loaded as well.
     pub fn load_notice_file(&mut self, hide: &NoticeHide) -> Option<PathBuf> {
         let path = self.notice_path.clone()?;
-        let mut corrupt = None;
-        match crate::notice_queue::load_store(&path) {
-            crate::notice_queue::NoticeLoad::Missing => {}
-            crate::notice_queue::NoticeLoad::Unreadable => {
-                self.notice_store_blocked = true;
-            }
-            crate::notice_queue::NoticeLoad::Corrupt { aside } => {
-                corrupt = Some(aside);
-            }
-            crate::notice_queue::NoticeLoad::Ready(notices) => {
-                self.notice_queue.restore(&notices, hide);
-            }
-        }
-        let held = crate::notice_queue::held_store_path(&path);
-        match crate::notice_queue::load_store(&held) {
-            crate::notice_queue::NoticeLoad::Ready(notices) => {
-                if !notices.is_empty() {
-                    self.notice_held_restored = true;
-                }
-                self.notice_queue.restore(&notices, hide);
-            }
-            crate::notice_queue::NoticeLoad::Corrupt { aside } => {
-                if corrupt.is_none() {
-                    corrupt = Some(aside);
-                }
-            }
-            crate::notice_queue::NoticeLoad::Missing
-            | crate::notice_queue::NoticeLoad::Unreadable => {}
-        }
+        let primary = crate::notice_queue::load_store(&path);
+        let held = crate::notice_queue::load_store(&crate::notice_queue::held_store_path(&path));
+        let corrupt = match &primary {
+            crate::notice_queue::NoticeLoad::Corrupt { aside } => Some(aside.clone()),
+            _ => match &held {
+                crate::notice_queue::NoticeLoad::Corrupt { aside } => Some(aside.clone()),
+                _ => None,
+            },
+        };
+        let plan = crate::notice_queue::plan_restore(&primary, &held);
+        self.notice_store_blocked = plan.primary_unreadable;
+        self.notice_held_restored = plan.held_contributed;
+        self.primary_generation = plan.primary_generation;
+        self.absorbed_held = plan.absorbed_held;
+        self.held_generation = plan.held_generation;
+        self.retired_ids = plan.retired.iter().cloned().collect();
+        self.notice_queue.restore(&plan.notices, hide);
+        self.loaded_ids = plan
+            .notices
+            .iter()
+            .flat_map(crate::notice_queue::notice_identities)
+            .collect();
         corrupt
     }
 
@@ -542,19 +546,116 @@ impl Needle3Engine {
         let Some(path) = self.notice_write_path() else {
             return Ok(());
         };
-        match crate::notice_queue::write_store(&path, &self.notice_queue.for_exit()) {
+        let snapshot = self.commit_snapshot();
+        match crate::notice_queue::write_store(&path, &snapshot) {
             Ok(()) => {
                 self.notice_save_error = None;
+                self.remember_commit(&snapshot);
                 if !self.notice_store_blocked {
+                    // Best effort. The generation recorded above is what
+                    // makes a leftover `.held` stale. A failed delete does
+                    // not undo the commit and does not bring failures back.
                     self.remove_held_after_primary_write();
                 }
                 Ok(())
             }
             Err(err) => {
+                if !self.notice_store_blocked {
+                    let held = crate::notice_queue::held_store_path(
+                        self.notice_path.as_deref().unwrap_or(path.as_path()),
+                    );
+                    let mut side = snapshot.clone();
+                    side.generation = side.generation.max(self.held_generation).saturating_add(1);
+                    side.absorbed_held = 0;
+                    if crate::notice_queue::write_store(&held, &side).is_ok() {
+                        // The primary file was not replaced. Remember only the
+                        // side generation so the next readable primary can
+                        // absorb these notices instead of dropping them.
+                        self.held_generation = side.generation;
+                        self.retired_ids = side.retired.iter().cloned().collect();
+                        self.loaded_ids = side
+                            .notices
+                            .iter()
+                            .flat_map(crate::notice_queue::notice_identities)
+                            .collect();
+                        self.notice_save_error = None;
+                        return Ok(());
+                    }
+                }
                 self.remember_save_failure(&err);
                 Err(err)
             }
         }
+    }
+
+    fn commit_snapshot(&self) -> crate::notice_queue::StoreSnapshot {
+        let notices = self.notice_queue.for_exit();
+        let loaded: Vec<crate::notice_queue::StoredNotice> = self
+            .loaded_ids
+            .iter()
+            .map(|id| crate::notice_queue::StoredNotice {
+                kind: NoticeKind::RenameApply,
+                class: NoticeClass::Attention,
+                text: String::new(),
+                dedup: vec![id.clone()],
+            })
+            .collect();
+        let retired = crate::notice_queue::retire_between(
+            &self.retired_ids.iter().cloned().collect::<Vec<_>>(),
+            &loaded,
+            &notices,
+        );
+        let generation = self
+            .primary_generation
+            .max(self.held_generation)
+            .saturating_add(1);
+        crate::notice_queue::StoreSnapshot {
+            generation,
+            absorbed_held: self.absorbed_held.max(self.held_generation),
+            retired,
+            notices,
+        }
+    }
+
+    fn remember_commit(&mut self, snapshot: &crate::notice_queue::StoreSnapshot) {
+        if self.notice_store_blocked {
+            self.held_generation = snapshot.generation;
+        } else {
+            self.primary_generation = snapshot.generation;
+            self.absorbed_held = snapshot.absorbed_held;
+        }
+        self.retired_ids = snapshot.retired.iter().cloned().collect();
+        self.loaded_ids = snapshot
+            .notices
+            .iter()
+            .flat_map(crate::notice_queue::notice_identities)
+            .collect();
+    }
+
+    /// Puts a one-shot notice-file result into the queue unless this
+    /// snapshot already retired it or still has it. Closing it later is
+    /// what drops it. Opening the organize window is not required for it
+    /// to stay.
+    pub fn announce_persisted_issue(&mut self, key: &str, text: String) {
+        if self.retired_ids.contains(key) {
+            return;
+        }
+        if self
+            .notice_queue
+            .for_exit()
+            .iter()
+            .any(|notice| notice.dedup.iter().any(|id| id == key))
+        {
+            return;
+        }
+        self.post_notice(Post {
+            kind: NoticeKind::NoticeStore,
+            class: NoticeClass::Attention,
+            persist: true,
+            text,
+            dedup: Dedup::Lifetime(vec![key.to_string()]),
+            suppress: false,
+        });
     }
 
     fn notice_write_path(&self) -> Option<PathBuf> {
@@ -567,13 +668,20 @@ impl Needle3Engine {
     }
 
     fn remove_held_after_primary_write(&self) {
+        let _ = self.discard_held_file();
+    }
+
+    /// Removes the side file after the primary commit. Failure leaves the
+    /// side file in place; the primary generation is what keeps it stale.
+    fn discard_held_file(&self) -> Result<(), String> {
         let Some(primary) = &self.notice_path else {
-            return;
+            return Ok(());
         };
         let held = crate::notice_queue::held_store_path(primary);
         if held.exists() {
-            let _ = std::fs::remove_file(held);
+            std::fs::remove_file(&held).map_err(|err| err.to_string())?;
         }
+        Ok(())
     }
 
     fn remember_save_failure(&mut self, err: &str) {
@@ -606,6 +714,22 @@ impl Needle3Engine {
     /// been painted.
     pub fn status_line(&self) -> Option<&str> {
         self.notice_queue.front_text()
+    }
+
+    /// Every notice still in the queue, including ones the organize window
+    /// has not painted yet.
+    pub fn queued_notice_texts(&self) -> Vec<String> {
+        self.notice_queue
+            .views()
+            .into_iter()
+            .map(|view| view.text)
+            .collect()
+    }
+
+    /// Whether the notice on screen has been painted. False before the
+    /// organize window draws it.
+    pub fn front_notice_rendered(&self) -> bool {
+        self.notice_queue.front_rendered()
     }
 
     fn post_notice(&mut self, post: Post) {
@@ -6902,7 +7026,6 @@ mod tests {
         assert!(next.notice_queue.front_rendered());
         assert!(next.notice_queue.complete_front());
         assert!(next.write_notice_file().is_ok());
-        assert!(!store.exists());
         assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
 
         let mut third = Needle3Engine::default();
@@ -7279,6 +7402,129 @@ mod tests {
         assert_eq!(fs::read(&primary).unwrap(), b"ORIGINAL-BYTES");
         assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
         assert!(!dir.path().join("pending-notices.json.held").exists());
+    }
+
+    fn attention_json(text: &str, key: &str) -> String {
+        format!(
+            r#"{{"kind":"rename_apply","class":"attention","text":"{text}","dedup":["{key}"]}}"#
+        )
+    }
+
+    /// Primary commit is the authority. A `.held` file from an older
+    /// generation, left behind because it could not be deleted or the
+    /// process ended first, does not bring a resolved failure back.
+    /// A warning that was never in that commit stays. Repeating the load
+    /// does not duplicate or drop it, and no user file is moved.
+    #[test]
+    fn a_stale_held_file_does_not_revive_a_resolved_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("keep.txt");
+        fs::write(&notes, b"KEEP").unwrap();
+        let store = dir.path().join("pending-notices.json");
+        let held = dir.path().join("pending-notices.json.held");
+        let old_held = format!(
+            "{{\"version\":1,\"generation\":1,\"absorbed_held\":0,\"retired\":[],\"pending\":[{},{}]}}",
+            attention_json("could not move a", "fail:a"),
+            attention_json("still open other", "fail:other"),
+        );
+        fs::write(&held, &old_held).unwrap();
+
+        let mut n3 = Needle3Engine::default();
+        n3.set_notice_path(Some(store.clone()));
+        assert!(n3.load_notice_file(&NoticeHide::default()).is_none());
+        assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
+        n3.post_notice(Post {
+            kind: NoticeKind::RenameOrphan,
+            class: NoticeClass::Success,
+            persist: false,
+            text: "restored a".into(),
+            dedup: Dedup::Lifetime(vec!["ok:a".into()]),
+            suppress: false,
+        });
+        assert_eq!(n3.notice_queue.resolved_count(), 1);
+        assert_eq!(n3.notice_queue.completed_count(), 0);
+        assert!(n3.write_notice_file().is_ok());
+        let committed = fs::read(&store).unwrap();
+        assert!(
+            !held.exists() || fs::read(&held).unwrap() != old_held.as_bytes(),
+            "a successful delete may remove the side file"
+        );
+        // Delete failed, or the process ended before the delete: the old
+        // side file is still the bytes from before the commit.
+        fs::write(&held, &old_held).unwrap();
+        assert_eq!(fs::read(&store).unwrap(), committed);
+        assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
+
+        let mut next = Needle3Engine::default();
+        next.set_notice_path(Some(store.clone()));
+        assert!(next.load_notice_file(&NoticeHide::default()).is_none());
+        let texts = next.queued_notice_texts();
+        assert!(
+            !texts.iter().any(|text| text.contains("could not move a")),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("still open other")),
+            "{texts:?}"
+        );
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|text| text.contains("still open"))
+                .count(),
+            1
+        );
+        assert_eq!(next.notice_queue.completed_count(), 0);
+        assert!(!next.front_notice_rendered());
+        assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
+
+        assert!(next.write_notice_file().is_ok());
+        fs::write(&held, &old_held).unwrap();
+        let mut third = Needle3Engine::default();
+        third.set_notice_path(Some(store));
+        assert!(third.load_notice_file(&NoticeHide::default()).is_none());
+        let again = third.queued_notice_texts();
+        assert_eq!(
+            again
+                .iter()
+                .filter(|text| text.contains("still open"))
+                .count(),
+            1,
+            "{again:?}"
+        );
+        assert!(!again.iter().any(|text| text.contains("could not move a")));
+        assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
+    }
+
+    /// Removing the side file can fail. The primary commit still stands,
+    /// and the next load does not resurrect what that commit dropped.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_held_delete_leaves_the_primary_commit_in_force() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("keep.txt");
+        fs::write(&notes, b"KEEP").unwrap();
+        let store = dir.path().join("pending-notices.json");
+        let held = dir.path().join("pending-notices.json.held");
+        fs::write(&held, b"OLD-HELD").unwrap();
+        fs::write(&store, b"PRIMARY").unwrap();
+        let mut frozen = fs::metadata(dir.path()).unwrap().permissions();
+        frozen.set_mode(0o555);
+        fs::set_permissions(dir.path(), frozen.clone()).unwrap();
+        let _thaw = ResetDirMode(dir.path().to_path_buf());
+
+        let n3 = Needle3Engine {
+            notice_path: Some(store.clone()),
+            ..Default::default()
+        };
+        let err = n3.discard_held_file().unwrap_err();
+        assert!(!err.is_empty());
+        frozen.set_mode(0o755);
+        fs::set_permissions(dir.path(), frozen).unwrap();
+        assert_eq!(fs::read(&held).unwrap(), b"OLD-HELD");
+        assert_eq!(fs::read(&store).unwrap(), b"PRIMARY");
+        assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
     }
 
     impl Read for Script {

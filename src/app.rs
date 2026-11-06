@@ -171,6 +171,17 @@ impl AiCommanderApp {
             config.notices_unreadable = Some(path);
             config.notices_held_restored = needle3.held_notices_restored();
         }
+        // These two are one-shot results of the notice file itself. The bottom
+        // line also shows them until something else replaces that line. The
+        // queue keeps them until the user closes them, including when the
+        // organize window has not been opened yet.
+        let is_ko = config.language == Language::Korean;
+        if let Some(text) = config.notices_file_notice(is_ko) {
+            needle3.announce_persisted_issue("store:corrupt", text);
+        }
+        if let Some(text) = config.notices_unreadable_notice(is_ko) {
+            needle3.announce_persisted_issue("store:unreadable", text);
+        }
         let status_text = match config.save_blocked_reason() {
             Some(reason) if config.language == Language::Korean => format!(
                 "⚠ 설정 파일을 읽지 못했고 백업도 만들지 못해, 원본을 지키려고 이번 실행에서는 설정을 저장하지 않습니다. ({})",
@@ -5956,11 +5967,32 @@ mod notice_store_tests {
         };
         let store = config.notice_queue_path().unwrap();
         std::fs::write(&store, b"{not json").unwrap();
-        let app = AiCommanderApp::with_config(dir.path().to_path_buf(), config);
+        let mut app = AiCommanderApp::with_config(dir.path().to_path_buf(), config);
         assert!(app.status_text.contains("손상"), "{}", app.status_text);
-        assert!(app.needle3.status_line().is_none());
+        assert!(
+            app.needle3
+                .queued_notice_texts()
+                .iter()
+                .any(|text| text.contains("손상")),
+            "the one-shot damage result stays in the queue before the window opens"
+        );
+        assert!(!app.needle3.front_notice_rendered());
+        app.status_text = "Packed 1 files -> archive.zip".into();
+        assert!(
+            app.needle3
+                .queued_notice_texts()
+                .iter()
+                .any(|text| text.contains("손상")),
+            "replacing the bottom line does not drop the queued result"
+        );
         assert_eq!(std::fs::read(&notes).unwrap(), b"KEEP");
-        assert!(!store.exists());
+        let aside = app.config.notices_corrupt.clone().unwrap();
+        assert_eq!(std::fs::read(&aside).unwrap(), b"{not json");
+        if store.exists() {
+            let fresh = std::fs::read_to_string(&store).unwrap();
+            assert!(fresh.contains("손상"), "{fresh}");
+            assert!(!fresh.contains("{not json"));
+        }
     }
 
     /// A notice file that cannot be read stays in place. Notices kept beside
