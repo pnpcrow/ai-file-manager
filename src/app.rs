@@ -6812,17 +6812,20 @@ mod quick_look_cursor_tests {
         assert!(app.preview.open);
     }
 
-    /// Escape in a frame closes Quick Look and forgets the opener.
+    /// Escape in a frame closes Quick Look, forgets the opener, and leaves the
+    /// file that was on show.
     #[test]
     fn escape_in_a_frame_closes_quick_look() {
         let (_tmp, mut app) = files_app(2);
         let ctx = egui::Context::default();
         open_from(&mut app, &ctx, 1);
+        let shown = app.preview.current_path.clone();
         app.preview.pending_cursor_delta = 1;
         run_events(&mut app, &ctx, vec![key(egui::Key::Escape)]);
         assert!(!app.preview.open);
         assert!(app.preview.opener.is_none());
         assert_eq!(app.preview.pending_cursor_delta, 0);
+        assert_eq!(app.preview.current_path, shown);
         assert_eq!(cursor(&app, 0), 0);
         assert_eq!(cursor(&app, 1), 1);
     }
@@ -6891,6 +6894,8 @@ mod quick_look_cursor_tests {
         let (_tmp, mut app) = files_app(2);
         let ctx = egui::Context::default();
         open_from(&mut app, &ctx, 0);
+        let shown = app.preview.current_path.clone();
+        app.preview.pending_cursor_delta = 1;
         let ql = egui::ViewportId::from_hash_of("macos_finder_quick_look_native_window");
         ctx.set_embed_viewports(false);
         egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
@@ -6919,7 +6924,11 @@ mod quick_look_cursor_tests {
         ctx.set_embed_viewports(true);
         assert!(!app.preview.open, "the viewport close closed Quick Look");
         assert!(app.preview.opener.is_none());
-        assert_eq!(app.preview.pending_cursor_delta, 0);
+        assert_eq!(
+            app.preview.pending_cursor_delta, 0,
+            "the waiting cursor move is dropped with the preview"
+        );
+        assert_eq!(app.preview.current_path, shown);
     }
 
     /// After the root is handed over, a cursor move still applies to the child
@@ -6932,10 +6941,14 @@ mod quick_look_cursor_tests {
         set_cursor(&mut app, 1, 1);
         open_from(&mut app, &ctx, 2);
         let child = app.window_mgr.windows[2].window_id;
+        let next = app.window_mgr.windows[2].active_pane().active_tab().entries[2]
+            .path
+            .clone();
         app.preview.pending_cursor_delta = 1;
         run(&mut app, &ctx, &[egui::ViewportId::ROOT]);
         assert!(app.preview.open);
         assert_eq!(app.preview.opener, Some(child));
+        assert_eq!(app.preview.pending_cursor_delta, 0, "the move was consumed");
         let child_at = app
             .window_mgr
             .windows
@@ -6945,5 +6958,264 @@ mod quick_look_cursor_tests {
         assert_ne!(child_at, 0, "the opener is not the new root");
         assert_eq!(cursor(&app, child_at), 2, "the opener's cursor moved");
         assert_eq!(cursor(&app, 0), 1, "the new root stayed");
+        assert_eq!(
+            app.preview.current_path.as_deref(),
+            Some(next.as_path()),
+            "the preview follows the opener's new selection"
+        );
+    }
+
+    fn screen() -> egui::Rect {
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))
+    }
+
+    fn frame_output(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen()),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.frame(ctx),
+        )
+    }
+
+    fn node_center(out: &egui::FullOutput, name: &str) -> egui::Pos2 {
+        let bounds = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit is on")
+            .nodes
+            .iter()
+            .find(|(_, node)| node.name().map(|s| s.to_string()).as_deref() == Some(name))
+            .and_then(|(_, node)| node.bounds())
+            .unwrap_or_else(|| panic!("no bounds for {name}"));
+        egui::pos2(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        )
+    }
+
+    /// Press and release at `at`, each in its own frame. This is a pointer
+    /// click, not an AccessKit action.
+    fn pointer_click(app: &mut AiCommanderApp, ctx: &egui::Context, at: egui::Pos2) {
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (i, event) in [egui::Event::PointerMoved(at), button(true), button(false)]
+            .into_iter()
+            .enumerate()
+        {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen()),
+                    time: Some(100.0 + 0.05 * i as f64),
+                    events: vec![event],
+                    ..Default::default()
+                },
+                |ctx| app.frame(ctx),
+            );
+        }
+    }
+
+    /// Two windows share one Space. The root spends it to close Quick Look;
+    /// the other window must not open it again. With the key left in the
+    /// input, those two toggles would finish open.
+    #[test]
+    fn two_windows_do_not_reopen_quick_look_with_the_same_space() {
+        let (_tmp, mut app) = files_app(2);
+        let ctx = egui::Context::default();
+        assert_eq!(app.window_mgr.windows.len(), 2);
+        open_from(&mut app, &ctx, 1);
+        let child = app.window_mgr.windows[1].window_id;
+        let shown = app.preview.current_path.clone();
+        app.preview.pending_cursor_delta = 1;
+        run_events(&mut app, &ctx, vec![key(egui::Key::Space)]);
+        assert!(
+            !app.preview.open,
+            "the second window reopened Quick Look with the same Space"
+        );
+        assert!(
+            app.preview.opener.is_none(),
+            "a reopen would record the later window, got {:?}",
+            app.preview.opener
+        );
+        assert_ne!(app.preview.opener, Some(child));
+        assert_eq!(app.preview.pending_cursor_delta, 0);
+        assert_eq!(app.preview.current_path, shown);
+    }
+
+    /// A dialog blocks every window's shortcuts, so the root does not take
+    /// Space. The preview's own key handling still closes it, and the child
+    /// does not get that Space either.
+    #[test]
+    fn a_blocked_root_shortcut_does_not_let_the_child_reuse_space() {
+        let (_tmp, mut app) = files_app(2);
+        let ctx = egui::Context::default();
+        open_from(&mut app, &ctx, 1);
+        let shown = app.preview.current_path.clone();
+        app.preview.pending_cursor_delta = 1;
+        app.modal = super::ModalDialog::CreateFolder {
+            parent_dir: app.active_dir(0),
+            folder_name: "New_Folder".to_string(),
+        };
+        assert!(app.modal_open());
+        run_events(&mut app, &ctx, vec![key(egui::Key::Space)]);
+        assert!(
+            app.modal_open(),
+            "Space must not dismiss the dialog that blocks shortcuts"
+        );
+        assert!(
+            !app.preview.open,
+            "the preview's own Space handling should close Quick Look while shortcuts are blocked"
+        );
+        assert!(app.preview.opener.is_none());
+        assert_eq!(app.preview.pending_cursor_delta, 0);
+        assert_eq!(app.preview.current_path, shown);
+    }
+
+    /// The ✕ control is closed by a pointer click. The AccessKit action is a
+    /// separate test.
+    #[test]
+    fn the_close_button_answers_a_pointer_click() {
+        let (_tmp, mut app) = files_app(1);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        open_from(&mut app, &ctx, 0);
+        let shown = app.preview.current_path.clone();
+        let out = frame_output(&mut app, &ctx, vec![]);
+        let at = node_center(&out, "닫기 (Space / Esc)");
+        let _ = frame_output(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+        app.preview.pending_cursor_delta = 1;
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = frame_output(&mut app, &ctx, vec![button(true), button(false)]);
+        assert!(!app.preview.open, "the pointer click closed Quick Look");
+        assert!(app.preview.opener.is_none());
+        assert_eq!(app.preview.pending_cursor_delta, 0);
+        assert_eq!(app.preview.current_path, shown);
+    }
+
+    fn entry_name(app: &AiCommanderApp, win_idx: usize) -> String {
+        app.window_mgr.windows[win_idx]
+            .active_pane()
+            .active_tab()
+            .selected_entry()
+            .expect("selection")
+            .name
+            .clone()
+    }
+
+    fn row_not_under_quick_look(
+        out: &egui::FullOutput,
+        ctx: &egui::Context,
+    ) -> (String, egui::Pos2) {
+        let quick_look = egui::AreaState::load(
+            ctx,
+            egui::Id::new("macos_finder_quick_look_window_fallback"),
+        )
+        .map(|state| state.rect());
+        let nodes = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit is on");
+        let mut found = None;
+        for (_, node) in &nodes.nodes {
+            let Some(name) = node.name().map(|s| s.to_string()) else {
+                continue;
+            };
+            if !name.starts_with("row-") {
+                continue;
+            }
+            let Some(bounds) = node.bounds() else {
+                continue;
+            };
+            let at = egui::pos2(
+                ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                ((bounds.y0 + bounds.y1) / 2.0) as f32,
+            );
+            if quick_look.is_some_and(|rect| rect.contains(at)) {
+                continue;
+            }
+            found = Some((name, at));
+            break;
+        }
+        found.expect("a file row that is not covered by Quick Look")
+    }
+
+    /// A pointer click on another window's row selects there and leaves Quick
+    /// Look's file and opener alone. A click in the opener's list does change
+    /// the file on show.
+    #[test]
+    fn a_pointer_click_on_a_row_follows_only_the_opener() {
+        let (tmp, mut app) = files_app(2);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let other = tmp.path().join("other-window");
+        std::fs::create_dir(&other).unwrap();
+        for n in 0..40 {
+            std::fs::write(other.join(format!("row-{n:02}.txt")), b"z").unwrap();
+        }
+        app.window_mgr.windows[1]
+            .active_pane_mut()
+            .active_tab_mut()
+            .navigate_to(other, false);
+        open_from(&mut app, &ctx, 0);
+        let opener = app.window_mgr.windows[0].window_id;
+        let shown = app.preview.current_path.clone().expect("preview file");
+        let _ = frame_output(&mut app, &ctx, vec![]);
+        let out = frame_output(&mut app, &ctx, vec![]);
+        let (name, at) = row_not_under_quick_look(&out, &ctx);
+        pointer_click(&mut app, &ctx, at);
+        assert_eq!(
+            entry_name(&app, 1),
+            name,
+            "the click selects in the other window"
+        );
+        assert_eq!(app.preview.current_path.as_ref(), Some(&shown));
+        assert_eq!(app.preview.opener, Some(opener));
+        assert!(app.preview.open);
+
+        let (tmp, mut app) = files_app(2);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let folder = tmp.path().join("opener-window");
+        std::fs::create_dir(&folder).unwrap();
+        for n in 0..40 {
+            std::fs::write(folder.join(format!("row-{n:02}.txt")), b"z").unwrap();
+        }
+        app.window_mgr.windows[1]
+            .active_pane_mut()
+            .active_tab_mut()
+            .navigate_to(folder, false);
+        open_from(&mut app, &ctx, 1);
+        let opener = app.window_mgr.windows[1].window_id;
+        let _ = frame_output(&mut app, &ctx, vec![]);
+        let out = frame_output(&mut app, &ctx, vec![]);
+        let (name, at) = row_not_under_quick_look(&out, &ctx);
+        pointer_click(&mut app, &ctx, at);
+        assert_eq!(entry_name(&app, 1), name);
+        assert_eq!(
+            app.preview
+                .current_path
+                .as_ref()
+                .and_then(|path| path.file_name()),
+            Some(std::ffi::OsStr::new(name.as_str()))
+        );
+        assert_eq!(app.preview.opener, Some(opener));
+        assert!(app.preview.open);
     }
 }
