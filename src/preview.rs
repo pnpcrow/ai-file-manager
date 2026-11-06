@@ -264,8 +264,18 @@ impl QuickLookPreview {
                 self.load_entry(ctx, entry, true);
             }
         } else {
-            self.media_playing = false;
+            self.dismiss();
         }
+    }
+
+    /// Closes Quick Look. The window that opened it is forgotten, and a cursor
+    /// move that was waiting is dropped.
+    pub fn dismiss(&mut self) {
+        self.open = false;
+        self.media_playing = false;
+        self.pending_cursor_delta = 0;
+        self.opener = None;
+        self.describe.keep_only(None);
     }
 
     /// Called every frame or when selection changes in the active pane so Arrow keys / Mouse clicks
@@ -443,7 +453,11 @@ impl QuickLookPreview {
             .with_icon(std::sync::Arc::new(crate::icon::build_app_icon_data()));
 
         ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, class| {
-            if vp_ctx.input(|i| i.viewport().close_requested()) {
+            // Embedded Quick Look shares the root viewport, so this close flag is
+            // the main window's. The preview closes with the window that opened it.
+            if class != egui::ViewportClass::Embedded
+                && vp_ctx.input(|i| i.viewport().close_requested())
+            {
                 win_open = false;
             }
             if !vp_ctx.wants_keyboard_input() {
@@ -497,8 +511,7 @@ impl QuickLookPreview {
         }
         self.open = win_open;
         if !self.open {
-            self.media_playing = false;
-            self.describe.keep_only(None);
+            self.dismiss();
         }
         disk_modified
     }

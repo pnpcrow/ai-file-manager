@@ -477,11 +477,14 @@ impl AiCommanderApp {
     }
 
     /// Space, or the Quick Look button: open it from this window, or close it.
+    /// Closing forgets the opener and a cursor move that was waiting.
     fn toggle_quick_look(&mut self, ctx: &egui::Context, win_idx: usize) {
         let sel = self.selected_entry(win_idx);
         self.preview.toggle(ctx, sel.as_ref());
         if self.preview.open {
             self.remember_quick_look_opener(win_idx);
+        } else {
+            self.preview.dismiss();
         }
     }
 
@@ -519,11 +522,7 @@ impl AiCommanderApp {
         if alive {
             return;
         }
-        self.preview.open = false;
-        self.preview.media_playing = false;
-        self.preview.pending_cursor_delta = 0;
-        self.preview.opener = None;
-        self.preview.describe.keep_only(None);
+        self.preview.dismiss();
     }
 
     /// Executes Copy (F5) or Move (F6) from `win_idx`/`pane_idx` to the opposite pane,
@@ -722,9 +721,12 @@ impl AiCommanderApp {
             self.open_window(win_idx, None);
         }
 
-        // Always keep Quick Look Preview synchronized with the currently selected file/folder!
-        let current_sel = self.selected_entry(win_idx);
-        self.preview.sync_with_selection(ctx, current_sel.as_ref());
+        // While Quick Look is open, only the window that opened it may change the
+        // file on show. Another window's keys must not replace that file.
+        if !self.preview.open || self.quick_look_opener_index() == Some(win_idx) {
+            let current_sel = self.selected_entry(win_idx);
+            self.preview.sync_with_selection(ctx, current_sel.as_ref());
+        }
     }
 
     fn execute_toolbar_action(
@@ -4199,18 +4201,21 @@ impl AiCommanderApp {
         ) {
             self.window_mgr.refresh_all_windows(show_hidden);
         }
-        // Arrow keys in Quick Look move the window that opened it.
-        // A preview opened from anywhere but the root leaves index 0 alone.
+        // Arrow keys in Quick Look move the window that opened it, and only
+        // while the preview is still open. A move left over after it closes
+        // is dropped. A preview opened from anywhere but the root leaves index 0 alone.
         if self.preview.pending_cursor_delta != 0 {
             let delta = self.preview.pending_cursor_delta;
             self.preview.pending_cursor_delta = 0;
-            if let Some(idx) = self.quick_look_opener_index() {
-                self.window_mgr.windows[idx]
-                    .active_pane_mut()
-                    .active_tab_mut()
-                    .move_cursor(delta);
-                let current_sel = self.selected_entry(idx);
-                self.preview.sync_with_selection(ctx, current_sel.as_ref());
+            if self.preview.open {
+                if let Some(idx) = self.quick_look_opener_index() {
+                    self.window_mgr.windows[idx]
+                        .active_pane_mut()
+                        .active_tab_mut()
+                        .move_cursor(delta);
+                    let current_sel = self.selected_entry(idx);
+                    self.preview.sync_with_selection(ctx, current_sel.as_ref());
+                }
             }
         }
 
@@ -6625,5 +6630,155 @@ mod quick_look_cursor_tests {
         assert_eq!(cursor(&app, 0), 2, "the root cursor moved");
         assert_eq!(cursor(&app, 1), 1, "the other window stayed");
         assert!(app.preview.open);
+    }
+
+    fn selected_path(app: &AiCommanderApp, idx: usize) -> std::path::PathBuf {
+        app.selected_entry(idx).expect("a selected file").path
+    }
+
+    /// Space closes Quick Look. The opener and a waiting cursor move are dropped,
+    /// and a delta left behind afterwards does not move any window.
+    #[test]
+    fn space_closes_quick_look_and_drops_a_waiting_cursor_move() {
+        let (_tmp, mut app) = files_app(2);
+        let ctx = egui::Context::default();
+        assert!(ctx.embed_viewports());
+        set_cursor(&mut app, 0, 1);
+        set_cursor(&mut app, 1, 1);
+        let child = app.window_mgr.windows[1].window_id;
+        let entry = app.selected_entry(1).expect("a selected file");
+        app.open_quick_look(&ctx, 1, &entry, false);
+        assert_eq!(app.preview.opener, Some(child));
+        app.preview.pending_cursor_delta = 1;
+
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.handle_keyboard_shortcuts(ctx, 1));
+
+        assert!(!app.preview.open, "Space closed Quick Look");
+        assert!(app.preview.opener.is_none());
+        assert_eq!(app.preview.pending_cursor_delta, 0);
+        assert_eq!(cursor(&app, 0), 1);
+        assert_eq!(cursor(&app, 1), 1);
+
+        app.preview.pending_cursor_delta = 1;
+        run(&mut app, &ctx, &[]);
+        assert_eq!(
+            cursor(&app, 0),
+            1,
+            "a closed preview does not move window 0"
+        );
+        assert_eq!(
+            cursor(&app, 1),
+            1,
+            "a closed preview does not move the window that had opened it"
+        );
+        assert_eq!(app.preview.pending_cursor_delta, 0);
+        assert!(!app.preview.open);
+    }
+
+    /// The root is handed on while Quick Look is open. The preview stays only
+    /// when the window that opened it is still there.
+    #[test]
+    fn handing_the_root_over_keeps_quick_look_only_while_its_window_remains() {
+        let (_tmp, mut app) = files_app(3);
+        let ctx = egui::Context::default();
+        let child = app.window_mgr.windows[2].window_id;
+        set_cursor(&mut app, 2, 1);
+        let entry = app.selected_entry(2).expect("a selected file");
+        app.open_quick_look(&ctx, 2, &entry, false);
+        run(&mut app, &ctx, &[egui::ViewportId::ROOT]);
+        assert!(
+            app.preview.open,
+            "Quick Look stays open: the child that opened it is still here"
+        );
+        assert_eq!(app.preview.opener, Some(child));
+        assert!(app
+            .window_mgr
+            .windows
+            .iter()
+            .any(|w| w.open && w.window_id == child));
+
+        let (_tmp, mut app) = files_app(2);
+        let ctx = egui::Context::default();
+        set_cursor(&mut app, 0, 1);
+        set_cursor(&mut app, 1, 1);
+        let root_id = app.window_mgr.windows[0].window_id;
+        let entry = app.selected_entry(0).expect("a selected file");
+        app.open_quick_look(&ctx, 0, &entry, false);
+        app.preview.pending_cursor_delta = 1;
+        run(&mut app, &ctx, &[egui::ViewportId::ROOT]);
+        assert!(
+            !app.preview.open,
+            "Quick Look closes when the root that opened it is handed over"
+        );
+        assert!(app.preview.opener.is_none());
+        assert_eq!(app.preview.pending_cursor_delta, 0);
+        assert!(app
+            .window_mgr
+            .windows
+            .iter()
+            .all(|w| w.window_id != root_id));
+        assert_eq!(cursor(&app, 0), 1, "the new root was not moved");
+    }
+
+    /// Quick Look opened from a non-root window keeps that window's file.
+    /// The last child's selection does not replace it.
+    #[test]
+    fn quick_look_from_another_window_keeps_that_windows_file() {
+        let (_tmp, mut app) = files_app(3);
+        let ctx = egui::Context::default();
+        assert!(ctx.embed_viewports());
+        set_cursor(&mut app, 0, 1);
+        set_cursor(&mut app, 1, 1);
+        set_cursor(&mut app, 2, 1);
+        let entry = app.selected_entry(1).expect("a selected file");
+        app.open_quick_look(&ctx, 1, &entry, false);
+        set_cursor(&mut app, 1, 2);
+        let opener_file = selected_path(&app, 1);
+        let last_file = selected_path(&app, 2);
+        assert_ne!(opener_file, last_file);
+        run(&mut app, &ctx, &[]);
+        assert_eq!(
+            app.preview.current_path.as_deref(),
+            Some(opener_file.as_path())
+        );
+        assert_ne!(
+            app.preview.current_path.as_deref(),
+            Some(last_file.as_path())
+        );
+        assert!(app.preview.open);
+    }
+
+    /// Quick Look opened from the root keeps following the root selection.
+    #[test]
+    fn quick_look_from_the_root_keeps_the_root_file() {
+        let (_tmp, mut app) = files_app(3);
+        let ctx = egui::Context::default();
+        set_cursor(&mut app, 0, 1);
+        set_cursor(&mut app, 2, 1);
+        let entry = app.selected_entry(0).expect("a selected file");
+        app.open_quick_look(&ctx, 0, &entry, false);
+        set_cursor(&mut app, 0, 2);
+        let root_file = selected_path(&app, 0);
+        let last_file = selected_path(&app, 2);
+        assert_ne!(root_file, last_file);
+        run(&mut app, &ctx, &[]);
+        assert_eq!(
+            app.preview.current_path.as_deref(),
+            Some(root_file.as_path())
+        );
+        assert_ne!(
+            app.preview.current_path.as_deref(),
+            Some(last_file.as_path())
+        );
     }
 }
