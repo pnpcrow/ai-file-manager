@@ -4097,7 +4097,10 @@ impl AiCommanderApp {
             }
             DockPosition::Floating => {
                 let mut open = true;
+                // One terminal for the app. Its id still follows the root window, so a
+                // handover does not keep the old root's position and size.
                 egui::Window::new(i18n.menu_terminal())
+                    .id(egui::Id::new(chrome_id("tty_floating", root_id)))
                     .open(&mut open)
                     .resizable(true)
                     .default_size([720.0, 340.0])
@@ -6270,6 +6273,121 @@ mod window_chrome_tests {
             egui::containers::panel::PanelState::load(&ctx, egui::Id::new("main_top_panel"))
                 .is_none()
         );
+    }
+
+    fn panel_stored(ctx: &egui::Context, id: &str) -> bool {
+        egui::containers::panel::PanelState::load(ctx, egui::Id::new(id)).is_some()
+    }
+
+    fn forget_panel(ctx: &egui::Context, id: &str) {
+        ctx.data_mut(|data| data.remove::<egui::containers::panel::PanelState>(egui::Id::new(id)));
+    }
+
+    fn widget_drawn(ctx: &egui::Context, id: egui::Id) -> bool {
+        ctx.viewport(|viewport| viewport.prev_pass.widgets.get(id).is_some())
+    }
+
+    fn path_id(window_id: usize, pane_idx: usize) -> egui::Id {
+        egui::Id::new(("aifm-crumbs", (window_id, pane_idx)))
+    }
+
+    fn header_id(window_id: usize, pane_idx: usize) -> egui::Id {
+        egui::Id::new(("aifm-col", (window_id, pane_idx)))
+            .with(crate::fs_engine::SortColumn::Name as u8)
+    }
+
+    /// Shown on the last frame. A stored rect from an older root id does not count.
+    fn area_shown(ctx: &egui::Context, id: egui::Id) -> bool {
+        let layer = egui::LayerId::new(egui::Order::Middle, id);
+        ctx.memory(|memory| memory.areas().visible_last_frame(&layer))
+    }
+
+    /// Three windows, then the root closes. Nav, preview, path, column header, and the
+    /// secondary bars follow each surviving window. The new root's AI panel, emergency
+    /// banner, dock, and floating terminal use its `window_id`, not the old root's.
+    #[test]
+    fn after_the_root_closes_the_other_chrome_follows_window_id() {
+        use crate::config::DockPosition;
+        let (_tmp, mut app) = app_with_windows(3);
+        app.ai_panel_open = true;
+        app.emergency = Some("banner".to_string());
+        app.config.layout.tty_position = DockPosition::Bottom;
+        let ctx = egui::Context::default();
+        let _ = run(&mut app, &ctx, &[]);
+        let _ = run(&mut app, &ctx, &[egui::ViewportId::ROOT]);
+        assert_eq!(window_ids(&app), vec![1, 2]);
+        let panels = [
+            "nav",
+            "preview",
+            "top_bar_win",
+            "bot_bar_win",
+            "ai_panel",
+            "emergency_banner",
+            "tty_bottom_dock",
+            "tty_top_dock",
+            "main_top_panel",
+            "main_bottom_status_bar",
+        ];
+        for name in panels {
+            for window_id in 0..3 {
+                forget_panel(&ctx, &chrome_id(name, window_id));
+            }
+            forget_panel(&ctx, name);
+        }
+        for window_id in 0..3 {
+            forget_scroll(&ctx, pane_scroll_id(window_id, 0));
+        }
+        let _ = run(&mut app, &ctx, &[]);
+
+        for (name, window_id) in [("nav", 1), ("nav", 2), ("preview", 1), ("preview", 2)] {
+            assert!(
+                panel_stored(&ctx, &chrome_id(name, window_id)),
+                "{name} {window_id}"
+            );
+        }
+        assert!(!panel_stored(&ctx, &chrome_id("nav", 0)));
+        assert!(!panel_stored(&ctx, &chrome_id("preview", 0)));
+        assert!(panel_stored(&ctx, &chrome_id("top_bar_win", 2)));
+        assert!(panel_stored(&ctx, &chrome_id("bot_bar_win", 2)));
+        for name in ["top_bar_win", "bot_bar_win"] {
+            assert!(!panel_stored(&ctx, &chrome_id(name, 0)), "{name}");
+            assert!(!panel_stored(&ctx, &chrome_id(name, 1)), "{name}");
+        }
+        assert!(widget_drawn(&ctx, path_id(1, 0)));
+        assert!(widget_drawn(&ctx, path_id(2, 0)));
+        assert!(!widget_drawn(&ctx, path_id(0, 0)));
+        assert!(widget_drawn(&ctx, header_id(1, 0)));
+        assert!(widget_drawn(&ctx, header_id(2, 0)));
+        assert!(!widget_drawn(&ctx, header_id(0, 0)));
+        assert!(scroll_stored(&ctx, pane_scroll_id(1, 0)));
+        assert!(scroll_stored(&ctx, pane_scroll_id(2, 0)));
+        assert!(!scroll_stored(&ctx, pane_scroll_id(0, 0)));
+        for name in [
+            "ai_panel",
+            "emergency_banner",
+            "tty_bottom_dock",
+            "main_top_panel",
+            "main_bottom_status_bar",
+        ] {
+            assert!(panel_stored(&ctx, &chrome_id(name, 1)), "{name}");
+            assert!(!panel_stored(&ctx, &chrome_id(name, 0)), "{name}");
+            assert!(!panel_stored(&ctx, name), "{name}");
+        }
+        assert!(!panel_stored(&ctx, &chrome_id("tty_top_dock", 0)));
+        assert!(!panel_stored(&ctx, &chrome_id("tty_top_dock", 1)));
+
+        app.config.layout.tty_position = DockPosition::Floating;
+        let _ = run(&mut app, &ctx, &[]);
+        let title = crate::i18n::I18n::new(app.config.language).menu_terminal();
+        assert!(area_shown(
+            &ctx,
+            egui::Id::new(chrome_id("tty_floating", 1))
+        ));
+        assert!(!area_shown(
+            &ctx,
+            egui::Id::new(chrome_id("tty_floating", 0))
+        ));
+        assert!(!area_shown(&ctx, egui::Id::new(title)));
     }
 
     /// The root and the first child close in one pass. That child does not become
