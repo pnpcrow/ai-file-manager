@@ -1927,8 +1927,9 @@ impl AiCommanderApp {
     /// only while open) and the preview pane (explorer mode only).
     fn render_side_panels(&mut self, ctx: &egui::Context, win_idx: usize, inert: bool) {
         let palette = crate::ui_kit::Palette::of_ctx(ctx);
+        let window_id = self.window_mgr.windows[win_idx].window_id;
         if self.config.layout.show_nav_sidebar {
-            egui::SidePanel::left(format!("nav_{win_idx}"))
+            egui::SidePanel::left(chrome_id("nav", window_id))
                 .resizable(!inert)
                 .default_width(crate::explorer_ui::NAV_WIDTH)
                 .min_width(crate::explorer_ui::NAV_MIN_WIDTH)
@@ -1956,7 +1957,7 @@ impl AiCommanderApp {
             ai_shown,
             room,
         ) {
-            let mut panel = egui::SidePanel::right(format!("preview_{win_idx}"))
+            let mut panel = egui::SidePanel::right(chrome_id("preview", window_id))
                 .resizable(!inert)
                 .default_width(crate::explorer_ui::PREVIEW_WIDTH)
                 .min_width(crate::explorer_ui::PREVIEW_MIN_WIDTH);
@@ -1984,11 +1985,13 @@ impl AiCommanderApp {
         let Some(window) = self.window_mgr.windows.get(win_idx) else {
             return;
         };
+        let window_id = window.window_id;
         let current = window.active_pane().active_tab().current_dir.clone();
         let mut go: Option<PathBuf> = None;
         let mut action: Option<ToolbarActionKind> = None;
         let mut toggle_ai = false;
         egui::ScrollArea::vertical()
+            .id_salt(chrome_id("nav_scroll", window_id))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
@@ -2103,6 +2106,7 @@ impl AiCommanderApp {
         let i18n = I18n::new(self.config.language);
         let show_hidden = self.config.layout.show_hidden_files;
         let palette = crate::ui_kit::Palette::of_ctx(ctx);
+        let root_id = self.window_mgr.windows[0].window_id;
         let active_dir = self.active_dir(0);
         let target_dir = self.target_dir(0);
         let tab = self.window_mgr.windows[0].active_pane().active_tab();
@@ -2110,7 +2114,7 @@ impl AiCommanderApp {
         let entries = tab.entries.clone();
         let mut ai_executed = false;
         let mut close = false;
-        egui::SidePanel::right("ai_panel")
+        egui::SidePanel::right(chrome_id("ai_panel", root_id))
             .resizable(!inert)
             .default_width(self.config.layout.ai_sidebar_width)
             .min_width(300.0)
@@ -2183,7 +2187,9 @@ impl AiCommanderApp {
             .as_ref()
             .filter(|e| e.category == FileCategory::Image)
             .map(|e| self.thumbnails.get(ctx, &e.path));
+        let window_id = self.window_mgr.windows[win_idx].window_id;
         let action = egui::ScrollArea::vertical()
+            .id_salt(chrome_id("preview_scroll", window_id))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 crate::explorer_ui::preview_pane(ui, entry.as_ref(), picture, kind, &i18n)
@@ -2281,6 +2287,7 @@ impl AiCommanderApp {
         win_idx: usize,
         pane_idx: usize,
     ) {
+        let window_id = self.window_mgr.windows[win_idx].window_id;
         let is_active_pane = self.window_mgr.windows[win_idx].active_pane == pane_idx;
         let accent = ThemeEngine::to_color32(self.config.theme.accent);
         let palette = crate::ui_kit::Palette::of(ui);
@@ -2614,7 +2621,7 @@ impl AiCommanderApp {
                 }
                 // The path shows as clickable folders; clicking beside them (or
                 // turning breadcrumbs off) gives a field to type a path.
-                let edit_id = egui::Id::new(("aifm-path-edit", win_idx, pane_idx));
+                let edit_id = egui::Id::new(("aifm-path-edit", window_id, pane_idx));
                 let field_id = edit_id.with("field");
                 let editing = !self.config.layout.show_breadcrumbs
                     || ui.data(|d| d.get_temp::<bool>(edit_id).unwrap_or(false));
@@ -2637,7 +2644,7 @@ impl AiCommanderApp {
                 } else {
                     let (go, edit) = crate::explorer_ui::path_bar(
                         ui,
-                        (win_idx, pane_idx),
+                        (window_id, pane_idx),
                         &tab.current_dir,
                         path_w,
                     );
@@ -2704,7 +2711,7 @@ impl AiCommanderApp {
             };
             if let Some(column) = crate::explorer_ui::header(
                 ui,
-                (win_idx, pane_idx),
+                (window_id, pane_idx),
                 columns,
                 sort_spec,
                 [
@@ -2729,7 +2736,7 @@ impl AiCommanderApp {
             // Rows sit flush; `show_rows` counts this spacing per row.
             ui.spacing_mut().item_spacing.y = 0.0;
             egui::ScrollArea::vertical()
-                .id_salt(format!("pane_scroll_{}_{}", win_idx, pane_idx))
+                .id_salt(pane_scroll_salt(window_id, pane_idx))
                 .auto_shrink([false, false])
                 .show_rows(ui, row_h, entries_snapshot.len(), |ui, row_range| {
                     for idx in row_range {
@@ -3674,6 +3681,35 @@ impl AiCommanderApp {
         egui::ViewportId::from_hash_of(format!("commander_secondary_win_{}", window_id))
     }
 
+    /// This frame's close for `id`, from the root pass's viewport map.
+    /// `input_for` is the previous pass, so a close that arrived now is not in it.
+    /// While a child is embedded, `viewport()` is the root, not that child.
+    fn viewport_close_requested(ctx: &egui::Context, id: egui::ViewportId) -> bool {
+        ctx.input(|i| {
+            i.raw
+                .viewports
+                .get(&id)
+                .is_some_and(|viewport| viewport.close_requested())
+        })
+    }
+
+    /// Children the user closed in this same frame, marked before the root is handed
+    /// over. `close_window` then skips a closed window when it picks the new root,
+    /// and the app ends when none remain open.
+    fn close_children_requested_this_frame(&mut self, ctx: &egui::Context) {
+        let closing: Vec<usize> = (1..self.window_mgr.windows.len())
+            .filter(|&idx| {
+                let win = &self.window_mgr.windows[idx];
+                win.open
+                    && Self::viewport_close_requested(ctx, Self::secondary_viewport(win.window_id))
+            })
+            .collect();
+        for idx in closing {
+            self.end_searches_in_window(idx);
+            self.window_mgr.close_window(idx);
+        }
+    }
+
     /// Search on every tab of this window is over (the window is closing).
     fn end_searches_in_window(&mut self, win_idx: usize) {
         let Some(win) = self.window_mgr.windows.get(win_idx) else {
@@ -3694,6 +3730,7 @@ impl AiCommanderApp {
     /// running; closing the last window ends the app.
     fn close_root(&mut self, ctx: &egui::Context) {
         use crate::tabs_windows::Closed;
+        self.close_children_requested_this_frame(ctx);
         self.before_closing_root();
         self.end_searches_in_window(0);
         if let Closed::RootHandedOver { new_root } = self.window_mgr.close_window(0) {
@@ -3788,17 +3825,17 @@ impl AiCommanderApp {
                 if ctx.input(|i| i.viewport().focused == Some(true)) {
                     self.last_active = win_idx;
                 }
-                if ctx.input(|i| i.viewport().close_requested()) {
+                if Self::viewport_close_requested(ctx, vp_id) {
                     self.end_searches_in_window(win_idx);
                     self.window_mgr.close_window(win_idx);
                 }
                 self.handle_keyboard_shortcuts(ctx, win_idx);
 
-                egui::TopBottomPanel::top(format!("top_bar_win_{}", win_idx)).show(ctx, |ui| {
+                egui::TopBottomPanel::top(chrome_id("top_bar_win", window_id)).show(ctx, |ui| {
                     crate::ui_kit::inert_behind_modal(ui, inert);
                     self.render_top_menu_and_toolbar(ui, ctx, win_idx);
                 });
-                egui::TopBottomPanel::bottom(format!("bot_bar_win_{}", win_idx)).show(ctx, |ui| {
+                egui::TopBottomPanel::bottom(chrome_id("bot_bar_win", window_id)).show(ctx, |ui| {
                     crate::ui_kit::inert_behind_modal(ui, inert);
                     self.render_bottom_bars(ui, ctx, win_idx);
                 });
@@ -3835,6 +3872,18 @@ impl AiCommanderApp {
         }
         let _ = show_hidden;
     }
+}
+
+/// A panel, scroll, or focus id for the window `window_id`.
+/// The `Vec` index changes when a window closes or the root is handed over;
+/// `window_id` stays with that window, so egui does not give its memory to another.
+fn chrome_id(name: &str, window_id: usize) -> String {
+    format!("{name}_{window_id}")
+}
+
+/// The file-list scroll id salt: `window_id`, then the pane.
+fn pane_scroll_salt(window_id: usize, pane_idx: usize) -> String {
+    format!("pane_scroll_{window_id}_{pane_idx}")
 }
 
 /// The preview pane belongs to the explorer (one pane). Beside the AI panel it shows
@@ -3982,10 +4031,11 @@ impl AiCommanderApp {
         self.handle_keyboard_shortcuts(ctx, 0);
         // While a dialog is open, nothing behind it takes clicks, Tab or Enter.
         let inert = self.modal_open();
+        let root_id = self.window_mgr.windows[0].window_id;
         if let Some(why) = &self.emergency {
             let text =
                 crate::ai_runtime::emergency_message(why, self.config.language == Language::Korean);
-            egui::TopBottomPanel::top("emergency_banner").show(ctx, |ui| {
+            egui::TopBottomPanel::top(chrome_id("emergency_banner", root_id)).show(ctx, |ui| {
                 ui.colored_label(crate::ui_kit::Palette::of(ui).warning, text);
             });
         }
@@ -3994,17 +4044,21 @@ impl AiCommanderApp {
         let is_ko = self.config.language == Language::Korean;
         let show_hidden = self.config.layout.show_hidden_files;
 
-        // Top Menu & Toolbar
-        egui::TopBottomPanel::top("main_top_panel").show(ctx, |ui| {
+        // Top Menu & Toolbar. The id follows the window now at index 0, so a handover
+        // does not give that window the previous root's scroll and focus.
+        egui::TopBottomPanel::top(chrome_id("main_top_panel", root_id)).show(ctx, |ui| {
             crate::ui_kit::inert_behind_modal(ui, inert);
             self.render_top_menu_and_toolbar(ui, ctx, 0);
         });
 
         // Bottom Status & Function Key Bar
-        egui::TopBottomPanel::bottom("main_bottom_status_bar").show(ctx, |ui| {
-            crate::ui_kit::inert_behind_modal(ui, inert);
-            self.render_bottom_bars(ui, ctx, 0);
-        });
+        egui::TopBottomPanel::bottom(chrome_id("main_bottom_status_bar", root_id)).show(
+            ctx,
+            |ui| {
+                crate::ui_kit::inert_behind_modal(ui, inert);
+                self.render_bottom_bars(ui, ctx, 0);
+            },
+        );
 
         // Built-in TTY Terminal Dock (Bottom, Top, or Floating)
         // Uses .exact_height(self.config.layout.tty_height) when docked so the panel never auto-expands
@@ -4012,7 +4066,7 @@ impl AiCommanderApp {
         let mut tty_height = self.config.layout.tty_height.clamp(140.0, 520.0);
         match self.config.layout.tty_position {
             DockPosition::Bottom => {
-                egui::TopBottomPanel::bottom("tty_bottom_dock")
+                egui::TopBottomPanel::bottom(chrome_id("tty_bottom_dock", root_id))
                     .exact_height(tty_height)
                     .show(ctx, |ui| {
                         crate::ui_kit::inert_behind_modal(ui, inert);
@@ -4027,7 +4081,7 @@ impl AiCommanderApp {
                     });
             }
             DockPosition::Top => {
-                egui::TopBottomPanel::top("tty_top_dock")
+                egui::TopBottomPanel::top(chrome_id("tty_top_dock", root_id))
                     .exact_height(tty_height)
                     .show(ctx, |ui| {
                         crate::ui_kit::inert_behind_modal(ui, inert);
@@ -4043,7 +4097,10 @@ impl AiCommanderApp {
             }
             DockPosition::Floating => {
                 let mut open = true;
+                // One terminal for the app. Its id still follows the root window, so a
+                // handover does not keep the old root's position and size.
                 egui::Window::new(i18n.menu_terminal())
+                    .id(egui::Id::new(chrome_id("tty_floating", root_id)))
                     .open(&mut open)
                     .resizable(true)
                     .default_size([720.0, 340.0])
@@ -4846,19 +4903,19 @@ mod modal_focus_tests {
         run(&mut app, &ctx, &[]);
         assert!(panel_shown(&ctx, "nav_0"));
         assert!(panel_shown(&ctx, "preview_0"));
-        assert!(!panel_shown(&ctx, "ai_panel"));
+        assert!(!panel_shown(&ctx, "ai_panel_0"));
         app.execute_toolbar_action(ToolbarActionKind::AiSidebarToggle, &ctx, 0);
         assert!(app.ai_panel_open);
         let with_ai = egui::Context::default();
         run(&mut app, &with_ai, &[]);
-        assert!(panel_shown(&with_ai, "ai_panel"));
+        assert!(panel_shown(&with_ai, "ai_panel_0"));
         // A wide window shows the preview beside the AI panel.
         assert!(panel_shown(&with_ai, "preview_0"));
         app.execute_toolbar_action(ToolbarActionKind::AiSidebarToggle, &ctx, 0);
         assert!(!app.ai_panel_open);
         let fresh = egui::Context::default();
         run(&mut app, &fresh, &[]);
-        assert!(!panel_shown(&fresh, "ai_panel"));
+        assert!(!panel_shown(&fresh, "ai_panel_0"));
     }
 
     /// With the AI agent off, the AI task opens the AI settings instead of an empty
@@ -4874,7 +4931,7 @@ mod modal_focus_tests {
         assert!(app.ai_settings.open);
         app.ai_panel_open = true;
         run(&mut app, &ctx, &[]);
-        assert!(!panel_shown(&ctx, "ai_panel"));
+        assert!(!panel_shown(&ctx, "ai_panel_0"));
         // The preview follows the panel actually shown, not the open flag.
         assert!(panel_shown(&ctx, "preview_0"));
         let narrow = egui::Context::default();
@@ -4902,11 +4959,11 @@ mod modal_focus_tests {
             let ctx = egui::Context::default();
             run_at(&mut app, &ctx, &[], width);
             run_at(&mut app, &ctx, &[], width);
-            assert!(panel_shown(&ctx, "ai_panel"), "{width}");
+            assert!(panel_shown(&ctx, "ai_panel_0"), "{width}");
             assert_eq!(panel_shown(&ctx, "preview_0"), preview, "{width}");
             if preview {
                 let used = panel_width(&ctx, "nav_0").unwrap()
-                    + panel_width(&ctx, "ai_panel").unwrap()
+                    + panel_width(&ctx, "ai_panel_0").unwrap()
                     + panel_width(&ctx, "preview_0").unwrap();
                 assert!(used + LIST_MIN_WIDTH <= width + 1.0, "{width}: {used}");
                 assert!(panel_width(&ctx, "preview_0").unwrap() >= PREVIEW_MIN_WIDTH - 1.0);
@@ -6105,5 +6162,272 @@ mod notice_store_tests {
         std::fs::set_permissions(dir.path(), frozen).unwrap();
         assert_eq!(std::fs::read(&store).unwrap(), b"ORIGINAL");
         assert_eq!(std::fs::read(&backup).unwrap(), b"KEEP-BACKUP");
+    }
+}
+
+#[cfg(test)]
+mod window_chrome_tests {
+    use super::{chrome_id, pane_scroll_salt, AiCommanderApp};
+    use crate::config::AppConfig;
+    use eframe::egui::{self, ViewportCommand};
+
+    fn app_with_windows(n: usize) -> (tempfile::TempDir, AiCommanderApp) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = AiCommanderApp::with_config(tmp.path().to_path_buf(), AppConfig::default());
+        for _ in 1..n {
+            app.open_window(0, None);
+        }
+        (tmp, app)
+    }
+
+    fn window_ids(app: &AiCommanderApp) -> Vec<usize> {
+        app.window_mgr.windows.iter().map(|w| w.window_id).collect()
+    }
+
+    /// One frame. `close` are viewports whose `RawInput.viewports` entry has
+    /// `close_requested` for this pass. Viewports stay embedded (the default),
+    /// so this does not open an OS window.
+    fn run(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        close: &[egui::ViewportId],
+    ) -> Vec<ViewportCommand> {
+        assert!(ctx.embed_viewports());
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 1000.0),
+            )),
+            ..Default::default()
+        };
+        for id in close {
+            input
+                .viewports
+                .entry(*id)
+                .or_default()
+                .events
+                .push(egui::ViewportEvent::Close);
+        }
+        let out = ctx.run(input, |ctx| app.frame(ctx));
+        out.viewport_output
+            .into_values()
+            .flat_map(|viewport| viewport.commands)
+            .collect()
+    }
+
+    /// The file-list scroll id, matching the central panel and the frames around the pane.
+    fn pane_scroll_id(window_id: usize, pane_idx: usize) -> egui::Id {
+        let mut id = egui::Id::new((egui::ViewportId::ROOT, "central_panel"));
+        for _ in 0..3 {
+            id = id.with(egui::Id::new("child"));
+        }
+        id.with(egui::Id::new(pane_scroll_salt(window_id, pane_idx)))
+    }
+
+    fn scroll_stored(ctx: &egui::Context, id: egui::Id) -> bool {
+        egui::scroll_area::State::load(ctx, id).is_some()
+    }
+
+    fn forget_scroll(ctx: &egui::Context, id: egui::Id) {
+        ctx.data_mut(|data| data.remove::<egui::scroll_area::State>(id));
+    }
+
+    /// Three windows, then the root closes. Each surviving pane scroll id carries
+    /// that window's id. The old root index is not used.
+    #[test]
+    fn after_the_root_closes_pane_scroll_ids_follow_window_id() {
+        let (_tmp, mut app) = app_with_windows(3);
+        let ctx = egui::Context::default();
+        let _ = run(&mut app, &ctx, &[]);
+        let cmds = run(&mut app, &ctx, &[egui::ViewportId::ROOT]);
+        assert!(
+            cmds.contains(&ViewportCommand::CancelClose),
+            "another window is open: {cmds:?}"
+        );
+        assert_eq!(window_ids(&app), vec![1, 2]);
+        for window_id in 0..3 {
+            forget_scroll(&ctx, pane_scroll_id(window_id, 0));
+        }
+        let _ = run(&mut app, &ctx, &[]);
+        assert!(
+            scroll_stored(&ctx, pane_scroll_id(1, 0)),
+            "the new root's pane scroll id has its window id"
+        );
+        assert!(
+            scroll_stored(&ctx, pane_scroll_id(2, 0)),
+            "the other window's pane scroll id has its window id, not index 1"
+        );
+        assert!(
+            !scroll_stored(&ctx, pane_scroll_id(0, 0)),
+            "the old root index is not a pane scroll id"
+        );
+        assert!(
+            egui::containers::panel::PanelState::load(
+                &ctx,
+                egui::Id::new(chrome_id("main_top_panel", 1))
+            )
+            .is_some(),
+            "root chrome follows the window now at index 0"
+        );
+        assert!(
+            egui::containers::panel::PanelState::load(&ctx, egui::Id::new("main_top_panel"))
+                .is_none()
+        );
+    }
+
+    fn panel_stored(ctx: &egui::Context, id: &str) -> bool {
+        egui::containers::panel::PanelState::load(ctx, egui::Id::new(id)).is_some()
+    }
+
+    fn forget_panel(ctx: &egui::Context, id: &str) {
+        ctx.data_mut(|data| data.remove::<egui::containers::panel::PanelState>(egui::Id::new(id)));
+    }
+
+    fn widget_drawn(ctx: &egui::Context, id: egui::Id) -> bool {
+        ctx.viewport(|viewport| viewport.prev_pass.widgets.get(id).is_some())
+    }
+
+    fn path_id(window_id: usize, pane_idx: usize) -> egui::Id {
+        egui::Id::new(("aifm-crumbs", (window_id, pane_idx)))
+    }
+
+    fn header_id(window_id: usize, pane_idx: usize) -> egui::Id {
+        egui::Id::new(("aifm-col", (window_id, pane_idx)))
+            .with(crate::fs_engine::SortColumn::Name as u8)
+    }
+
+    /// Shown on the last frame. A stored rect from an older root id does not count.
+    fn area_shown(ctx: &egui::Context, id: egui::Id) -> bool {
+        let layer = egui::LayerId::new(egui::Order::Middle, id);
+        ctx.memory(|memory| memory.areas().visible_last_frame(&layer))
+    }
+
+    /// Three windows, then the root closes. Nav, preview, path, column header, and the
+    /// secondary bars follow each surviving window. The new root's AI panel, emergency
+    /// banner, dock, and floating terminal use its `window_id`, not the old root's.
+    #[test]
+    fn after_the_root_closes_the_other_chrome_follows_window_id() {
+        use crate::config::DockPosition;
+        let (_tmp, mut app) = app_with_windows(3);
+        app.ai_panel_open = true;
+        app.emergency = Some("banner".to_string());
+        app.config.layout.tty_position = DockPosition::Bottom;
+        let ctx = egui::Context::default();
+        let _ = run(&mut app, &ctx, &[]);
+        let _ = run(&mut app, &ctx, &[egui::ViewportId::ROOT]);
+        assert_eq!(window_ids(&app), vec![1, 2]);
+        let panels = [
+            "nav",
+            "preview",
+            "top_bar_win",
+            "bot_bar_win",
+            "ai_panel",
+            "emergency_banner",
+            "tty_bottom_dock",
+            "tty_top_dock",
+            "main_top_panel",
+            "main_bottom_status_bar",
+        ];
+        for name in panels {
+            for window_id in 0..3 {
+                forget_panel(&ctx, &chrome_id(name, window_id));
+            }
+            forget_panel(&ctx, name);
+        }
+        for window_id in 0..3 {
+            forget_scroll(&ctx, pane_scroll_id(window_id, 0));
+        }
+        let _ = run(&mut app, &ctx, &[]);
+
+        for (name, window_id) in [("nav", 1), ("nav", 2), ("preview", 1), ("preview", 2)] {
+            assert!(
+                panel_stored(&ctx, &chrome_id(name, window_id)),
+                "{name} {window_id}"
+            );
+        }
+        assert!(!panel_stored(&ctx, &chrome_id("nav", 0)));
+        assert!(!panel_stored(&ctx, &chrome_id("preview", 0)));
+        assert!(panel_stored(&ctx, &chrome_id("top_bar_win", 2)));
+        assert!(panel_stored(&ctx, &chrome_id("bot_bar_win", 2)));
+        for name in ["top_bar_win", "bot_bar_win"] {
+            assert!(!panel_stored(&ctx, &chrome_id(name, 0)), "{name}");
+            assert!(!panel_stored(&ctx, &chrome_id(name, 1)), "{name}");
+        }
+        assert!(widget_drawn(&ctx, path_id(1, 0)));
+        assert!(widget_drawn(&ctx, path_id(2, 0)));
+        assert!(!widget_drawn(&ctx, path_id(0, 0)));
+        assert!(widget_drawn(&ctx, header_id(1, 0)));
+        assert!(widget_drawn(&ctx, header_id(2, 0)));
+        assert!(!widget_drawn(&ctx, header_id(0, 0)));
+        assert!(scroll_stored(&ctx, pane_scroll_id(1, 0)));
+        assert!(scroll_stored(&ctx, pane_scroll_id(2, 0)));
+        assert!(!scroll_stored(&ctx, pane_scroll_id(0, 0)));
+        for name in [
+            "ai_panel",
+            "emergency_banner",
+            "tty_bottom_dock",
+            "main_top_panel",
+            "main_bottom_status_bar",
+        ] {
+            assert!(panel_stored(&ctx, &chrome_id(name, 1)), "{name}");
+            assert!(!panel_stored(&ctx, &chrome_id(name, 0)), "{name}");
+            assert!(!panel_stored(&ctx, name), "{name}");
+        }
+        assert!(!panel_stored(&ctx, &chrome_id("tty_top_dock", 0)));
+        assert!(!panel_stored(&ctx, &chrome_id("tty_top_dock", 1)));
+
+        app.config.layout.tty_position = DockPosition::Floating;
+        let _ = run(&mut app, &ctx, &[]);
+        let title = crate::i18n::I18n::new(app.config.language).menu_terminal();
+        assert!(area_shown(
+            &ctx,
+            egui::Id::new(chrome_id("tty_floating", 1))
+        ));
+        assert!(!area_shown(
+            &ctx,
+            egui::Id::new(chrome_id("tty_floating", 0))
+        ));
+        assert!(!area_shown(&ctx, egui::Id::new(title)));
+    }
+
+    /// The root and the first child close in one pass. That child does not become
+    /// the root; the later window does, and the close is cancelled.
+    #[test]
+    fn closing_the_root_and_the_first_child_together_skips_that_child() {
+        let (_tmp, mut app) = app_with_windows(3);
+        let first_child = app.window_mgr.windows[1].window_id;
+        let ctx = egui::Context::default();
+        let cmds = run(
+            &mut app,
+            &ctx,
+            &[
+                egui::ViewportId::ROOT,
+                AiCommanderApp::secondary_viewport(first_child),
+            ],
+        );
+        assert_ne!(app.window_mgr.windows[0].window_id, first_child);
+        assert_eq!(window_ids(&app), vec![2]);
+        assert!(cmds.contains(&ViewportCommand::CancelClose), "{cmds:?}");
+    }
+
+    /// The root and the only other window close together. That window is not kept
+    /// as the root, and nothing cancels the close, so the app ends.
+    #[test]
+    fn closing_the_root_and_its_only_other_window_does_not_cancel_the_close() {
+        let (_tmp, mut app) = app_with_windows(2);
+        let child = app.window_mgr.windows[1].window_id;
+        let ctx = egui::Context::default();
+        let cmds = run(
+            &mut app,
+            &ctx,
+            &[
+                egui::ViewportId::ROOT,
+                AiCommanderApp::secondary_viewport(child),
+            ],
+        );
+        assert_eq!(app.window_mgr.windows[0].window_id, 0);
+        assert_ne!(app.window_mgr.windows[0].window_id, child);
+        assert!(!cmds.contains(&ViewportCommand::CancelClose), "{cmds:?}");
+        assert!(!window_ids(&app).contains(&child));
     }
 }
