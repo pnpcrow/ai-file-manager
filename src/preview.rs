@@ -273,6 +273,8 @@ impl QuickLookPreview {
     pub fn dismiss(&mut self) {
         self.open = false;
         self.media_playing = false;
+        // The frame drops a move once `open` is false. Clear it here too so a
+        // close that never reaches that handler does not keep one waiting.
         self.pending_cursor_delta = 0;
         self.opener = None;
         self.describe.keep_only(None);
@@ -462,8 +464,8 @@ impl QuickLookPreview {
             }
             if !vp_ctx.wants_keyboard_input() {
                 vp_ctx.input_mut(|i| {
-                    // Space is spent here too, so a file window later in the frame
-                    // cannot open Quick Look again with the same press.
+                    // The root shortcut spends Space first, and a dialog blocks every
+                    // window. Still spend it here so a blocked shortcut leaves no key.
                     let space = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
                     if space || i.key_pressed(egui::Key::Escape) {
                         win_open = false;
