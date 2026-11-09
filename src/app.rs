@@ -2866,6 +2866,8 @@ impl AiCommanderApp {
                                 activate_this_pane = true;
                                 // A click moves this window's selection. The open preview
                                 // follows only the window that opened it.
+                                // `opener` is already cleared on close; `open` stays so a close that
+                                // forgets the id still cannot load a file.
                                 if self.preview.open && self.preview.opener == Some(window_id) {
                                     self.preview.load_entry(ctx, entry, false);
                                 }
@@ -6667,6 +6669,8 @@ mod quick_look_cursor_tests {
 
     /// Space in one shared frame closes Quick Look and is not used again by a
     /// later window to open it. A delta left afterwards does not move a cursor.
+    /// Three windows can finish closed without the key being consumed; the lock is
+    /// `two_windows_do_not_reopen_quick_look_with_the_same_space`.
     #[test]
     fn space_closes_quick_look_and_drops_a_waiting_cursor_move() {
         let (_tmp, mut app) = files_app(3);
@@ -6886,11 +6890,29 @@ mod quick_look_cursor_tests {
         assert_eq!(cursor(&app, 1), 1);
     }
 
+    /// Puts `embed_viewports` back. egui 0.29.1 can only replace the immediate
+    /// renderer, not clear it, so the renderer itself lives on the test thread.
+    struct RestoreEmbed(egui::Context);
+
+    impl Drop for RestoreEmbed {
+        fn drop(&mut self) {
+            self.0.set_embed_viewports(true);
+        }
+    }
+
     /// A real (not embedded) Quick Look viewport whose own close was requested
     /// closes the preview. No OS window is opened: the test renderer only runs
-    /// the viewport callback.
+    /// the viewport callback. The renderer is installed on a thread that ends
+    /// with the test, including when the test panics.
     #[test]
     fn a_quick_look_viewport_close_request_closes_it() {
+        let result = std::thread::spawn(close_quick_look_from_its_own_viewport).join();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn close_quick_look_from_its_own_viewport() {
         let (_tmp, mut app) = files_app(2);
         let ctx = egui::Context::default();
         open_from(&mut app, &ctx, 0);
@@ -6898,6 +6920,7 @@ mod quick_look_cursor_tests {
         app.preview.pending_cursor_delta = 1;
         let ql = egui::ViewportId::from_hash_of("macos_finder_quick_look_native_window");
         ctx.set_embed_viewports(false);
+        let _restore_embed = RestoreEmbed(ctx.clone());
         egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
             let mut input = egui::RawInput {
                 viewport_id: viewport.ids.this,
@@ -6921,7 +6944,6 @@ mod quick_look_cursor_tests {
             ..Default::default()
         };
         let _ = ctx.run(input, |ctx| app.frame(ctx));
-        ctx.set_embed_viewports(true);
         assert!(!app.preview.open, "the viewport close closed Quick Look");
         assert!(app.preview.opener.is_none());
         assert_eq!(
@@ -6929,6 +6951,29 @@ mod quick_look_cursor_tests {
             "the waiting cursor move is dropped with the preview"
         );
         assert_eq!(app.preview.current_path, shown);
+    }
+
+    /// Runs after the close-request test when tests share a thread. A renderer
+    /// left behind would close this preview even though this frame installs none.
+    #[test]
+    fn the_next_frame_does_not_inherit_a_viewport_renderer() {
+        let (_tmp, mut app) = files_app(1);
+        let ctx = egui::Context::default();
+        open_from(&mut app, &ctx, 0);
+        ctx.set_embed_viewports(false);
+        let _restore_embed = RestoreEmbed(ctx.clone());
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 1000.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.frame(ctx));
+        assert!(
+            app.preview.open,
+            "a renderer left by another test closed Quick Look"
+        );
     }
 
     /// After the root is handed over, a cursor move still applies to the child
