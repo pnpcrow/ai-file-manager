@@ -101,6 +101,9 @@ struct HeldClassify {
     window_id: Option<usize>,
     dir: PathBuf,
     out: classify::Outcome,
+    /// [`Needle3Engine::organize_generation`] when this answer was received.
+    /// Flush drops the screen update when the plan has been rebuilt since.
+    generation: u64,
 }
 
 /// Image names already taken from their worker, not yet put on the screen.
@@ -364,6 +367,9 @@ pub struct Needle3Engine {
     pub organize_consent_revoked: bool,
     organize_pending: Option<PendingClassify>,
     organize_job: Option<OrganizeJob>,
+    /// Bumped each time the organize plan is rebuilt. A held answer is drawn
+    /// only when the plan is still the one this number names.
+    organize_generation: u64,
     /// Shared with the large-AI agent, so a connection that failed there waits here too.
     pub health: ConnectionHealth,
     // Rename state
@@ -482,6 +488,7 @@ impl Default for Needle3Engine {
             organize_consent_revoked: false,
             organize_pending: None,
             organize_job: None,
+            organize_generation: 0,
             health: ConnectionHealth::default(),
             active_rename_template_idx: 0,
             rename_mode: SmartRenameMode::AutoClean,
@@ -964,8 +971,16 @@ impl Needle3Engine {
     // Feature 1: Auto Folder Classification (built-in template rules + file-kind rules)
     // ------------------------------------------------------------------------
     pub fn generate_organize_plan(&mut self, dir: &Path, entries: &[FileEntry], is_ko: bool) {
+        // The answer is already off the worker and waiting to be drawn.
+        // Replacing the plan in that gap would let flush zip the old guesses
+        // onto these new rows. A running job is not this case: cancel below
+        // drops it, and that result is never held.
+        if self.organize_answer_held() {
+            return;
+        }
         // A new plan makes the results of a running classification stale.
         self.cancel_organize_classify();
+        self.organize_generation = self.organize_generation.saturating_add(1);
         self.organize_note = None;
         self.organize_install_hint = false;
         self.organize_consent_revoked = false;
@@ -1017,9 +1032,18 @@ impl Needle3Engine {
         }
     }
 
-    /// The classification is running.
+    /// The classification is running, or its answer is held and not on the plan yet.
+    ///
+    /// Execute treats both as "still classifying". Regenerate does not: a new
+    /// plan cancels a running job, but it must not run while an answer is held
+    /// ([`Self::organize_answer_held`]).
     pub fn organize_classifying(&self) -> bool {
-        self.organize_job.is_some()
+        self.organize_job.is_some() || self.organize_answer_held()
+    }
+
+    /// A finished answer is waiting to be drawn onto the current plan.
+    fn organize_answer_held(&self) -> bool {
+        self.held_classify.is_some()
     }
 
     /// Stops the running classification and forgets its results.
@@ -1144,6 +1168,7 @@ impl Needle3Engine {
                 window_id: job.window_id,
                 dir: job.dir,
                 out,
+                generation: self.organize_generation,
             });
             return;
         }
@@ -1736,7 +1761,14 @@ impl Needle3Engine {
     pub fn flush_held_results(&mut self, entries: &[FileEntry], is_ko: bool) {
         self.postpone_screen = false;
         if let Some(held) = self.held_classify.take() {
-            if self.result_visible(held.window_id) {
+            // Received for this plan, and the plan is still that one. A
+            // regenerate bumps the generation even when the row count matches,
+            // and a length change with the same generation is not this answer
+            // either. Dropping the screen update does not undo the connection
+            // flag recorded when the answer was taken.
+            let same_generation = held.generation == self.organize_generation;
+            let same_length = held.out.guesses.len() == self.organize_proposals.len();
+            if self.result_visible(held.window_id) && same_generation && same_length {
                 self.paint_classify(held.dir, held.out, is_ko);
             }
         }
@@ -2570,6 +2602,9 @@ impl Needle3Engine {
     ) -> bool {
         let is_ko = i18n.is_ko();
         let mut changed = false;
+        // An answer is about to be drawn. Template, strategy, and regenerate
+        // would rebuild the plan before that draw.
+        let answer_held = self.organize_answer_held();
 
         // Built-in Organize Templates Bar
         let templates = builtin_organize_templates();
@@ -2588,7 +2623,7 @@ impl Needle3Engine {
                         && self.active_organize_template_idx == idx;
                     let label = tpl.name(i18n);
                     if ui
-                        .selectable_label(active, label)
+                        .add_enabled(!answer_held, egui::SelectableLabel::new(active, label))
                         .on_hover_text(tpl.desc(i18n))
                         .clicked()
                     {
@@ -2623,25 +2658,36 @@ impl Needle3Engine {
                 OrganizeStrategy::ByModifiedYearMonth,
                 OrganizeStrategy::ByProjectPrefix,
             ] {
-                if ui
-                    .selectable_value(&mut self.organize_strategy, strat, strat.name(i18n))
-                    .clicked()
-                {
+                let clicked = ui
+                    .add_enabled(
+                        !answer_held,
+                        egui::SelectableLabel::new(
+                            self.organize_strategy == strat,
+                            strat.name(i18n),
+                        ),
+                    )
+                    .clicked();
+                if clicked {
+                    self.organize_strategy = strat;
                     self.generate_organize_plan(current_dir, entries, is_ko);
                 }
             }
         });
 
         ui.horizontal(|ui| {
+            // Same gap as execute: the button stays off while the answer is held.
             if ui
-                .button(i18n.pick([
-                    "현재 폴더 분석 및 분류 계획 생성",
-                    "Analyze Current Folder & Propose Plan",
-                    "現在のフォルダーを分析して分類案を作成",
-                    "分析当前文件夹并生成分类方案",
-                    "Analizar la carpeta y proponer un plan",
-                    "Ordner analysieren und Plan vorschlagen",
-                ]))
+                .add_enabled(
+                    !answer_held,
+                    egui::Button::new(i18n.pick([
+                        "현재 폴더 분석 및 분류 계획 생성",
+                        "Analyze Current Folder & Propose Plan",
+                        "現在のフォルダーを分析して分類案を作成",
+                        "分析当前文件夹并生成分类方案",
+                        "Analizar la carpeta y proponer un plan",
+                        "Ordner analysieren und Plan vorschlagen",
+                    ])),
+                )
                 .clicked()
             {
                 self.generate_organize_plan(current_dir, entries, is_ko);
@@ -8356,6 +8402,200 @@ mod tests {
         assert_eq!(fs::read(&held).unwrap(), b"OLD-HELD");
         assert_eq!(fs::read(&store).unwrap(), b"PRIMARY");
         assert_eq!(fs::read(&notes).unwrap(), b"KEEP");
+    }
+
+    fn plan_rows(engine: &Needle3Engine) -> Vec<(String, String, crate::classify::Source, String)> {
+        engine
+            .organize_proposals
+            .iter()
+            .map(|p| {
+                (
+                    p.file_name.clone(),
+                    p.target_subfolder.clone(),
+                    p.source,
+                    p.reason.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// Polls a planted answer into `held_classify` and leaves it there.
+    fn hold_planted_answer(window_id: usize) -> Needle3Engine {
+        let mut engine = Needle3Engine::default();
+        engine.set_open_windows(&[window_id]);
+        engine.postpone_screen = true;
+        engine.plant_classify_answer(window_id, "FromAi", "AI-NOTE");
+        let mut cfg = crate::config::AiConfig::default();
+        engine.poll_organize_classify(&mut cfg, true);
+        assert!(
+            engine.held_classify.is_some(),
+            "the answer was not held for the open window"
+        );
+        assert!(engine.organize_job.is_none());
+        assert_eq!(engine.organize_proposals[0].target_subfolder, "Rules");
+        assert_eq!(engine.organize_proposals[0].file_name, "a.txt");
+        engine
+    }
+
+    fn button_disabled(engine: &mut Needle3Engine, name: &str) -> bool {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let i18n = I18n::new(crate::config::Language::Korean);
+        let dir = std::env::temp_dir();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            time: Some(1.0),
+            ..Default::default()
+        };
+        let entries = Vec::new();
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = engine.render_organize_tab(ui, &dir, &entries, &i18n);
+            });
+        });
+        let update = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        update
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.role() == egui::accesskit::Role::Button && node.name()? == name)
+                    .then(|| node.is_disabled())
+            })
+            .unwrap_or_else(|| panic!("button {name} was not in the tree"))
+    }
+
+    /// While the answer is held, execute does not move the file and regenerate
+    /// does not replace the plan. Both of those buttons stay off.
+    #[test]
+    fn a_held_classify_answer_blocks_execute_and_regenerate() {
+        let mut engine = hold_planted_answer(4);
+        assert!(
+            engine.organize_classifying(),
+            "a held answer must count as classifying"
+        );
+        let scratch = tempfile::tempdir().unwrap();
+        let src = scratch.path().join("a.txt");
+        fs::write(&src, b"data").unwrap();
+        engine.organize_proposals[0].source_path = src.clone();
+        engine.organize_proposals[0].target_path = scratch.path().join("Rules").join("a.txt");
+
+        assert!(
+            button_disabled(&mut engine, "현재 폴더 분석 및 분류 계획 생성"),
+            "regenerate stayed enabled while the answer was held"
+        );
+        assert!(
+            button_disabled(&mut engine, "선택한 파일 자동 폴더 분류 실행"),
+            "execute stayed enabled while the answer was held"
+        );
+
+        assert_eq!(engine.execute_organize_plan(true), 0);
+        assert!(
+            src.is_file(),
+            "execute moved the file before the AI folder was applied"
+        );
+        assert!(!scratch.path().join("Rules").join("a.txt").exists());
+        assert_eq!(engine.organize_proposals[0].file_name, "a.txt");
+        assert_eq!(engine.organize_proposals[0].target_subfolder, "Rules");
+        assert!(
+            engine
+                .queued_notice_texts()
+                .iter()
+                .any(|text| text.contains("끝난 뒤")),
+            "execute did not say to wait: {:?}",
+            engine.queued_notice_texts()
+        );
+
+        let (dir, entries) = folder(&["b.txt", "c.txt"]);
+        engine.generate_organize_plan(dir.path(), &entries, true);
+        assert_eq!(
+            engine
+                .organize_proposals
+                .iter()
+                .map(|p| p.file_name.clone())
+                .collect::<Vec<_>>(),
+            vec!["a.txt".to_string()],
+            "regenerate replaced the plan while the answer was held"
+        );
+        assert!(engine.organize_classifying());
+        assert!(engine.held_classify.is_some());
+
+        engine.flush_held_results(&[], true);
+        assert_eq!(engine.organize_proposals[0].file_name, "a.txt");
+        assert_eq!(engine.organize_proposals[0].target_subfolder, "FromAi");
+        assert_eq!(
+            engine.organize_proposals[0].source,
+            crate::classify::Source::D1Local
+        );
+        assert_eq!(engine.organize_note.as_deref(), Some("AI-NOTE"));
+        assert!(
+            src.is_file(),
+            "the file was moved after the answer was applied"
+        );
+        assert!(!engine.organize_classifying());
+    }
+
+    /// Regenerate builds a new plan of the same length. The held guess must not
+    /// land on that new row.
+    #[test]
+    fn a_held_classify_guess_does_not_attach_to_a_regenerated_plan_of_the_same_length() {
+        let mut engine = hold_planted_answer(4);
+        let held = engine.held_classify.take().expect("held");
+        assert_eq!(held.out.guesses[0].folder, "FromAi");
+        let (dir, entries) = folder(&["b.txt"]);
+        engine.generate_organize_plan(dir.path(), &entries, true);
+        assert_eq!(
+            engine.organize_proposals.len(),
+            held.out.guesses.len(),
+            "this regenerate must keep the same row count"
+        );
+        assert_eq!(engine.organize_proposals[0].file_name, "b.txt");
+        assert_ne!(engine.organize_proposals[0].target_subfolder, "FromAi");
+        let before = plan_rows(&engine);
+        engine.held_classify = Some(held);
+        engine.flush_held_results(&[], true);
+        assert_eq!(
+            plan_rows(&engine),
+            before,
+            "the old guess was written onto the regenerated row"
+        );
+        assert_eq!(engine.organize_note, None);
+        assert_eq!(
+            engine.organize_proposals[0].source,
+            crate::classify::Source::Rules
+        );
+    }
+
+    /// The row count changes without a new generation. Length alone must drop
+    /// the held guess; the first row would otherwise take it.
+    #[test]
+    fn a_held_classify_guess_does_not_attach_when_the_plan_length_changes() {
+        let mut engine = hold_planted_answer(4);
+        let guesses = engine.held_classify.as_ref().unwrap().out.guesses.len();
+        let before_first = plan_rows(&engine)[0].clone();
+        engine
+            .organize_proposals
+            .push(engine.organize_proposals[0].clone());
+        engine.organize_proposals[1].file_name = "extra.txt".into();
+        assert_ne!(engine.organize_proposals.len(), guesses);
+        engine.flush_held_results(&[], true);
+        assert_eq!(
+            plan_rows(&engine)[0],
+            before_first,
+            "the old guess was written onto the first row"
+        );
+        assert_eq!(engine.organize_proposals[1].file_name, "extra.txt");
+        assert_eq!(engine.organize_proposals[1].target_subfolder, "Rules");
+        assert_eq!(
+            engine.organize_proposals[1].source,
+            crate::classify::Source::Rules
+        );
+        assert_eq!(engine.organize_note, None);
     }
 
     impl Read for Script {

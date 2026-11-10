@@ -7777,6 +7777,36 @@ mod closed_window_ai_tests {
         );
     }
 
+    /// The window stays open. The answer is held until the child windows have
+    /// been drawn, then the plan's folder becomes the AI folder.
+    #[test]
+    fn an_open_window_paints_a_classify_result_that_was_held_for_flush() {
+        let (_tmp, mut app) = app_with_windows(2);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        let child = app.window_mgr.windows[1].window_id;
+        app.needle3
+            .plant_classify_answer(child, "FromAi", "AI-NOTE");
+        assert_eq!(app.needle3.organize_proposals[0].target_subfolder, "Rules");
+
+        run(&mut app, &ctx, &[]);
+
+        assert!(ids(&app).contains(&child), "the window was closed");
+        assert_eq!(
+            app.needle3.organize_proposals[0].target_subfolder, "FromAi",
+            "flush did not draw the held classify answer onto the open window"
+        );
+        assert_eq!(
+            app.needle3.organize_proposals[0].source,
+            crate::classify::Source::D1Local
+        );
+        assert_eq!(app.needle3.organize_note.as_deref(), Some("AI-NOTE"));
+        assert!(
+            !app.needle3.organize_classifying(),
+            "the held answer was not consumed"
+        );
+    }
+
     fn screen_input(events: Vec<egui::Event>) -> egui::RawInput {
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
