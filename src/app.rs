@@ -3027,10 +3027,12 @@ impl AiCommanderApp {
                     &self.pane_list_view,
                     ui.ctx(),
                     list_scroll,
-                    reveal_key,
-                    row,
-                    row_h,
-                    entries_snapshot.len(),
+                    ListAim {
+                        key: reveal_key,
+                        row,
+                        row_h,
+                        total: entries_snapshot.len(),
+                    },
                 );
             }
             let list_shown =
@@ -4220,34 +4222,39 @@ fn reveal_row_offset(offset: f32, viewport_h: f32, row_h: f32, index: usize, tot
     next.clamp(0.0, max_offset)
 }
 
+/// One file list and the row a key asked to show.
+struct ListAim {
+    key: (usize, usize, u64),
+    row: usize,
+    row_h: f32,
+    total: usize,
+}
+
 /// Apply a one-shot reveal, or put it back when this list has not been measured.
 fn aim_list_at_row(
     reveal: &mut HashMap<(usize, usize, u64), usize>,
     views: &HashMap<(usize, usize), PaneListView>,
     ctx: &egui::Context,
     scroll: egui::ScrollArea,
-    key: (usize, usize, u64),
-    row: usize,
-    row_h: f32,
-    total: usize,
+    aim: ListAim,
 ) -> egui::ScrollArea {
-    if total == 0 {
+    if aim.total == 0 {
         return scroll;
     }
-    let row = row.min(total - 1);
-    let Some(view) = views.get(&(key.0, key.1)).copied() else {
-        reveal.insert(key, row);
+    let row = aim.row.min(aim.total - 1);
+    let Some(view) = views.get(&(aim.key.0, aim.key.1)).copied() else {
+        reveal.insert(aim.key, row);
         return scroll;
     };
     if view.viewport_h <= 1.0 {
-        reveal.insert(key, row);
+        reveal.insert(aim.key, row);
         return scroll;
     }
     let Some(state) = egui::scroll_area::State::load(ctx, view.scroll_id) else {
-        reveal.insert(key, row);
+        reveal.insert(aim.key, row);
         return scroll;
     };
-    let next = reveal_row_offset(state.offset.y, view.viewport_h, row_h, row, total);
+    let next = reveal_row_offset(state.offset.y, view.viewport_h, aim.row_h, row, aim.total);
     scroll.vertical_scroll_offset(next)
 }
 
