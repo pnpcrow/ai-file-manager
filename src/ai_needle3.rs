@@ -1042,7 +1042,11 @@ impl Needle3Engine {
     }
 
     /// A finished answer is waiting to be drawn onto the current plan.
-    fn organize_answer_held(&self) -> bool {
+    ///
+    /// Toolbar and sidebar entries that would rebuild that plan stay off
+    /// while this is true, the same way execute stays off for
+    /// [`Self::organize_classifying`].
+    pub(crate) fn organize_answer_held(&self) -> bool {
         self.held_classify.is_some()
     }
 
@@ -1758,7 +1762,7 @@ impl Needle3Engine {
 
     /// Shows results held while a child window could still press ✕.
     /// A window that did press it does not get the screen update.
-    pub fn flush_held_results(&mut self, entries: &[FileEntry], is_ko: bool) {
+    pub fn flush_held_results(&mut self, ctx: &egui::Context, entries: &[FileEntry], is_ko: bool) {
         self.postpone_screen = false;
         if let Some(held) = self.held_classify.take() {
             // Received for this plan, and the plan is still that one. A
@@ -1770,6 +1774,9 @@ impl Needle3Engine {
             let same_length = held.out.guesses.len() == self.organize_proposals.len();
             if self.result_visible(held.window_id) && same_generation && same_length {
                 self.paint_classify(held.dir, held.out, is_ko);
+                // This frame already drew the rule folders. One more frame
+                // shows the AI folders without waiting for the pointer.
+                ctx.request_repaint();
             }
         }
         if let Some(held) = self.held_images.take() {
@@ -8525,7 +8532,7 @@ mod tests {
         assert!(engine.organize_classifying());
         assert!(engine.held_classify.is_some());
 
-        engine.flush_held_results(&[], true);
+        engine.flush_held_results(&egui::Context::default(), &[], true);
         assert_eq!(engine.organize_proposals[0].file_name, "a.txt");
         assert_eq!(engine.organize_proposals[0].target_subfolder, "FromAi");
         assert_eq!(
@@ -8558,7 +8565,7 @@ mod tests {
         assert_ne!(engine.organize_proposals[0].target_subfolder, "FromAi");
         let before = plan_rows(&engine);
         engine.held_classify = Some(held);
-        engine.flush_held_results(&[], true);
+        engine.flush_held_results(&egui::Context::default(), &[], true);
         assert_eq!(
             plan_rows(&engine),
             before,
@@ -8583,7 +8590,7 @@ mod tests {
             .push(engine.organize_proposals[0].clone());
         engine.organize_proposals[1].file_name = "extra.txt".into();
         assert_ne!(engine.organize_proposals.len(), guesses);
-        engine.flush_held_results(&[], true);
+        engine.flush_held_results(&egui::Context::default(), &[], true);
         assert_eq!(
             plan_rows(&engine)[0],
             before_first,
@@ -8596,6 +8603,33 @@ mod tests {
             crate::classify::Source::Rules
         );
         assert_eq!(engine.organize_note, None);
+    }
+
+    /// Painting the held answer asks for another frame, so the AI folder is
+    /// visible without waiting for the pointer. A discarded answer does not.
+    #[test]
+    fn flushing_a_held_classify_answer_asks_for_one_more_frame_only_when_it_is_painted() {
+        let mut engine = hold_planted_answer(4);
+        let ctx = egui::Context::default();
+        assert!(!ctx.has_requested_repaint());
+        engine.flush_held_results(&ctx, &[], true);
+        assert_eq!(engine.organize_proposals[0].target_subfolder, "FromAi");
+        assert!(
+            ctx.has_requested_repaint(),
+            "painting the held answer did not ask for another frame"
+        );
+
+        let mut engine = hold_planted_answer(4);
+        engine
+            .organize_proposals
+            .push(engine.organize_proposals[0].clone());
+        let ctx = egui::Context::default();
+        engine.flush_held_results(&ctx, &[], true);
+        assert_eq!(engine.organize_proposals[0].target_subfolder, "Rules");
+        assert!(
+            !ctx.has_requested_repaint(),
+            "a discarded held answer still asked for another frame"
+        );
     }
 
     impl Read for Script {
