@@ -19,6 +19,7 @@ use crate::theme::{ThemeEngine, ThemeLayoutEditorState};
 use crate::tty::TtyManager;
 use crate::ui_icons::{explorer_action_button, VectorIcon};
 use eframe::egui;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
@@ -129,6 +130,22 @@ pub struct AiCommanderApp {
     dialog_handoff: Option<DialogHandoff>,
     /// AI answers the UI is waiting to show, each tagged with the window that asked.
     ai_flights: Vec<AiUiFlight>,
+    /// One-shot requests to bring a file-list row into view.
+    /// Keyed by window id, pane, and tab, so a closed window or a new root
+    /// cannot scroll a different list. Consumed when that list is drawn.
+    scroll_reveal: HashMap<(usize, usize, u64), usize>,
+    /// The file list's real [`egui::ScrollArea`] id and the viewport measured
+    /// last frame. The id comes from [`egui::scroll_area::ScrollAreaOutput`].
+    pane_list_view: HashMap<(usize, usize), PaneListView>,
+}
+
+/// The last frame's file-list viewport, used to page by the rows on screen
+/// and to scroll a row into view once.
+#[derive(Clone, Copy)]
+struct PaneListView {
+    scroll_id: egui::Id,
+    viewport_h: f32,
+    row_h: f32,
 }
 
 /// A dialog opened from a secondary window. Dialogs are drawn in the main window
@@ -252,6 +269,8 @@ impl AiCommanderApp {
             last_active: 0,
             dialog_handoff: None,
             ai_flights: Vec::new(),
+            scroll_reveal: HashMap::new(),
+            pane_list_view: HashMap::new(),
         }
     }
 
@@ -614,6 +633,42 @@ impl AiCommanderApp {
         !matches!(self.modal, ModalDialog::None) || self.needle3.runtime.dialog_open()
     }
 
+    /// Drop scroll requests and measurements for windows, panes, or tabs that
+    /// are gone. A replaced root keeps its own id, so its list is left alone.
+    fn prune_list_scroll(&mut self) {
+        let mut panes = std::collections::HashSet::new();
+        let mut tabs = std::collections::HashSet::new();
+        for window in &self.window_mgr.windows {
+            if !window.open {
+                continue;
+            }
+            for (pane_idx, pane) in window.panes.iter().enumerate() {
+                panes.insert((window.window_id, pane_idx));
+                for tab in &pane.tabs {
+                    tabs.insert((window.window_id, pane_idx, tab.id));
+                }
+            }
+        }
+        self.scroll_reveal.retain(|key, _| tabs.contains(key));
+        self.pane_list_view.retain(|key, _| panes.contains(key));
+    }
+
+    /// PageUp/PageDown step: the rows that meet the viewport, from the last frame.
+    fn rows_for_page(&self, ctx: &egui::Context, win_idx: usize) -> usize {
+        let Some(window) = self.window_mgr.windows.get(win_idx) else {
+            return 1;
+        };
+        let pane_idx = window.active_pane;
+        let total = window.active_pane().active_tab().entries.len();
+        let Some(view) = self.pane_list_view.get(&(window.window_id, pane_idx)) else {
+            return 1;
+        };
+        let offset = egui::scroll_area::State::load(ctx, view.scroll_id)
+            .map(|state| state.offset.y)
+            .unwrap_or(0.0);
+        rows_in_view(offset, view.viewport_h, view.row_h, total)
+    }
+
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context, win_idx: usize) {
         if self.shortcuts_blocked(ctx) {
             return;
@@ -633,6 +688,7 @@ impl AiCommanderApp {
         // One Space for the whole frame. Embedded windows share this input, so a
         // later window must not toggle Quick Look open again with the same press.
         let space = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space));
+        let page = self.rows_for_page(ctx, win_idx);
         ctx.input(|i| {
             if space {
                 trigger_toggle_preview = true;
@@ -663,21 +719,33 @@ impl AiCommanderApp {
             }
 
             if let Some(win) = self.window_mgr.windows.get_mut(win_idx) {
+                let window_id = win.window_id;
+                let pane_idx = win.active_pane;
                 let tab = win.active_pane_mut().active_tab_mut();
+                let tab_id = tab.id;
+                let before = tab.selected_idx;
+                let mut revealed: Option<usize> = None;
                 if i.key_pressed(egui::Key::ArrowDown) {
                     tab.move_cursor(1);
+                    revealed = Some(tab.selected_idx);
                 } else if i.key_pressed(egui::Key::ArrowUp) {
                     tab.move_cursor(-1);
+                    revealed = Some(tab.selected_idx);
                 } else if i.key_pressed(egui::Key::PageDown) {
-                    tab.move_cursor(12);
+                    tab.move_cursor(page as isize);
+                    revealed = Some(tab.selected_idx);
                 } else if i.key_pressed(egui::Key::PageUp) {
-                    tab.move_cursor(-12);
+                    tab.move_cursor(-(page as isize));
+                    revealed = Some(tab.selected_idx);
                 } else if i.key_pressed(egui::Key::Home) {
                     tab.selected_idx = 0;
+                    revealed = Some(tab.selected_idx);
                 } else if i.key_pressed(egui::Key::End) && !tab.entries.is_empty() {
                     tab.selected_idx = tab.entries.len() - 1;
+                    revealed = Some(tab.selected_idx);
                 } else if i.key_pressed(egui::Key::Insert) {
                     tab.toggle_mark_current();
+                    revealed = Some(tab.selected_idx);
                 } else if i.key_pressed(egui::Key::Backspace) {
                     tab.go_up(show_hidden);
                 } else if i.key_pressed(egui::Key::ArrowLeft) {
@@ -694,6 +762,10 @@ impl AiCommanderApp {
                             trigger_open_preview = true;
                         }
                     }
+                }
+                if let Some(row) = revealed.filter(|row| *row != before) {
+                    self.scroll_reveal
+                        .insert((window_id, pane_idx, tab_id), row);
                 }
             }
         });
@@ -2940,13 +3012,29 @@ impl AiCommanderApp {
             let entries_snapshot = tab.entries.clone();
             let current_selected_idx = tab.selected_idx;
             let current_dir_clone = tab.current_dir.clone();
+            let tab_id = tab.id;
 
             // Rows sit flush; `show_rows` counts this spacing per row.
             ui.spacing_mut().item_spacing.y = 0.0;
-            egui::ScrollArea::vertical()
+            let reveal_key = (window_id, pane_idx, tab_id);
+            let pending_row = self.scroll_reveal.remove(&reveal_key);
+            let mut list_scroll = egui::ScrollArea::vertical()
                 .id_salt(pane_scroll_salt(window_id, pane_idx))
-                .auto_shrink([false, false])
-                .show_rows(ui, row_h, entries_snapshot.len(), |ui, row_range| {
+                .auto_shrink([false, false]);
+            if let Some(row) = pending_row {
+                list_scroll = aim_list_at_row(
+                    &mut self.scroll_reveal,
+                    &self.pane_list_view,
+                    ui.ctx(),
+                    list_scroll,
+                    reveal_key,
+                    row,
+                    row_h,
+                    entries_snapshot.len(),
+                );
+            }
+            let list_shown =
+                list_scroll.show_rows(ui, row_h, entries_snapshot.len(), |ui, row_range| {
                     for idx in row_range {
                         let Some(entry) = entries_snapshot.get(idx) else {
                             continue;
@@ -3204,6 +3292,14 @@ impl AiCommanderApp {
                         });
                     }
                 });
+            self.pane_list_view.insert(
+                (window_id, pane_idx),
+                PaneListView {
+                    scroll_id: list_shown.id,
+                    viewport_h: list_shown.inner_rect.height(),
+                    row_h,
+                },
+            );
 
             if activate_this_pane {
                 self.window_mgr.windows[win_idx].active_pane = pane_idx;
@@ -4090,6 +4186,71 @@ fn pane_scroll_salt(window_id: usize, pane_idx: usize) -> String {
     format!("pane_scroll_{window_id}_{pane_idx}")
 }
 
+/// How many rows meet a viewport of `viewport_h` scrolled by `offset`.
+/// At least one, so PageUp and PageDown still move when the list is shorter
+/// than the window or the viewport is not known yet.
+fn rows_in_view(offset: f32, viewport_h: f32, row_h: f32, total: usize) -> usize {
+    if total == 0 || viewport_h <= 0.0 || row_h <= 0.0 {
+        return 1;
+    }
+    let start = (offset / row_h).floor().max(0.0) as usize;
+    let end = ((offset + viewport_h) / row_h).ceil().max(0.0) as usize;
+    end.min(total).saturating_sub(start.min(total)).max(1)
+}
+
+/// The smallest offset that puts `index` fully inside the viewport.
+/// A row already fully inside keeps `offset`. A row taller than the viewport
+/// is aligned to the top.
+fn reveal_row_offset(offset: f32, viewport_h: f32, row_h: f32, index: usize, total: usize) -> f32 {
+    if total == 0 || viewport_h <= 0.0 || row_h <= 0.0 {
+        return offset.max(0.0);
+    }
+    let index = index.min(total - 1);
+    let top = index as f32 * row_h;
+    let bottom = top + row_h;
+    let view_bottom = offset + viewport_h;
+    let max_offset = (total as f32 * row_h - viewport_h).max(0.0);
+    let next = if top >= offset && bottom <= view_bottom {
+        offset
+    } else if row_h >= viewport_h || top < offset {
+        top
+    } else {
+        bottom - viewport_h
+    };
+    next.clamp(0.0, max_offset)
+}
+
+/// Apply a one-shot reveal, or put it back when this list has not been measured.
+fn aim_list_at_row(
+    reveal: &mut HashMap<(usize, usize, u64), usize>,
+    views: &HashMap<(usize, usize), PaneListView>,
+    ctx: &egui::Context,
+    scroll: egui::ScrollArea,
+    key: (usize, usize, u64),
+    row: usize,
+    row_h: f32,
+    total: usize,
+) -> egui::ScrollArea {
+    if total == 0 {
+        return scroll;
+    }
+    let row = row.min(total - 1);
+    let Some(view) = views.get(&(key.0, key.1)).copied() else {
+        reveal.insert(key, row);
+        return scroll;
+    };
+    if view.viewport_h <= 1.0 {
+        reveal.insert(key, row);
+        return scroll;
+    }
+    let Some(state) = egui::scroll_area::State::load(ctx, view.scroll_id) else {
+        reveal.insert(key, row);
+        return scroll;
+    };
+    let next = reveal_row_offset(state.offset.y, view.viewport_h, row_h, row, total);
+    scroll.vertical_scroll_offset(next)
+}
+
 /// The preview pane belongs to the explorer (one pane). Beside the AI panel it shows
 /// while `room` (the width left after the navigation and AI panels, less the file
 /// list's minimum) fits its minimum width; in a narrower window the AI panel wins.
@@ -4234,6 +4395,7 @@ impl AiCommanderApp {
         }
         // The root may have been handed over. If it had opened Quick Look, that preview closes.
         self.close_quick_look_if_opener_gone();
+        self.prune_list_scroll();
         // Open ids are known for a root close already applied above. A child
         // ✕ is not known yet: that button runs with the secondary windows.
         // Finished classify and image answers are held until then.
@@ -4379,10 +4541,18 @@ impl AiCommanderApp {
             self.preview.pending_cursor_delta = 0;
             if self.preview.open {
                 if let Some(idx) = self.quick_look_opener_index() {
-                    self.window_mgr.windows[idx]
+                    let window_id = self.window_mgr.windows[idx].window_id;
+                    let pane_idx = self.window_mgr.windows[idx].active_pane;
+                    let tab = self.window_mgr.windows[idx]
                         .active_pane_mut()
-                        .active_tab_mut()
-                        .move_cursor(delta);
+                        .active_tab_mut();
+                    let before = tab.selected_idx;
+                    let tab_id = tab.id;
+                    tab.move_cursor(delta);
+                    if tab.selected_idx != before {
+                        self.scroll_reveal
+                            .insert((window_id, pane_idx, tab_id), tab.selected_idx);
+                    }
                     let current_sel = self.selected_entry(idx);
                     self.preview.sync_with_selection(ctx, current_sel.as_ref());
                 }
@@ -8219,5 +8389,786 @@ mod closed_window_ai_tests {
         assert_eq!(folder, "Rules", "✕ {nth} drew the classify answer");
         assert_eq!(status, "kept", "✕ {nth} drew the status line");
         let _ = (app, child);
+    }
+}
+
+/// Keyboard movement should bring the selected file row into view.
+///
+/// The list is virtualized, so these tests read the scroll offset and the
+/// scroll area's real viewport. They do not guess a parent id in the app;
+/// the lookup below only observes egui's stored scroll state.
+#[cfg(test)]
+mod keyboard_scroll_tests {
+    use super::{pane_scroll_salt, AiCommanderApp, ModalDialog};
+    use crate::config::{AppConfig, PaneOrientation};
+    use crate::fs_engine::SortColumn;
+    use eframe::egui;
+
+    const SCREEN: egui::Vec2 = egui::vec2(1100.0, 720.0);
+
+    fn thousand(panes: PaneOrientation) -> (tempfile::TempDir, AiCommanderApp) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        std::fs::create_dir(&dir).unwrap();
+        for i in 0..1000 {
+            std::fs::write(dir.join(format!("{i:04}.txt")), b"x").unwrap();
+        }
+        let mut cfg = AppConfig::default();
+        cfg.theme.row_height = 30.0;
+        cfg.layout.pane_orientation = panes;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        let app = AiCommanderApp::with_config(dir, cfg);
+        (tmp, app)
+    }
+
+    fn row_h(app: &AiCommanderApp) -> f32 {
+        app.config.theme.row_height.max(20.0)
+    }
+
+    fn run(app: &mut AiCommanderApp, ctx: &egui::Context, keys: &[egui::Key]) {
+        run_closing(app, ctx, keys, &[]);
+    }
+
+    fn run_closing(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        keys: &[egui::Key],
+        close: &[egui::ViewportId],
+    ) {
+        let events = keys
+            .iter()
+            .copied()
+            .map(|key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .collect();
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            predicted_dt: 1.0,
+            events,
+            ..Default::default()
+        };
+        for id in close {
+            input
+                .viewports
+                .entry(*id)
+                .or_default()
+                .events
+                .push(egui::ViewportEvent::Close);
+        }
+        let _ = ctx.run(input, |ctx| app.frame(ctx));
+    }
+
+    /// Deliver `key` to one window's shortcut handler, without painting.
+    /// A following [`run`] applies a one-shot scroll for that window only.
+    fn shortcuts_only(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        win_idx: usize,
+        key: egui::Key,
+    ) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            predicted_dt: 1.0,
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.handle_keyboard_shortcuts(ctx, win_idx));
+    }
+
+    fn scroll_id(
+        viewport: egui::ViewportId,
+        window_id: usize,
+        pane_idx: usize,
+        children: usize,
+    ) -> egui::Id {
+        let mut id = egui::Id::new((viewport, "central_panel"));
+        for _ in 0..children {
+            id = id.with(egui::Id::new("child"));
+        }
+        id.with(egui::Id::new(pane_scroll_salt(window_id, pane_idx)))
+    }
+
+    struct ListView {
+        id: egui::Id,
+        offset: f32,
+        height: f32,
+    }
+
+    /// Viewport height of a file list.
+    ///
+    /// This list does not create the drag-to-scroll rect. The vertical bar's
+    /// track is the inner viewport, so its height is how tall the visible rows are.
+    fn viewport_height(
+        ctx: &egui::Context,
+        viewport: egui::ViewportId,
+        scroll_id: egui::Id,
+    ) -> Option<f32> {
+        let height = ctx.viewport_for(viewport, |state| {
+            state
+                .prev_pass
+                .widgets
+                .get(scroll_id.with(1usize))
+                .map(|widget| widget.rect.height())
+        })?;
+        (height > 1.0).then_some(height)
+    }
+
+    /// The file list's offset and viewport height, from the scroll state egui stored.
+    fn find_list(
+        ctx: &egui::Context,
+        window_id: usize,
+        pane_idx: usize,
+        row_h: f32,
+        total: usize,
+    ) -> ListView {
+        let viewports = [
+            egui::ViewportId::ROOT,
+            AiCommanderApp::secondary_viewport(window_id),
+        ];
+        let mut ready = Vec::new();
+        for viewport in viewports {
+            for children in 2..7 {
+                let id = scroll_id(viewport, window_id, pane_idx, children);
+                let Some(state) = egui::scroll_area::State::load(ctx, id) else {
+                    continue;
+                };
+                let Some(height) = viewport_height(ctx, viewport, id) else {
+                    continue;
+                };
+                ready.push(ListView {
+                    id,
+                    offset: state.offset.y,
+                    height,
+                });
+            }
+        }
+        assert_eq!(
+            ready.len(),
+            1,
+            "expected one file-list viewport for window {window_id} pane {pane_idx}, found {} (row_h {row_h}, rows {total})",
+            ready.len()
+        );
+        ready.remove(0)
+    }
+
+    fn list_view(
+        app: &AiCommanderApp,
+        ctx: &egui::Context,
+        window_id: usize,
+        pane_idx: usize,
+    ) -> ListView {
+        let win_idx = app
+            .window_mgr
+            .windows
+            .iter()
+            .position(|window| window.window_id == window_id)
+            .expect("window");
+        let total = app.window_mgr.windows[win_idx].panes[pane_idx]
+            .active_tab()
+            .entries
+            .len();
+        find_list(ctx, window_id, pane_idx, row_h(app), total)
+    }
+
+    fn warm(app: &mut AiCommanderApp, ctx: &egui::Context, pane_idx: usize) -> ListView {
+        let window_id = app.window_mgr.windows[0].window_id;
+        let mut previous: Option<(f32, f32)> = None;
+        let mut last = None;
+        for _ in 0..8 {
+            run(app, ctx, &[]);
+            let view = list_view(app, ctx, window_id, pane_idx);
+            if let Some((offset, height)) = previous {
+                if (offset - view.offset).abs() < 0.5 && (height - view.height).abs() < 0.5 {
+                    return view;
+                }
+            }
+            previous = Some((view.offset, view.height));
+            last = Some(view);
+        }
+        last.expect("the file list did not lay out")
+    }
+
+    /// Row `index` in content space intersects the viewport.
+    fn on_screen(view: &ListView, row_h: f32, index: usize) -> bool {
+        let top = index as f32 * row_h;
+        let bottom = top + row_h;
+        top < view.offset + view.height && bottom > view.offset
+    }
+
+    /// How many rows currently meet the viewport. This is the page size.
+    fn rows_on_screen(view: &ListView, row_h: f32, total: usize) -> usize {
+        (0..total)
+            .filter(|&index| on_screen(view, row_h, index))
+            .count()
+    }
+
+    fn selected(app: &AiCommanderApp, win_idx: usize) -> usize {
+        app.window_mgr.windows[win_idx]
+            .active_pane()
+            .active_tab()
+            .selected_idx
+    }
+
+    fn entry_count(app: &AiCommanderApp, win_idx: usize) -> usize {
+        app.window_mgr.windows[win_idx]
+            .active_pane()
+            .active_tab()
+            .entries
+            .len()
+    }
+
+    fn same_offset(left: f32, right: f32) -> bool {
+        (left - right).abs() < 0.5
+    }
+
+    /// The page size is the number of row rects that meet the viewport.
+    #[test]
+    fn visible_row_count_is_the_rows_that_meet_the_viewport() {
+        let samples = [
+            (0.0, 481.0, 30.0, 1001usize),
+            (0.0, 481.0, 800.0, 1001),
+            (100.0, 200.0, 30.0, 80),
+            (0.0, 90.0, 30.0, 10),
+        ];
+        for (offset, height, row_h, total) in samples {
+            let expected = (0..total)
+                .filter(|&index| {
+                    let top = index as f32 * row_h;
+                    top < offset + height && top + row_h > offset
+                })
+                .count()
+                .max(1);
+            assert_eq!(
+                super::rows_in_view(offset, height, row_h, total),
+                expected,
+                "offset {offset} height {height} row {row_h} total {total}"
+            );
+        }
+        assert_eq!(super::rows_in_view(0.0, 10.0, 30.0, 0), 1);
+    }
+
+    /// 1000 files, then End. The last row's rect has to meet the viewport.
+    #[test]
+    fn end_brings_the_last_of_a_thousand_rows_into_view() {
+        let (_tmp, mut app) = thousand(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        let _ = warm(&mut app, &ctx, 0);
+        let last = entry_count(&app, 0) - 1;
+        assert!(last >= 1000, "the list has {last} rows");
+        run(&mut app, &ctx, &[egui::Key::End]);
+        let view = list_view(&app, &ctx, app.window_mgr.windows[0].window_id, 0);
+        assert_eq!(selected(&app, 0), last);
+        assert!(
+            on_screen(&view, row_h(&app), last),
+            "End left row {last} outside the viewport (offset {}, height {})",
+            view.offset,
+            view.height
+        );
+    }
+
+    /// End, then Home. The first row comes back, and the offset follows it up.
+    #[test]
+    fn home_brings_the_first_row_back_into_view() {
+        let (_tmp, mut app) = thousand(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        let _ = warm(&mut app, &ctx, 0);
+        run(&mut app, &ctx, &[egui::Key::End]);
+        let at_end = list_view(&app, &ctx, app.window_mgr.windows[0].window_id, 0);
+        let last = entry_count(&app, 0) - 1;
+        assert!(
+            on_screen(&at_end, row_h(&app), last),
+            "End never reached row {last} (offset {})",
+            at_end.offset
+        );
+        run(&mut app, &ctx, &[egui::Key::Home]);
+        let view = list_view(&app, &ctx, app.window_mgr.windows[0].window_id, 0);
+        assert_eq!(selected(&app, 0), 0);
+        assert!(
+            on_screen(&view, row_h(&app), 0),
+            "Home left row 0 outside (offset {})",
+            view.offset
+        );
+        assert!(
+            view.offset < at_end.offset,
+            "Home kept the end offset {} (now {})",
+            at_end.offset,
+            view.offset
+        );
+    }
+
+    /// PageDown from the top moves by the number of rows the viewport shows,
+    /// and that row was off screen before the key.
+    #[test]
+    fn page_down_moves_by_the_rows_on_screen() {
+        let (_tmp, mut app) = thousand(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        let before = warm(&mut app, &ctx, 0);
+        let total = entry_count(&app, 0);
+        let visible = rows_on_screen(&before, row_h(&app), total);
+        assert!(
+            visible > 1 && visible != 12,
+            "this window shows {visible} rows, so a fixed page of 12 would not be visible in the result"
+        );
+        assert!(
+            !on_screen(&before, row_h(&app), visible),
+            "row {visible} was already inside the viewport"
+        );
+        run(&mut app, &ctx, &[egui::Key::PageDown]);
+        let after = list_view(&app, &ctx, app.window_mgr.windows[0].window_id, 0);
+        assert_eq!(
+            selected(&app, 0),
+            visible,
+            "PageDown moved by {} instead of the {visible} rows on screen",
+            selected(&app, 0)
+        );
+        assert!(
+            on_screen(&after, row_h(&app), visible),
+            "PageDown left row {visible} outside (offset {}, height {})",
+            after.offset,
+            after.height
+        );
+    }
+
+    /// From the end, PageUp moves back by the rows then on screen.
+    #[test]
+    fn page_up_from_the_end_moves_by_the_rows_on_screen() {
+        let (_tmp, mut app) = thousand(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        let _ = warm(&mut app, &ctx, 0);
+        run(&mut app, &ctx, &[egui::Key::End]);
+        let before = list_view(&app, &ctx, app.window_mgr.windows[0].window_id, 0);
+        let total = entry_count(&app, 0);
+        let last = selected(&app, 0);
+        assert!(
+            on_screen(&before, row_h(&app), last),
+            "End did not show the last row"
+        );
+        let visible = rows_on_screen(&before, row_h(&app), total);
+        assert!(visible > 1 && visible != 12, "visible rows {visible}");
+        let target = last - visible;
+        assert!(
+            !on_screen(&before, row_h(&app), target),
+            "PageUp target {target} was already on screen"
+        );
+        run(&mut app, &ctx, &[egui::Key::PageUp]);
+        let after = list_view(&app, &ctx, app.window_mgr.windows[0].window_id, 0);
+        assert_eq!(
+            selected(&app, 0),
+            target,
+            "PageUp moved by {} instead of {visible}",
+            last - selected(&app, 0)
+        );
+        assert!(
+            on_screen(&after, row_h(&app), target),
+            "PageUp left row {target} outside (offset {}, height {})",
+            after.offset,
+            after.height
+        );
+    }
+
+    /// Down from the first row stays inside the viewport, so the offset stays.
+    #[test]
+    fn moving_onto_a_row_already_on_screen_keeps_the_offset() {
+        let (_tmp, mut app) = thousand(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        let before = warm(&mut app, &ctx, 0);
+        assert!(on_screen(&before, row_h(&app), 0));
+        assert!(on_screen(&before, row_h(&app), 1));
+        run(&mut app, &ctx, &[egui::Key::ArrowDown]);
+        let after = list_view(&app, &ctx, app.window_mgr.windows[0].window_id, 0);
+        assert_eq!(selected(&app, 0), 1);
+        assert!(
+            same_offset(before.offset, after.offset),
+            "offset moved from {} to {} for a row that was already visible",
+            before.offset,
+            after.offset
+        );
+    }
+
+    /// After End, a wheel-like offset change must survive the next frame.
+    #[test]
+    fn the_next_frame_does_not_undo_a_wheel_scroll() {
+        let (_tmp, mut app) = thousand(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        let _ = warm(&mut app, &ctx, 0);
+        run(&mut app, &ctx, &[egui::Key::End]);
+        run(&mut app, &ctx, &[]);
+        let settled = list_view(&app, &ctx, app.window_mgr.windows[0].window_id, 0);
+        let last = entry_count(&app, 0) - 1;
+        assert!(
+            on_screen(&settled, row_h(&app), last),
+            "End did not settle on row {last} (offset {})",
+            settled.offset
+        );
+        let parked = (settled.offset - 160.0).max(0.0);
+        assert!(
+            settled.offset - parked > 100.0,
+            "offset {} has no room to park a wheel scroll",
+            settled.offset
+        );
+        let mut state = egui::scroll_area::State::load(&ctx, settled.id).expect("scroll state");
+        state.offset.y = parked;
+        state.store(&ctx, settled.id);
+        run(&mut app, &ctx, &[]);
+        let after = list_view(&app, &ctx, app.window_mgr.windows[0].window_id, 0);
+        assert!(
+            same_offset(after.offset, parked),
+            "the next frame pulled the offset from {parked} back to {}",
+            after.offset
+        );
+    }
+
+    /// End in the active pane leaves the other pane's offset alone.
+    #[test]
+    fn scrolling_one_pane_leaves_the_other_pane() {
+        let (_tmp, mut app) = thousand(PaneOrientation::HorizontalDual);
+        let files = app.window_mgr.windows[0].panes[0]
+            .active_tab()
+            .current_dir
+            .clone();
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(files, false);
+        let ctx = egui::Context::default();
+        let _ = warm(&mut app, &ctx, 0);
+        let window_id = app.window_mgr.windows[0].window_id;
+        let other_before = list_view(&app, &ctx, window_id, 1).offset;
+        run(&mut app, &ctx, &[egui::Key::End]);
+        let active = list_view(&app, &ctx, window_id, 0);
+        let last = entry_count(&app, 0) - 1;
+        assert!(
+            on_screen(&active, row_h(&app), last),
+            "the active pane did not show row {last}"
+        );
+        let other_after = list_view(&app, &ctx, window_id, 1).offset;
+        assert!(
+            same_offset(other_before, other_after),
+            "the other pane moved from {other_before} to {other_after}"
+        );
+    }
+
+    /// A cursor move in one window does not change the other window's offset.
+    #[test]
+    fn scrolling_one_window_leaves_the_other_window() {
+        let (_tmp, mut app) = thousand(PaneOrientation::SinglePane);
+        app.open_window(0, None);
+        let ctx = egui::Context::default();
+        let _ = warm(&mut app, &ctx, 0);
+        let first = app.window_mgr.windows[0].window_id;
+        let second = app.window_mgr.windows[1].window_id;
+        let other_before = list_view(&app, &ctx, second, 0).offset;
+        shortcuts_only(&mut app, &ctx, 0, egui::Key::End);
+        run(&mut app, &ctx, &[]);
+        let active = list_view(&app, &ctx, first, 0);
+        let last = entry_count(&app, 0) - 1;
+        assert_eq!(selected(&app, 0), last);
+        assert!(
+            on_screen(&active, row_h(&app), last),
+            "window {first} left row {last} outside (offset {})",
+            active.offset
+        );
+        let other_after = list_view(&app, &ctx, second, 0).offset;
+        assert_eq!(selected(&app, 1), 0, "the other window's cursor moved");
+        assert!(
+            same_offset(other_before, other_after),
+            "window {second} moved from {other_before} to {other_after}"
+        );
+    }
+
+    /// End is queued for the root, then the root closes before the list paints.
+    /// The surviving window keeps its own offset.
+    #[test]
+    fn a_closed_roots_pending_scroll_does_not_move_the_survivor() {
+        let (_tmp, mut app) = thousand(PaneOrientation::SinglePane);
+        app.open_window(0, None);
+        let ctx = egui::Context::default();
+        let _ = warm(&mut app, &ctx, 0);
+        let survivor = app.window_mgr.windows[1].window_id;
+        let before = list_view(&app, &ctx, survivor, 0).offset;
+        shortcuts_only(&mut app, &ctx, 0, egui::Key::End);
+        run_closing(&mut app, &ctx, &[], &[egui::ViewportId::ROOT]);
+        assert_eq!(app.window_mgr.windows[0].window_id, survivor);
+        assert_eq!(selected(&app, 0), 0);
+        let after = list_view(&app, &ctx, survivor, 0).offset;
+        assert!(
+            same_offset(before, after),
+            "the survivor scrolled from {before} to {after} when the root closed"
+        );
+    }
+
+    /// The list shrinks under a reveal that still names a high index.
+    #[test]
+    fn a_shrinking_filter_keeps_the_scroll_inside_the_list() {
+        let (_tmp, mut app) = thousand(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        let _ = warm(&mut app, &ctx, 0);
+        let entry = app.window_mgr.windows[0]
+            .active_pane()
+            .active_tab()
+            .entries
+            .iter()
+            .find(|entry| !entry.is_dir)
+            .cloned()
+            .expect("a file");
+        app.open_quick_look(&ctx, 0, &entry, false);
+        app.preview.pending_cursor_delta = 900;
+        run(&mut app, &ctx, &[]);
+        assert!(selected(&app, 0) > 100, "the opener cursor did not jump");
+        let window_id = app.window_mgr.windows[0].window_id;
+        let before = list_view(&app, &ctx, window_id, 0);
+        {
+            let tab = app.window_mgr.windows[0].active_pane_mut().active_tab_mut();
+            tab.filter_query = "0000".to_string();
+            tab.refresh(false);
+        }
+        run(&mut app, &ctx, &[]);
+        let len = entry_count(&app, 0);
+        assert!(len < 10, "the filter left {len} rows");
+        assert!(selected(&app, 0) < len);
+        let offset = egui::scroll_area::State::load(&ctx, before.id)
+            .map(|state| state.offset.y)
+            .expect("scroll state after the filter");
+        let content = len as f32 * row_h(&app);
+        let max_offset = (content - before.height).max(0.0);
+        assert!(
+            offset <= max_offset + 1.0,
+            "offset {offset} is past the short list's max {max_offset}"
+        );
+    }
+
+    /// No rows: movement keys do not panic and do not invent a selection.
+    #[test]
+    fn an_empty_list_accepts_movement_keys() {
+        let (_tmp, mut app) = thousand(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        let _ = warm(&mut app, &ctx, 0);
+        {
+            let tab = app.window_mgr.windows[0].active_pane_mut().active_tab_mut();
+            tab.entries.clear();
+            tab.selected_idx = 0;
+        }
+        for key in [
+            egui::Key::End,
+            egui::Key::Home,
+            egui::Key::ArrowDown,
+            egui::Key::ArrowUp,
+            egui::Key::PageDown,
+            egui::Key::PageUp,
+            egui::Key::Insert,
+        ] {
+            run(&mut app, &ctx, &[key]);
+            assert!(
+                app.window_mgr.windows[0]
+                    .active_pane()
+                    .active_tab()
+                    .entries
+                    .is_empty(),
+                "{key:?} refilled the list"
+            );
+            assert_eq!(selected(&app, 0), 0, "{key:?} moved an empty list");
+        }
+    }
+
+    /// A row taller than the viewport still has to meet it after End,
+    /// and PageDown still moves by the visible count rather than 12.
+    #[test]
+    fn a_row_taller_than_the_viewport_still_comes_into_view() {
+        let (_tmp, mut app) = thousand(PaneOrientation::SinglePane);
+        app.config.theme.row_height = 800.0;
+        let ctx = egui::Context::default();
+        let before = warm(&mut app, &ctx, 0);
+        let visible = rows_on_screen(&before, row_h(&app), entry_count(&app, 0));
+        assert!(
+            visible >= 1 && visible != 12,
+            "a tall row still produced a page of {visible}"
+        );
+        assert!(
+            before.height < row_h(&app),
+            "the viewport is taller than one row"
+        );
+        run(&mut app, &ctx, &[egui::Key::PageDown]);
+        assert_eq!(
+            selected(&app, 0),
+            visible,
+            "PageDown moved by {} with {visible} tall rows on screen",
+            selected(&app, 0)
+        );
+        run(&mut app, &ctx, &[egui::Key::End]);
+        let after = list_view(&app, &ctx, app.window_mgr.windows[0].window_id, 0);
+        let last = entry_count(&app, 0) - 1;
+        assert_eq!(selected(&app, 0), last);
+        assert!(
+            on_screen(&after, row_h(&app), last),
+            "End left the tall last row outside (offset {}, height {})",
+            after.offset,
+            after.height
+        );
+    }
+
+    /// A focused path field owns the keyboard, so End does not move the list.
+    #[test]
+    fn editing_the_path_blocks_end() {
+        let (_tmp, mut app) = thousand(PaneOrientation::SinglePane);
+        app.config.layout.show_breadcrumbs = false;
+        let ctx = egui::Context::default();
+        let before = warm(&mut app, &ctx, 0);
+        let window_id = app.window_mgr.windows[0].window_id;
+        let field = egui::Id::new(("aifm-path-edit", window_id, 0)).with("field");
+        ctx.memory_mut(|memory| memory.request_focus(field));
+        run(&mut app, &ctx, &[egui::Key::End]);
+        let after = list_view(&app, &ctx, window_id, 0);
+        assert_eq!(
+            selected(&app, 0),
+            0,
+            "End moved the cursor out of the path field"
+        );
+        assert!(
+            same_offset(before.offset, after.offset),
+            "End scrolled while the path field was focused"
+        );
+    }
+
+    /// An open dialog blocks file-list keys.
+    #[test]
+    fn an_open_dialog_blocks_end() {
+        let (_tmp, mut app) = thousand(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        let before = warm(&mut app, &ctx, 0);
+        app.modal = ModalDialog::ConfirmDelete {
+            targets: Vec::new(),
+        };
+        run(&mut app, &ctx, &[egui::Key::End]);
+        assert!(matches!(app.modal, ModalDialog::ConfirmDelete { .. }));
+        assert_eq!(selected(&app, 0), 0);
+        let id = before.id;
+        let offset = egui::scroll_area::State::load(&ctx, id)
+            .map(|state| state.offset.y)
+            .expect("scroll state");
+        assert!(
+            same_offset(before.offset, offset),
+            "End scrolled under a dialog ({before_offset} -> {offset})",
+            before_offset = before.offset
+        );
+    }
+
+    /// Arrow keys in Quick Look change the opener's cursor and scroll that list.
+    #[test]
+    fn quick_look_moves_scroll_the_opener_list() {
+        let (_tmp, mut app) = thousand(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        let _ = warm(&mut app, &ctx, 0);
+        let entry = app.window_mgr.windows[0]
+            .active_pane()
+            .active_tab()
+            .entries
+            .iter()
+            .find(|entry| !entry.is_dir)
+            .cloned()
+            .expect("a file");
+        app.open_quick_look(&ctx, 0, &entry, false);
+        app.preview.pending_cursor_delta = 500;
+        // The move is applied after the list paints, so the scroll lands next frame.
+        run(&mut app, &ctx, &[]);
+        assert_eq!(selected(&app, 0), 500);
+        run(&mut app, &ctx, &[]);
+        let view = list_view(&app, &ctx, app.window_mgr.windows[0].window_id, 0);
+        assert_eq!(app.preview.pending_cursor_delta, 0);
+        assert!(
+            on_screen(&view, row_h(&app), 500),
+            "Quick Look left row 500 outside (offset {}, height {})",
+            view.offset,
+            view.height
+        );
+    }
+
+    /// Insert steps onto the first row below the viewport and brings it in.
+    #[test]
+    fn insert_brings_the_next_row_into_view() {
+        let (_tmp, mut app) = thousand(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        let before = warm(&mut app, &ctx, 0);
+        let hidden = (0..entry_count(&app, 0))
+            .find(|&index| !on_screen(&before, row_h(&app), index))
+            .expect("every row fit");
+        assert!(hidden > 0);
+        app.window_mgr.windows[0]
+            .active_pane_mut()
+            .active_tab_mut()
+            .selected_idx = hidden - 1;
+        run(&mut app, &ctx, &[egui::Key::Insert]);
+        let after = list_view(&app, &ctx, app.window_mgr.windows[0].window_id, 0);
+        assert_eq!(selected(&app, 0), hidden);
+        assert!(
+            on_screen(&after, row_h(&app), hidden),
+            "Insert left row {hidden} outside (offset {}, height {})",
+            after.offset,
+            after.height
+        );
+    }
+
+    /// Left and right change the active pane and leave both offsets alone.
+    #[test]
+    fn switching_panes_does_not_change_scroll_offsets() {
+        let (_tmp, mut app) = thousand(PaneOrientation::HorizontalDual);
+        let files = app.window_mgr.windows[0].panes[0]
+            .active_tab()
+            .current_dir
+            .clone();
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(files, false);
+        let ctx = egui::Context::default();
+        let _ = warm(&mut app, &ctx, 0);
+        let window_id = app.window_mgr.windows[0].window_id;
+        let left = list_view(&app, &ctx, window_id, 0).offset;
+        let right = list_view(&app, &ctx, window_id, 1).offset;
+        run(&mut app, &ctx, &[egui::Key::ArrowRight]);
+        assert_eq!(app.window_mgr.windows[0].active_pane, 1);
+        assert!(same_offset(
+            left,
+            list_view(&app, &ctx, window_id, 0).offset
+        ));
+        assert!(same_offset(
+            right,
+            list_view(&app, &ctx, window_id, 1).offset
+        ));
+        run(&mut app, &ctx, &[egui::Key::ArrowLeft]);
+        assert_eq!(app.window_mgr.windows[0].active_pane, 0);
+        assert!(same_offset(
+            left,
+            list_view(&app, &ctx, window_id, 0).offset
+        ));
+        assert!(same_offset(
+            right,
+            list_view(&app, &ctx, window_id, 1).offset
+        ));
+    }
+
+    /// Sorting replaces the order, not the scroll id, and the cursor stays in range.
+    #[test]
+    fn changing_sort_keeps_the_cursor_inside_the_list() {
+        let (_tmp, mut app) = thousand(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        let _ = warm(&mut app, &ctx, 0);
+        app.window_mgr.windows[0]
+            .active_pane_mut()
+            .active_tab_mut()
+            .toggle_sort(SortColumn::Size, false);
+        run(&mut app, &ctx, &[]);
+        let len = entry_count(&app, 0);
+        assert!(selected(&app, 0) < len);
+        let _ = list_view(&app, &ctx, app.window_mgr.windows[0].window_id, 0);
     }
 }
