@@ -8205,7 +8205,8 @@ mod closed_window_ai_tests {
 
     /// Each variant is named in the match, and each arm requires that variant in
     /// `OrganizeStrategy::ALL`. A new variant fails to compile. A variant left
-    /// out of `ALL` fails here.
+    /// out of `ALL` fails here. The equality also rejects a reordered or
+    /// repeated list, which `contains` alone would allow.
     fn organize_strategy_is_listed(strategy: crate::ai_needle3::OrganizeStrategy) -> bool {
         use crate::ai_needle3::OrganizeStrategy;
         match strategy {
@@ -8242,6 +8243,15 @@ mod closed_window_ai_tests {
         assert!(
             organize_strategy_is_listed(OrganizeStrategy::ByProjectPrefix),
             "ByProjectPrefix is missing from OrganizeStrategy::ALL"
+        );
+        assert_eq!(
+            OrganizeStrategy::ALL,
+            [
+                OrganizeStrategy::TemplateRules,
+                OrganizeStrategy::ByFileCategory,
+                OrganizeStrategy::ByModifiedYearMonth,
+                OrganizeStrategy::ByProjectPrefix,
+            ]
         );
     }
 
