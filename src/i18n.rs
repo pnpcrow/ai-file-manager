@@ -2760,34 +2760,29 @@ mod u2_tests {
                     .collect()
             }),
             by_lang(&|i| {
-                [
-                    OrganizeStrategy::TemplateRules,
-                    OrganizeStrategy::ByFileCategory,
-                    OrganizeStrategy::ByModifiedYearMonth,
-                    OrganizeStrategy::ByProjectPrefix,
-                ]
-                .iter()
-                .map(|s| s.name(i))
-                .chain(
-                    [
-                        SmartRenameMode::AutoClean,
-                        SmartRenameMode::DateTaggedClean,
-                        SmartRenameMode::SequentialNumbered,
-                        SmartRenameMode::ImageContent,
-                    ]
+                OrganizeStrategy::ALL
                     .iter()
-                    .map(|m| m.name(i)),
-                )
-                .chain(
-                    [
-                        ConflictDecision::Skip,
-                        ConflictDecision::OverwriteWithSource,
-                        ConflictDecision::KeepBothWithSuffix,
-                    ]
-                    .iter()
-                    .map(|d| d.name(i)),
-                )
-                .collect()
+                    .map(|s| s.name(i))
+                    .chain(
+                        [
+                            SmartRenameMode::AutoClean,
+                            SmartRenameMode::DateTaggedClean,
+                            SmartRenameMode::SequentialNumbered,
+                            SmartRenameMode::ImageContent,
+                        ]
+                        .iter()
+                        .map(|m| m.name(i)),
+                    )
+                    .chain(
+                        [
+                            ConflictDecision::Skip,
+                            ConflictDecision::OverwriteWithSource,
+                            ConflictDecision::KeepBothWithSuffix,
+                        ]
+                        .iter()
+                        .map(|d| d.name(i)),
+                    )
+                    .collect()
             }),
             by_lang(&|i| {
                 let mut v = Vec::new();

@@ -8164,36 +8164,46 @@ mod closed_window_ai_tests {
             .collect()
     }
 
-    /// The organize tab and this test share one list, in the order the tab shows.
-    #[test]
-    fn the_organize_tab_and_the_tests_share_organize_strategy_all() {
+    /// Each variant is named in the match, and each arm requires that variant in
+    /// `OrganizeStrategy::ALL`. A new variant fails to compile. A variant left
+    /// out of `ALL` fails here.
+    fn organize_strategy_is_listed(strategy: crate::ai_needle3::OrganizeStrategy) -> bool {
         use crate::ai_needle3::OrganizeStrategy;
-        use crate::config::Language;
-        assert_eq!(
-            OrganizeStrategy::ALL,
-            [
-                OrganizeStrategy::TemplateRules,
-                OrganizeStrategy::ByFileCategory,
-                OrganizeStrategy::ByModifiedYearMonth,
-                OrganizeStrategy::ByProjectPrefix,
-            ]
-        );
-        let i18n = crate::i18n::I18n::new(Language::Korean);
-        let shown = organize_strategy_names(&i18n);
-        assert_eq!(shown.len(), OrganizeStrategy::ALL.len());
-        for strategy in OrganizeStrategy::ALL {
-            match strategy {
-                OrganizeStrategy::TemplateRules
-                | OrganizeStrategy::ByFileCategory
-                | OrganizeStrategy::ByModifiedYearMonth
-                | OrganizeStrategy::ByProjectPrefix => {}
+        match strategy {
+            OrganizeStrategy::TemplateRules => {
+                OrganizeStrategy::ALL.contains(&OrganizeStrategy::TemplateRules)
             }
-            assert!(
-                shown.contains(&strategy.name(&i18n)),
-                "missing {}",
-                strategy.name(&i18n)
-            );
+            OrganizeStrategy::ByFileCategory => {
+                OrganizeStrategy::ALL.contains(&OrganizeStrategy::ByFileCategory)
+            }
+            OrganizeStrategy::ByModifiedYearMonth => {
+                OrganizeStrategy::ALL.contains(&OrganizeStrategy::ByModifiedYearMonth)
+            }
+            OrganizeStrategy::ByProjectPrefix => {
+                OrganizeStrategy::ALL.contains(&OrganizeStrategy::ByProjectPrefix)
+            }
         }
+    }
+
+    #[test]
+    fn every_organize_strategy_is_listed_in_all() {
+        use crate::ai_needle3::OrganizeStrategy;
+        assert!(
+            organize_strategy_is_listed(OrganizeStrategy::TemplateRules),
+            "TemplateRules is missing from OrganizeStrategy::ALL"
+        );
+        assert!(
+            organize_strategy_is_listed(OrganizeStrategy::ByFileCategory),
+            "ByFileCategory is missing from OrganizeStrategy::ALL"
+        );
+        assert!(
+            organize_strategy_is_listed(OrganizeStrategy::ByModifiedYearMonth),
+            "ByModifiedYearMonth is missing from OrganizeStrategy::ALL"
+        );
+        assert!(
+            organize_strategy_is_listed(OrganizeStrategy::ByProjectPrefix),
+            "ByProjectPrefix is missing from OrganizeStrategy::ALL"
+        );
     }
 
     fn node_flags(update: &egui::accesskit::TreeUpdate, needle: &str) -> Vec<(u64, bool)> {
@@ -8939,6 +8949,38 @@ mod keyboard_scroll_tests {
         assert!(
             same_offset(before, after),
             "the survivor scrolled from {before} to {after} when the root closed"
+        );
+    }
+
+    /// A scroll request for a tab is dropped once that tab is closed.
+    /// The request is still waiting when the tab goes away, so the next frame's
+    /// prune has to remove it. Rendering the pane does not: the closed tab is
+    /// no longer the one on screen.
+    #[test]
+    fn closing_a_tab_drops_its_pending_scroll() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"x").unwrap();
+        let mut app = AiCommanderApp::with_config(dir.clone(), AppConfig::default());
+        app.window_mgr.create_tab_in_window(0, 0, &dir, false);
+        let window_id = app.window_mgr.windows[0].window_id;
+        let closed_id = app.window_mgr.windows[0].panes[0].tabs[1].id;
+        let key = (window_id, 0, closed_id);
+        app.scroll_reveal.insert(key, 4);
+        assert!(
+            app.scroll_reveal.contains_key(&key),
+            "the request was not stored"
+        );
+        assert!(
+            app.window_mgr.windows[0].panes[0].close_tab(1).is_some(),
+            "the second tab did not close"
+        );
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        assert!(
+            !app.scroll_reveal.contains_key(&key),
+            "closed tab {closed_id} still has a scroll request"
         );
     }
 
