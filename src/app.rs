@@ -9835,6 +9835,83 @@ mod range_selection_tests {
         assert_eq!(anchor_name(&app, 0, 0), None);
     }
 
+    /// Select-all keeps the anchor on the cursor when that file is part of the selection.
+    /// From `..`, the anchor is the first real file.
+    #[test]
+    fn select_all_anchors_the_cursor_or_the_first_file() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            tab.selected_idx = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "c.txt")
+                .unwrap();
+            tab.select_all_files();
+        }
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"]);
+        assert_eq!(anchor_name(&app, 0, 0).as_deref(), Some("c.txt"));
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            tab.clear_selection();
+            tab.selected_idx = 0;
+            tab.select_all_files();
+        }
+        assert_eq!(anchor_name(&app, 0, 0).as_deref(), Some("a.txt"));
+        assert!(!marked(&app, 0, 0).iter().any(|name| name == ".."));
+    }
+
+    /// Invert keeps the anchor on the cursor when that file is still marked.
+    /// Otherwise the anchor becomes the first file that is marked.
+    #[test]
+    fn invert_moves_the_anchor_onto_a_file_that_stays_marked() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            tab.selected_idx = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "c.txt")
+                .unwrap();
+            tab.invert_selection();
+        }
+        assert_eq!(anchor_name(&app, 0, 0).as_deref(), Some("c.txt"));
+        assert!(marked(&app, 0, 0).contains(&"c.txt".to_string()));
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            tab.clear_selection();
+            for name in ["a.txt", "c.txt"] {
+                let path = tab
+                    .entries
+                    .iter()
+                    .find(|entry| entry.name == name)
+                    .unwrap()
+                    .path
+                    .clone();
+                tab.marked_paths.insert(path);
+            }
+            tab.selected_idx = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "a.txt")
+                .unwrap();
+            tab.selection_anchor = Some(tab.entries[tab.selected_idx].path.clone());
+            tab.invert_selection();
+        }
+        assert_eq!(marked(&app, 0, 0), ["b.txt", "d.txt", "e.txt"]);
+        assert_eq!(anchor_name(&app, 0, 0).as_deref(), Some("b.txt"));
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            tab.clear_selection();
+        }
+        assert!(marked(&app, 0, 0).is_empty());
+        assert_eq!(anchor_name(&app, 0, 0), None);
+    }
+
     /// Marks made by hand still drive file actions in display order.
     #[test]
     fn actionable_paths_keep_display_order_for_file_actions() {

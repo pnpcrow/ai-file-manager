@@ -316,14 +316,17 @@ impl TabState {
     }
 
     pub fn select_all_files(&mut self) {
+        self.retain_visible_marks();
         for e in &self.entries {
             if e.category != FileCategory::ParentDir {
                 self.marked_paths.insert(e.path.clone());
             }
         }
+        self.anchor_inside_marks();
     }
 
     pub fn invert_selection(&mut self) {
+        self.retain_visible_marks();
         for e in &self.entries {
             if e.category == FileCategory::ParentDir {
                 continue;
@@ -332,10 +335,32 @@ impl TabState {
                 self.marked_paths.insert(e.path.clone());
             }
         }
+        self.anchor_inside_marks();
     }
 
     pub fn clear_selection(&mut self) {
         self.marked_paths.clear();
+        self.selection_anchor = None;
+    }
+
+    /// After a bulk change, the next Shift should start on a file that is marked.
+    /// The cursor wins when it is one of those files, so the keyboard user stays put.
+    /// Otherwise the anchor is the first marked file in display order, or nothing.
+    fn anchor_inside_marks(&mut self) {
+        if let Some(entry) = self.selected_entry() {
+            if entry.category != FileCategory::ParentDir && self.marked_paths.contains(&entry.path)
+            {
+                self.selection_anchor = Some(entry.path.clone());
+                return;
+            }
+        }
+        self.selection_anchor = self
+            .entries
+            .iter()
+            .find(|entry| {
+                entry.category != FileCategory::ParentDir && self.marked_paths.contains(&entry.path)
+            })
+            .map(|entry| entry.path.clone());
     }
 
     pub fn actionable_paths(&self) -> Vec<PathBuf> {
