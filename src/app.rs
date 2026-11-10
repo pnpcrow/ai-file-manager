@@ -9603,6 +9603,52 @@ mod range_selection_tests {
         click_named(app, ctx, name, egui::accesskit::Role::Button, modifiers);
     }
 
+    /// Repeated Shift+Down then Shift+Up matches the span a full recompute would mark.
+    #[test]
+    fn repeated_shift_down_then_up_matches_the_shorter_span() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::ArrowDown),
+            egui::Modifiers::NONE,
+            false,
+        );
+        for _ in 0..3 {
+            press(&mut app, &ctx, Some(egui::Key::ArrowDown), shift(), false);
+        }
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt", "c.txt", "d.txt"]);
+        press(&mut app, &ctx, Some(egui::Key::ArrowUp), shift(), false);
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt", "c.txt"]);
+        press(&mut app, &ctx, Some(egui::Key::ArrowUp), shift(), false);
+        press(&mut app, &ctx, Some(egui::Key::ArrowUp), shift(), false);
+        assert_eq!(cursor(&app, 0, 0), "a.txt");
+        assert_eq!(marked(&app, 0, 0), ["a.txt"]);
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            tab.clear_selection();
+            tab.selected_idx = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "c.txt")
+                .unwrap();
+        }
+        press(&mut app, &ctx, Some(egui::Key::ArrowDown), shift(), false);
+        press(&mut app, &ctx, Some(egui::Key::ArrowDown), shift(), false);
+        assert_eq!(marked(&app, 0, 0), ["c.txt", "d.txt", "e.txt"]);
+        for _ in 0..4 {
+            press(&mut app, &ctx, Some(egui::Key::ArrowUp), shift(), false);
+        }
+        assert_eq!(cursor(&app, 0, 0), "a.txt");
+        assert_eq!(
+            marked(&app, 0, 0),
+            ["a.txt", "b.txt", "c.txt"],
+            "walking back across the anchor keeps the same span"
+        );
+    }
+
     /// Shift+Down from the first file marks forward and leaves `..` out.
     #[test]
     fn shift_down_selects_forward_from_the_anchor() {
@@ -9851,7 +9897,10 @@ mod range_selection_tests {
                 .unwrap();
             tab.select_all_files();
         }
-        assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"]);
+        assert_eq!(
+            marked(&app, 0, 0),
+            ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"]
+        );
         assert_eq!(anchor_name(&app, 0, 0).as_deref(), Some("c.txt"));
         {
             let tab = tab_mut(&mut app, 0, 0);

@@ -15,6 +15,10 @@ pub struct TabState {
     /// Path where a Shift range starts. An index would name a different file
     /// after a sort. `None` until a mark gesture sets it. `..` is never stored.
     pub selection_anchor: Option<PathBuf>,
+    /// Far end of the last Shift range. The next arrow edits only the rows
+    /// between this end and the new cursor, instead of rebuilding the span.
+    shift_range_end: Option<PathBuf>,
+    shift_range_additive: bool,
     pub sort: SortSpec,
     pub filter_query: String,
     pub history_back: Vec<PathBuf>,
@@ -39,6 +43,8 @@ impl TabState {
             selected_idx: 0,
             marked_paths: HashSet::new(),
             selection_anchor: None,
+            shift_range_end: None,
+            shift_range_additive: false,
             sort: SortSpec::default(),
             filter_query: String::new(),
             history_back: Vec::new(),
@@ -158,6 +164,7 @@ impl TabState {
             self.marked_paths.insert(entry.path.clone());
         }
         self.selection_anchor = Some(entry.path);
+        self.forget_shift_range();
         if self.selected_idx + 1 < self.entries.len() {
             self.selected_idx += 1;
         }
@@ -176,6 +183,7 @@ impl TabState {
             self.marked_paths.insert(entry.path.clone());
         }
         self.selection_anchor = Some(entry.path);
+        self.forget_shift_range();
         true
     }
 
@@ -183,6 +191,7 @@ impl TabState {
     /// `..` is not a file, so the selection and the anchor are cleared.
     pub fn select_only(&mut self, index: usize) {
         self.marked_paths.clear();
+        self.forget_shift_range();
         let Some(entry) = self.entries.get(index) else {
             self.selection_anchor = None;
             return;
@@ -211,6 +220,7 @@ impl TabState {
             self.marked_paths.remove(path);
         }
         self.selection_anchor = Some(path.to_path_buf());
+        self.forget_shift_range();
     }
 
     /// Marks the display-order span from the anchor through `target`.
@@ -224,43 +234,134 @@ impl TabState {
         }
         if self.selection_anchor.is_some() && self.anchor_index().is_none() {
             self.selection_anchor = None;
+            self.forget_shift_range();
         }
-        let start = if let Some(index) = self.anchor_index() {
-            index
-        } else if let Some(origin) = origin {
-            self.remember_anchor(origin, target);
-            origin
-        } else {
-            self.remember_anchor(target, target);
-            target
+        let continued = self.continue_shift_range(target, add, origin);
+        if !continued {
+            let start = if let Some(index) = self.anchor_index() {
+                index
+            } else if let Some(origin) = origin {
+                self.remember_anchor(origin, target);
+                origin
+            } else {
+                self.remember_anchor(target, target);
+                target
+            };
+            let Some(paths) = self.paths_between(start, target) else {
+                return;
+            };
+            if paths.is_empty() {
+                return;
+            }
+            if add {
+                self.marked_paths.extend(paths);
+            } else {
+                self.marked_paths = paths.into_iter().collect();
+            }
+        }
+        self.shift_range_end = self.entries.get(target).map(|entry| entry.path.clone());
+        self.shift_range_additive = add;
+    }
+
+    /// When the previous Shift ended on the cursor we are leaving, edit only
+    /// the rows between that end and `target`.
+    fn continue_shift_range(&mut self, target: usize, add: bool, origin: Option<usize>) -> bool {
+        let Some(origin) = origin else {
+            return false;
         };
-        let Some(paths) = self.paths_between(start, target) else {
+        let Some(anchor) = self.anchor_index() else {
+            return false;
+        };
+        let Some(end_path) = self.shift_range_end.clone() else {
+            return false;
+        };
+        if self.shift_range_additive != add {
+            return false;
+        }
+        let Some(entry) = self.entries.get(origin) else {
+            return false;
+        };
+        if entry.path != end_path {
+            return false;
+        }
+        self.extend_shift_range(anchor, origin, target, add);
+        true
+    }
+
+    fn extend_shift_range(&mut self, anchor: usize, old_end: usize, new_end: usize, add: bool) {
+        if old_end == new_end || self.entries.is_empty() {
+            return;
+        }
+        // The walk starts past the old end, so the end itself is updated here.
+        self.retouch_row(old_end, anchor, old_end, new_end, add);
+        let step: isize = if new_end > old_end { 1 } else { -1 };
+        let mut index = old_end as isize;
+        let last = new_end as isize;
+        loop {
+            index += step;
+            self.retouch_row(index as usize, anchor, old_end, new_end, add);
+            if index == last {
+                break;
+            }
+        }
+    }
+
+    fn retouch_row(
+        &mut self,
+        index: usize,
+        anchor: usize,
+        old_end: usize,
+        new_end: usize,
+        add: bool,
+    ) {
+        let in_new = Self::index_in_span(anchor, new_end, index);
+        let in_old = Self::index_in_span(anchor, old_end, index);
+        let Some(entry) = self.entries.get(index) else {
             return;
         };
-        if paths.is_empty() {
+        if entry.category == FileCategory::ParentDir {
             return;
         }
-        if add {
-            self.marked_paths.extend(paths);
-        } else {
-            self.marked_paths = paths.into_iter().collect();
+        let path = entry.path.clone();
+        if in_new && !in_old {
+            self.marked_paths.insert(path);
+        } else if in_old && !in_new && !add {
+            self.marked_paths.remove(&path);
         }
+    }
+
+    fn index_in_span(anchor: usize, end: usize, index: usize) -> bool {
+        let (lo, hi) = if anchor <= end {
+            (anchor, end)
+        } else {
+            (end, anchor)
+        };
+        index >= lo && index <= hi
+    }
+
+    fn forget_shift_range(&mut self) {
+        self.shift_range_end = None;
     }
 
     /// Drops marks whose paths are not in the list on screen.
     /// A file that comes back later, even with the same name, stays unmarked.
     fn retain_visible_marks(&mut self) {
+        let before = self.marked_paths.len();
         self.marked_paths.retain(|path| {
             self.entries.iter().any(|entry| {
                 entry.category != FileCategory::ParentDir && entry.path == *path
             })
         });
+        if self.marked_paths.len() != before {
+            self.forget_shift_range();
+        }
     }
 
     /// Drops the anchor when its file is no longer in the displayed list.
     pub fn reconcile_anchor(&mut self) {
         if self.selection_anchor.is_some() && self.anchor_index().is_none() {
             self.selection_anchor = None;
+            self.forget_shift_range();
         }
     }
 
@@ -341,6 +442,7 @@ impl TabState {
     pub fn clear_selection(&mut self) {
         self.marked_paths.clear();
         self.selection_anchor = None;
+        self.forget_shift_range();
     }
 
     /// After a bulk change, the next Shift should start on a file that is marked.
@@ -351,9 +453,11 @@ impl TabState {
             if entry.category != FileCategory::ParentDir && self.marked_paths.contains(&entry.path)
             {
                 self.selection_anchor = Some(entry.path.clone());
+                self.forget_shift_range();
                 return;
             }
         }
+        self.forget_shift_range();
         self.selection_anchor = self
             .entries
             .iter()
