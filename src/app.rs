@@ -10252,6 +10252,53 @@ mod range_selection_tests {
         assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt", "c.txt"]);
     }
 
+    fn arm_middle_anchor(tab: &mut crate::tabs_windows::TabState) {
+        let index = tab
+            .entries
+            .iter()
+            .position(|entry| entry.name == "c.txt")
+            .unwrap();
+        tab.selected_idx = index;
+        tab.selection_anchor = Some(tab.entries[index].path.clone());
+        tab.marked_paths.clear();
+    }
+
+    /// Both panes start from the same middle file. A shift on one side
+    /// does not move the other side's anchor or marks.
+    #[test]
+    fn two_panes_with_the_same_middle_anchor_stay_apart() {
+        let (_tmp, mut app) = sample(PaneOrientation::HorizontalDual);
+        let ctx = egui::Context::default();
+        let files = app.window_mgr.windows[0].panes[0]
+            .active_tab()
+            .current_dir
+            .clone();
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(files, false);
+        warm(&mut app, &ctx);
+        arm_middle_anchor(app.window_mgr.windows[0].panes[0].active_tab_mut());
+        arm_middle_anchor(app.window_mgr.windows[0].panes[1].active_tab_mut());
+        press(&mut app, &ctx, Some(egui::Key::ArrowDown), shift(), false);
+        assert_eq!(marked(&app, 0, 0), ["c.txt", "d.txt"]);
+        assert_eq!(anchor_name(&app, 0, 0).as_deref(), Some("c.txt"));
+        assert!(marked(&app, 0, 1).is_empty());
+        assert_eq!(anchor_name(&app, 0, 1).as_deref(), Some("c.txt"));
+        assert_eq!(cursor(&app, 0, 1), "c.txt");
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::ArrowRight),
+            egui::Modifiers::NONE,
+            false,
+        );
+        press(&mut app, &ctx, Some(egui::Key::ArrowUp), shift(), false);
+        assert_eq!(marked(&app, 0, 1), ["b.txt", "c.txt"]);
+        assert_eq!(anchor_name(&app, 0, 1).as_deref(), Some("c.txt"));
+        assert_eq!(marked(&app, 0, 0), ["c.txt", "d.txt"]);
+        assert_eq!(anchor_name(&app, 0, 0).as_deref(), Some("c.txt"));
+    }
+
     /// A range in one pane leaves the other pane's marks and cursor alone.
     #[test]
     fn two_panes_do_not_share_a_range() {
@@ -10290,6 +10337,52 @@ mod range_selection_tests {
         assert!(!marked(&app, 0, 1).iter().any(|name| name == ".."));
         assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt"]);
         assert_eq!(cursor(&app, 0, 0), "b.txt");
+    }
+
+    /// Both windows are anchored on the same middle file. Each shift stays local.
+    #[test]
+    fn two_windows_with_the_same_middle_anchor_stay_apart() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let other = app.open_window(0, None);
+        assert_eq!(other, 1);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        arm_middle_anchor(app.window_mgr.windows[0].active_pane_mut().active_tab_mut());
+        arm_middle_anchor(app.window_mgr.windows[1].active_pane_mut().active_tab_mut());
+        let down = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            modifiers: shift(),
+            events: vec![egui::Event::Key {
+                key: egui::Key::ArrowDown,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: shift(),
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(down, |ctx| app.handle_keyboard_shortcuts(ctx, 0));
+        assert_eq!(marked(&app, 0, 0), ["c.txt", "d.txt"]);
+        assert!(marked(&app, 1, 0).is_empty());
+        assert_eq!(anchor_name(&app, 1, 0).as_deref(), Some("c.txt"));
+        assert_eq!(cursor(&app, 1, 0), "c.txt");
+        let up = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            modifiers: shift(),
+            events: vec![egui::Event::Key {
+                key: egui::Key::ArrowUp,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: shift(),
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(up, |ctx| app.handle_keyboard_shortcuts(ctx, 1));
+        assert_eq!(marked(&app, 1, 0), ["b.txt", "c.txt"]);
+        assert_eq!(anchor_name(&app, 1, 0).as_deref(), Some("c.txt"));
+        assert_eq!(marked(&app, 0, 0), ["c.txt", "d.txt"]);
+        assert_eq!(anchor_name(&app, 0, 0).as_deref(), Some("c.txt"));
     }
 
     /// A range in one window leaves the other window alone.
