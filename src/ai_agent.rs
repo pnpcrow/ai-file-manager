@@ -385,6 +385,8 @@ struct ScriptJob {
     /// longer allow it.
     consent: Option<(String, String)>,
     stop: CancelOnDrop,
+    /// The window that asked. `None` when the caller is not a window (tests).
+    window_id: Option<usize>,
 }
 
 /// An approved plan running on a worker thread.
@@ -393,6 +395,8 @@ struct PlanJob {
     review: PendingPlanReview,
     started: Instant,
     stop: CancelOnDrop,
+    /// The window that asked. `None` when the caller is not a window (tests).
+    window_id: Option<usize>,
 }
 
 /// An approved script running on a worker thread.
@@ -404,6 +408,8 @@ struct ExecJob {
     run: Option<script_runs::Run>,
     started: Instant,
     stop: CancelOnDrop,
+    /// The window that asked. `None` when the caller is not a window (tests).
+    window_id: Option<usize>,
 }
 
 /// What a finished script left.
@@ -509,6 +515,10 @@ pub struct LargeAiAgent {
     job: Option<ScriptJob>,
     execution: Option<ExecJob>,
     plan_execution: Option<PlanJob>,
+    /// The window the panel is acting for. Copied onto a request when it starts.
+    origin: Option<usize>,
+    /// Windows still open, set by the app each frame. `None` outside a frame.
+    open_windows: Option<Vec<usize>>,
 }
 
 impl Default for LargeAiAgent {
@@ -534,11 +544,55 @@ impl Default for LargeAiAgent {
             job: None,
             execution: None,
             plan_execution: None,
+            origin: None,
+            open_windows: None,
         }
     }
 }
 
 impl LargeAiAgent {
+    /// The window the next request belongs to. The panel sets this before a click.
+    pub fn set_origin(&mut self, window_id: usize) {
+        self.origin = Some(window_id);
+    }
+
+    /// Windows that are still open. A result tagged with a window is shown only
+    /// when that id is here. `None` (the default) shows every result, so a test
+    /// that drives the agent without a frame keeps today's behavior.
+    pub fn set_open_windows(&mut self, open: &[usize]) {
+        self.open_windows = Some(open.to_vec());
+    }
+
+    /// The answer still has a window to land on. The request itself is not stopped.
+    fn result_visible(&self, window_id: Option<usize>) -> bool {
+        crate::ai_window::ai_result_visible(self.open_windows.as_deref(), window_id)
+    }
+
+    /// A script request that has already failed, tagged with `window_id`.
+    /// The frame takes it the way a real answer is taken.
+    #[cfg(test)]
+    pub fn plant_failed_script(&mut self, window_id: usize) {
+        let (tx, rx) = mpsc::channel();
+        let _ = tx.send(Err(ScriptError::Runtime(RuntimeError::Preparing(
+            Role::Script,
+        ))));
+        self.job = Some(ScriptJob {
+            rx,
+            ask: Ask::Script,
+            asker: None,
+            system: String::new(),
+            retried: false,
+            prompt: "p".into(),
+            working_dir: PathBuf::from("."),
+            label: "conn (m)".into(),
+            local: true,
+            preparing: Arc::new(AtomicBool::new(false)),
+            consent: None,
+            stop: CancelOnDrop::default(),
+            window_id: Some(window_id),
+        });
+    }
+
     /// Generates a script from the user's prompt using the configured provider,
     /// then passes it through the mandatory Security Audit Gate for user review.
     pub fn request_script_generation(
@@ -673,6 +727,7 @@ impl LargeAiAgent {
             preparing,
             consent,
             stop,
+            window_id: self.origin,
         });
         self.pending_review = None;
         self.plan_review = None;
@@ -726,6 +781,7 @@ impl LargeAiAgent {
             preparing,
             consent: None,
             stop,
+            window_id: self.origin,
         });
         self.pending_review = None;
         self.plan_review = None;
@@ -790,6 +846,12 @@ impl LargeAiAgent {
             ))),
         };
         let job = self.job.take().expect("checked above");
+        // The answer was taken off the channel, so the slot is free either way.
+        // A window that has since closed does not get the text, the review, or
+        // a second try. The worker has already finished; nothing is cancelled.
+        if !self.result_visible(job.window_id) {
+            return;
+        }
         match result {
             Ok(text) if job.ask == Ask::Plan => {
                 let answer = strip_think(&text).trim().to_string();
@@ -1074,6 +1136,7 @@ impl LargeAiAgent {
             review,
             started: Instant::now(),
             stop,
+            window_id: self.origin,
         });
         self.status_message = Some(
             if is_ko {
@@ -1098,7 +1161,12 @@ impl LargeAiAgent {
                 Err(std::io::Error::other("the worker stopped"))
             }
         };
-        let PlanJob { review, .. } = self.plan_execution.take().expect("checked above");
+        let PlanJob {
+            review, window_id, ..
+        } = self.plan_execution.take().expect("checked above");
+        if !self.result_visible(window_id) {
+            return false;
+        }
         let out = match result {
             Ok(out) => out,
             Err(e) => {
@@ -1357,6 +1425,7 @@ impl LargeAiAgent {
             run,
             started: Instant::now(),
             stop,
+            window_id: self.origin,
         });
         self.status_message = Some(if is_ko {
             "⏳ 승인한 스크립트를 실행하는 중입니다…".to_string()
@@ -1399,8 +1468,15 @@ impl LargeAiAgent {
             }
         };
         let ExecJob {
-            review, plan, run, ..
+            review,
+            plan,
+            run,
+            window_id,
+            ..
         } = self.execution.take().expect("checked above");
+        if !self.result_visible(window_id) {
+            return false;
+        }
         let timestamp = chrono::Local::now().format("%H:%M:%S").to_string();
         let changes = plan
             .changes
@@ -3661,6 +3737,7 @@ mod tests {
             preparing: Arc::new(AtomicBool::new(false)),
             consent: None,
             stop: CancelOnDrop::default(),
+            window_id: None,
         }
     }
 
@@ -5079,6 +5156,7 @@ mod tests {
             review,
             started: Instant::now(),
             stop,
+            window_id: None,
         });
         assert!(agent.poll_execution(true));
         let rec = &agent.execution_history[0];
@@ -5193,6 +5271,7 @@ mod tests {
             review,
             started: Instant::now(),
             stop: CancelOnDrop::default(),
+            window_id: None,
         });
         assert!(agent.poll_execution(true));
         let rec = &agent.execution_history[0];
@@ -5249,6 +5328,7 @@ mod tests {
             review,
             started: Instant::now(),
             stop: CancelOnDrop::default(),
+            window_id: None,
         });
         assert!(agent.poll_execution(true));
         let rec = &agent.execution_history[0];

@@ -4,6 +4,7 @@ pub mod ai_connection;
 pub mod ai_needle3;
 pub mod ai_runtime;
 pub mod ai_settings;
+pub mod ai_window;
 pub mod app;
 pub mod classify;
 pub mod config;

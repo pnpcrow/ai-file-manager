@@ -105,6 +105,8 @@ struct OrganizeJob {
     dir: PathBuf,
     /// The connection and host an external run sends to; `None` for the local model.
     consent: Option<classify::ConsentScope>,
+    /// The window that asked. `None` when the caller is not a window (tests).
+    window_id: Option<usize>,
 }
 
 /// What the image naming bar asked for this frame.
@@ -120,6 +122,8 @@ enum ImageNamesAsk {
 struct PendingClassify {
     files: Vec<FileFacts>,
     dir: PathBuf,
+    /// The window that asked for the plan. `None` outside a window.
+    window_id: Option<usize>,
 }
 
 // ============================================================================
@@ -388,6 +392,8 @@ pub struct Needle3Engine {
     /// Names the image model suggested, per image (or why it gave none).
     image_names: HashMap<PathBuf, Result<String, String>>,
     image_names_job: Option<vision::Running>,
+    /// The window that asked for the names currently running.
+    image_names_window: Option<usize>,
     /// One line about the last image naming run (stopped, cancelled, …).
     pub image_names_note: Option<String>,
     image_names_install_hint: bool,
@@ -433,6 +439,10 @@ pub struct Needle3Engine {
     /// Set when a damaged notice file could not be moved aside. The original
     /// path must not be replaced.
     notice_backup_error: Option<String>,
+    /// The window the next organize or image-name request belongs to.
+    origin: Option<usize>,
+    /// Windows still open, set by the app each frame. `None` outside a frame.
+    open_windows: Option<Vec<usize>>,
     /// Test clock for the success auto-close. Production leaves this empty
     /// and uses [`Instant::now`].
     #[cfg(test)]
@@ -470,6 +480,7 @@ impl Default for Needle3Engine {
             rename_orphan_failed: HashSet::new(),
             image_names: HashMap::new(),
             image_names_job: None,
+            image_names_window: None,
             image_names_note: None,
             image_names_install_hint: false,
             image_names_blocked: None,
@@ -493,6 +504,8 @@ impl Default for Needle3Engine {
             notice_save_warned: false,
             notice_ko: true,
             notice_backup_error: None,
+            origin: None,
+            open_windows: None,
             #[cfg(test)]
             notice_clock: None,
         }
@@ -500,6 +513,34 @@ impl Default for Needle3Engine {
 }
 
 impl Needle3Engine {
+    /// The window the next organize or image-name request belongs to.
+    pub fn set_origin(&mut self, window_id: usize) {
+        self.origin = Some(window_id);
+    }
+
+    /// Windows that are still open. A tagged result is shown only when its
+    /// window is one of them. `None` shows every result.
+    pub fn set_open_windows(&mut self, open: &[usize]) {
+        self.open_windows = Some(open.to_vec());
+    }
+
+    fn result_visible(&self, window_id: Option<usize>) -> bool {
+        crate::ai_window::ai_result_visible(self.open_windows.as_deref(), window_id)
+    }
+
+    /// A late AI line for the notice queue. Not written out: it is this
+    /// session's screen text, the same way a progress line stays off disk.
+    pub fn show_result_notice(&mut self, text: String) {
+        self.post_notice(Post {
+            kind: NoticeKind::ConflictScan,
+            class: NoticeClass::Attention,
+            persist: false,
+            text,
+            dedup: Dedup::WhileSameText,
+            suppress: false,
+        });
+    }
+
     /// Where unfinished attention notices are written. `None` in tests that
     /// do not set a data folder, so they never touch a real file.
     pub fn set_notice_path(&mut self, path: Option<PathBuf>) {
@@ -883,6 +924,7 @@ impl Needle3Engine {
             self.organize_pending = Some(PendingClassify {
                 files,
                 dir: dir.to_path_buf(),
+                window_id: self.origin,
             });
         }
     }
@@ -973,6 +1015,7 @@ impl Needle3Engine {
             total: self.organize_proposals.len(),
             dir: pending.dir,
             consent,
+            window_id: pending.window_id,
         });
     }
 
@@ -987,15 +1030,22 @@ impl Needle3Engine {
         let Some(job) = self.organize_job.take() else {
             return;
         };
-        // A cancelled job was dropped with its result (`cancel_organize_classify`).
-        if out.guesses.len() != self.organize_proposals.len() {
-            return;
-        }
+        // Remembered for this session even when the window is gone: the next
+        // run goes to chat directly. This is the answer, not the screen.
         if let Some(id) = &out.systemone_unsupported {
-            // Remembered for this session: the next run goes to chat directly.
             if let Some(conn) = ai_cfg.connection_mut(id) {
                 conn.caps.systemone = false;
             }
+        }
+        // The worker already stored the outcome, so the slot is free. A window
+        // that closed while it ran does not get the folders or the note.
+        // The call itself is not cancelled and the server is not stopped.
+        if !self.result_visible(job.window_id) {
+            return;
+        }
+        // A cancelled job was dropped with its result (`cancel_organize_classify`).
+        if out.guesses.len() != self.organize_proposals.len() {
+            return;
         }
         for (p, g) in self.organize_proposals.iter_mut().zip(out.guesses) {
             p.target_path = job.dir.join(&g.folder).join(&p.file_name);
@@ -1482,6 +1532,7 @@ impl Needle3Engine {
 
     /// Stops the image naming; names already given are kept.
     pub fn cancel_image_names(&mut self) {
+        self.image_names_window = None;
         if let Some(job) = self.image_names_job.take() {
             job.cancel();
         }
@@ -1519,14 +1570,20 @@ impl Needle3Engine {
         if let Some(job) = &self.image_names_job {
             job.check_consent(ai_cfg);
             if let Some(out) = job.take() {
+                let window_id = self.image_names_window.take();
                 self.image_names_job = None;
-                self.add_image_names(out.answers);
-                self.image_names_note = out.note;
-                self.image_names_install_hint = out.install_hint;
-                // A stack is not replaced by image names when a run finishes.
-                if self.rename_steps.is_empty() && self.rename_mode == SmartRenameMode::ImageContent
-                {
-                    self.generate_rename_plan(entries, is_ko);
+                // Taken off the worker's slot either way, so it is not read twice.
+                // A closed window does not get the names, the note, or a new plan.
+                if self.result_visible(window_id) {
+                    self.add_image_names(out.answers);
+                    self.image_names_note = out.note;
+                    self.image_names_install_hint = out.install_hint;
+                    // A stack is not replaced by image names when a run finishes.
+                    if self.rename_steps.is_empty()
+                        && self.rename_mode == SmartRenameMode::ImageContent
+                    {
+                        self.generate_rename_plan(entries, is_ko);
+                    }
                 }
             }
         }
@@ -1551,6 +1608,7 @@ impl Needle3Engine {
                     ) {
                         Ok(job) => {
                             self.image_names_job = Some(job);
+                            self.image_names_window = self.origin;
                             self.image_names_note = None;
                             self.image_names_install_hint = false;
                         }
