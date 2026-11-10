@@ -787,7 +787,7 @@ impl AiCommanderApp {
         self.large_ai.set_open_windows(&open);
         self.needle3.set_open_windows(&open);
         let is_ko = self.config.language == Language::Korean;
-        self.needle3.flush_held_results(entries, is_ko);
+        self.needle3.flush_held_results(ctx, entries, is_ko);
         self.large_ai.poll(&self.config.ai, is_ko);
         // A plan and a script can both be finished already. One call takes one.
         let mut finished = false;
@@ -946,15 +946,20 @@ impl AiCommanderApp {
                 }
             }
             ToolbarActionKind::AiOrganize => {
-                let dir = self.active_dir(win_idx);
-                let entries = self.window_mgr.windows[win_idx]
-                    .active_pane()
-                    .active_tab()
-                    .entries
-                    .clone();
-                self.needle3.generate_organize_plan(&dir, &entries, is_ko);
-                self.needle3.open_modal = true;
-                self.needle3.active_tab = 0;
+                // A held answer is about to be drawn on the current plan.
+                // Opening organize from the toolbar or the sidebar would
+                // rebuild that plan in the same gap execute is already blocked.
+                if !self.needle3.organize_answer_held() {
+                    let dir = self.active_dir(win_idx);
+                    let entries = self.window_mgr.windows[win_idx]
+                        .active_pane()
+                        .active_tab()
+                        .entries
+                        .clone();
+                    self.needle3.generate_organize_plan(&dir, &entries, is_ko);
+                    self.needle3.open_modal = true;
+                    self.needle3.active_tab = 0;
+                }
             }
             ToolbarActionKind::AiRename => {
                 let entries = self.window_mgr.windows[win_idx]
@@ -1494,7 +1499,15 @@ impl AiCommanderApp {
                         ui.menu_button(sec_item.section.name(&i18n), |ui| {
                             ui.set_min_width(250.0);
                             ui.small(i18n.pick(["규칙 기반 정리 (로컬 모델 분류는 예정)", "Rule-based tools (local model classification planned)", "ルールベースのツール (ローカルモデル分類は予定)", "基于规则的工具 (本地模型分类计划中)", "Herramientas por reglas (clasificación con modelo local prevista)", "Regelbasierte Werkzeuge (Klassifizierung mit lokalem Modell geplant)"]));
-                            if ui.button(i18n.needle3_auto_organize()).clicked() {
+                            let organize = if self.needle3.organize_answer_held() {
+                                ui.add_enabled(
+                                    false,
+                                    egui::Button::new(i18n.needle3_auto_organize()),
+                                )
+                            } else {
+                                ui.button(i18n.needle3_auto_organize())
+                            };
+                            if organize.clicked() {
                                 pending_builtin_action = Some(ToolbarActionKind::AiOrganize);
                                 ui.close_menu();
                             }
@@ -1822,19 +1835,39 @@ impl AiCommanderApp {
                         continue;
                     }
                     let (icon, tint, active) = self.icon_for_toolbar_action(item.action);
-                    if explorer_action_button(
-                        ui,
-                        icon,
-                        item.action.name(&i18n),
-                        item.action.shortcut(),
-                        item.action.describe(&i18n),
-                        show_labels,
-                        borderless,
-                        active,
-                        tint,
-                    )
-                    .clicked()
-                    {
+                    let organize_held = item.action == ToolbarActionKind::AiOrganize
+                        && self.needle3.organize_answer_held();
+                    let clicked = if organize_held {
+                        ui.add_enabled_ui(false, |ui| {
+                            explorer_action_button(
+                                ui,
+                                icon,
+                                item.action.name(&i18n),
+                                item.action.shortcut(),
+                                item.action.describe(&i18n),
+                                show_labels,
+                                borderless,
+                                active,
+                                tint,
+                            )
+                        })
+                        .inner
+                        .clicked()
+                    } else {
+                        explorer_action_button(
+                            ui,
+                            icon,
+                            item.action.name(&i18n),
+                            item.action.shortcut(),
+                            item.action.describe(&i18n),
+                            show_labels,
+                            borderless,
+                            active,
+                            tint,
+                        )
+                        .clicked()
+                    };
+                    if clicked {
                         pending_builtin_action = Some(item.action);
                     }
                 }
@@ -2204,15 +2237,29 @@ impl AiCommanderApp {
                     }
                 }
                 section_title(ui, i18n.nav_ai_tasks());
-                if nav_item(
-                    ui,
-                    VectorIcon::AiOrganize,
-                    i18n.ai_task_classify(),
-                    false,
-                    None,
-                )
-                .clicked()
-                {
+                let classify_clicked = if self.needle3.organize_answer_held() {
+                    ui.add_enabled_ui(false, |ui| {
+                        nav_item(
+                            ui,
+                            VectorIcon::AiOrganize,
+                            i18n.ai_task_classify(),
+                            false,
+                            None,
+                        )
+                    })
+                    .inner
+                    .clicked()
+                } else {
+                    nav_item(
+                        ui,
+                        VectorIcon::AiOrganize,
+                        i18n.ai_task_classify(),
+                        false,
+                        None,
+                    )
+                    .clicked()
+                };
+                if classify_clicked {
                     action = Some(ToolbarActionKind::AiOrganize);
                 }
                 if nav_item(ui, VectorIcon::AiRename, i18n.ai_task_rename(), false, None).clicked()
@@ -7775,6 +7822,95 @@ mod closed_window_ai_tests {
             !app.needle3.organize_classifying(),
             "the classify result was left in the slot"
         );
+    }
+
+    /// The window stays open. The answer is held until the child windows have
+    /// been drawn, then the plan's folder becomes the AI folder.
+    #[test]
+    fn an_open_window_paints_a_classify_result_that_was_held_for_flush() {
+        let (_tmp, mut app) = app_with_windows(2);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        let child = app.window_mgr.windows[1].window_id;
+        app.needle3
+            .plant_classify_answer(child, "FromAi", "AI-NOTE");
+        assert_eq!(app.needle3.organize_proposals[0].target_subfolder, "Rules");
+
+        run(&mut app, &ctx, &[]);
+
+        assert!(ids(&app).contains(&child), "the window was closed");
+        assert_eq!(
+            app.needle3.organize_proposals[0].target_subfolder, "FromAi",
+            "flush did not draw the held classify answer onto the open window"
+        );
+        assert_eq!(
+            app.needle3.organize_proposals[0].source,
+            crate::classify::Source::D1Local
+        );
+        assert_eq!(app.needle3.organize_note.as_deref(), Some("AI-NOTE"));
+        assert!(
+            !app.needle3.organize_classifying(),
+            "the held answer was not consumed"
+        );
+    }
+
+    /// While the answer is held, the toolbar and the sidebar cannot start a
+    /// new organize plan, and the template and strategy choices stay off.
+    /// Both windows are in the tree: the root and the secondary one.
+    #[test]
+    fn organize_entries_stay_off_while_a_classify_answer_is_held() {
+        let (_tmp, mut app) = app_with_windows(2);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        run(&mut app, &ctx, &[]);
+        let child = app.window_mgr.windows[1].window_id;
+        app.needle3
+            .plant_classify_answer(child, "FromAi", "AI-NOTE");
+        let laid_out = ctx.run(screen_input(vec![]), |ctx| app.frame(ctx));
+        let update = laid_out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let flags = |needle: &str| -> Vec<(u64, bool)> {
+            update
+                .nodes
+                .iter()
+                .filter_map(|(id, node)| {
+                    node.name()
+                        .filter(|name| name.contains(needle))
+                        .map(|_| (id.0, node.is_disabled()))
+                })
+                .collect()
+        };
+        // The root chrome is drawn before the answer is taken into `held`.
+        // Nothing there can be off for that reason. The secondary window is
+        // drawn after the hold, so exactly one copy is off.
+        let expect_secondary_off = |needle: &str| {
+            let found = flags(needle);
+            assert!(
+                found.len() >= 2,
+                "{needle} appeared {} times, wanted the root and the secondary window",
+                found.len()
+            );
+            let off = found.iter().filter(|(_, disabled)| *disabled).count();
+            assert_eq!(
+                off, 1,
+                "{needle} should be off on the secondary window only, while the answer is held: {found:?}"
+            );
+        };
+        let expect_all_off = |needle: &str| {
+            let found = flags(needle);
+            assert!(!found.is_empty(), "{needle} was not in the tree");
+            assert!(
+                found.iter().all(|(_, disabled)| *disabled),
+                "{needle} stayed enabled while the answer was held: {found:?}"
+            );
+        };
+        expect_secondary_off("자동 분류");
+        expect_secondary_off("분류 제안");
+        expect_all_off("표준 올인원");
+        expect_all_off("템플릿 규칙 분류");
+        expect_all_off("파일 종류별 분류");
     }
 
     fn screen_input(events: Vec<egui::Event>) -> egui::RawInput {
