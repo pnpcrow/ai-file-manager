@@ -3134,8 +3134,7 @@ impl AiCommanderApp {
                                 let mods = ui.input(|i| i.modifiers);
                                 if mods.shift {
                                     // Ctrl+Shift adds the span. Shift replaces marks
-                                    // with the span. A plain click does neither: the
-                                    // cursor moves and existing marks stay.
+                                    // with the span.
                                     tab.select_range_to(
                                         idx,
                                         mods.command,
@@ -3144,6 +3143,9 @@ impl AiCommanderApp {
                                 } else if mods.command && entry.category != FileCategory::ParentDir
                                 {
                                     tab.toggle_mark_at(idx);
+                                } else {
+                                    // No modifier: drop every mark and select this file.
+                                    tab.select_only(idx);
                                 }
                                 tab.selected_idx = idx;
                                 activate_this_pane = true;
@@ -9747,9 +9749,19 @@ mod range_selection_tests {
         );
     }
 
-    /// A plain click moves the cursor and does not clear marks.
+    fn anchor_name(app: &AiCommanderApp, win: usize, pane: usize) -> Option<String> {
+        let tab = tab(app, win, pane);
+        tab.selection_anchor.as_ref().map(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string())
+        })
+    }
+
+    /// A plain click drops every mark, selects that file, and moves the anchor there.
+    /// `..` clears the selection because it is not a file.
     #[test]
-    fn a_plain_click_keeps_existing_marks() {
+    fn a_plain_click_selects_only_that_file_and_moves_the_anchor() {
         let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
         let ctx = egui::Context::default();
         warm(&mut app, &ctx);
@@ -9761,13 +9773,23 @@ mod range_selection_tests {
                 .filter(|entry| entry.name == "a.txt" || entry.name == "c.txt")
                 .map(|entry| entry.path.clone())
                 .collect();
+            let anchor = keep
+                .iter()
+                .find(|path| path.file_name().and_then(|name| name.to_str()) == Some("a.txt"));
+            tab.selection_anchor = anchor.cloned();
             for path in keep {
                 tab.marked_paths.insert(path);
             }
         }
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "c.txt"]);
         click_row(&mut app, &ctx, "e.txt", egui::Modifiers::NONE);
         assert_eq!(cursor(&app, 0, 0), "e.txt");
-        assert_eq!(marked(&app, 0, 0), ["a.txt", "c.txt"]);
+        assert_eq!(marked(&app, 0, 0), ["e.txt"]);
+        assert_eq!(anchor_name(&app, 0, 0).as_deref(), Some("e.txt"));
+        click_row(&mut app, &ctx, "상위 폴더", egui::Modifiers::NONE);
+        assert_eq!(cursor(&app, 0, 0), "..");
+        assert!(marked(&app, 0, 0).is_empty());
+        assert_eq!(anchor_name(&app, 0, 0), None);
     }
 
     /// Marks made by hand still drive file actions in display order.

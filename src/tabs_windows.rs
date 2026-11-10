@@ -178,6 +178,23 @@ impl TabState {
         true
     }
 
+    /// A plain click: the marks become this file, and the anchor moves here.
+    /// `..` is not a file, so the selection and the anchor are cleared.
+    pub fn select_only(&mut self, index: usize) {
+        self.marked_paths.clear();
+        let Some(entry) = self.entries.get(index) else {
+            self.selection_anchor = None;
+            return;
+        };
+        if entry.category == FileCategory::ParentDir {
+            self.selection_anchor = None;
+            return;
+        }
+        let path = entry.path.clone();
+        self.marked_paths.insert(path.clone());
+        self.selection_anchor = Some(path);
+    }
+
     /// Sets one mark the way the row checkbox does, and moves the anchor there.
     pub fn set_marked(&mut self, path: &Path, marked: bool) {
         if self
