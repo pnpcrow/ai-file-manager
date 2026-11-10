@@ -10011,6 +10011,134 @@ mod range_selection_tests {
         assert_eq!(marked(&app, 0, 0), ["e.txt"]);
     }
 
+    fn stored_mark_names(app: &AiCommanderApp, win: usize, pane: usize) -> Vec<String> {
+        let mut names: Vec<_> = tab(app, win, pane)
+            .marked_paths
+            .iter()
+            .map(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string())
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A filter removes marks for paths that are no longer on screen.
+    /// Clearing the filter does not bring those marks back.
+    #[test]
+    fn a_filter_drops_marks_for_files_that_leave_the_list() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            let keep: Vec<_> = tab
+                .entries
+                .iter()
+                .filter(|entry| entry.name == "a.txt" || entry.name == "c.txt")
+                .map(|entry| entry.path.clone())
+                .collect();
+            for path in keep {
+                tab.marked_paths.insert(path);
+            }
+        }
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            tab.filter_query = "e".to_string();
+            tab.refresh(false);
+        }
+        assert_eq!(
+            stored_mark_names(&app, 0, 0),
+            Vec::<String>::new(),
+            "hidden files must leave marked_paths"
+        );
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            tab.filter_query.clear();
+            tab.refresh(false);
+            tab.selected_idx = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "b.txt")
+                .unwrap();
+        }
+        assert!(
+            !stored_mark_names(&app, 0, 0).iter().any(|name| name == "a.txt"),
+            "a.txt was marked again after the filter cleared"
+        );
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        match &app.modal {
+            ModalDialog::ConfirmDelete { targets } => {
+                let got: Vec<_> = targets
+                    .iter()
+                    .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                    .collect();
+                assert_eq!(got, ["b.txt"]);
+            }
+            other => panic!("delete targets changed: {other:?}"),
+        }
+    }
+
+    /// Refresh drops a deleted file's mark, and recreating that name does not select it.
+    #[test]
+    fn a_refresh_drops_marks_for_a_file_that_was_recreated() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            let keep: Vec<_> = tab
+                .entries
+                .iter()
+                .filter(|entry| entry.name == "a.txt" || entry.name == "b.txt")
+                .map(|entry| entry.path.clone())
+                .collect();
+            for path in keep {
+                tab.marked_paths.insert(path);
+            }
+        }
+        let file = tmp.path().join("files").join("a.txt");
+        std::fs::remove_file(&file).unwrap();
+        tab_mut(&mut app, 0, 0).refresh(false);
+        assert!(
+            !stored_mark_names(&app, 0, 0).iter().any(|name| name == "a.txt"),
+            "the deleted file is still marked"
+        );
+        assert!(stored_mark_names(&app, 0, 0).iter().any(|name| name == "b.txt"));
+        std::fs::write(&file, b"back").unwrap();
+        tab_mut(&mut app, 0, 0).refresh(false);
+        assert!(
+            !marked(&app, 0, 0).iter().any(|name| name == "a.txt"),
+            "the recreated a.txt was selected"
+        );
+        assert_eq!(marked(&app, 0, 0), ["b.txt"]);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        match &app.modal {
+            ModalDialog::ConfirmDelete { targets } => {
+                let got: Vec<_> = targets
+                    .iter()
+                    .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                    .collect();
+                assert_eq!(got, ["b.txt"]);
+            }
+            other => panic!("delete targets changed: {other:?}"),
+        }
+    }
+
     /// Entering another folder clears the anchor, including after coming back.
     #[test]
     fn leaving_the_folder_clears_the_anchor() {

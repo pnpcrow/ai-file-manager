@@ -74,6 +74,7 @@ impl TabState {
                 } else if self.selected_idx >= self.entries.len() {
                     self.selected_idx = self.entries.len() - 1;
                 }
+                self.retain_visible_marks();
                 self.reconcile_anchor();
                 self.last_error = None;
             }
@@ -244,6 +245,16 @@ impl TabState {
         } else {
             self.marked_paths = paths.into_iter().collect();
         }
+    }
+
+    /// Drops marks whose paths are not in the list on screen.
+    /// A file that comes back later, even with the same name, stays unmarked.
+    fn retain_visible_marks(&mut self) {
+        self.marked_paths.retain(|path| {
+            self.entries.iter().any(|entry| {
+                entry.category != FileCategory::ParentDir && entry.path == *path
+            })
+        });
     }
 
     /// Drops the anchor when its file is no longer in the displayed list.
