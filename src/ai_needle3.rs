@@ -96,6 +96,19 @@ pub struct OrganizeProposal {
     pub ai_conflict: Option<String>,
 }
 
+/// A classification already taken from its worker, not yet put on the screen.
+struct HeldClassify {
+    window_id: Option<usize>,
+    dir: PathBuf,
+    out: classify::Outcome,
+}
+
+/// Image names already taken from their worker, not yet put on the screen.
+struct HeldImages {
+    window_id: Option<usize>,
+    out: vision::Outcome,
+}
+
 /// An AI classification of the shown plan, running on a worker thread.
 struct OrganizeJob {
     progress: Arc<Progress>,
@@ -441,6 +454,11 @@ pub struct Needle3Engine {
     notice_backup_error: Option<String>,
     /// The window the next organize or image-name request belongs to.
     origin: Option<usize>,
+    /// The app sets this while a child window can still press ✕ later in the
+    /// frame. A finished result is held, then shown or dropped after that press.
+    pub(crate) postpone_screen: bool,
+    held_classify: Option<HeldClassify>,
+    held_images: Option<HeldImages>,
     /// Windows still open, set by the app each frame. `None` outside a frame.
     open_windows: Option<Vec<usize>>,
     /// Test clock for the success auto-close. Production leaves this empty
@@ -505,6 +523,9 @@ impl Default for Needle3Engine {
             notice_ko: true,
             notice_backup_error: None,
             origin: None,
+            postpone_screen: false,
+            held_classify: None,
+            held_images: None,
             open_windows: None,
             #[cfg(test)]
             notice_clock: None,
@@ -1116,8 +1137,22 @@ impl Needle3Engine {
         if !self.result_visible(job.window_id) {
             return;
         }
+        if self.postpone_screen {
+            // A child can still press ✕ later in this frame. Hold the screen
+            // update until that press has been seen.
+            self.held_classify = Some(HeldClassify {
+                window_id: job.window_id,
+                dir: job.dir,
+                out,
+            });
+            return;
+        }
+        self.paint_classify(job.dir, out, is_ko);
+    }
+
+    fn paint_classify(&mut self, dir: PathBuf, out: classify::Outcome, is_ko: bool) {
         for (p, g) in self.organize_proposals.iter_mut().zip(out.guesses) {
-            p.target_path = job.dir.join(&g.folder).join(&p.file_name);
+            p.target_path = dir.join(&g.folder).join(&p.file_name);
             p.target_subfolder = g.folder;
             p.confidence = g.confidence.unwrap_or(0.0);
             p.reason = g.reason;
@@ -1644,14 +1679,10 @@ impl Needle3Engine {
                 // Taken off the worker's slot either way, so it is not read twice.
                 // A closed window does not get the names, the note, or a new plan.
                 if self.result_visible(window_id) {
-                    self.add_image_names(out.answers);
-                    self.image_names_note = out.note;
-                    self.image_names_install_hint = out.install_hint;
-                    // A stack is not replaced by image names when a run finishes.
-                    if self.rename_steps.is_empty()
-                        && self.rename_mode == SmartRenameMode::ImageContent
-                    {
-                        self.generate_rename_plan(entries, is_ko);
+                    if self.postpone_screen {
+                        self.held_images = Some(HeldImages { window_id, out });
+                    } else {
+                        self.paint_images(out, entries, is_ko);
                     }
                 }
             }
@@ -1687,6 +1718,32 @@ impl Needle3Engine {
             }
             ImageNamesAsk::Install => self.runtime.ask_install(Feature::Vision),
             ImageNamesAsk::Nothing => {}
+        }
+    }
+
+    fn paint_images(&mut self, out: vision::Outcome, entries: &[FileEntry], is_ko: bool) {
+        self.add_image_names(out.answers);
+        self.image_names_note = out.note;
+        self.image_names_install_hint = out.install_hint;
+        // A stack is not replaced by image names when a run finishes.
+        if self.rename_steps.is_empty() && self.rename_mode == SmartRenameMode::ImageContent {
+            self.generate_rename_plan(entries, is_ko);
+        }
+    }
+
+    /// Shows results held while a child window could still press ✕.
+    /// A window that did press it does not get the screen update.
+    pub fn flush_held_results(&mut self, entries: &[FileEntry], is_ko: bool) {
+        self.postpone_screen = false;
+        if let Some(held) = self.held_classify.take() {
+            if self.result_visible(held.window_id) {
+                self.paint_classify(held.dir, held.out, is_ko);
+            }
+        }
+        if let Some(held) = self.held_images.take() {
+            if self.result_visible(held.window_id) {
+                self.paint_images(held.out, entries, is_ko);
+            }
         }
     }
 

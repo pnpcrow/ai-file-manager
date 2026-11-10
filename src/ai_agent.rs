@@ -387,6 +387,8 @@ struct ScriptJob {
     stop: CancelOnDrop,
     /// The window that asked. `None` when the caller is not a window (tests).
     window_id: Option<usize>,
+    /// The progress line written for this request, in the language used then.
+    progress: Option<String>,
 }
 
 /// An approved plan running on a worker thread.
@@ -397,6 +399,8 @@ struct PlanJob {
     stop: CancelOnDrop,
     /// The window that asked. `None` when the caller is not a window (tests).
     window_id: Option<usize>,
+    /// The progress line written when this run started.
+    progress: Option<String>,
 }
 
 /// An approved script running on a worker thread.
@@ -410,6 +414,8 @@ struct ExecJob {
     stop: CancelOnDrop,
     /// The window that asked. `None` when the caller is not a window (tests).
     window_id: Option<usize>,
+    /// The progress line written when this run started.
+    progress: Option<String>,
 }
 
 /// What a finished script left.
@@ -590,6 +596,7 @@ impl LargeAiAgent {
             consent: None,
             stop: CancelOnDrop::default(),
             window_id: Some(window_id),
+            progress: None,
         });
     }
 
@@ -623,6 +630,7 @@ impl LargeAiAgent {
         }))
         .unwrap();
         let plan = review.plan.clone();
+        let progress = script_running_line(true).to_string();
         self.execution = Some(ExecJob {
             rx,
             review,
@@ -631,8 +639,9 @@ impl LargeAiAgent {
             started: Instant::now(),
             stop: CancelOnDrop::default(),
             window_id: Some(window_id),
+            progress: Some(progress.clone()),
         });
-        self.status_message = Some(script_running_line(true).to_string());
+        self.status_message = Some(progress);
         file
     }
 
@@ -669,14 +678,16 @@ impl LargeAiAgent {
             },
         }))
         .unwrap();
+        let progress = plan_running_line(true).to_string();
         self.plan_execution = Some(PlanJob {
             rx,
             review,
             started: Instant::now(),
             stop: CancelOnDrop::default(),
             window_id: Some(window_id),
+            progress: Some(progress.clone()),
         });
-        self.status_message = Some(plan_running_line(true).to_string());
+        self.status_message = Some(progress);
     }
 
     /// Generates a script from the user's prompt using the configured provider,
@@ -814,10 +825,11 @@ impl LargeAiAgent {
             consent,
             stop,
             window_id: self.origin,
+            progress: Some(writing(ask, false, is_ko).to_string()),
         });
         self.pending_review = None;
         self.plan_review = None;
-        self.status_message = Some(writing(ask, false, is_ko).to_string());
+        self.status_message = self.job.as_ref().and_then(|job| job.progress.clone());
     }
 
     /// Sends the request to the built-in LFM3 model on a worker thread: it waits up to
@@ -868,10 +880,11 @@ impl LargeAiAgent {
             consent: None,
             stop,
             window_id: self.origin,
+            progress: Some(writing(ask, true, is_ko).to_string()),
         });
         self.pending_review = None;
         self.plan_review = None;
-        self.status_message = Some(writing(ask, true, is_ko).to_string());
+        self.status_message = self.job.as_ref().and_then(|job| job.progress.clone());
     }
 
     /// The running request still waits for the local model to load ("모델 준비 중").
@@ -937,7 +950,7 @@ impl LargeAiAgent {
         // a second try. Generating a script does not write a run record; the
         // worker has already finished, and nothing is cancelled.
         if !self.result_visible(job.window_id) {
-            self.clear_status_if(writing(job.ask, job.local, is_ko));
+            self.clear_status_if(job.progress.as_deref());
             return;
         }
         match result {
@@ -1072,29 +1085,27 @@ impl LargeAiAgent {
             preparing.clone(),
         );
         let ask = job.ask;
+        let progress = match (ask, is_ko) {
+            (Ask::Plan, true) => {
+                "⏳ 작업 계획에 문제가 있어 모델에게 한 번 더 고쳐 달라고 하는 중입니다…"
+            }
+            (Ask::Plan, false) => "⏳ The plan had problems; asking the model once more to fix it…",
+            (Ask::Script, true) => {
+                "⏳ 스크립트에 문제가 있어 모델에게 한 번 더 고쳐 달라고 하는 중입니다…"
+            }
+            (Ask::Script, false) => {
+                "⏳ The script had problems; asking the model once more to fix it…"
+            }
+        }
+        .to_string();
         self.job = Some(ScriptJob {
             rx,
             retried: true,
             preparing,
+            progress: Some(progress.clone()),
             ..job
         });
-        self.status_message = Some(
-            match (ask, is_ko) {
-                (Ask::Plan, true) => {
-                    "⏳ 작업 계획에 문제가 있어 모델에게 한 번 더 고쳐 달라고 하는 중입니다…"
-                }
-                (Ask::Plan, false) => {
-                    "⏳ The plan had problems; asking the model once more to fix it…"
-                }
-                (Ask::Script, true) => {
-                    "⏳ 스크립트에 문제가 있어 모델에게 한 번 더 고쳐 달라고 하는 중입니다…"
-                }
-                (Ask::Script, false) => {
-                    "⏳ The script had problems; asking the model once more to fix it…"
-                }
-            }
-            .to_string(),
-        );
+        self.status_message = Some(progress);
         Ok(())
     }
 
@@ -1219,14 +1230,16 @@ impl LargeAiAgent {
         std::thread::spawn(move || {
             let _ = tx.send(action_plan::execute(&checked, &runs, &flags.cancel, is_ko));
         });
+        let progress = plan_running_line(is_ko).to_string();
         self.plan_execution = Some(PlanJob {
             rx,
             review,
             started: Instant::now(),
             stop,
             window_id: self.origin,
+            progress: Some(progress.clone()),
         });
-        self.status_message = Some(plan_running_line(is_ko).to_string());
+        self.status_message = Some(progress);
         true
     }
 
@@ -1243,14 +1256,17 @@ impl LargeAiAgent {
             }
         };
         let PlanJob {
-            review, window_id, ..
+            review,
+            window_id,
+            progress,
+            ..
         } = self.plan_execution.take().expect("checked above");
         // The journal is already written. The record of `run_dir` is how undo
         // finds it, so that is kept even when the window is gone. Only the
         // status line is the screen.
         let show = self.result_visible(window_id);
         if !show {
-            self.clear_status_if(plan_running_line(is_ko));
+            self.clear_status_if(progress.as_deref());
         }
         let out = match result {
             Ok(out) => out,
@@ -1329,8 +1345,8 @@ impl LargeAiAgent {
 
     /// Drops the progress line this request put up, and only that line.
     /// A later line from another window is left as it is.
-    fn clear_status_if(&mut self, text: &str) {
-        if self.status_message.as_deref() == Some(text) {
+    fn clear_status_if(&mut self, text: Option<&str>) {
+        if text.is_some() && self.status_message.as_deref() == text {
             self.status_message = None;
         }
     }
@@ -1515,6 +1531,7 @@ impl LargeAiAgent {
         std::thread::spawn(move || {
             let _ = tx.send(run_limited(cmd, limit, &flags.cancel));
         });
+        let progress = script_running_line(is_ko).to_string();
         self.execution = Some(ExecJob {
             rx,
             review,
@@ -1523,8 +1540,9 @@ impl LargeAiAgent {
             started: Instant::now(),
             stop,
             window_id: self.origin,
+            progress: Some(progress.clone()),
         });
-        self.status_message = Some(script_running_line(is_ko).to_string());
+        self.status_message = Some(progress);
         true
     }
 
@@ -1565,6 +1583,7 @@ impl LargeAiAgent {
             plan,
             run,
             window_id,
+            progress,
             ..
         } = self.execution.take().expect("checked above");
         // Deletes move to the run's trash, and `log.json` is written, only in
@@ -1572,7 +1591,7 @@ impl LargeAiAgent {
         // The status line is the screen.
         let show = self.result_visible(window_id);
         if !show {
-            self.clear_status_if(script_running_line(is_ko));
+            self.clear_status_if(progress.as_deref());
         }
         let timestamp = chrono::Local::now().format("%H:%M:%S").to_string();
         let changes = plan
@@ -3855,6 +3874,7 @@ mod tests {
             consent: None,
             stop: CancelOnDrop::default(),
             window_id: None,
+            progress: None,
         }
     }
 
@@ -5209,6 +5229,71 @@ mod tests {
         assert!(agent.plan_review.is_some());
     }
 
+    /// The retry line is not the line written when the request started. Closing
+    /// the window still clears it, because that is the line this job put up.
+    #[test]
+    fn a_closed_window_clears_the_retry_line_it_wrote() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let work = tmp.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let asker = Asker::Local {
+            layout: Layout::new(tmp.join("data")),
+            wait: Duration::ZERO,
+            timeout: Duration::from_millis(1),
+        };
+        let bad = r#"{"actions": [{"op": "mkdir", "path": "../out"}]}"#;
+        let mut job = plan_job(&work, bad, Some(asker));
+        job.window_id = Some(3);
+        let mut agent = LargeAiAgent {
+            job: Some(job),
+            ..LargeAiAgent::default()
+        };
+        agent.set_open_windows(&[3]);
+        agent.poll(&AiConfig::default(), true);
+        assert!(agent.is_busy(), "asked again");
+        let retry = agent.status_message.clone().unwrap();
+        assert!(retry.contains("한 번 더"), "{retry}");
+        let (tx, rx) = mpsc::channel();
+        tx.send(Err(ScriptError::Runtime(RuntimeError::Preparing(
+            Role::Script,
+        ))))
+        .unwrap();
+        agent.job.as_mut().unwrap().rx = rx;
+        agent.set_open_windows(&[]);
+        agent.poll(&AiConfig::default(), true);
+        assert!(
+            agent.status_message.is_none(),
+            "the retry line stayed: {:?}",
+            agent.status_message
+        );
+        assert!(!agent.is_busy());
+    }
+
+    /// The progress line was written in Korean. Polling in English still
+    /// clears that line when the window is gone, and the delete is finished.
+    #[test]
+    fn a_language_change_still_clears_the_progress_line_that_was_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = dunce::canonicalize(tmp.path()).unwrap();
+        let work = tmp.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let mut agent = LargeAiAgent::default();
+        let file = agent.plant_finished_delete(4, &work);
+        let written = agent.status_message.clone().unwrap();
+        assert!(written.contains("스크립트"));
+        agent.set_open_windows(&[]);
+        assert!(agent.poll_execution(false), "the run still finishes");
+        assert!(!file.exists(), "finish did not move the delete");
+        assert_eq!(agent.execution_history.len(), 1);
+        assert!(agent.execution_history[0].run_dir.is_some());
+        assert!(
+            agent.status_message.is_none(),
+            "the Korean progress line stayed: {:?}",
+            agent.status_message
+        );
+    }
+
     #[test]
     fn a_refused_answer_goes_back_with_its_reasons() {
         let long = "x".repeat(REFUSED_ANSWER_CHARS + 50);
@@ -5274,6 +5359,7 @@ mod tests {
             started: Instant::now(),
             stop,
             window_id: None,
+            progress: None,
         });
         assert!(agent.poll_execution(true));
         let rec = &agent.execution_history[0];
@@ -5389,6 +5475,7 @@ mod tests {
             started: Instant::now(),
             stop: CancelOnDrop::default(),
             window_id: None,
+            progress: None,
         });
         assert!(agent.poll_execution(true));
         let rec = &agent.execution_history[0];
@@ -5446,6 +5533,7 @@ mod tests {
             started: Instant::now(),
             stop: CancelOnDrop::default(),
             window_id: None,
+            progress: None,
         });
         assert!(agent.poll_execution(true));
         let rec = &agent.execution_history[0];

@@ -782,13 +782,19 @@ impl AiCommanderApp {
     /// Remembers which windows are still open, then takes any AI answer that
     /// has arrived. A closed window's answer is discarded here. The request
     /// is not cancelled and the supervisor is not touched.
-    fn poll_ai_results(&mut self, ctx: &egui::Context) {
+    fn poll_ai_results(&mut self, ctx: &egui::Context, entries: &[crate::fs_engine::FileEntry]) {
         let open = self.open_ids_for_ai(ctx);
         self.large_ai.set_open_windows(&open);
         self.needle3.set_open_windows(&open);
         let is_ko = self.config.language == Language::Korean;
+        self.needle3.flush_held_results(entries, is_ko);
         self.large_ai.poll(&self.config.ai, is_ko);
-        if self.large_ai.poll_execution(is_ko) {
+        // A plan and a script can both be finished already. One call takes one.
+        let mut finished = false;
+        while self.large_ai.poll_execution(is_ko) {
+            finished = true;
+        }
+        if finished {
             self.window_mgr
                 .refresh_all_windows(self.config.layout.show_hidden_files);
         }
@@ -4181,9 +4187,15 @@ impl AiCommanderApp {
         }
         // The root may have been handed over. If it had opened Quick Look, that preview closes.
         self.close_quick_look_if_opener_gone();
-        // Answers that arrived for a window closed above are dropped. A window
-        // that is still open, including one that just became the root, is shown.
-        self.poll_ai_results(ctx);
+        // Open ids are known for a root close already applied above. A child
+        // ✕ is not known yet: that button runs with the secondary windows.
+        // Finished classify and image answers are held until then.
+        {
+            let open = self.open_ids_for_ai(ctx);
+            self.large_ai.set_open_windows(&open);
+            self.needle3.set_open_windows(&open);
+            self.needle3.postpone_screen = true;
+        }
         self.handle_keyboard_shortcuts(ctx, 0);
         // While a dialog is open, nothing behind it takes clicks, Tab or Enter.
         let inert = self.modal_open();
@@ -4382,9 +4394,11 @@ impl AiCommanderApp {
         self.render_secondary_windows(ctx);
         // A child closed in that pass is gone now. If it opened Quick Look, close that too.
         self.close_quick_look_if_opener_gone();
-        // A result that arrived while that child was closing is judged now, after
-        // the window is gone, and is not put on the screen.
-        self.poll_ai_results(ctx);
+        // A result that arrived while that child was closing — by the window
+        // chrome or by ✕, which only clears `open` — is judged now, after the
+        // window is gone, and is not put on the screen. Records already made
+        // by the run stay.
+        self.poll_ai_results(ctx, &entries_snapshot);
 
         // Chromeless Window Outer Border & Edge/Corner Resize Handles
         ThemeEngine::render_chromeless_window_frame(
@@ -7761,5 +7775,102 @@ mod closed_window_ai_tests {
             !app.needle3.organize_classifying(),
             "the classify result was left in the slot"
         );
+    }
+
+    fn screen_input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 1000.0),
+            )),
+            events,
+            ..Default::default()
+        }
+    }
+
+    /// One frame that presses the ✕ found at `nth` among buttons named 닫기.
+    /// The classify answer is planted in that same frame, before the press.
+    fn press_nth_close(nth: usize) -> (Vec<usize>, String, String) {
+        let (_tmp, mut app) = app_with_windows(2);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let child = app.window_mgr.windows[1].window_id;
+        let laid_out = ctx.run(screen_input(vec![]), |ctx| app.frame(ctx));
+        let closes: Vec<_> = laid_out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on")
+            .nodes
+            .into_iter()
+            .filter(|(_, node)| {
+                node.role() == egui::accesskit::Role::Button
+                    && node.name().map(|s| s.to_string()).as_deref() == Some("닫기")
+            })
+            .map(|(id, _)| id)
+            .collect();
+        let target = closes[nth];
+        app.needle3
+            .plant_classify_answer(child, "FromAi", "AI-NOTE");
+        app.status_text = "kept".into();
+        let status = app.begin_ai_result(child);
+        status.send(AiScreen::Status("FROM-X".into())).unwrap();
+        let _ = ctx.run(
+            screen_input(vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Default,
+                    target,
+                    data: None,
+                },
+            )]),
+            |ctx| app.frame(ctx),
+        );
+        (
+            ids(&app),
+            app.needle3.organize_proposals[0].target_subfolder.clone(),
+            app.status_text.clone(),
+        )
+    }
+
+    /// ✕ on a child sets `open` false and does not ask the viewport to close.
+    /// A classify answer already in hand in that same frame is not drawn.
+    #[test]
+    fn the_close_button_drops_a_result_that_arrived_in_that_frame() {
+        let (_tmp, mut app) = app_with_windows(2);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let _ = ctx.run(screen_input(vec![]), |ctx| app.frame(ctx));
+        let child = app.window_mgr.windows[1].window_id;
+        let laid_out = ctx.run(screen_input(vec![]), |ctx| app.frame(ctx));
+        let closes: Vec<_> = laid_out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on")
+            .nodes
+            .into_iter()
+            .filter(|(_, node)| {
+                node.role() == egui::accesskit::Role::Button
+                    && node.name().map(|s| s.to_string()).as_deref() == Some("닫기")
+            })
+            .map(|(id, _)| id)
+            .collect();
+        assert!(
+            closes.len() >= 2,
+            "the child close button was not in the tree ({})",
+            closes.len()
+        );
+        let mut found = None;
+        for nth in 0..closes.len() {
+            let (left, folder, status) = press_nth_close(nth);
+            if !left.contains(&1) && left.first() == Some(&0) {
+                found = Some((nth, folder, status));
+                break;
+            }
+        }
+        let Some((nth, folder, status)) = found else {
+            panic!("no ✕ closed the child; {} buttons", closes.len());
+        };
+        assert_eq!(folder, "Rules", "✕ {nth} drew the classify answer");
+        assert_eq!(status, "kept", "✕ {nth} drew the status line");
+        let _ = (app, child);
     }
 }
