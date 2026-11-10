@@ -593,6 +593,92 @@ impl LargeAiAgent {
         });
     }
 
+    /// A script that already exited 0, tagged with `window_id`. `gone.txt` in
+    /// `work` is the file `finish` moves to the run trash. Returns that path.
+    #[cfg(test)]
+    pub fn plant_finished_delete(&mut self, window_id: usize, work: &std::path::Path) -> PathBuf {
+        let work = dunce::canonicalize(work).unwrap_or_else(|_| work.to_path_buf());
+        std::fs::create_dir_all(&work).unwrap();
+        let file = work.join("gone.txt");
+        std::fs::write(&file, b"bye").unwrap();
+        let script = "rm gone.txt\n";
+        self.execution_enabled = true;
+        self.queue_review(
+            &AiConfig::default(),
+            "delete gone".into(),
+            work.clone(),
+            "test".into(),
+            String::new(),
+            (script.into(), Shell::current()),
+            true,
+        );
+        let review = self.pending_review.take().expect("rm is reviewable");
+        assert!(review.plan.can_run(), "{:?}", review.plan.problems);
+        let runs = work.parent().unwrap().join("script-runs");
+        let run = script_runs::prepare(&review.plan, &work, &runs).unwrap();
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(ScriptOutput {
+            code: Some(0),
+            ..ScriptOutput::default()
+        }))
+        .unwrap();
+        let plan = review.plan.clone();
+        self.execution = Some(ExecJob {
+            rx,
+            review,
+            plan,
+            run: Some(run),
+            started: Instant::now(),
+            stop: CancelOnDrop::default(),
+            window_id: Some(window_id),
+        });
+        self.status_message = Some(script_running_line(true).to_string());
+        file
+    }
+
+    /// A plan whose journal folder is `run_dir`, already finished, tagged with
+    /// `window_id`. Polling records that folder on the history row.
+    #[cfg(test)]
+    pub fn plant_finished_plan(
+        &mut self,
+        window_id: usize,
+        work: &std::path::Path,
+        run_dir: PathBuf,
+    ) {
+        let work = dunce::canonicalize(work).unwrap_or_else(|_| work.to_path_buf());
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let answer = concat!(
+            "{\"summary\":\"make keep\",\"actions\":[",
+            "{\"op\":\"mkdir\",\"path\":\"keep\"}]}"
+        );
+        self.queue_plan_review("plan".into(), work, "test".into(), answer.into(), true);
+        let review = self.plan_review.take().expect("mkdir plan reviews");
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(action_plan::Outcome {
+            run_dir,
+            done: 1,
+            error: None,
+            rolled_back: None,
+            log: script_runs::RunLog {
+                root: review.working_dir.clone(),
+                entries: Vec::new(),
+                notes: Vec::new(),
+                undone: false,
+                done: Vec::new(),
+            },
+        }))
+        .unwrap();
+        self.plan_execution = Some(PlanJob {
+            rx,
+            review,
+            started: Instant::now(),
+            stop: CancelOnDrop::default(),
+            window_id: Some(window_id),
+        });
+        self.status_message = Some(plan_running_line(true).to_string());
+    }
+
     /// Generates a script from the user's prompt using the configured provider,
     /// then passes it through the mandatory Security Audit Gate for user review.
     pub fn request_script_generation(
@@ -848,8 +934,10 @@ impl LargeAiAgent {
         let job = self.job.take().expect("checked above");
         // The answer was taken off the channel, so the slot is free either way.
         // A window that has since closed does not get the text, the review, or
-        // a second try. The worker has already finished; nothing is cancelled.
+        // a second try. Generating a script does not write a run record; the
+        // worker has already finished, and nothing is cancelled.
         if !self.result_visible(job.window_id) {
+            self.clear_status_if(writing(job.ask, job.local, is_ko));
             return;
         }
         match result {
@@ -1138,14 +1226,7 @@ impl LargeAiAgent {
             stop,
             window_id: self.origin,
         });
-        self.status_message = Some(
-            if is_ko {
-                "⏳ 승인한 작업 계획을 실행하는 중입니다…"
-            } else {
-                "⏳ Running the approved plan…"
-            }
-            .to_string(),
-        );
+        self.status_message = Some(plan_running_line(is_ko).to_string());
         true
     }
 
@@ -1164,17 +1245,23 @@ impl LargeAiAgent {
         let PlanJob {
             review, window_id, ..
         } = self.plan_execution.take().expect("checked above");
-        if !self.result_visible(window_id) {
-            return false;
+        // The journal is already written. The record of `run_dir` is how undo
+        // finds it, so that is kept even when the window is gone. Only the
+        // status line is the screen.
+        let show = self.result_visible(window_id);
+        if !show {
+            self.clear_status_if(plan_running_line(is_ko));
         }
         let out = match result {
             Ok(out) => out,
             Err(e) => {
-                self.status_message = Some(if is_ko {
-                    format!("❌ 작업 계획을 실행하지 못했습니다: {e}")
-                } else {
-                    format!("❌ Could not run the plan: {e}")
-                });
+                if show {
+                    self.status_message = Some(if is_ko {
+                        format!("❌ 작업 계획을 실행하지 못했습니다: {e}")
+                    } else {
+                        format!("❌ Could not run the plan: {e}")
+                    });
+                }
                 return false;
             }
         };
@@ -1218,7 +1305,9 @@ impl LargeAiAgent {
                 "❌ The plan stopped, and not everything it did could be rolled back: {e}. {next}"
             ),
         };
-        self.status_message = Some(message);
+        if show {
+            self.status_message = Some(message);
+        }
         self.execution_history.insert(
             0,
             AgentExecutionRecord {
@@ -1236,6 +1325,14 @@ impl LargeAiAgent {
             },
         );
         true
+    }
+
+    /// Drops the progress line this request put up, and only that line.
+    /// A later line from another window is left as it is.
+    fn clear_status_if(&mut self, text: &str) {
+        if self.status_message.as_deref() == Some(text) {
+            self.status_message = None;
+        }
     }
 
     fn fail(&mut self, message: String) {
@@ -1427,11 +1524,7 @@ impl LargeAiAgent {
             stop,
             window_id: self.origin,
         });
-        self.status_message = Some(if is_ko {
-            "⏳ 승인한 스크립트를 실행하는 중입니다…".to_string()
-        } else {
-            "⏳ Running the approved script…".to_string()
-        });
+        self.status_message = Some(script_running_line(is_ko).to_string());
         true
     }
 
@@ -1474,8 +1567,12 @@ impl LargeAiAgent {
             window_id,
             ..
         } = self.execution.take().expect("checked above");
-        if !self.result_visible(window_id) {
-            return false;
+        // Deletes move to the run's trash, and `log.json` is written, only in
+        // `finish`. That and the history row stay when the window is gone.
+        // The status line is the screen.
+        let show = self.result_visible(window_id);
+        if !show {
+            self.clear_status_if(script_running_line(is_ko));
         }
         let timestamp = chrono::Local::now().format("%H:%M:%S").to_string();
         let changes = plan
@@ -1527,7 +1624,9 @@ impl LargeAiAgent {
                 if out.stopped.is_some() {
                     notes.insert(0, message.clone());
                 }
-                self.status_message = Some(message);
+                if show {
+                    self.status_message = Some(message);
+                }
                 self.execution_history.insert(
                     0,
                     AgentExecutionRecord {
@@ -1550,7 +1649,9 @@ impl LargeAiAgent {
                 if let Some(run) = run {
                     script_runs::finish(run, &plan, false, is_ko);
                 }
-                self.status_message = Some(format!("❌ Failed to execute script: {}", e));
+                if show {
+                    self.status_message = Some(format!("❌ Failed to execute script: {}", e));
+                }
                 false
             }
         }
@@ -3218,6 +3319,22 @@ fn synthesize_local_agent_script(
     );
 
     (exp, code)
+}
+
+fn plan_running_line(is_ko: bool) -> &'static str {
+    if is_ko {
+        "⏳ 승인한 작업 계획을 실행하는 중입니다…"
+    } else {
+        "⏳ Running the approved plan…"
+    }
+}
+
+fn script_running_line(is_ko: bool) -> &'static str {
+    if is_ko {
+        "⏳ 승인한 스크립트를 실행하는 중입니다…"
+    } else {
+        "⏳ Running the approved script…"
+    }
 }
 
 /// The status line while a request runs.

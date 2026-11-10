@@ -528,6 +528,73 @@ impl Needle3Engine {
         crate::ai_window::ai_result_visible(self.open_windows.as_deref(), window_id)
     }
 
+    /// A classification result already in the slot, for one proposal named `a.txt`.
+    /// The rule folder stays `Rules` until the result is applied.
+    #[cfg(test)]
+    pub fn plant_classify_answer(&mut self, window_id: usize, folder: &str, note: &str) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        self.open_modal = true;
+        let dir = std::env::temp_dir();
+        self.organize_proposals = vec![OrganizeProposal {
+            source_path: dir.join("a.txt"),
+            file_name: "a.txt".into(),
+            target_subfolder: "Rules".into(),
+            target_path: dir.join("Rules").join("a.txt"),
+            confidence: 1.0,
+            reason: "rule".into(),
+            selected: true,
+            source: Source::Rules,
+            ai_conflict: None,
+        }];
+        self.organize_note = None;
+        self.organize_job = Some(OrganizeJob {
+            progress: Arc::new(Progress {
+                done: AtomicUsize::new(1),
+                preparing: AtomicBool::new(false),
+                cancel: AtomicBool::new(false),
+                consent_revoked: AtomicBool::new(false),
+            }),
+            result: Arc::new(Mutex::new(Some(classify::Outcome {
+                guesses: vec![Guess {
+                    folder: folder.into(),
+                    confidence: Some(0.9),
+                    source: Source::D1Local,
+                    reason: "ai".into(),
+                    conflict: None,
+                }],
+                note: Some(note.into()),
+                install_hint: false,
+                systemone_unsupported: None,
+                cancelled: false,
+                consent_revoked: false,
+            }))),
+            total: 1,
+            dir,
+            consent: None,
+            window_id: Some(window_id),
+        });
+    }
+
+    /// An image name already answered, tagged with `window_id`.
+    #[cfg(test)]
+    pub fn plant_image_name(&mut self, window_id: usize, path: PathBuf, name: &str) {
+        self.open_modal = true;
+        self.image_names_window = Some(window_id);
+        self.image_names_job = Some(vision::Running::finished_for_test(vision::Outcome {
+            answers: vec![(path, Ok(name.into()))],
+            note: None,
+            install_hint: false,
+            cancelled: false,
+            consent_revoked: false,
+        }));
+    }
+
+    /// The name kept for `path`, once a result was applied.
+    #[cfg(test)]
+    pub fn image_name(&self, path: &Path) -> Option<&str> {
+        self.image_names.get(path).and_then(|r| r.as_deref().ok())
+    }
+
     /// A late AI line for the notice queue. Not written out: it is this
     /// session's screen text, the same way a progress line stays off disk.
     pub fn show_result_notice(&mut self, text: String) {
@@ -1030,21 +1097,23 @@ impl Needle3Engine {
         let Some(job) = self.organize_job.take() else {
             return;
         };
-        // Remembered for this session even when the window is gone: the next
-        // run goes to chat directly. This is the answer, not the screen.
+        // A different length is not this plan's answer. The connection flag is
+        // not taken from it, same as before the window check existed.
+        if out.guesses.len() != self.organize_proposals.len() {
+            return;
+        }
+        // The flag is the connection, not the screen. It is recorded when the
+        // answer matches this plan, including after the window has closed.
+        // The folders and the note below are the screen.
         if let Some(id) = &out.systemone_unsupported {
             if let Some(conn) = ai_cfg.connection_mut(id) {
                 conn.caps.systemone = false;
             }
         }
-        // The worker already stored the outcome, so the slot is free. A window
-        // that closed while it ran does not get the folders or the note.
+        // The worker's slot is already empty, so the answer is not applied twice.
+        // A window that closed while it ran does not get the folders or the note.
         // The call itself is not cancelled and the server is not stopped.
         if !self.result_visible(job.window_id) {
-            return;
-        }
-        // A cancelled job was dropped with its result (`cancel_organize_classify`).
-        if out.guesses.len() != self.organize_proposals.len() {
             return;
         }
         for (p, g) in self.organize_proposals.iter_mut().zip(out.guesses) {

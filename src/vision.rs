@@ -663,6 +663,23 @@ impl Running {
         })
     }
 
+    /// A run whose outcome is already in hand. Tests use it to deliver a result
+    /// without a model.
+    #[cfg(test)]
+    pub fn finished_for_test(outcome: Outcome) -> Self {
+        Self {
+            progress: Arc::new(Progress {
+                done: AtomicUsize::new(outcome.answers.len()),
+                preparing: AtomicBool::new(false),
+                cancel: AtomicBool::new(false),
+                consent_revoked: AtomicBool::new(false),
+            }),
+            result: Arc::new(Mutex::new(Some(outcome))),
+            total: 1,
+            consent: None,
+        }
+    }
+
     /// The outcome once the worker has finished (only once).
     pub fn take(&self) -> Option<Outcome> {
         self.result.lock().ok().and_then(|mut slot| slot.take())
