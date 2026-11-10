@@ -12,6 +12,9 @@ pub struct TabState {
     pub entries: Vec<FileEntry>,
     pub selected_idx: usize,
     pub marked_paths: HashSet<PathBuf>,
+    /// Path where a Shift range starts. An index would name a different file
+    /// after a sort. `None` until a mark gesture sets it. `..` is never stored.
+    pub selection_anchor: Option<PathBuf>,
     pub sort: SortSpec,
     pub filter_query: String,
     pub history_back: Vec<PathBuf>,
@@ -35,6 +38,7 @@ impl TabState {
             entries: Vec::new(),
             selected_idx: 0,
             marked_paths: HashSet::new(),
+            selection_anchor: None,
             sort: SortSpec::default(),
             filter_query: String::new(),
             history_back: Vec::new(),
@@ -70,6 +74,7 @@ impl TabState {
                 } else if self.selected_idx >= self.entries.len() {
                     self.selected_idx = self.entries.len() - 1;
                 }
+                self.reconcile_anchor();
                 self.last_error = None;
             }
             Err(e) => {
@@ -92,6 +97,7 @@ impl TabState {
             self.path_input = self.current_dir.to_string_lossy().to_string();
             self.selected_idx = 0;
             self.marked_paths.clear();
+            self.selection_anchor = None;
             self.refresh(show_hidden);
         }
     }
@@ -103,6 +109,7 @@ impl TabState {
             self.path_input = self.current_dir.to_string_lossy().to_string();
             self.selected_idx = 0;
             self.marked_paths.clear();
+            self.selection_anchor = None;
             self.refresh(show_hidden);
         }
     }
@@ -114,6 +121,7 @@ impl TabState {
             self.path_input = self.current_dir.to_string_lossy().to_string();
             self.selected_idx = 0;
             self.marked_paths.clear();
+            self.selection_anchor = None;
             self.refresh(show_hidden);
         }
     }
@@ -146,11 +154,137 @@ impl TabState {
             return;
         }
         if !self.marked_paths.remove(&entry.path) {
-            self.marked_paths.insert(entry.path);
+            self.marked_paths.insert(entry.path.clone());
         }
+        self.selection_anchor = Some(entry.path);
         if self.selected_idx + 1 < self.entries.len() {
             self.selected_idx += 1;
         }
+    }
+
+    /// Toggles the mark on one row and makes that row the Shift anchor.
+    /// `..` cannot be marked. Returns whether the row was a real item.
+    pub fn toggle_mark_at(&mut self, index: usize) -> bool {
+        let Some(entry) = self.entries.get(index).cloned() else {
+            return false;
+        };
+        if entry.category == FileCategory::ParentDir {
+            return false;
+        }
+        if !self.marked_paths.remove(&entry.path) {
+            self.marked_paths.insert(entry.path.clone());
+        }
+        self.selection_anchor = Some(entry.path);
+        true
+    }
+
+    /// Sets one mark the way the row checkbox does, and moves the anchor there.
+    pub fn set_marked(&mut self, path: &Path, marked: bool) {
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.path == path && entry.category == FileCategory::ParentDir)
+        {
+            return;
+        }
+        if marked {
+            self.marked_paths.insert(path.to_path_buf());
+        } else {
+            self.marked_paths.remove(path);
+        }
+        self.selection_anchor = Some(path.to_path_buf());
+    }
+
+    /// Marks the display-order span from the anchor through `target`.
+    ///
+    /// `add` keeps marks outside the span. Otherwise the marks become the span.
+    /// `origin` is the cursor before this gesture, used only when there is no
+    /// anchor yet. `..` is never marked and never becomes the anchor.
+    pub fn select_range_to(&mut self, target: usize, add: bool, origin: Option<usize>) {
+        if self.entries.get(target).is_none() {
+            return;
+        }
+        if self.selection_anchor.is_some() && self.anchor_index().is_none() {
+            self.selection_anchor = None;
+        }
+        let start = if let Some(index) = self.anchor_index() {
+            index
+        } else if let Some(origin) = origin {
+            self.remember_anchor(origin, target);
+            origin
+        } else {
+            self.remember_anchor(target, target);
+            target
+        };
+        let Some(paths) = self.paths_between(start, target) else {
+            return;
+        };
+        if paths.is_empty() {
+            return;
+        }
+        if add {
+            self.marked_paths.extend(paths);
+        } else {
+            self.marked_paths = paths.into_iter().collect();
+        }
+    }
+
+    /// Drops the anchor when its file is no longer in the displayed list.
+    pub fn reconcile_anchor(&mut self) {
+        if self.selection_anchor.is_some() && self.anchor_index().is_none() {
+            self.selection_anchor = None;
+        }
+    }
+
+    fn anchor_index(&self) -> Option<usize> {
+        let path = self.selection_anchor.as_ref()?;
+        self.entries
+            .iter()
+            .position(|entry| entry.category != FileCategory::ParentDir && entry.path == *path)
+    }
+
+    fn remember_anchor(&mut self, origin: usize, target: usize) {
+        if self.anchor_index().is_some() {
+            return;
+        }
+        let (lo, hi) = if origin <= target {
+            (origin, target)
+        } else {
+            (target, origin)
+        };
+        let path = self
+            .entries
+            .get(origin)
+            .filter(|entry| entry.category != FileCategory::ParentDir)
+            .map(|entry| entry.path.clone())
+            .or_else(|| {
+                self.entries.get(lo..=hi)?.iter().find_map(|entry| {
+                    (entry.category != FileCategory::ParentDir).then(|| entry.path.clone())
+                })
+            });
+        self.selection_anchor = path;
+    }
+
+    fn paths_between(&self, start: usize, end: usize) -> Option<Vec<PathBuf>> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let (lo, hi) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let hi = hi.min(self.entries.len() - 1);
+        if lo > hi || lo >= self.entries.len() {
+            return None;
+        }
+        Some(
+            self.entries[lo..=hi]
+                .iter()
+                .filter(|entry| entry.category != FileCategory::ParentDir)
+                .map(|entry| entry.path.clone())
+                .collect(),
+        )
     }
 
     pub fn select_all_files(&mut self) {

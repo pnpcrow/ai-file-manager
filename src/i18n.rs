@@ -1843,6 +1843,30 @@ impl I18n {
         ])
     }
 
+    /// Short status-bar reminder for Shift ranges and Ctrl/command toggles.
+    pub fn selection_keys_hint(&self) -> &'static str {
+        self.pick([
+            "Shift 범위 · Ctrl 표시",
+            "Shift range · Ctrl mark",
+            "Shift 範囲 · Ctrl マーク",
+            "Shift 范围 · Ctrl 标记",
+            "Shift rango · Ctrl marca",
+            "Umschalt Bereich · Strg Markierung",
+        ])
+    }
+
+    /// Status-bar name of the file a Shift range starts from.
+    pub fn selection_anchor(&self, name: &str) -> String {
+        match self.lang {
+            Language::Korean => format!("기준: {name}"),
+            Language::English => format!("Anchor: {name}"),
+            Language::Japanese => format!("基準: {name}"),
+            Language::ChineseSimplified => format!("基准: {name}"),
+            Language::Spanish => format!("Origen: {name}"),
+            Language::German => format!("Anker: {name}"),
+        }
+    }
+
     pub fn mode_explorer(&self) -> &'static str {
         self.pick([
             "탐색기",
@@ -2559,6 +2583,35 @@ mod u2_tests {
         }
     }
 
+    /// The range-selection status line is translated, and it names the anchor file.
+    #[test]
+    fn selection_status_is_in_six_languages() {
+        let hints: Vec<_> = ALL
+            .iter()
+            .map(|lang| I18n::new(*lang).selection_keys_hint().to_string())
+            .collect();
+        for hint in &hints {
+            assert!(!hint.trim().is_empty());
+        }
+        for (i, hint) in hints.iter().enumerate() {
+            for other in &hints[i + 1..] {
+                assert_ne!(hint, other);
+            }
+        }
+        let lines: Vec<_> = ALL
+            .iter()
+            .map(|lang| I18n::new(*lang).selection_anchor("a.txt"))
+            .collect();
+        for line in &lines {
+            assert!(line.contains("a.txt"), "{line}");
+        }
+        for (i, line) in lines.iter().enumerate() {
+            for other in &lines[i + 1..] {
+                assert_ne!(line, other);
+            }
+        }
+    }
+
     /// Every rename refusal is told in all six languages.
     #[test]
     fn rename_errors_are_in_six_languages() {
@@ -2625,6 +2678,7 @@ mod u2_tests {
             I18n::search_in_folder,
             I18n::status_items,
             I18n::status_selected,
+            I18n::selection_keys_hint,
             I18n::mode_explorer,
             I18n::mode_commander,
             I18n::mode_commander3,

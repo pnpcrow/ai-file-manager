@@ -370,7 +370,8 @@ pub fn file_row(
         &response,
         egui::WidgetType::SelectableLabel,
         &spoken_entry_name(row.entry, i18n),
-        Some(row.selected),
+        // The cursor highlight is `selected`. The screen reader hears the mark.
+        Some(row.marked),
     );
     if !ui.is_rect_visible(rect) {
         return response;
@@ -862,16 +863,22 @@ mod tests {
                     "내림차순",
                 );
                 let e = entry("report.pdf", false);
-                let row = |selected| Row {
-                    entry: &e,
-                    kind_label: "PDF",
-                    size: "1 B".into(),
-                    selected,
-                    marked: false,
-                    focused: true,
-                };
                 let i18n = I18n::new(crate::config::Language::Korean);
-                file_row(ui, columns, 24.0, &row(true), &i18n);
+                // The spoken selected state is the mark, not the cursor highlight.
+                file_row(
+                    ui,
+                    columns,
+                    24.0,
+                    &Row {
+                        entry: &e,
+                        kind_label: "PDF",
+                        size: "1 B".into(),
+                        selected: false,
+                        marked: true,
+                        focused: true,
+                    },
+                    &i18n,
+                );
                 let other = entry("notes.txt", false);
                 file_row(
                     ui,
@@ -879,7 +886,11 @@ mod tests {
                     24.0,
                     &Row {
                         entry: &other,
-                        ..row(false)
+                        kind_label: "TXT",
+                        size: "1 B".into(),
+                        selected: true,
+                        marked: false,
+                        focused: true,
                     },
                     &i18n,
                 );
