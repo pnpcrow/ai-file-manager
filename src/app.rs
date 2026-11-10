@@ -7907,24 +7907,26 @@ mod closed_window_ai_tests {
             .platform_output
             .accesskit_update
             .expect("AccessKit is on");
-        let drawn_flags = |needle: &str| -> Vec<(u64, bool)> {
-            drawn_update
-                .nodes
-                .iter()
-                .filter_map(|(id, node)| {
-                    node.name()
-                        .filter(|name| name.contains(needle))
-                        .map(|_| (id.0, node.is_disabled()))
-                })
-                .collect()
-        };
-        for needle in [
-            "표준 올인원",
-            "템플릿 규칙 분류",
-            "파일 종류별 분류",
-            "현재 폴더 분석 및 분류 계획 생성",
-        ] {
-            let found = drawn_flags(needle);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        // The window draws these catalogs. The labels are theirs, not a copy.
+        let template_names: Vec<&str> = crate::ai_runtime::builtin_organize_templates()
+            .iter()
+            .map(|tpl| tpl.name(&i18n))
+            .collect();
+        let strategy_names = organize_strategy_names(&i18n);
+        assert!(
+            template_names.len() > 1,
+            "the template catalog has nothing past the first entry"
+        );
+        assert!(
+            strategy_names.len() > 1,
+            "the strategy list has nothing past the first entry"
+        );
+        let mut control_names = template_names.clone();
+        control_names.extend(strategy_names.iter().copied());
+        control_names.push("현재 폴더 분석 및 분류 계획 생성");
+        for needle in &control_names {
+            let found = node_flags(&drawn_update, needle);
             assert!(
                 !found.is_empty(),
                 "{needle} was not drawn after the measuring frame"
@@ -7942,17 +7944,7 @@ mod closed_window_ai_tests {
             .platform_output
             .accesskit_update
             .expect("AccessKit is on");
-        let flags = |needle: &str| -> Vec<(u64, bool)> {
-            update
-                .nodes
-                .iter()
-                .filter_map(|(id, node)| {
-                    node.name()
-                        .filter(|name| name.contains(needle))
-                        .map(|_| (id.0, node.is_disabled()))
-                })
-                .collect()
-        };
+        let flags = |needle: &str| -> Vec<(u64, bool)> { node_flags(&update, needle) };
         // The root chrome is drawn before the answer is taken into `held`.
         // Nothing there can be off for that reason. The secondary window is
         // drawn after the hold, so exactly one copy is off.
@@ -7979,10 +7971,37 @@ mod closed_window_ai_tests {
         };
         expect_secondary_off("자동 분류");
         expect_secondary_off("분류 제안");
-        expect_all_off("표준 올인원");
-        expect_all_off("템플릿 규칙 분류");
-        expect_all_off("파일 종류별 분류");
-        expect_all_off("현재 폴더 분석 및 분류 계획 생성");
+        for name in &control_names {
+            expect_all_off(name);
+        }
+    }
+
+    /// Labels of every strategy the organize tab shows, from `OrganizeStrategy::name`.
+    ///
+    /// Same order as the list in `render_organize_tab`.
+    fn organize_strategy_names(i18n: &crate::i18n::I18n) -> Vec<&'static str> {
+        use crate::ai_needle3::OrganizeStrategy;
+        [
+            OrganizeStrategy::TemplateRules,
+            OrganizeStrategy::ByFileCategory,
+            OrganizeStrategy::ByModifiedYearMonth,
+            OrganizeStrategy::ByProjectPrefix,
+        ]
+        .into_iter()
+        .map(|strategy| strategy.name(i18n))
+        .collect()
+    }
+
+    fn node_flags(update: &egui::accesskit::TreeUpdate, needle: &str) -> Vec<(u64, bool)> {
+        update
+            .nodes
+            .iter()
+            .filter_map(|(id, node)| {
+                node.name()
+                    .filter(|name| name.contains(needle))
+                    .map(|_| (id.0, node.is_disabled()))
+            })
+            .collect()
     }
 
     fn organize_menu_entries(update: &egui::accesskit::TreeUpdate) -> Vec<(u64, bool)> {

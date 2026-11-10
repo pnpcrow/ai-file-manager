@@ -8609,9 +8609,7 @@ mod tests {
     }
 
     /// Painting the held answer asks for another frame, so the AI folder is
-    /// visible without waiting for the pointer. A discarded answer does not:
-    /// the row count differs, the window has closed, or the plan was rebuilt
-    /// since the answer was received.
+    /// visible without waiting for the pointer.
     #[test]
     fn flushing_a_held_classify_answer_asks_for_one_more_frame_only_when_it_is_painted() {
         let mut engine = hold_planted_answer(4);
@@ -8623,7 +8621,12 @@ mod tests {
             ctx.has_requested_repaint(),
             "painting the held answer did not ask for another frame"
         );
+    }
 
+    /// A different row count is not this plan's answer. It is dropped, and
+    /// nothing asks for another frame.
+    #[test]
+    fn flushing_a_held_classify_answer_does_not_ask_for_a_frame_when_the_row_count_differs() {
         let mut engine = hold_planted_answer(4);
         engine
             .organize_proposals
@@ -8635,9 +8638,12 @@ mod tests {
             !ctx.has_requested_repaint(),
             "a discarded held answer still asked for another frame"
         );
+    }
 
-        // The window that asked is no longer open. The guess is dropped, and
-        // nothing asks for another frame.
+    /// The window that asked is no longer open. The guess is dropped, and
+    /// nothing asks for another frame.
+    #[test]
+    fn flushing_a_held_classify_answer_does_not_ask_for_a_frame_when_the_window_is_closed() {
         let mut engine = hold_planted_answer(4);
         engine.set_open_windows(&[0]);
         let ctx = egui::Context::default();
@@ -8648,8 +8654,11 @@ mod tests {
             !ctx.has_requested_repaint(),
             "a closed window still asked for another frame"
         );
+    }
 
-        // Same row count, new generation. Length alone would accept the guess.
+    /// Same row count, new generation. Length alone would accept the guess.
+    #[test]
+    fn flushing_a_held_classify_answer_does_not_ask_for_a_frame_when_the_generation_differs() {
         let mut engine = hold_planted_answer(4);
         let held = engine.held_classify.take().expect("held");
         let (dir, entries) = folder(&["b.txt"]);
@@ -8695,8 +8704,7 @@ mod tests {
     }
 
     /// Painting the held image names asks for another frame, so the bar shows
-    /// them without waiting for the pointer. A window that closed before the
-    /// paint does not ask.
+    /// them without waiting for the pointer.
     #[test]
     fn flushing_a_held_image_answer_asks_for_one_more_frame_only_when_it_is_painted() {
         let (mut engine, path) = hold_planted_image(4);
@@ -8708,7 +8716,12 @@ mod tests {
             ctx.has_requested_repaint(),
             "painting the held image answer did not ask for another frame"
         );
+    }
 
+    /// A window that closed before the paint does not get the names, and
+    /// nothing asks for another frame.
+    #[test]
+    fn flushing_a_held_image_answer_does_not_ask_for_a_frame_when_the_window_is_closed() {
         let (mut engine, path) = hold_planted_image(4);
         engine.set_open_windows(&[0]);
         let ctx = egui::Context::default();
