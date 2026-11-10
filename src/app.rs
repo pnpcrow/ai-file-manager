@@ -8148,18 +8148,45 @@ mod closed_window_ai_tests {
 
     /// Labels of every strategy the organize tab shows, from `OrganizeStrategy::name`.
     ///
-    /// Same order as the list in `render_organize_tab`.
+    /// The tab walks [`OrganizeStrategy::ALL`] in this order.
     fn organize_strategy_names(i18n: &crate::i18n::I18n) -> Vec<&'static str> {
         use crate::ai_needle3::OrganizeStrategy;
-        [
-            OrganizeStrategy::TemplateRules,
-            OrganizeStrategy::ByFileCategory,
-            OrganizeStrategy::ByModifiedYearMonth,
-            OrganizeStrategy::ByProjectPrefix,
-        ]
-        .into_iter()
-        .map(|strategy| strategy.name(i18n))
-        .collect()
+        OrganizeStrategy::ALL
+            .into_iter()
+            .map(|strategy| strategy.name(i18n))
+            .collect()
+    }
+
+    /// The organize tab and this test share one list, in the order the tab shows.
+    #[test]
+    fn the_organize_tab_and_the_tests_share_organize_strategy_all() {
+        use crate::ai_needle3::OrganizeStrategy;
+        use crate::config::Language;
+        assert_eq!(
+            OrganizeStrategy::ALL,
+            [
+                OrganizeStrategy::TemplateRules,
+                OrganizeStrategy::ByFileCategory,
+                OrganizeStrategy::ByModifiedYearMonth,
+                OrganizeStrategy::ByProjectPrefix,
+            ]
+        );
+        let i18n = crate::i18n::I18n::new(Language::Korean);
+        let shown = organize_strategy_names(&i18n);
+        assert_eq!(shown.len(), OrganizeStrategy::ALL.len());
+        for strategy in OrganizeStrategy::ALL {
+            match strategy {
+                OrganizeStrategy::TemplateRules
+                | OrganizeStrategy::ByFileCategory
+                | OrganizeStrategy::ByModifiedYearMonth
+                | OrganizeStrategy::ByProjectPrefix => {}
+            }
+            assert!(
+                shown.contains(&strategy.name(&i18n)),
+                "missing {}",
+                strategy.name(&i18n)
+            );
+        }
     }
 
     fn node_flags(update: &egui::accesskit::TreeUpdate, needle: &str) -> Vec<(u64, bool)> {

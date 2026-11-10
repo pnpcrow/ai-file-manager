@@ -38,6 +38,14 @@ pub enum OrganizeStrategy {
 }
 
 impl OrganizeStrategy {
+    /// Every strategy the organize tab offers, in the order the tab shows them.
+    pub const ALL: [Self; 4] = [
+        Self::TemplateRules,
+        Self::ByFileCategory,
+        Self::ByModifiedYearMonth,
+        Self::ByProjectPrefix,
+    ];
+
     pub fn label(&self, is_ko: bool) -> &'static str {
         self.name(&I18n::ko_or_en(is_ko))
     }
@@ -2662,12 +2670,7 @@ impl Needle3Engine {
                 "Estrategia:",
                 "Strategie:",
             ]));
-            for strat in [
-                OrganizeStrategy::TemplateRules,
-                OrganizeStrategy::ByFileCategory,
-                OrganizeStrategy::ByModifiedYearMonth,
-                OrganizeStrategy::ByProjectPrefix,
-            ] {
+            for strat in OrganizeStrategy::ALL {
                 let clicked = ui
                     .add_enabled(
                         !answer_held,
