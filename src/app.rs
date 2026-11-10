@@ -127,6 +127,8 @@ pub struct AiCommanderApp {
     last_active: usize,
     /// A dialog opened from a secondary window, while it is open (see [`DialogHandoff`]).
     dialog_handoff: Option<DialogHandoff>,
+    /// AI answers the UI is waiting to show, each tagged with the window that asked.
+    ai_flights: Vec<AiUiFlight>,
 }
 
 /// A dialog opened from a secondary window. Dialogs are drawn in the main window
@@ -144,6 +146,24 @@ struct DialogHandoff {
 
 /// How long the main window may take to get the focus for a handed-off dialog.
 const HANDOFF_FOCUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// An AI answer the UI is waiting to put on the screen.
+///
+/// Script, plan, and classify jobs carry the window id on the job. A finished
+/// line that is only text (the status line or the notice queue) waits here.
+#[cfg_attr(not(test), allow(dead_code))]
+enum AiScreen {
+    /// The bottom status line.
+    Status(String),
+    /// The notice queue the organize window already shows.
+    Notice(String),
+}
+
+/// One in-flight AI answer, remembered with the window that asked for it.
+struct AiUiFlight {
+    window_id: usize,
+    rx: std::sync::mpsc::Receiver<AiScreen>,
+}
 
 /// The notice a secondary window shows while a dialog is open in the main window.
 fn handoff_notice(is_ko: bool) -> &'static str {
@@ -231,6 +251,7 @@ impl AiCommanderApp {
             restore_window: false,
             last_active: 0,
             dialog_handoff: None,
+            ai_flights: Vec::new(),
         }
     }
 
@@ -733,6 +754,85 @@ impl AiCommanderApp {
         }
     }
 
+    /// Windows whose results may still be shown.
+    ///
+    /// A child whose viewport asked to close in this frame is left out. That
+    /// close is applied later, when the secondary windows are removed, so a
+    /// result polled before then would otherwise land on a window that is
+    /// already going. The root is not left out here: its close was already
+    /// applied, and after a handover the viewport can still say
+    /// `close_requested` while the new root is the window now at index 0.
+    fn open_ids_for_ai(&self, ctx: &egui::Context) -> Vec<usize> {
+        self.window_mgr
+            .windows
+            .iter()
+            .enumerate()
+            .filter(|(idx, window)| {
+                window.open
+                    && (*idx == 0
+                        || !Self::viewport_close_requested(
+                            ctx,
+                            Self::secondary_viewport(window.window_id),
+                        ))
+            })
+            .map(|(_, window)| window.window_id)
+            .collect()
+    }
+
+    /// Remembers which windows are still open, then takes any AI answer that
+    /// has arrived. A closed window's answer is discarded here. The request
+    /// is not cancelled and the supervisor is not touched.
+    fn poll_ai_results(&mut self, ctx: &egui::Context, entries: &[crate::fs_engine::FileEntry]) {
+        let open = self.open_ids_for_ai(ctx);
+        self.large_ai.set_open_windows(&open);
+        self.needle3.set_open_windows(&open);
+        let is_ko = self.config.language == Language::Korean;
+        self.needle3.flush_held_results(entries, is_ko);
+        self.large_ai.poll(&self.config.ai, is_ko);
+        // A plan and a script can both be finished already. One call takes one.
+        let mut finished = false;
+        while self.large_ai.poll_execution(is_ko) {
+            finished = true;
+        }
+        if finished {
+            self.window_mgr
+                .refresh_all_windows(self.config.layout.show_hidden_files);
+        }
+        self.poll_ai_flights(&open);
+    }
+
+    fn poll_ai_flights(&mut self, open: &[usize]) {
+        let mut pending = Vec::new();
+        for flight in std::mem::take(&mut self.ai_flights) {
+            match flight.rx.try_recv() {
+                Ok(update) => self.apply_ai_screen(flight.window_id, update, Some(open)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => pending.push(flight),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        self.ai_flights = pending;
+    }
+
+    /// A result the test can deliver later, tagged with `window_id`.
+    #[cfg(test)]
+    fn begin_ai_result(&mut self, window_id: usize) -> std::sync::mpsc::Sender<AiScreen> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.ai_flights.push(AiUiFlight { window_id, rx });
+        tx
+    }
+
+    /// Shows `update` for `window_id`, or drops it when that window is gone.
+    /// The answer has already been taken off the channel.
+    fn apply_ai_screen(&mut self, window_id: usize, update: AiScreen, open: Option<&[usize]>) {
+        if !crate::ai_window::ai_result_visible(open, Some(window_id)) {
+            return;
+        }
+        match update {
+            AiScreen::Status(text) => self.status_text = text,
+            AiScreen::Notice(text) => self.needle3.show_result_notice(text),
+        }
+    }
+
     fn execute_toolbar_action(
         &mut self,
         action: ToolbarActionKind,
@@ -741,6 +841,10 @@ impl AiCommanderApp {
     ) {
         let is_ko = self.config.language == Language::Korean;
         let show_hidden = self.config.layout.show_hidden_files;
+        if let Some(id) = self.window_mgr.windows.get(win_idx).map(|w| w.window_id) {
+            self.needle3.set_origin(id);
+            self.large_ai.set_origin(id);
+        }
 
         match action {
             ToolbarActionKind::NewFolder => {
@@ -2162,6 +2266,9 @@ impl AiCommanderApp {
         let show_hidden = self.config.layout.show_hidden_files;
         let palette = crate::ui_kit::Palette::of_ctx(ctx);
         let root_id = self.window_mgr.windows[0].window_id;
+        // The panel is drawn for this window. A request it starts keeps this id
+        // even if a later handover moves another window to index 0.
+        self.large_ai.set_origin(root_id);
         let active_dir = self.active_dir(0);
         let target_dir = self.target_dir(0);
         let tab = self.window_mgr.windows[0].active_pane().active_tab();
@@ -4080,6 +4187,15 @@ impl AiCommanderApp {
         }
         // The root may have been handed over. If it had opened Quick Look, that preview closes.
         self.close_quick_look_if_opener_gone();
+        // Open ids are known for a root close already applied above. A child
+        // ✕ is not known yet: that button runs with the secondary windows.
+        // Finished classify and image answers are held until then.
+        {
+            let open = self.open_ids_for_ai(ctx);
+            self.large_ai.set_open_windows(&open);
+            self.needle3.set_open_windows(&open);
+            self.needle3.postpone_screen = true;
+        }
         self.handle_keyboard_shortcuts(ctx, 0);
         // While a dialog is open, nothing behind it takes clicks, Tab or Enter.
         let inert = self.modal_open();
@@ -4278,6 +4394,11 @@ impl AiCommanderApp {
         self.render_secondary_windows(ctx);
         // A child closed in that pass is gone now. If it opened Quick Look, close that too.
         self.close_quick_look_if_opener_gone();
+        // A result that arrived while that child was closing — by the window
+        // chrome or by ✕, which only clears `open` — is judged now, after the
+        // window is gone, and is not put on the screen. Records already made
+        // by the run stay.
+        self.poll_ai_results(ctx, &entries_snapshot);
 
         // Chromeless Window Outer Border & Edge/Corner Resize Handles
         ThemeEngine::render_chromeless_window_frame(
@@ -7262,5 +7383,494 @@ mod quick_look_cursor_tests {
         );
         assert_eq!(app.preview.opener, Some(opener));
         assert!(app.preview.open);
+    }
+}
+
+#[cfg(test)]
+mod closed_window_ai_tests {
+    use super::{AiCommanderApp, AiScreen};
+    use crate::config::AppConfig;
+    use crate::llm::launch::Role;
+    use crate::llm::store::Layout;
+    use crate::llm::supervisor::{self, SupervisorConfig};
+    use eframe::egui;
+    use std::sync::Arc;
+
+    fn app_with_windows(n: usize) -> (tempfile::TempDir, AiCommanderApp) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = AiCommanderApp::with_config(tmp.path().to_path_buf(), AppConfig::default());
+        for _ in 1..n {
+            app.open_window(0, None);
+        }
+        (tmp, app)
+    }
+
+    /// One embedded frame. `close` are viewports whose `RawInput` has `close_requested`.
+    /// `embed_viewports` stays at the default, so this does not open an OS window.
+    fn run(app: &mut AiCommanderApp, ctx: &egui::Context, close: &[egui::ViewportId]) {
+        assert!(ctx.embed_viewports());
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 1000.0),
+            )),
+            ..Default::default()
+        };
+        for id in close {
+            input
+                .viewports
+                .entry(*id)
+                .or_default()
+                .events
+                .push(egui::ViewportEvent::Close);
+        }
+        let _ = ctx.run(input, |ctx| app.frame(ctx));
+    }
+
+    fn ids(app: &AiCommanderApp) -> Vec<usize> {
+        app.window_mgr.windows.iter().map(|w| w.window_id).collect()
+    }
+
+    /// One request has been handed out and has not finished. Drop stops only this
+    /// supervisor, after the assertions have read it.
+    struct HeldRequest {
+        root: std::path::PathBuf,
+        sup: Arc<crate::llm::supervisor::RuntimeSupervisor>,
+        endpoint: crate::llm::supervisor::LocalRuntimeEndpoint,
+    }
+
+    impl HeldRequest {
+        fn start(root: std::path::PathBuf) -> Self {
+            let sup = supervisor::register(SupervisorConfig::new(Layout::new(root.clone())));
+            sup.ready_for_test(None, None);
+            let endpoint = sup.endpoint(Role::Embed).expect("the test server is ready");
+            assert_eq!(sup.status().in_flight, 1);
+            Self {
+                root,
+                sup,
+                endpoint,
+            }
+        }
+
+        fn still_running(&self) {
+            let _hold = &self.endpoint;
+            assert_eq!(self.sup.status().in_flight, 1, "in_flight changed");
+            assert!(
+                supervisor::existing(&self.root).is_some(),
+                "the supervisor was removed"
+            );
+            let (stops, unloads, closing, shut) = self.sup.test_stop_state();
+            assert_eq!(
+                (stops, unloads, closing, shut),
+                (0, 0, false, false),
+                "stop_all or shutdown_all ran"
+            );
+        }
+    }
+
+    impl Drop for HeldRequest {
+        fn drop(&mut self) {
+            self.sup.shutdown();
+        }
+    }
+
+    fn has_notice(app: &AiCommanderApp, text: &str) -> bool {
+        app.needle3.queued_notice_texts().iter().any(|t| t == text)
+    }
+
+    /// The script failure the planted request would write when the window is open.
+    fn script_failure_shown(app: &AiCommanderApp) -> bool {
+        app.large_ai
+            .status_message
+            .as_deref()
+            .is_some_and(|text| text.contains("스크립트 생성 실패"))
+    }
+
+    /// A late answer for a window that has already closed does not change the
+    /// status line, the notice queue, or the script panel. The channel is still
+    /// taken, and the supervisor's in-flight count is the count from before the close.
+    #[test]
+    fn a_closed_windows_late_result_is_dropped_and_the_server_stays_up() {
+        let (tmp, mut app) = app_with_windows(3);
+        let held = HeldRequest::start(tmp.path().join("runtime"));
+        let ctx = egui::Context::default();
+        let closed = app.window_mgr.windows[1].window_id;
+        run(&mut app, &ctx, &[]);
+        held.still_running();
+        run(
+            &mut app,
+            &ctx,
+            &[AiCommanderApp::secondary_viewport(closed)],
+        );
+        assert!(!ids(&app).contains(&closed));
+        held.still_running();
+
+        app.status_text = "kept".into();
+        let status = app.begin_ai_result(closed);
+        let notice = app.begin_ai_result(closed);
+        app.large_ai.plant_failed_script(closed);
+        status.send(AiScreen::Status("FROM-CLOSED".into())).unwrap();
+        notice.send(AiScreen::Notice("NOTE-CLOSED".into())).unwrap();
+        run(&mut app, &ctx, &[]);
+
+        assert_eq!(app.status_text, "kept");
+        assert!(!has_notice(&app, "NOTE-CLOSED"));
+        assert!(app.large_ai.status_message.is_none());
+        assert!(!app.large_ai.can_retry);
+        assert!(
+            !app.large_ai.is_busy(),
+            "the answer was left in the channel"
+        );
+        assert!(
+            app.ai_flights.is_empty(),
+            "a delivered flight for a closed window was kept"
+        );
+        held.still_running();
+    }
+
+    /// A window that is not the root still shows an answer that arrives late.
+    #[test]
+    fn a_living_non_root_window_still_shows_a_late_result() {
+        let (_tmp, mut app) = app_with_windows(3);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        let child = app.window_mgr.windows[2].window_id;
+        assert_ne!(child, app.window_mgr.windows[0].window_id);
+        app.status_text = "kept".into();
+        let status = app.begin_ai_result(child);
+        let notice = app.begin_ai_result(child);
+        app.large_ai.plant_failed_script(child);
+        status.send(AiScreen::Status("FROM-CHILD".into())).unwrap();
+        notice.send(AiScreen::Notice("NOTE-CHILD".into())).unwrap();
+        run(&mut app, &ctx, &[]);
+
+        assert_eq!(app.status_text, "FROM-CHILD");
+        assert!(has_notice(&app, "NOTE-CHILD"));
+        assert!(script_failure_shown(&app));
+        assert!(app.large_ai.can_retry);
+        assert!(!app.large_ai.is_busy());
+        assert_eq!(app.window_mgr.windows[2].window_id, child);
+    }
+
+    /// After the root is handed over, the surviving window is judged by its id.
+    /// It is no longer at the index it had when the request started.
+    #[test]
+    fn a_result_after_root_handover_follows_window_id() {
+        let (_tmp, mut app) = app_with_windows(3);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        let survivor = app.window_mgr.windows[2].window_id;
+        run(&mut app, &ctx, &[egui::ViewportId::ROOT]);
+        assert_eq!(ids(&app), vec![1, 2]);
+        assert_eq!(app.window_mgr.windows[1].window_id, survivor);
+        assert_ne!(survivor, 1, "the id and the new index differ");
+
+        app.status_text = "kept".into();
+        let status = app.begin_ai_result(survivor);
+        app.large_ai.plant_failed_script(survivor);
+        status
+            .send(AiScreen::Status("FROM-SURVIVOR".into()))
+            .unwrap();
+        run(&mut app, &ctx, &[]);
+
+        assert_eq!(app.status_text, "FROM-SURVIVOR");
+        assert!(script_failure_shown(&app));
+        assert!(!app.large_ai.is_busy());
+    }
+
+    /// Closing one window leaves another window's in-flight answer on that window.
+    /// The closed window's answer does not replace it.
+    #[test]
+    fn closing_one_window_keeps_the_other_windows_result() {
+        let (_tmp, mut app) = app_with_windows(3);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        let closed = app.window_mgr.windows[1].window_id;
+        let other = app.window_mgr.windows[2].window_id;
+        run(
+            &mut app,
+            &ctx,
+            &[AiCommanderApp::secondary_viewport(closed)],
+        );
+        assert_eq!(ids(&app), vec![0, other]);
+        assert_ne!(
+            app.window_mgr
+                .windows
+                .iter()
+                .position(|w| w.window_id == other),
+            Some(other),
+            "the other window's index changed"
+        );
+
+        app.status_text = "kept".into();
+        let other_status = app.begin_ai_result(other);
+        let closed_status = app.begin_ai_result(closed);
+        let other_note = app.begin_ai_result(other);
+        let closed_note = app.begin_ai_result(closed);
+        app.large_ai.plant_failed_script(other);
+        other_status
+            .send(AiScreen::Status("FROM-OTHER".into()))
+            .unwrap();
+        closed_status
+            .send(AiScreen::Status("FROM-CLOSED".into()))
+            .unwrap();
+        other_note
+            .send(AiScreen::Notice("NOTE-OTHER".into()))
+            .unwrap();
+        closed_note
+            .send(AiScreen::Notice("NOTE-CLOSED".into()))
+            .unwrap();
+        run(&mut app, &ctx, &[]);
+
+        assert_eq!(app.status_text, "FROM-OTHER");
+        assert!(has_notice(&app, "NOTE-OTHER"));
+        assert!(!has_notice(&app, "NOTE-CLOSED"));
+        assert!(script_failure_shown(&app));
+        assert!(!app.large_ai.is_busy());
+    }
+
+    /// The root id dies in a handover. A script and a plan that were started
+    /// there still finish: the delete reaches the run trash, `log.json` is
+    /// written, and both `run_dir`s stay on the history. The progress line is
+    /// cleared. The success line is not shown.
+    #[test]
+    fn a_run_started_by_the_old_root_still_finishes_after_handover() {
+        let (tmp, mut app) = app_with_windows(2);
+        let ctx = egui::Context::default();
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        run(&mut app, &ctx, &[]);
+        run(&mut app, &ctx, &[egui::ViewportId::ROOT]);
+        assert_eq!(ids(&app), vec![1]);
+        assert!(!ids(&app).contains(&0));
+
+        let run_dir = tmp.path().join("plan-run");
+        app.large_ai.plant_finished_plan(0, &work, run_dir.clone());
+        let file = app.large_ai.plant_finished_delete(0, &work);
+        app.large_ai.status_message = Some("⏳ 승인한 스크립트를 실행하는 중입니다…".to_string());
+        let status = app.begin_ai_result(0);
+        status
+            .send(AiScreen::Status("FROM-DEAD-ROOT".into()))
+            .unwrap();
+        run(&mut app, &ctx, &[]);
+
+        assert!(
+            !file.exists(),
+            "finish did not move the delete to the trash"
+        );
+        assert!(
+            app.large_ai
+                .execution_history
+                .iter()
+                .any(|row| { row.run_dir.as_deref() == Some(run_dir.as_path()) }),
+            "the plan's run_dir was not recorded: {:?}",
+            app.large_ai
+                .execution_history
+                .iter()
+                .map(|row| row.run_dir.clone())
+                .collect::<Vec<_>>()
+        );
+        let script_dir = app
+            .large_ai
+            .execution_history
+            .iter()
+            .find_map(|row| row.run_dir.as_ref().filter(|dir| *dir != &run_dir))
+            .expect("the script run was not recorded");
+        assert!(
+            script_dir.join("log.json").is_file(),
+            "finish did not write log.json"
+        );
+        assert!(
+            script_dir.join("trash").exists(),
+            "the delete was not moved into the run trash"
+        );
+        assert_eq!(
+            app.large_ai.status_message, None,
+            "the progress line stayed"
+        );
+        assert_ne!(app.status_text, "FROM-DEAD-ROOT");
+        assert!(app.ai_flights.is_empty());
+        assert!(!app.large_ai.is_running());
+    }
+
+    /// A line another window wrote after the progress line is not cleared when
+    /// the closed window's run finishes.
+    #[test]
+    fn finishing_a_closed_windows_run_keeps_another_windows_status_line() {
+        let (tmp, mut app) = app_with_windows(2);
+        let ctx = egui::Context::default();
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        run(&mut app, &ctx, &[]);
+        run(&mut app, &ctx, &[egui::ViewportId::ROOT]);
+        let file = app.large_ai.plant_finished_delete(0, &work);
+        app.large_ai.status_message = Some("다른 창의 안내".to_string());
+        run(&mut app, &ctx, &[]);
+
+        assert!(!file.exists());
+        assert_eq!(app.large_ai.execution_history.len(), 1);
+        assert!(app.large_ai.execution_history[0].run_dir.is_some());
+        assert_eq!(
+            app.large_ai.status_message.as_deref(),
+            Some("다른 창의 안내")
+        );
+    }
+
+    /// The child closes in this same frame, and its classify and image answers
+    /// are already in hand. They are taken off the slot and not drawn.
+    #[test]
+    fn a_child_closed_this_frame_does_not_show_a_result_already_in_hand() {
+        let (_tmp, mut app) = app_with_windows(3);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        let child = app.window_mgr.windows[2].window_id;
+        let picture = std::path::PathBuf::from("/tmp/aifm-pr7-picture.png");
+        app.needle3
+            .plant_classify_answer(child, "FromAi", "AI-NOTE");
+        app.needle3.plant_image_name(child, picture.clone(), "Cat");
+        let status = app.begin_ai_result(child);
+        status
+            .send(AiScreen::Status("FROM-CLOSING".into()))
+            .unwrap();
+        app.status_text = "kept".into();
+
+        run(&mut app, &ctx, &[AiCommanderApp::secondary_viewport(child)]);
+
+        assert!(!ids(&app).contains(&child));
+        assert_eq!(
+            app.needle3.organize_proposals[0].target_subfolder, "Rules",
+            "the classify answer was drawn for a window closing in this frame"
+        );
+        assert_eq!(app.needle3.organize_note, None);
+        assert!(
+            !app.needle3.organize_classifying(),
+            "the classify result was left in the slot"
+        );
+        assert_eq!(app.needle3.image_name(&picture), None);
+        assert!(!app.needle3.naming_images());
+        assert_eq!(app.status_text, "kept");
+        assert!(
+            app.ai_flights.is_empty(),
+            "a delivered flight for a window closing in this frame was kept"
+        );
+    }
+
+    /// The window is already gone before the classify answer is polled. The
+    /// slot is emptied and the plan is left on the rule folder.
+    #[test]
+    fn a_classify_result_for_a_window_already_closed_is_taken_and_not_shown() {
+        let (_tmp, mut app) = app_with_windows(3);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        let child = app.window_mgr.windows[1].window_id;
+        run(&mut app, &ctx, &[AiCommanderApp::secondary_viewport(child)]);
+        assert!(!ids(&app).contains(&child));
+        app.needle3
+            .plant_classify_answer(child, "FromAi", "AI-NOTE");
+        run(&mut app, &ctx, &[]);
+
+        assert_eq!(app.needle3.organize_proposals[0].target_subfolder, "Rules");
+        assert_eq!(app.needle3.organize_note, None);
+        assert!(
+            !app.needle3.organize_classifying(),
+            "the classify result was left in the slot"
+        );
+    }
+
+    fn screen_input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 1000.0),
+            )),
+            events,
+            ..Default::default()
+        }
+    }
+
+    /// One frame that presses the ✕ found at `nth` among buttons named 닫기.
+    /// The classify answer is planted in that same frame, before the press.
+    fn press_nth_close(nth: usize) -> (Vec<usize>, String, String) {
+        let (_tmp, mut app) = app_with_windows(2);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let child = app.window_mgr.windows[1].window_id;
+        let laid_out = ctx.run(screen_input(vec![]), |ctx| app.frame(ctx));
+        let closes: Vec<_> = laid_out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on")
+            .nodes
+            .into_iter()
+            .filter(|(_, node)| {
+                node.role() == egui::accesskit::Role::Button
+                    && node.name().map(|s| s.to_string()).as_deref() == Some("닫기")
+            })
+            .map(|(id, _)| id)
+            .collect();
+        let target = closes[nth];
+        app.needle3
+            .plant_classify_answer(child, "FromAi", "AI-NOTE");
+        app.status_text = "kept".into();
+        let status = app.begin_ai_result(child);
+        status.send(AiScreen::Status("FROM-X".into())).unwrap();
+        let _ = ctx.run(
+            screen_input(vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Default,
+                    target,
+                    data: None,
+                },
+            )]),
+            |ctx| app.frame(ctx),
+        );
+        (
+            ids(&app),
+            app.needle3.organize_proposals[0].target_subfolder.clone(),
+            app.status_text.clone(),
+        )
+    }
+
+    /// ✕ on a child sets `open` false and does not ask the viewport to close.
+    /// A classify answer already in hand in that same frame is not drawn.
+    #[test]
+    fn the_close_button_drops_a_result_that_arrived_in_that_frame() {
+        let (_tmp, mut app) = app_with_windows(2);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let _ = ctx.run(screen_input(vec![]), |ctx| app.frame(ctx));
+        let child = app.window_mgr.windows[1].window_id;
+        let laid_out = ctx.run(screen_input(vec![]), |ctx| app.frame(ctx));
+        let closes: Vec<_> = laid_out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on")
+            .nodes
+            .into_iter()
+            .filter(|(_, node)| {
+                node.role() == egui::accesskit::Role::Button
+                    && node.name().map(|s| s.to_string()).as_deref() == Some("닫기")
+            })
+            .map(|(id, _)| id)
+            .collect();
+        assert!(
+            closes.len() >= 2,
+            "the child close button was not in the tree ({})",
+            closes.len()
+        );
+        let mut found = None;
+        for nth in 0..closes.len() {
+            let (left, folder, status) = press_nth_close(nth);
+            if !left.contains(&1) && left.first() == Some(&0) {
+                found = Some((nth, folder, status));
+                break;
+            }
+        }
+        let Some((nth, folder, status)) = found else {
+            panic!("no ✕ closed the child; {} buttons", closes.len());
+        };
+        assert_eq!(folder, "Rules", "✕ {nth} drew the classify answer");
+        assert_eq!(status, "kept", "✕ {nth} drew the status line");
+        let _ = (app, child);
     }
 }
