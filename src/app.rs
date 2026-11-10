@@ -7854,9 +7854,42 @@ mod closed_window_ai_tests {
         );
     }
 
+    /// Moves a planted classify answer into `held_classify` without flushing it.
+    fn hold_answer(app: &mut AiCommanderApp, ctx: &egui::Context, window_id: usize) {
+        app.needle3.set_open_windows(&[window_id]);
+        app.needle3.postpone_screen = true;
+        app.needle3
+            .plant_classify_answer(window_id, "FromAi", "AI-NOTE");
+        let dir = app.active_dir(0);
+        let notices = app.config.layout.notice_hide;
+        let mut ai_cfg = app.config.ai.clone();
+        let mut search = app.config.search.clone();
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let _ = ctx.run(screen_input(vec![]), |ctx| {
+            let _ = app.needle3.render_window(
+                ctx,
+                &dir,
+                &[],
+                &mut ai_cfg,
+                &mut search,
+                &i18n,
+                false,
+                &notices,
+            );
+        });
+        assert!(
+            app.needle3.organize_answer_held(),
+            "the classify answer was not held"
+        );
+        assert_eq!(app.needle3.organize_proposals[0].file_name, "a.txt");
+        assert_eq!(app.needle3.organize_proposals[0].target_subfolder, "Rules");
+    }
+
     /// While the answer is held, the toolbar and the sidebar cannot start a
-    /// new organize plan, and the template and strategy choices stay off.
-    /// Both windows are in the tree: the root and the secondary one.
+    /// new organize plan. The template, strategy, and regenerate controls are
+    /// read on a frame that draws them: the organize window's first frame only
+    /// measures its size. Both windows are in the tree: the root and the
+    /// secondary one.
     #[test]
     fn organize_entries_stay_off_while_a_classify_answer_is_held() {
         let (_tmp, mut app) = app_with_windows(2);
@@ -7864,6 +7897,44 @@ mod closed_window_ai_tests {
         ctx.enable_accesskit();
         run(&mut app, &ctx, &[]);
         let child = app.window_mgr.windows[1].window_id;
+        // The first frame the window is open measures it. The next one draws
+        // the controls, still with no answer held, so they are on.
+        app.needle3
+            .plant_classify_answer(child, "FromAi", "AI-NOTE");
+        run(&mut app, &ctx, &[]);
+        let drawn = ctx.run(screen_input(vec![]), |ctx| app.frame(ctx));
+        let drawn_update = drawn
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let drawn_flags = |needle: &str| -> Vec<(u64, bool)> {
+            drawn_update
+                .nodes
+                .iter()
+                .filter_map(|(id, node)| {
+                    node.name()
+                        .filter(|name| name.contains(needle))
+                        .map(|_| (id.0, node.is_disabled()))
+                })
+                .collect()
+        };
+        for needle in [
+            "표준 올인원",
+            "템플릿 규칙 분류",
+            "파일 종류별 분류",
+            "현재 폴더 분석 및 분류 계획 생성",
+        ] {
+            let found = drawn_flags(needle);
+            assert!(
+                !found.is_empty(),
+                "{needle} was not drawn after the measuring frame"
+            );
+            assert!(
+                found.iter().all(|(_, disabled)| !disabled),
+                "{needle} was off before the answer was held: {found:?}"
+            );
+        }
+
         app.needle3
             .plant_classify_answer(child, "FromAi", "AI-NOTE");
         let laid_out = ctx.run(screen_input(vec![]), |ctx| app.frame(ctx));
@@ -7911,6 +7982,127 @@ mod closed_window_ai_tests {
         expect_all_off("표준 올인원");
         expect_all_off("템플릿 규칙 분류");
         expect_all_off("파일 종류별 분류");
+        expect_all_off("현재 폴더 분석 및 분류 계획 생성");
+    }
+
+    fn organize_menu_entries(update: &egui::accesskit::TreeUpdate) -> Vec<(u64, bool)> {
+        update
+            .nodes
+            .iter()
+            .filter_map(|(id, node)| {
+                let menu_entry = node.role() == egui::accesskit::Role::Button
+                    && node.name().map(|name| name.to_string()).as_deref()
+                        == Some("자동 폴더 분류");
+                menu_entry.then_some((id.0, node.is_disabled()))
+            })
+            .collect()
+    }
+
+    /// The command menu's organize entry is off while the answer is held.
+    /// The popup's opening frame marks every row off, so the entry is read on
+    /// the next frame, which actually draws it. The modal stays closed: its
+    /// tab uses the same words and stays on.
+    #[test]
+    fn the_organize_menu_stays_off_while_a_classify_answer_is_held() {
+        let (_tmp, mut app) = app_with_windows(2);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        run(&mut app, &ctx, &[]);
+        let laid_out = ctx.run(screen_input(vec![]), |ctx| app.frame(ctx));
+        let ai_menus: Vec<_> = laid_out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on")
+            .nodes
+            .into_iter()
+            .filter(|(_, node)| {
+                node.role() == egui::accesskit::Role::Button
+                    && node.name().map(|name| name.to_string()).as_deref() == Some("AI")
+            })
+            .map(|(id, _)| id)
+            .collect();
+        assert!(
+            ai_menus.len() >= 2,
+            "the AI menu was not in both windows ({})",
+            ai_menus.len()
+        );
+        let _ = ctx.run(
+            screen_input(
+                ai_menus
+                    .into_iter()
+                    .map(|target| {
+                        egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                            action: egui::accesskit::Action::Default,
+                            target,
+                            data: None,
+                        })
+                    })
+                    .collect(),
+            ),
+            |ctx| app.frame(ctx),
+        );
+        // Opening frame only. The next one draws the rows, with no answer held.
+        let drawn = ctx.run(screen_input(vec![]), |ctx| app.frame(ctx));
+        let open_entries = organize_menu_entries(
+            drawn
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("AccessKit is on"),
+        );
+        assert!(
+            open_entries.len() >= 2,
+            "the organize menu entry was not drawn in both windows: {open_entries:?}"
+        );
+        assert!(
+            open_entries.iter().all(|(_, disabled)| !disabled),
+            "the organize menu entry was off before the answer was held: {open_entries:?}"
+        );
+
+        let child = app.window_mgr.windows[1].window_id;
+        hold_answer(&mut app, &ctx, child);
+        app.needle3.open_modal = false;
+        let held_frame = ctx.run(screen_input(vec![]), |ctx| app.frame(ctx));
+        let held_entries = organize_menu_entries(
+            held_frame
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("AccessKit is on"),
+        );
+        assert!(
+            held_entries.len() >= 2,
+            "the organize menu entry was not in both windows while the answer was held: {held_entries:?}"
+        );
+        assert!(
+            held_entries.iter().all(|(_, disabled)| *disabled),
+            "the organize menu entry stayed enabled while the answer was held: {held_entries:?}"
+        );
+    }
+
+    /// The toolbar action that would open organize and rebuild the plan does
+    /// not run while the answer is held. The plan, the tab, and the window
+    /// stay as they were.
+    #[test]
+    fn starting_organize_does_not_rebuild_the_plan_while_a_classify_answer_is_held() {
+        let (_tmp, mut app) = app_with_windows(2);
+        let ctx = egui::Context::default();
+        let child = app.window_mgr.windows[1].window_id;
+        hold_answer(&mut app, &ctx, child);
+        app.needle3.active_tab = 2;
+        app.needle3.open_modal = false;
+        app.execute_toolbar_action(crate::config::ToolbarActionKind::AiOrganize, &ctx, 0);
+        assert_eq!(app.needle3.organize_proposals[0].file_name, "a.txt");
+        assert_eq!(app.needle3.organize_proposals[0].target_subfolder, "Rules");
+        assert!(app.needle3.organize_answer_held());
+        assert_eq!(
+            app.needle3.active_tab, 2,
+            "organize switched tabs while the answer was held"
+        );
+        assert!(
+            !app.needle3.open_modal,
+            "organize opened the window while the answer was held"
+        );
     }
 
     fn screen_input(events: Vec<egui::Event>) -> egui::RawInput {
