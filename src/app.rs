@@ -9731,6 +9731,49 @@ mod range_selection_tests {
         );
     }
 
+    /// Ctrl+Shift+Down uses the keyboard path and keeps marks outside the span.
+    #[test]
+    fn ctrl_shift_down_adds_to_marks_outside_the_span() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            let anchor = tab
+                .entries
+                .iter()
+                .find(|entry| entry.name == "c.txt")
+                .unwrap()
+                .path
+                .clone();
+            let outside = tab
+                .entries
+                .iter()
+                .find(|entry| entry.name == "a.txt")
+                .unwrap()
+                .path
+                .clone();
+            tab.selected_idx = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "c.txt")
+                .unwrap();
+            tab.selection_anchor = Some(anchor.clone());
+            tab.marked_paths.insert(anchor);
+            tab.marked_paths.insert(outside);
+        }
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::ArrowDown),
+            primary_shift(),
+            false,
+        );
+        assert_eq!(cursor(&app, 0, 0), "d.txt");
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "c.txt", "d.txt"]);
+        assert_eq!(anchor_name(&app, 0, 0).as_deref(), Some("c.txt"));
+    }
+
     /// Ctrl+Shift+click adds the span and keeps marks outside it.
     #[test]
     fn ctrl_shift_click_adds_a_range_to_existing_marks() {
@@ -10065,7 +10108,9 @@ mod range_selection_tests {
                 .unwrap();
         }
         assert!(
-            !stored_mark_names(&app, 0, 0).iter().any(|name| name == "a.txt"),
+            !stored_mark_names(&app, 0, 0)
+                .iter()
+                .any(|name| name == "a.txt"),
             "a.txt was marked again after the filter cleared"
         );
         press(
@@ -10109,10 +10154,14 @@ mod range_selection_tests {
         std::fs::remove_file(&file).unwrap();
         tab_mut(&mut app, 0, 0).refresh(false);
         assert!(
-            !stored_mark_names(&app, 0, 0).iter().any(|name| name == "a.txt"),
+            !stored_mark_names(&app, 0, 0)
+                .iter()
+                .any(|name| name == "a.txt"),
             "the deleted file is still marked"
         );
-        assert!(stored_mark_names(&app, 0, 0).iter().any(|name| name == "b.txt"));
+        assert!(stored_mark_names(&app, 0, 0)
+            .iter()
+            .any(|name| name == "b.txt"));
         std::fs::write(&file, b"back").unwrap();
         tab_mut(&mut app, 0, 0).refresh(false);
         assert!(
