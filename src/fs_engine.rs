@@ -503,6 +503,199 @@ fn same_entry(_: &Path, _: &Path) -> bool {
     false
 }
 
+/// Whether `stored` and `listed` are one directory entry.
+///
+/// A trailing separator is only spelling: `a.txt` and `a.txt/` compare equal
+/// here, and the caller deletes `listed` (the row's path). A symlink is not
+/// followed, so the link matches the row named for the link and not the file
+/// it points at. On Windows the path is compared without case, the same
+/// criterion [`rename_problem`] uses next to [`same_entry`]. On Unix
+/// [`same_entry`] matches a case-only spelling of one inode.
+pub(crate) fn same_listed_entry(stored: &Path, listed: &Path) -> bool {
+    let stored = lexical_path(stored);
+    let listed = lexical_path(listed);
+    if stored == listed {
+        return true;
+    }
+    #[cfg(not(unix))]
+    {
+        eq_ignore_case(&stored, &listed)
+    }
+    #[cfg(unix)]
+    {
+        // `stored` is the other spelling. `listed` is the row.
+        same_entry(&listed, &stored)
+    }
+}
+
+/// Drops a trailing separator and a `.` component. Does not follow links or
+/// resolve `..`.
+fn lexical_path(path: &Path) -> PathBuf {
+    path.components()
+        .filter(|component| !matches!(component, std::path::Component::CurDir))
+        .collect()
+}
+
+#[cfg(not(unix))]
+fn eq_ignore_case(a: &Path, b: &Path) -> bool {
+    let left: Vec<_> = a.components().collect();
+    let right: Vec<_> = b.components().collect();
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter().zip(&right).all(|(left, right)| {
+        left.as_os_str().to_string_lossy().to_lowercase()
+            == right.as_os_str().to_string_lossy().to_lowercase()
+    })
+}
+
+/// Who a path named when a conflict was recorded.
+///
+/// Unix keeps the device and inode. Windows keeps the file id when the
+/// volume gives one. Otherwise the size and modified time stand in. A
+/// symlink is the link itself: the target is not what gets recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryStamp {
+    key: Option<EntryKey>,
+    size: u64,
+    modified: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EntryKey {
+    #[cfg(unix)]
+    DevIno(u64, u64),
+    #[cfg(windows)]
+    FileId { volume: u32, index: u64 },
+}
+
+impl EntryStamp {
+    pub(crate) fn capture(path: &Path) -> Option<Self> {
+        let meta = fs::symlink_metadata(path).ok()?;
+        Some(Self {
+            key: entry_key(path, &meta),
+            size: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+
+    /// `path` is still this file. Missing is not. Another file at the same
+    /// name is not. An edit of this file is still this file when its id is
+    /// known. Without an id, a different size or modified time is another file.
+    pub(crate) fn same_file(&self, path: &Path) -> bool {
+        let Some(now) = Self::capture(path) else {
+            return false;
+        };
+        self.same_key(&now)
+    }
+
+    /// [`Self::same_file`] and the size and modified time recorded here.
+    pub(crate) fn unchanged(&self, path: &Path) -> bool {
+        let Some(now) = Self::capture(path) else {
+            return false;
+        };
+        self.same_key(&now) && self.size == now.size && self.modified == now.modified
+    }
+
+    fn same_key(&self, now: &Self) -> bool {
+        match (&self.key, &now.key) {
+            (Some(saved), Some(current)) => saved == current,
+            _ => self.size == now.size && self.modified == now.modified,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn entry_key(_path: &Path, meta: &fs::Metadata) -> Option<EntryKey> {
+    use std::os::unix::fs::MetadataExt;
+    Some(EntryKey::DevIno(meta.dev(), meta.ino()))
+}
+
+/// `MetadataExt::volume_serial_number` and `file_index` are unstable on
+/// 1.88 (`windows_by_handle`). The file id comes from `GetFileInformationByHandle`
+/// instead. The open does not follow a reparse point, so a symlink is the link.
+/// A failure leaves no id, and the size plus modified time stand in.
+#[cfg(windows)]
+fn entry_key(path: &Path, _meta: &fs::Metadata) -> Option<EntryKey> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let mut info = ByHandleFileInformation::zeroed();
+    // `info` is a fully initialized C struct. The call writes the file id into it.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return None;
+    }
+    let index = (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low);
+    Some(EntryKey::FileId {
+        volume: info.volume_serial_number,
+        index,
+    })
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct FileTime {
+    low: u32,
+    high: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct ByHandleFileInformation {
+    file_attributes: u32,
+    creation_time: FileTime,
+    last_access_time: FileTime,
+    last_write_time: FileTime,
+    volume_serial_number: u32,
+    file_size_high: u32,
+    file_size_low: u32,
+    number_of_links: u32,
+    file_index_high: u32,
+    file_index_low: u32,
+}
+
+#[cfg(windows)]
+impl ByHandleFileInformation {
+    fn zeroed() -> Self {
+        Self {
+            file_attributes: 0,
+            creation_time: FileTime { low: 0, high: 0 },
+            last_access_time: FileTime { low: 0, high: 0 },
+            last_write_time: FileTime { low: 0, high: 0 },
+            volume_serial_number: 0,
+            file_size_high: 0,
+            file_size_low: 0,
+            number_of_links: 0,
+            file_index_high: 0,
+            file_index_low: 0,
+        }
+    }
+}
+
+#[cfg(windows)]
+const _: () = assert!(std::mem::size_of::<ByHandleFileInformation>() == 52);
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetFileInformationByHandle(
+        file: *mut std::ffi::c_void,
+        info: *mut ByHandleFileInformation,
+    ) -> i32;
+}
+
+#[cfg(not(any(unix, windows)))]
+fn entry_key(_path: &Path, _meta: &fs::Metadata) -> Option<EntryKey> {
+    None
+}
+
 /// `Ok(true)` is a file this call removed. `Ok(false)` means it was already gone.
 pub fn delete_path(target: &Path) -> Result<bool, String> {
     if !target.exists() {
@@ -1106,5 +1299,92 @@ mod category_colour_tests {
             FileCategory::from_path(Path::new("photos.jpg"), true).file_kind(),
             FileKind::Folder
         );
+    }
+}
+
+#[cfg(test)]
+mod listed_entry_tests {
+    use super::*;
+
+    #[test]
+    fn a_trailing_separator_is_the_same_listed_entry() {
+        let file = Path::new("dir/a.txt");
+        let slash = Path::new("dir/a.txt/");
+        assert_ne!(file.as_os_str(), slash.as_os_str());
+        assert!(same_listed_entry(slash, file));
+        assert!(same_listed_entry(file, slash));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_symlink_is_not_the_path_it_points_at() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("real.txt");
+        fs::write(&target, b"real").unwrap();
+        let link = tmp.path().join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let slash = PathBuf::from(format!("{}/", link.display()));
+        assert!(same_listed_entry(&link, &link));
+        assert!(same_listed_entry(&slash, &link));
+        assert!(!same_listed_entry(&target, &link));
+        assert!(!same_listed_entry(&link, &target));
+    }
+
+    /// Case-only names are two files where the volume keeps case.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_case_only_spelling_is_not_the_same_listed_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("a.txt");
+        fs::write(&path, b"a").unwrap();
+        assert!(!same_listed_entry(&tmp.path().join("A.TXT"), &path));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_case_only_spelling_is_the_same_listed_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("a.txt");
+        fs::write(&path, b"a").unwrap();
+        assert!(same_listed_entry(&tmp.path().join("A.TXT"), &path));
+    }
+
+    #[test]
+    fn a_replaced_file_is_not_the_recorded_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("a.txt");
+        fs::write(&path, b"one").unwrap();
+        let stamp = EntryStamp::capture(&path).unwrap();
+        assert!(stamp.same_file(&path));
+        assert!(stamp.unchanged(&path));
+        // Same directory entry, new bytes. The id stays; the size does not.
+        fs::write(&path, b"one-plus").unwrap();
+        assert!(
+            stamp.same_file(&path),
+            "an edit of this file was treated as a different file"
+        );
+        assert!(!stamp.unchanged(&path));
+        let other = tmp.path().join("b.txt");
+        fs::write(&other, b"two").unwrap();
+        fs::rename(&other, &path).unwrap();
+        assert!(
+            !stamp.same_file(&path),
+            "a file renamed onto this name was still the old file"
+        );
+        assert!(EntryStamp::capture(&tmp.path().join("missing")).is_none());
+        assert!(!stamp.same_file(&tmp.path().join("gone.txt")));
+    }
+
+    /// The dialog re-check is not this function. A plain move still replaces.
+    #[test]
+    fn move_path_still_replaces_an_existing_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src.txt");
+        let dst = tmp.path().join("dst.txt");
+        fs::write(&src, b"new").unwrap();
+        fs::write(&dst, b"old").unwrap();
+        move_path(&src, &dst).unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"new");
     }
 }

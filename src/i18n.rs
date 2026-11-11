@@ -1177,6 +1177,56 @@ impl I18n {
         }
     }
 
+    /// Conflict apply finished, and every chosen action ran.
+    pub fn status_conflicts_resolved(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("✅ {n}건의 파일 이름 충돌을 처리했습니다."),
+            Language::English => format!("✅ Resolved {n} file conflicts."),
+            Language::Japanese => format!("✅ {n} 件のファイル名の衝突を処理しました。"),
+            Language::ChineseSimplified => format!("✅ 已处理 {n} 个文件名冲突。"),
+            Language::Spanish => format!("✅ Se resolvieron {n} conflicto(s) de nombre."),
+            Language::German => format!("✅ {n} Namenskonflikt(e) wurden verarbeitet."),
+        }
+    }
+
+    /// Some conflict actions ran and some paths could not be finished.
+    pub fn status_conflicts_partial(&self, n: usize, names: &str) -> String {
+        match self.lang {
+            Language::Korean => {
+                format!("⚠ {n}건의 충돌을 처리했습니다. 처리하지 못한 파일: {names}")
+            }
+            Language::English => {
+                format!("⚠ Resolved {n} file conflicts. Could not finish: {names}")
+            }
+            Language::Japanese => {
+                format!("⚠ {n} 件の衝突を処理しました。処理できなかったファイル: {names}")
+            }
+            Language::ChineseSimplified => {
+                format!("⚠ 已处理 {n} 个冲突。未能完成的文件: {names}")
+            }
+            Language::Spanish => {
+                format!("⚠ Se resolvieron {n} conflicto(s). No se pudo terminar: {names}")
+            }
+            Language::German => {
+                format!("⚠ {n} Konflikt(e) verarbeitet. Nicht abgeschlossen: {names}")
+            }
+        }
+    }
+
+    /// Paths that changed while the conflict dialog was open, so apply skipped them.
+    pub fn status_conflicts_changed(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("바뀌어서 건너뛴 항목 {n}개"),
+            Language::English => format!("Skipped {n} item(s) that changed"),
+            Language::Japanese => format!("変わったためスキップした項目 {n} 件"),
+            Language::ChineseSimplified => format!("因已改变而跳过 {n} 项"),
+            Language::Spanish => format!("{n} elemento(s) omitidos porque cambiaron"),
+            Language::German => {
+                format!("{n} Element(e) übersprungen, weil sie sich geändert haben")
+            }
+        }
+    }
+
     /// Why the rename dialog cannot use the name typed.
     pub fn rename_error(&self, e: &crate::fs_engine::RenameError) -> String {
         use crate::fs_engine::RenameError as E;
@@ -2636,6 +2686,57 @@ mod u2_tests {
             I18n::new(Language::Spanish).delete_hidden_rest(5, 1),
             "… +5 (1 ya no está)"
         );
+    }
+
+    /// The conflict result keeps the old Korean and English sentences, and every
+    /// language names how many items changed while the dialog was open.
+    #[test]
+    fn conflict_notices_name_a_change_in_every_language() {
+        let resolved = [
+            "✅ 3건의 파일 이름 충돌을 처리했습니다.",
+            "✅ Resolved 3 file conflicts.",
+            "✅ 3 件のファイル名の衝突を処理しました。",
+            "✅ 已处理 3 个文件名冲突。",
+            "✅ Se resolvieron 3 conflicto(s) de nombre.",
+            "✅ 3 Namenskonflikt(e) wurden verarbeitet.",
+        ];
+        let partial = [
+            "⚠ 1건의 충돌을 처리했습니다. 처리하지 못한 파일: a.txt",
+            "⚠ Resolved 1 file conflicts. Could not finish: a.txt",
+            "⚠ 1 件の衝突を処理しました。処理できなかったファイル: a.txt",
+            "⚠ 已处理 1 个冲突。未能完成的文件: a.txt",
+            "⚠ Se resolvieron 1 conflicto(s). No se pudo terminar: a.txt",
+            "⚠ 1 Konflikt(e) verarbeitet. Nicht abgeschlossen: a.txt",
+        ];
+        let changed = [
+            "바뀌어서 건너뛴 항목 2개",
+            "Skipped 2 item(s) that changed",
+            "変わったためスキップした項目 2 件",
+            "因已改变而跳过 2 项",
+            "2 elemento(s) omitidos porque cambiaron",
+            "2 Element(e) übersprungen, weil sie sich geändert haben",
+        ];
+        for (index, lang) in ALL.iter().enumerate() {
+            let i18n = I18n::new(*lang);
+            assert_eq!(
+                i18n.status_conflicts_resolved(3),
+                resolved[index],
+                "{lang:?}"
+            );
+            assert_eq!(
+                i18n.status_conflicts_partial(1, "a.txt"),
+                partial[index],
+                "{lang:?}"
+            );
+            assert_eq!(i18n.status_conflicts_changed(2), changed[index], "{lang:?}");
+            assert!(changed[index].contains('2'), "{lang:?}");
+            assert_ne!(changed[index], resolved[index], "{lang:?}");
+        }
+        for (i, a) in changed.iter().enumerate() {
+            for b in &changed[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
     }
 
     #[test]

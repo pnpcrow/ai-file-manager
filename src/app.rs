@@ -7,9 +7,9 @@ use crate::config::{
 use crate::fs_engine::{
     combine_file_parts, compare_directories, compare_two_files, compute_checksums,
     copy_path_recursive, create_directory, create_empty_or_text_file, delete_path, format_bytes,
-    list_available_drives, move_path, pack_to_zip, search_files_recursive, split_file_into_parts,
-    unpack_zip, DirSyncEntry, FileCategory, FileChecksumInfo, FileCompareResult, FileEntry,
-    SearchResultItem, SyncStatus,
+    list_available_drives, move_path, pack_to_zip, same_listed_entry, search_files_recursive,
+    split_file_into_parts, unpack_zip, DirSyncEntry, FileCategory, FileChecksumInfo,
+    FileCompareResult, FileEntry, SearchResultItem, SyncStatus,
 };
 use crate::i18n::I18n;
 use crate::image_editor::render_image_context_menu;
@@ -20,7 +20,7 @@ use crate::tty::TtyManager;
 use crate::ui_icons::{explorer_action_button, VectorIcon};
 use eframe::egui;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Where a delete confirmation was opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +99,42 @@ fn delete_is_offered(reach: &DeleteTargets) -> bool {
 /// What `delete_path` did. `Ok(false)` is a file that was already missing, so
 /// it is neither a deletion nor a failure. Every call failing must not become
 /// "deleted 0".
+/// The list row `stored` names, if it is still in `tab`. Parent `..` is not a file.
+fn listed_entry_path(tab: &crate::tabs_windows::TabState, stored: &Path) -> Option<PathBuf> {
+    for entry in &tab.entries {
+        if entry.category == FileCategory::ParentDir {
+            continue;
+        }
+        if same_listed_entry(stored, &entry.path) {
+            return Some(entry.path.clone());
+        }
+    }
+    None
+}
+
+fn push_unique_path(out: &mut Vec<PathBuf>, path: PathBuf) {
+    if !out.iter().any(|have| have == &path) {
+        out.push(path);
+    }
+}
+
+/// Whether the delete card should mark `stored` as already gone.
+///
+/// A spelling that resolves to a listed path uses that path. `a.txt/` does not
+/// exist as a file, but the listed `a.txt` does, and confirm deletes that one.
+fn delete_card_missing(stored: &Path, reach: &DeleteTargets) -> bool {
+    match reach {
+        DeleteTargets::Paths(paths) => {
+            if let Some(resolved) = paths.iter().find(|path| same_listed_entry(stored, path)) {
+                !resolved.exists()
+            } else {
+                !stored.exists()
+            }
+        }
+        _ => !stored.exists(),
+    }
+}
+
 fn attempted_sentence(deleted: usize, failed: usize) -> DeleteSentence {
     if deleted == 0 && failed == 0 {
         DeleteSentence::AlreadyGone
@@ -749,37 +785,16 @@ impl AiCommanderApp {
         };
     }
 
-    /// Paths a selection-delete may still remove, on the tab that opened it.
-    ///
-    /// A secondary window that `close_window` has closed stays in the list with
-    /// `open == false` until the frame drops it. That is the same as a root
-    /// window, which is removed at once: the opening window is gone, so nothing
-    /// is deleted.
-    fn actionable_on_tab(
-        &self,
-        window_id: usize,
-        pane: usize,
-        tab_id: u64,
-    ) -> Option<Vec<PathBuf>> {
-        let window = self
-            .window_mgr
-            .windows
-            .iter()
-            .find(|window| window.window_id == window_id && window.open)?;
-        let tab = window
-            .panes
-            .get(pane)?
-            .tabs
-            .iter()
-            .find(|tab| tab.id == tab_id)?;
-        Some(tab.actionable_paths())
-    }
-
     /// The paths confirm may remove, using the same rule as the question.
     ///
     /// A context-menu delete is the stored row. A selection delete is the stored
     /// paths that are still on that tab's `actionable_paths`. A closed window
     /// (`open == false`) is not that tab, so the reach is empty.
+    ///
+    /// Comparison ignores a trailing separator and, on a case-insensitive
+    /// volume, letter case. The path confirm deletes is the row's `entry.path`,
+    /// not the spelling stored in the dialog. A symlink is matched by its own
+    /// name and is not followed.
     fn delete_targets(
         &self,
         targets: &[PathBuf],
@@ -789,17 +804,10 @@ impl AiCommanderApp {
         tab_id: u64,
     ) -> DeleteTargets {
         let reached = match source {
-            DeleteOrigin::ContextRow => Some(targets.to_vec()),
-            DeleteOrigin::Selection => {
-                self.actionable_on_tab(window_id, pane, tab_id)
-                    .map(|current| {
-                        targets
-                            .iter()
-                            .filter(|path| current.contains(*path))
-                            .cloned()
-                            .collect()
-                    })
+            DeleteOrigin::ContextRow => {
+                Some(self.context_row_paths(window_id, pane, tab_id, targets))
             }
+            DeleteOrigin::Selection => self.selection_paths(window_id, pane, tab_id, targets),
         };
         match reached {
             None => DeleteTargets::TabMissing,
@@ -813,6 +821,74 @@ impl AiCommanderApp {
             }
             Some(paths) => DeleteTargets::Paths(paths),
         }
+    }
+
+    /// The tab that opened the dialog, while its window is still open.
+    ///
+    /// A secondary window that `close_window` has closed stays in the list with
+    /// `open == false` until the frame drops it. That is the same as a root
+    /// window, which is removed at once: the opening window is gone, so a
+    /// selection delete removes nothing.
+    fn opening_tab(
+        &self,
+        window_id: usize,
+        pane: usize,
+        tab_id: u64,
+    ) -> Option<&crate::tabs_windows::TabState> {
+        let window = self
+            .window_mgr
+            .windows
+            .iter()
+            .find(|window| window.window_id == window_id && window.open)?;
+        window
+            .panes
+            .get(pane)?
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+    }
+
+    /// A right-click deletes the stored row even after the window is gone.
+    /// While the row is still listed, the path is that row's, not the spelling
+    /// the dialog kept.
+    fn context_row_paths(
+        &self,
+        window_id: usize,
+        pane: usize,
+        tab_id: u64,
+        targets: &[PathBuf],
+    ) -> Vec<PathBuf> {
+        let Some(tab) = self.opening_tab(window_id, pane, tab_id) else {
+            return targets.to_vec();
+        };
+        let mut out = Vec::new();
+        for stored in targets {
+            let path = listed_entry_path(tab, stored).unwrap_or_else(|| stored.clone());
+            push_unique_path(&mut out, path);
+        }
+        out
+    }
+
+    /// Stored paths that are still actionable, as the list spells them.
+    fn selection_paths(
+        &self,
+        window_id: usize,
+        pane: usize,
+        tab_id: u64,
+        targets: &[PathBuf],
+    ) -> Option<Vec<PathBuf>> {
+        let tab = self.opening_tab(window_id, pane, tab_id)?;
+        let actionable = tab.actionable_paths();
+        let mut out = Vec::new();
+        for stored in targets {
+            let Some(path) = listed_entry_path(tab, stored) else {
+                continue;
+            };
+            if actionable.iter().any(|item| item == &path) {
+                push_unique_path(&mut out, path);
+            }
+        }
+        Some(out)
     }
 
     /// A dialog of the app or of the installer hub is open. The rest of the UI is
@@ -3858,6 +3934,12 @@ impl AiCommanderApp {
                 let reach = self.delete_targets(&targets, source, window_id, pane, tab_id);
                 let question = delete_sentence(&i18n, delete_question(&reach));
                 let offer_delete = delete_is_offered(&reach);
+                // The card marks the path confirm will use, so `a.txt/` is not
+                // "already gone" when the listed `a.txt` is still there.
+                let missing_flags: Vec<bool> = targets
+                    .iter()
+                    .map(|path| delete_card_missing(path, &reach))
+                    .collect();
                 let shown = crate::ui_kit::modal(ctx, "file_delete", 460.0, |ui| {
                     let p = crate::ui_kit::Palette::of(ui);
                     ui.horizontal(|ui| {
@@ -3867,7 +3949,7 @@ impl AiCommanderApp {
                     crate::ui_kit::hint(ui, question);
                     ui.add_space(6.0);
                     crate::ui_kit::card(ui, |ui| {
-                        for t in targets.iter().take(10) {
+                        for (t, missing) in targets.iter().take(10).zip(&missing_flags) {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     egui::RichText::new(t.to_string_lossy())
@@ -3875,7 +3957,7 @@ impl AiCommanderApp {
                                         .small()
                                         .color(p.text_2),
                                 );
-                                if !t.exists() {
+                                if *missing {
                                     ui.label(
                                         egui::RichText::new(i18n.delete_already_missing())
                                             .small()
@@ -3888,11 +3970,8 @@ impl AiCommanderApp {
                         // Paths after those still count when they are already gone.
                         if targets.len() > 10 {
                             let hidden = targets.len() - 10;
-                            let missing = targets
-                                .iter()
-                                .skip(10)
-                                .filter(|path| !path.exists())
-                                .count();
+                            let missing =
+                                missing_flags.iter().skip(10).filter(|flag| **flag).count();
                             crate::ui_kit::hint(ui, i18n.delete_hidden_rest(hidden, missing));
                         }
                     });
@@ -10841,6 +10920,169 @@ mod range_selection_tests {
             i18n.status_deleted(1),
             "a file that was already gone was counted as deleted"
         );
+    }
+
+    fn open_marked_delete(app: &mut AiCommanderApp, ctx: &egui::Context, names: &[&str]) {
+        mark_names(app, 0, 0, names);
+        press(
+            app,
+            ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        assert!(
+            matches!(app.modal, ModalDialog::ConfirmDelete { .. }),
+            "delete dialog did not open"
+        );
+    }
+
+    fn set_delete_target(app: &mut AiCommanderApp, path: std::path::PathBuf) {
+        match &mut app.modal {
+            ModalDialog::ConfirmDelete { targets, .. } => {
+                assert_eq!(targets.len(), 1, "{targets:?}");
+                targets[0] = path;
+            }
+            other => panic!("delete dialog is not open: {other:?}"),
+        }
+    }
+
+    /// `a.txt/` compares equal to the listed `a.txt`, but deleting the stored
+    /// spelling used to report success and leave the file. Confirm deletes the
+    /// row's path, and the question counts that same path.
+    #[test]
+    fn a_trailing_slash_spelling_deletes_the_listed_file() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        open_marked_delete(&mut app, &ctx, &["a.txt"]);
+        let file = tmp.path().join("files").join("a.txt");
+        let slash = std::path::PathBuf::from(format!("{}/", file.display()));
+        set_delete_target(&mut app, slash);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let asked = shown_text(&mut app, &ctx);
+        assert!(
+            asked
+                .iter()
+                .any(|text| text == &i18n.dlg_delete_question(1)),
+            "the question did not count the listed file: {asked:?}"
+        );
+        assert!(
+            !asked
+                .iter()
+                .any(|text| text == i18n.delete_already_missing()),
+            "the listed file was marked already gone: {asked:?}"
+        );
+        confirm_delete(&mut app, &ctx);
+        assert!(!file.exists(), "the listed file was not deleted");
+        assert!(tmp.path().join("files").join("b.txt").exists());
+        assert_eq!(app.status_text, i18n.status_deleted(1));
+    }
+
+    /// The link is the row. Confirm removes the link and leaves the file it
+    /// points at, including when the stored spelling has a trailing separator.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_symlink_is_deleted_and_its_target_stays() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let target = tmp.path().join("outside.txt");
+        std::fs::write(&target, b"keep-target").unwrap();
+        let link = tmp.path().join("files").join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        tab_mut(&mut app, 0, 0).refresh(false);
+        open_marked_delete(&mut app, &ctx, &["link.txt"]);
+        let slash = std::path::PathBuf::from(format!("{}/", link.display()));
+        set_delete_target(&mut app, slash);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let asked = shown_text(&mut app, &ctx);
+        assert!(
+            asked
+                .iter()
+                .any(|text| text == &i18n.dlg_delete_question(1)),
+            "the link was left out of the question: {asked:?}"
+        );
+        confirm_delete(&mut app, &ctx);
+        assert!(
+            std::fs::symlink_metadata(&link).is_err(),
+            "the link was not deleted"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep-target");
+        assert!(tmp.path().join("files").join("a.txt").exists());
+        assert_eq!(app.status_text, i18n.status_deleted(1));
+    }
+
+    /// The path of the file a link points at is not the link's row.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_target_path_is_not_treated_as_the_link() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let target = tmp.path().join("outside.txt");
+        std::fs::write(&target, b"keep-target").unwrap();
+        let link = tmp.path().join("files").join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        tab_mut(&mut app, 0, 0).refresh(false);
+        open_marked_delete(&mut app, &ctx, &["link.txt"]);
+        set_delete_target(&mut app, target.clone());
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let asked = shown_text(&mut app, &ctx);
+        assert!(
+            asked
+                .iter()
+                .any(|text| text == i18n.delete_no_longer_listed()),
+            "the target path was treated as the link: {asked:?}"
+        );
+        confirm_delete(&mut app, &ctx);
+        assert_eq!(app.status_text, i18n.delete_no_longer_listed());
+        assert_ne!(app.status_text, i18n.status_deleted(1));
+        assert!(
+            std::fs::symlink_metadata(&link).is_ok(),
+            "the link was deleted"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep-target");
+        assert!(tmp.path().join("files").join("a.txt").exists());
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn a_case_only_spelling_deletes_the_listed_file() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        open_marked_delete(&mut app, &ctx, &["a.txt"]);
+        let file = tmp.path().join("files").join("a.txt");
+        set_delete_target(&mut app, file.with_file_name("A.TXT"));
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let asked = shown_text(&mut app, &ctx);
+        assert!(
+            asked
+                .iter()
+                .any(|text| text == &i18n.dlg_delete_question(1)),
+            "a case-only spelling left the question: {asked:?}"
+        );
+        confirm_delete(&mut app, &ctx);
+        assert!(!file.exists(), "the listed file was not deleted");
+        assert_eq!(app.status_text, i18n.status_deleted(1));
+    }
+
+    /// Where the volume keeps case, `A.TXT` is not the listed `a.txt`.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_case_only_spelling_does_not_delete_a_different_file() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        open_marked_delete(&mut app, &ctx, &["a.txt"]);
+        let file = tmp.path().join("files").join("a.txt");
+        set_delete_target(&mut app, file.with_file_name("A.TXT"));
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        confirm_delete(&mut app, &ctx);
+        assert!(file.exists(), "a different spelling was deleted");
+        assert_ne!(app.status_text, i18n.status_deleted(1));
+        assert_eq!(app.status_text, i18n.delete_already_gone());
     }
 
     fn mark_names(app: &mut AiCommanderApp, win: usize, pane: usize, names: &[&str]) {

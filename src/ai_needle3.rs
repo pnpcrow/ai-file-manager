@@ -6,7 +6,8 @@ use crate::ai_runtime::{
 use crate::classify::{self, FileFacts, Guess, Progress, Route, Source};
 use crate::config::{AiConfig, FeatureRoute, NoticeHide};
 use crate::fs_engine::{
-    compute_checksums, copy_path_recursive, format_bytes, move_path, FileCategory, FileEntry,
+    compute_checksums, copy_path_recursive, format_bytes, move_path, EntryStamp, FileCategory,
+    FileEntry,
 };
 use crate::i18n::I18n;
 use crate::llm::manifest::Feature;
@@ -344,6 +345,12 @@ impl ConflictDecision {
 pub struct ConflictItemAnalysis {
     pub source_path: PathBuf,
     pub dest_path: PathBuf,
+    /// The source file when this conflict was recorded. Apply refuses the item
+    /// when that file is gone or another file has the name.
+    pub source_stamp: Option<EntryStamp>,
+    /// The destination when this conflict was recorded. An overwrite refuses
+    /// the item when that file changed afterwards.
+    pub dest_stamp: Option<EntryStamp>,
     pub file_name: String,
     pub is_move_op: bool,
     pub source_size: u64,
@@ -356,6 +363,55 @@ pub struct ConflictItemAnalysis {
     pub chosen_decision: ConflictDecision,
     pub confidence: f32,
     pub explanation: String,
+}
+
+/// The source is missing or is another file, or an overwrite's destination
+/// changed after the analysis. A chosen skip is not this.
+fn conflict_paths_changed(item: &ConflictItemAnalysis) -> bool {
+    let source_same = item
+        .source_stamp
+        .as_ref()
+        .is_some_and(|stamp| stamp.same_file(&item.source_path));
+    if !source_same {
+        return true;
+    }
+    if item.chosen_decision != ConflictDecision::OverwriteWithSource {
+        return false;
+    }
+    !item
+        .dest_stamp
+        .as_ref()
+        .is_some_and(|stamp| stamp.unchanged(&item.dest_path))
+}
+
+fn conflict_result_notice(
+    i18n: &I18n,
+    resolved: usize,
+    skipped_changed: usize,
+    failed: &[String],
+) -> (NoticeClass, bool, String) {
+    if failed.is_empty() && resolved == 0 && skipped_changed > 0 {
+        return (
+            NoticeClass::Success,
+            false,
+            i18n.status_conflicts_changed(skipped_changed),
+        );
+    }
+    let mut text = if failed.is_empty() {
+        i18n.status_conflicts_resolved(resolved)
+    } else {
+        i18n.status_conflicts_partial(resolved, &failed.join(", "))
+    };
+    if skipped_changed > 0 {
+        text.push(' ');
+        text.push_str(&i18n.status_conflicts_changed(skipped_changed));
+    }
+    let class = if failed.is_empty() {
+        NoticeClass::Success
+    } else {
+        NoticeClass::Attention
+    };
+    (class, !failed.is_empty(), text)
 }
 
 pub struct Needle3Engine {
@@ -549,6 +605,15 @@ impl Default for Needle3Engine {
 }
 
 impl Needle3Engine {
+    /// A fresh engine whose only setup is the conflict list under test.
+    #[cfg(test)]
+    fn with_pending_conflicts(items: Vec<ConflictItemAnalysis>) -> Self {
+        Self {
+            pending_conflicts: items,
+            ..Self::default()
+        }
+    }
+
     /// The window the next organize or image-name request belongs to.
     pub fn set_origin(&mut self, window_id: usize) {
         self.origin = Some(window_id);
@@ -2070,6 +2135,9 @@ impl Needle3Engine {
 
         let src_meta = fs::metadata(source).ok();
         let dst_meta = fs::metadata(dest).ok();
+        // The link itself, not the file it points at. Apply compares these.
+        let source_stamp = EntryStamp::capture(source);
+        let dest_stamp = EntryStamp::capture(dest);
 
         let source_size = src_meta.as_ref().map(|m| m.len()).unwrap_or(0);
         let dest_size = dst_meta.as_ref().map(|m| m.len()).unwrap_or(0);
@@ -2106,6 +2174,8 @@ impl Needle3Engine {
             return ConflictItemAnalysis {
                 source_path: source.to_path_buf(),
                 dest_path: dest.to_path_buf(),
+                source_stamp,
+                dest_stamp,
                 file_name,
                 is_move_op,
                 source_size,
@@ -2191,6 +2261,8 @@ impl Needle3Engine {
         ConflictItemAnalysis {
             source_path: source.to_path_buf(),
             dest_path: dest.to_path_buf(),
+            source_stamp,
+            dest_stamp,
             file_name,
             is_move_op,
             source_size,
@@ -2206,12 +2278,20 @@ impl Needle3Engine {
         }
     }
 
-    pub fn apply_conflict_resolutions(&mut self, is_ko: bool) -> usize {
+    pub fn apply_conflict_resolutions(&mut self, i18n: &I18n) -> usize {
         let mut resolved = 0usize;
+        let mut skipped_changed = 0usize;
         let mut failed_names = Vec::new();
         let items = std::mem::take(&mut self.pending_conflicts);
 
         for item in items {
+            // Skip was chosen on purpose. A file that changed while this dialog
+            // was open is not moved or copied, and `move_path` itself still
+            // replaces a destination when called directly.
+            if item.chosen_decision != ConflictDecision::Skip && conflict_paths_changed(&item) {
+                skipped_changed += 1;
+                continue;
+            }
             match item.chosen_decision {
                 ConflictDecision::Skip => {
                     resolved += 1;
@@ -2244,28 +2324,8 @@ impl Needle3Engine {
             }
         }
 
-        let (class, persist, text) = if failed_names.is_empty() {
-            (
-                NoticeClass::Success,
-                false,
-                if is_ko {
-                    format!("✅ {resolved}건의 파일 이름 충돌을 처리했습니다.")
-                } else {
-                    format!("✅ Resolved {resolved} file conflicts.")
-                },
-            )
-        } else {
-            let names = failed_names.join(", ");
-            (
-                NoticeClass::Attention,
-                true,
-                if is_ko {
-                    format!("⚠ {resolved}건의 충돌을 처리했습니다. 처리하지 못한 파일: {names}")
-                } else {
-                    format!("⚠ Resolved {resolved} file conflicts. Could not finish: {names}")
-                },
-            )
-        };
+        let (class, persist, text) =
+            conflict_result_notice(i18n, resolved, skipped_changed, &failed_names);
         self.post_notice(Post {
             kind: NoticeKind::ConflictResolved,
             class,
@@ -3471,7 +3531,7 @@ impl Needle3Engine {
             )
             .clicked()
             {
-                if self.apply_conflict_resolutions(is_ko) > 0 {
+                if self.apply_conflict_resolutions(i18n) > 0 {
                     changed = true;
                 }
             }
@@ -8735,6 +8795,174 @@ mod tests {
         assert!(
             !ctx.has_requested_repaint(),
             "a closed window still asked for another frame"
+        );
+    }
+
+    fn conflict_item(
+        src: &std::path::Path,
+        dst: &std::path::Path,
+        is_move: bool,
+        decision: ConflictDecision,
+    ) -> ConflictItemAnalysis {
+        let mut item = Needle3Engine::analyze_conflict(src, dst, is_move, true);
+        item.chosen_decision = decision;
+        item
+    }
+
+    fn apply_ko(items: Vec<ConflictItemAnalysis>) -> String {
+        let mut engine = Needle3Engine::with_pending_conflicts(items);
+        let i18n = I18n::new(crate::config::Language::Korean);
+        let _ = engine.apply_conflict_resolutions(&i18n);
+        engine.status_line().unwrap_or("").to_string()
+    }
+
+    /// Another file takes the name. Its inode is allocated before the old one
+    /// is freed, so the id cannot be reused.
+    fn replace_file(path: &std::path::Path, bytes: &[u8]) {
+        let staging = path.with_extension("replacing");
+        fs::write(&staging, bytes).unwrap();
+        fs::rename(&staging, path).unwrap();
+    }
+
+    /// The source that was deleted is not moved. The source that stayed is.
+    #[test]
+    fn apply_skips_a_conflict_whose_source_was_removed_and_moves_the_other() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        let gone_src = left.join("a.txt");
+        let gone_dst = right.join("a.txt");
+        let keep_src = left.join("b.txt");
+        let keep_dst = right.join("b.txt");
+        fs::write(&gone_src, b"source-a").unwrap();
+        fs::write(&gone_dst, b"dest-a").unwrap();
+        fs::write(&keep_src, b"source-b").unwrap();
+        fs::write(&keep_dst, b"dest-b").unwrap();
+        let gone = conflict_item(
+            &gone_src,
+            &gone_dst,
+            true,
+            ConflictDecision::OverwriteWithSource,
+        );
+        let keep = conflict_item(
+            &keep_src,
+            &keep_dst,
+            true,
+            ConflictDecision::OverwriteWithSource,
+        );
+        fs::remove_file(&gone_src).unwrap();
+        let line = apply_ko(vec![gone, keep]);
+        assert_eq!(fs::read(&gone_dst).unwrap(), b"dest-a");
+        assert!(!gone_src.exists());
+        assert!(!keep_src.exists(), "the unchanged source was not moved");
+        assert_eq!(fs::read(&keep_dst).unwrap(), b"source-b");
+        let i18n = I18n::new(crate::config::Language::Korean);
+        assert!(line.contains(&i18n.status_conflicts_changed(1)), "{line}");
+        assert!(line.contains(&i18n.status_conflicts_resolved(1)), "{line}");
+    }
+
+    /// A different file at the source name is not moved or copied, including
+    /// when the choice was to keep both under a new name.
+    #[test]
+    fn apply_skips_a_conflict_whose_source_was_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        let src = left.join("a.txt");
+        let dst = right.join("a.txt");
+        let both_src = left.join("b.txt");
+        let both_dst = right.join("b.txt");
+        fs::write(&src, b"source-a").unwrap();
+        fs::write(&dst, b"dest-a").unwrap();
+        fs::write(&both_src, b"source-b").unwrap();
+        fs::write(&both_dst, b"dest-b").unwrap();
+        let overwrite = conflict_item(&src, &dst, true, ConflictDecision::OverwriteWithSource);
+        let keep_both = conflict_item(
+            &both_src,
+            &both_dst,
+            true,
+            ConflictDecision::KeepBothWithSuffix,
+        );
+        replace_file(&src, b"other-a");
+        replace_file(&both_src, b"other-b");
+        let line = apply_ko(vec![overwrite, keep_both]);
+        assert_eq!(fs::read(&src).unwrap(), b"other-a");
+        assert_eq!(fs::read(&dst).unwrap(), b"dest-a");
+        assert_eq!(fs::read(&both_src).unwrap(), b"other-b");
+        assert_eq!(fs::read(&both_dst).unwrap(), b"dest-b");
+        assert!(
+            !right.join("b_1.txt").exists(),
+            "keep-both still wrote a new file"
+        );
+        let i18n = I18n::new(crate::config::Language::Korean);
+        assert_eq!(line, i18n.status_conflicts_changed(2));
+    }
+
+    /// An overwrite does not replace a destination that changed after analysis.
+    /// A copy whose files did not change still replaces its destination.
+    #[test]
+    fn apply_skips_an_overwrite_when_the_destination_changed_and_copies_the_other() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        let changed_src = left.join("a.txt");
+        let changed_dst = right.join("a.txt");
+        let same_src = left.join("c.txt");
+        let same_dst = right.join("c.txt");
+        fs::write(&changed_src, b"source-a").unwrap();
+        fs::write(&changed_dst, b"dest-a").unwrap();
+        fs::write(&same_src, b"copy-me").unwrap();
+        fs::write(&same_dst, b"old-c").unwrap();
+        let changed = conflict_item(
+            &changed_src,
+            &changed_dst,
+            false,
+            ConflictDecision::OverwriteWithSource,
+        );
+        let same = conflict_item(
+            &same_src,
+            &same_dst,
+            false,
+            ConflictDecision::OverwriteWithSource,
+        );
+        fs::write(&changed_dst, b"replaced-dest-content").unwrap();
+        let line = apply_ko(vec![changed, same]);
+        assert_eq!(fs::read(&changed_src).unwrap(), b"source-a");
+        assert_eq!(fs::read(&changed_dst).unwrap(), b"replaced-dest-content");
+        assert_eq!(fs::read(&same_src).unwrap(), b"copy-me");
+        assert_eq!(fs::read(&same_dst).unwrap(), b"copy-me");
+        let i18n = I18n::new(crate::config::Language::Korean);
+        assert!(line.contains(&i18n.status_conflicts_changed(1)), "{line}");
+        assert!(line.contains(&i18n.status_conflicts_resolved(1)), "{line}");
+    }
+
+    /// Editing the same file is not a different file. The move still replaces
+    /// the destination. `move_path` is what does that replacement.
+    #[test]
+    fn an_in_place_edit_of_the_same_source_is_still_moved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        let src = left.join("a.txt");
+        let dst = right.join("a.txt");
+        fs::write(&src, b"source").unwrap();
+        fs::write(&dst, b"dest").unwrap();
+        let item = conflict_item(&src, &dst, true, ConflictDecision::OverwriteWithSource);
+        fs::write(&src, b"edited-same-file").unwrap();
+        let line = apply_ko(vec![item]);
+        assert!(!src.exists(), "the same file was not moved");
+        assert_eq!(fs::read(&dst).unwrap(), b"edited-same-file");
+        assert!(
+            !line.contains("바뀌어서"),
+            "an edit of the same file was skipped: {line}"
         );
     }
 
