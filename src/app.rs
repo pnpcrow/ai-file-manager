@@ -3758,8 +3758,16 @@ impl AiCommanderApp {
                                 }
                             });
                         }
+                        // The card draws the first ten paths and keeps that order.
+                        // Paths after those still count when they are already gone.
                         if targets.len() > 10 {
-                            crate::ui_kit::hint(ui, format!("… +{}", targets.len() - 10));
+                            let hidden = targets.len() - 10;
+                            let missing = targets
+                                .iter()
+                                .skip(10)
+                                .filter(|path| !path.exists())
+                                .count();
+                            crate::ui_kit::hint(ui, i18n.delete_hidden_rest(hidden, missing));
                         }
                     });
                     ui.add_space(10.0);
@@ -3778,6 +3786,11 @@ impl AiCommanderApp {
                         // the dialog opened: only paths still actionable on that same
                         // tab are removed. Focus may have moved since. A closed
                         // secondary window is not that tab.
+                        // Checked before `targets` moves into the intersection.
+                        // An empty intersection never calls `delete_path`, so the
+                        // loop alone cannot tell "already gone" from "left the list".
+                        let every_target_gone =
+                            !targets.is_empty() && targets.iter().all(|path| !path.exists());
                         let kept = match source {
                             DeleteOrigin::ContextRow => Some(targets),
                             DeleteOrigin::Selection => self
@@ -3803,13 +3816,19 @@ impl AiCommanderApp {
                                         Err(_) => {}
                                     }
                                 }
-                                // Every path was already missing. An empty intersection
-                                // is a different case: those files may still be on disk.
-                                self.status_text = if !still.is_empty()
+                                // A count of zero is not a result. Every path we could
+                                // still act on was already missing, or a refresh (an AI
+                                // result or a saved preview) dropped them from the list.
+                                // The empty intersection stays empty: files that are
+                                // still on disk are not deleted from here.
+                                self.status_text = if (!still.is_empty()
                                     && deleted == 0
-                                    && already_gone == still.len()
+                                    && already_gone == still.len())
+                                    || (still.is_empty() && every_target_gone)
                                 {
                                     i18n.delete_already_gone().to_string()
+                                } else if still.is_empty() {
+                                    i18n.delete_no_longer_listed().to_string()
                                 } else {
                                     i18n.status_deleted(deleted)
                                 };
@@ -11004,6 +11023,198 @@ mod range_selection_tests {
                 .any(|text| text == &i18n.dlg_delete_question(1)),
             "a file that is still there was left out of the count: {asked:?}"
         );
+    }
+
+    /// The card draws ten paths. The overflow line names how many of the rest
+    /// are already gone, and stays the plain count when none of them are.
+    #[test]
+    fn the_overflow_line_counts_hidden_paths_that_are_already_gone() {
+        let (_tmp, mut app) = many(15);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        tab_mut(&mut app, 0, 0).select_all_files();
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        let targets = match &app.modal {
+            ModalDialog::ConfirmDelete { targets, .. } => targets.clone(),
+            other => panic!("delete dialog did not open: {other:?}"),
+        };
+        assert!(
+            targets.len() > 10,
+            "the card has no hidden tail: {}",
+            targets.len()
+        );
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let hidden = targets.len() - 10;
+        let plain = shown_text(&mut app, &ctx);
+        assert!(
+            plain
+                .iter()
+                .any(|text| text == &i18n.delete_hidden_rest(hidden, 0)),
+            "the overflow line changed while every hidden path is still there: {plain:?}"
+        );
+        let shown_missing = targets[0].clone();
+        let hidden_missing: Vec<_> = targets.iter().skip(10).take(2).cloned().collect();
+        std::fs::remove_file(&shown_missing).unwrap();
+        for path in &hidden_missing {
+            std::fs::remove_file(path).unwrap();
+        }
+        let asked = shown_text(&mut app, &ctx);
+        let line = i18n.delete_hidden_rest(hidden, hidden_missing.len());
+        assert!(
+            asked.iter().any(|text| text == &line),
+            "hidden missing paths were left off the overflow line: {asked:?}"
+        );
+        assert!(
+            !asked
+                .iter()
+                .any(|text| text == &i18n.delete_hidden_rest(hidden, 0)),
+            "the overflow line ignored the hidden missing paths: {asked:?}"
+        );
+        assert_eq!(
+            asked
+                .iter()
+                .filter(|text| text.as_str() == i18n.delete_already_missing())
+                .count(),
+            1,
+            "a hidden path was marked on its own row: {asked:?}"
+        );
+        let shown_label = shown_missing.to_string_lossy().into_owned();
+        assert!(
+            asked.iter().any(|text| text == &shown_label),
+            "the drawn missing path left the card: {asked:?}"
+        );
+        for path in targets.iter().take(10) {
+            let label = path.to_string_lossy().into_owned();
+            assert!(
+                asked.iter().any(|text| text == &label),
+                "a drawn path left the card: {label}"
+            );
+        }
+        for path in targets.iter().skip(10) {
+            let label = path.to_string_lossy().into_owned();
+            assert!(
+                asked.iter().all(|text| text != &label),
+                "a hidden path was drawn on the card: {label}"
+            );
+        }
+        match &app.modal {
+            ModalDialog::ConfirmDelete { targets: now, .. } => {
+                assert_eq!(now, &targets, "the card reordered the paths");
+            }
+            other => panic!("the delete dialog closed: {other:?}"),
+        }
+    }
+
+    /// An AI result or a saved preview refreshes the list while the dialog is
+    /// open. Paths that are already gone leave the list, so the intersection
+    /// is empty. Confirm says they were already gone, not that zero items
+    /// were deleted, and does not remove a file that is still there.
+    #[test]
+    fn a_refresh_that_drops_missing_paths_says_they_were_already_gone() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt", "b.txt"]);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        let files = tmp.path().join("files");
+        std::fs::remove_file(files.join("a.txt")).unwrap();
+        std::fs::remove_file(files.join("b.txt")).unwrap();
+        app.window_mgr.refresh_all_windows(false);
+        let actionable = tab(&app, 0, 0).actionable_paths();
+        assert!(
+            !actionable.iter().any(|path| {
+                matches!(
+                    path.file_name().and_then(|name| name.to_str()),
+                    Some("a.txt" | "b.txt")
+                )
+            }),
+            "the missing paths are still in the intersection: {actionable:?}"
+        );
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let asked = shown_text(&mut app, &ctx);
+        assert!(
+            asked.iter().any(|text| text == i18n.delete_already_gone()),
+            "the question did not say the files were already gone: {asked:?}"
+        );
+        confirm_delete(&mut app, &ctx);
+        assert_eq!(app.status_text, i18n.delete_already_gone());
+        assert_ne!(app.status_text, i18n.status_deleted(0));
+        assert_ne!(app.status_text, i18n.delete_no_longer_listed());
+        for name in ["c.txt", "d.txt", "e.txt"] {
+            assert!(files.join(name).exists(), "{name} was deleted");
+        }
+        assert!(!files.join("a.txt").exists());
+        assert!(!files.join("b.txt").exists());
+    }
+
+    /// The same refresh drops a path from the list while the file is still on
+    /// disk, so the intersection is empty. Confirm must not delete it, and
+    /// must not report a zero count or that it was already gone.
+    #[test]
+    fn a_refresh_that_drops_listed_paths_says_they_left_the_list() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        let secret = tmp.path().join("files").join(".secret");
+        std::fs::write(&secret, b"x").unwrap();
+        app.config.layout.show_hidden_files = true;
+        app.window_mgr.refresh_all_windows(true);
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &[".secret"]);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        match &app.modal {
+            ModalDialog::ConfirmDelete { targets, .. } => {
+                assert_eq!(targets.len(), 1);
+                assert_eq!(targets[0], secret);
+            }
+            other => panic!("delete dialog did not open: {other:?}"),
+        }
+        app.config.layout.show_hidden_files = false;
+        app.window_mgr.refresh_all_windows(false);
+        assert!(
+            tab(&app, 0, 0)
+                .entries
+                .iter()
+                .all(|entry| entry.name != ".secret"),
+            "the file is still shown"
+        );
+        assert!(
+            tab(&app, 0, 0)
+                .actionable_paths()
+                .iter()
+                .all(|path| path != &secret),
+            "the file that left the list is still actionable"
+        );
+        assert!(secret.exists());
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        confirm_delete(&mut app, &ctx);
+        assert_eq!(app.status_text, i18n.delete_no_longer_listed());
+        assert_ne!(app.status_text, i18n.delete_already_gone());
+        assert_ne!(app.status_text, i18n.status_deleted(0));
+        assert!(secret.exists(), "confirm deleted a file that left the list");
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
+            assert!(
+                tmp.path().join("files").join(name).exists(),
+                "{name} was deleted"
+            );
+        }
     }
 
     /// Each tab keeps its own anchor. Switching tabs does not copy or wipe the other.

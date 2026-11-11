@@ -1093,6 +1093,43 @@ impl I18n {
         ])
     }
 
+    /// Confirm deleted nothing because a refresh took every target off the
+    /// list. Those files may still be on disk, so this is not "already gone".
+    pub fn delete_no_longer_listed(&self) -> &'static str {
+        self.pick([
+            "목록에서 빠져서 지우지 않았습니다",
+            "Nothing was deleted because they left the list",
+            "一覧から外れたため、削除しませんでした",
+            "已不在列表中，因此未删除",
+            "No se eliminó nada porque ya no están en la lista",
+            "Nichts gelöscht, weil sie nicht mehr in der Liste stehen",
+        ])
+    }
+
+    /// The `… +N` line when the delete card draws only the first paths.
+    /// `missing` is how many of the hidden tail are already gone. Zero keeps
+    /// the plain count.
+    pub fn delete_hidden_rest(&self, hidden: usize, missing: usize) -> String {
+        if missing == 0 {
+            return format!("… +{hidden}");
+        }
+        let note = match self.lang {
+            Language::Korean => format!("이미 없음 {missing}"),
+            Language::English => format!("{missing} already gone"),
+            Language::Japanese => format!("すでにありません {missing}"),
+            Language::ChineseSimplified => format!("已不存在 {missing}"),
+            Language::Spanish => {
+                if missing == 1 {
+                    "1 ya no está".to_string()
+                } else {
+                    format!("{missing} ya no están")
+                }
+            }
+            Language::German => format!("{missing} schon weg"),
+        };
+        format!("… +{hidden} ({note})")
+    }
+
     pub fn status_deleted(&self, n: usize) -> String {
         match self.lang {
             Language::Korean => format!("항목 {n}개를 삭제했습니다"),
@@ -2481,37 +2518,59 @@ mod u2_tests {
         }
     }
 
+    /// The delete-dialog sentences are the words on screen, not just distinct
+    /// from each other.
     #[test]
-    fn delete_already_gone_is_its_own_sentence_in_every_language() {
-        let gone: Vec<&str> = ALL
-            .iter()
-            .map(|lang| I18n::new(*lang).delete_already_gone())
-            .collect();
-        let marks: Vec<&str> = ALL
-            .iter()
-            .map(|lang| I18n::new(*lang).delete_already_missing())
-            .collect();
+    fn delete_dialog_sentences_are_pinned_in_every_language() {
+        let gone = [
+            "이미 없어서 지우지 않았습니다",
+            "Nothing was deleted because they are already gone",
+            "すでにないため、削除しませんでした",
+            "已经不存在，因此未删除",
+            "No se eliminó nada porque ya no estaban",
+            "Nichts gelöscht, weil sie schon weg waren",
+        ];
+        let marks = [
+            "이미 없음",
+            "already gone",
+            "すでにありません",
+            "已不存在",
+            "ya no está",
+            "schon weg",
+        ];
+        let left = [
+            "목록에서 빠져서 지우지 않았습니다",
+            "Nothing was deleted because they left the list",
+            "一覧から外れたため、削除しませんでした",
+            "已不在列表中，因此未删除",
+            "No se eliminó nada porque ya no están en la lista",
+            "Nichts gelöscht, weil sie nicht mehr in der Liste stehen",
+        ];
+        let hidden = [
+            "… +5 (이미 없음 2)",
+            "… +5 (2 already gone)",
+            "… +5 (すでにありません 2)",
+            "… +5 (已不存在 2)",
+            "… +5 (2 ya no están)",
+            "… +5 (2 schon weg)",
+        ];
         for (index, lang) in ALL.iter().enumerate() {
             let i18n = I18n::new(*lang);
-            let sentence = gone[index];
-            let mark = marks[index];
-            assert_ne!(sentence, i18n.dlg_delete_question(0), "{lang:?}");
-            assert_ne!(sentence, i18n.status_deleted(0), "{lang:?}");
-            assert!(!sentence.contains('0'), "{lang:?}: {sentence}");
-            assert!(sentence.len() > 8, "{lang:?}: {sentence}");
-            assert!(!mark.is_empty(), "{lang:?}");
-            assert_ne!(mark, sentence, "{lang:?}");
+            assert_eq!(i18n.delete_already_gone(), gone[index], "{lang:?}");
+            assert_eq!(i18n.delete_already_missing(), marks[index], "{lang:?}");
+            assert_eq!(i18n.delete_no_longer_listed(), left[index], "{lang:?}");
+            assert_eq!(i18n.delete_hidden_rest(5, 2), hidden[index], "{lang:?}");
+            assert_eq!(i18n.delete_hidden_rest(5, 0), "… +5", "{lang:?}");
+            assert_ne!(gone[index], i18n.status_deleted(0), "{lang:?}");
+            assert_ne!(gone[index], i18n.dlg_delete_question(0), "{lang:?}");
+            assert_ne!(left[index], i18n.status_deleted(0), "{lang:?}");
+            assert_ne!(left[index], gone[index], "{lang:?}");
+            assert_ne!(marks[index], gone[index], "{lang:?}");
         }
-        for (i, sentence) in gone.iter().enumerate() {
-            for other in &gone[i + 1..] {
-                assert_ne!(sentence, other);
-            }
-        }
-        for (i, mark) in marks.iter().enumerate() {
-            for other in &marks[i + 1..] {
-                assert_ne!(mark, other);
-            }
-        }
+        assert_eq!(
+            I18n::new(Language::Spanish).delete_hidden_rest(5, 1),
+            "… +5 (1 ya no está)"
+        );
     }
 
     #[test]
