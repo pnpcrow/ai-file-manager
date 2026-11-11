@@ -22,6 +22,16 @@ use eframe::egui;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+/// Where a delete confirmation was opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteOrigin {
+    /// The context menu of one row. Confirm deletes the stored paths.
+    ContextRow,
+    /// Keyboard, menu bar, or toolbar. Confirm intersects the stored paths
+    /// with that tab's `actionable_paths` at confirm time.
+    Selection,
+}
+
 #[derive(Debug, Clone)]
 pub enum ModalDialog {
     None,
@@ -42,6 +52,13 @@ pub enum ModalDialog {
     },
     ConfirmDelete {
         targets: Vec<PathBuf>,
+        /// A row's own menu deletes `targets` as stored. A keyboard, menu, or
+        /// toolbar delete keeps only paths still actionable on the opening tab.
+        source: DeleteOrigin,
+        /// Window, pane, and tab that opened this dialog. Indexes move; these do not.
+        window_id: usize,
+        pane: usize,
+        tab_id: u64,
     },
     ChecksumsView {
         items: Vec<FileChecksumInfo>,
@@ -77,7 +94,12 @@ enum DeferredPaneAction {
     CopyToOpposite(usize, usize),
     MoveToOpposite(usize, usize),
     StartRename(PathBuf, String),
-    ConfirmDelete(Vec<PathBuf>),
+    ConfirmDelete {
+        targets: Vec<PathBuf>,
+        window_id: usize,
+        pane: usize,
+        tab_id: u64,
+    },
     PackZip(PathBuf, Vec<PathBuf>),
     UnpackZip(PathBuf, PathBuf),
     ShowChecksums(Vec<PathBuf>),
@@ -627,6 +649,48 @@ impl AiCommanderApp {
         ctx.wants_keyboard_input() || self.modal_open()
     }
 
+    /// Opens a keyboard, menu, or toolbar delete for the tab active in `win_idx`.
+    /// An empty list does not open a dialog.
+    fn ask_selection_delete(&mut self, win_idx: usize, targets: Vec<PathBuf>) {
+        if targets.is_empty() {
+            return;
+        }
+        let Some(win) = self.window_mgr.windows.get(win_idx) else {
+            return;
+        };
+        let pane = win.active_pane.min(2);
+        let window_id = win.window_id;
+        let tab_id = win.panes[pane].active_tab().id;
+        self.modal = ModalDialog::ConfirmDelete {
+            targets,
+            source: DeleteOrigin::Selection,
+            window_id,
+            pane,
+            tab_id,
+        };
+    }
+
+    /// Paths a selection-delete may still remove, on the tab that opened it.
+    fn actionable_on_tab(
+        &self,
+        window_id: usize,
+        pane: usize,
+        tab_id: u64,
+    ) -> Option<Vec<PathBuf>> {
+        let window = self
+            .window_mgr
+            .windows
+            .iter()
+            .find(|window| window.window_id == window_id)?;
+        let tab = window
+            .panes
+            .get(pane)?
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)?;
+        Some(tab.actionable_paths())
+    }
+
     /// A dialog of the app or of the installer hub is open. The rest of the UI is
     /// drawn inert meanwhile.
     fn modal_open(&self) -> bool {
@@ -813,9 +877,7 @@ impl AiCommanderApp {
         if trigger_delete {
             if let Some(win) = self.window_mgr.windows.get(win_idx) {
                 let targets = win.active_pane().active_tab().actionable_paths();
-                if !targets.is_empty() {
-                    self.modal = ModalDialog::ConfirmDelete { targets };
-                }
+                self.ask_selection_delete(win_idx, targets);
             }
         }
         if trigger_new_tab {
@@ -956,9 +1018,7 @@ impl AiCommanderApp {
             ToolbarActionKind::Delete => {
                 if let Some(win) = self.window_mgr.windows.get(win_idx) {
                     let targets = win.active_pane().active_tab().actionable_paths();
-                    if !targets.is_empty() {
-                        self.modal = ModalDialog::ConfirmDelete { targets };
-                    }
+                    self.ask_selection_delete(win_idx, targets);
                 }
             }
             ToolbarActionKind::QuickPreview => {
@@ -2106,9 +2166,7 @@ impl AiCommanderApp {
                 {
                     if let Some(win) = self.window_mgr.windows.get(win_idx) {
                         let targets = win.active_pane().active_tab().actionable_paths();
-                        if !targets.is_empty() {
-                            self.modal = ModalDialog::ConfirmDelete { targets };
-                        }
+                        self.ask_selection_delete(win_idx, targets);
                     }
                 }
             });
@@ -3261,9 +3319,12 @@ impl AiCommanderApp {
                                         )
                                         .clicked()
                                 {
-                                    deferred_actions.push(DeferredPaneAction::ConfirmDelete(vec![
-                                        entry.path.clone(),
-                                    ]));
+                                    deferred_actions.push(DeferredPaneAction::ConfirmDelete {
+                                        targets: vec![entry.path.clone()],
+                                        window_id,
+                                        pane: pane_idx,
+                                        tab_id,
+                                    });
                                     ui.close_menu();
                                 }
 
@@ -3399,8 +3460,19 @@ impl AiCommanderApp {
                         problem: None,
                     };
                 }
-                DeferredPaneAction::ConfirmDelete(targets) => {
-                    self.modal = ModalDialog::ConfirmDelete { targets };
+                DeferredPaneAction::ConfirmDelete {
+                    targets,
+                    window_id,
+                    pane,
+                    tab_id,
+                } => {
+                    self.modal = ModalDialog::ConfirmDelete {
+                        targets,
+                        source: DeleteOrigin::ContextRow,
+                        window_id,
+                        pane,
+                        tab_id,
+                    };
                 }
                 DeferredPaneAction::PackZip(out_zip, sources) => {
                     if let Ok(cnt) = pack_to_zip(&sources, &out_zip) {
@@ -3637,8 +3709,18 @@ impl AiCommanderApp {
                     close_modal = true;
                 }
             }
-            ModalDialog::ConfirmDelete { targets } => {
+            ModalDialog::ConfirmDelete {
+                targets,
+                source,
+                window_id,
+                pane,
+                tab_id,
+            } => {
                 let targets = targets.clone();
+                let source = *source;
+                let window_id = *window_id;
+                let pane = *pane;
+                let tab_id = *tab_id;
                 let shown = crate::ui_kit::modal(ctx, "file_delete", 460.0, |ui| {
                     let p = crate::ui_kit::Palette::of(ui);
                     ui.horizontal(|ui| {
@@ -3671,31 +3753,37 @@ impl AiCommanderApp {
                 });
                 match shown.inner.flatten() {
                     Some(DialogChoice::Confirm) => {
-                        // The list was copied when the dialog opened. A file deleted
-                        // and recreated under the same name is no longer actionable.
-                        let idx = self
-                            .last_active
-                            .min(self.window_mgr.windows.len().saturating_sub(1));
-                        let current = self
-                            .window_mgr
-                            .windows
-                            .get(idx)
-                            .map(|win| win.active_pane().active_tab().actionable_paths())
-                            .unwrap_or_default();
-                        let still: Vec<_> = targets
-                            .iter()
-                            .filter(|path| current.iter().any(|live| live == *path))
-                            .cloned()
-                            .collect();
-                        let mut deleted = 0;
-                        for path in &still {
-                            if delete_path(path).is_ok() {
-                                deleted += 1;
+                        // A context-menu delete is that row, even when the cursor and
+                        // the marks are elsewhere. A selection delete was copied when
+                        // the dialog opened: only paths still actionable on that same
+                        // tab are removed. Focus may have moved since.
+                        let kept = match source {
+                            DeleteOrigin::ContextRow => Some(targets),
+                            DeleteOrigin::Selection => self
+                                .actionable_on_tab(window_id, pane, tab_id)
+                                .map(|current| {
+                                    targets
+                                        .into_iter()
+                                        .filter(|path| current.iter().any(|live| live == path))
+                                        .collect()
+                                }),
+                        };
+                        match kept {
+                            None => {
+                                self.status_text = i18n.status_delete_tab_missing().to_string();
                             }
-                        }
-                        self.status_text = i18n.status_deleted(deleted);
-                        if deleted > 0 {
-                            self.window_mgr.refresh_all_windows(show_hidden);
+                            Some(still) => {
+                                let mut deleted = 0;
+                                for path in &still {
+                                    if delete_path(path).is_ok() {
+                                        deleted += 1;
+                                    }
+                                }
+                                self.status_text = i18n.status_deleted(deleted);
+                                if deleted > 0 {
+                                    self.window_mgr.refresh_all_windows(show_hidden);
+                                }
+                            }
                         }
                         close_modal = true;
                     }
@@ -4719,6 +4807,20 @@ fn relaunch(exe: std::io::Result<PathBuf>, dir: Option<PathBuf>) -> Option<std::
     }
 }
 
+/// A selection-delete dialog opened on window 0's active tab.
+#[cfg(test)]
+fn selection_delete_dialog(app: &AiCommanderApp, targets: Vec<PathBuf>) -> ModalDialog {
+    let win = &app.window_mgr.windows[0];
+    let pane = win.active_pane.min(2);
+    ModalDialog::ConfirmDelete {
+        targets,
+        source: DeleteOrigin::Selection,
+        window_id: win.window_id,
+        pane,
+        tab_id: win.panes[pane].active_tab().id,
+    }
+}
+
 /// The app at `exe`, opening a window on `dir` (or its usual folder).
 fn relaunch_command(exe: PathBuf, dir: Option<PathBuf>) -> std::process::Command {
     let mut cmd = std::process::Command::new(exe);
@@ -5077,7 +5179,7 @@ mod shortcut_guard_tests {
         let (_tmp, file, mut app) = app_with_a_selected_file();
         press(&mut app, &[egui::Key::F8]);
         assert!(
-            matches!(&app.modal, ModalDialog::ConfirmDelete { targets } if *targets == vec![file])
+            matches!(&app.modal, ModalDialog::ConfirmDelete { targets, .. } if *targets == vec![file])
         );
     }
 
@@ -5157,7 +5259,7 @@ mod shortcut_guard_tests {
         app.needle3.runtime.dialog = None;
         press(&mut app, &[egui::Key::F8]);
         assert!(
-            matches!(&app.modal, ModalDialog::ConfirmDelete { targets } if *targets == vec![file])
+            matches!(&app.modal, ModalDialog::ConfirmDelete { targets, .. } if *targets == vec![file])
         );
     }
 }
@@ -5446,8 +5548,16 @@ mod modal_focus_tests {
         let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
         app.ai_settings.open = false;
         let file = tmp.path().join("files").join("a.txt");
+        let win = &app.window_mgr.windows[0];
+        let pane = win.active_pane.min(2);
+        let window_id = win.window_id;
+        let tab_id = win.panes[pane].active_tab().id;
         let delete = || super::ModalDialog::ConfirmDelete {
             targets: vec![file.clone()],
+            source: super::DeleteOrigin::Selection,
+            window_id,
+            pane,
+            tab_id,
         };
         app.modal = delete();
         let ctx = egui::Context::default();
@@ -5481,9 +5591,8 @@ mod modal_focus_tests {
                 .active_tab_mut()
                 .marked_paths
                 .insert(file.clone());
-            app.modal = super::ModalDialog::ConfirmDelete {
-                targets: vec![file.clone()],
-            };
+            let dialog = super::selection_delete_dialog(&app, vec![file.clone()]);
+            app.modal = dialog;
             let ctx = egui::Context::default();
             run(&mut app, &ctx, &[]);
             run(&mut app, &ctx, &[]);
@@ -5516,9 +5625,8 @@ mod modal_focus_tests {
             .active_tab_mut()
             .marked_paths
             .insert(file.clone());
-        app.modal = super::ModalDialog::ConfirmDelete {
-            targets: vec![file.clone()],
-        };
+        let dialog = super::selection_delete_dialog(&app, vec![file.clone()]);
+        app.modal = dialog;
         let ctx = egui::Context::default();
         run(&mut app, &ctx, &[]);
         run(&mut app, &ctx, &[]);
@@ -5575,9 +5683,8 @@ mod modal_focus_tests {
             let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
             app.ai_settings.open = false;
             let file = tmp.path().join("files").join("a.txt");
-            app.modal = super::ModalDialog::ConfirmDelete {
-                targets: vec![file.clone()],
-            };
+            let dialog = super::selection_delete_dialog(&app, vec![file.clone()]);
+            app.modal = dialog;
             let ctx = egui::Context::default();
             run(&mut app, &ctx, &[]);
             run(&mut app, &ctx, &[]);
@@ -5959,7 +6066,7 @@ mod dialog_handoff_tests {
         frame(&mut app, &ctx, &[], false);
         frame(&mut app, &ctx, &[egui::Key::F8], false);
         assert!(
-            matches!(&app.modal, ModalDialog::ConfirmDelete { targets } if *targets == vec![file])
+            matches!(&app.modal, ModalDialog::ConfirmDelete { targets, .. } if *targets == vec![file])
         );
         assert_eq!(
             app.dialog_handoff.as_ref().map(|h| h.opener),
@@ -6105,9 +6212,8 @@ mod dialog_handoff_tests {
         app.window_mgr.windows[1].open = false;
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, &[], true);
-        app.modal = ModalDialog::ConfirmDelete {
-            targets: vec![file.clone()],
-        };
+        let dialog = super::selection_delete_dialog(&app, vec![file.clone()]);
+        app.modal = dialog;
         frame(&mut app, &ctx, &[], true);
         frame(&mut app, &ctx, &[egui::Key::Escape], true);
         assert!(matches!(app.modal, ModalDialog::None));
@@ -9202,9 +9308,8 @@ mod keyboard_scroll_tests {
         let (_tmp, mut app) = thousand(PaneOrientation::SinglePane);
         let ctx = egui::Context::default();
         let before = warm(&mut app, &ctx, 0);
-        app.modal = ModalDialog::ConfirmDelete {
-            targets: Vec::new(),
-        };
+        let dialog = super::selection_delete_dialog(&app, Vec::new());
+        app.modal = dialog;
         run(&mut app, &ctx, &[egui::Key::End]);
         assert!(matches!(app.modal, ModalDialog::ConfirmDelete { .. }));
         assert_eq!(selected(&app, 0), 0);
@@ -9584,9 +9689,19 @@ mod range_selection_tests {
         at: egui::Pos2,
         modifiers: egui::Modifiers,
     ) {
+        pointer_click(app, ctx, at, egui::PointerButton::Primary, modifiers);
+    }
+
+    fn pointer_click(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        at: egui::Pos2,
+        button: egui::PointerButton,
+        modifiers: egui::Modifiers,
+    ) {
         let button = |pressed| egui::Event::PointerButton {
             pos: at,
-            button: egui::PointerButton::Primary,
+            button,
             pressed,
             modifiers,
         };
@@ -9709,7 +9824,7 @@ mod range_selection_tests {
             false,
         );
         match &app.modal {
-            ModalDialog::ConfirmDelete { targets } => {
+            ModalDialog::ConfirmDelete { targets, .. } => {
                 let got: Vec<_> = targets
                     .iter()
                     .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
@@ -10030,7 +10145,7 @@ mod range_selection_tests {
             false,
         );
         match &app.modal {
-            ModalDialog::ConfirmDelete { targets } => {
+            ModalDialog::ConfirmDelete { targets, .. } => {
                 let got: Vec<_> = targets
                     .iter()
                     .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
@@ -10277,7 +10392,7 @@ mod range_selection_tests {
             false,
         );
         match &app.modal {
-            ModalDialog::ConfirmDelete { targets } => {
+            ModalDialog::ConfirmDelete { targets, .. } => {
                 let got: Vec<_> = targets
                     .iter()
                     .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
@@ -10333,7 +10448,7 @@ mod range_selection_tests {
             false,
         );
         match &app.modal {
-            ModalDialog::ConfirmDelete { targets } => {
+            ModalDialog::ConfirmDelete { targets, .. } => {
                 let got: Vec<_> = targets
                     .iter()
                     .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
@@ -10413,7 +10528,7 @@ mod range_selection_tests {
             false,
         );
         match &app.modal {
-            ModalDialog::ConfirmDelete { targets } => {
+            ModalDialog::ConfirmDelete { targets, .. } => {
                 let got: Vec<_> = targets
                     .iter()
                     .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
@@ -10475,6 +10590,166 @@ mod range_selection_tests {
         let file = tmp.path().join("files").join("a.txt");
         confirm_delete(&mut app, &ctx);
         assert!(!file.exists(), "a marked file survived confirm");
+    }
+
+    fn mark_names(app: &mut AiCommanderApp, win: usize, pane: usize, names: &[&str]) {
+        let tab = app.window_mgr.windows[win].panes[pane].active_tab_mut();
+        for name in names {
+            let path = tab
+                .entries
+                .iter()
+                .find(|entry| entry.name == *name)
+                .unwrap_or_else(|| panic!("{name} is not in window {win} pane {pane}"))
+                .path
+                .clone();
+            tab.marked_paths.insert(path);
+        }
+    }
+
+    fn right_click_row(app: &mut AiCommanderApp, ctx: &egui::Context, name: &str) {
+        let update = tree(app, ctx);
+        let at = centers(&update, name, egui::accesskit::Role::Button);
+        assert_eq!(at.len(), 1, "row {name}");
+        pointer_click(
+            app,
+            ctx,
+            at[0],
+            egui::PointerButton::Secondary,
+            egui::Modifiers::NONE,
+        );
+    }
+
+    /// A right-click delete removes that row when the marks and the cursor are elsewhere.
+    #[test]
+    fn a_right_click_deletes_an_unmarked_row() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt", "b.txt"]);
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            tab.selected_idx = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "c.txt")
+                .unwrap();
+        }
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt"]);
+        assert_eq!(cursor(&app, 0, 0), "c.txt");
+        right_click_row(&mut app, &ctx, "e.txt");
+        let delete = crate::i18n::I18n::new(app.config.language).fn_f8_delete();
+        click_named(
+            &mut app,
+            &ctx,
+            delete,
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        let file = tmp.path().join("files").join("e.txt");
+        match &app.modal {
+            ModalDialog::ConfirmDelete {
+                targets,
+                source,
+                pane,
+                ..
+            } => {
+                assert_eq!(*source, super::DeleteOrigin::ContextRow);
+                assert_eq!(*pane, 0);
+                let got: Vec<_> = targets
+                    .iter()
+                    .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                    .collect();
+                assert_eq!(got, ["e.txt"]);
+            }
+            other => panic!("right-click did not ask to delete e.txt: {other:?}"),
+        }
+        confirm_delete(&mut app, &ctx);
+        assert!(!file.exists(), "the right-clicked row was not deleted");
+        assert!(tmp.path().join("files").join("a.txt").exists());
+        assert!(tmp.path().join("files").join("b.txt").exists());
+        assert!(tmp.path().join("files").join("c.txt").exists());
+        assert_eq!(
+            app.status_text,
+            crate::i18n::I18n::new(app.config.language).status_deleted(1)
+        );
+    }
+
+    /// A keyboard delete stays on the tab that opened it after focus moves,
+    /// and still skips a path that tab no longer has marked.
+    #[test]
+    fn confirming_a_selection_delete_follows_the_tab_that_opened_it() {
+        let (tmp, mut app) = sample(PaneOrientation::HorizontalDual);
+        let ctx = egui::Context::default();
+        let files = app.window_mgr.windows[0].panes[0]
+            .active_tab()
+            .current_dir
+            .clone();
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(files.clone(), false);
+        let second = app.open_window(0, Some(files));
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt", "b.txt"]);
+        mark_names(&mut app, 0, 1, &["e.txt"]);
+        mark_names(&mut app, second, 0, &["c.txt"]);
+        app.window_mgr.windows[0].active_pane = 0;
+        app.last_active = 0;
+        let opening = app.window_mgr.windows[0].panes[0].active_tab().id;
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        match &app.modal {
+            ModalDialog::ConfirmDelete {
+                targets,
+                source,
+                window_id,
+                pane,
+                tab_id,
+            } => {
+                assert_eq!(*source, super::DeleteOrigin::Selection);
+                assert_eq!(*window_id, app.window_mgr.windows[0].window_id);
+                assert_eq!(*pane, 0);
+                assert_eq!(*tab_id, opening);
+                let got: Vec<_> = targets
+                    .iter()
+                    .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                    .collect();
+                assert_eq!(got, ["a.txt", "b.txt"]);
+            }
+            other => panic!("delete did not open on the marked tab: {other:?}"),
+        }
+        let file = tmp.path().join("files").join("a.txt");
+        std::fs::remove_file(&file).unwrap();
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(false);
+        std::fs::write(&file, b"new").unwrap();
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(false);
+        assert!(
+            !stored_mark_names(&app, 0, 0)
+                .iter()
+                .any(|name| name == "a.txt"),
+            "the recreated file is still marked on the opening tab"
+        );
+        app.window_mgr.windows[0].active_pane = 1;
+        app.last_active = second;
+        confirm_delete(&mut app, &ctx);
+        assert!(
+            file.exists(),
+            "confirm deleted a.txt, which the opening tab no longer marks"
+        );
+        assert!(
+            !tmp.path().join("files").join("b.txt").exists(),
+            "b.txt stayed marked on the opening tab and was not deleted"
+        );
+        assert!(tmp.path().join("files").join("e.txt").exists());
+        assert!(tmp.path().join("files").join("c.txt").exists());
     }
 
     /// Each tab keeps its own anchor. Switching tabs does not copy or wipe the other.

@@ -1056,6 +1056,18 @@ impl I18n {
         }
     }
 
+    /// The tab that opened a delete dialog is gone, so nothing is deleted.
+    pub fn status_delete_tab_missing(&self) -> &'static str {
+        self.pick([
+            "삭제를 연 탭이 없어서 아무것도 지우지 않았습니다",
+            "Nothing was deleted because the tab that opened this dialog is gone",
+            "削除を開いたタブがないため、何も削除しませんでした",
+            "找不到打开删除的标签，因此未删除任何内容",
+            "No se eliminó nada porque ya no está la pestaña que abrió este diálogo",
+            "Nichts gelöscht: Der Tab, der diesen Dialog geöffnet hat, ist weg",
+        ])
+    }
+
     pub fn status_deleted(&self, n: usize) -> String {
         match self.lang {
             Language::Korean => format!("항목 {n}개를 삭제했습니다"),
@@ -2679,6 +2691,7 @@ mod u2_tests {
             I18n::status_items,
             I18n::status_selected,
             I18n::selection_keys_hint,
+            I18n::status_delete_tab_missing,
             I18n::mode_explorer,
             I18n::mode_commander,
             I18n::mode_commander3,
