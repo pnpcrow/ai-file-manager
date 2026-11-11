@@ -10673,6 +10673,26 @@ mod range_selection_tests {
         run(app, ctx);
     }
 
+    /// The label of the widget that has the keyboard focus after the last frame.
+    fn focused_label(ctx: &egui::Context) -> Option<String> {
+        let id = ctx.memory(|m| m.focused())?;
+        ctx.viewport(|vp| vp.prev_pass.widgets.info(id).and_then(|i| i.label.clone()))
+    }
+
+    /// The delete dialog's confirm button. Cancel is focused when the dialog
+    /// opens, and one Tab lands on the other button. That button's name is
+    /// not the window chrome's Close, which can share the same word.
+    ///
+    /// Widget labels are kept only while interactive widgets are shown, which
+    /// is how the delete-button focus test reads them.
+    fn confirm_button_label(app: &mut AiCommanderApp, ctx: &egui::Context) -> Option<String> {
+        ctx.style_mut(|style| style.debug.show_interactive_widgets = true);
+        run(app, ctx);
+        run(app, ctx);
+        press(app, ctx, Some(egui::Key::Tab), egui::Modifiers::NONE, false);
+        focused_label(ctx)
+    }
+
     /// The dialog keeps its original list, but confirm only deletes paths that are
     /// still actionable. A recreated file whose mark was cleared stays on disk.
     /// A file that is still marked is deleted.
@@ -11380,11 +11400,21 @@ mod range_selection_tests {
             !asked.iter().any(|text| text == i18n.dlg_delete_button()),
             "an empty intersection still offered a permanent delete: {asked:?}"
         );
-        assert!(
-            asked.iter().any(|text| text == i18n.common_close()),
-            "there was no close button: {asked:?}"
+        // The window chrome is also named Close. This is the dialog's own
+        // confirm button, the one Tab reaches after Cancel.
+        assert_eq!(
+            confirm_button_label(&mut app, &ctx).as_deref(),
+            Some(i18n.common_close()),
+            "the confirm button is not Close"
         );
-        confirm_delete(&mut app, &ctx);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Enter),
+            egui::Modifiers::NONE,
+            false,
+        );
+        run(&mut app, &ctx);
         assert_eq!(app.status_text, phrase);
         assert_ne!(app.status_text, i18n.delete_already_gone());
         assert_ne!(app.status_text, i18n.status_deleted(0));
@@ -11497,6 +11527,11 @@ mod range_selection_tests {
 
     /// Puts `path` into mode `0o555` until dropped, so a delete inside it fails
     /// and the temporary directory can still be removed afterwards.
+    ///
+    /// Root, and anyone else with `CAP_DAC_OVERRIDE`, ignores that mode and
+    /// can still unlink. A caller writes a probe file first, locks, then
+    /// [`unlink_is_blocked`]. When the probe is gone the permission did not
+    /// hold, and the test skips instead of expecting a failure it cannot see.
     #[cfg(unix)]
     struct ReadonlyDir {
         path: std::path::PathBuf,
@@ -11512,6 +11547,13 @@ mod range_selection_tests {
             std::fs::set_permissions(&path, perms).unwrap();
             Self { path }
         }
+    }
+
+    /// `probe` was created inside the directory before it was set to `0o555`.
+    /// True only when removing it is refused and the file is still there.
+    #[cfg(unix)]
+    fn unlink_is_blocked(probe: &std::path::Path) -> bool {
+        std::fs::remove_file(probe).is_err() && probe.exists()
     }
 
     #[cfg(unix)]
@@ -11543,7 +11585,18 @@ mod range_selection_tests {
             false,
         );
         let files = tmp.path().join("files");
+        let probe = files.join(".unlink-probe");
+        std::fs::write(&probe, b"p").unwrap();
         let _readonly = ReadonlyDir::lock(&files);
+        // The probe was written before the lock. If it is gone, this process
+        // can still delete (CAP_DAC_OVERRIDE) and the failure count below
+        // would not happen.
+        if !unlink_is_blocked(&probe) {
+            eprintln!(
+                "skipping a_delete_that_fails_for_every_file_reports_the_failures: mode 0o555 did not stop unlink"
+            );
+            return;
+        }
         let i18n = crate::i18n::I18n::new(app.config.language);
         let asked = shown_text(&mut app, &ctx);
         assert!(
@@ -11583,7 +11636,17 @@ mod range_selection_tests {
             egui::Modifiers::NONE,
             false,
         );
+        let probe = locked.join(".unlink-probe");
+        std::fs::write(&probe, b"p").unwrap();
         let _readonly = ReadonlyDir::lock(&locked);
+        // Same probe as the all-fail test: a directory of mode 0o555 does not
+        // stop root from removing what is inside it.
+        if !unlink_is_blocked(&probe) {
+            eprintln!(
+                "skipping a_delete_that_fails_for_some_files_reports_both_counts: mode 0o555 did not stop unlink"
+            );
+            return;
+        }
         let i18n = crate::i18n::I18n::new(app.config.language);
         let asked = shown_text(&mut app, &ctx);
         assert!(
