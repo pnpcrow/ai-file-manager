@@ -3638,6 +3638,7 @@ impl AiCommanderApp {
                 }
             }
             ModalDialog::ConfirmDelete { targets } => {
+                let targets = targets.clone();
                 let shown = crate::ui_kit::modal(ctx, "file_delete", 460.0, |ui| {
                     let p = crate::ui_kit::Palette::of(ui);
                     ui.horizontal(|ui| {
@@ -3670,14 +3671,32 @@ impl AiCommanderApp {
                 });
                 match shown.inner.flatten() {
                     Some(DialogChoice::Confirm) => {
+                        // The list was copied when the dialog opened. A file deleted
+                        // and recreated under the same name is no longer actionable.
+                        let idx = self
+                            .last_active
+                            .min(self.window_mgr.windows.len().saturating_sub(1));
+                        let current = self
+                            .window_mgr
+                            .windows
+                            .get(idx)
+                            .map(|win| win.active_pane().active_tab().actionable_paths())
+                            .unwrap_or_default();
+                        let still: Vec<_> = targets
+                            .iter()
+                            .filter(|path| current.iter().any(|live| live == *path))
+                            .cloned()
+                            .collect();
                         let mut deleted = 0;
-                        for t in targets.iter() {
-                            if delete_path(t).is_ok() {
+                        for path in &still {
+                            if delete_path(path).is_ok() {
                                 deleted += 1;
                             }
                         }
                         self.status_text = i18n.status_deleted(deleted);
-                        self.window_mgr.refresh_all_windows(show_hidden);
+                        if deleted > 0 {
+                            self.window_mgr.refresh_all_windows(show_hidden);
+                        }
                         close_modal = true;
                     }
                     Some(DialogChoice::Cancel) => close_modal = true,
@@ -10340,6 +10359,112 @@ mod range_selection_tests {
         click_row(&mut app, &ctx, "e.txt", egui::Modifiers::NONE);
         click_row(&mut app, &ctx, "e.txt", shift());
         assert_eq!(marked(&app, 0, 0), ["e.txt"]);
+    }
+
+    fn confirm_delete(app: &mut AiCommanderApp, ctx: &egui::Context) {
+        run(app, ctx);
+        run(app, ctx);
+        press(app, ctx, Some(egui::Key::Tab), egui::Modifiers::NONE, false);
+        press(
+            app,
+            ctx,
+            Some(egui::Key::Enter),
+            egui::Modifiers::NONE,
+            false,
+        );
+        run(app, ctx);
+    }
+
+    /// The dialog keeps its original list, but confirm only deletes paths that are
+    /// still actionable. A recreated file whose mark was cleared stays on disk.
+    /// A file that is still marked is deleted.
+    #[test]
+    fn confirming_delete_leaves_a_recreated_file_whose_mark_is_gone() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            let keep: Vec<_> = tab
+                .entries
+                .iter()
+                .filter(|entry| entry.name == "a.txt" || entry.name == "b.txt")
+                .map(|entry| entry.path.clone())
+                .collect();
+            for path in keep {
+                tab.marked_paths.insert(path);
+            }
+        }
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        match &app.modal {
+            ModalDialog::ConfirmDelete { targets } => {
+                let got: Vec<_> = targets
+                    .iter()
+                    .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                    .collect();
+                assert_eq!(got, ["a.txt", "b.txt"]);
+            }
+            other => panic!("delete dialog did not open: {other:?}"),
+        }
+        let file = tmp.path().join("files").join("a.txt");
+        let other = tmp.path().join("files").join("b.txt");
+        std::fs::remove_file(&file).unwrap();
+        tab_mut(&mut app, 0, 0).refresh(false);
+        std::fs::write(&file, b"new").unwrap();
+        tab_mut(&mut app, 0, 0).refresh(false);
+        assert!(
+            !stored_mark_names(&app, 0, 0)
+                .iter()
+                .any(|name| name == "a.txt"),
+            "the recreated file is still marked"
+        );
+        assert!(stored_mark_names(&app, 0, 0)
+            .iter()
+            .any(|name| name == "b.txt"));
+        confirm_delete(&mut app, &ctx);
+        assert!(
+            file.exists(),
+            "confirm deleted the new a.txt that is no longer marked"
+        );
+        assert!(
+            !other.exists(),
+            "the file that stayed marked was not deleted"
+        );
+    }
+
+    /// Marks that are still current are deleted when the dialog is confirmed.
+    #[test]
+    fn confirming_delete_removes_files_that_stay_marked() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            let path = tab
+                .entries
+                .iter()
+                .find(|entry| entry.name == "a.txt")
+                .unwrap()
+                .path
+                .clone();
+            tab.marked_paths.insert(path);
+        }
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        let file = tmp.path().join("files").join("a.txt");
+        confirm_delete(&mut app, &ctx);
+        assert!(!file.exists(), "a marked file survived confirm");
     }
 
     /// Each tab keeps its own anchor. Switching tabs does not copy or wipe the other.
