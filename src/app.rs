@@ -3727,7 +3727,8 @@ impl AiCommanderApp {
                         crate::ui_icons::icon(ui, VectorIcon::Delete, 18.0, p.danger);
                         crate::ui_kit::title(ui, i18n.dlg_delete(), None);
                     });
-                    crate::ui_kit::hint(ui, i18n.dlg_delete_question(targets.len()));
+                    let present = targets.iter().filter(|path| path.exists()).count();
+                    crate::ui_kit::hint(ui, i18n.dlg_delete_question(present));
                     ui.add_space(6.0);
                     crate::ui_kit::card(ui, |ui| {
                         for t in targets.iter().take(10) {
@@ -3775,7 +3776,7 @@ impl AiCommanderApp {
                             Some(still) => {
                                 let mut deleted = 0;
                                 for path in &still {
-                                    if delete_path(path).is_ok() {
+                                    if delete_path(path) == Ok(true) {
                                         deleted += 1;
                                     }
                                 }
@@ -9438,7 +9439,9 @@ mod keyboard_scroll_tests {
 ///
 /// The cursor (`selected_idx`) stays a single row. Marks are the multi-selection.
 /// A plain click clears the marks, selects that file, and moves the anchor.
-/// An arrow key with no modifier only moves the cursor and leaves the marks.
+/// A click on `..` clears the marks and the anchor.
+/// Up and down with no modifier only move the cursor and leave the marks.
+/// Left and right change the pane and leave the marks.
 #[cfg(test)]
 mod range_selection_tests {
     use super::{pane_scroll_salt, AiCommanderApp, ModalDialog};
@@ -10590,6 +10593,52 @@ mod range_selection_tests {
         let file = tmp.path().join("files").join("a.txt");
         confirm_delete(&mut app, &ctx);
         assert!(!file.exists(), "a marked file survived confirm");
+    }
+
+    fn shown_text(app: &mut AiCommanderApp, ctx: &egui::Context) -> Vec<String> {
+        tree(app, ctx)
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.name().map(|name| name.to_string()))
+            .collect()
+    }
+
+    /// A path that is already gone is left out of the question and the success count.
+    #[test]
+    fn a_missing_file_is_not_counted_as_deleted() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt", "b.txt"]);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        let gone = tmp.path().join("files").join("a.txt");
+        let kept = tmp.path().join("files").join("b.txt");
+        std::fs::remove_file(&gone).unwrap();
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let asked = shown_text(&mut app, &ctx);
+        assert!(
+            asked
+                .iter()
+                .any(|text| text == &i18n.dlg_delete_question(1)),
+            "the question still counted a.txt, which is already gone: {asked:?}"
+        );
+        confirm_delete(&mut app, &ctx);
+        assert!(!kept.exists(), "b.txt was not deleted");
+        assert!(
+            !gone.exists(),
+            "confirm recreated the file that was already gone"
+        );
+        assert_eq!(
+            app.status_text,
+            i18n.status_deleted(1),
+            "a file that was already gone was counted as deleted"
+        );
     }
 
     fn mark_names(app: &mut AiCommanderApp, win: usize, pane: usize, names: &[&str]) {

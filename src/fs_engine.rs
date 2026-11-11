@@ -382,7 +382,7 @@ pub fn move_path(src: &Path, dst: &Path) -> Result<(), String> {
     }
     // Fallback for cross-volume moves
     copy_path_recursive(src, dst)?;
-    delete_path(src)
+    delete_path(src).map(|_| ())
 }
 
 /// Why the rename dialog cannot use a new name.
@@ -503,15 +503,19 @@ fn same_entry(_: &Path, _: &Path) -> bool {
     false
 }
 
-pub fn delete_path(target: &Path) -> Result<(), String> {
+/// `Ok(true)` is a file this call removed. `Ok(false)` means it was already gone.
+pub fn delete_path(target: &Path) -> Result<bool, String> {
     if !target.exists() {
-        return Ok(());
+        return Ok(false);
     }
     if target.is_dir() {
-        fs::remove_dir_all(target).map_err(|e| format!("Failed to remove dir {}: {}", target.display(), e))
+        fs::remove_dir_all(target)
+            .map_err(|e| format!("Failed to remove dir {}: {}", target.display(), e))?;
     } else {
-        fs::remove_file(target).map_err(|e| format!("Failed to remove file {}: {}", target.display(), e))
+        fs::remove_file(target)
+            .map_err(|e| format!("Failed to remove file {}: {}", target.display(), e))?;
     }
+    Ok(true)
 }
 
 pub fn create_directory(dir_path: &Path) -> Result<(), String> {
