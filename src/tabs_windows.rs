@@ -350,9 +350,9 @@ impl TabState {
     fn retain_visible_marks(&mut self) {
         let before = self.marked_paths.len();
         self.marked_paths.retain(|path| {
-            self.entries.iter().any(|entry| {
-                entry.category != FileCategory::ParentDir && entry.path == *path
-            })
+            self.entries
+                .iter()
+                .any(|entry| entry.category != FileCategory::ParentDir && entry.path == *path)
         });
         if self.marked_paths.len() != before {
             self.forget_shift_range();
