@@ -1005,7 +1005,12 @@ mod tests {
                 .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(got, expected, "delta {delta}: {}", names(&got).join(","));
+        assert_eq!(
+            got,
+            expected,
+            "sizes {sizes:?} delta {delta}: {}",
+            names(&got).join(",")
+        );
         (names(&got), names(&expected))
     }
 
@@ -1026,24 +1031,51 @@ mod tests {
         assert_eq!(down, ["b.txt", "a.txt", "d.txt", "e.txt"]);
     }
 
-    /// Every size order of a,b,c that leaves d at the same index, both directions.
+    /// Sizes of a,b,c,d,e. `d` is 40, so exactly three of the others are smaller
+    /// and `d` stays at the same index. All 24 orders of {10, 20, 30, 50}.
+    fn end_index_layouts() -> [[usize; 5]; 24] {
+        [
+            [10, 20, 30, 40, 50],
+            [10, 20, 50, 40, 30],
+            [10, 30, 20, 40, 50],
+            [10, 30, 50, 40, 20],
+            [10, 50, 20, 40, 30],
+            [10, 50, 30, 40, 20],
+            [20, 10, 30, 40, 50],
+            [20, 10, 50, 40, 30],
+            [20, 30, 10, 40, 50],
+            [20, 30, 50, 40, 10],
+            [20, 50, 10, 40, 30],
+            [20, 50, 30, 40, 10],
+            [30, 10, 20, 40, 50],
+            [30, 10, 50, 40, 20],
+            [30, 20, 10, 40, 50],
+            [30, 20, 50, 40, 10],
+            [30, 50, 10, 40, 20],
+            [30, 50, 20, 40, 10],
+            [50, 10, 20, 40, 30],
+            [50, 10, 30, 40, 20],
+            [50, 20, 10, 40, 30],
+            [50, 20, 30, 40, 10],
+            [50, 30, 10, 40, 20],
+            [50, 30, 20, 40, 10],
+        ]
+    }
+
+    /// Every size order that leaves d at the same index, both directions.
+    /// Fixing e as the largest only covers 6 of these 24.
     #[test]
     fn every_size_order_that_keeps_the_end_index_matches_a_full_recompute() {
-        let perms = [
-            [10usize, 20, 30],
-            [10, 30, 20],
-            [20, 10, 30],
-            [20, 30, 10],
-            [30, 10, 20],
-            [30, 20, 10],
-        ];
-        for sizes_abc in perms {
+        let layouts = end_index_layouts();
+        assert_eq!(layouts.len(), 24);
+        assert!(layouts.contains(&[10, 20, 50, 40, 30]));
+        for sizes in layouts {
             let layout = [
-                ("a.txt", sizes_abc[0]),
-                ("b.txt", sizes_abc[1]),
-                ("c.txt", sizes_abc[2]),
-                ("d.txt", 40),
-                ("e.txt", 50),
+                ("a.txt", sizes[0]),
+                ("b.txt", sizes[1]),
+                ("c.txt", sizes[2]),
+                ("d.txt", sizes[3]),
+                ("e.txt", sizes[4]),
             ];
             shift_after_size_sort(&layout, -1);
             shift_after_size_sort(&layout, 1);
