@@ -1867,14 +1867,17 @@ mod tests {
     #[test]
     fn an_unreadable_instance_file_is_another_users() {
         use std::os::unix::fs::PermissionsExt;
-        if imp::euid() == 0 {
-            return; // root reads it anyway
-        }
         let (_tmp, layout) = layout();
         let _held = lock_only(&layout).unwrap().unwrap();
         let f = layout.instance_info_file();
         std::fs::write(&f, b"{}").unwrap();
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if !crate::test_perm::skip_unless_unreadable(
+            &f,
+            "an_unreadable_instance_file_is_another_users",
+        ) {
+            return;
+        }
         assert!(matches!(
             start(Some(&layout), &open(abs())),
             Start::Refused(Refusal::OtherPrivileges)
@@ -1888,14 +1891,14 @@ mod tests {
     #[test]
     fn a_read_only_lock_file_still_locks() {
         use std::os::unix::fs::PermissionsExt;
-        if imp::euid() == 0 {
-            return;
-        }
         let (_tmp, layout) = layout();
         let f = layout.instance_lock_file();
         std::fs::create_dir_all(f.parent().unwrap()).unwrap();
         std::fs::write(&f, b"").unwrap();
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if !crate::test_perm::skip_unless_unwritable(&f, "a_read_only_lock_file_still_locks") {
+            return;
+        }
         let Start::Primary(primary) = start(Some(&layout), &open(abs())) else {
             panic!("expected the main process");
         };
@@ -1911,14 +1914,17 @@ mod tests {
     #[test]
     fn a_lock_file_that_cannot_be_opened_names_the_file() {
         use std::os::unix::fs::PermissionsExt;
-        if imp::euid() == 0 {
-            return; // root opens it anyway
-        }
         let (_tmp, layout) = layout();
         let f = layout.instance_lock_file();
         std::fs::create_dir_all(f.parent().unwrap()).unwrap();
         std::fs::write(&f, b"").unwrap();
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if !crate::test_perm::skip_unless_unreadable(
+            &f,
+            "a_lock_file_that_cannot_be_opened_names_the_file",
+        ) {
+            return;
+        }
         let t = Instant::now();
         match start(Some(&layout), &open(abs())) {
             Start::Unlocked(why) => {

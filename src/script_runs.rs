@@ -1423,7 +1423,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_trash_does_not_cross_drives_and_leaves_the_original_whole() {
-        use std::os::unix::fs::PermissionsExt;
         let Some(other) = other_volume_dir() else {
             eprintln!("no second volume; skipped");
             return;
@@ -1433,18 +1432,13 @@ mod tests {
         let locked = f.root.join("docs/locked");
         fs::create_dir(&locked).unwrap();
         fs::write(locked.join("c.txt"), "c").unwrap();
-        let Some(_readonly) = crate::test_perm::readonly_dir_or_skip(
-            &locked,
-            "the_trash_does_not_cross_drives_and_leaves_the_original_whole",
-        ) else {
-            return;
-        };
+        // Rename onto another drive fails and leaves the source. The folder
+        // mode is not what keeps the original whole.
         assert!(!same_volume(&f.root, &runs));
         let p = plan("rm -r docs", &f.root, Shell::Sh);
         let r = prepare(&p, &f.root, &runs).unwrap();
         let dir = r.dir.clone();
         let log = finish(r, &p, true, false);
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(log.entries, vec![]);
         assert!(log.notes[0].contains("another drive"), "{:?}", log.notes);
         assert!(!log.notes[0].contains("app data"), "{:?}", log.notes);

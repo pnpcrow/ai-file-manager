@@ -2501,7 +2501,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_trash_to_another_drive_is_refused_and_moves_nothing() {
-        use std::os::unix::fs::PermissionsExt;
         let Some(other) = script_runs::other_volume_dir() else {
             eprintln!("no second volume; skipped");
             return;
@@ -2511,12 +2510,8 @@ mod tests {
         let locked = f.root.join("docs/locked");
         fs::create_dir(&locked).unwrap();
         fs::write(locked.join("c.txt"), "c").unwrap();
-        let Some(_readonly) = crate::test_perm::readonly_dir_or_skip(
-            &locked,
-            "a_trash_to_another_drive_is_refused_and_moves_nothing",
-        ) else {
-            return;
-        };
+        // The refusal is the other drive, checked before anything is moved.
+        // A read-only folder is not what these assertions depend on.
         let before = tree(&f.root);
         let text = plan(r#"{"op":"mkdir","path":"n"},{"op":"trash","path":"docs"}"#);
         let c = check_in(&text, &f.root, Some(&runs));
@@ -2546,7 +2541,6 @@ mod tests {
         assert!(c.can_run());
         let e = execute(&c, &runs, &AtomicBool::new(false), false).unwrap_err();
         assert!(e.to_string().contains("another drive"), "{e}");
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(tree(&f.root), before);
         assert_eq!(read(f.root.join("docs/locked/c.txt")), "c");
         assert!(!runs.exists());
