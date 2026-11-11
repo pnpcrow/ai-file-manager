@@ -784,9 +784,16 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let current = own.index_key().unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
-            assert_eq!(own.index_key(), None);
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
-            assert_eq!(own.index_key().unwrap(), current);
+            if crate::test_perm::skip_unless_unreadable(
+                &p,
+                "the_index_key_changes_with_the_model_file",
+            ) {
+                assert_eq!(own.index_key(), None);
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+                assert_eq!(own.index_key().unwrap(), current);
+            } else {
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
         }
     }
 

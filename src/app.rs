@@ -6833,6 +6833,14 @@ mod notice_store_tests {
         let mut perms = std::fs::metadata(&store).unwrap().permissions();
         perms.set_mode(0o000);
         std::fs::set_permissions(&store, perms.clone()).unwrap();
+        if !crate::test_perm::skip_unless_unreadable(
+            &store,
+            "an_unreadable_notice_file_is_left_in_place_and_named_at_startup",
+        ) {
+            perms.set_mode(0o600);
+            std::fs::set_permissions(&store, perms).unwrap();
+            return;
+        }
 
         let app = AiCommanderApp::with_config(dir.path().to_path_buf(), config);
         assert!(
@@ -6881,9 +6889,12 @@ mod notice_store_tests {
         let backup = dir.path().join("pending-notices.json.corrupt");
         std::fs::write(&store, b"ORIGINAL").unwrap();
         std::fs::write(&backup, b"KEEP-BACKUP").unwrap();
-        let mut frozen = std::fs::metadata(dir.path()).unwrap().permissions();
-        frozen.set_mode(0o555);
-        std::fs::set_permissions(dir.path(), frozen.clone()).unwrap();
+        let Some(_readonly) = crate::test_perm::readonly_dir_or_skip(
+            dir.path(),
+            "a_backup_failure_at_startup_does_not_rewrite_the_original",
+        ) else {
+            return;
+        };
         let mut app = AiCommanderApp::with_config(dir.path().to_path_buf(), config);
         let queued = app.needle3.queued_notice_texts();
         assert!(
@@ -6892,6 +6903,7 @@ mod notice_store_tests {
         );
         assert!(!app.needle3.front_notice_rendered());
         assert!(app.needle3.write_notice_file().is_err());
+        let mut frozen = std::fs::metadata(dir.path()).unwrap().permissions();
         frozen.set_mode(0o755);
         std::fs::set_permissions(dir.path(), frozen).unwrap();
         assert_eq!(std::fs::read(&store).unwrap(), b"ORIGINAL");
@@ -11525,50 +11537,6 @@ mod range_selection_tests {
         }
     }
 
-    /// Puts `path` into mode `0o555` until dropped, so a delete inside it fails
-    /// and the temporary directory can still be removed afterwards.
-    ///
-    /// Root, and anyone else with `CAP_DAC_OVERRIDE`, ignores that mode and
-    /// can still unlink. A caller writes a probe file first, locks, then
-    /// [`unlink_is_blocked`]. When the probe is gone the permission did not
-    /// hold, and the test skips instead of expecting a failure it cannot see.
-    #[cfg(unix)]
-    struct ReadonlyDir {
-        path: std::path::PathBuf,
-    }
-
-    #[cfg(unix)]
-    impl ReadonlyDir {
-        fn lock(path: &std::path::Path) -> Self {
-            use std::os::unix::fs::PermissionsExt;
-            let path = path.to_path_buf();
-            let mut perms = std::fs::metadata(&path).unwrap().permissions();
-            perms.set_mode(0o555);
-            std::fs::set_permissions(&path, perms).unwrap();
-            Self { path }
-        }
-    }
-
-    /// `probe` was created inside the directory before it was set to `0o555`.
-    /// True only when removing it is refused and the file is still there.
-    #[cfg(unix)]
-    fn unlink_is_blocked(probe: &std::path::Path) -> bool {
-        std::fs::remove_file(probe).is_err() && probe.exists()
-    }
-
-    #[cfg(unix)]
-    impl Drop for ReadonlyDir {
-        fn drop(&mut self) {
-            use std::os::unix::fs::PermissionsExt;
-            let Ok(meta) = std::fs::metadata(&self.path) else {
-                return;
-            };
-            let mut perms = meta.permissions();
-            perms.set_mode(0o755);
-            let _ = std::fs::set_permissions(&self.path, perms);
-        }
-    }
-
     /// Every `delete_path` fails. The status names that count, not "deleted 0".
     #[cfg(unix)]
     #[test]
@@ -11585,18 +11553,12 @@ mod range_selection_tests {
             false,
         );
         let files = tmp.path().join("files");
-        let probe = files.join(".unlink-probe");
-        std::fs::write(&probe, b"p").unwrap();
-        let _readonly = ReadonlyDir::lock(&files);
-        // The probe was written before the lock. If it is gone, this process
-        // can still delete (CAP_DAC_OVERRIDE) and the failure count below
-        // would not happen.
-        if !unlink_is_blocked(&probe) {
-            eprintln!(
-                "skipping a_delete_that_fails_for_every_file_reports_the_failures: mode 0o555 did not stop unlink"
-            );
+        let Some(_readonly) = crate::test_perm::readonly_dir_or_skip(
+            &files,
+            "a_delete_that_fails_for_every_file_reports_the_failures",
+        ) else {
             return;
-        }
+        };
         let i18n = crate::i18n::I18n::new(app.config.language);
         let asked = shown_text(&mut app, &ctx);
         assert!(
@@ -11636,17 +11598,12 @@ mod range_selection_tests {
             egui::Modifiers::NONE,
             false,
         );
-        let probe = locked.join(".unlink-probe");
-        std::fs::write(&probe, b"p").unwrap();
-        let _readonly = ReadonlyDir::lock(&locked);
-        // Same probe as the all-fail test: a directory of mode 0o555 does not
-        // stop root from removing what is inside it.
-        if !unlink_is_blocked(&probe) {
-            eprintln!(
-                "skipping a_delete_that_fails_for_some_files_reports_both_counts: mode 0o555 did not stop unlink"
-            );
+        let Some(_readonly) = crate::test_perm::readonly_dir_or_skip(
+            &locked,
+            "a_delete_that_fails_for_some_files_reports_both_counts",
+        ) else {
             return;
-        }
+        };
         let i18n = crate::i18n::I18n::new(app.config.language);
         let asked = shown_text(&mut app, &ctx);
         assert!(

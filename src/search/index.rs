@@ -1495,10 +1495,15 @@ mod tests {
         let key = ix.model_key().unwrap().to_string();
         assert_ne!(key, "");
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
-        assert!(m.index_key().is_none());
-        ix.set_model(Some(&m)).unwrap();
-        ix.set_model_with_key(Some(&m), None).unwrap();
-        assert_eq!(ix.model_key(), Some(key.as_str()));
+        if crate::test_perm::skip_unless_unreadable(
+            &file,
+            "an_unreadable_model_keeps_the_key_it_had",
+        ) {
+            assert!(m.index_key().is_none());
+            ix.set_model(Some(&m)).unwrap();
+            ix.set_model_with_key(Some(&m), None).unwrap();
+            assert_eq!(ix.model_key(), Some(key.as_str()));
+        }
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
 

@@ -2951,17 +2951,22 @@ mod tests {
         let stamp = w.keyed_file.clone();
 
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
-        assert_eq!(m.index_key(), None);
-        drain(&mut w, &mut ix, &mut todo, &rx);
-        assert_eq!(ix.model_key(), Some(key.as_str()));
-        assert_eq!(ix.vector_count(), 3);
-        assert_eq!(fake.embeds.load(Ordering::SeqCst), embeds);
-        // The stamp is not replaced while the file cannot be read (히나타, PR #36).
-        assert_eq!(w.keyed_file, stamp);
-        assert_eq!(
-            vector_files(&s.data),
-            [super::super::vectors::file_name(&key)]
-        );
+        if crate::test_perm::skip_unless_unreadable(
+            &file,
+            "an_unreadable_model_file_keeps_its_vectors",
+        ) {
+            assert_eq!(m.index_key(), None);
+            drain(&mut w, &mut ix, &mut todo, &rx);
+            assert_eq!(ix.model_key(), Some(key.as_str()));
+            assert_eq!(ix.vector_count(), 3);
+            assert_eq!(fake.embeds.load(Ordering::SeqCst), embeds);
+            // The stamp is not replaced while the file cannot be read (히나타, PR #36).
+            assert_eq!(w.keyed_file, stamp);
+            assert_eq!(
+                vector_files(&s.data),
+                [super::super::vectors::file_name(&key)]
+            );
+        }
 
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
         drain(&mut w, &mut ix, &mut todo, &rx);
@@ -3003,14 +3008,19 @@ mod tests {
         std::fs::write(&neu, b"model two, replaced unseen").unwrap();
         std::fs::set_permissions(&neu, std::fs::Permissions::from_mode(0o000)).unwrap();
         std::fs::rename(&neu, &file).unwrap();
-        drain(&mut w, &mut ix, &mut todo, &rx);
-        assert_eq!(w.keyed_file, stamp);
-        assert_eq!(ix.model_key(), Some(key.as_str()));
-        assert_eq!(
-            w.question_vector.as_ref().map(|q| q.0.as_str()),
-            Some("kept")
-        );
-        assert!(todo.embed.is_empty());
+        if crate::test_perm::skip_unless_unreadable(
+            &file,
+            "a_replace_while_unreadable_does_not_change_the_stamp",
+        ) {
+            drain(&mut w, &mut ix, &mut todo, &rx);
+            assert_eq!(w.keyed_file, stamp);
+            assert_eq!(ix.model_key(), Some(key.as_str()));
+            assert_eq!(
+                w.question_vector.as_ref().map(|q| q.0.as_str()),
+                Some("kept")
+            );
+            assert!(todo.embed.is_empty());
+        }
 
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
         drain(&mut w, &mut ix, &mut todo, &rx);
@@ -3042,15 +3052,20 @@ mod tests {
         let key = ix.model_key().unwrap().to_string();
 
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
-        w.handle(Cmd::SetModel(Some(m.clone())), &mut ix, &mut todo);
-        assert_eq!(ix.model_key(), Some(key.as_str()));
-        assert_eq!(w.keyed_file, stamp);
-        assert_eq!(
-            w.question_vector.as_ref().map(|q| q.0.as_str()),
-            Some("kept")
-        );
-        assert!(todo.embed.is_empty());
-        assert_eq!(ix.vector_count(), 3);
+        if crate::test_perm::skip_unless_unreadable(
+            &file,
+            "picking_an_unreadable_model_again_changes_nothing",
+        ) {
+            w.handle(Cmd::SetModel(Some(m.clone())), &mut ix, &mut todo);
+            assert_eq!(ix.model_key(), Some(key.as_str()));
+            assert_eq!(w.keyed_file, stamp);
+            assert_eq!(
+                w.question_vector.as_ref().map(|q| q.0.as_str()),
+                Some("kept")
+            );
+            assert!(todo.embed.is_empty());
+            assert_eq!(ix.vector_count(), 3);
+        }
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
 
@@ -3098,9 +3113,14 @@ mod tests {
         w.keyed_file = Some(known);
         w.settings.model = Some(m.clone());
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
-        w.bind_model_at_start(&mut ix);
-        assert!(w.keyed_file.is_none());
-        assert!(ix.model_key().is_none());
+        if crate::test_perm::skip_unless_unreadable(
+            &file,
+            "starting_on_an_unreadable_model_stores_no_stamp",
+        ) {
+            w.bind_model_at_start(&mut ix);
+            assert!(w.keyed_file.is_none());
+            assert!(ix.model_key().is_none());
+        }
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
 
         let before = ModelFile::of(&file).unwrap();
