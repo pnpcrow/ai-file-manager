@@ -12,6 +12,13 @@ pub struct TabState {
     pub entries: Vec<FileEntry>,
     pub selected_idx: usize,
     pub marked_paths: HashSet<PathBuf>,
+    /// Path where a Shift range starts. An index would name a different file
+    /// after a sort. `None` until a mark gesture sets it. `..` is never stored.
+    pub selection_anchor: Option<PathBuf>,
+    /// Far end of the last Shift range. The next arrow edits only the rows
+    /// between this end and the new cursor, instead of rebuilding the span.
+    shift_range_end: Option<PathBuf>,
+    shift_range_additive: bool,
     pub sort: SortSpec,
     pub filter_query: String,
     pub history_back: Vec<PathBuf>,
@@ -35,6 +42,9 @@ impl TabState {
             entries: Vec::new(),
             selected_idx: 0,
             marked_paths: HashSet::new(),
+            selection_anchor: None,
+            shift_range_end: None,
+            shift_range_additive: false,
             sort: SortSpec::default(),
             filter_query: String::new(),
             history_back: Vec::new(),
@@ -70,6 +80,10 @@ impl TabState {
                 } else if self.selected_idx >= self.entries.len() {
                     self.selected_idx = self.entries.len() - 1;
                 }
+                self.retain_visible_marks();
+                self.reconcile_anchor();
+                // Sort and filter replace indexes. The incremental end is an old index.
+                self.forget_shift_range();
                 self.last_error = None;
             }
             Err(e) => {
@@ -92,6 +106,7 @@ impl TabState {
             self.path_input = self.current_dir.to_string_lossy().to_string();
             self.selected_idx = 0;
             self.marked_paths.clear();
+            self.selection_anchor = None;
             self.refresh(show_hidden);
         }
     }
@@ -103,6 +118,7 @@ impl TabState {
             self.path_input = self.current_dir.to_string_lossy().to_string();
             self.selected_idx = 0;
             self.marked_paths.clear();
+            self.selection_anchor = None;
             self.refresh(show_hidden);
         }
     }
@@ -114,6 +130,7 @@ impl TabState {
             self.path_input = self.current_dir.to_string_lossy().to_string();
             self.selected_idx = 0;
             self.marked_paths.clear();
+            self.selection_anchor = None;
             self.refresh(show_hidden);
         }
     }
@@ -146,22 +163,273 @@ impl TabState {
             return;
         }
         if !self.marked_paths.remove(&entry.path) {
-            self.marked_paths.insert(entry.path);
+            self.marked_paths.insert(entry.path.clone());
         }
+        self.selection_anchor = Some(entry.path);
+        self.forget_shift_range();
         if self.selected_idx + 1 < self.entries.len() {
             self.selected_idx += 1;
         }
     }
 
+    /// Toggles the mark on one row and makes that row the Shift anchor.
+    /// `..` cannot be marked. Returns whether the row was a real item.
+    pub fn toggle_mark_at(&mut self, index: usize) -> bool {
+        let Some(entry) = self.entries.get(index).cloned() else {
+            return false;
+        };
+        if entry.category == FileCategory::ParentDir {
+            return false;
+        }
+        if !self.marked_paths.remove(&entry.path) {
+            self.marked_paths.insert(entry.path.clone());
+        }
+        self.selection_anchor = Some(entry.path);
+        self.forget_shift_range();
+        true
+    }
+
+    /// A plain click: the marks become this file, and the anchor moves here.
+    /// `..` is not a file, so the selection and the anchor are cleared.
+    pub fn select_only(&mut self, index: usize) {
+        self.marked_paths.clear();
+        self.forget_shift_range();
+        let Some(entry) = self.entries.get(index) else {
+            self.selection_anchor = None;
+            return;
+        };
+        if entry.category == FileCategory::ParentDir {
+            self.selection_anchor = None;
+            return;
+        }
+        let path = entry.path.clone();
+        self.marked_paths.insert(path.clone());
+        self.selection_anchor = Some(path);
+    }
+
+    /// Sets one mark the way the row checkbox does, and moves the anchor there.
+    pub fn set_marked(&mut self, path: &Path, marked: bool) {
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.path == path && entry.category == FileCategory::ParentDir)
+        {
+            return;
+        }
+        if marked {
+            self.marked_paths.insert(path.to_path_buf());
+        } else {
+            self.marked_paths.remove(path);
+        }
+        self.selection_anchor = Some(path.to_path_buf());
+        self.forget_shift_range();
+    }
+
+    /// Marks the display-order span from the anchor through `target`.
+    ///
+    /// `add` keeps marks outside the span. Otherwise the marks become the span.
+    /// `origin` is the cursor before this gesture, used only when there is no
+    /// anchor yet. `..` is never marked and never becomes the anchor.
+    pub fn select_range_to(&mut self, target: usize, add: bool, origin: Option<usize>) {
+        if self.entries.get(target).is_none() {
+            return;
+        }
+        if self.selection_anchor.is_some() && self.anchor_index().is_none() {
+            self.selection_anchor = None;
+            self.forget_shift_range();
+        }
+        let continued = self.continue_shift_range(target, add, origin);
+        if !continued {
+            let start = if let Some(index) = self.anchor_index() {
+                index
+            } else if let Some(origin) = origin {
+                self.remember_anchor(origin, target);
+                origin
+            } else {
+                self.remember_anchor(target, target);
+                target
+            };
+            let Some(paths) = self.paths_between(start, target) else {
+                return;
+            };
+            if paths.is_empty() {
+                return;
+            }
+            if add {
+                self.marked_paths.extend(paths);
+            } else {
+                self.marked_paths = paths.into_iter().collect();
+            }
+        }
+        self.shift_range_end = self.entries.get(target).map(|entry| entry.path.clone());
+        self.shift_range_additive = add;
+    }
+
+    /// When the previous Shift ended on the cursor we are leaving, edit only
+    /// the rows between that end and `target`.
+    fn continue_shift_range(&mut self, target: usize, add: bool, origin: Option<usize>) -> bool {
+        let Some(origin) = origin else {
+            return false;
+        };
+        let Some(anchor) = self.anchor_index() else {
+            return false;
+        };
+        let Some(end_path) = self.shift_range_end.clone() else {
+            return false;
+        };
+        if self.shift_range_additive != add {
+            return false;
+        }
+        let Some(entry) = self.entries.get(origin) else {
+            return false;
+        };
+        if entry.path != end_path {
+            return false;
+        }
+        self.extend_shift_range(anchor, origin, target, add);
+        true
+    }
+
+    fn extend_shift_range(&mut self, anchor: usize, old_end: usize, new_end: usize, add: bool) {
+        if old_end == new_end || self.entries.is_empty() {
+            return;
+        }
+        // The walk starts past the old end, so the end itself is updated here.
+        self.retouch_row(old_end, anchor, old_end, new_end, add);
+        let step: isize = if new_end > old_end { 1 } else { -1 };
+        let mut index = old_end as isize;
+        let last = new_end as isize;
+        loop {
+            index += step;
+            self.retouch_row(index as usize, anchor, old_end, new_end, add);
+            if index == last {
+                break;
+            }
+        }
+    }
+
+    fn retouch_row(
+        &mut self,
+        index: usize,
+        anchor: usize,
+        old_end: usize,
+        new_end: usize,
+        add: bool,
+    ) {
+        let in_new = Self::index_in_span(anchor, new_end, index);
+        let in_old = Self::index_in_span(anchor, old_end, index);
+        let Some(entry) = self.entries.get(index) else {
+            return;
+        };
+        if entry.category == FileCategory::ParentDir {
+            return;
+        }
+        let path = entry.path.clone();
+        if in_new && !in_old {
+            self.marked_paths.insert(path);
+        } else if in_old && !in_new && !add {
+            self.marked_paths.remove(&path);
+        }
+    }
+
+    fn index_in_span(anchor: usize, end: usize, index: usize) -> bool {
+        let (lo, hi) = if anchor <= end {
+            (anchor, end)
+        } else {
+            (end, anchor)
+        };
+        index >= lo && index <= hi
+    }
+
+    fn forget_shift_range(&mut self) {
+        self.shift_range_end = None;
+    }
+
+    /// Drops marks whose paths are not in the list on screen.
+    /// A file that comes back later, even with the same name, stays unmarked.
+    fn retain_visible_marks(&mut self) {
+        let before = self.marked_paths.len();
+        self.marked_paths.retain(|path| {
+            self.entries
+                .iter()
+                .any(|entry| entry.category != FileCategory::ParentDir && entry.path == *path)
+        });
+        if self.marked_paths.len() != before {
+            self.forget_shift_range();
+        }
+    }
+
+    /// Drops the anchor when its file is no longer in the displayed list.
+    pub fn reconcile_anchor(&mut self) {
+        if self.selection_anchor.is_some() && self.anchor_index().is_none() {
+            self.selection_anchor = None;
+            self.forget_shift_range();
+        }
+    }
+
+    fn anchor_index(&self) -> Option<usize> {
+        let path = self.selection_anchor.as_ref()?;
+        self.entries
+            .iter()
+            .position(|entry| entry.category != FileCategory::ParentDir && entry.path == *path)
+    }
+
+    fn remember_anchor(&mut self, origin: usize, target: usize) {
+        if self.anchor_index().is_some() {
+            return;
+        }
+        let (lo, hi) = if origin <= target {
+            (origin, target)
+        } else {
+            (target, origin)
+        };
+        let path = self
+            .entries
+            .get(origin)
+            .filter(|entry| entry.category != FileCategory::ParentDir)
+            .map(|entry| entry.path.clone())
+            .or_else(|| {
+                self.entries.get(lo..=hi)?.iter().find_map(|entry| {
+                    (entry.category != FileCategory::ParentDir).then(|| entry.path.clone())
+                })
+            });
+        self.selection_anchor = path;
+    }
+
+    fn paths_between(&self, start: usize, end: usize) -> Option<Vec<PathBuf>> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let (lo, hi) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let hi = hi.min(self.entries.len() - 1);
+        if lo > hi || lo >= self.entries.len() {
+            return None;
+        }
+        Some(
+            self.entries[lo..=hi]
+                .iter()
+                .filter(|entry| entry.category != FileCategory::ParentDir)
+                .map(|entry| entry.path.clone())
+                .collect(),
+        )
+    }
+
     pub fn select_all_files(&mut self) {
+        self.retain_visible_marks();
         for e in &self.entries {
             if e.category != FileCategory::ParentDir {
                 self.marked_paths.insert(e.path.clone());
             }
         }
+        self.anchor_inside_marks();
     }
 
     pub fn invert_selection(&mut self) {
+        self.retain_visible_marks();
         for e in &self.entries {
             if e.category == FileCategory::ParentDir {
                 continue;
@@ -170,10 +438,35 @@ impl TabState {
                 self.marked_paths.insert(e.path.clone());
             }
         }
+        self.anchor_inside_marks();
     }
 
     pub fn clear_selection(&mut self) {
         self.marked_paths.clear();
+        self.selection_anchor = None;
+        self.forget_shift_range();
+    }
+
+    /// After a bulk change, the next Shift should start on a file that is marked.
+    /// The cursor wins when it is one of those files, so the keyboard user stays put.
+    /// Otherwise the anchor is the first marked file in display order, or nothing.
+    fn anchor_inside_marks(&mut self) {
+        if let Some(entry) = self.selected_entry() {
+            if entry.category != FileCategory::ParentDir && self.marked_paths.contains(&entry.path)
+            {
+                self.selection_anchor = Some(entry.path.clone());
+                self.forget_shift_range();
+                return;
+            }
+        }
+        self.forget_shift_range();
+        self.selection_anchor = self
+            .entries
+            .iter()
+            .find(|entry| {
+                entry.category != FileCategory::ParentDir && self.marked_paths.contains(&entry.path)
+            })
+            .map(|entry| entry.path.clone());
     }
 
     pub fn actionable_paths(&self) -> Vec<PathBuf> {
@@ -568,6 +861,88 @@ mod tests {
         );
     }
 
+    fn folder_with(files: &[&str]) -> (tempfile::TempDir, TabState) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        std::fs::create_dir(&dir).unwrap();
+        for name in files {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let tab = TabState::new(1, dir, false);
+        (tmp, tab)
+    }
+
+    /// A path that is not on screen must not survive Select all.
+    #[test]
+    fn select_all_forgets_a_mark_that_is_not_in_the_folder() {
+        let (tmp, mut tab) = folder_with(&["a.txt", "b.txt"]);
+        let ghost = tmp.path().join("files").join("gone.txt");
+        tab.marked_paths.insert(ghost.clone());
+        tab.select_all_files();
+        assert!(
+            !tab.marked_paths.contains(&ghost),
+            "select all kept a path that is not on screen"
+        );
+        let names: Vec<_> = tab
+            .entries
+            .iter()
+            .filter(|entry| tab.marked_paths.contains(&entry.path))
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, ["a.txt", "b.txt"]);
+    }
+
+    /// A path that is not on screen must not survive Invert.
+    #[test]
+    fn invert_forgets_a_mark_that_is_not_in_the_folder() {
+        let (tmp, mut tab) = folder_with(&["a.txt", "b.txt"]);
+        let ghost = tmp.path().join("files").join("gone.txt");
+        let marked = tab
+            .entries
+            .iter()
+            .find(|entry| entry.name == "a.txt")
+            .unwrap()
+            .path
+            .clone();
+        tab.marked_paths.insert(ghost.clone());
+        tab.marked_paths.insert(marked);
+        tab.invert_selection();
+        assert!(
+            !tab.marked_paths.contains(&ghost),
+            "invert kept a path that is not on screen"
+        );
+        let names: Vec<_> = tab
+            .entries
+            .iter()
+            .filter(|entry| tab.marked_paths.contains(&entry.path))
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, ["b.txt"]);
+    }
+
+    /// `..` only: select all marks nothing, so the anchor is cleared.
+    #[test]
+    fn select_all_on_parent_only_clears_the_anchor() {
+        let (_tmp, mut tab) = folder_with(&[]);
+        assert_eq!(tab.entries.len(), 1);
+        assert_eq!(tab.entries[0].name, "..");
+        tab.selection_anchor = Some(tab.current_dir.join("nope.txt"));
+        tab.select_all_files();
+        assert!(tab.marked_paths.is_empty());
+        assert!(tab.selection_anchor.is_none());
+    }
+
+    /// Inverting a selection that covers every file leaves no mark and no anchor.
+    #[test]
+    fn invert_that_clears_every_mark_clears_the_anchor() {
+        let (_tmp, mut tab) = folder_with(&["a.txt"]);
+        tab.select_all_files();
+        assert!(tab.selection_anchor.is_some());
+        tab.invert_selection();
+        assert!(tab.marked_paths.is_empty());
+        assert!(tab.selection_anchor.is_none());
+    }
+
     #[test]
     fn a_single_window_is_the_last_one() {
         let (_tmp, mut m) = manager(1);
@@ -575,5 +950,135 @@ mod tests {
         let (_tmp2, mut m) = manager(2);
         assert_eq!(m.close_window(0), Closed::RootHandedOver { new_root: 1 });
         assert_eq!(ids(&m), vec![1]);
+    }
+
+    fn marked_in_order(tab: &TabState) -> Vec<PathBuf> {
+        tab.entries
+            .iter()
+            .filter(|entry| tab.marked_paths.contains(&entry.path))
+            .map(|entry| entry.path.clone())
+            .collect()
+    }
+
+    fn index_of(tab: &TabState, name: &str) -> usize {
+        tab.entries
+            .iter()
+            .position(|entry| entry.name == name)
+            .unwrap_or_else(|| panic!("{name} missing"))
+    }
+
+    /// Name order b..=d, then size sort. `d` stays at the same index.
+    /// One Shift step must match [`TabState::paths_between`], not the old indexes.
+    fn shift_after_size_sort(sizes: &[(&str, usize)], delta: isize) -> (Vec<String>, Vec<String>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        std::fs::create_dir(&dir).unwrap();
+        for (name, size) in sizes {
+            std::fs::write(dir.join(name), vec![b'x'; *size]).unwrap();
+        }
+        let mut tab = TabState::new(1, dir, false);
+        let origin_b = index_of(&tab, "b.txt");
+        let end_d = index_of(&tab, "d.txt");
+        tab.selected_idx = origin_b;
+        tab.select_range_to(end_d, false, Some(origin_b));
+        tab.selected_idx = end_d;
+        let before = marked_in_order(&tab);
+        let before_names: Vec<_> = before
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(before_names, ["b.txt", "c.txt", "d.txt"]);
+        tab.toggle_sort(crate::fs_engine::SortColumn::Size, false);
+        assert_eq!(
+            tab.entries[tab.selected_idx].name, "d.txt",
+            "the range end moved indexes, so this layout does not exercise the cache"
+        );
+        let anchor = tab.anchor_index().expect("anchor b");
+        let origin = tab.selected_idx;
+        let next = (origin as isize + delta).clamp(0, tab.entries.len() as isize - 1) as usize;
+        let expected = tab.paths_between(anchor, next).unwrap();
+        tab.select_range_to(next, false, Some(origin));
+        let got = marked_in_order(&tab);
+        let names = |paths: &[PathBuf]| {
+            paths
+                .iter()
+                .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            got,
+            expected,
+            "sizes {sizes:?} delta {delta}: {}",
+            names(&got).join(",")
+        );
+        (names(&got), names(&expected))
+    }
+
+    /// Name order marks b,c,d. After size order `.. c b a d e`, Shift+Up is b,a
+    /// and Shift+Down is b,a,d,e. A stale end index yields c,b or keeps c.
+    #[test]
+    fn a_size_sort_then_one_shift_matches_a_full_recompute() {
+        let sizes = [
+            ("a.txt", 30usize),
+            ("b.txt", 20),
+            ("c.txt", 10),
+            ("d.txt", 40),
+            ("e.txt", 50),
+        ];
+        let (up, _) = shift_after_size_sort(&sizes, -1);
+        assert_eq!(up, ["b.txt", "a.txt"]);
+        let (down, _) = shift_after_size_sort(&sizes, 1);
+        assert_eq!(down, ["b.txt", "a.txt", "d.txt", "e.txt"]);
+    }
+
+    /// Sizes of a,b,c,d,e. `d` is 40, so exactly three of the others are smaller
+    /// and `d` stays at the same index. All 24 orders of {10, 20, 30, 50}.
+    fn end_index_layouts() -> [[usize; 5]; 24] {
+        [
+            [10, 20, 30, 40, 50],
+            [10, 20, 50, 40, 30],
+            [10, 30, 20, 40, 50],
+            [10, 30, 50, 40, 20],
+            [10, 50, 20, 40, 30],
+            [10, 50, 30, 40, 20],
+            [20, 10, 30, 40, 50],
+            [20, 10, 50, 40, 30],
+            [20, 30, 10, 40, 50],
+            [20, 30, 50, 40, 10],
+            [20, 50, 10, 40, 30],
+            [20, 50, 30, 40, 10],
+            [30, 10, 20, 40, 50],
+            [30, 10, 50, 40, 20],
+            [30, 20, 10, 40, 50],
+            [30, 20, 50, 40, 10],
+            [30, 50, 10, 40, 20],
+            [30, 50, 20, 40, 10],
+            [50, 10, 20, 40, 30],
+            [50, 10, 30, 40, 20],
+            [50, 20, 10, 40, 30],
+            [50, 20, 30, 40, 10],
+            [50, 30, 10, 40, 20],
+            [50, 30, 20, 40, 10],
+        ]
+    }
+
+    /// Every size order that leaves d at the same index, both directions.
+    /// Fixing e as the largest only covers 6 of these 24.
+    #[test]
+    fn every_size_order_that_keeps_the_end_index_matches_a_full_recompute() {
+        let layouts = end_index_layouts();
+        assert_eq!(layouts.len(), 24);
+        assert!(layouts.contains(&[10, 20, 50, 40, 30]));
+        for sizes in layouts {
+            let layout = [
+                ("a.txt", sizes[0]),
+                ("b.txt", sizes[1]),
+                ("c.txt", sizes[2]),
+                ("d.txt", sizes[3]),
+                ("e.txt", sizes[4]),
+            ];
+            shift_after_size_sort(&layout, -1);
+            shift_after_size_sort(&layout, 1);
+        }
     }
 }

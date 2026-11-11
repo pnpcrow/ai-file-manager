@@ -22,6 +22,16 @@ use eframe::egui;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+/// Where a delete confirmation was opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteOrigin {
+    /// The context menu of one row. Confirm deletes the stored paths.
+    ContextRow,
+    /// Keyboard, menu bar, or toolbar. Confirm intersects the stored paths
+    /// with that tab's `actionable_paths` at confirm time.
+    Selection,
+}
+
 #[derive(Debug, Clone)]
 pub enum ModalDialog {
     None,
@@ -42,6 +52,13 @@ pub enum ModalDialog {
     },
     ConfirmDelete {
         targets: Vec<PathBuf>,
+        /// A row's own menu deletes `targets` as stored. A keyboard, menu, or
+        /// toolbar delete keeps only paths still actionable on the opening tab.
+        source: DeleteOrigin,
+        /// Window, pane, and tab that opened this dialog. Indexes move; these do not.
+        window_id: usize,
+        pane: usize,
+        tab_id: u64,
     },
     ChecksumsView {
         items: Vec<FileChecksumInfo>,
@@ -77,7 +94,12 @@ enum DeferredPaneAction {
     CopyToOpposite(usize, usize),
     MoveToOpposite(usize, usize),
     StartRename(PathBuf, String),
-    ConfirmDelete(Vec<PathBuf>),
+    ConfirmDelete {
+        targets: Vec<PathBuf>,
+        window_id: usize,
+        pane: usize,
+        tab_id: u64,
+    },
     PackZip(PathBuf, Vec<PathBuf>),
     UnpackZip(PathBuf, PathBuf),
     ShowChecksums(Vec<PathBuf>),
@@ -627,6 +649,48 @@ impl AiCommanderApp {
         ctx.wants_keyboard_input() || self.modal_open()
     }
 
+    /// Opens a keyboard, menu, or toolbar delete for the tab active in `win_idx`.
+    /// An empty list does not open a dialog.
+    fn ask_selection_delete(&mut self, win_idx: usize, targets: Vec<PathBuf>) {
+        if targets.is_empty() {
+            return;
+        }
+        let Some(win) = self.window_mgr.windows.get(win_idx) else {
+            return;
+        };
+        let pane = win.active_pane.min(2);
+        let window_id = win.window_id;
+        let tab_id = win.panes[pane].active_tab().id;
+        self.modal = ModalDialog::ConfirmDelete {
+            targets,
+            source: DeleteOrigin::Selection,
+            window_id,
+            pane,
+            tab_id,
+        };
+    }
+
+    /// Paths a selection-delete may still remove, on the tab that opened it.
+    fn actionable_on_tab(
+        &self,
+        window_id: usize,
+        pane: usize,
+        tab_id: u64,
+    ) -> Option<Vec<PathBuf>> {
+        let window = self
+            .window_mgr
+            .windows
+            .iter()
+            .find(|window| window.window_id == window_id)?;
+        let tab = window
+            .panes
+            .get(pane)?
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)?;
+        Some(tab.actionable_paths())
+    }
+
     /// A dialog of the app or of the installer hub is open. The rest of the UI is
     /// drawn inert meanwhile.
     fn modal_open(&self) -> bool {
@@ -725,23 +789,38 @@ impl AiCommanderApp {
                 let tab_id = tab.id;
                 let before = tab.selected_idx;
                 let mut revealed: Option<usize> = None;
+                // Shift extends the mark range. The cursor still moves, and the
+                // scroll request below is the same one a plain arrow uses.
+                let shift = i.modifiers.shift;
+                let add_range = shift && i.modifiers.command;
+                let extend = |tab: &mut crate::tabs_windows::TabState, end: usize| {
+                    if shift {
+                        tab.select_range_to(end, add_range, Some(before));
+                    }
+                };
                 if i.key_pressed(egui::Key::ArrowDown) {
                     tab.move_cursor(1);
+                    extend(tab, tab.selected_idx);
                     revealed = Some(tab.selected_idx);
                 } else if i.key_pressed(egui::Key::ArrowUp) {
                     tab.move_cursor(-1);
+                    extend(tab, tab.selected_idx);
                     revealed = Some(tab.selected_idx);
                 } else if i.key_pressed(egui::Key::PageDown) {
                     tab.move_cursor(page as isize);
+                    extend(tab, tab.selected_idx);
                     revealed = Some(tab.selected_idx);
                 } else if i.key_pressed(egui::Key::PageUp) {
                     tab.move_cursor(-(page as isize));
+                    extend(tab, tab.selected_idx);
                     revealed = Some(tab.selected_idx);
                 } else if i.key_pressed(egui::Key::Home) {
                     tab.selected_idx = 0;
+                    extend(tab, tab.selected_idx);
                     revealed = Some(tab.selected_idx);
                 } else if i.key_pressed(egui::Key::End) && !tab.entries.is_empty() {
                     tab.selected_idx = tab.entries.len() - 1;
+                    extend(tab, tab.selected_idx);
                     revealed = Some(tab.selected_idx);
                 } else if i.key_pressed(egui::Key::Insert) {
                     tab.toggle_mark_current();
@@ -798,9 +877,7 @@ impl AiCommanderApp {
         if trigger_delete {
             if let Some(win) = self.window_mgr.windows.get(win_idx) {
                 let targets = win.active_pane().active_tab().actionable_paths();
-                if !targets.is_empty() {
-                    self.modal = ModalDialog::ConfirmDelete { targets };
-                }
+                self.ask_selection_delete(win_idx, targets);
             }
         }
         if trigger_new_tab {
@@ -941,9 +1018,7 @@ impl AiCommanderApp {
             ToolbarActionKind::Delete => {
                 if let Some(win) = self.window_mgr.windows.get(win_idx) {
                     let targets = win.active_pane().active_tab().actionable_paths();
-                    if !targets.is_empty() {
-                        self.modal = ModalDialog::ConfirmDelete { targets };
-                    }
+                    self.ask_selection_delete(win_idx, targets);
                 }
             }
             ToolbarActionKind::QuickPreview => {
@@ -2091,9 +2166,7 @@ impl AiCommanderApp {
                 {
                     if let Some(win) = self.window_mgr.windows.get(win_idx) {
                         let targets = win.active_pane().active_tab().actionable_paths();
-                        if !targets.is_empty() {
-                            self.modal = ModalDialog::ConfirmDelete { targets };
-                        }
+                        self.ask_selection_delete(win_idx, targets);
                     }
                 }
             });
@@ -2101,7 +2174,7 @@ impl AiCommanderApp {
 
         if self.config.layout.show_status_bar {
             let p = crate::ui_kit::Palette::of(ui);
-            let (items, selected) = self
+            let (items, selected, anchor) = self
                 .window_mgr
                 .windows
                 .get(win_idx)
@@ -2112,7 +2185,16 @@ impl AiCommanderApp {
                         .iter()
                         .filter(|e| e.category != crate::fs_engine::FileCategory::ParentDir)
                         .count();
-                    (items, tab.marked_paths.len())
+                    let anchor = tab.selection_anchor.as_ref().and_then(|path| {
+                        tab.entries
+                            .iter()
+                            .find(|entry| {
+                                entry.path == *path
+                                    && entry.category != crate::fs_engine::FileCategory::ParentDir
+                            })
+                            .map(|entry| entry.name.clone())
+                    });
+                    (items, tab.marked_paths.len(), anchor)
                 })
                 .unwrap_or_default();
             ui.horizontal(|ui| {
@@ -2127,6 +2209,18 @@ impl AiCommanderApp {
                     format!("{} {items}", i18n.status_items())
                 };
                 ui.label(egui::RichText::new(counts).small().color(p.text_2));
+                ui.label(
+                    egui::RichText::new(i18n.selection_keys_hint())
+                        .small()
+                        .color(p.text_3),
+                );
+                if let Some(name) = anchor {
+                    ui.label(
+                        egui::RichText::new(i18n.selection_anchor(&name))
+                            .small()
+                            .color(p.text_2),
+                    );
+                }
                 if !self.status_text.is_empty() {
                     ui.label(egui::RichText::new("·").small().color(p.text_3));
                     ui.add(
@@ -3073,11 +3167,7 @@ impl AiCommanderApp {
                                         &i18n.row_description(marked, &size, &entry.modified_str),
                                     );
                                     if mark.changed() {
-                                        if marked {
-                                            tab.marked_paths.insert(entry.path.clone());
-                                        } else {
-                                            tab.marked_paths.remove(&entry.path);
-                                        }
+                                        tab.set_marked(&entry.path, marked);
                                     }
                                 } else {
                                     ui.add_space(22.0);
@@ -3098,14 +3188,23 @@ impl AiCommanderApp {
                             let resp =
                                 crate::explorer_ui::file_row(ui, columns, row_h, &row, &i18n);
 
-                            if resp.clicked()
-                                && ui.input(|i| i.modifiers.command)
-                                && entry.category != FileCategory::ParentDir
-                                && !tab.marked_paths.remove(&entry.path)
-                            {
-                                tab.marked_paths.insert(entry.path.clone());
-                            }
                             if resp.clicked() {
+                                let mods = ui.input(|i| i.modifiers);
+                                if mods.shift {
+                                    // Ctrl+Shift adds the span. Shift replaces marks
+                                    // with the span.
+                                    tab.select_range_to(
+                                        idx,
+                                        mods.command,
+                                        Some(current_selected_idx),
+                                    );
+                                } else if mods.command && entry.category != FileCategory::ParentDir
+                                {
+                                    tab.toggle_mark_at(idx);
+                                } else {
+                                    // No modifier: drop every mark and select this file.
+                                    tab.select_only(idx);
+                                }
                                 tab.selected_idx = idx;
                                 activate_this_pane = true;
                                 // A click moves this window's selection. The open preview
@@ -3220,9 +3319,12 @@ impl AiCommanderApp {
                                         )
                                         .clicked()
                                 {
-                                    deferred_actions.push(DeferredPaneAction::ConfirmDelete(vec![
-                                        entry.path.clone(),
-                                    ]));
+                                    deferred_actions.push(DeferredPaneAction::ConfirmDelete {
+                                        targets: vec![entry.path.clone()],
+                                        window_id,
+                                        pane: pane_idx,
+                                        tab_id,
+                                    });
                                     ui.close_menu();
                                 }
 
@@ -3358,8 +3460,19 @@ impl AiCommanderApp {
                         problem: None,
                     };
                 }
-                DeferredPaneAction::ConfirmDelete(targets) => {
-                    self.modal = ModalDialog::ConfirmDelete { targets };
+                DeferredPaneAction::ConfirmDelete {
+                    targets,
+                    window_id,
+                    pane,
+                    tab_id,
+                } => {
+                    self.modal = ModalDialog::ConfirmDelete {
+                        targets,
+                        source: DeleteOrigin::ContextRow,
+                        window_id,
+                        pane,
+                        tab_id,
+                    };
                 }
                 DeferredPaneAction::PackZip(out_zip, sources) => {
                     if let Ok(cnt) = pack_to_zip(&sources, &out_zip) {
@@ -3596,14 +3709,26 @@ impl AiCommanderApp {
                     close_modal = true;
                 }
             }
-            ModalDialog::ConfirmDelete { targets } => {
+            ModalDialog::ConfirmDelete {
+                targets,
+                source,
+                window_id,
+                pane,
+                tab_id,
+            } => {
+                let targets = targets.clone();
+                let source = *source;
+                let window_id = *window_id;
+                let pane = *pane;
+                let tab_id = *tab_id;
                 let shown = crate::ui_kit::modal(ctx, "file_delete", 460.0, |ui| {
                     let p = crate::ui_kit::Palette::of(ui);
                     ui.horizontal(|ui| {
                         crate::ui_icons::icon(ui, VectorIcon::Delete, 18.0, p.danger);
                         crate::ui_kit::title(ui, i18n.dlg_delete(), None);
                     });
-                    crate::ui_kit::hint(ui, i18n.dlg_delete_question(targets.len()));
+                    let present = targets.iter().filter(|path| path.exists()).count();
+                    crate::ui_kit::hint(ui, i18n.dlg_delete_question(present));
                     ui.add_space(6.0);
                     crate::ui_kit::card(ui, |ui| {
                         for t in targets.iter().take(10) {
@@ -3629,14 +3754,38 @@ impl AiCommanderApp {
                 });
                 match shown.inner.flatten() {
                     Some(DialogChoice::Confirm) => {
-                        let mut deleted = 0;
-                        for t in targets.iter() {
-                            if delete_path(t).is_ok() {
-                                deleted += 1;
+                        // A context-menu delete is that row, even when the cursor and
+                        // the marks are elsewhere. A selection delete was copied when
+                        // the dialog opened: only paths still actionable on that same
+                        // tab are removed. Focus may have moved since.
+                        let kept = match source {
+                            DeleteOrigin::ContextRow => Some(targets),
+                            DeleteOrigin::Selection => self
+                                .actionable_on_tab(window_id, pane, tab_id)
+                                .map(|current| {
+                                    targets
+                                        .into_iter()
+                                        .filter(|path| current.iter().any(|live| live == path))
+                                        .collect()
+                                }),
+                        };
+                        match kept {
+                            None => {
+                                self.status_text = i18n.status_delete_tab_missing().to_string();
+                            }
+                            Some(still) => {
+                                let mut deleted = 0;
+                                for path in &still {
+                                    if delete_path(path) == Ok(true) {
+                                        deleted += 1;
+                                    }
+                                }
+                                self.status_text = i18n.status_deleted(deleted);
+                                if deleted > 0 {
+                                    self.window_mgr.refresh_all_windows(show_hidden);
+                                }
                             }
                         }
-                        self.status_text = i18n.status_deleted(deleted);
-                        self.window_mgr.refresh_all_windows(show_hidden);
                         close_modal = true;
                     }
                     Some(DialogChoice::Cancel) => close_modal = true,
@@ -4659,6 +4808,20 @@ fn relaunch(exe: std::io::Result<PathBuf>, dir: Option<PathBuf>) -> Option<std::
     }
 }
 
+/// A selection-delete dialog opened on window 0's active tab.
+#[cfg(test)]
+fn selection_delete_dialog(app: &AiCommanderApp, targets: Vec<PathBuf>) -> ModalDialog {
+    let win = &app.window_mgr.windows[0];
+    let pane = win.active_pane.min(2);
+    ModalDialog::ConfirmDelete {
+        targets,
+        source: DeleteOrigin::Selection,
+        window_id: win.window_id,
+        pane,
+        tab_id: win.panes[pane].active_tab().id,
+    }
+}
+
 /// The app at `exe`, opening a window on `dir` (or its usual folder).
 fn relaunch_command(exe: PathBuf, dir: Option<PathBuf>) -> std::process::Command {
     let mut cmd = std::process::Command::new(exe);
@@ -5017,7 +5180,7 @@ mod shortcut_guard_tests {
         let (_tmp, file, mut app) = app_with_a_selected_file();
         press(&mut app, &[egui::Key::F8]);
         assert!(
-            matches!(&app.modal, ModalDialog::ConfirmDelete { targets } if *targets == vec![file])
+            matches!(&app.modal, ModalDialog::ConfirmDelete { targets, .. } if *targets == vec![file])
         );
     }
 
@@ -5097,7 +5260,7 @@ mod shortcut_guard_tests {
         app.needle3.runtime.dialog = None;
         press(&mut app, &[egui::Key::F8]);
         assert!(
-            matches!(&app.modal, ModalDialog::ConfirmDelete { targets } if *targets == vec![file])
+            matches!(&app.modal, ModalDialog::ConfirmDelete { targets, .. } if *targets == vec![file])
         );
     }
 }
@@ -5386,8 +5549,16 @@ mod modal_focus_tests {
         let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
         app.ai_settings.open = false;
         let file = tmp.path().join("files").join("a.txt");
+        let win = &app.window_mgr.windows[0];
+        let pane = win.active_pane.min(2);
+        let window_id = win.window_id;
+        let tab_id = win.panes[pane].active_tab().id;
         let delete = || super::ModalDialog::ConfirmDelete {
             targets: vec![file.clone()],
+            source: super::DeleteOrigin::Selection,
+            window_id,
+            pane,
+            tab_id,
         };
         app.modal = delete();
         let ctx = egui::Context::default();
@@ -5416,9 +5587,13 @@ mod modal_focus_tests {
             let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
             app.ai_settings.open = false;
             let file = tmp.path().join("files").join("a.txt");
-            app.modal = super::ModalDialog::ConfirmDelete {
-                targets: vec![file.clone()],
-            };
+            app.window_mgr.windows[0]
+                .active_pane_mut()
+                .active_tab_mut()
+                .marked_paths
+                .insert(file.clone());
+            let dialog = super::selection_delete_dialog(&app, vec![file.clone()]);
+            app.modal = dialog;
             let ctx = egui::Context::default();
             run(&mut app, &ctx, &[]);
             run(&mut app, &ctx, &[]);
@@ -5446,9 +5621,13 @@ mod modal_focus_tests {
         let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
         app.ai_settings.open = false;
         let file = tmp.path().join("files").join("a.txt");
-        app.modal = super::ModalDialog::ConfirmDelete {
-            targets: vec![file.clone()],
-        };
+        app.window_mgr.windows[0]
+            .active_pane_mut()
+            .active_tab_mut()
+            .marked_paths
+            .insert(file.clone());
+        let dialog = super::selection_delete_dialog(&app, vec![file.clone()]);
+        app.modal = dialog;
         let ctx = egui::Context::default();
         run(&mut app, &ctx, &[]);
         run(&mut app, &ctx, &[]);
@@ -5505,9 +5684,8 @@ mod modal_focus_tests {
             let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
             app.ai_settings.open = false;
             let file = tmp.path().join("files").join("a.txt");
-            app.modal = super::ModalDialog::ConfirmDelete {
-                targets: vec![file.clone()],
-            };
+            let dialog = super::selection_delete_dialog(&app, vec![file.clone()]);
+            app.modal = dialog;
             let ctx = egui::Context::default();
             run(&mut app, &ctx, &[]);
             run(&mut app, &ctx, &[]);
@@ -5889,7 +6067,7 @@ mod dialog_handoff_tests {
         frame(&mut app, &ctx, &[], false);
         frame(&mut app, &ctx, &[egui::Key::F8], false);
         assert!(
-            matches!(&app.modal, ModalDialog::ConfirmDelete { targets } if *targets == vec![file])
+            matches!(&app.modal, ModalDialog::ConfirmDelete { targets, .. } if *targets == vec![file])
         );
         assert_eq!(
             app.dialog_handoff.as_ref().map(|h| h.opener),
@@ -6035,9 +6213,8 @@ mod dialog_handoff_tests {
         app.window_mgr.windows[1].open = false;
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, &[], true);
-        app.modal = ModalDialog::ConfirmDelete {
-            targets: vec![file.clone()],
-        };
+        let dialog = super::selection_delete_dialog(&app, vec![file.clone()]);
+        app.modal = dialog;
         frame(&mut app, &ctx, &[], true);
         frame(&mut app, &ctx, &[egui::Key::Escape], true);
         assert!(matches!(app.modal, ModalDialog::None));
@@ -8166,7 +8343,8 @@ mod closed_window_ai_tests {
 
     /// Each variant is named in the match, and each arm requires that variant in
     /// `OrganizeStrategy::ALL`. A new variant fails to compile. A variant left
-    /// out of `ALL` fails here.
+    /// out of `ALL` fails here. The equality also rejects a reordered or
+    /// repeated list, which `contains` alone would allow.
     fn organize_strategy_is_listed(strategy: crate::ai_needle3::OrganizeStrategy) -> bool {
         use crate::ai_needle3::OrganizeStrategy;
         match strategy {
@@ -8203,6 +8381,15 @@ mod closed_window_ai_tests {
         assert!(
             organize_strategy_is_listed(OrganizeStrategy::ByProjectPrefix),
             "ByProjectPrefix is missing from OrganizeStrategy::ALL"
+        );
+        assert_eq!(
+            OrganizeStrategy::ALL,
+            [
+                OrganizeStrategy::TemplateRules,
+                OrganizeStrategy::ByFileCategory,
+                OrganizeStrategy::ByModifiedYearMonth,
+                OrganizeStrategy::ByProjectPrefix,
+            ]
         );
     }
 
@@ -9122,9 +9309,8 @@ mod keyboard_scroll_tests {
         let (_tmp, mut app) = thousand(PaneOrientation::SinglePane);
         let ctx = egui::Context::default();
         let before = warm(&mut app, &ctx, 0);
-        app.modal = ModalDialog::ConfirmDelete {
-            targets: Vec::new(),
-        };
+        let dialog = super::selection_delete_dialog(&app, Vec::new());
+        app.modal = dialog;
         run(&mut app, &ctx, &[egui::Key::End]);
         assert!(matches!(app.modal, ModalDialog::ConfirmDelete { .. }));
         assert_eq!(selected(&app, 0), 0);
@@ -9246,5 +9432,1728 @@ mod keyboard_scroll_tests {
         let len = entry_count(&app, 0);
         assert!(selected(&app, 0) < len);
         let _ = list_view(&app, &ctx, app.window_mgr.windows[0].window_id, 0);
+    }
+}
+
+/// Shift ranges, the per-tab anchor, and the mark set (`marked_paths`).
+///
+/// The cursor (`selected_idx`) stays a single row. Marks are the multi-selection.
+/// A plain click clears the marks, selects that file, and moves the anchor.
+/// A click on `..` clears the marks and the anchor.
+/// Up and down with no modifier only move the cursor and leave the marks.
+/// Left and right change the pane and leave the marks.
+#[cfg(test)]
+mod range_selection_tests {
+    use super::{pane_scroll_salt, AiCommanderApp, ModalDialog};
+    use crate::config::{AppConfig, PaneOrientation};
+    use crate::fs_engine::SortColumn;
+    use eframe::egui;
+
+    const SCREEN: egui::Vec2 = egui::vec2(1200.0, 800.0);
+
+    fn shift() -> egui::Modifiers {
+        egui::Modifiers::SHIFT
+    }
+
+    fn primary() -> egui::Modifiers {
+        egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..egui::Modifiers::NONE
+        }
+    }
+
+    fn primary_shift() -> egui::Modifiers {
+        egui::Modifiers {
+            shift: true,
+            ..primary()
+        }
+    }
+
+    fn sample(panes: PaneOrientation) -> (tempfile::TempDir, AiCommanderApp) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        std::fs::create_dir(&dir).unwrap();
+        // Sizes are not name order, so a size sort moves the anchor's row.
+        for (name, size) in [
+            ("a.txt", 30usize),
+            ("b.txt", 10),
+            ("c.txt", 20),
+            ("d.txt", 40),
+            ("e.txt", 50),
+        ] {
+            std::fs::write(dir.join(name), vec![b'x'; size]).unwrap();
+        }
+        let mut cfg = AppConfig::default();
+        cfg.theme.row_height = 30.0;
+        cfg.layout.pane_orientation = panes;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        cfg.layout.show_function_key_bar = false;
+        let app = AiCommanderApp::with_config(dir, cfg);
+        (tmp, app)
+    }
+
+    fn many(count: usize) -> (tempfile::TempDir, AiCommanderApp) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        std::fs::create_dir(&dir).unwrap();
+        for i in 0..count {
+            std::fs::write(dir.join(format!("{i:04}.txt")), b"x").unwrap();
+        }
+        let mut cfg = AppConfig::default();
+        cfg.theme.row_height = 30.0;
+        cfg.layout.pane_orientation = PaneOrientation::SinglePane;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        cfg.layout.show_function_key_bar = false;
+        let app = AiCommanderApp::with_config(dir, cfg);
+        (tmp, app)
+    }
+
+    fn run(app: &mut AiCommanderApp, ctx: &egui::Context) {
+        press(app, ctx, None, egui::Modifiers::NONE, false);
+    }
+
+    fn press(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        key: Option<egui::Key>,
+        modifiers: egui::Modifiers,
+        repeat: bool,
+    ) {
+        let events = key
+            .map(|key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat,
+                modifiers,
+            })
+            .into_iter()
+            .collect();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            predicted_dt: 1.0 / 60.0,
+            modifiers,
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.frame(ctx));
+    }
+
+    fn warm(app: &mut AiCommanderApp, ctx: &egui::Context) {
+        for _ in 0..4 {
+            run(app, ctx);
+        }
+    }
+
+    fn tab(app: &AiCommanderApp, win: usize, pane: usize) -> &crate::tabs_windows::TabState {
+        app.window_mgr.windows[win].panes[pane].active_tab()
+    }
+
+    fn tab_mut(
+        app: &mut AiCommanderApp,
+        win: usize,
+        pane: usize,
+    ) -> &mut crate::tabs_windows::TabState {
+        app.window_mgr.windows[win].panes[pane].active_tab_mut()
+    }
+
+    fn names(app: &AiCommanderApp, win: usize, pane: usize) -> Vec<String> {
+        tab(app, win, pane)
+            .entries
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect()
+    }
+
+    fn marked(app: &AiCommanderApp, win: usize, pane: usize) -> Vec<String> {
+        let tab = tab(app, win, pane);
+        tab.entries
+            .iter()
+            .filter(|entry| tab.marked_paths.contains(&entry.path))
+            .map(|entry| entry.name.clone())
+            .collect()
+    }
+
+    fn cursor(app: &AiCommanderApp, win: usize, pane: usize) -> String {
+        tab(app, win, pane)
+            .selected_entry()
+            .map(|entry| entry.name.clone())
+            .unwrap_or_default()
+    }
+
+    fn row_h(app: &AiCommanderApp) -> f32 {
+        app.config.theme.row_height.max(20.0)
+    }
+
+    struct ListView {
+        offset: f32,
+        height: f32,
+    }
+
+    fn list_view(app: &AiCommanderApp, ctx: &egui::Context, win: usize, pane: usize) -> ListView {
+        let window_id = app.window_mgr.windows[win].window_id;
+        let total = app.window_mgr.windows[win].panes[pane]
+            .active_tab()
+            .entries
+            .len();
+        let viewports = [
+            egui::ViewportId::ROOT,
+            AiCommanderApp::secondary_viewport(window_id),
+        ];
+        let mut ready = Vec::new();
+        for viewport in viewports {
+            for children in 2..7 {
+                let mut id = egui::Id::new((viewport, "central_panel"));
+                for _ in 0..children {
+                    id = id.with(egui::Id::new("child"));
+                }
+                id = id.with(egui::Id::new(pane_scroll_salt(window_id, pane)));
+                let Some(state) = egui::scroll_area::State::load(ctx, id) else {
+                    continue;
+                };
+                let Some(height) = ctx.viewport_for(viewport, |state| {
+                    state
+                        .prev_pass
+                        .widgets
+                        .get(id.with(1usize))
+                        .map(|widget| widget.rect.height())
+                }) else {
+                    continue;
+                };
+                if height > 1.0 {
+                    ready.push(ListView {
+                        offset: state.offset.y,
+                        height,
+                    });
+                }
+            }
+        }
+        assert_eq!(
+            ready.len(),
+            1,
+            "expected one list for window {window_id} pane {pane}, found {} (rows {total})",
+            ready.len()
+        );
+        ready.remove(0)
+    }
+
+    fn on_screen(view: &ListView, row_h: f32, index: usize) -> bool {
+        let top = index as f32 * row_h;
+        let bottom = top + row_h;
+        top < view.offset + view.height && bottom > view.offset
+    }
+
+    fn rows_on_screen(view: &ListView, row_h: f32, total: usize) -> usize {
+        (0..total)
+            .filter(|&index| on_screen(view, row_h, index))
+            .count()
+    }
+
+    fn tree(app: &mut AiCommanderApp, ctx: &egui::Context) -> egui::accesskit::TreeUpdate {
+        ctx.enable_accesskit();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            predicted_dt: 1.0 / 60.0,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| app.frame(ctx))
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on")
+    }
+
+    fn centers(
+        update: &egui::accesskit::TreeUpdate,
+        name: &str,
+        role: egui::accesskit::Role,
+    ) -> Vec<egui::Pos2> {
+        update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| {
+                if node.role() != role || node.name() != Some(name) {
+                    return None;
+                }
+                let bounds = node.bounds()?;
+                Some(egui::pos2(
+                    ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                    ((bounds.y0 + bounds.y1) / 2.0) as f32,
+                ))
+            })
+            .collect()
+    }
+
+    fn click_at(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        at: egui::Pos2,
+        modifiers: egui::Modifiers,
+    ) {
+        pointer_click(app, ctx, at, egui::PointerButton::Primary, modifiers);
+    }
+
+    fn pointer_click(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        at: egui::Pos2,
+        button: egui::PointerButton,
+        modifiers: egui::Modifiers,
+    ) {
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button,
+            pressed,
+            modifiers,
+        };
+        // The gap before the press is longer than egui's double-click window, so a
+        // later click on another row is not a double-click that opens Quick Look.
+        let mut time = ctx.input(|input| input.time);
+        for (step, event) in [egui::Event::PointerMoved(at), button(true), button(false)]
+            .into_iter()
+            .enumerate()
+        {
+            time += if step == 0 { 0.5 } else { 0.05 };
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+                time: Some(time),
+                predicted_dt: 1.0 / 60.0,
+                modifiers,
+                events: vec![event],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.frame(ctx));
+        }
+    }
+
+    fn click_named(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        name: &str,
+        role: egui::accesskit::Role,
+        modifiers: egui::Modifiers,
+    ) {
+        let update = tree(app, ctx);
+        let mut at = centers(&update, name, role);
+        assert!(!at.is_empty(), "no {role:?} named {name}");
+        at.sort_by(|left, right| left.x.total_cmp(&right.x));
+        click_at(app, ctx, at[0], modifiers);
+    }
+
+    fn click_row(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        name: &str,
+        modifiers: egui::Modifiers,
+    ) {
+        click_named(app, ctx, name, egui::accesskit::Role::Button, modifiers);
+    }
+
+    /// Repeated Shift+Down then Shift+Up matches the span a full recompute would mark.
+    #[test]
+    fn repeated_shift_down_then_up_matches_the_shorter_span() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::ArrowDown),
+            egui::Modifiers::NONE,
+            false,
+        );
+        for _ in 0..3 {
+            press(&mut app, &ctx, Some(egui::Key::ArrowDown), shift(), false);
+        }
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt", "c.txt", "d.txt"]);
+        press(&mut app, &ctx, Some(egui::Key::ArrowUp), shift(), false);
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt", "c.txt"]);
+        press(&mut app, &ctx, Some(egui::Key::ArrowUp), shift(), false);
+        press(&mut app, &ctx, Some(egui::Key::ArrowUp), shift(), false);
+        assert_eq!(cursor(&app, 0, 0), "a.txt");
+        assert_eq!(marked(&app, 0, 0), ["a.txt"]);
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            tab.clear_selection();
+            tab.selected_idx = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "c.txt")
+                .unwrap();
+        }
+        press(&mut app, &ctx, Some(egui::Key::ArrowDown), shift(), false);
+        press(&mut app, &ctx, Some(egui::Key::ArrowDown), shift(), false);
+        assert_eq!(marked(&app, 0, 0), ["c.txt", "d.txt", "e.txt"]);
+        for _ in 0..4 {
+            press(&mut app, &ctx, Some(egui::Key::ArrowUp), shift(), false);
+        }
+        assert_eq!(cursor(&app, 0, 0), "a.txt");
+        assert_eq!(
+            marked(&app, 0, 0),
+            ["a.txt", "b.txt", "c.txt"],
+            "walking back across the anchor keeps the same span"
+        );
+    }
+
+    /// Shift+Down from the first file marks forward and leaves `..` out.
+    #[test]
+    fn shift_down_selects_forward_from_the_anchor() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        assert_eq!(
+            names(&app, 0, 0),
+            ["..", "a.txt", "b.txt", "c.txt", "d.txt", "e.txt"]
+        );
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::ArrowDown),
+            egui::Modifiers::NONE,
+            false,
+        );
+        assert_eq!(cursor(&app, 0, 0), "a.txt");
+        press(&mut app, &ctx, Some(egui::Key::ArrowDown), shift(), false);
+        press(&mut app, &ctx, Some(egui::Key::ArrowDown), shift(), false);
+        assert_eq!(cursor(&app, 0, 0), "c.txt");
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt", "c.txt"]);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        match &app.modal {
+            ModalDialog::ConfirmDelete { targets, .. } => {
+                let got: Vec<_> = targets
+                    .iter()
+                    .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                    .collect();
+                assert_eq!(got, ["a.txt", "b.txt", "c.txt"]);
+            }
+            other => panic!("delete did not use the range: {other:?}"),
+        }
+    }
+
+    /// Shift+Up grows back toward the anchor instead of only the last step.
+    #[test]
+    fn shift_up_selects_backward_from_the_anchor() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::End),
+            egui::Modifiers::NONE,
+            false,
+        );
+        assert_eq!(cursor(&app, 0, 0), "e.txt");
+        press(&mut app, &ctx, Some(egui::Key::ArrowUp), shift(), false);
+        press(&mut app, &ctx, Some(egui::Key::ArrowUp), shift(), false);
+        assert_eq!(cursor(&app, 0, 0), "c.txt");
+        assert_eq!(marked(&app, 0, 0), ["c.txt", "d.txt", "e.txt"]);
+    }
+
+    /// With no anchor, Shift starts at the cursor, not at the first row.
+    #[test]
+    fn shift_without_an_anchor_starts_at_the_cursor() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        for _ in 0..3 {
+            press(
+                &mut app,
+                &ctx,
+                Some(egui::Key::ArrowDown),
+                egui::Modifiers::NONE,
+                false,
+            );
+        }
+        assert_eq!(cursor(&app, 0, 0), "c.txt");
+        press(&mut app, &ctx, Some(egui::Key::ArrowDown), shift(), false);
+        assert_eq!(cursor(&app, 0, 0), "d.txt");
+        assert_eq!(
+            marked(&app, 0, 0),
+            ["c.txt", "d.txt"],
+            "a missing anchor must not mark from the top of the list"
+        );
+    }
+
+    /// Repeated Shift+Down, including a key-repeat event, keeps the first anchor.
+    #[test]
+    fn repeated_shift_down_extends_one_range() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::ArrowDown),
+            egui::Modifiers::NONE,
+            false,
+        );
+        press(&mut app, &ctx, Some(egui::Key::ArrowDown), shift(), false);
+        press(&mut app, &ctx, Some(egui::Key::ArrowDown), shift(), true);
+        press(&mut app, &ctx, Some(egui::Key::ArrowDown), shift(), true);
+        assert_eq!(cursor(&app, 0, 0), "d.txt");
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt", "c.txt", "d.txt"]);
+    }
+
+    /// Shift+click forward and backward uses display order and skips `..`.
+    #[test]
+    fn shift_click_selects_forward_and_backward() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        click_row(&mut app, &ctx, "a.txt", egui::Modifiers::NONE);
+        click_row(&mut app, &ctx, "d.txt", shift());
+        assert_eq!(cursor(&app, 0, 0), "d.txt");
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt", "c.txt", "d.txt"]);
+        click_row(&mut app, &ctx, "b.txt", shift());
+        assert_eq!(cursor(&app, 0, 0), "b.txt");
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt"]);
+        click_row(&mut app, &ctx, "상위 폴더", shift());
+        assert_eq!(cursor(&app, 0, 0), "..");
+        assert_eq!(
+            marked(&app, 0, 0),
+            ["a.txt"],
+            "the parent row is inside the span and must stay unmarked"
+        );
+    }
+
+    /// Ctrl+Shift+Down uses the keyboard path and keeps marks outside the span.
+    #[test]
+    fn ctrl_shift_down_adds_to_marks_outside_the_span() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            let anchor = tab
+                .entries
+                .iter()
+                .find(|entry| entry.name == "c.txt")
+                .unwrap()
+                .path
+                .clone();
+            let outside = tab
+                .entries
+                .iter()
+                .find(|entry| entry.name == "a.txt")
+                .unwrap()
+                .path
+                .clone();
+            tab.selected_idx = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "c.txt")
+                .unwrap();
+            tab.selection_anchor = Some(anchor.clone());
+            tab.marked_paths.insert(anchor);
+            tab.marked_paths.insert(outside);
+        }
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::ArrowDown),
+            primary_shift(),
+            false,
+        );
+        assert_eq!(cursor(&app, 0, 0), "d.txt");
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "c.txt", "d.txt"]);
+        assert_eq!(anchor_name(&app, 0, 0).as_deref(), Some("c.txt"));
+    }
+
+    /// Ctrl+Shift+click adds the span and keeps marks outside it.
+    #[test]
+    fn ctrl_shift_click_adds_a_range_to_existing_marks() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        click_row(&mut app, &ctx, "a.txt", primary());
+        click_row(&mut app, &ctx, "c.txt", primary());
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "c.txt"]);
+        click_row(&mut app, &ctx, "e.txt", primary_shift());
+        assert_eq!(cursor(&app, 0, 0), "e.txt");
+        assert_eq!(
+            marked(&app, 0, 0),
+            ["a.txt", "c.txt", "d.txt", "e.txt"],
+            "a.txt stays, and the added span runs from the last toggle (c) through e"
+        );
+    }
+
+    fn anchor_name(app: &AiCommanderApp, win: usize, pane: usize) -> Option<String> {
+        let tab = tab(app, win, pane);
+        tab.selection_anchor.as_ref().map(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string())
+        })
+    }
+
+    /// A plain click drops every mark, selects that file, and moves the anchor there.
+    /// `..` clears the selection because it is not a file.
+    #[test]
+    fn a_plain_click_selects_only_that_file_and_moves_the_anchor() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            let keep: Vec<_> = tab
+                .entries
+                .iter()
+                .filter(|entry| entry.name == "a.txt" || entry.name == "c.txt")
+                .map(|entry| entry.path.clone())
+                .collect();
+            let anchor = keep
+                .iter()
+                .find(|path| path.file_name().and_then(|name| name.to_str()) == Some("a.txt"));
+            tab.selection_anchor = anchor.cloned();
+            for path in keep {
+                tab.marked_paths.insert(path);
+            }
+        }
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "c.txt"]);
+        click_row(&mut app, &ctx, "e.txt", egui::Modifiers::NONE);
+        assert_eq!(cursor(&app, 0, 0), "e.txt");
+        assert_eq!(marked(&app, 0, 0), ["e.txt"]);
+        assert_eq!(anchor_name(&app, 0, 0).as_deref(), Some("e.txt"));
+        click_row(&mut app, &ctx, "상위 폴더", egui::Modifiers::NONE);
+        assert_eq!(cursor(&app, 0, 0), "..");
+        assert!(marked(&app, 0, 0).is_empty());
+        assert_eq!(anchor_name(&app, 0, 0), None);
+    }
+
+    /// Select-all keeps the anchor on the cursor when that file is part of the selection.
+    /// From `..`, the anchor is the first real file.
+    #[test]
+    fn select_all_anchors_the_cursor_or_the_first_file() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            tab.selected_idx = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "c.txt")
+                .unwrap();
+            tab.select_all_files();
+        }
+        assert_eq!(
+            marked(&app, 0, 0),
+            ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"]
+        );
+        assert_eq!(anchor_name(&app, 0, 0).as_deref(), Some("c.txt"));
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            tab.clear_selection();
+            tab.selected_idx = 0;
+            tab.select_all_files();
+        }
+        assert_eq!(anchor_name(&app, 0, 0).as_deref(), Some("a.txt"));
+        assert!(!marked(&app, 0, 0).iter().any(|name| name == ".."));
+    }
+
+    /// Invert keeps the anchor on the cursor when that file is still marked.
+    /// Otherwise the anchor becomes the first file that is marked.
+    #[test]
+    fn invert_moves_the_anchor_onto_a_file_that_stays_marked() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            tab.selected_idx = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "c.txt")
+                .unwrap();
+            tab.invert_selection();
+        }
+        assert_eq!(anchor_name(&app, 0, 0).as_deref(), Some("c.txt"));
+        assert!(marked(&app, 0, 0).contains(&"c.txt".to_string()));
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            tab.clear_selection();
+            for name in ["a.txt", "c.txt"] {
+                let path = tab
+                    .entries
+                    .iter()
+                    .find(|entry| entry.name == name)
+                    .unwrap()
+                    .path
+                    .clone();
+                tab.marked_paths.insert(path);
+            }
+            tab.selected_idx = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "a.txt")
+                .unwrap();
+            tab.selection_anchor = Some(tab.entries[tab.selected_idx].path.clone());
+            tab.invert_selection();
+        }
+        assert_eq!(marked(&app, 0, 0), ["b.txt", "d.txt", "e.txt"]);
+        assert_eq!(anchor_name(&app, 0, 0).as_deref(), Some("b.txt"));
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            tab.clear_selection();
+        }
+        assert!(marked(&app, 0, 0).is_empty());
+        assert_eq!(anchor_name(&app, 0, 0), None);
+    }
+
+    /// Marks made by hand still drive file actions in display order.
+    #[test]
+    fn actionable_paths_keep_display_order_for_file_actions() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            let late = tab
+                .entries
+                .iter()
+                .find(|entry| entry.name == "e.txt")
+                .unwrap()
+                .path
+                .clone();
+            let early = tab
+                .entries
+                .iter()
+                .find(|entry| entry.name == "b.txt")
+                .unwrap()
+                .path
+                .clone();
+            tab.marked_paths.insert(late);
+            tab.marked_paths.insert(early);
+            let got: Vec<_> = tab
+                .actionable_paths()
+                .iter()
+                .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(got, ["b.txt", "e.txt"]);
+        }
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        match &app.modal {
+            ModalDialog::ConfirmDelete { targets, .. } => {
+                let got: Vec<_> = targets
+                    .iter()
+                    .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                    .collect();
+                assert_eq!(got, ["b.txt", "e.txt"]);
+            }
+            other => panic!("delete targets changed: {other:?}"),
+        }
+        app.modal = ModalDialog::None;
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            tab.marked_paths.clear();
+            tab.selected_idx = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "c.txt")
+                .unwrap();
+            let got: Vec<_> = tab
+                .actionable_paths()
+                .iter()
+                .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(got, ["c.txt"]);
+            tab.selected_idx = 0;
+            assert!(
+                tab.actionable_paths().is_empty(),
+                "ParentDir is not a file action"
+            );
+        }
+    }
+
+    /// Insert and the commander checkbox publish the anchor the next Shift uses.
+    #[test]
+    fn insert_and_the_checkbox_share_the_mark_anchor() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::ArrowDown),
+            egui::Modifiers::NONE,
+            false,
+        );
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Insert),
+            egui::Modifiers::NONE,
+            false,
+        );
+        assert_eq!(marked(&app, 0, 0), ["a.txt"]);
+        assert_eq!(cursor(&app, 0, 0), "b.txt");
+        press(&mut app, &ctx, Some(egui::Key::ArrowDown), shift(), false);
+        assert_eq!(cursor(&app, 0, 0), "c.txt");
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt", "c.txt"]);
+
+        let (_tmp, mut app) = sample(PaneOrientation::HorizontalDual);
+        let ctx = egui::Context::default();
+        let files = app.window_mgr.windows[0].panes[0]
+            .active_tab()
+            .current_dir
+            .clone();
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(files, false);
+        warm(&mut app, &ctx);
+        click_named(
+            &mut app,
+            &ctx,
+            "표시: c.txt",
+            egui::accesskit::Role::CheckBox,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(
+            cursor(&app, 0, 0),
+            "..",
+            "the checkbox does not move the cursor"
+        );
+        assert_eq!(marked(&app, 0, 0), ["c.txt"]);
+        click_row(&mut app, &ctx, "a.txt", shift());
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt", "c.txt"]);
+        assert_eq!(cursor(&app, 0, 0), "a.txt");
+    }
+
+    /// The anchor is the path, so a size sort rebuilds the span in the new order.
+    #[test]
+    fn sorting_keeps_a_living_anchor_and_uses_display_order() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::ArrowDown),
+            egui::Modifiers::NONE,
+            false,
+        );
+        press(&mut app, &ctx, Some(egui::Key::ArrowDown), shift(), false);
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt"]);
+        app.window_mgr.windows[0]
+            .active_pane_mut()
+            .active_tab_mut()
+            .toggle_sort(SortColumn::Size, false);
+        assert_eq!(
+            names(&app, 0, 0),
+            ["..", "b.txt", "c.txt", "a.txt", "d.txt", "e.txt"]
+        );
+        press(&mut app, &ctx, Some(egui::Key::Home), shift(), false);
+        assert_eq!(
+            marked(&app, 0, 0),
+            ["b.txt", "c.txt", "a.txt"],
+            "the span follows a.txt in the new order, not its old index"
+        );
+        assert!(!marked(&app, 0, 0).iter().any(|name| name == ".."));
+    }
+
+    /// Hiding the anchor drops it, and bringing the file back does not restore it.
+    #[test]
+    fn a_filter_that_hides_the_anchor_clears_it() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::ArrowDown),
+            egui::Modifiers::NONE,
+            false,
+        );
+        press(&mut app, &ctx, Some(egui::Key::ArrowDown), shift(), false);
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt"]);
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            tab.filter_query = "e".to_string();
+            tab.refresh(false);
+        }
+        assert_eq!(names(&app, 0, 0), ["..", "e.txt"]);
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            tab.filter_query.clear();
+            tab.refresh(false);
+        }
+        assert_eq!(names(&app, 0, 0)[1], "a.txt");
+        click_row(&mut app, &ctx, "e.txt", egui::Modifiers::NONE);
+        click_row(&mut app, &ctx, "e.txt", shift());
+        assert_eq!(
+            marked(&app, 0, 0),
+            ["e.txt"],
+            "the anchor must not come back with the file"
+        );
+    }
+
+    /// Deleting the anchor file and recreating it does not revive the anchor.
+    #[test]
+    fn a_refresh_that_drops_the_anchor_file_clears_it() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::ArrowDown),
+            egui::Modifiers::NONE,
+            false,
+        );
+        press(&mut app, &ctx, Some(egui::Key::ArrowDown), shift(), false);
+        let file = tmp.path().join("files").join("a.txt");
+        std::fs::remove_file(&file).unwrap();
+        tab_mut(&mut app, 0, 0).refresh(false);
+        assert!(!names(&app, 0, 0).iter().any(|name| name == "a.txt"));
+        std::fs::write(&file, b"back").unwrap();
+        tab_mut(&mut app, 0, 0).refresh(false);
+        assert!(names(&app, 0, 0).iter().any(|name| name == "a.txt"));
+        click_row(&mut app, &ctx, "e.txt", egui::Modifiers::NONE);
+        click_row(&mut app, &ctx, "e.txt", shift());
+        assert_eq!(marked(&app, 0, 0), ["e.txt"]);
+    }
+
+    fn stored_mark_names(app: &AiCommanderApp, win: usize, pane: usize) -> Vec<String> {
+        let mut names: Vec<_> = tab(app, win, pane)
+            .marked_paths
+            .iter()
+            .map(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string())
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A filter removes marks for paths that are no longer on screen.
+    /// Clearing the filter does not bring those marks back.
+    #[test]
+    fn a_filter_drops_marks_for_files_that_leave_the_list() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            let keep: Vec<_> = tab
+                .entries
+                .iter()
+                .filter(|entry| entry.name == "a.txt" || entry.name == "c.txt")
+                .map(|entry| entry.path.clone())
+                .collect();
+            for path in keep {
+                tab.marked_paths.insert(path);
+            }
+        }
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            tab.filter_query = "e".to_string();
+            tab.refresh(false);
+        }
+        assert_eq!(
+            stored_mark_names(&app, 0, 0),
+            Vec::<String>::new(),
+            "hidden files must leave marked_paths"
+        );
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            tab.filter_query.clear();
+            tab.refresh(false);
+            tab.selected_idx = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "b.txt")
+                .unwrap();
+        }
+        assert!(
+            !stored_mark_names(&app, 0, 0)
+                .iter()
+                .any(|name| name == "a.txt"),
+            "a.txt was marked again after the filter cleared"
+        );
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        match &app.modal {
+            ModalDialog::ConfirmDelete { targets, .. } => {
+                let got: Vec<_> = targets
+                    .iter()
+                    .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                    .collect();
+                assert_eq!(got, ["b.txt"]);
+            }
+            other => panic!("delete targets changed: {other:?}"),
+        }
+    }
+
+    /// Refresh drops a deleted file's mark, and recreating that name does not select it.
+    #[test]
+    fn a_refresh_drops_marks_for_a_file_that_was_recreated() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            let keep: Vec<_> = tab
+                .entries
+                .iter()
+                .filter(|entry| entry.name == "a.txt" || entry.name == "b.txt")
+                .map(|entry| entry.path.clone())
+                .collect();
+            for path in keep {
+                tab.marked_paths.insert(path);
+            }
+        }
+        let file = tmp.path().join("files").join("a.txt");
+        std::fs::remove_file(&file).unwrap();
+        tab_mut(&mut app, 0, 0).refresh(false);
+        assert!(
+            !stored_mark_names(&app, 0, 0)
+                .iter()
+                .any(|name| name == "a.txt"),
+            "the deleted file is still marked"
+        );
+        assert!(stored_mark_names(&app, 0, 0)
+            .iter()
+            .any(|name| name == "b.txt"));
+        std::fs::write(&file, b"back").unwrap();
+        tab_mut(&mut app, 0, 0).refresh(false);
+        assert!(
+            !marked(&app, 0, 0).iter().any(|name| name == "a.txt"),
+            "the recreated a.txt was selected"
+        );
+        assert_eq!(marked(&app, 0, 0), ["b.txt"]);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        match &app.modal {
+            ModalDialog::ConfirmDelete { targets, .. } => {
+                let got: Vec<_> = targets
+                    .iter()
+                    .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                    .collect();
+                assert_eq!(got, ["b.txt"]);
+            }
+            other => panic!("delete targets changed: {other:?}"),
+        }
+    }
+
+    /// Entering another folder clears the anchor, including after coming back.
+    #[test]
+    fn leaving_the_folder_clears_the_anchor() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::ArrowDown),
+            egui::Modifiers::NONE,
+            false,
+        );
+        press(&mut app, &ctx, Some(egui::Key::ArrowDown), shift(), false);
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt"]);
+        let other = tmp.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        tab_mut(&mut app, 0, 0).navigate_to(other, false);
+        assert!(marked(&app, 0, 0).is_empty());
+        tab_mut(&mut app, 0, 0).go_back(false);
+        assert_eq!(names(&app, 0, 0)[1], "a.txt");
+        assert!(marked(&app, 0, 0).is_empty());
+        click_row(&mut app, &ctx, "e.txt", egui::Modifiers::NONE);
+        click_row(&mut app, &ctx, "e.txt", shift());
+        assert_eq!(marked(&app, 0, 0), ["e.txt"]);
+    }
+
+    fn confirm_delete(app: &mut AiCommanderApp, ctx: &egui::Context) {
+        run(app, ctx);
+        run(app, ctx);
+        press(app, ctx, Some(egui::Key::Tab), egui::Modifiers::NONE, false);
+        press(
+            app,
+            ctx,
+            Some(egui::Key::Enter),
+            egui::Modifiers::NONE,
+            false,
+        );
+        run(app, ctx);
+    }
+
+    /// The dialog keeps its original list, but confirm only deletes paths that are
+    /// still actionable. A recreated file whose mark was cleared stays on disk.
+    /// A file that is still marked is deleted.
+    #[test]
+    fn confirming_delete_leaves_a_recreated_file_whose_mark_is_gone() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            let keep: Vec<_> = tab
+                .entries
+                .iter()
+                .filter(|entry| entry.name == "a.txt" || entry.name == "b.txt")
+                .map(|entry| entry.path.clone())
+                .collect();
+            for path in keep {
+                tab.marked_paths.insert(path);
+            }
+        }
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        match &app.modal {
+            ModalDialog::ConfirmDelete { targets, .. } => {
+                let got: Vec<_> = targets
+                    .iter()
+                    .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                    .collect();
+                assert_eq!(got, ["a.txt", "b.txt"]);
+            }
+            other => panic!("delete dialog did not open: {other:?}"),
+        }
+        let file = tmp.path().join("files").join("a.txt");
+        let other = tmp.path().join("files").join("b.txt");
+        std::fs::remove_file(&file).unwrap();
+        tab_mut(&mut app, 0, 0).refresh(false);
+        std::fs::write(&file, b"new").unwrap();
+        tab_mut(&mut app, 0, 0).refresh(false);
+        assert!(
+            !stored_mark_names(&app, 0, 0)
+                .iter()
+                .any(|name| name == "a.txt"),
+            "the recreated file is still marked"
+        );
+        assert!(stored_mark_names(&app, 0, 0)
+            .iter()
+            .any(|name| name == "b.txt"));
+        confirm_delete(&mut app, &ctx);
+        assert!(
+            file.exists(),
+            "confirm deleted the new a.txt that is no longer marked"
+        );
+        assert!(
+            !other.exists(),
+            "the file that stayed marked was not deleted"
+        );
+    }
+
+    /// Marks that are still current are deleted when the dialog is confirmed.
+    #[test]
+    fn confirming_delete_removes_files_that_stay_marked() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            let path = tab
+                .entries
+                .iter()
+                .find(|entry| entry.name == "a.txt")
+                .unwrap()
+                .path
+                .clone();
+            tab.marked_paths.insert(path);
+        }
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        let file = tmp.path().join("files").join("a.txt");
+        confirm_delete(&mut app, &ctx);
+        assert!(!file.exists(), "a marked file survived confirm");
+    }
+
+    fn shown_text(app: &mut AiCommanderApp, ctx: &egui::Context) -> Vec<String> {
+        tree(app, ctx)
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.name().map(|name| name.to_string()))
+            .collect()
+    }
+
+    /// A path that is already gone is left out of the question and the success count.
+    #[test]
+    fn a_missing_file_is_not_counted_as_deleted() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt", "b.txt"]);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        let gone = tmp.path().join("files").join("a.txt");
+        let kept = tmp.path().join("files").join("b.txt");
+        std::fs::remove_file(&gone).unwrap();
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let asked = shown_text(&mut app, &ctx);
+        assert!(
+            asked
+                .iter()
+                .any(|text| text == &i18n.dlg_delete_question(1)),
+            "the question still counted a.txt, which is already gone: {asked:?}"
+        );
+        confirm_delete(&mut app, &ctx);
+        assert!(!kept.exists(), "b.txt was not deleted");
+        assert!(
+            !gone.exists(),
+            "confirm recreated the file that was already gone"
+        );
+        assert_eq!(
+            app.status_text,
+            i18n.status_deleted(1),
+            "a file that was already gone was counted as deleted"
+        );
+    }
+
+    fn mark_names(app: &mut AiCommanderApp, win: usize, pane: usize, names: &[&str]) {
+        let tab = app.window_mgr.windows[win].panes[pane].active_tab_mut();
+        for name in names {
+            let path = tab
+                .entries
+                .iter()
+                .find(|entry| entry.name == *name)
+                .unwrap_or_else(|| panic!("{name} is not in window {win} pane {pane}"))
+                .path
+                .clone();
+            tab.marked_paths.insert(path);
+        }
+    }
+
+    fn right_click_row(app: &mut AiCommanderApp, ctx: &egui::Context, name: &str) {
+        let update = tree(app, ctx);
+        let at = centers(&update, name, egui::accesskit::Role::Button);
+        assert_eq!(at.len(), 1, "row {name}");
+        pointer_click(
+            app,
+            ctx,
+            at[0],
+            egui::PointerButton::Secondary,
+            egui::Modifiers::NONE,
+        );
+    }
+
+    /// A right-click delete removes that row when the marks and the cursor are elsewhere.
+    #[test]
+    fn a_right_click_deletes_an_unmarked_row() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt", "b.txt"]);
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            tab.selected_idx = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "c.txt")
+                .unwrap();
+        }
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt"]);
+        assert_eq!(cursor(&app, 0, 0), "c.txt");
+        right_click_row(&mut app, &ctx, "e.txt");
+        let delete = crate::i18n::I18n::new(app.config.language).fn_f8_delete();
+        click_named(
+            &mut app,
+            &ctx,
+            delete,
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        let file = tmp.path().join("files").join("e.txt");
+        match &app.modal {
+            ModalDialog::ConfirmDelete {
+                targets,
+                source,
+                pane,
+                ..
+            } => {
+                assert_eq!(*source, super::DeleteOrigin::ContextRow);
+                assert_eq!(*pane, 0);
+                let got: Vec<_> = targets
+                    .iter()
+                    .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                    .collect();
+                assert_eq!(got, ["e.txt"]);
+            }
+            other => panic!("right-click did not ask to delete e.txt: {other:?}"),
+        }
+        confirm_delete(&mut app, &ctx);
+        assert!(!file.exists(), "the right-clicked row was not deleted");
+        assert!(tmp.path().join("files").join("a.txt").exists());
+        assert!(tmp.path().join("files").join("b.txt").exists());
+        assert!(tmp.path().join("files").join("c.txt").exists());
+        assert_eq!(
+            app.status_text,
+            crate::i18n::I18n::new(app.config.language).status_deleted(1)
+        );
+    }
+
+    /// A keyboard delete stays on the tab that opened it after focus moves,
+    /// and still skips a path that tab no longer has marked.
+    #[test]
+    fn confirming_a_selection_delete_follows_the_tab_that_opened_it() {
+        let (tmp, mut app) = sample(PaneOrientation::HorizontalDual);
+        let ctx = egui::Context::default();
+        let files = app.window_mgr.windows[0].panes[0]
+            .active_tab()
+            .current_dir
+            .clone();
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(files.clone(), false);
+        let second = app.open_window(0, Some(files));
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt", "b.txt"]);
+        mark_names(&mut app, 0, 1, &["e.txt"]);
+        mark_names(&mut app, second, 0, &["c.txt"]);
+        app.window_mgr.windows[0].active_pane = 0;
+        app.last_active = 0;
+        let opening = app.window_mgr.windows[0].panes[0].active_tab().id;
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        match &app.modal {
+            ModalDialog::ConfirmDelete {
+                targets,
+                source,
+                window_id,
+                pane,
+                tab_id,
+            } => {
+                assert_eq!(*source, super::DeleteOrigin::Selection);
+                assert_eq!(*window_id, app.window_mgr.windows[0].window_id);
+                assert_eq!(*pane, 0);
+                assert_eq!(*tab_id, opening);
+                let got: Vec<_> = targets
+                    .iter()
+                    .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                    .collect();
+                assert_eq!(got, ["a.txt", "b.txt"]);
+            }
+            other => panic!("delete did not open on the marked tab: {other:?}"),
+        }
+        let file = tmp.path().join("files").join("a.txt");
+        std::fs::remove_file(&file).unwrap();
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(false);
+        std::fs::write(&file, b"new").unwrap();
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(false);
+        assert!(
+            !stored_mark_names(&app, 0, 0)
+                .iter()
+                .any(|name| name == "a.txt"),
+            "the recreated file is still marked on the opening tab"
+        );
+        app.window_mgr.windows[0].active_pane = 1;
+        app.last_active = second;
+        confirm_delete(&mut app, &ctx);
+        assert!(
+            file.exists(),
+            "confirm deleted a.txt, which the opening tab no longer marks"
+        );
+        assert!(
+            !tmp.path().join("files").join("b.txt").exists(),
+            "b.txt stayed marked on the opening tab and was not deleted"
+        );
+        assert!(tmp.path().join("files").join("e.txt").exists());
+        assert!(tmp.path().join("files").join("c.txt").exists());
+    }
+
+    /// Each tab keeps its own anchor. Switching tabs does not copy or wipe the other.
+    #[test]
+    fn switching_tabs_does_not_share_the_anchor() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        let dir = app.window_mgr.windows[0].panes[0]
+            .active_tab()
+            .current_dir
+            .clone();
+        app.window_mgr.create_tab_in_window(0, 0, &dir, false);
+        app.window_mgr.windows[0].panes[0].active_tab = 0;
+        warm(&mut app, &ctx);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::ArrowDown),
+            egui::Modifiers::NONE,
+            false,
+        );
+        press(&mut app, &ctx, Some(egui::Key::ArrowDown), shift(), false);
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt"]);
+        app.window_mgr.windows[0].panes[0].active_tab = 1;
+        warm(&mut app, &ctx);
+        assert!(marked(&app, 0, 0).is_empty());
+        click_row(&mut app, &ctx, "e.txt", egui::Modifiers::NONE);
+        click_row(&mut app, &ctx, "e.txt", shift());
+        assert_eq!(
+            marked(&app, 0, 0),
+            ["e.txt"],
+            "the other tab's anchor must not select a span here"
+        );
+        app.window_mgr.windows[0].panes[0].active_tab = 0;
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt"]);
+        press(&mut app, &ctx, Some(egui::Key::ArrowDown), shift(), false);
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt", "c.txt"]);
+    }
+
+    fn arm_middle_anchor(tab: &mut crate::tabs_windows::TabState) {
+        let index = tab
+            .entries
+            .iter()
+            .position(|entry| entry.name == "c.txt")
+            .unwrap();
+        tab.selected_idx = index;
+        tab.selection_anchor = Some(tab.entries[index].path.clone());
+        tab.marked_paths.clear();
+    }
+
+    /// Both panes start from the same middle file. A shift on one side
+    /// does not move the other side's anchor or marks.
+    #[test]
+    fn two_panes_with_the_same_middle_anchor_stay_apart() {
+        let (_tmp, mut app) = sample(PaneOrientation::HorizontalDual);
+        let ctx = egui::Context::default();
+        let files = app.window_mgr.windows[0].panes[0]
+            .active_tab()
+            .current_dir
+            .clone();
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(files, false);
+        warm(&mut app, &ctx);
+        arm_middle_anchor(app.window_mgr.windows[0].panes[0].active_tab_mut());
+        arm_middle_anchor(app.window_mgr.windows[0].panes[1].active_tab_mut());
+        press(&mut app, &ctx, Some(egui::Key::ArrowDown), shift(), false);
+        assert_eq!(marked(&app, 0, 0), ["c.txt", "d.txt"]);
+        assert_eq!(anchor_name(&app, 0, 0).as_deref(), Some("c.txt"));
+        assert!(marked(&app, 0, 1).is_empty());
+        assert_eq!(anchor_name(&app, 0, 1).as_deref(), Some("c.txt"));
+        assert_eq!(cursor(&app, 0, 1), "c.txt");
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::ArrowRight),
+            egui::Modifiers::NONE,
+            false,
+        );
+        press(&mut app, &ctx, Some(egui::Key::ArrowUp), shift(), false);
+        assert_eq!(marked(&app, 0, 1), ["b.txt", "c.txt"]);
+        assert_eq!(anchor_name(&app, 0, 1).as_deref(), Some("c.txt"));
+        assert_eq!(marked(&app, 0, 0), ["c.txt", "d.txt"]);
+        assert_eq!(anchor_name(&app, 0, 0).as_deref(), Some("c.txt"));
+    }
+
+    /// A range in one pane leaves the other pane's marks and cursor alone.
+    #[test]
+    fn two_panes_do_not_share_a_range() {
+        let (_tmp, mut app) = sample(PaneOrientation::HorizontalDual);
+        let ctx = egui::Context::default();
+        let files = app.window_mgr.windows[0].panes[0]
+            .active_tab()
+            .current_dir
+            .clone();
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(files, false);
+        warm(&mut app, &ctx);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::ArrowDown),
+            egui::Modifiers::NONE,
+            false,
+        );
+        press(&mut app, &ctx, Some(egui::Key::ArrowDown), shift(), false);
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt"]);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::ArrowRight),
+            egui::Modifiers::NONE,
+            false,
+        );
+        assert_eq!(app.window_mgr.windows[0].active_pane, 1);
+        press(&mut app, &ctx, Some(egui::Key::End), shift(), false);
+        assert_eq!(
+            marked(&app, 0, 1).first().map(String::as_str),
+            Some("a.txt")
+        );
+        assert!(!marked(&app, 0, 1).iter().any(|name| name == ".."));
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt"]);
+        assert_eq!(cursor(&app, 0, 0), "b.txt");
+    }
+
+    /// Both windows are anchored on the same middle file. Each shift stays local.
+    #[test]
+    fn two_windows_with_the_same_middle_anchor_stay_apart() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let other = app.open_window(0, None);
+        assert_eq!(other, 1);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        arm_middle_anchor(app.window_mgr.windows[0].active_pane_mut().active_tab_mut());
+        arm_middle_anchor(app.window_mgr.windows[1].active_pane_mut().active_tab_mut());
+        let down = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            modifiers: shift(),
+            events: vec![egui::Event::Key {
+                key: egui::Key::ArrowDown,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: shift(),
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(down, |ctx| app.handle_keyboard_shortcuts(ctx, 0));
+        assert_eq!(marked(&app, 0, 0), ["c.txt", "d.txt"]);
+        assert!(marked(&app, 1, 0).is_empty());
+        assert_eq!(anchor_name(&app, 1, 0).as_deref(), Some("c.txt"));
+        assert_eq!(cursor(&app, 1, 0), "c.txt");
+        let up = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            modifiers: shift(),
+            events: vec![egui::Event::Key {
+                key: egui::Key::ArrowUp,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: shift(),
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(up, |ctx| app.handle_keyboard_shortcuts(ctx, 1));
+        assert_eq!(marked(&app, 1, 0), ["b.txt", "c.txt"]);
+        assert_eq!(anchor_name(&app, 1, 0).as_deref(), Some("c.txt"));
+        assert_eq!(marked(&app, 0, 0), ["c.txt", "d.txt"]);
+        assert_eq!(anchor_name(&app, 0, 0).as_deref(), Some("c.txt"));
+    }
+
+    /// A range in one window leaves the other window alone.
+    ///
+    /// Embedded test viewports share one egui input, so the key is given to one
+    /// window id at a time. Native windows each have their own input.
+    #[test]
+    fn two_windows_do_not_share_a_range() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let other = app.open_window(0, None);
+        assert_eq!(other, 1);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            modifiers: shift(),
+            events: vec![egui::Event::Key {
+                key: egui::Key::End,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: shift(),
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.handle_keyboard_shortcuts(ctx, 0));
+        let marked_root = marked(&app, 0, 0);
+        assert!(marked_root.len() > 3, "root range was {marked_root:?}");
+        assert!(!marked_root.iter().any(|name| name == ".."));
+        assert!(
+            marked(&app, 1, 0).is_empty(),
+            "window 1 marks: {:?}",
+            marked(&app, 1, 0)
+        );
+        assert_eq!(cursor(&app, 1, 0), "..");
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            modifiers: shift(),
+            events: vec![egui::Event::Key {
+                key: egui::Key::ArrowDown,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: shift(),
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.handle_keyboard_shortcuts(ctx, 1));
+        assert_eq!(marked(&app, 1, 0), ["a.txt"]);
+        assert_eq!(marked(&app, 0, 0), marked_root);
+        assert_eq!(cursor(&app, 0, 0), "e.txt");
+    }
+
+    /// Shift+End from the top marks every file except `..` and scrolls to the cursor.
+    #[test]
+    fn shift_end_skips_the_parent_and_scrolls_to_the_cursor() {
+        let (_tmp, mut app) = many(40);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let window_id = app.window_mgr.windows[0].window_id;
+        press(&mut app, &ctx, Some(egui::Key::End), shift(), false);
+        let last = tab(&app, 0, 0).entries.len() - 1;
+        assert_eq!(cursor(&app, 0, 0), "0039.txt");
+        assert_eq!(marked(&app, 0, 0).len(), 40);
+        assert!(!marked(&app, 0, 0).iter().any(|name| name == ".."));
+        let view = list_view(&app, &ctx, 0, 0);
+        assert!(
+            on_screen(&view, row_h(&app), last),
+            "Shift+End left row {last} outside (offset {}, height {}), window {window_id}",
+            view.offset,
+            view.height
+        );
+    }
+
+    /// Shift+PageDown and Shift+Home follow the rows on screen and the anchor.
+    #[test]
+    fn shift_page_and_home_select_by_display_order() {
+        let (_tmp, mut app) = many(40);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let before = list_view(&app, &ctx, 0, 0);
+        let visible = rows_on_screen(&before, row_h(&app), 41);
+        assert!(visible > 1 && visible != 12, "visible rows {visible}");
+        press(&mut app, &ctx, Some(egui::Key::PageDown), shift(), false);
+        assert_eq!(
+            tab(&app, 0, 0).selected_idx,
+            visible,
+            "Shift+PageDown moved the cursor by a different step than PageDown"
+        );
+        let got = marked(&app, 0, 0);
+        assert!(!got.iter().any(|name| name == ".."));
+        assert_eq!(got.len(), visible, "marked {got:?}");
+        let after = list_view(&app, &ctx, 0, 0);
+        assert!(on_screen(&after, row_h(&app), visible));
+        press(&mut app, &ctx, Some(egui::Key::Home), shift(), false);
+        assert_eq!(cursor(&app, 0, 0), "..");
+        assert_eq!(
+            marked(&app, 0, 0),
+            vec!["0000.txt".to_string()],
+            "Home returns to the anchor, and `..` stays unmarked"
+        );
+    }
+
+    /// The row's selected state is the mark. The cursor highlight is separate.
+    #[test]
+    fn the_screen_reader_selected_state_follows_marks() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            let marked_path = tab
+                .entries
+                .iter()
+                .find(|entry| entry.name == "b.txt")
+                .unwrap()
+                .path
+                .clone();
+            tab.marked_paths.insert(marked_path);
+            tab.selected_idx = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "c.txt")
+                .unwrap();
+        }
+        let update = tree(&mut app, &ctx);
+        let toggled = |name: &str| {
+            update
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| {
+                    (node.role() == egui::accesskit::Role::Button && node.name() == Some(name))
+                        .then_some(node.toggled())
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            toggled("b.txt"),
+            vec![Some(egui::accesskit::Toggled::True)],
+            "a marked row that is not the cursor"
+        );
+        assert_eq!(
+            toggled("c.txt"),
+            vec![Some(egui::accesskit::Toggled::False)],
+            "the cursor is not the multi-selection"
+        );
+        assert_eq!(
+            toggled("상위 폴더"),
+            vec![Some(egui::accesskit::Toggled::False)]
+        );
+    }
+
+    /// The status bar names the gesture and, once a range exists, the anchor file.
+    #[test]
+    fn the_status_bar_names_the_anchor_and_the_gesture() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let update = tree(&mut app, &ctx);
+        let names: Vec<_> = update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.name().map(|name| name.to_string()))
+            .collect();
+        assert!(
+            names.iter().any(|name| name.contains("Shift 범위")),
+            "keys hint missing: {names:?}"
+        );
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::ArrowDown),
+            egui::Modifiers::NONE,
+            false,
+        );
+        press(&mut app, &ctx, Some(egui::Key::ArrowDown), shift(), false);
+        let update = tree(&mut app, &ctx);
+        let names: Vec<_> = update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.name().map(|name| name.to_string()))
+            .collect();
+        assert!(
+            names.iter().any(|name| name.contains("기준: a.txt")),
+            "anchor label missing: {names:?}"
+        );
     }
 }
