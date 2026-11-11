@@ -82,6 +82,8 @@ impl TabState {
                 }
                 self.retain_visible_marks();
                 self.reconcile_anchor();
+                // Sort and filter replace indexes. The incremental end is an old index.
+                self.forget_shift_range();
                 self.last_error = None;
             }
             Err(e) => {
@@ -866,5 +868,103 @@ mod tests {
         let (_tmp2, mut m) = manager(2);
         assert_eq!(m.close_window(0), Closed::RootHandedOver { new_root: 1 });
         assert_eq!(ids(&m), vec![1]);
+    }
+
+    fn marked_in_order(tab: &TabState) -> Vec<PathBuf> {
+        tab.entries
+            .iter()
+            .filter(|entry| tab.marked_paths.contains(&entry.path))
+            .map(|entry| entry.path.clone())
+            .collect()
+    }
+
+    fn index_of(tab: &TabState, name: &str) -> usize {
+        tab.entries
+            .iter()
+            .position(|entry| entry.name == name)
+            .unwrap_or_else(|| panic!("{name} missing"))
+    }
+
+    /// Name order b..=d, then size sort. `d` stays at the same index.
+    /// One Shift step must match [`TabState::paths_between`], not the old indexes.
+    fn shift_after_size_sort(sizes: &[(&str, usize)], delta: isize) -> (Vec<String>, Vec<String>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        std::fs::create_dir(&dir).unwrap();
+        for (name, size) in sizes {
+            std::fs::write(dir.join(name), vec![b'x'; *size]).unwrap();
+        }
+        let mut tab = TabState::new(1, dir, false);
+        let origin_b = index_of(&tab, "b.txt");
+        let end_d = index_of(&tab, "d.txt");
+        tab.selected_idx = origin_b;
+        tab.select_range_to(end_d, false, Some(origin_b));
+        tab.selected_idx = end_d;
+        let before = marked_in_order(&tab);
+        let before_names: Vec<_> = before
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(before_names, ["b.txt", "c.txt", "d.txt"]);
+        tab.toggle_sort(crate::fs_engine::SortColumn::Size, false);
+        assert_eq!(
+            tab.entries[tab.selected_idx].name, "d.txt",
+            "the range end moved indexes, so this layout does not exercise the cache"
+        );
+        let anchor = tab.anchor_index().expect("anchor b");
+        let origin = tab.selected_idx;
+        let next = (origin as isize + delta).clamp(0, tab.entries.len() as isize - 1) as usize;
+        let expected = tab.paths_between(anchor, next).unwrap();
+        tab.select_range_to(next, false, Some(origin));
+        let got = marked_in_order(&tab);
+        let names = |paths: &[PathBuf]| {
+            paths
+                .iter()
+                .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(got, expected, "delta {delta}: {}", names(&got).join(","));
+        (names(&got), names(&expected))
+    }
+
+    /// Name order marks b,c,d. After size order `.. c b a d e`, Shift+Up is b,a
+    /// and Shift+Down is b,a,d,e. A stale end index yields c,b or keeps c.
+    #[test]
+    fn a_size_sort_then_one_shift_matches_a_full_recompute() {
+        let sizes = [
+            ("a.txt", 30usize),
+            ("b.txt", 20),
+            ("c.txt", 10),
+            ("d.txt", 40),
+            ("e.txt", 50),
+        ];
+        let (up, _) = shift_after_size_sort(&sizes, -1);
+        assert_eq!(up, ["b.txt", "a.txt"]);
+        let (down, _) = shift_after_size_sort(&sizes, 1);
+        assert_eq!(down, ["b.txt", "a.txt", "d.txt", "e.txt"]);
+    }
+
+    /// Every size order of a,b,c that leaves d at the same index, both directions.
+    #[test]
+    fn every_size_order_that_keeps_the_end_index_matches_a_full_recompute() {
+        let perms = [
+            [10usize, 20, 30],
+            [10, 30, 20],
+            [20, 10, 30],
+            [20, 30, 10],
+            [30, 10, 20],
+            [30, 20, 10],
+        ];
+        for sizes_abc in perms {
+            let layout = [
+                ("a.txt", sizes_abc[0]),
+                ("b.txt", sizes_abc[1]),
+                ("c.txt", sizes_abc[2]),
+                ("d.txt", 40),
+                ("e.txt", 50),
+            ];
+            shift_after_size_sort(&layout, -1);
+            shift_after_size_sort(&layout, 1);
+        }
     }
 }
