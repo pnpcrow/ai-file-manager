@@ -9303,7 +9303,8 @@ mod keyboard_scroll_tests {
 /// Shift ranges, the per-tab anchor, and the mark set (`marked_paths`).
 ///
 /// The cursor (`selected_idx`) stays a single row. Marks are the multi-selection.
-/// A click or key with no modifier does not clear marks.
+/// A plain click clears the marks, selects that file, and moves the anchor.
+/// An arrow key with no modifier only moves the cursor and leaves the marks.
 #[cfg(test)]
 mod range_selection_tests {
     use super::{pane_scroll_salt, AiCommanderApp, ModalDialog};
