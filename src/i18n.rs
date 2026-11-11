@@ -1141,6 +1141,42 @@ impl I18n {
         }
     }
 
+    /// Every `delete_path` failed. This is not [`Self::status_deleted`] with zero.
+    pub fn status_delete_failed(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("항목 {n}개를 지우지 못했습니다"),
+            Language::English => format!("Could not delete {n} item(s)"),
+            Language::Japanese => format!("{n} 件を削除できませんでした"),
+            Language::ChineseSimplified => format!("未能删除 {n} 项"),
+            Language::Spanish => format!("No se pudieron eliminar {n} elemento(s)"),
+            Language::German => format!("{n} Element(e) konnten nicht gelöscht werden"),
+        }
+    }
+
+    /// Some paths were deleted and some `delete_path` calls failed.
+    pub fn status_delete_partial(&self, deleted: usize, failed: usize) -> String {
+        match self.lang {
+            Language::Korean => {
+                format!("항목 {deleted}개를 삭제했고, {failed}개는 지우지 못했습니다")
+            }
+            Language::English => {
+                format!("Deleted {deleted} item(s), could not delete {failed}")
+            }
+            Language::Japanese => {
+                format!("{deleted} 件を削除し、{failed} 件は削除できませんでした")
+            }
+            Language::ChineseSimplified => {
+                format!("已删除 {deleted} 项，未能删除 {failed} 项")
+            }
+            Language::Spanish => {
+                format!("{deleted} elemento(s) eliminados, {failed} no se pudieron eliminar")
+            }
+            Language::German => {
+                format!("{deleted} Element(e) gelöscht, {failed} konnten nicht gelöscht werden")
+            }
+        }
+    }
+
     /// Why the rename dialog cannot use the name typed.
     pub fn rename_error(&self, e: &crate::fs_engine::RenameError) -> String {
         use crate::fs_engine::RenameError as E;
@@ -2554,6 +2590,22 @@ mod u2_tests {
             "… +5 (2 ya no están)",
             "… +5 (2 schon weg)",
         ];
+        let failed = [
+            "항목 4개를 지우지 못했습니다",
+            "Could not delete 4 item(s)",
+            "4 件を削除できませんでした",
+            "未能删除 4 项",
+            "No se pudieron eliminar 4 elemento(s)",
+            "4 Element(e) konnten nicht gelöscht werden",
+        ];
+        let partial = [
+            "항목 3개를 삭제했고, 2개는 지우지 못했습니다",
+            "Deleted 3 item(s), could not delete 2",
+            "3 件を削除し、2 件は削除できませんでした",
+            "已删除 3 项，未能删除 2 项",
+            "3 elemento(s) eliminados, 2 no se pudieron eliminar",
+            "3 Element(e) gelöscht, 2 konnten nicht gelöscht werden",
+        ];
         for (index, lang) in ALL.iter().enumerate() {
             let i18n = I18n::new(*lang);
             assert_eq!(i18n.delete_already_gone(), gone[index], "{lang:?}");
@@ -2561,11 +2613,24 @@ mod u2_tests {
             assert_eq!(i18n.delete_no_longer_listed(), left[index], "{lang:?}");
             assert_eq!(i18n.delete_hidden_rest(5, 2), hidden[index], "{lang:?}");
             assert_eq!(i18n.delete_hidden_rest(5, 0), "… +5", "{lang:?}");
+            assert_eq!(i18n.status_delete_failed(4), failed[index], "{lang:?}");
+            assert_eq!(i18n.status_delete_partial(3, 2), partial[index], "{lang:?}");
+            assert!(failed[index].contains('4'), "{lang:?}");
+            assert!(
+                partial[index].contains('3') && partial[index].contains('2'),
+                "{lang:?}"
+            );
             assert_ne!(gone[index], i18n.status_deleted(0), "{lang:?}");
             assert_ne!(gone[index], i18n.dlg_delete_question(0), "{lang:?}");
             assert_ne!(left[index], i18n.status_deleted(0), "{lang:?}");
             assert_ne!(left[index], gone[index], "{lang:?}");
             assert_ne!(marks[index], gone[index], "{lang:?}");
+            assert_ne!(failed[index], i18n.status_deleted(0), "{lang:?}");
+            assert_ne!(failed[index], i18n.status_deleted(4), "{lang:?}");
+            assert_ne!(partial[index], i18n.status_deleted(0), "{lang:?}");
+            assert_ne!(partial[index], failed[index], "{lang:?}");
+            assert_ne!(partial[index], gone[index], "{lang:?}");
+            assert_ne!(partial[index], left[index], "{lang:?}");
         }
         assert_eq!(
             I18n::new(Language::Spanish).delete_hidden_rest(5, 1),

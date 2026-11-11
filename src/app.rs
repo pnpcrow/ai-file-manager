@@ -32,6 +32,85 @@ pub enum DeleteOrigin {
     Selection,
 }
 
+/// Paths a delete confirmation will try, or why it will try none.
+///
+/// [`AiCommanderApp::delete_targets`] is the only place that decides this.
+/// The question and the confirm button both read it, so they cannot disagree
+/// about a file that left the list or a window that has already closed.
+enum DeleteTargets {
+    /// The opening window is closed (`open == false`) or its tab is gone.
+    TabMissing,
+    /// Nothing to try, and every stored target is already off disk.
+    AlreadyGone,
+    /// Nothing to try because a refresh took every target off the list.
+    /// Those files may still be on disk, and this dialog does not delete them.
+    LeftTheList,
+    /// Still in reach, in the order `delete_path` will see them.
+    Paths(Vec<PathBuf>),
+}
+
+/// The sentence a delete dialog shows: the question, or the line after confirm.
+enum DeleteSentence {
+    TabMissing,
+    AlreadyGone,
+    LeftTheList,
+    Ask(usize),
+    Deleted(usize),
+    Failed(usize),
+    Partial { deleted: usize, failed: usize },
+}
+
+fn delete_sentence(i18n: &I18n, sentence: DeleteSentence) -> String {
+    match sentence {
+        DeleteSentence::TabMissing => i18n.status_delete_tab_missing().to_string(),
+        DeleteSentence::AlreadyGone => i18n.delete_already_gone().to_string(),
+        DeleteSentence::LeftTheList => i18n.delete_no_longer_listed().to_string(),
+        DeleteSentence::Ask(n) => i18n.dlg_delete_question(n),
+        DeleteSentence::Deleted(n) => i18n.status_deleted(n),
+        DeleteSentence::Failed(n) => i18n.status_delete_failed(n),
+        DeleteSentence::Partial { deleted, failed } => i18n.status_delete_partial(deleted, failed),
+    }
+}
+
+/// The question for `reach`. A non-empty list whose files are already gone
+/// asks nothing: confirm will not count them as deleted.
+fn delete_question(reach: &DeleteTargets) -> DeleteSentence {
+    match reach {
+        DeleteTargets::TabMissing => DeleteSentence::TabMissing,
+        DeleteTargets::AlreadyGone => DeleteSentence::AlreadyGone,
+        DeleteTargets::LeftTheList => DeleteSentence::LeftTheList,
+        DeleteTargets::Paths(paths) => {
+            let present = paths.iter().filter(|path| path.exists()).count();
+            if present == 0 {
+                DeleteSentence::AlreadyGone
+            } else {
+                DeleteSentence::Ask(present)
+            }
+        }
+    }
+}
+
+/// The red delete button is only for a list we will actually pass to
+/// `delete_path`. An empty intersection, including a closed window, is not.
+fn delete_is_offered(reach: &DeleteTargets) -> bool {
+    matches!(reach, DeleteTargets::Paths(_))
+}
+
+/// What `delete_path` did. `Ok(false)` is a file that was already missing, so
+/// it is neither a deletion nor a failure. Every call failing must not become
+/// "deleted 0".
+fn attempted_sentence(deleted: usize, failed: usize) -> DeleteSentence {
+    if deleted == 0 && failed == 0 {
+        DeleteSentence::AlreadyGone
+    } else if failed == 0 {
+        DeleteSentence::Deleted(deleted)
+    } else if deleted == 0 {
+        DeleteSentence::Failed(failed)
+    } else {
+        DeleteSentence::Partial { deleted, failed }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ModalDialog {
     None,
@@ -694,6 +773,46 @@ impl AiCommanderApp {
             .iter()
             .find(|tab| tab.id == tab_id)?;
         Some(tab.actionable_paths())
+    }
+
+    /// The paths confirm may remove, using the same rule as the question.
+    ///
+    /// A context-menu delete is the stored row. A selection delete is the stored
+    /// paths that are still on that tab's `actionable_paths`. A closed window
+    /// (`open == false`) is not that tab, so the reach is empty.
+    fn delete_targets(
+        &self,
+        targets: &[PathBuf],
+        source: DeleteOrigin,
+        window_id: usize,
+        pane: usize,
+        tab_id: u64,
+    ) -> DeleteTargets {
+        let reached = match source {
+            DeleteOrigin::ContextRow => Some(targets.to_vec()),
+            DeleteOrigin::Selection => {
+                self.actionable_on_tab(window_id, pane, tab_id)
+                    .map(|current| {
+                        targets
+                            .iter()
+                            .filter(|path| current.contains(*path))
+                            .cloned()
+                            .collect()
+                    })
+            }
+        };
+        match reached {
+            None => DeleteTargets::TabMissing,
+            Some(paths) if paths.is_empty() => {
+                let gone = !targets.is_empty() && targets.iter().all(|path| !path.exists());
+                if gone {
+                    DeleteTargets::AlreadyGone
+                } else {
+                    DeleteTargets::LeftTheList
+                }
+            }
+            Some(paths) => DeleteTargets::Paths(paths),
+        }
     }
 
     /// A dialog of the app or of the installer hub is open. The rest of the UI is
@@ -3600,7 +3719,14 @@ impl AiCommanderApp {
                         .add(egui::TextEdit::singleline(folder_name).desired_width(f32::INFINITY));
                     field.request_focus();
                     ui.add_space(10.0);
-                    dialog_buttons(ui, i18n.dlg_create(), true, None, i18n.common_cancel())
+                    dialog_buttons(
+                        ui,
+                        i18n.dlg_create(),
+                        true,
+                        None,
+                        false,
+                        i18n.common_cancel(),
+                    )
                 });
                 let entered = ctx.input(|i| i.key_pressed(egui::Key::Enter));
                 match shown.inner.flatten() {
@@ -3639,7 +3765,7 @@ impl AiCommanderApp {
                             .desired_width(f32::INFINITY),
                     );
                     ui.add_space(10.0);
-                    dialog_buttons(ui, i18n.dlg_save(), true, None, i18n.common_cancel())
+                    dialog_buttons(ui, i18n.dlg_save(), true, None, false, i18n.common_cancel())
                 });
                 match shown.inner.flatten() {
                     Some(DialogChoice::Confirm) => {
@@ -3685,6 +3811,7 @@ impl AiCommanderApp {
                         i18n.dlg_rename(),
                         live.is_none(),
                         None,
+                        false,
                         i18n.common_cancel(),
                     )
                 });
@@ -3726,18 +3853,17 @@ impl AiCommanderApp {
                 let window_id = *window_id;
                 let pane = *pane;
                 let tab_id = *tab_id;
+                // Drawn from the same reach confirm uses below, including a
+                // closed window (`open == false`), which is zero paths.
+                let reach = self.delete_targets(&targets, source, window_id, pane, tab_id);
+                let question = delete_sentence(&i18n, delete_question(&reach));
+                let offer_delete = delete_is_offered(&reach);
                 let shown = crate::ui_kit::modal(ctx, "file_delete", 460.0, |ui| {
                     let p = crate::ui_kit::Palette::of(ui);
                     ui.horizontal(|ui| {
                         crate::ui_icons::icon(ui, VectorIcon::Delete, 18.0, p.danger);
                         crate::ui_kit::title(ui, i18n.dlg_delete(), None);
                     });
-                    let present = targets.iter().filter(|path| path.exists()).count();
-                    let question = if present == 0 {
-                        i18n.delete_already_gone().to_string()
-                    } else {
-                        i18n.dlg_delete_question(present)
-                    };
                     crate::ui_kit::hint(ui, question);
                     ui.add_space(6.0);
                     crate::ui_kit::card(ui, |ui| {
@@ -3773,65 +3899,47 @@ impl AiCommanderApp {
                     ui.add_space(10.0);
                     dialog_buttons(
                         ui,
-                        i18n.dlg_delete_button(),
+                        if offer_delete {
+                            i18n.dlg_delete_button()
+                        } else {
+                            i18n.common_close()
+                        },
                         true,
                         Some("file_delete"),
+                        offer_delete,
                         i18n.common_cancel(),
                     )
                 });
                 match shown.inner.flatten() {
                     Some(DialogChoice::Confirm) => {
-                        // A context-menu delete is that row, even when the cursor and
-                        // the marks are elsewhere. A selection delete was copied when
-                        // the dialog opened: only paths still actionable on that same
-                        // tab are removed. Focus may have moved since. A closed
-                        // secondary window is not that tab.
-                        // Checked before `targets` moves into the intersection.
-                        // An empty intersection never calls `delete_path`, so the
-                        // loop alone cannot tell "already gone" from "left the list".
-                        let every_target_gone =
-                            !targets.is_empty() && targets.iter().all(|path| !path.exists());
-                        let kept = match source {
-                            DeleteOrigin::ContextRow => Some(targets),
-                            DeleteOrigin::Selection => self
-                                .actionable_on_tab(window_id, pane, tab_id)
-                                .map(|current| {
-                                    targets
-                                        .into_iter()
-                                        .filter(|path| current.iter().any(|live| live == path))
-                                        .collect()
-                                }),
-                        };
-                        match kept {
-                            None => {
-                                self.status_text = i18n.status_delete_tab_missing().to_string();
+                        // `reach` was chosen before the dialog drew, on this same
+                        // frame, so the status names the reason the question named.
+                        match reach {
+                            DeleteTargets::TabMissing => {
+                                self.status_text =
+                                    delete_sentence(&i18n, DeleteSentence::TabMissing);
                             }
-                            Some(still) => {
+                            DeleteTargets::AlreadyGone => {
+                                self.status_text =
+                                    delete_sentence(&i18n, DeleteSentence::AlreadyGone);
+                            }
+                            DeleteTargets::LeftTheList => {
+                                self.status_text =
+                                    delete_sentence(&i18n, DeleteSentence::LeftTheList);
+                            }
+                            DeleteTargets::Paths(paths) => {
                                 let mut deleted = 0;
-                                let mut already_gone = 0;
-                                for path in &still {
+                                let mut failed = 0;
+                                for path in &paths {
                                     match delete_path(path) {
                                         Ok(true) => deleted += 1,
-                                        Ok(false) => already_gone += 1,
-                                        Err(_) => {}
+                                        // Already missing: not deleted, and not a failure.
+                                        Ok(false) => {}
+                                        Err(_) => failed += 1,
                                     }
                                 }
-                                // A count of zero is not a result. Every path we could
-                                // still act on was already missing, or a refresh (an AI
-                                // result or a saved preview) dropped them from the list.
-                                // The empty intersection stays empty: files that are
-                                // still on disk are not deleted from here.
-                                self.status_text = if (!still.is_empty()
-                                    && deleted == 0
-                                    && already_gone == still.len())
-                                    || (still.is_empty() && every_target_gone)
-                                {
-                                    i18n.delete_already_gone().to_string()
-                                } else if still.is_empty() {
-                                    i18n.delete_no_longer_listed().to_string()
-                                } else {
-                                    i18n.status_deleted(deleted)
-                                };
+                                self.status_text =
+                                    delete_sentence(&i18n, attempted_sentence(deleted, failed));
                                 if deleted > 0 {
                                     self.window_mgr.refresh_all_windows(show_hidden);
                                 }
@@ -4475,17 +4583,20 @@ enum DialogChoice {
 }
 
 /// The right-aligned button row of a file dialog: the main action, off unless
-/// `enabled`, and Cancel at the right end. `danger_in` names the modal of a dialog
-/// that deletes: its main action is red, and Cancel holds the focus when it opens.
+/// `enabled`, and Cancel at the right end. `danger_in` names a modal whose Cancel
+/// holds the focus when it opens. `danger` paints the main action red; a delete
+/// that will remove nothing passes the focus id and `danger: false`, so that
+/// button is only Close.
 ///
 /// Cancel is made first, so it is also the first Tab stop: Enter or Space right away
-/// cancels. A danger button answers a click, Enter or Space once Tab has moved to
+/// cancels. The other button answers a click, Enter or Space once Tab has moved to
 /// it, and a screen reader's press, which reads its label as the button's name.
 fn dialog_buttons(
     ui: &mut egui::Ui,
     confirm: &str,
     enabled: bool,
     danger_in: Option<&str>,
+    danger: bool,
     cancel: &str,
 ) -> Option<DialogChoice> {
     let p = crate::ui_kit::Palette::of(ui);
@@ -4502,7 +4613,7 @@ fn dialog_buttons(
         if cancel.clicked() {
             choice = Some(DialogChoice::Cancel);
         }
-        let confirmed = if danger_in.is_some() {
+        let confirmed = if danger {
             let main = ui.add_enabled(
                 enabled,
                 egui::Button::new(egui::RichText::new(confirm).color(egui::Color32::WHITE))
@@ -4511,6 +4622,14 @@ fn dialog_buttons(
                     .min_size(egui::vec2(0.0, 26.0)),
             );
             main.clicked()
+        } else if danger_in.is_some() {
+            ui.add_enabled(
+                enabled,
+                egui::Button::new(confirm)
+                    .rounding(7.0)
+                    .min_size(egui::vec2(0.0, 26.0)),
+            )
+            .clicked()
         } else {
             crate::ui_kit::primary_button(ui, enabled, confirm).clicked()
         };
@@ -11214,6 +11333,280 @@ mod range_selection_tests {
                 tmp.path().join("files").join(name).exists(),
                 "{name} was deleted"
             );
+        }
+    }
+
+    /// The question uses the same reach as confirm. A file that left the list
+    /// but is still on disk is not asked about as a delete, and confirming
+    /// repeats that reason. The permanent-delete button is not offered.
+    #[test]
+    fn the_question_and_the_result_agree_when_files_leave_the_list() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        let secret = tmp.path().join("files").join(".secret");
+        std::fs::write(&secret, b"x").unwrap();
+        app.config.layout.show_hidden_files = true;
+        app.window_mgr.refresh_all_windows(true);
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &[".secret"]);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        app.config.layout.show_hidden_files = false;
+        app.window_mgr.refresh_all_windows(false);
+        assert!(secret.exists());
+        assert!(tab(&app, 0, 0)
+            .actionable_paths()
+            .iter()
+            .all(|path| path != &secret));
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let phrase = i18n.delete_no_longer_listed().to_string();
+        let asked = shown_text(&mut app, &ctx);
+        assert!(
+            asked.iter().any(|text| text == &phrase),
+            "the question did not say the file left the list: {asked:?}"
+        );
+        assert!(
+            !asked
+                .iter()
+                .any(|text| text == &i18n.dlg_delete_question(1)),
+            "the question still asked to delete a file that left the list: {asked:?}"
+        );
+        assert!(
+            !asked.iter().any(|text| text == i18n.dlg_delete_button()),
+            "an empty intersection still offered a permanent delete: {asked:?}"
+        );
+        assert!(
+            asked.iter().any(|text| text == i18n.common_close()),
+            "there was no close button: {asked:?}"
+        );
+        confirm_delete(&mut app, &ctx);
+        assert_eq!(app.status_text, phrase);
+        assert_ne!(app.status_text, i18n.delete_already_gone());
+        assert_ne!(app.status_text, i18n.status_deleted(0));
+        assert!(secret.exists(), "confirm deleted a file that left the list");
+    }
+
+    /// Every target is already gone and a refresh dropped it from the list.
+    /// The question, the button, and the status all say nothing was deleted
+    /// because the files are gone — not that zero items were deleted.
+    #[test]
+    fn the_question_and_the_result_agree_when_every_file_is_already_gone() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt", "b.txt"]);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        let files = tmp.path().join("files");
+        std::fs::remove_file(files.join("a.txt")).unwrap();
+        std::fs::remove_file(files.join("b.txt")).unwrap();
+        app.window_mgr.refresh_all_windows(false);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let phrase = i18n.delete_already_gone().to_string();
+        let asked = shown_text(&mut app, &ctx);
+        assert!(
+            asked.iter().any(|text| text == &phrase),
+            "the question did not say the files were already gone: {asked:?}"
+        );
+        assert!(
+            !asked.iter().any(
+                |text| text == &i18n.dlg_delete_question(0) || text == i18n.dlg_delete_button()
+            ),
+            "an empty intersection still looked like a delete: {asked:?}"
+        );
+        assert!(
+            !asked
+                .iter()
+                .any(|text| text == i18n.delete_no_longer_listed()),
+            "files that are gone were described as having left the list: {asked:?}"
+        );
+        confirm_delete(&mut app, &ctx);
+        assert_eq!(app.status_text, phrase);
+        assert_ne!(app.status_text, i18n.status_deleted(0));
+        assert!(!files.join("a.txt").exists());
+        assert!(!files.join("b.txt").exists());
+        for name in ["c.txt", "d.txt", "e.txt"] {
+            assert!(files.join(name).exists(), "{name} was deleted");
+        }
+    }
+
+    /// A closed secondary window is zero paths. The question says the tab is
+    /// gone, and confirm says the same thing and deletes nothing.
+    #[test]
+    fn the_question_and_the_result_agree_when_its_window_is_closed() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let files = app.window_mgr.windows[0].panes[0]
+            .active_tab()
+            .current_dir
+            .clone();
+        let second = app.open_window(0, Some(files.clone()));
+        warm(&mut app, &ctx);
+        mark_names(&mut app, second, 0, &["a.txt", "b.txt"]);
+        let delete = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Delete,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(delete, |ctx| app.handle_keyboard_shortcuts(ctx, second));
+        assert!(matches!(app.modal, ModalDialog::ConfirmDelete { .. }));
+        assert_eq!(
+            app.window_mgr.close_window(second),
+            crate::tabs_windows::Closed::Secondary
+        );
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let phrase = i18n.status_delete_tab_missing().to_string();
+        let asked = shown_text(&mut app, &ctx);
+        assert!(
+            asked.iter().any(|text| text == &phrase),
+            "the question still asked to delete after the window closed: {asked:?}"
+        );
+        assert!(
+            !asked.iter().any(|text| {
+                text == &i18n.dlg_delete_question(2) || text == i18n.dlg_delete_button()
+            }),
+            "a closed window still looked like a delete: {asked:?}"
+        );
+        confirm_delete(&mut app, &ctx);
+        assert_eq!(app.status_text, phrase);
+        assert!(matches!(app.modal, ModalDialog::None));
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
+            assert!(
+                files.join(name).exists(),
+                "{name} was deleted after its window closed"
+            );
+        }
+    }
+
+    /// Puts `path` into mode `0o555` until dropped, so a delete inside it fails
+    /// and the temporary directory can still be removed afterwards.
+    #[cfg(unix)]
+    struct ReadonlyDir {
+        path: std::path::PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl ReadonlyDir {
+        fn lock(path: &std::path::Path) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let path = path.to_path_buf();
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o555);
+            std::fs::set_permissions(&path, perms).unwrap();
+            Self { path }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ReadonlyDir {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let Ok(meta) = std::fs::metadata(&self.path) else {
+                return;
+            };
+            let mut perms = meta.permissions();
+            perms.set_mode(0o755);
+            let _ = std::fs::set_permissions(&self.path, perms);
+        }
+    }
+
+    /// Every `delete_path` fails. The status names that count, not "deleted 0".
+    #[cfg(unix)]
+    #[test]
+    fn a_delete_that_fails_for_every_file_reports_the_failures() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt", "b.txt"]);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        let files = tmp.path().join("files");
+        let _readonly = ReadonlyDir::lock(&files);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let asked = shown_text(&mut app, &ctx);
+        assert!(
+            asked
+                .iter()
+                .any(|text| text == &i18n.dlg_delete_question(2)),
+            "the question changed before the delete was attempted: {asked:?}"
+        );
+        confirm_delete(&mut app, &ctx);
+        assert_eq!(app.status_text, i18n.status_delete_failed(2));
+        assert_ne!(app.status_text, i18n.status_deleted(0));
+        assert_ne!(app.status_text, i18n.status_delete_partial(0, 2));
+        assert!(files.join("a.txt").exists());
+        assert!(files.join("b.txt").exists());
+        for name in ["c.txt", "d.txt", "e.txt"] {
+            assert!(files.join(name).exists(), "{name}");
+        }
+    }
+
+    /// One path is deleted and one `delete_path` fails. The status names both.
+    #[cfg(unix)]
+    #[test]
+    fn a_delete_that_fails_for_some_files_reports_both_counts() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let files = tmp.path().join("files");
+        let locked = files.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("stuck.txt"), b"x").unwrap();
+        app.window_mgr.refresh_all_windows(false);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt", "locked"]);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        let _readonly = ReadonlyDir::lock(&locked);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let asked = shown_text(&mut app, &ctx);
+        assert!(
+            asked
+                .iter()
+                .any(|text| text == &i18n.dlg_delete_question(2)),
+            "the question did not count both paths: {asked:?}"
+        );
+        confirm_delete(&mut app, &ctx);
+        assert_eq!(app.status_text, i18n.status_delete_partial(1, 1));
+        assert_ne!(app.status_text, i18n.status_deleted(1));
+        assert_ne!(app.status_text, i18n.status_deleted(0));
+        assert_ne!(app.status_text, i18n.status_delete_failed(1));
+        assert!(
+            !files.join("a.txt").exists(),
+            "the writable file was not deleted"
+        );
+        assert!(
+            locked.join("stuck.txt").exists(),
+            "the file in the locked directory was deleted"
+        );
+        for name in ["b.txt", "c.txt", "d.txt", "e.txt"] {
+            assert!(files.join(name).exists(), "{name}");
         }
     }
 
