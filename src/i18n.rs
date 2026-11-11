@@ -1068,6 +1068,31 @@ impl I18n {
         ])
     }
 
+    /// No target is left on disk. The dialog says this instead of asking to
+    /// delete zero items, and confirm says it again instead of a zero count.
+    pub fn delete_already_gone(&self) -> &'static str {
+        self.pick([
+            "이미 없어서 지우지 않았습니다",
+            "Nothing was deleted because they are already gone",
+            "すでにないため、削除しませんでした",
+            "已经不存在，因此未删除",
+            "No se eliminó nada porque ya no estaban",
+            "Nichts gelöscht, weil sie schon weg waren",
+        ])
+    }
+
+    /// Shown beside a path on the delete dialog that is no longer on disk.
+    pub fn delete_already_missing(&self) -> &'static str {
+        self.pick([
+            "이미 없음",
+            "already gone",
+            "すでにありません",
+            "已不存在",
+            "ya no está",
+            "schon weg",
+        ])
+    }
+
     pub fn status_deleted(&self, n: usize) -> String {
         match self.lang {
             Language::Korean => format!("항목 {n}개를 삭제했습니다"),
@@ -2453,6 +2478,39 @@ mod u2_tests {
             assert!(i.dlg_location("/a").contains("/a"), "{lang:?}");
             assert!(i.status_synced(4).contains('4') && i.status_split(6).contains('6'));
             assert!(i.tool_size("9 KB").contains("9 KB"), "{lang:?}");
+        }
+    }
+
+    #[test]
+    fn delete_already_gone_is_its_own_sentence_in_every_language() {
+        let gone: Vec<&str> = ALL
+            .iter()
+            .map(|lang| I18n::new(*lang).delete_already_gone())
+            .collect();
+        let marks: Vec<&str> = ALL
+            .iter()
+            .map(|lang| I18n::new(*lang).delete_already_missing())
+            .collect();
+        for (index, lang) in ALL.iter().enumerate() {
+            let i18n = I18n::new(*lang);
+            let sentence = gone[index];
+            let mark = marks[index];
+            assert_ne!(sentence, i18n.dlg_delete_question(0), "{lang:?}");
+            assert_ne!(sentence, i18n.status_deleted(0), "{lang:?}");
+            assert!(!sentence.contains('0'), "{lang:?}: {sentence}");
+            assert!(sentence.len() > 8, "{lang:?}: {sentence}");
+            assert!(!mark.is_empty(), "{lang:?}");
+            assert_ne!(mark, sentence, "{lang:?}");
+        }
+        for (i, sentence) in gone.iter().enumerate() {
+            for other in &gone[i + 1..] {
+                assert_ne!(sentence, other);
+            }
+        }
+        for (i, mark) in marks.iter().enumerate() {
+            for other in &marks[i + 1..] {
+                assert_ne!(mark, other);
+            }
         }
     }
 

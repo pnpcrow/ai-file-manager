@@ -671,6 +671,11 @@ impl AiCommanderApp {
     }
 
     /// Paths a selection-delete may still remove, on the tab that opened it.
+    ///
+    /// A secondary window that `close_window` has closed stays in the list with
+    /// `open == false` until the frame drops it. That is the same as a root
+    /// window, which is removed at once: the opening window is gone, so nothing
+    /// is deleted.
     fn actionable_on_tab(
         &self,
         window_id: usize,
@@ -681,7 +686,7 @@ impl AiCommanderApp {
             .window_mgr
             .windows
             .iter()
-            .find(|window| window.window_id == window_id)?;
+            .find(|window| window.window_id == window_id && window.open)?;
         let tab = window
             .panes
             .get(pane)?
@@ -3728,16 +3733,30 @@ impl AiCommanderApp {
                         crate::ui_kit::title(ui, i18n.dlg_delete(), None);
                     });
                     let present = targets.iter().filter(|path| path.exists()).count();
-                    crate::ui_kit::hint(ui, i18n.dlg_delete_question(present));
+                    let question = if present == 0 {
+                        i18n.delete_already_gone().to_string()
+                    } else {
+                        i18n.dlg_delete_question(present)
+                    };
+                    crate::ui_kit::hint(ui, question);
                     ui.add_space(6.0);
                     crate::ui_kit::card(ui, |ui| {
                         for t in targets.iter().take(10) {
-                            ui.label(
-                                egui::RichText::new(t.to_string_lossy())
-                                    .monospace()
-                                    .small()
-                                    .color(p.text_2),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(t.to_string_lossy())
+                                        .monospace()
+                                        .small()
+                                        .color(p.text_2),
+                                );
+                                if !t.exists() {
+                                    ui.label(
+                                        egui::RichText::new(i18n.delete_already_missing())
+                                            .small()
+                                            .color(p.text_2),
+                                    );
+                                }
+                            });
                         }
                         if targets.len() > 10 {
                             crate::ui_kit::hint(ui, format!("… +{}", targets.len() - 10));
@@ -3757,7 +3776,8 @@ impl AiCommanderApp {
                         // A context-menu delete is that row, even when the cursor and
                         // the marks are elsewhere. A selection delete was copied when
                         // the dialog opened: only paths still actionable on that same
-                        // tab are removed. Focus may have moved since.
+                        // tab are removed. Focus may have moved since. A closed
+                        // secondary window is not that tab.
                         let kept = match source {
                             DeleteOrigin::ContextRow => Some(targets),
                             DeleteOrigin::Selection => self
@@ -3775,12 +3795,24 @@ impl AiCommanderApp {
                             }
                             Some(still) => {
                                 let mut deleted = 0;
+                                let mut already_gone = 0;
                                 for path in &still {
-                                    if delete_path(path) == Ok(true) {
-                                        deleted += 1;
+                                    match delete_path(path) {
+                                        Ok(true) => deleted += 1,
+                                        Ok(false) => already_gone += 1,
+                                        Err(_) => {}
                                     }
                                 }
-                                self.status_text = i18n.status_deleted(deleted);
+                                // Every path was already missing. An empty intersection
+                                // is a different case: those files may still be on disk.
+                                self.status_text = if !still.is_empty()
+                                    && deleted == 0
+                                    && already_gone == still.len()
+                                {
+                                    i18n.delete_already_gone().to_string()
+                                } else {
+                                    i18n.status_deleted(deleted)
+                                };
                                 if deleted > 0 {
                                     self.window_mgr.refresh_all_windows(show_hidden);
                                 }
@@ -10799,6 +10831,179 @@ mod range_selection_tests {
         );
         assert!(tmp.path().join("files").join("e.txt").exists());
         assert!(tmp.path().join("files").join("c.txt").exists());
+    }
+
+    /// Closing a secondary window leaves the object with `open == false`.
+    /// Confirm of a selection delete opened there must delete nothing, before
+    /// the frame drops that object. The root window is already removed, so it
+    /// was already nothing; this matches that.
+    #[test]
+    fn confirming_a_selection_delete_after_its_window_closes_deletes_nothing() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let files = app.window_mgr.windows[0].panes[0]
+            .active_tab()
+            .current_dir
+            .clone();
+        let second = app.open_window(0, Some(files.clone()));
+        warm(&mut app, &ctx);
+        mark_names(&mut app, second, 0, &["a.txt", "b.txt"]);
+        let delete = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Delete,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(delete, |ctx| app.handle_keyboard_shortcuts(ctx, second));
+        let window_id = app.window_mgr.windows[second].window_id;
+        match &app.modal {
+            ModalDialog::ConfirmDelete {
+                source,
+                window_id: opened,
+                targets,
+                ..
+            } => {
+                assert_eq!(*source, super::DeleteOrigin::Selection);
+                assert_eq!(*opened, window_id);
+                assert_eq!(targets.len(), 2);
+            }
+            other => panic!("selection delete did not open from the second window: {other:?}"),
+        }
+        // Focus the confirm button while the window is still open. The next
+        // frame is the confirm itself: cleanup of a closed secondary window
+        // runs after the dialog, so this Enter still sees `open == false`.
+        run(&mut app, &ctx);
+        run(&mut app, &ctx);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Tab),
+            egui::Modifiers::NONE,
+            false,
+        );
+        assert_eq!(
+            app.window_mgr.close_window(second),
+            crate::tabs_windows::Closed::Secondary
+        );
+        assert!(
+            app.window_mgr
+                .windows
+                .iter()
+                .any(|window| window.window_id == window_id && !window.open),
+            "close_window must leave the secondary window in the list"
+        );
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Enter),
+            egui::Modifiers::NONE,
+            false,
+        );
+        run(&mut app, &ctx);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        assert_eq!(app.status_text, i18n.status_delete_tab_missing());
+        assert!(matches!(app.modal, ModalDialog::None));
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
+            assert!(
+                files.join(name).exists(),
+                "{name} was deleted after its window closed"
+            );
+        }
+    }
+
+    /// Every stored target is already gone: the dialog and the status use a
+    /// sentence, and confirm removes nothing else.
+    #[test]
+    fn deleting_only_missing_files_says_they_were_already_gone() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt", "b.txt"]);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        let gone_a = tmp.path().join("files").join("a.txt");
+        let gone_b = tmp.path().join("files").join("b.txt");
+        std::fs::remove_file(&gone_a).unwrap();
+        std::fs::remove_file(&gone_b).unwrap();
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let phrase = i18n.delete_already_gone();
+        let asked = shown_text(&mut app, &ctx);
+        assert!(
+            asked.iter().any(|text| text == phrase),
+            "the dialog still counted zero items: {asked:?}"
+        );
+        assert!(
+            !asked
+                .iter()
+                .any(|text| text == &i18n.dlg_delete_question(0)),
+            "the zero-count question is still shown: {asked:?}"
+        );
+        let before = std::fs::read_dir(tmp.path().join("files")).unwrap().count();
+        confirm_delete(&mut app, &ctx);
+        let after = std::fs::read_dir(tmp.path().join("files")).unwrap().count();
+        assert_eq!(before, after, "confirm deleted a file that was still there");
+        assert_eq!(app.status_text, phrase);
+        assert_ne!(app.status_text, i18n.status_deleted(0));
+        assert!(!gone_a.exists());
+        assert!(!gone_b.exists());
+        for name in ["c.txt", "d.txt", "e.txt"] {
+            assert!(tmp.path().join("files").join(name).exists(), "{name}");
+        }
+    }
+
+    /// A path that is already gone stays on the card, marked apart from the
+    /// paths that are still there.
+    #[test]
+    fn a_missing_file_is_marked_on_the_delete_card() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt", "b.txt"]);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        let gone = tmp.path().join("files").join("a.txt");
+        let kept = tmp.path().join("files").join("b.txt");
+        std::fs::remove_file(&gone).unwrap();
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let asked = shown_text(&mut app, &ctx);
+        let marker = i18n.delete_already_missing();
+        let gone_label = gone.to_string_lossy().into_owned();
+        let kept_label = kept.to_string_lossy().into_owned();
+        assert_eq!(
+            asked.iter().filter(|text| text.as_str() == marker).count(),
+            1,
+            "the missing path should be marked once: {asked:?}"
+        );
+        assert!(
+            asked.iter().any(|text| text == &gone_label),
+            "the missing path was dropped from the card: {asked:?}"
+        );
+        assert!(
+            asked.iter().any(|text| text == &kept_label),
+            "the file that is still there is not on the card: {asked:?}"
+        );
+        assert!(
+            asked
+                .iter()
+                .any(|text| text == &i18n.dlg_delete_question(1)),
+            "a file that is still there was left out of the count: {asked:?}"
+        );
     }
 
     /// Each tab keeps its own anchor. Switching tabs does not copy or wipe the other.
