@@ -5476,6 +5476,11 @@ mod modal_focus_tests {
             let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
             app.ai_settings.open = false;
             let file = tmp.path().join("files").join("a.txt");
+            app.window_mgr.windows[0]
+                .active_pane_mut()
+                .active_tab_mut()
+                .marked_paths
+                .insert(file.clone());
             app.modal = super::ModalDialog::ConfirmDelete {
                 targets: vec![file.clone()],
             };
@@ -5506,6 +5511,11 @@ mod modal_focus_tests {
         let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
         app.ai_settings.open = false;
         let file = tmp.path().join("files").join("a.txt");
+        app.window_mgr.windows[0]
+            .active_pane_mut()
+            .active_tab_mut()
+            .marked_paths
+            .insert(file.clone());
         app.modal = super::ModalDialog::ConfirmDelete {
             targets: vec![file.clone()],
         };
