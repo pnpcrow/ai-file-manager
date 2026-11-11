@@ -6382,23 +6382,6 @@ mod tests {
         assert_eq!(fs::read(dir.path().join("notes.txt")).unwrap(), b"HELLO");
     }
 
-    /// Puts owner write back so the temp directory can be removed.
-    #[cfg(unix)]
-    struct ResetDirMode(PathBuf);
-
-    #[cfg(unix)]
-    impl Drop for ResetDirMode {
-        fn drop(&mut self) {
-            let Ok(meta) = fs::metadata(&self.0) else {
-                return;
-            };
-            let mut perms = meta.permissions();
-            use std::os::unix::fs::PermissionsExt;
-            perms.set_mode(0o755);
-            let _ = fs::set_permissions(&self.0, perms);
-        }
-    }
-
     /// A directory that cannot be written still counts as scanned. The failed
     /// temp is not read again on the next frame, nor on a later visit.
     #[cfg(unix)]
@@ -6409,10 +6392,12 @@ mod tests {
         fs::write(dir.path().join("notes.txt"), b"KEEP").unwrap();
         let orphan = dir.path().join(".notes.txt.aifm-rename-0");
         fs::write(&orphan, b"TEMP-BYTES").unwrap();
-        let mut perms = fs::metadata(dir.path()).unwrap().permissions();
-        perms.set_mode(0o555);
-        fs::set_permissions(dir.path(), perms).unwrap();
-        let _writable = ResetDirMode(dir.path().to_path_buf());
+        let Some(_readonly) = crate::test_perm::readonly_dir_or_skip(
+            dir.path(),
+            "a_failed_quarantine_is_not_retried_while_the_tab_stays_open",
+        ) else {
+            return;
+        };
 
         reset_same_file_reads();
         let mut n3 = Needle3Engine::default();
@@ -7637,6 +7622,14 @@ mod tests {
         let mut locked = fs::metadata(&primary).unwrap().permissions();
         locked.set_mode(0o000);
         fs::set_permissions(&primary, locked.clone()).unwrap();
+        if !crate::test_perm::skip_unless_unreadable(
+            &primary,
+            "an_unreadable_notice_file_keeps_new_notices_beside_it",
+        ) {
+            locked.set_mode(0o600);
+            fs::set_permissions(&primary, locked).unwrap();
+            return;
+        }
 
         let mut n3 = Needle3Engine::default();
         n3.set_notice_path(Some(primary.clone()));
@@ -7695,10 +7688,12 @@ mod tests {
         let mut locked = fs::metadata(&primary).unwrap().permissions();
         locked.set_mode(0o000);
         fs::set_permissions(&primary, locked.clone()).unwrap();
-        let mut frozen = fs::metadata(dir.path()).unwrap().permissions();
-        frozen.set_mode(0o555);
-        fs::set_permissions(dir.path(), frozen.clone()).unwrap();
-        let _thaw = ResetDirMode(dir.path().to_path_buf());
+        let Some(_readonly) = crate::test_perm::readonly_dir_or_skip(
+            dir.path(),
+            "a_notice_that_cannot_be_saved_warns_and_leaves_the_original",
+        ) else {
+            return;
+        };
 
         let mut n3 = Needle3Engine::default();
         n3.set_notice_path(Some(primary.clone()));
@@ -7735,6 +7730,7 @@ mod tests {
             "{texts:?}"
         );
 
+        let mut frozen = fs::metadata(dir.path()).unwrap().permissions();
         frozen.set_mode(0o755);
         fs::set_permissions(dir.path(), frozen).unwrap();
         locked.set_mode(0o600);
@@ -7947,7 +7943,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_permission_failure_does_not_let_a_save_replace_the_original() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let notes = dir.path().join("keep.txt");
         fs::write(&notes, b"KEEP").unwrap();
@@ -7956,10 +7951,12 @@ mod tests {
         let original = b"ORIGINAL-DAMAGED";
         fs::write(&store, original).unwrap();
         fs::write(&backup, b"KEEP-BACKUP").unwrap();
-        let mut frozen = fs::metadata(dir.path()).unwrap().permissions();
-        frozen.set_mode(0o555);
-        fs::set_permissions(dir.path(), frozen).unwrap();
-        let _thaw = ResetDirMode(dir.path().to_path_buf());
+        let Some(_readonly) = crate::test_perm::readonly_dir_or_skip(
+            dir.path(),
+            "a_permission_failure_does_not_let_a_save_replace_the_original",
+        ) else {
+            return;
+        };
 
         let mut n3 = load_announced(&store);
         let err = n3.write_notice_file().unwrap_err();
@@ -8265,10 +8262,12 @@ mod tests {
         let mut readonly = fs::metadata(&store).unwrap().permissions();
         readonly.set_mode(0o444);
         fs::set_permissions(&store, readonly).unwrap();
-        let mut frozen = fs::metadata(dir.path()).unwrap().permissions();
-        frozen.set_mode(0o555);
-        fs::set_permissions(dir.path(), frozen).unwrap();
-        let _thaw = ResetDirMode(dir.path().to_path_buf());
+        let Some(_readonly) = crate::test_perm::readonly_dir_or_skip(
+            dir.path(),
+            "a_primary_and_side_file_that_cannot_be_written_stay_unchanged",
+        ) else {
+            return;
+        };
 
         let mut n3 = Needle3Engine::default();
         n3.set_notice_path(Some(store.clone()));
@@ -8399,10 +8398,12 @@ mod tests {
         let held = dir.path().join("pending-notices.json.held");
         fs::write(&held, b"OLD-HELD").unwrap();
         fs::write(&store, b"PRIMARY").unwrap();
-        let mut frozen = fs::metadata(dir.path()).unwrap().permissions();
-        frozen.set_mode(0o555);
-        fs::set_permissions(dir.path(), frozen.clone()).unwrap();
-        let _thaw = ResetDirMode(dir.path().to_path_buf());
+        let Some(_readonly) = crate::test_perm::readonly_dir_or_skip(
+            dir.path(),
+            "a_failed_held_delete_leaves_the_primary_commit_in_force",
+        ) else {
+            return;
+        };
 
         let n3 = Needle3Engine {
             notice_path: Some(store.clone()),
@@ -8410,6 +8411,7 @@ mod tests {
         };
         let err = n3.discard_held_file().unwrap_err();
         assert!(!err.is_empty());
+        let mut frozen = fs::metadata(dir.path()).unwrap().permissions();
         frozen.set_mode(0o755);
         fs::set_permissions(dir.path(), frozen).unwrap();
         assert_eq!(fs::read(&held).unwrap(), b"OLD-HELD");

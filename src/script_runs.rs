@@ -1433,7 +1433,12 @@ mod tests {
         let locked = f.root.join("docs/locked");
         fs::create_dir(&locked).unwrap();
         fs::write(locked.join("c.txt"), "c").unwrap();
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let Some(_readonly) = crate::test_perm::readonly_dir_or_skip(
+            &locked,
+            "the_trash_does_not_cross_drives_and_leaves_the_original_whole",
+        ) else {
+            return;
+        };
         assert!(!same_volume(&f.root, &runs));
         let p = plan("rm -r docs", &f.root, Shell::Sh);
         let r = prepare(&p, &f.root, &runs).unwrap();

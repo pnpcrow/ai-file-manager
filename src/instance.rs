@@ -1936,14 +1936,16 @@ mod tests {
     #[test]
     fn a_lock_file_that_cannot_be_made_starts_without_the_lock() {
         use std::os::unix::fs::PermissionsExt;
-        if imp::euid() == 0 {
-            return;
-        }
         let (_tmp, layout) = layout();
         let f = layout.instance_lock_file();
         let dir = f.parent().unwrap().to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let Some(_readonly) = crate::test_perm::readonly_dir_or_skip(
+            &dir,
+            "a_lock_file_that_cannot_be_made_starts_without_the_lock",
+        ) else {
+            return;
+        };
         let started = start(Some(&layout), &open(abs()));
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         match started {

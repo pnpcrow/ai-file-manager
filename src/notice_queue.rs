@@ -1801,10 +1801,14 @@ mod tests {
         let backup = aside_name(&path, 0);
         std::fs::write(&backup, b"KEEP-BACKUP").unwrap();
         std::fs::write(&path, b"ORIGINAL").unwrap();
-        let mut frozen = std::fs::metadata(dir.path()).unwrap().permissions();
-        frozen.set_mode(0o555);
-        std::fs::set_permissions(dir.path(), frozen.clone()).unwrap();
+        let Some(_readonly) = crate::test_perm::readonly_dir_or_skip(
+            dir.path(),
+            "a_permission_error_does_not_replace_the_original_or_an_existing_backup",
+        ) else {
+            return;
+        };
         let loaded = load_store(&path);
+        let mut frozen = std::fs::metadata(dir.path()).unwrap().permissions();
         frozen.set_mode(0o755);
         std::fs::set_permissions(dir.path(), frozen).unwrap();
         match loaded {

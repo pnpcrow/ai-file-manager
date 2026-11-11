@@ -28,6 +28,8 @@ pub mod search;
 pub mod search_ui;
 pub mod secrets;
 pub mod tabs_windows;
+#[cfg(all(test, unix))]
+mod test_perm;
 pub mod theme;
 pub mod tty;
 pub mod ui_icons;

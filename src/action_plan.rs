@@ -2511,7 +2511,12 @@ mod tests {
         let locked = f.root.join("docs/locked");
         fs::create_dir(&locked).unwrap();
         fs::write(locked.join("c.txt"), "c").unwrap();
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let Some(_readonly) = crate::test_perm::readonly_dir_or_skip(
+            &locked,
+            "a_trash_to_another_drive_is_refused_and_moves_nothing",
+        ) else {
+            return;
+        };
         let before = tree(&f.root);
         let text = plan(r#"{"op":"mkdir","path":"n"},{"op":"trash","path":"docs"}"#);
         let c = check_in(&text, &f.root, Some(&runs));
@@ -3600,7 +3605,12 @@ mod tests {
         let locked = f.root.join("docs");
         let c = check(&plan(r#"{"op":"trash","path":"docs/b.txt"}"#), &f.root);
         assert!(c.can_run(), "{:?}", c.problems);
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let Some(_readonly) = crate::test_perm::readonly_dir_or_skip(
+            &locked,
+            "a_trash_that_cannot_move_is_not_left_in_the_journal",
+        ) else {
+            return;
+        };
         let out = run(&f, &c);
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(out.done, 0);
