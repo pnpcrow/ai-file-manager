@@ -861,6 +861,88 @@ mod tests {
         );
     }
 
+    fn folder_with(files: &[&str]) -> (tempfile::TempDir, TabState) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        std::fs::create_dir(&dir).unwrap();
+        for name in files {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let tab = TabState::new(1, dir, false);
+        (tmp, tab)
+    }
+
+    /// A path that is not on screen must not survive Select all.
+    #[test]
+    fn select_all_forgets_a_mark_that_is_not_in_the_folder() {
+        let (tmp, mut tab) = folder_with(&["a.txt", "b.txt"]);
+        let ghost = tmp.path().join("files").join("gone.txt");
+        tab.marked_paths.insert(ghost.clone());
+        tab.select_all_files();
+        assert!(
+            !tab.marked_paths.contains(&ghost),
+            "select all kept a path that is not on screen"
+        );
+        let names: Vec<_> = tab
+            .entries
+            .iter()
+            .filter(|entry| tab.marked_paths.contains(&entry.path))
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, ["a.txt", "b.txt"]);
+    }
+
+    /// A path that is not on screen must not survive Invert.
+    #[test]
+    fn invert_forgets_a_mark_that_is_not_in_the_folder() {
+        let (tmp, mut tab) = folder_with(&["a.txt", "b.txt"]);
+        let ghost = tmp.path().join("files").join("gone.txt");
+        let marked = tab
+            .entries
+            .iter()
+            .find(|entry| entry.name == "a.txt")
+            .unwrap()
+            .path
+            .clone();
+        tab.marked_paths.insert(ghost.clone());
+        tab.marked_paths.insert(marked);
+        tab.invert_selection();
+        assert!(
+            !tab.marked_paths.contains(&ghost),
+            "invert kept a path that is not on screen"
+        );
+        let names: Vec<_> = tab
+            .entries
+            .iter()
+            .filter(|entry| tab.marked_paths.contains(&entry.path))
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, ["b.txt"]);
+    }
+
+    /// `..` only: select all marks nothing, so the anchor is cleared.
+    #[test]
+    fn select_all_on_parent_only_clears_the_anchor() {
+        let (_tmp, mut tab) = folder_with(&[]);
+        assert_eq!(tab.entries.len(), 1);
+        assert_eq!(tab.entries[0].name, "..");
+        tab.selection_anchor = Some(tab.current_dir.join("nope.txt"));
+        tab.select_all_files();
+        assert!(tab.marked_paths.is_empty());
+        assert!(tab.selection_anchor.is_none());
+    }
+
+    /// Inverting a selection that covers every file leaves no mark and no anchor.
+    #[test]
+    fn invert_that_clears_every_mark_clears_the_anchor() {
+        let (_tmp, mut tab) = folder_with(&["a.txt"]);
+        tab.select_all_files();
+        assert!(tab.selection_anchor.is_some());
+        tab.invert_selection();
+        assert!(tab.marked_paths.is_empty());
+        assert!(tab.selection_anchor.is_none());
+    }
+
     #[test]
     fn a_single_window_is_the_last_one() {
         let (_tmp, mut m) = manager(1);
