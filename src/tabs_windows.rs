@@ -1100,17 +1100,27 @@ mod tests {
     fn refresh_restores_a_link_copy_in_this_folder_only() {
         let tmp = tempfile::tempdir().unwrap();
         let mut tab = TabState::new(1, tmp.path().to_path_buf(), true);
-        std::fs::write(tmp.path().join(".notes.txt.aifm-linkcopy-0"), b"hello").unwrap();
+        std::fs::write(
+            tmp.path()
+                .join(crate::fs_engine::link_copy_leftover_name("notes.txt", 0)),
+            b"hello",
+        )
+        .unwrap();
         let nested = tmp.path().join("sub");
         std::fs::create_dir(&nested).unwrap();
-        std::fs::write(nested.join(".other.txt.aifm-linkcopy-1"), b"stay").unwrap();
+        std::fs::write(
+            nested.join(crate::fs_engine::link_copy_leftover_name("other.txt", 1)),
+            b"stay",
+        )
+        .unwrap();
         tab.refresh(true);
         assert_eq!(
             std::fs::read(tmp.path().join("notes.txt")).unwrap(),
             b"hello"
         );
         assert_eq!(
-            std::fs::read(nested.join(".other.txt.aifm-linkcopy-1")).unwrap(),
+            std::fs::read(nested.join(crate::fs_engine::link_copy_leftover_name("other.txt", 1,)))
+                .unwrap(),
             b"stay"
         );
         let note = tab.link_copy_note.expect("the listing kept a reclaim note");

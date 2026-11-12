@@ -386,54 +386,86 @@ fn copy_onto_plain(src: &Path, dst: &Path) -> Result<u64, String> {
 
 /// Copies onto a symlink without removing it until the new bytes are complete.
 fn copy_over_symlink(src: &Path, dst: &Path) -> Result<u64, String> {
-    let staged = link_copy_staging(dst, src.is_dir())?;
-    match copy_onto_plain(src, &staged) {
-        Ok(copied) => match place_staged_over_link(dst, &staged) {
+    let mut claim = link_copy_staging(dst, src.is_dir())?;
+    match copy_into_claimed(src, dst, &claim) {
+        Ok(copied) => match place_staged_over_link(dst, &claim.staging, &claim.stamp) {
             Ok(()) => Ok(copied),
             Err(err) => {
                 // Both the rename and the restore failed. The copy stays.
-                if kept_link_copy(&err).is_none() {
-                    discard_staging(&staged);
+                // A lost staging is not ours to delete.
+                if kept_link_copy(&err).is_some() {
+                    claim.keep_staging = true;
                 }
                 Err(err)
             }
         },
-        Err(err) => {
-            discard_staging(&staged);
-            Err(err)
-        }
+        Err(err) => Err(err),
     }
 }
 
-/// `.{name}.aifm-linkcopy-N` in the link's folder. Not an orphan, a rename
-/// staging file, a download part, or a journaled `.aifm-copy-` part.
+/// `.{name}.aifm-linkcopy-aifmv1-{pid}-{secs}-{n}` beside the link, plus a
+/// lock file of the same name with `.lock`. The token `aifmv1` is this app's
+/// marker, so a user file such as `.backup.aifm-linkcopy-2024` is not a temp.
 ///
-/// The name is claimed with `create_new` or `create_dir`, not a check then
-/// a later create. A crash leaves that name for [`reclaim_link_copies_in`].
-fn link_copy_staging(dst: &Path, as_dir: bool) -> Result<PathBuf, String> {
+/// The lock is created with `create_new` before the staging name. It is
+/// removed only after the copy has finished, including a failure that deletes
+/// or keeps the staging. [`reclaim_link_copies_in`] leaves a temp whose lock
+/// belongs to a live process and is not yet a day old.
+fn link_copy_staging(dst: &Path, as_dir: bool) -> Result<LinkCopyClaim, String> {
     let parent = dst
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let base = dst.file_name().unwrap_or(std::ffi::OsStr::new("item"));
+    let pid = std::process::id();
+    let secs = link_copy_secs();
     for n in 0..10_000u32 {
-        let mut name = std::ffi::OsString::from(".");
-        name.push(base);
-        name.push(format!(".aifm-linkcopy-{n}"));
-        let candidate = parent.join(&name);
+        let name = link_copy_file_name(base, pid, secs, n);
+        let staging = parent.join(&name);
+        let lock = parent.join(lock_name(&name));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock)
+        {
+            Ok(file) => drop(file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "No temporary name next to {}: {err}",
+                    dst.display()
+                ));
+            }
+        }
         let claimed = if as_dir {
-            fs::create_dir(&candidate)
+            fs::create_dir(&staging)
         } else {
             fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(&candidate)
+                .open(&staging)
                 .map(|_| ())
         };
         match claimed {
-            Ok(()) => return Ok(candidate),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Ok(()) => {
+                let Some(stamp) = EntryStamp::capture(&staging) else {
+                    let _ = fs::remove_file(&lock);
+                    discard_staging(&staging);
+                    return Err(format!("No temporary name next to {}", dst.display()));
+                };
+                return Ok(LinkCopyClaim {
+                    staging,
+                    lock,
+                    stamp,
+                    keep_staging: false,
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&lock);
+                continue;
+            }
             Err(err) => {
+                let _ = fs::remove_file(&lock);
                 return Err(format!(
                     "No temporary name next to {}: {err}",
                     dst.display()
@@ -444,7 +476,163 @@ fn link_copy_staging(dst: &Path, as_dir: bool) -> Result<PathBuf, String> {
     Err(format!("No temporary name next to {}", dst.display()))
 }
 
-fn place_staged_over_link(link: &Path, staged: &Path) -> Result<(), String> {
+struct LinkCopyClaim {
+    staging: PathBuf,
+    lock: PathBuf,
+    stamp: EntryStamp,
+    /// The link could not be restored. Leave the finished copy for reclaim.
+    keep_staging: bool,
+}
+
+impl Drop for LinkCopyClaim {
+    fn drop(&mut self) {
+        if !self.keep_staging && self.stamp.same_file(&self.staging) {
+            discard_staging(&self.staging);
+        }
+        let _ = fs::remove_file(&self.lock);
+    }
+}
+
+fn link_copy_file_name(base: &std::ffi::OsStr, pid: u32, secs: u64, n: u32) -> std::ffi::OsString {
+    let mut name = std::ffi::OsString::from(".");
+    name.push(base);
+    name.push(format!(".aifm-linkcopy-aifmv1-{pid}-{secs}-{n}"));
+    name
+}
+
+fn lock_name(staging_name: &std::ffi::OsStr) -> std::ffi::OsString {
+    let mut name = std::ffi::OsString::from(staging_name);
+    name.push(".lock");
+    name
+}
+
+/// A leftover name with the app token and no lock, so reclaim may take it.
+#[cfg(test)]
+pub(crate) fn link_copy_leftover_name(intended: &str, n: u32) -> String {
+    format!(".{intended}.aifm-linkcopy-aifmv1-1-1-{n}")
+}
+
+fn link_copy_secs() -> u64 {
+    #[cfg(test)]
+    if let Some(secs) = LINK_COPY_SECS.with(std::cell::Cell::get) {
+        return secs;
+    }
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+thread_local! {
+    static LINK_COPY_SECS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Fixes the clock a link-copy name uses. `None` is the real time.
+#[cfg(test)]
+pub(crate) fn set_link_copy_secs(secs: Option<u64>) {
+    LINK_COPY_SECS.with(|slot| slot.set(secs));
+}
+
+/// Fills a staging name that was already claimed. Does not create that name
+/// again. If it was moved or replaced, the copy fails and the link stays.
+fn copy_into_claimed(src: &Path, link: &Path, claim: &LinkCopyClaim) -> Result<u64, String> {
+    #[cfg(all(test, unix))]
+    if let Some(hook) = STAGING_FILL_HOOK.with(|slot| slot.take()) {
+        hook(&claim.staging);
+    }
+    if !claim.stamp.same_file(&claim.staging) {
+        return Err(lost_link_copy_error(link));
+    }
+    if src.is_dir() {
+        let mut total = 0u64;
+        for entry in fs::read_dir(src).map_err(|err| err.to_string())? {
+            let entry = entry.map_err(|err| err.to_string())?;
+            if !claim.stamp.same_file(&claim.staging) {
+                return Err(lost_link_copy_error(link));
+            }
+            let child_dst = claim.staging.join(entry.file_name());
+            total += copy_below_claimed(&entry.path(), &child_dst, link, claim)?;
+        }
+        if !claim.stamp.same_file(&claim.staging) {
+            return Err(lost_link_copy_error(link));
+        }
+        Ok(total)
+    } else {
+        let copied = fs::copy(src, &claim.staging).map_err(|err| {
+            format!(
+                "Failed to copy {} to {}: {err}",
+                src.display(),
+                claim.staging.display()
+            )
+        })?;
+        if !claim.stamp.same_file(&claim.staging) {
+            return Err(lost_link_copy_error(link));
+        }
+        Ok(copied)
+    }
+}
+
+/// A child of a claimed staging directory. `create_dir` does not recreate a
+/// missing parent, so a moved staging is not built again.
+fn copy_below_claimed(
+    src: &Path,
+    dst: &Path,
+    link: &Path,
+    claim: &LinkCopyClaim,
+) -> Result<u64, String> {
+    if !claim.stamp.same_file(&claim.staging) {
+        return Err(lost_link_copy_error(link));
+    }
+    if src.is_dir() {
+        match fs::create_dir(dst) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(lost_link_copy_error(link));
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+        let mut total = 0u64;
+        for entry in fs::read_dir(src).map_err(|err| err.to_string())? {
+            let entry = entry.map_err(|err| err.to_string())?;
+            total += copy_below_claimed(&entry.path(), &dst.join(entry.file_name()), link, claim)?;
+        }
+        Ok(total)
+    } else if dst.parent().is_some_and(|parent| !parent.exists()) {
+        Err(lost_link_copy_error(link))
+    } else {
+        fs::copy(src, dst).map_err(|err| {
+            format!(
+                "Failed to copy {} to {}: {err}",
+                src.display(),
+                dst.display()
+            )
+        })
+    }
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static STAGING_FILL_HOOK: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The next copy into a claimed staging runs `hook` once, before any child
+/// is written. Used to move the staging as another process would.
+#[cfg(all(test, unix))]
+pub(crate) fn move_staging_on_fill(hook: fn(&Path)) {
+    STAGING_FILL_HOOK.with(|slot| slot.set(Some(hook)));
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn clear_staging_fill_hook() {
+    STAGING_FILL_HOOK.with(|slot| slot.set(None));
+}
+
+fn place_staged_over_link(link: &Path, staged: &Path, stamp: &EntryStamp) -> Result<(), String> {
+    if !stamp.same_file(staged) {
+        return Err(lost_link_copy_error(link));
+    }
     let first = match fs::rename(staged, link) {
         Ok(()) => return Ok(()),
         Err(err) => err,
@@ -619,6 +807,33 @@ fn kept_link_copy_error(staged: &Path, link: &Path, target: &Path) -> String {
     )
 }
 
+const LOST_LINK_PREFIX: &str = "aifm-linkcopy-lost\u{1}";
+
+/// The link named when a claimed staging disappeared during the copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LostLinkCopy {
+    pub link_name: String,
+}
+
+fn lost_link_copy_error(link: &Path) -> String {
+    let link_name = link
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| link.display().to_string());
+    format!("{LOST_LINK_PREFIX}{link_name}")
+}
+
+/// The link named in an error that refused to rebuild a moved staging.
+pub fn lost_link_copy(err: &str) -> Option<LostLinkCopy> {
+    let link_name = err.strip_prefix(LOST_LINK_PREFIX)?;
+    if link_name.is_empty() || link_name.contains(KEPT_LINK_SEP) {
+        return None;
+    }
+    Some(LostLinkCopy {
+        link_name: link_name.to_string(),
+    })
+}
+
 /// The staged copy, link name, and target stored in a keep-the-copy error.
 pub fn kept_link_copy(err: &str) -> Option<KeptLinkCopy> {
     let rest = err.strip_prefix(KEPT_LINK_PREFIX)?;
@@ -636,6 +851,46 @@ pub fn kept_link_copy(err: &str) -> Option<KeptLinkCopy> {
     })
 }
 
+/// Where a kept copy is after a refresh. A report from that refresh wins.
+/// Otherwise a path that is still on disk, including an aside name.
+pub fn settled_kept_path(kept: &KeptLinkCopy, reports: &[LinkCopyReclaim]) -> PathBuf {
+    let Some(parent) = kept.staged.parent() else {
+        return kept.staged.clone();
+    };
+    for report in reports {
+        if let Some((_, aside)) = report
+            .aside
+            .iter()
+            .find(|(name, _)| name == &kept.link_name)
+        {
+            let path = parent.join(aside);
+            if fs::symlink_metadata(&path).is_ok() {
+                return path;
+            }
+        }
+        if report.restored.iter().any(|name| name == &kept.link_name) {
+            let path = parent.join(&kept.link_name);
+            if fs::symlink_metadata(&path).is_ok() {
+                return path;
+            }
+        }
+    }
+    if fs::symlink_metadata(&kept.staged).is_ok() {
+        return kept.staged.clone();
+    }
+    let aside = parent.join(format!("{}.aifm-linkkept", kept.link_name));
+    if fs::symlink_metadata(&aside).is_ok() {
+        return aside;
+    }
+    for n in 2..10_000u32 {
+        let path = parent.join(format!("{}.aifm-linkkept-{n}", kept.link_name));
+        if fs::symlink_metadata(&path).is_ok() {
+            return path;
+        }
+    }
+    kept.staged.clone()
+}
+
 /// What [`reclaim_link_copies_in`] did in one folder. Nothing is deleted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkCopyReclaim {
@@ -643,23 +898,31 @@ pub struct LinkCopyReclaim {
     pub restored: Vec<String>,
     /// Intended name and the aside name, when the intended name was taken.
     pub aside: Vec<(String, String)>,
+    /// Temp names that could not be moved. They are still in the folder.
+    pub failed: Vec<String>,
 }
 
 impl LinkCopyReclaim {
     pub(crate) fn is_empty(&self) -> bool {
-        self.restored.is_empty() && self.aside.is_empty()
+        self.restored.is_empty() && self.aside.is_empty() && self.failed.is_empty()
     }
 }
 
-/// Puts `.{name}.aifm-linkcopy-N` back, but only the names directly in `dir`.
+/// Puts an app temp back, but only the names directly in `dir`.
 ///
-/// A free intended name gets the temp. A name that is already there, including
-/// a symlink, is not replaced: the temp is renamed beside it. A temp that
-/// cannot be moved stays. Children of `dir` are not scanned.
+/// The name must carry the `aifmv1` marker. A lock file next to it means a
+/// copy is still running: the temp is left unless that process is dead or
+/// the lock is at least a day old. Without a lock, or when the owner is
+/// gone, a free intended name gets the temp. A name that is already there,
+/// including a symlink, is not replaced. The rename itself refuses to
+/// replace an existing file or empty directory. A temp that cannot be moved
+/// stays and is listed in [`LinkCopyReclaim::failed`]. Children of `dir`
+/// are not scanned.
 pub fn reclaim_link_copies_in(dir: &Path) -> LinkCopyReclaim {
     let mut report = LinkCopyReclaim {
         restored: Vec::new(),
         aside: Vec::new(),
+        failed: Vec::new(),
     };
     let Ok(rd) = fs::read_dir(dir) else {
         return report;
@@ -669,24 +932,167 @@ pub fn reclaim_link_copies_in(dir: &Path) -> LinkCopyReclaim {
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        if intended_name_from_link_copy(&name).is_some() {
-            temps.push(entry.path());
+        let Some(parsed) = parse_link_copy_name(&name) else {
+            continue;
+        };
+        if parsed.is_lock {
+            let staging = dir.join(&parsed.staging_name);
+            if fs::symlink_metadata(&staging).is_err() && link_copy_owner_done(&parsed) {
+                let _ = fs::remove_file(entry.path());
+            }
+            continue;
         }
+        temps.push((entry.path(), name, parsed.intended.to_string(), parsed));
     }
-    temps.sort();
-    for temp in temps {
-        let Some(name) = temp.file_name().and_then(|s| s.to_str()) else {
+    temps.sort_by(|a, b| a.0.cmp(&b.0));
+    for (temp, name, intended, parsed) in temps {
+        if !may_reclaim_link_copy(dir, &name, &parsed) {
             continue;
-        };
-        let Some(intended) = intended_name_from_link_copy(name) else {
-            continue;
-        };
-        reclaim_one_link_copy(dir, &temp, intended, &mut report);
+        }
+        reclaim_one_link_copy(dir, &temp, &name, &intended, &mut report);
     }
     report
 }
 
-fn reclaim_one_link_copy(dir: &Path, temp: &Path, intended: &str, report: &mut LinkCopyReclaim) {
+struct ParsedLinkCopy {
+    intended: String,
+    staging_name: String,
+    pid: u32,
+    secs: u64,
+    is_lock: bool,
+}
+
+fn parse_link_copy_name(file_name: &str) -> Option<ParsedLinkCopy> {
+    let rest = file_name.strip_prefix('.')?;
+    let mark = ".aifm-linkcopy-aifmv1-";
+    let idx = rest.rfind(mark)?;
+    if idx == 0 {
+        return None;
+    }
+    let intended = &rest[..idx];
+    if intended.is_empty() || intended == "." || intended == ".." || intended.contains(['/', '\\'])
+    {
+        return None;
+    }
+    let tail = &rest[idx + mark.len()..];
+    let (tail, is_lock) = match tail.strip_suffix(".lock") {
+        Some(bare) => (bare, true),
+        None => (tail, false),
+    };
+    let mut parts = tail.split('-');
+    let pid = parts.next()?.parse::<u32>().ok()?;
+    let secs = parts.next()?.parse::<u64>().ok()?;
+    let n = parts.next()?;
+    if parts.next().is_some() || n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let staging_name = if is_lock {
+        file_name.trim_end_matches(".lock").to_string()
+    } else {
+        file_name.to_string()
+    };
+    Some(ParsedLinkCopy {
+        intended: intended.to_string(),
+        staging_name,
+        pid,
+        secs,
+        is_lock,
+    })
+}
+
+/// A day. A live copy older than this is treated as abandoned.
+const LINK_COPY_STALE_AFTER: u64 = 24 * 60 * 60;
+
+fn link_copy_owner_done(parsed: &ParsedLinkCopy) -> bool {
+    if link_copy_secs().saturating_sub(parsed.secs) >= LINK_COPY_STALE_AFTER {
+        return true;
+    }
+    pid_liveness(parsed.pid) == PidLiveness::Dead
+}
+
+fn may_reclaim_link_copy(dir: &Path, name: &str, parsed: &ParsedLinkCopy) -> bool {
+    let lock = dir.join(format!("{name}.lock"));
+    if fs::symlink_metadata(&lock).is_err() {
+        return true;
+    }
+    link_copy_owner_done(parsed)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PidLiveness {
+    Alive,
+    Dead,
+    Unknown,
+}
+
+fn pid_liveness(pid: u32) -> PidLiveness {
+    if pid == 0 {
+        return PidLiveness::Unknown;
+    }
+    #[cfg(unix)]
+    {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return PidLiveness::Unknown;
+        };
+        // SAFETY: signal 0 does not deliver a signal. It only reports whether
+        // `pid` can be signalled. ESRCH means there is no such process.
+        let rc = unsafe { libc::kill(pid, 0) };
+        if rc == 0 {
+            return PidLiveness::Alive;
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(code) if code == libc::ESRCH => PidLiveness::Dead,
+            Some(code) if code == libc::EPERM => PidLiveness::Alive,
+            _ => PidLiveness::Unknown,
+        }
+    }
+    #[cfg(windows)]
+    {
+        pid_liveness_windows(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        PidLiveness::Unknown
+    }
+}
+
+#[cfg(windows)]
+fn pid_liveness_windows(pid: u32) -> PidLiveness {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: the access mask only queries the process. A non-null handle is
+    // closed below. A null handle means the pid is missing or not openable,
+    // which `GetLastError` distinguishes.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if !handle.is_null() {
+        // SAFETY: `handle` was just opened and is not null.
+        unsafe { CloseHandle(handle) };
+        return PidLiveness::Alive;
+    }
+    // SAFETY: called immediately after the failed OpenProcess, before another
+    // Win32 call replaces the thread's last error.
+    match unsafe { GetLastError() } {
+        ERROR_INVALID_PARAMETER => PidLiveness::Dead,
+        ERROR_ACCESS_DENIED => PidLiveness::Alive,
+        _ => PidLiveness::Unknown,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn link_copy_pid_is_dead(pid: u32) -> bool {
+    pid_liveness(pid) == PidLiveness::Dead
+}
+
+fn reclaim_one_link_copy(
+    dir: &Path,
+    temp: &Path,
+    name: &str,
+    intended: &str,
+    report: &mut LinkCopyReclaim,
+) {
     let target = dir.join(intended);
     let Some(parent) = target.parent() else {
         return;
@@ -694,52 +1100,189 @@ fn reclaim_one_link_copy(dir: &Path, temp: &Path, intended: &str, report: &mut L
     if parent != dir {
         return;
     }
-    if fs::symlink_metadata(&target).is_err() && fs::rename(temp, &target).is_ok() {
+    let lock = dir.join(format!("{name}.lock"));
+    if rename_noreplace(temp, &target).is_ok() {
+        let _ = fs::remove_file(&lock);
         report.restored.push(intended.to_string());
         return;
     }
-    let Some(aside) = link_copy_aside(dir, intended) else {
-        return;
-    };
-    if fs::rename(temp, &aside).is_ok() {
-        let aside_name = aside
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| intended.to_string());
-        report.aside.push((intended.to_string(), aside_name));
+    match move_link_copy_aside(dir, intended, temp) {
+        Ok(aside) => {
+            let _ = fs::remove_file(&lock);
+            let aside_name = aside
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| intended.to_string());
+            report.aside.push((intended.to_string(), aside_name));
+        }
+        Err(_) => report.failed.push(name.to_string()),
     }
 }
 
-/// `.{intended}.aifm-linkcopy-{n}`. Anything else is not a leftover copy.
-fn intended_name_from_link_copy(file_name: &str) -> Option<&str> {
-    let rest = file_name.strip_prefix('.')?;
-    let mark = ".aifm-linkcopy-";
-    let idx = rest.rfind(mark)?;
-    if idx == 0 {
-        return None;
-    }
-    let intended = &rest[..idx];
-    let suffix = &rest[idx + mark.len()..];
-    if intended.is_empty() || intended == "." || intended == ".." || intended.contains(['/', '\\'])
-    {
-        return None;
-    }
-    let digits = !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit());
-    digits.then_some(intended)
-}
-
-fn link_copy_aside(dir: &Path, intended: &str) -> Option<PathBuf> {
+fn move_link_copy_aside(dir: &Path, intended: &str, temp: &Path) -> std::io::Result<PathBuf> {
     let first = dir.join(format!("{intended}.aifm-linkkept"));
-    if fs::symlink_metadata(&first).is_err() {
-        return Some(first);
+    match rename_noreplace(temp, &first) {
+        Ok(()) => return Ok(first),
+        Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => return Err(err),
+        Err(_) => {}
     }
     for n in 2..10_000u32 {
         let path = dir.join(format!("{intended}.aifm-linkkept-{n}"));
-        if fs::symlink_metadata(&path).is_err() {
-            return Some(path);
+        match rename_noreplace(temp, &path) {
+            Ok(()) => return Ok(path),
+            Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => return Err(err),
+            Err(_) => {}
         }
     }
-    None
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no free name beside the link copy",
+    ))
+}
+
+/// Renames `from` onto `to` only when `to` does not already exist.
+fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if NOREPLACE_FAILS.with(std::cell::Cell::get) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "link copy rename blocked",
+        ));
+    }
+    #[cfg(all(test, unix))]
+    if let Some(hook) = BEFORE_NOREPLACE.with(|slot| slot.take()) {
+        hook(from, to);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match rename_noreplace_linux(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) if noreplace_unsupported(&err) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    #[cfg(windows)]
+    {
+        move_file_noreplace(from, to)
+    }
+    #[cfg(not(windows))]
+    reserve_then_rename(from, to)
+}
+
+#[cfg(target_os = "linux")]
+fn noreplace_unsupported(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn rename_noreplace_linux(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+    // SAFETY: both pointers are NUL-terminated and borrowed from the
+    // `CString`s above, which live for this call. `AT_FDCWD` makes each
+    // path absolute to the path itself. `RENAME_NOREPLACE` fails when `to`
+    // exists, including an empty directory, so this does not replace it.
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn move_file_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let from_w: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to_w: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: both pointers are NUL-terminated paths borrowed from the
+    // buffers above, which live for this call. The flag word is 0, so
+    // `MOVEFILE_REPLACE_EXISTING` is not set and an existing destination
+    // is left in place.
+    let ok = unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), 0) };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Claims `to` exclusively, then moves `from` onto that claim. Used where
+/// `rename` cannot be asked to fail when the destination exists.
+#[cfg(not(windows))]
+fn reserve_then_rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(from)?;
+    let reserved_dir = !is_link(&meta) && meta.is_dir();
+    if reserved_dir {
+        fs::create_dir(to)?;
+    } else {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(to)?;
+    }
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if reserved_dir {
+                let _ = fs::remove_dir(to);
+            } else {
+                let _ = fs::remove_file(to);
+            }
+            Err(err)
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static NOREPLACE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Every no-replace rename fails until [`clear_noreplace_failure`].
+#[cfg(test)]
+pub(crate) fn fail_link_renames() {
+    NOREPLACE_FAILS.with(|slot| slot.set(true));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_noreplace_failure() {
+    NOREPLACE_FAILS.with(|slot| slot.set(false));
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::type_complexity)]
+type BeforeNoreplace = std::cell::Cell<Option<fn(&Path, &Path)>>;
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static BEFORE_NOREPLACE: BeforeNoreplace = const { std::cell::Cell::new(None) };
+}
+
+/// The next no-replace rename runs `hook` first. The hook can create `to`.
+#[cfg(all(test, unix))]
+pub(crate) fn before_next_noreplace(hook: fn(&Path, &Path)) {
+    BEFORE_NOREPLACE.with(|slot| slot.set(Some(hook)));
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn clear_noreplace_hook() {
+    BEFORE_NOREPLACE.with(|slot| slot.set(None));
 }
 
 pub fn move_path(src: &Path, dst: &Path) -> Result<(), String> {
@@ -1767,6 +2310,32 @@ mod category_colour_tests {
 #[cfg(test)]
 mod listed_entry_tests {
     use super::*;
+    use std::time::SystemTime;
+
+    struct ClockGuard;
+    impl Drop for ClockGuard {
+        fn drop(&mut self) {
+            set_link_copy_secs(None);
+        }
+    }
+
+    #[cfg(unix)]
+    struct ClearNoreplace;
+    #[cfg(unix)]
+    impl Drop for ClearNoreplace {
+        fn drop(&mut self) {
+            clear_noreplace_hook();
+        }
+    }
+
+    #[cfg(unix)]
+    struct ClearStagingFill;
+    #[cfg(unix)]
+    impl Drop for ClearStagingFill {
+        fn drop(&mut self) {
+            clear_staging_fill_hook();
+        }
+    }
 
     #[test]
     fn a_trailing_separator_is_the_same_listed_entry() {
@@ -2055,11 +2624,11 @@ mod listed_entry_tests {
     #[test]
     fn a_link_copy_with_a_free_name_is_restored() {
         let tmp = tempfile::tempdir().unwrap();
-        let staged = tmp.path().join(".notes.txt.aifm-linkcopy-0");
+        let staged = tmp.path().join(link_copy_leftover_name("notes.txt", 0));
         fs::write(&staged, b"hello").unwrap();
         let nested = tmp.path().join("sub");
         fs::create_dir(&nested).unwrap();
-        let buried = nested.join(".other.txt.aifm-linkcopy-1");
+        let buried = nested.join(link_copy_leftover_name("other.txt", 1));
         fs::write(&buried, b"stay").unwrap();
         let report = reclaim_link_copies_in(tmp.path());
         assert_eq!(report.restored, vec!["notes.txt".to_string()]);
@@ -2077,7 +2646,7 @@ mod listed_entry_tests {
     fn an_occupied_link_copy_name_is_moved_aside() {
         let tmp = tempfile::tempdir().unwrap();
         fs::write(tmp.path().join("notes.txt"), b"keep").unwrap();
-        let staged = tmp.path().join(".notes.txt.aifm-linkcopy-0");
+        let staged = tmp.path().join(link_copy_leftover_name("notes.txt", 0));
         fs::write(&staged, b"temp").unwrap();
         let report = reclaim_link_copies_in(tmp.path());
         assert!(report.restored.is_empty());
@@ -2102,7 +2671,7 @@ mod listed_entry_tests {
             fs::create_dir(tmp.path().join("real-dir")).unwrap();
             fs::write(tmp.path().join("real-dir").join("kept.txt"), b"keep").unwrap();
             std::os::unix::fs::symlink("real-dir", tmp.path().join("link-dir")).unwrap();
-            let dir_temp = tmp.path().join(".link-dir.aifm-linkcopy-3");
+            let dir_temp = tmp.path().join(link_copy_leftover_name("link-dir", 3));
             fs::create_dir(&dir_temp).unwrap();
             fs::write(dir_temp.join("new.txt"), b"new").unwrap();
             let again = reclaim_link_copies_in(tmp.path());
@@ -2239,6 +2808,228 @@ mod listed_entry_tests {
                 let _ = fs::set_permissions(self.path, perms);
             }
         }
+    }
+
+    /// A lock held by this process is not reclaimed.
+    #[test]
+    fn a_live_link_copy_lock_is_not_reclaimed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        let secs = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let name = format!(".notes.txt.aifm-linkcopy-aifmv1-{pid}-{secs}-0");
+        fs::write(tmp.path().join(&name), b"busy").unwrap();
+        fs::write(tmp.path().join(format!("{name}.lock")), b"").unwrap();
+        let report = reclaim_link_copies_in(tmp.path());
+        assert!(report.is_empty());
+        assert_eq!(fs::read(tmp.path().join(&name)).unwrap(), b"busy");
+        assert!(tmp.path().join(format!("{name}.lock")).is_file());
+    }
+
+    /// A lock whose process is gone is reclaimed. A user file with no marker is not.
+    #[test]
+    fn a_dead_link_copy_lock_is_reclaimed_and_a_user_file_is_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut pid = 300_000u32;
+        while pid > 100_000 && !link_copy_pid_is_dead(pid) {
+            pid -= 1;
+        }
+        assert!(link_copy_pid_is_dead(pid), "no unused pid");
+        let secs = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let name = format!(".notes.txt.aifm-linkcopy-aifmv1-{pid}-{secs}-0");
+        fs::write(tmp.path().join(&name), b"left").unwrap();
+        fs::write(tmp.path().join(format!("{name}.lock")), b"").unwrap();
+        fs::write(tmp.path().join(".backup.aifm-linkcopy-2024"), b"mine").unwrap();
+        let report = reclaim_link_copies_in(tmp.path());
+        assert_eq!(report.restored, vec!["notes.txt".to_string()]);
+        assert_eq!(fs::read(tmp.path().join("notes.txt")).unwrap(), b"left");
+        assert!(!tmp.path().join(&name).exists());
+        assert!(!tmp.path().join(format!("{name}.lock")).exists());
+        assert_eq!(
+            fs::read(tmp.path().join(".backup.aifm-linkcopy-2024")).unwrap(),
+            b"mine"
+        );
+    }
+
+    /// A day-old lock is reclaimed even while its pid is still this process.
+    #[test]
+    fn an_old_link_copy_lock_is_reclaimed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        let secs = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .saturating_sub(24 * 60 * 60 + 5);
+        let name = format!(".notes.txt.aifm-linkcopy-aifmv1-{pid}-{secs}-0");
+        fs::write(tmp.path().join(&name), b"old").unwrap();
+        fs::write(tmp.path().join(format!("{name}.lock")), b"").unwrap();
+        let report = reclaim_link_copies_in(tmp.path());
+        assert_eq!(report.restored, vec!["notes.txt".to_string()]);
+        assert_eq!(fs::read(tmp.path().join("notes.txt")).unwrap(), b"old");
+    }
+
+    /// `create_new` does not truncate a name that is already there.
+    #[test]
+    fn claiming_a_link_copy_does_not_truncate_an_existing_name() {
+        let _clock = ClockGuard;
+        let tmp = tempfile::tempdir().unwrap();
+        set_link_copy_secs(Some(1_700_000_000));
+        let pid = std::process::id();
+        let taken = format!(".link.txt.aifm-linkcopy-aifmv1-{pid}-1700000000-0");
+        fs::write(tmp.path().join(&taken), b"user-bytes").unwrap();
+        let real = tmp.path().join("real.txt");
+        let link = tmp.path().join("link.txt");
+        let src = tmp.path().join("src.txt");
+        fs::write(&real, b"keep-target").unwrap();
+        fs::write(&src, b"new-bytes").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&real, &link).unwrap();
+        copy_path_recursive(&src, &link).unwrap();
+        assert_eq!(fs::read(tmp.path().join(&taken)).unwrap(), b"user-bytes");
+        assert_eq!(fs::read(&real).unwrap(), b"keep-target");
+        assert_eq!(fs::read(&link).unwrap(), b"new-bytes");
+    }
+
+    /// `create_dir` does not reuse a directory that is already at the temp name.
+    #[test]
+    fn claiming_a_directory_link_copy_does_not_reuse_an_existing_directory() {
+        let _clock = ClockGuard;
+        let tmp = tempfile::tempdir().unwrap();
+        set_link_copy_secs(Some(1_700_000_000));
+        let pid = std::process::id();
+        let taken = tmp
+            .path()
+            .join(format!(".link-dir.aifm-linkcopy-aifmv1-{pid}-1700000000-0"));
+        fs::create_dir(&taken).unwrap();
+        fs::write(taken.join("mine.txt"), b"user").unwrap();
+        let real = tmp.path().join("real-dir");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("kept.txt"), b"keep").unwrap();
+        let link = tmp.path().join("link-dir");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("real-dir", &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir("real-dir", &link).unwrap();
+        let src = tmp.path().join("src-dir");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("new.txt"), b"new-bytes").unwrap();
+        copy_path_recursive(&src, &link).unwrap();
+        assert_eq!(fs::read(taken.join("mine.txt")).unwrap(), b"user");
+        assert!(!taken.join("new.txt").exists());
+        assert_eq!(fs::read(real.join("kept.txt")).unwrap(), b"keep");
+        assert_eq!(fs::read(link.join("new.txt")).unwrap(), b"new-bytes");
+    }
+
+    /// An existing aside file is not replaced.
+    #[test]
+    fn an_existing_linkkept_file_is_not_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("notes.txt"), b"keep").unwrap();
+        fs::write(tmp.path().join("notes.txt.aifm-linkkept"), b"old-kept").unwrap();
+        let staged = tmp.path().join(link_copy_leftover_name("notes.txt", 0));
+        fs::write(&staged, b"temp").unwrap();
+        let report = reclaim_link_copies_in(tmp.path());
+        assert_eq!(
+            fs::read(tmp.path().join("notes.txt.aifm-linkkept")).unwrap(),
+            b"old-kept"
+        );
+        assert_eq!(
+            fs::read(tmp.path().join("notes.txt.aifm-linkkept-2")).unwrap(),
+            b"temp"
+        );
+        assert!(report
+            .aside
+            .iter()
+            .any(|(_, name)| name == "notes.txt.aifm-linkkept-2"));
+    }
+
+    #[cfg(unix)]
+    fn plant_file(_from: &Path, to: &Path) {
+        fs::write(to, b"planted").unwrap();
+    }
+
+    #[cfg(unix)]
+    fn plant_empty_dir(_from: &Path, to: &Path) {
+        fs::create_dir(to).unwrap();
+    }
+
+    /// A file created after the free-name check is not overwritten.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_appears_before_the_rename_is_not_overwritten() {
+        let _clear = ClearNoreplace;
+        let tmp = tempfile::tempdir().unwrap();
+        let staged = tmp.path().join(link_copy_leftover_name("notes.txt", 0));
+        fs::write(&staged, b"temp").unwrap();
+        before_next_noreplace(plant_file);
+        let report = reclaim_link_copies_in(tmp.path());
+        assert_eq!(fs::read(tmp.path().join("notes.txt")).unwrap(), b"planted");
+        assert_eq!(
+            fs::read(tmp.path().join("notes.txt.aifm-linkkept")).unwrap(),
+            b"temp"
+        );
+        assert!(report.restored.is_empty());
+    }
+
+    /// An empty directory created after the free-name check is not overwritten.
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_directory_that_appears_before_the_rename_is_not_overwritten() {
+        let _clear = ClearNoreplace;
+        let tmp = tempfile::tempdir().unwrap();
+        let staged = tmp.path().join(link_copy_leftover_name("link-dir", 0));
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("new.txt"), b"new").unwrap();
+        before_next_noreplace(plant_empty_dir);
+        reclaim_link_copies_in(tmp.path());
+        let planted = tmp.path().join("link-dir");
+        assert!(planted.is_dir());
+        assert!(fs::read_dir(&planted).unwrap().next().is_none());
+        assert_eq!(
+            fs::read(tmp.path().join("link-dir.aifm-linkkept").join("new.txt")).unwrap(),
+            b"new"
+        );
+    }
+
+    #[cfg(unix)]
+    fn steal_staging(staged: &Path) {
+        fs::rename(staged, staged.with_file_name("moved-staging")).unwrap();
+    }
+
+    /// Moving the staging during the copy fails, and the link stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_moved_staging_fails_the_copy_and_leaves_the_link() {
+        let _clear = ClearStagingFill;
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real-dir");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("kept.txt"), b"keep-target").unwrap();
+        let link = tmp.path().join("link-dir");
+        std::os::unix::fs::symlink("real-dir", &link).unwrap();
+        let src = tmp.path().join("src-dir");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("new.txt"), b"new-bytes").unwrap();
+        move_staging_on_fill(steal_staging);
+        let err = copy_path_recursive(&src, &link).unwrap_err();
+        let lost = lost_link_copy(&err).expect(&err);
+        assert_eq!(lost.link_name, "link-dir");
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("real-dir"));
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(tmp.path().join("moved-staging").is_dir());
+        assert!(!link.join("new.txt").exists());
+        assert!(linkcopy_names(tmp.path()).is_empty());
     }
 
     #[cfg(unix)]

@@ -6,8 +6,8 @@ use crate::ai_runtime::{
 use crate::classify::{self, FileFacts, Guess, Progress, Route, Source};
 use crate::config::{AiConfig, FeatureRoute, NoticeHide};
 use crate::fs_engine::{
-    compute_checksums, copy_path_recursive, format_bytes, kept_link_copy, move_path, EntryStamp,
-    FileCategory, FileEntry,
+    compute_checksums, copy_path_recursive, format_bytes, kept_link_copy, lost_link_copy,
+    move_path, settled_kept_path, EntryStamp, FileCategory, FileEntry, LinkCopyReclaim,
 };
 use crate::i18n::I18n;
 use crate::llm::manifest::Feature;
@@ -442,15 +442,31 @@ fn conflict_result_notice(
     (class, !failed.is_empty(), text)
 }
 
-fn conflict_failure_name(i18n: &I18n, file_name: String, err: &str) -> String {
-    match kept_link_copy(err) {
-        Some(kept) => i18n.status_link_copy_kept(
-            &kept.staged.display().to_string(),
+struct ConflictOutcome {
+    resolved: usize,
+    skipped_changed: usize,
+    skipped_unidentified: usize,
+    failures: Vec<(String, String)>,
+}
+
+fn conflict_failure_name(
+    i18n: &I18n,
+    file_name: String,
+    err: &str,
+    reports: &[LinkCopyReclaim],
+) -> String {
+    if let Some(kept) = kept_link_copy(err) {
+        let staged = settled_kept_path(&kept, reports);
+        return i18n.status_link_copy_kept(
+            &staged.display().to_string(),
             &kept.link_name,
             &kept.target,
-        ),
-        None => file_name,
+        );
     }
+    if let Some(lost) = lost_link_copy(err) {
+        return i18n.status_link_copy_lost(&lost.link_name);
+    }
+    file_name
 }
 
 fn conflict_skip_text(i18n: &I18n, skipped_changed: usize, skipped_unidentified: usize) -> String {
@@ -586,6 +602,8 @@ pub struct Needle3Engine {
     open_windows: Option<Vec<usize>>,
     /// Test clock for the success auto-close. Production leaves this empty
     /// and uses [`Instant::now`].
+    /// The last conflict apply, so a refresh can name the path that remains.
+    last_conflict: Option<ConflictOutcome>,
     #[cfg(test)]
     notice_clock: Option<Instant>,
 }
@@ -642,6 +660,7 @@ impl Default for Needle3Engine {
             held_generation: 0,
             retired_ids: HashSet::new(),
             loaded_ids: HashSet::new(),
+            last_conflict: None,
             notice_save_error: None,
             notice_save_warned: false,
             notice_ko: true,
@@ -2336,6 +2355,7 @@ impl Needle3Engine {
         let mut skipped_changed = 0usize;
         let mut skipped_unidentified = 0usize;
         let mut failed_names = Vec::new();
+        let mut failures = Vec::new();
         let items = std::mem::take(&mut self.pending_conflicts);
 
         for item in items {
@@ -2379,7 +2399,13 @@ impl Needle3Engine {
                     match res {
                         Ok(()) => resolved += 1,
                         Err(err) => {
-                            failed_names.push(conflict_failure_name(i18n, item.file_name, &err))
+                            failures.push((item.file_name.clone(), err.clone()));
+                            failed_names.push(conflict_failure_name(
+                                i18n,
+                                item.file_name,
+                                &err,
+                                &[],
+                            ))
                         }
                     }
                 }
@@ -2393,13 +2419,25 @@ impl Needle3Engine {
                     match res {
                         Ok(()) => resolved += 1,
                         Err(err) => {
-                            failed_names.push(conflict_failure_name(i18n, item.file_name, &err))
+                            failures.push((item.file_name.clone(), err.clone()));
+                            failed_names.push(conflict_failure_name(
+                                i18n,
+                                item.file_name,
+                                &err,
+                                &[],
+                            ))
                         }
                     }
                 }
             }
         }
 
+        self.last_conflict = Some(ConflictOutcome {
+            resolved,
+            skipped_changed,
+            skipped_unidentified,
+            failures,
+        });
         let (class, persist, text) = conflict_result_notice(
             i18n,
             resolved,
@@ -2416,6 +2454,28 @@ impl Needle3Engine {
             suppress: false,
         });
         resolved
+    }
+
+    /// After a refresh, name a kept link copy by the path that is still there.
+    pub fn settle_conflict_link_notice(&mut self, i18n: &I18n, reports: &[LinkCopyReclaim]) {
+        let Some(outcome) = self.last_conflict.take() else {
+            return;
+        };
+        let failed = outcome
+            .failures
+            .iter()
+            .map(|(name, err)| conflict_failure_name(i18n, name.clone(), err, reports))
+            .collect::<Vec<_>>();
+        let (_, _, text) = conflict_result_notice(
+            i18n,
+            outcome.resolved,
+            outcome.skipped_changed,
+            outcome.skipped_unidentified,
+            &failed,
+        );
+        let _ = self
+            .notice_queue
+            .rewrite_kind(NoticeKind::ConflictResolved, text);
     }
 
     pub fn apply_conflict_template(&mut self, template_idx: usize, is_ko: bool) {
@@ -9127,7 +9187,19 @@ mod tests {
         let item = conflict_item(&src, &dst, false, ConflictDecision::OverwriteWithSource);
         crate::fs_engine::fail_next_directory_rename(crate::fs_engine::block_dir_rename);
         let line = apply_ko(vec![item]);
-        let staged = right.join(".src-dir.aifm-linkcopy-0");
+        let staged = fs::read_dir(&right)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.starts_with(".src-dir.aifm-linkcopy-aifmv1-")
+                            && !name.ends_with(".lock")
+                    })
+            })
+            .expect("the kept staging directory");
         assert_eq!(fs::read(staged.join("new.txt")).unwrap(), b"new-bytes");
         assert_eq!(
             fs::read(right.join("real-dir").join("kept.txt")).unwrap(),

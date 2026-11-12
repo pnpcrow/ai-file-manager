@@ -7,10 +7,10 @@ use crate::config::{
 use crate::fs_engine::{
     combine_file_parts, compare_directories, compare_two_files, compute_checksums,
     copy_path_recursive, create_directory, create_empty_or_text_file, delete_path, format_bytes,
-    kept_link_copy, list_available_drives, move_path, pack_to_zip, path_present, pick_listed_path,
-    same_listed_entry, search_files_recursive, split_file_into_parts, unpack_zip, DirSyncEntry,
-    FileCategory, FileChecksumInfo, FileCompareResult, FileEntry, LinkCopyReclaim,
-    SearchResultItem, SyncStatus,
+    kept_link_copy, list_available_drives, lost_link_copy, move_path, pack_to_zip, path_present,
+    pick_listed_path, same_listed_entry, search_files_recursive, settled_kept_path,
+    split_file_into_parts, unpack_zip, DirSyncEntry, FileCategory, FileChecksumInfo,
+    FileCompareResult, FileEntry, LinkCopyReclaim, SearchResultItem, SyncStatus,
 };
 use crate::i18n::I18n;
 use crate::image_editor::render_image_context_menu;
@@ -27,38 +27,16 @@ use std::path::{Path, PathBuf};
 /// path is where the copy is now. An empty slice keeps the staged path.
 fn link_copy_kept_text_at(i18n: &I18n, err: &str, reports: &[LinkCopyReclaim]) -> Option<String> {
     let kept = kept_link_copy(err)?;
-    let staged = settled_link_copy(&kept, reports);
+    let staged = settled_kept_path(&kept, reports);
     Some(i18n.status_link_copy_kept(&staged.display().to_string(), &kept.link_name, &kept.target))
 }
 
-/// Where the copy is after this refresh. A free name was restored. A taken
-/// name was moved aside. Otherwise it is still the staged path.
-fn settled_link_copy(
-    kept: &crate::fs_engine::KeptLinkCopy,
-    reports: &[LinkCopyReclaim],
-) -> PathBuf {
-    let Some(parent) = kept.staged.parent() else {
-        return kept.staged.clone();
-    };
-    for report in reports {
-        if let Some((_, aside)) = report
-            .aside
-            .iter()
-            .find(|(name, _)| name == &kept.link_name)
-        {
-            let path = parent.join(aside);
-            if std::fs::symlink_metadata(&path).is_ok() {
-                return path;
-            }
-        }
-        if report.restored.iter().any(|name| name == &kept.link_name) {
-            let path = parent.join(&kept.link_name);
-            if std::fs::symlink_metadata(&path).is_ok() {
-                return path;
-            }
-        }
+/// A kept copy, or a copy that stopped because its staging disappeared.
+fn link_copy_status_text(i18n: &I18n, err: &str, reports: &[LinkCopyReclaim]) -> Option<String> {
+    if let Some(text) = link_copy_kept_text_at(i18n, err, reports) {
+        return Some(text);
     }
-    kept.staged.clone()
+    lost_link_copy(err).map(|lost| i18n.status_link_copy_lost(&lost.link_name))
 }
 
 fn link_copy_reports(mgr: &WindowManager) -> Vec<LinkCopyReclaim> {
@@ -826,7 +804,7 @@ impl AiCommanderApp {
 
         let mut conflicts = Vec::new();
         let mut completed = 0usize;
-        let mut kept_errs = Vec::new();
+        let mut link_errs = Vec::new();
         let i18n = I18n::new(self.config.language);
 
         for src in sources {
@@ -848,8 +826,8 @@ impl AiCommanderApp {
                 match res {
                     Ok(()) => completed += 1,
                     Err(err) => {
-                        if kept_link_copy(&err).is_some() {
-                            kept_errs.push(err);
+                        if link_copy_status_text(&i18n, &err, &[]).is_some() {
+                            link_errs.push(err);
                         }
                     }
                 }
@@ -871,15 +849,15 @@ impl AiCommanderApp {
             self.window_mgr
                 .refresh_all_windows(self.config.layout.show_hidden_files);
         }
-        if !kept_errs.is_empty() {
+        if !link_errs.is_empty() {
             let reports = if completed > 0 {
                 link_copy_reports(&self.window_mgr)
             } else {
                 Vec::new()
             };
-            let notes = kept_errs
+            let notes = link_errs
                 .iter()
-                .filter_map(|err| link_copy_kept_text_at(&i18n, err, &reports))
+                .filter_map(|err| link_copy_status_text(&i18n, err, &reports))
                 .collect::<Vec<_>>()
                 .join(" ");
             if !notes.is_empty() {
@@ -4352,7 +4330,7 @@ impl AiCommanderApp {
                             let reports = link_copy_reports(&self.window_mgr);
                             let mut text = i18n.status_synced(synced);
                             for err in &errors {
-                                if let Some(note) = link_copy_kept_text_at(&i18n, err, &reports) {
+                                if let Some(note) = link_copy_status_text(&i18n, err, &reports) {
                                     text.push(' ');
                                     text.push_str(&note);
                                 }
@@ -5102,6 +5080,8 @@ impl AiCommanderApp {
             &self.config.layout.notice_hide,
         ) {
             self.window_mgr.refresh_all_windows(show_hidden);
+            let reports = link_copy_reports(&self.window_mgr);
+            self.needle3.settle_conflict_link_notice(&i18n, &reports);
         }
         // A removal this frame may have cleared a saved model. Publish it before
         // the next launch, which can be this same frame's dialogs.
@@ -12437,7 +12417,7 @@ mod range_selection_tests {
             .active_tab()
             .current_dir
             .clone();
-        let staged = right_dir.join(".src-dir.aifm-linkcopy-0");
+        let staged = staged_link_copy(&right_dir, "src-dir");
         assert_eq!(std::fs::read(staged.join("new.txt")).unwrap(), b"new-bytes");
         let i18n = crate::i18n::I18n::new(app.config.language);
         let note =
@@ -12445,7 +12425,8 @@ mod range_selection_tests {
         assert!(app.status_text.contains(&note), "{}", app.status_text);
     }
 
-    /// Folder sync reports the same kept copy.
+    /// The folder-sync window's button writes the kept-copy sentence. Removing
+    /// that sentence leaves only the synced count.
     #[cfg(unix)]
     #[test]
     fn a_failed_link_restore_is_shown_after_folder_sync() {
@@ -12457,6 +12438,13 @@ mod range_selection_tests {
         std::fs::write(left.join("src-dir").join("new.txt"), b"new-bytes").unwrap();
         std::fs::create_dir(&right).unwrap();
         std::os::unix::fs::symlink("missing-real", right.join("src-dir")).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.layout.pane_orientation = PaneOrientation::SinglePane;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        let mut app = AiCommanderApp::with_config(right.clone(), cfg);
+        app.config.language = crate::config::Language::Korean;
+        let right = tab(&app, 0, 0).current_dir.clone();
         let entry = crate::fs_engine::DirSyncEntry {
             file_name: "src-dir".to_string(),
             left_path: Some(left.join("src-dir")),
@@ -12466,19 +12454,32 @@ mod range_selection_tests {
             status: crate::fs_engine::SyncStatus::OnlyInLeft,
             selected_for_sync: true,
         };
+        app.modal = super::ModalDialog::DirectorySyncView {
+            left_dir: left,
+            right_dir: right.clone(),
+            entries: vec![entry],
+        };
         crate::fs_engine::fail_next_directory_rename(crate::fs_engine::block_dir_rename);
-        let (synced, errors) = super::apply_directory_sync(&[entry], &left, &right);
-        assert_eq!(synced, 0);
-        let staged = right.join(".src-dir.aifm-linkcopy-0");
-        assert_eq!(std::fs::read(staged.join("new.txt")).unwrap(), b"new-bytes");
+        let ctx = egui::Context::default();
+        let label = crate::i18n::I18n::new(crate::config::Language::Korean).tool_sync_selected();
+        click_named(
+            &mut app,
+            &ctx,
+            label,
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        let aside = right.join("src-dir.aifm-linkkept");
+        assert_eq!(std::fs::read(aside.join("new.txt")).unwrap(), b"new-bytes");
         let i18n = crate::i18n::I18n::new(crate::config::Language::Korean);
         let note =
-            super::link_copy_kept_text_at(&i18n, errors.first().expect("sync hid the error"), &[])
-                .unwrap();
-        let shown = format!("{} {note}", i18n.status_synced(synced));
-        assert!(shown.contains("aifm-linkcopy"), "{shown}");
-        assert!(shown.contains("missing-real"), "{shown}");
-        assert!(note.contains(&staged.display().to_string()), "{note}");
+            i18n.status_link_copy_kept(&aside.display().to_string(), "src-dir", "missing-real");
+        assert!(app.status_text.contains(&note), "{}", app.status_text);
+        assert!(
+            app.status_text.contains(&i18n.status_synced(0)),
+            "{}",
+            app.status_text
+        );
     }
 
     /// A refresh after the failure moves the copy aside, and the sentence
@@ -12526,7 +12527,12 @@ mod range_selection_tests {
             .clone();
         let aside = dir.join("src-dir.aifm-linkkept");
         assert_eq!(std::fs::read(aside.join("new.txt")).unwrap(), b"new-bytes");
-        assert!(!dir.join(".src-dir.aifm-linkcopy-0").exists());
+        assert!(!std::fs::read_dir(&dir).unwrap().any(|entry| {
+            entry
+                .ok()
+                .and_then(|entry| entry.file_name().into_string().ok())
+                .is_some_and(|name| name.contains("aifm-linkcopy"))
+        }));
         assert!(note.contains(&aside.display().to_string()), "{note}");
         assert!(note.contains("missing-real"), "{note}");
         assert_eq!(
@@ -12547,7 +12553,11 @@ mod range_selection_tests {
         cfg.layout.show_nav_sidebar = false;
         cfg.layout.show_preview_pane = false;
         let mut app = AiCommanderApp::with_config(dir.clone(), cfg);
-        std::fs::write(dir.join(".notes.txt.aifm-linkcopy-0"), b"hello").unwrap();
+        std::fs::write(
+            dir.join(crate::fs_engine::link_copy_leftover_name("notes.txt", 0)),
+            b"hello",
+        )
+        .unwrap();
         tab_mut(&mut app, 0, 0).refresh(true);
         let i18n = crate::i18n::I18n::new(app.config.language);
         app.show_link_copy_note(0, 0, &i18n);
@@ -12558,5 +12568,235 @@ mod range_selection_tests {
             !app.status_text.contains("notes.txtnotes"),
             "the note was shown twice"
         );
+    }
+
+    #[cfg(unix)]
+    fn staged_link_copy(dir: &std::path::Path, base: &str) -> std::path::PathBuf {
+        let prefix = format!(".{base}.aifm-linkcopy-aifmv1-");
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(&prefix) && !name.ends_with(".lock"))
+            })
+            .expect("staged link copy")
+    }
+
+    struct ClearNoreplaceFail;
+    impl Drop for ClearNoreplaceFail {
+        fn drop(&mut self) {
+            crate::fs_engine::clear_noreplace_failure();
+        }
+    }
+
+    /// A reclaim that cannot move the temp says so, and leaves the file.
+    #[test]
+    fn a_failed_link_copy_reclaim_is_shown_on_the_status_line() {
+        let _clear = ClearNoreplaceFail;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"x").unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.layout.pane_orientation = PaneOrientation::SinglePane;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        let mut app = AiCommanderApp::with_config(dir.clone(), cfg);
+        let name = crate::fs_engine::link_copy_leftover_name("notes.txt", 0);
+        std::fs::write(dir.join(&name), b"hello").unwrap();
+        crate::fs_engine::fail_link_renames();
+        tab_mut(&mut app, 0, 0).refresh(true);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        app.show_link_copy_note(0, 0, &i18n);
+        assert_eq!(std::fs::read(dir.join(&name)).unwrap(), b"hello");
+        assert!(!dir.join("notes.txt").exists());
+        assert!(app.status_text.contains(&name), "{}", app.status_text);
+    }
+
+    #[cfg(unix)]
+    struct ClearStagingFill;
+    #[cfg(unix)]
+    impl Drop for ClearStagingFill {
+        fn drop(&mut self) {
+            crate::fs_engine::clear_staging_fill_hook();
+        }
+    }
+
+    #[cfg(unix)]
+    fn steal_link_staging(staged: &std::path::Path) {
+        std::fs::rename(staged, staged.with_file_name("moved-staging")).unwrap();
+    }
+
+    /// F5 says the copy stopped when the staging disappears, and the link stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_lost_link_copy_is_shown_for_a_copy() {
+        let _clear = ClearStagingFill;
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir_all(left.join("src-dir")).unwrap();
+        std::fs::write(left.join("src-dir").join("new.txt"), b"new-bytes").unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::os::unix::fs::symlink("missing-real", right.join("src-dir")).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.layout.pane_orientation = PaneOrientation::HorizontalDual;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        let mut app = AiCommanderApp::with_config(left, cfg);
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(right, true);
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            let src = tab
+                .entries
+                .iter()
+                .find(|entry| entry.name == "src-dir")
+                .unwrap()
+                .path
+                .clone();
+            tab.marked_paths.insert(src);
+        }
+        crate::fs_engine::move_staging_on_fill(steal_link_staging);
+        app.perform_copy_or_move(0, false);
+        let right_dir = app.window_mgr.windows[0].panes[1]
+            .active_tab()
+            .current_dir
+            .clone();
+        let link = right_dir.join("src-dir");
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            std::path::Path::new("missing-real")
+        );
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        assert!(
+            app.status_text
+                .contains(&i18n.status_link_copy_lost("src-dir")),
+            "{}",
+            app.status_text
+        );
+    }
+
+    /// The folder-sync button says the copy stopped. Without that sentence the
+    /// status is only the synced count.
+    #[cfg(unix)]
+    #[test]
+    fn a_lost_link_copy_is_shown_after_folder_sync() {
+        let _clear = ClearStagingFill;
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir_all(left.join("src-dir")).unwrap();
+        std::fs::write(left.join("src-dir").join("new.txt"), b"new-bytes").unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::os::unix::fs::symlink("missing-real", right.join("src-dir")).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.layout.pane_orientation = PaneOrientation::SinglePane;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        let mut app = AiCommanderApp::with_config(right.clone(), cfg);
+        app.config.language = crate::config::Language::Korean;
+        let right = tab(&app, 0, 0).current_dir.clone();
+        app.modal = super::ModalDialog::DirectorySyncView {
+            left_dir: left.clone(),
+            right_dir: right.clone(),
+            entries: vec![crate::fs_engine::DirSyncEntry {
+                file_name: "src-dir".to_string(),
+                left_path: Some(left.join("src-dir")),
+                right_path: None,
+                left_size: 0,
+                right_size: 0,
+                status: crate::fs_engine::SyncStatus::OnlyInLeft,
+                selected_for_sync: true,
+            }],
+        };
+        crate::fs_engine::move_staging_on_fill(steal_link_staging);
+        let ctx = egui::Context::default();
+        let label = crate::i18n::I18n::new(crate::config::Language::Korean).tool_sync_selected();
+        click_named(
+            &mut app,
+            &ctx,
+            label,
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(
+            std::fs::read_link(right.join("src-dir")).unwrap(),
+            std::path::Path::new("missing-real")
+        );
+        let i18n = crate::i18n::I18n::new(crate::config::Language::Korean);
+        assert!(
+            app.status_text
+                .contains(&i18n.status_link_copy_lost("src-dir")),
+            "{}",
+            app.status_text
+        );
+        assert!(
+            app.status_text.contains(&i18n.status_synced(0)),
+            "{}",
+            app.status_text
+        );
+    }
+
+    /// After the conflict window applies and the pane refreshes, the notice
+    /// names the path that is still on disk.
+    #[cfg(unix)]
+    #[test]
+    fn a_conflict_notice_names_the_link_copy_left_after_refresh() {
+        let _clear = ClearDirRename;
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::fs::write(left.join("ok.txt"), b"source-ok").unwrap();
+        std::fs::write(right.join("ok.txt"), b"dest-ok").unwrap();
+        std::fs::create_dir(left.join("src-dir")).unwrap();
+        std::fs::write(left.join("src-dir").join("new.txt"), b"new-bytes").unwrap();
+        std::os::unix::fs::symlink("missing-real", right.join("src-dir")).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.layout.pane_orientation = PaneOrientation::SinglePane;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        let mut app = AiCommanderApp::with_config(right.clone(), cfg);
+        app.config.language = crate::config::Language::Korean;
+        let right = tab(&app, 0, 0).current_dir.clone();
+        let left_ok = left.join("ok.txt");
+        let right_ok = right.join("ok.txt");
+        let left_dir = left.join("src-dir");
+        let right_link = right.join("src-dir");
+        let mut ok =
+            crate::ai_needle3::Needle3Engine::analyze_conflict(&left_ok, &right_ok, false, true);
+        ok.chosen_decision = crate::ai_needle3::ConflictDecision::OverwriteWithSource;
+        let mut dir =
+            crate::ai_needle3::Needle3Engine::analyze_conflict(&left_dir, &right_link, false, true);
+        dir.chosen_decision = crate::ai_needle3::ConflictDecision::OverwriteWithSource;
+        app.needle3.pending_conflicts = vec![ok, dir];
+        app.needle3.open_modal = true;
+        app.needle3.active_tab = 2;
+        crate::fs_engine::fail_next_directory_rename(crate::fs_engine::block_dir_rename);
+        let ctx = egui::Context::default();
+        click_named(
+            &mut app,
+            &ctx,
+            "결정 사항 일괄 적용 실행",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        let aside = right.join("src-dir.aifm-linkkept");
+        assert_eq!(std::fs::read(aside.join("new.txt")).unwrap(), b"new-bytes");
+        assert_eq!(std::fs::read(&right_ok).unwrap(), b"source-ok");
+        let notices = app.needle3.queued_notice_texts().join("\n");
+        assert!(notices.contains(&aside.display().to_string()), "{notices}");
+        assert!(!notices.contains("aifm-linkcopy"), "{notices}");
+        assert!(notices.contains("missing-real"), "{notices}");
     }
 }

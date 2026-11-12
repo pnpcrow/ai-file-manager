@@ -1251,6 +1251,30 @@ impl I18n {
         }
     }
 
+    /// The temporary copy vanished, so the link was not replaced.
+    pub fn status_link_copy_lost(&self, link: &str) -> String {
+        match self.lang {
+            Language::Korean => format!(
+                "링크 {link}로 복사를 끝내지 못했습니다. 임시 복사본이 사라져 링크는 그대로 두었습니다."
+            ),
+            Language::English => format!(
+                "Could not finish copying onto link {link}. The temporary copy disappeared, so the link was left unchanged."
+            ),
+            Language::Japanese => format!(
+                "リンク {link} へのコピーを完了できませんでした。一時コピーが消えたため、リンクはそのままです。"
+            ),
+            Language::ChineseSimplified => {
+                format!("未能完成向链接 {link} 的复制。临时副本已消失，链接保持原样。")
+            }
+            Language::Spanish => format!(
+                "No se pudo terminar la copia sobre el enlace {link}. La copia temporal desapareció, así que el enlace sigue igual."
+            ),
+            Language::German => format!(
+                "Das Kopieren auf den Link {link} konnte nicht abgeschlossen werden. Die temporäre Kopie ist verschwunden, der Link bleibt unverändert."
+            ),
+        }
+    }
+
     /// Temps from a link copy put back, or moved aside because the name was taken.
     pub fn status_link_copy_reclaimed(&self, report: &crate::fs_engine::LinkCopyReclaim) -> String {
         let restored = report.restored.join(", ");
@@ -1260,7 +1284,7 @@ impl I18n {
             .map(|(intended, name)| format!("{intended} → {name}"))
             .collect::<Vec<_>>()
             .join(", ");
-        match (report.restored.is_empty(), report.aside.is_empty()) {
+        let base = match (report.restored.is_empty(), report.aside.is_empty()) {
             (true, true) => String::new(),
             (false, true) => match self.lang {
                 Language::Korean => {
@@ -1320,6 +1344,25 @@ impl I18n {
                     "Eine temporäre Kopie wurde unter den ursprünglichen Namen zurückgesetzt: {restored}. Der ursprüngliche Name ist belegt, daher wurde sie beiseitegelegt: {aside}"
                 ),
             },
+        };
+        if report.failed.is_empty() {
+            return base;
+        }
+        let failed = report.failed.join(", ");
+        let fail = match self.lang {
+            Language::Korean => format!("임시 복사본을 옮기지 못했습니다: {failed}"),
+            Language::English => format!("Could not move a temporary copy: {failed}"),
+            Language::Japanese => format!("一時コピーを移せませんでした: {failed}"),
+            Language::ChineseSimplified => format!("未能移走临时副本: {failed}"),
+            Language::Spanish => format!("No se pudo mover una copia temporal: {failed}"),
+            Language::German => {
+                format!("Eine temporäre Kopie konnte nicht verschoben werden: {failed}")
+            }
+        };
+        if base.is_empty() {
+            fail
+        } else {
+            format!("{base} {fail}")
         }
     }
 
@@ -3323,6 +3366,7 @@ mod u2_tests {
         let restored = LinkCopyReclaim {
             restored: vec!["notes.txt".to_string()],
             aside: Vec::new(),
+            failed: Vec::new(),
         };
         let aside = LinkCopyReclaim {
             restored: Vec::new(),
@@ -3330,7 +3374,16 @@ mod u2_tests {
                 "notes.txt".to_string(),
                 "notes.txt.aifm-linkkept".to_string(),
             )],
+            failed: Vec::new(),
         };
+        let lost = [
+            "링크 link-dir로 복사를 끝내지 못했습니다. 임시 복사본이 사라져 링크는 그대로 두었습니다.",
+            "Could not finish copying onto link link-dir. The temporary copy disappeared, so the link was left unchanged.",
+            "リンク link-dir へのコピーを完了できませんでした。一時コピーが消えたため、リンクはそのままです。",
+            "未能完成向链接 link-dir 的复制。临时副本已消失，链接保持原样。",
+            "No se pudo terminar la copia sobre el enlace link-dir. La copia temporal desapareció, así que el enlace sigue igual.",
+            "Das Kopieren auf den Link link-dir konnte nicht abgeschlossen werden. Die temporäre Kopie ist verschwunden, der Link bleibt unverändert.",
+        ];
         for (index, lang) in ALL.iter().enumerate() {
             let i18n = I18n::new(*lang);
             assert_eq!(
@@ -3350,6 +3403,22 @@ mod u2_tests {
             );
             assert_ne!(back, moved, "{lang:?}");
             assert_ne!(back, kept[index], "{lang:?}");
+            let failed = LinkCopyReclaim {
+                restored: Vec::new(),
+                aside: Vec::new(),
+                failed: vec![".notes.txt.aifm-linkcopy-aifmv1-1-1-0".to_string()],
+            };
+            let stuck = i18n.status_link_copy_reclaimed(&failed);
+            assert!(
+                stuck.contains(".notes.txt.aifm-linkcopy-aifmv1-1-1-0"),
+                "{lang:?} {stuck}"
+            );
+            assert!(!back.contains("aifm-linkcopy"), "{lang:?} {back}");
+            assert_eq!(
+                i18n.status_link_copy_lost("link-dir"),
+                lost[index],
+                "{lang:?}"
+            );
         }
         for (i, a) in kept.iter().enumerate() {
             for b in &kept[i + 1..] {
