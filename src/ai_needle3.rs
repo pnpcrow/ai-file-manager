@@ -6,8 +6,8 @@ use crate::ai_runtime::{
 use crate::classify::{self, FileFacts, Guess, Progress, Route, Source};
 use crate::config::{AiConfig, FeatureRoute, NoticeHide};
 use crate::fs_engine::{
-    compute_checksums, copy_path_recursive, format_bytes, move_path, EntryStamp, FileCategory,
-    FileEntry,
+    compute_checksums, copy_path_recursive, format_bytes, kept_link_copy, move_path, EntryStamp,
+    FileCategory, FileEntry,
 };
 use crate::i18n::I18n;
 use crate::llm::manifest::Feature;
@@ -440,6 +440,17 @@ fn conflict_result_notice(
         NoticeClass::Attention
     };
     (class, !failed.is_empty(), text)
+}
+
+fn conflict_failure_name(i18n: &I18n, file_name: String, err: &str) -> String {
+    match kept_link_copy(err) {
+        Some(kept) => i18n.status_link_copy_kept(
+            &kept.staged.display().to_string(),
+            &kept.link_name,
+            &kept.target,
+        ),
+        None => file_name,
+    }
 }
 
 fn conflict_skip_text(i18n: &I18n, skipped_changed: usize, skipped_unidentified: usize) -> String {
@@ -2339,8 +2350,9 @@ impl Needle3Engine {
             // to know an overwrite still names that file, so that overwrite is
             // refused. A destination symlink is not written through. The copy
             // is staged beside the link and renamed onto it, which replaces
-            // the link itself and leaves the file it pointed at. A failed copy
-            // deletes only the temporary name and leaves the link.
+            // the link itself and leaves the file it pointed at. On a directory
+            // the link is removed before that rename, and if it cannot be
+            // restored the staged copy is kept and reported.
             if item.chosen_decision != ConflictDecision::Skip {
                 match conflict_skip(&item) {
                     Some(ConflictSkip::Changed) => {
@@ -2364,10 +2376,11 @@ impl Needle3Engine {
                     } else {
                         copy_path_recursive(&item.source_path, &item.dest_path).map(|_| ())
                     };
-                    if res.is_ok() {
-                        resolved += 1;
-                    } else {
-                        failed_names.push(item.file_name);
+                    match res {
+                        Ok(()) => resolved += 1,
+                        Err(err) => {
+                            failed_names.push(conflict_failure_name(i18n, item.file_name, &err))
+                        }
                     }
                 }
                 ConflictDecision::KeepBothWithSuffix => {
@@ -2377,10 +2390,11 @@ impl Needle3Engine {
                     } else {
                         copy_path_recursive(&item.source_path, &unique_dst).map(|_| ())
                     };
-                    if res.is_ok() {
-                        resolved += 1;
-                    } else {
-                        failed_names.push(item.file_name);
+                    match res {
+                        Ok(()) => resolved += 1,
+                        Err(err) => {
+                            failed_names.push(conflict_failure_name(i18n, item.file_name, &err))
+                        }
                     }
                 }
             }
@@ -9080,6 +9094,48 @@ mod tests {
         assert_ne!(changed_text, bare_text);
         assert!(line.contains(&changed_text), "{line}");
         assert!(line.contains(&bare_text), "{line}");
+    }
+
+    #[cfg(unix)]
+    struct ClearDirRename;
+
+    #[cfg(unix)]
+    impl Drop for ClearDirRename {
+        fn drop(&mut self) {
+            crate::fs_engine::clear_directory_rename_hook();
+        }
+    }
+
+    /// Overwrite onto a directory link that cannot be restored names the copy
+    /// that was left behind.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_link_restore_is_named_when_overwrite_copy_fails() {
+        let _clear = ClearDirRename;
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        let src = left.join("src-dir");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("new.txt"), b"new-bytes").unwrap();
+        fs::create_dir(right.join("real-dir")).unwrap();
+        fs::write(right.join("real-dir").join("kept.txt"), b"keep").unwrap();
+        let dst = right.join("src-dir");
+        std::os::unix::fs::symlink("real-dir", &dst).unwrap();
+        let item = conflict_item(&src, &dst, false, ConflictDecision::OverwriteWithSource);
+        crate::fs_engine::fail_next_directory_rename(crate::fs_engine::block_dir_rename);
+        let line = apply_ko(vec![item]);
+        let staged = right.join(".src-dir.aifm-linkcopy-0");
+        assert_eq!(fs::read(staged.join("new.txt")).unwrap(), b"new-bytes");
+        assert_eq!(
+            fs::read(right.join("real-dir").join("kept.txt")).unwrap(),
+            b"keep"
+        );
+        let i18n = I18n::new(crate::config::Language::Korean);
+        let note = i18n.status_link_copy_kept(&staged.display().to_string(), "src-dir", "real-dir");
+        assert!(line.contains(&note), "{line}");
     }
 
     /// Editing the same file is not a different file. The move still replaces

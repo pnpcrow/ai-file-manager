@@ -1227,6 +1227,102 @@ impl I18n {
         }
     }
 
+    /// A copy left beside a link that could not be replaced or restored.
+    pub fn status_link_copy_kept(&self, staged: &str, link: &str, target: &str) -> String {
+        match self.lang {
+            Language::Korean => format!(
+                "링크 {link}를 바꾸지 못했습니다. 복사본은 {staged}에 남겨 두었고, 원래 대상은 {target}입니다."
+            ),
+            Language::English => format!(
+                "Could not replace link {link}. The copy was left at {staged}. It pointed at {target}."
+            ),
+            Language::Japanese => format!(
+                "リンク {link} を置き換えられませんでした。コピーは {staged} に残しました。元の対象は {target} です。"
+            ),
+            Language::ChineseSimplified => {
+                format!("未能替换链接 {link}。副本留在 {staged}，原目标是 {target}。")
+            }
+            Language::Spanish => format!(
+                "No se pudo sustituir el enlace {link}. La copia quedó en {staged}. Apuntaba a {target}."
+            ),
+            Language::German => format!(
+                "Der Link {link} konnte nicht ersetzt werden. Die Kopie bleibt unter {staged}. Das Ziel war {target}."
+            ),
+        }
+    }
+
+    /// Temps from a link copy put back, or moved aside because the name was taken.
+    pub fn status_link_copy_reclaimed(&self, report: &crate::fs_engine::LinkCopyReclaim) -> String {
+        let restored = report.restored.join(", ");
+        let aside = report
+            .aside
+            .iter()
+            .map(|(intended, name)| format!("{intended} → {name}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        match (report.restored.is_empty(), report.aside.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => match self.lang {
+                Language::Korean => {
+                    format!("임시 복사본을 원래 이름으로 되돌렸습니다: {restored}")
+                }
+                Language::English => {
+                    format!("Restored a temporary copy to its original name: {restored}")
+                }
+                Language::Japanese => {
+                    format!("一時コピーを元の名前に戻しました: {restored}")
+                }
+                Language::ChineseSimplified => format!("已将临时副本恢复为原名: {restored}"),
+                Language::Spanish => {
+                    format!("Se restauró una copia temporal a su nombre original: {restored}")
+                }
+                Language::German => format!(
+                    "Eine temporäre Kopie wurde unter den ursprünglichen Namen zurückgesetzt: {restored}"
+                ),
+            },
+            (true, false) => match self.lang {
+                Language::Korean => {
+                    format!("원래 이름이 이미 있어 임시 복사본을 옆으로 옮겼습니다: {aside}")
+                }
+                Language::English => format!(
+                    "The original name is in use, so a temporary copy was moved aside: {aside}"
+                ),
+                Language::Japanese => {
+                    format!("元の名前が使われているため、一時コピーを脇へ移しました: {aside}")
+                }
+                Language::ChineseSimplified => {
+                    format!("原名已被占用，临时副本已挪到一旁: {aside}")
+                }
+                Language::Spanish => format!(
+                    "El nombre original está en uso, así que la copia temporal se apartó: {aside}"
+                ),
+                Language::German => format!(
+                    "Der ursprüngliche Name ist belegt, daher wurde eine temporäre Kopie beiseitegelegt: {aside}"
+                ),
+            },
+            _ => match self.lang {
+                Language::Korean => format!(
+                    "임시 복사본을 원래 이름으로 되돌렸습니다: {restored}. 원래 이름이 이미 있어 옆으로 옮겼습니다: {aside}"
+                ),
+                Language::English => format!(
+                    "Restored a temporary copy to its original name: {restored}. The original name is in use, so a temporary copy was moved aside: {aside}"
+                ),
+                Language::Japanese => format!(
+                    "一時コピーを元の名前に戻しました: {restored}. 元の名前が使われているため、脇へ移しました: {aside}"
+                ),
+                Language::ChineseSimplified => format!(
+                    "已将临时副本恢复为原名: {restored}。原名已被占用，已挪到一旁: {aside}"
+                ),
+                Language::Spanish => format!(
+                    "Se restauró una copia temporal a su nombre original: {restored}. El nombre original está en uso, así que se apartó: {aside}"
+                ),
+                Language::German => format!(
+                    "Eine temporäre Kopie wurde unter den ursprünglichen Namen zurückgesetzt: {restored}. Der ursprüngliche Name ist belegt, daher wurde sie beiseitegelegt: {aside}"
+                ),
+            },
+        }
+    }
+
     /// Overwrites skipped because the volume gave no file id to recheck.
     /// FAT, exFAT, and some network volumes are in this set. The files were
     /// not reported as changed.
@@ -3208,6 +3304,56 @@ mod u2_tests {
                 for (o, e) in lang.iter().zip(en) {
                     assert!(o != e || *e == "AI", "{e:?} is not translated");
                 }
+            }
+        }
+    }
+
+    /// A kept link copy and a reclaim use different sentences in every language.
+    #[test]
+    fn link_copy_notices_are_distinct_in_every_language() {
+        use crate::fs_engine::LinkCopyReclaim;
+        let kept = [
+            "링크 link-dir를 바꾸지 못했습니다. 복사본은 /tmp/staged에 남겨 두었고, 원래 대상은 real-dir입니다.",
+            "Could not replace link link-dir. The copy was left at /tmp/staged. It pointed at real-dir.",
+            "リンク link-dir を置き換えられませんでした。コピーは /tmp/staged に残しました。元の対象は real-dir です。",
+            "未能替换链接 link-dir。副本留在 /tmp/staged，原目标是 real-dir。",
+            "No se pudo sustituir el enlace link-dir. La copia quedó en /tmp/staged. Apuntaba a real-dir.",
+            "Der Link link-dir konnte nicht ersetzt werden. Die Kopie bleibt unter /tmp/staged. Das Ziel war real-dir.",
+        ];
+        let restored = LinkCopyReclaim {
+            restored: vec!["notes.txt".to_string()],
+            aside: Vec::new(),
+        };
+        let aside = LinkCopyReclaim {
+            restored: Vec::new(),
+            aside: vec![(
+                "notes.txt".to_string(),
+                "notes.txt.aifm-linkkept".to_string(),
+            )],
+        };
+        for (index, lang) in ALL.iter().enumerate() {
+            let i18n = I18n::new(*lang);
+            assert_eq!(
+                i18n.status_link_copy_kept("/tmp/staged", "link-dir", "real-dir"),
+                kept[index],
+                "{lang:?}"
+            );
+            assert!(kept[index].contains("/tmp/staged"), "{lang:?}");
+            assert!(kept[index].contains("link-dir"), "{lang:?}");
+            assert!(kept[index].contains("real-dir"), "{lang:?}");
+            let back = i18n.status_link_copy_reclaimed(&restored);
+            let moved = i18n.status_link_copy_reclaimed(&aside);
+            assert!(back.contains("notes.txt"), "{lang:?} {back}");
+            assert!(
+                moved.contains("notes.txt.aifm-linkkept"),
+                "{lang:?} {moved}"
+            );
+            assert_ne!(back, moved, "{lang:?}");
+            assert_ne!(back, kept[index], "{lang:?}");
+        }
+        for (i, a) in kept.iter().enumerate() {
+            for b in &kept[i + 1..] {
+                assert_ne!(a, b);
             }
         }
     }

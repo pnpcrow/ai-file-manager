@@ -357,7 +357,8 @@ pub fn copy_path_recursive(src: &Path, dst: &Path) -> Result<u64, String> {
     }
     // `fs::copy` follows a symlink and would overwrite the other file. Write
     // the copy beside the link first. `rename` then replaces the link itself
-    // and does not follow it. A failed copy deletes only that temporary name.
+    // and does not follow it. A failed copy deletes only that temporary name,
+    // unless the link was already removed and could not be restored.
     if path_is_link(dst) {
         return copy_over_symlink(src, dst);
     }
@@ -385,12 +386,15 @@ fn copy_onto_plain(src: &Path, dst: &Path) -> Result<u64, String> {
 
 /// Copies onto a symlink without removing it until the new bytes are complete.
 fn copy_over_symlink(src: &Path, dst: &Path) -> Result<u64, String> {
-    let staged = link_copy_staging(dst)?;
+    let staged = link_copy_staging(dst, src.is_dir())?;
     match copy_onto_plain(src, &staged) {
         Ok(copied) => match place_staged_over_link(dst, &staged) {
             Ok(()) => Ok(copied),
             Err(err) => {
-                discard_staging(&staged);
+                // Both the rename and the restore failed. The copy stays.
+                if kept_link_copy(&err).is_none() {
+                    discard_staging(&staged);
+                }
                 Err(err)
             }
         },
@@ -403,7 +407,10 @@ fn copy_over_symlink(src: &Path, dst: &Path) -> Result<u64, String> {
 
 /// `.{name}.aifm-linkcopy-N` in the link's folder. Not an orphan, a rename
 /// staging file, a download part, or a journaled `.aifm-copy-` part.
-fn link_copy_staging(dst: &Path) -> Result<PathBuf, String> {
+///
+/// The name is claimed with `create_new` or `create_dir`, not a check then
+/// a later create. A crash leaves that name for [`reclaim_link_copies_in`].
+fn link_copy_staging(dst: &Path, as_dir: bool) -> Result<PathBuf, String> {
     let parent = dst
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -414,8 +421,24 @@ fn link_copy_staging(dst: &Path) -> Result<PathBuf, String> {
         name.push(base);
         name.push(format!(".aifm-linkcopy-{n}"));
         let candidate = parent.join(&name);
-        if fs::symlink_metadata(&candidate).is_err() {
-            return Ok(candidate);
+        let claimed = if as_dir {
+            fs::create_dir(&candidate)
+        } else {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+                .map(|_| ())
+        };
+        match claimed {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "No temporary name next to {}: {err}",
+                    dst.display()
+                ));
+            }
         }
     }
     Err(format!("No temporary name next to {}", dst.display()))
@@ -428,8 +451,9 @@ fn place_staged_over_link(link: &Path, staged: &Path) -> Result<(), String> {
     };
     // A directory renamed onto a link is refused where the link is not a
     // directory (`ENOTDIR` on Linux). The copy is already finished, so the
-    // link itself can be removed now. If the rename still fails, the link
-    // is put back and the staged copy is left for the caller to delete.
+    // link itself can be removed now. Between that removal and the rename
+    // the name is empty, and if the link cannot be put back the staged copy
+    // stays and the error names it for the user.
     if !staging_is_dir(staged) {
         return Err(format!(
             "Failed to replace link {}: {first}",
@@ -452,16 +476,67 @@ fn place_staged_over_link(link: &Path, staged: &Path) -> Result<(), String> {
         .map_err(|err| format!("Failed to read link {}: {err}", link.display()))?;
     let dir_link = link_is_directory(&meta);
     remove_symlink(link, &meta)?;
-    if let Err(err) = fs::rename(staged, link) {
-        if let Err(restore) = restore_symlink(link, &target, dir_link) {
-            return Err(format!(
-                "Failed to replace link {}: {err}. The link could not be restored: {restore}",
-                link.display()
-            ));
+    if let Err(_err) = rename_claimed_dir(staged, link) {
+        if let Err(_restore) = restore_symlink(link, &target, dir_link) {
+            return Err(kept_link_copy_error(staged, link, &target));
         }
-        return Err(format!("Failed to replace link {}: {err}", link.display()));
+        return Err(format!("Failed to replace link {}", link.display()));
     }
     Ok(())
+}
+
+/// The second rename, after the directory link is gone. Tests can make this
+/// one call fail without changing the first rename.
+fn rename_claimed_dir(staged: &Path, link: &Path) -> std::io::Result<()> {
+    #[cfg(all(test, unix))]
+    if let Some(hook) = SECOND_DIR_RENAME.with(|slot| slot.borrow_mut().take()) {
+        return hook(staged, link);
+    }
+    fs::rename(staged, link)
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::type_complexity)]
+type SecondDirRename = std::cell::RefCell<Option<fn(&Path, &Path) -> std::io::Result<()>>>;
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static SECOND_DIR_RENAME: SecondDirRename = const { std::cell::RefCell::new(None) };
+}
+
+/// The next directory rename onto a link fails through `hook`, once.
+#[cfg(all(test, unix))]
+pub(crate) fn fail_next_directory_rename(hook: fn(&Path, &Path) -> std::io::Result<()>) {
+    SECOND_DIR_RENAME.with(|slot| *slot.borrow_mut() = Some(hook));
+}
+
+/// Drops a hook a test did not reach.
+#[cfg(all(test, unix))]
+pub(crate) fn clear_directory_rename_hook() {
+    SECOND_DIR_RENAME.with(|slot| *slot.borrow_mut() = None);
+}
+
+/// After the link is gone, a non-empty directory takes its place so the
+/// rename fails, then that directory is removed so the link can be restored.
+#[cfg(all(test, unix))]
+pub(crate) fn block_dir_rename_then_clear(staged: &Path, link: &Path) -> std::io::Result<()> {
+    fs::create_dir(link)?;
+    fs::write(link.join("busy.txt"), b"x")?;
+    let err = match fs::rename(staged, link) {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+    fs::remove_dir_all(link)?;
+    Err(err)
+}
+
+/// After the link is gone, a non-empty directory stays, so the rename and the
+/// restore both fail.
+#[cfg(all(test, unix))]
+pub(crate) fn block_dir_rename(staged: &Path, link: &Path) -> std::io::Result<()> {
+    fs::create_dir(link)?;
+    fs::write(link.join("busy.txt"), b"x")?;
+    fs::rename(staged, link)
 }
 
 fn staging_is_dir(path: &Path) -> bool {
@@ -518,6 +593,153 @@ fn discard_staging(path: &Path) {
 
 fn path_is_link(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| is_link(&meta))
+}
+
+/// Unit separator. Not a character a path uses.
+const KEPT_LINK_SEP: char = '\u{1}';
+const KEPT_LINK_PREFIX: &str = "aifm-linkcopy-kept\u{1}";
+
+/// A copy left on disk because the link could not be replaced or restored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptLinkCopy {
+    pub staged: PathBuf,
+    pub link_name: String,
+    pub target: String,
+}
+
+fn kept_link_copy_error(staged: &Path, link: &Path, target: &Path) -> String {
+    let link_name = link
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| link.display().to_string());
+    format!(
+        "{KEPT_LINK_PREFIX}{}{KEPT_LINK_SEP}{link_name}{KEPT_LINK_SEP}{}",
+        staged.display(),
+        target.display()
+    )
+}
+
+/// The staged copy, link name, and target stored in a keep-the-copy error.
+pub fn kept_link_copy(err: &str) -> Option<KeptLinkCopy> {
+    let rest = err.strip_prefix(KEPT_LINK_PREFIX)?;
+    let mut parts = rest.split(KEPT_LINK_SEP);
+    let staged = parts.next()?;
+    let link_name = parts.next()?;
+    let target = parts.next()?;
+    if parts.next().is_some() || staged.is_empty() || link_name.is_empty() {
+        return None;
+    }
+    Some(KeptLinkCopy {
+        staged: PathBuf::from(staged),
+        link_name: link_name.to_string(),
+        target: target.to_string(),
+    })
+}
+
+/// What [`reclaim_link_copies_in`] did in one folder. Nothing is deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkCopyReclaim {
+    /// Intended names the temp was renamed back to.
+    pub restored: Vec<String>,
+    /// Intended name and the aside name, when the intended name was taken.
+    pub aside: Vec<(String, String)>,
+}
+
+impl LinkCopyReclaim {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.restored.is_empty() && self.aside.is_empty()
+    }
+}
+
+/// Puts `.{name}.aifm-linkcopy-N` back, but only the names directly in `dir`.
+///
+/// A free intended name gets the temp. A name that is already there, including
+/// a symlink, is not replaced: the temp is renamed beside it. A temp that
+/// cannot be moved stays. Children of `dir` are not scanned.
+pub fn reclaim_link_copies_in(dir: &Path) -> LinkCopyReclaim {
+    let mut report = LinkCopyReclaim {
+        restored: Vec::new(),
+        aside: Vec::new(),
+    };
+    let Ok(rd) = fs::read_dir(dir) else {
+        return report;
+    };
+    let mut temps = Vec::new();
+    for entry in rd.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if intended_name_from_link_copy(&name).is_some() {
+            temps.push(entry.path());
+        }
+    }
+    temps.sort();
+    for temp in temps {
+        let Some(name) = temp.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(intended) = intended_name_from_link_copy(name) else {
+            continue;
+        };
+        reclaim_one_link_copy(dir, &temp, intended, &mut report);
+    }
+    report
+}
+
+fn reclaim_one_link_copy(dir: &Path, temp: &Path, intended: &str, report: &mut LinkCopyReclaim) {
+    let target = dir.join(intended);
+    let Some(parent) = target.parent() else {
+        return;
+    };
+    if parent != dir {
+        return;
+    }
+    if fs::symlink_metadata(&target).is_err() && fs::rename(temp, &target).is_ok() {
+        report.restored.push(intended.to_string());
+        return;
+    }
+    let Some(aside) = link_copy_aside(dir, intended) else {
+        return;
+    };
+    if fs::rename(temp, &aside).is_ok() {
+        let aside_name = aside
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| intended.to_string());
+        report.aside.push((intended.to_string(), aside_name));
+    }
+}
+
+/// `.{intended}.aifm-linkcopy-{n}`. Anything else is not a leftover copy.
+fn intended_name_from_link_copy(file_name: &str) -> Option<&str> {
+    let rest = file_name.strip_prefix('.')?;
+    let mark = ".aifm-linkcopy-";
+    let idx = rest.rfind(mark)?;
+    if idx == 0 {
+        return None;
+    }
+    let intended = &rest[..idx];
+    let suffix = &rest[idx + mark.len()..];
+    if intended.is_empty() || intended == "." || intended == ".." || intended.contains(['/', '\\'])
+    {
+        return None;
+    }
+    let digits = !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit());
+    digits.then_some(intended)
+}
+
+fn link_copy_aside(dir: &Path, intended: &str) -> Option<PathBuf> {
+    let first = dir.join(format!("{intended}.aifm-linkkept"));
+    if fs::symlink_metadata(&first).is_err() {
+        return Some(first);
+    }
+    for n in 2..10_000u32 {
+        let path = dir.join(format!("{intended}.aifm-linkkept-{n}"));
+        if fs::symlink_metadata(&path).is_err() {
+            return Some(path);
+        }
+    }
+    None
 }
 
 pub fn move_path(src: &Path, dst: &Path) -> Result<(), String> {
@@ -1776,6 +1998,133 @@ mod listed_entry_tests {
         assert!(linkcopy_names(tmp.path()).is_empty());
     }
 
+    /// The second rename fails because a non-empty directory took the name.
+    /// The link comes back with the same relative target, and the temp is gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_blocked_directory_rename_restores_the_relative_link() {
+        let _clear = ClearDirRename;
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real-dir");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("kept.txt"), b"keep-target").unwrap();
+        let link = tmp.path().join("link-dir");
+        std::os::unix::fs::symlink("real-dir", &link).unwrap();
+        let src = tmp.path().join("src-dir");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("new.txt"), b"new-bytes").unwrap();
+        fail_next_directory_rename(block_dir_rename_then_clear);
+        let err = copy_path_recursive(&src, &link).unwrap_err();
+        assert!(kept_link_copy(&err).is_none(), "{err}");
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("real-dir"));
+        assert_eq!(fs::read(real.join("kept.txt")).unwrap(), b"keep-target");
+        assert!(!real.join("new.txt").exists());
+        assert!(linkcopy_names(tmp.path()).is_empty());
+    }
+
+    /// Rename and restore both fail. The staged copy stays, and the error
+    /// names that copy, the link, and the original target.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_restore_keeps_the_staged_directory_and_names_it() {
+        let _clear = ClearDirRename;
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real-dir");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("kept.txt"), b"keep-target").unwrap();
+        let link = tmp.path().join("link-dir");
+        std::os::unix::fs::symlink("real-dir", &link).unwrap();
+        let src = tmp.path().join("src-dir");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("new.txt"), b"new-bytes").unwrap();
+        fail_next_directory_rename(block_dir_rename);
+        let err = copy_path_recursive(&src, &link).unwrap_err();
+        let kept = kept_link_copy(&err).expect(&err);
+        assert_eq!(kept.link_name, "link-dir");
+        assert_eq!(kept.target, "real-dir");
+        assert_eq!(fs::read(kept.staged.join("new.txt")).unwrap(), b"new-bytes");
+        assert_eq!(fs::read(real.join("kept.txt")).unwrap(), b"keep-target");
+        assert!(!real.join("new.txt").exists());
+        assert!(link.join("busy.txt").is_file());
+        assert!(linkcopy_names(tmp.path())
+            .iter()
+            .any(|name| name.contains("aifm-linkcopy")));
+    }
+
+    /// A leftover copy whose name is free is put back. A child folder is not scanned.
+    #[test]
+    fn a_link_copy_with_a_free_name_is_restored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let staged = tmp.path().join(".notes.txt.aifm-linkcopy-0");
+        fs::write(&staged, b"hello").unwrap();
+        let nested = tmp.path().join("sub");
+        fs::create_dir(&nested).unwrap();
+        let buried = nested.join(".other.txt.aifm-linkcopy-1");
+        fs::write(&buried, b"stay").unwrap();
+        let report = reclaim_link_copies_in(tmp.path());
+        assert_eq!(report.restored, vec!["notes.txt".to_string()]);
+        assert!(report.aside.is_empty());
+        assert_eq!(fs::read(tmp.path().join("notes.txt")).unwrap(), b"hello");
+        assert!(!staged.exists());
+        assert_eq!(fs::read(&buried).unwrap(), b"stay");
+        let text = crate::i18n::I18n::new(crate::config::Language::Korean)
+            .status_link_copy_reclaimed(&report);
+        assert!(text.contains("notes.txt"), "{text}");
+    }
+
+    /// A taken name, including a symlink, is not replaced. The copy is moved aside.
+    #[test]
+    fn an_occupied_link_copy_name_is_moved_aside() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("notes.txt"), b"keep").unwrap();
+        let staged = tmp.path().join(".notes.txt.aifm-linkcopy-0");
+        fs::write(&staged, b"temp").unwrap();
+        let report = reclaim_link_copies_in(tmp.path());
+        assert!(report.restored.is_empty());
+        assert_eq!(fs::read(tmp.path().join("notes.txt")).unwrap(), b"keep");
+        assert!(!staged.exists());
+        assert_eq!(
+            fs::read(tmp.path().join("notes.txt.aifm-linkkept")).unwrap(),
+            b"temp"
+        );
+        assert_eq!(
+            report.aside,
+            vec![(
+                "notes.txt".to_string(),
+                "notes.txt.aifm-linkkept".to_string()
+            )]
+        );
+        let text = crate::i18n::I18n::new(crate::config::Language::English)
+            .status_link_copy_reclaimed(&report);
+        assert!(text.contains("notes.txt.aifm-linkkept"), "{text}");
+        #[cfg(unix)]
+        {
+            fs::create_dir(tmp.path().join("real-dir")).unwrap();
+            fs::write(tmp.path().join("real-dir").join("kept.txt"), b"keep").unwrap();
+            std::os::unix::fs::symlink("real-dir", tmp.path().join("link-dir")).unwrap();
+            let dir_temp = tmp.path().join(".link-dir.aifm-linkcopy-3");
+            fs::create_dir(&dir_temp).unwrap();
+            fs::write(dir_temp.join("new.txt"), b"new").unwrap();
+            let again = reclaim_link_copies_in(tmp.path());
+            assert_eq!(
+                fs::read_link(tmp.path().join("link-dir")).unwrap(),
+                Path::new("real-dir")
+            );
+            assert!(!tmp.path().join("real-dir").join("new.txt").exists());
+            assert_eq!(
+                fs::read(tmp.path().join("link-dir.aifm-linkkept").join("new.txt")).unwrap(),
+                b"new"
+            );
+            assert!(
+                again
+                    .aside
+                    .iter()
+                    .any(|(intended, name)| intended == "link-dir"
+                        && name == "link-dir.aifm-linkkept")
+            );
+        }
+    }
+
     /// Copying onto a symlink replaces the link. The file it points at stays.
     #[cfg(unix)]
     #[test]
@@ -1862,6 +2211,16 @@ mod listed_entry_tests {
         move_path(&src, &dst).unwrap();
         assert!(!src.exists());
         assert_eq!(fs::read(&dst).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    struct ClearDirRename;
+
+    #[cfg(unix)]
+    impl Drop for ClearDirRename {
+        fn drop(&mut self) {
+            clear_directory_rename_hook();
+        }
     }
 
     #[cfg(unix)]

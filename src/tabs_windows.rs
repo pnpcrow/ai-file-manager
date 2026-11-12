@@ -1,5 +1,6 @@
 use crate::fs_engine::{
-    read_directory_entries, FileCategory, FileEntry, SortColumn, SortSpec,
+    read_directory_entries, reclaim_link_copies_in, FileCategory, FileEntry, LinkCopyReclaim,
+    SortColumn, SortSpec,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,8 @@ pub struct TabState {
     pub history_forward: Vec<PathBuf>,
     pub locked: bool,
     pub last_error: Option<String>,
+    /// A link-copy temp this refresh put back or moved aside. The pane shows it once.
+    pub link_copy_note: Option<LinkCopyReclaim>,
 }
 
 impl TabState {
@@ -51,6 +54,7 @@ impl TabState {
             history_forward: Vec::new(),
             locked: false,
             last_error: None,
+            link_copy_note: None,
         };
         tab.refresh(show_hidden);
         tab
@@ -71,8 +75,16 @@ impl TabState {
     }
 
     pub fn refresh(&mut self, show_hidden: bool) {
-        match read_directory_entries(&self.current_dir, self.sort, &self.filter_query, show_hidden)
-        {
+        let report = reclaim_link_copies_in(&self.current_dir);
+        if !report.is_empty() {
+            self.link_copy_note = Some(report);
+        }
+        match read_directory_entries(
+            &self.current_dir,
+            self.sort,
+            &self.filter_query,
+            show_hidden,
+        ) {
             Ok(list) => {
                 self.entries = list;
                 if self.entries.is_empty() {
@@ -1080,5 +1092,29 @@ mod tests {
             shift_after_size_sort(&layout, -1);
             shift_after_size_sort(&layout, 1);
         }
+    }
+
+    /// The next listing of this folder puts a leftover copy back and remembers
+    /// a note. A copy in a child folder waits until that folder is listed.
+    #[test]
+    fn refresh_restores_a_link_copy_in_this_folder_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut tab = TabState::new(1, tmp.path().to_path_buf(), true);
+        std::fs::write(tmp.path().join(".notes.txt.aifm-linkcopy-0"), b"hello").unwrap();
+        let nested = tmp.path().join("sub");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join(".other.txt.aifm-linkcopy-1"), b"stay").unwrap();
+        tab.refresh(true);
+        assert_eq!(
+            std::fs::read(tmp.path().join("notes.txt")).unwrap(),
+            b"hello"
+        );
+        assert_eq!(
+            std::fs::read(nested.join(".other.txt.aifm-linkcopy-1")).unwrap(),
+            b"stay"
+        );
+        let note = tab.link_copy_note.expect("the listing kept a reclaim note");
+        assert_eq!(note.restored, vec!["notes.txt".to_string()]);
+        assert!(note.aside.is_empty());
     }
 }
