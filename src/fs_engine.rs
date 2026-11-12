@@ -274,7 +274,8 @@ pub fn read_directory_entries(
     filter: &str,
     show_hidden: bool,
 ) -> Result<Vec<FileEntry>, String> {
-    let read_dir = fs::read_dir(dir).map_err(|e| format!("Failed to read {}: {}", dir.display(), e))?;
+    let read_dir =
+        fs::read_dir(dir).map_err(|e| format!("Failed to read {}: {}", dir.display(), e))?;
     let mut entries = Vec::new();
 
     let filter_lower = filter.trim().to_lowercase();
@@ -380,7 +381,14 @@ fn copy_onto_plain(src: &Path, dst: &Path) -> Result<u64, String> {
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        fs::copy(src, dst).map_err(|e| format!("Failed to copy {} to {}: {}", src.display(), dst.display(), e))
+        fs::copy(src, dst).map_err(|e| {
+            format!(
+                "Failed to copy {} to {}: {}",
+                src.display(),
+                dst.display(),
+                e
+            )
+        })
     }
 }
 
@@ -523,9 +531,10 @@ impl Drop for LinkCopyClaim {
     }
 }
 
-/// Lock text. `aifm-host` is the computer's name, for a person reading the
-/// file. `aifm-mid` is the machine id that decides whether the pid is ours.
-/// Without that id the lock is judged only by how long its time stays still.
+/// Lock text. `aifm-host` and `aifm-mid` both have to name this computer
+/// before the pid is treated as local. One missing, or one that does not
+/// match, is judged only by how long the mtime stays still. A copied machine
+/// id with another host name is not this computer.
 fn link_lock_body() -> String {
     let mut body = String::new();
     if let Some(host) = local_link_host() {
@@ -537,8 +546,8 @@ fn link_lock_body() -> String {
     body
 }
 
-/// This computer's name, for the lock text only. It is not used to decide
-/// whether a pid is local.
+/// This computer's name. Together with the machine id it decides whether a
+/// pid is local.
 fn local_link_host() -> Option<String> {
     #[cfg(unix)]
     {
@@ -880,11 +889,23 @@ fn finish_open_copy(
     };
     // On Windows `permissions()` is the attribute word, including
     // FILE_ATTRIBUTE_READONLY, and `set_permissions` writes that word.
-    // `fs::copy` keeps the same attribute through CopyFileExW.
-    out.set_permissions(meta.permissions()).map_err(failed)?;
-    let modified = meta.modified().map_err(failed)?;
-    out.set_times(fs::FileTimes::new().set_modified(modified))
-        .map_err(failed)?;
+    // `fs::copy` keeps the same attribute through CopyFileExW. A read-only
+    // attribute can reject a later time change, so Windows writes the time
+    // first. Unix keeps the mode first and the time after.
+    #[cfg(windows)]
+    {
+        let modified = meta.modified().map_err(failed)?;
+        out.set_times(fs::FileTimes::new().set_modified(modified))
+            .map_err(failed)?;
+        out.set_permissions(meta.permissions()).map_err(failed)?;
+    }
+    #[cfg(not(windows))]
+    {
+        out.set_permissions(meta.permissions()).map_err(failed)?;
+        let modified = meta.modified().map_err(failed)?;
+        out.set_times(fs::FileTimes::new().set_modified(modified))
+            .map_err(failed)?;
+    }
     Ok(())
 }
 
@@ -911,7 +932,19 @@ fn touch_link_lock(lock: &Path, last_touch: &mut SystemTime, force: bool) -> Res
         .write(true)
         .open(lock)
         .map_err(failed)?;
-    file.set_modified(now).map_err(failed)?;
+    let refreshed = {
+        #[cfg(all(test, unix))]
+        if HEARTBEAT_FAILS.with(|slot| slot.replace(false)) {
+            Err(std::io::Error::other("lock time"))
+        } else {
+            file.set_modified(now)
+        }
+        #[cfg(not(all(test, unix)))]
+        {
+            file.set_modified(now)
+        }
+    };
+    refreshed.map_err(failed)?;
     *last_touch = now;
     #[cfg(all(test, unix))]
     if let Some(hook) = HEARTBEAT_SEEN.with(|slot| slot.take()) {
@@ -992,6 +1025,7 @@ thread_local! {
     static STAGING_FILL_HOOK: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
     static FILE_COPY_HOOK: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
     static HEARTBEAT_SEEN: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+    static HEARTBEAT_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CHILD_CREATED_HOOK: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
 }
 
@@ -1038,6 +1072,17 @@ pub(crate) fn watch_next_heartbeat(hook: fn(&Path)) {
 #[cfg(all(test, unix))]
 pub(crate) fn clear_heartbeat_watch() {
     HEARTBEAT_SEEN.with(|slot| slot.set(None));
+}
+
+/// The next lock refresh fails with the same error `set_modified` would.
+#[cfg(all(test, unix))]
+pub(crate) fn fail_next_heartbeat() {
+    HEARTBEAT_FAILS.with(|slot| slot.set(true));
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn clear_heartbeat_failure() {
+    HEARTBEAT_FAILS.with(|slot| slot.set(false));
 }
 
 /// After the next child file is created, `hook` runs once with its path.
@@ -1343,12 +1388,12 @@ impl LinkCopyReclaim {
 /// Puts an app temp back, but only the names directly in `dir`.
 ///
 /// The name must carry the `aifmv1` marker. A lock file next to it means a
-/// copy may still be running. The same computer is the machine id in the
-/// lock, not the host name. Another computer, or a lock with no machine id,
-/// is judged only by whether that mtime has sat still for a day of this
-/// process's clock. On this computer a live pid is never reclaimed. A dead
-/// pid is reclaimed. Without a lock, a free intended name gets the temp. A
-/// name that is already there, including a symlink, is not replaced. The
+/// copy may still be running. This computer is a lock whose machine id and
+/// host name both match. One missing or different, including a copied
+/// machine id, is judged only by whether that mtime has sat still for a day
+/// of this process's clock. On this computer a live pid is never reclaimed.
+/// A dead pid is reclaimed. Without a lock, a free intended name gets the
+/// temp. A name that is already there, including a symlink, is not replaced. The
 /// rename itself refuses to replace an existing file or empty directory. A
 /// temp that cannot be moved stays and is listed in
 /// [`LinkCopyReclaim::failed`]. An older `.{name}.aifm-linkcopy-N` name is
@@ -1490,7 +1535,12 @@ struct LockSeen {
 /// mtimes already observed, keyed by the lock path. A lock is old only after
 /// the same mtime has sat still for a day of this process's monotonic clock.
 /// A wall clock that is a day ahead must not reclaim a lock just written by
-/// another computer.
+/// another computer. The map is not saved: a wall-clock start time would
+/// make that jump reclaim a live lock after a restart. Gone and reclaimed
+/// paths are dropped, and the map stops at [`LOCK_WATCH_CAP`]. Dropping an
+/// entry makes the next look a first look, which is never stale.
+const LOCK_WATCH_CAP: usize = 256;
+
 static LOCK_WATCH: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<PathBuf, LockSeen>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -1503,7 +1553,7 @@ fn lock_watch() -> std::sync::MutexGuard<'static, std::collections::HashMap<Path
 
 fn lock_mtime_held_still(lock: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(lock) else {
-        lock_watch().remove(lock);
+        forget_lock_watch(lock);
         return false;
     };
     let Ok(mtime) = meta.modified() else {
@@ -1511,7 +1561,7 @@ fn lock_mtime_held_still(lock: &Path) -> bool {
     };
     let now = std::time::Instant::now();
     let mut watch = lock_watch();
-    match watch.get(lock) {
+    let stale = match watch.get(lock) {
         Some(seen) if seen.mtime == mtime => {
             now.saturating_duration_since(seen.since).as_secs() >= LINK_COPY_STALE_AFTER
         }
@@ -1519,11 +1569,42 @@ fn lock_mtime_held_still(lock: &Path) -> bool {
             watch.insert(lock.to_path_buf(), LockSeen { mtime, since: now });
             false
         }
+    };
+    if watch.len() > LOCK_WATCH_CAP {
+        trim_lock_watch(&mut watch, LOCK_WATCH_CAP);
+    }
+    stale
+}
+
+fn forget_lock_watch(lock: &Path) {
+    lock_watch().remove(lock);
+}
+
+/// Drops locks that are gone, then the oldest observations, until the map
+/// fits. An entry that is dropped is not stale: the next look starts over.
+fn trim_lock_watch(watch: &mut std::collections::HashMap<PathBuf, LockSeen>, cap: usize) {
+    watch.retain(|path, _| fs::symlink_metadata(path).is_ok());
+    if watch.len() <= cap {
+        return;
+    }
+    let mut oldest: Vec<_> = watch
+        .iter()
+        .map(|(path, seen)| (seen.since, path.clone()))
+        .collect();
+    oldest.sort_by_key(|(since, _)| *since);
+    let overflow = watch.len() - cap;
+    for (_, path) in oldest.into_iter().take(overflow) {
+        watch.remove(&path);
     }
 }
 
 /// Moves the remembered observation back, so a test can see a still mtime age
 /// out without waiting a day.
+#[cfg(test)]
+pub(crate) fn lock_watch_contains(lock: &Path) -> bool {
+    lock_watch().contains_key(lock)
+}
+
 #[cfg(test)]
 pub(crate) fn rewind_lock_watch(lock: &Path, by: std::time::Duration) {
     if let Some(seen) = lock_watch().get_mut(lock) {
@@ -1533,11 +1614,20 @@ pub(crate) fn rewind_lock_watch(lock: &Path, by: std::time::Duration) {
     }
 }
 
+/// Both the machine id and the host name have to match. A container or a
+/// cloned disk can keep one and not the other, and its pid numbers are not
+/// this process's. A lock that has only one of the two is an older body and
+/// is judged by time, the same as a remote lock.
 fn lock_names_this_machine(lock: &Path) -> bool {
-    match (lock_id_line(lock, "aifm-mid:"), local_machine_id()) {
-        (Some(theirs), Some(ours)) => theirs == ours,
-        _ => false,
-    }
+    let (Some(their_id), Some(our_id)) = (lock_id_line(lock, "aifm-mid:"), local_machine_id())
+    else {
+        return false;
+    };
+    let (Some(their_host), Some(our_host)) = (lock_id_line(lock, "aifm-host:"), local_link_host())
+    else {
+        return false;
+    };
+    their_id == our_id && their_host == our_host
 }
 
 fn lock_id_line(lock: &Path, prefix: &str) -> Option<String> {
@@ -1557,6 +1647,7 @@ fn lock_id_line(lock: &Path, prefix: &str) -> Option<String> {
 fn may_reclaim_link_copy(dir: &Path, name: &str, parsed: &ParsedLinkCopy) -> bool {
     let lock = dir.join(format!("{name}.lock"));
     if fs::symlink_metadata(&lock).is_err() {
+        forget_lock_watch(&lock);
         return true;
     }
     link_copy_owner_done(&lock, parsed)
@@ -1653,12 +1744,14 @@ fn reclaim_one_link_copy(
     let lock = dir.join(format!("{name}.lock"));
     if rename_noreplace(temp, &target).is_ok() {
         let _ = fs::remove_file(&lock);
+        forget_lock_watch(&lock);
         report.restored.push(intended.to_string());
         return;
     }
     match move_link_copy_aside(dir, intended, temp) {
         Ok(aside) => {
             let _ = fs::remove_file(&lock);
+            forget_lock_watch(&lock);
             let aside_name = aside
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
@@ -2174,14 +2267,16 @@ pub fn delete_path(target: &Path) -> Result<bool, String> {
 }
 
 pub fn create_directory(dir_path: &Path) -> Result<(), String> {
-    fs::create_dir_all(dir_path).map_err(|e| format!("Failed to create folder {}: {}", dir_path.display(), e))
+    fs::create_dir_all(dir_path)
+        .map_err(|e| format!("Failed to create folder {}: {}", dir_path.display(), e))
 }
 
 pub fn create_empty_or_text_file(file_path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = file_path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    fs::write(file_path, content).map_err(|e| format!("Failed to write file {}: {}", file_path.display(), e))
+    fs::write(file_path, content)
+        .map_err(|e| format!("Failed to write file {}: {}", file_path.display(), e))
 }
 
 // Checksums & File Comparison
@@ -2310,7 +2405,8 @@ pub fn pack_to_zip(sources: &[PathBuf], dest_zip: &Path) -> Result<usize, String
                 if path.is_dir() {
                     let _ = zip.add_directory(rel_str, options);
                 } else {
-                    zip.start_file(rel_str, options).map_err(|e| e.to_string())?;
+                    zip.start_file(rel_str, options)
+                        .map_err(|e| e.to_string())?;
                     let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
                     let mut buf = Vec::new();
                     f.read_to_end(&mut buf).map_err(|e| e.to_string())?;
@@ -2810,6 +2906,7 @@ mod listed_entry_tests {
     impl Drop for ClearRenameFallback {
         fn drop(&mut self) {
             crate::action_plan::force_rename_new_fallback(false);
+            crate::action_plan::clear_reservation_rename_hook();
             clear_noreplace_hook();
         }
     }
@@ -3470,6 +3567,33 @@ mod listed_entry_tests {
         );
     }
 
+    /// An older lock body has only the host name, or only the machine id.
+    /// A dead pid in either is ignored while the lock is young. Both names
+    /// have to match before the pid counts. A copied machine id with a
+    /// different host name stays too.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn an_older_lock_body_is_not_judged_by_pid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = local_link_host().expect("this computer has a name");
+        let id = local_machine_id().expect("this computer has a machine id");
+        let pid = dead_pid();
+        let host_only = format!(".host.txt.aifm-linkcopy-aifmv1-{pid}-1-0");
+        let id_only = format!(".id.txt.aifm-linkcopy-aifmv1-{pid}-1-1");
+        let copied = format!(".copied.txt.aifm-linkcopy-aifmv1-{pid}-1-2");
+        fs::write(tmp.path().join(&host_only), b"stay-host").unwrap();
+        fs::write(tmp.path().join(&id_only), b"stay-id").unwrap();
+        fs::write(tmp.path().join(&copied), b"stay-copy").unwrap();
+        plant_link_lock(tmp.path(), &host_only, Some(&host), None, 0);
+        plant_link_lock(tmp.path(), &id_only, None, Some(&id), 0);
+        plant_link_lock(tmp.path(), &copied, Some("other-computer"), Some(&id), 0);
+        let report = reclaim_link_copies_in(tmp.path());
+        assert!(report.restored.is_empty(), "{report:?}");
+        assert_eq!(fs::read(tmp.path().join(&host_only)).unwrap(), b"stay-host");
+        assert_eq!(fs::read(tmp.path().join(&id_only)).unwrap(), b"stay-id");
+        assert_eq!(fs::read(tmp.path().join(&copied)).unwrap(), b"stay-copy");
+    }
+
     /// A matching host name without a machine id is not this computer. A dead
     /// pid in that lock is ignored, even when the lock is young.
     #[test]
@@ -3522,6 +3646,54 @@ mod listed_entry_tests {
         assert!(tmp.path().join(format!("{young}.lock")).is_file());
         assert_eq!(report.restored, vec!["old.txt".to_string()]);
         assert_eq!(fs::read(tmp.path().join("old.txt")).unwrap(), b"old");
+        assert!(!lock_watch_contains(&old_lock));
+    }
+
+    /// A missing lock is dropped before a live one, and the oldest remaining
+    /// observations go once the map is still over the limit. Dropping an
+    /// entry does not mark it stale.
+    #[test]
+    fn the_lock_watch_drops_gone_locks_and_stops_growing() {
+        use std::time::Instant;
+        let tmp = tempfile::tempdir().unwrap();
+        let gone = tmp.path().join("gone.lock");
+        let live = tmp.path().join("live.lock");
+        fs::write(&live, b"live").unwrap();
+        let start = Instant::now();
+        let mut watch = std::collections::HashMap::new();
+        watch.insert(
+            gone.clone(),
+            LockSeen {
+                mtime: SystemTime::UNIX_EPOCH,
+                since: start,
+            },
+        );
+        watch.insert(
+            live.clone(),
+            LockSeen {
+                mtime: SystemTime::UNIX_EPOCH,
+                since: start + std::time::Duration::from_secs(1),
+            },
+        );
+        trim_lock_watch(&mut watch, 1);
+        assert!(watch.contains_key(&live));
+        assert!(!watch.contains_key(&gone));
+        for n in 0..6 {
+            let path = tmp.path().join(format!("keep-{n}.lock"));
+            fs::write(&path, b"x").unwrap();
+            watch.insert(
+                path,
+                LockSeen {
+                    mtime: SystemTime::UNIX_EPOCH,
+                    since: start + std::time::Duration::from_secs(10 + n),
+                },
+            );
+        }
+        trim_lock_watch(&mut watch, 4);
+        assert_eq!(watch.len(), 4);
+        assert!(!watch.contains_key(&live));
+        assert!(watch.contains_key(&tmp.path().join("keep-5.lock")));
+        assert!(!lock_mtime_held_still(&tmp.path().join("keep-5.lock")));
     }
 
     /// `EPERM` means the process is there and we may not signal it.
@@ -3809,6 +3981,45 @@ mod listed_entry_tests {
         assert!(!crate::action_plan::take_checked_rename_used());
     }
 
+    #[cfg(target_os = "linux")]
+    fn fail_reservation_rename(_from: &Path, _to: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::other("reservation rename"))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn swap_reservation(_from: &Path, to: &Path) -> std::io::Result<()> {
+        fs::remove_file(to)?;
+        fs::write(to, b"stranger")?;
+        Err(std::io::Error::other("reservation rename"))
+    }
+
+    /// A rename that fails after the name is reserved removes that reservation.
+    /// A different file that took the name is left in place, and is not
+    /// replaced.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_reservation_rename_removes_only_our_claim() {
+        let _clear = ClearRenameFallback;
+        crate::action_plan::force_rename_new_errno(libc::EOPNOTSUPP);
+        crate::action_plan::fail_next_reservation_rename(fail_reservation_rename);
+        let tmp = tempfile::tempdir().unwrap();
+        let from = tmp.path().join("from.txt");
+        let to = tmp.path().join("to.txt");
+        fs::write(&from, b"temp").unwrap();
+        let err = crate::action_plan::rename_new(&from, &to).unwrap_err();
+        assert!(err.to_string().contains("reservation rename"), "{err}");
+        assert!(!to.exists());
+        assert_eq!(fs::read(&from).unwrap(), b"temp");
+        crate::action_plan::fail_next_reservation_rename(swap_reservation);
+        let from = tmp.path().join("from-2.txt");
+        let to = tmp.path().join("to-2.txt");
+        fs::write(&from, b"temp").unwrap();
+        let err = crate::action_plan::rename_new(&from, &to).unwrap_err();
+        assert!(err.to_string().contains("reservation rename"), "{err}");
+        assert_eq!(fs::read(&to).unwrap(), b"stranger");
+        assert_eq!(fs::read(&from).unwrap(), b"temp");
+    }
+
     #[cfg(unix)]
     struct ClearHeartbeat;
     #[cfg(unix)]
@@ -3895,6 +4106,45 @@ mod listed_entry_tests {
             .unwrap()
             .file_type()
             .is_symlink());
+    }
+
+    #[cfg(unix)]
+    struct ClearHeartbeatFail;
+    #[cfg(unix)]
+    impl Drop for ClearHeartbeatFail {
+        fn drop(&mut self) {
+            clear_heartbeat_failure();
+        }
+    }
+
+    /// A lock refresh that fails stops the copy. The link stays, and both the
+    /// staging and the lock are removed.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_heartbeat_stops_the_copy_and_clears_the_claim() {
+        let _clear = ClearHeartbeatFail;
+        fail_next_heartbeat();
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real.txt");
+        let link = tmp.path().join("link.txt");
+        let src = tmp.path().join("src.txt");
+        fs::write(&real, b"keep-target").unwrap();
+        fs::write(&src, b"").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = copy_path_recursive(&src, &link).unwrap_err();
+        assert!(err.contains("lock time"), "{err}");
+        assert_eq!(fs::read_link(&link).unwrap(), real);
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&real).unwrap(), b"keep-target");
+        for entry in fs::read_dir(tmp.path()).unwrap() {
+            let name = entry.unwrap().file_name();
+            let text = name.to_string_lossy();
+            assert!(!text.contains("aifm-linkcopy"), "{text}");
+            assert!(!text.ends_with(".lock"), "{text}");
+        }
     }
 
     #[cfg(unix)]

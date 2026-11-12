@@ -1269,8 +1269,13 @@ pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
         return Ok(());
     }
     let e = io::Error::last_os_error();
+    // SMB and exFAT can reject the exclusive flag. `EOPNOTSUPP` is 102 on
+    // macOS and is the same kind of refusal. Reserving the name first is the
+    // Linux fallback: a file created in the gap is not replaced.
     match e.raw_os_error() {
-        Some(libc::ENOTSUP) | Some(libc::EINVAL) => checked_rename(from, to),
+        Some(libc::ENOTSUP) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP) => {
+            reserve_then_rename(from, to)
+        }
         _ => Err(e),
     }
 }
@@ -1337,7 +1342,7 @@ pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 #[cfg_attr(windows, allow(dead_code))]
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
 fn checked_rename(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(all(test, target_os = "linux"))]
     CHECKED_RENAME_USED.with(|slot| slot.set(true));
@@ -1347,29 +1352,110 @@ fn checked_rename(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Claims `to` exclusively, then moves `from` onto that claim. Used where
 /// `rename` cannot be asked to fail when the destination exists.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn reserve_then_rename(from: &Path, to: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(from)?;
     let reserved_dir = meta.is_dir() && !meta.file_type().is_symlink();
-    if reserved_dir {
+    // The handle stays open until the rename is decided. Closing it first
+    // lets the inode number be reused, so a new file could look like the
+    // reservation and be removed or replaced.
+    let held = if reserved_dir {
         fs::create_dir(to)?;
+        fs::File::open(to)?
     } else {
         fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(to)?;
-    }
-    match fs::rename(from, to) {
+            .open(to)?
+    };
+    let key = reservation_key(&held)?;
+    let renamed = {
+        #[cfg(test)]
+        if let Some(hook) = RESERVE_RENAME.with(|slot| slot.take()) {
+            hook(from, to)
+        } else {
+            rename_onto_reservation(from, to, key)
+        }
+        #[cfg(not(test))]
+        {
+            rename_onto_reservation(from, to, key)
+        }
+    };
+    let result = match renamed {
         Ok(()) => Ok(()),
         Err(err) => {
-            if reserved_dir {
-                let _ = fs::remove_dir(to);
-            } else {
-                let _ = fs::remove_file(to);
-            }
+            release_reservation(to, reserved_dir, key);
             Err(err)
         }
+    };
+    drop(held);
+    result
+}
+
+/// The file id of the open reservation. Compared with the path, not with a
+/// number taken after the handle was closed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn reservation_key(file: &fs::File) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn reservation_still(path: &Path, key: (u64, u64)) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    (meta.dev(), meta.ino()) == key
+}
+
+/// Replaces `to` only when it is still the reservation just created. The name
+/// is not released first: a replacing rename after that release could cover
+/// a file created in the gap.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_onto_reservation(from: &Path, to: &Path, key: (u64, u64)) -> io::Result<()> {
+    if !reservation_still(to, key) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the reserved name changed",
+        ));
     }
+    fs::rename(from, to)
+}
+
+/// Removes a reservation that is still the one this call created. A file
+/// that took the name is left where it is.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn release_reservation(path: &Path, reserved_dir: bool, key: (u64, u64)) {
+    if !reservation_still(path, key) {
+        return;
+    }
+    if reserved_dir {
+        let _ = fs::remove_dir(path);
+    } else {
+        let _ = fs::remove_file(path);
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[allow(clippy::type_complexity)]
+type ReserveRenameHook = std::cell::Cell<Option<fn(&Path, &Path) -> io::Result<()>>>;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+thread_local! {
+    static RESERVE_RENAME: ReserveRenameHook = const { std::cell::Cell::new(None) };
+}
+
+/// The next reservation rename uses `hook` instead of `fs::rename`.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn fail_next_reservation_rename(hook: fn(&Path, &Path) -> io::Result<()>) {
+    RESERVE_RENAME.with(|slot| slot.set(Some(hook)));
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn clear_reservation_rename_hook() {
+    RESERVE_RENAME.with(|slot| slot.set(None));
 }
 
 /// Runs a plan [`check`] passed. Every step is checked again right before it runs and
