@@ -20,7 +20,7 @@ use crate::theme::{ThemeEngine, ThemeLayoutEditorState};
 use crate::tty::TtyManager;
 use crate::ui_icons::{explorer_action_button, VectorIcon};
 use eframe::egui;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// The kept-copy sentence. `reports` is what a refresh just reclaimed, so the
@@ -333,6 +333,9 @@ pub struct AiCommanderApp {
     dialog_handoff: Option<DialogHandoff>,
     /// AI answers the UI is waiting to show, each tagged with the window that asked.
     ai_flights: Vec<AiUiFlight>,
+    /// Older `.{name}.aifm-linkcopy-N` names already shown this session. They
+    /// stay on disk, so a refresh or a filter keystroke must not repeat them.
+    announced_legacy_names: HashSet<PathBuf>,
     /// One-shot requests to bring a file-list row into view.
     /// Keyed by window id, pane, and tab, so a closed window or a new root
     /// cannot scroll a different list. Consumed when that list is drawn.
@@ -472,6 +475,7 @@ impl AiCommanderApp {
             last_active: 0,
             dialog_handoff: None,
             ai_flights: Vec::new(),
+            announced_legacy_names: HashSet::new(),
             scroll_reveal: HashMap::new(),
             pane_list_view: HashMap::new(),
         }
@@ -770,13 +774,20 @@ impl AiCommanderApp {
     }
 
     fn show_link_copy_note(&mut self, win_idx: usize, pane_idx: usize, i18n: &I18n) {
-        let Some(report) = self.window_mgr.windows[win_idx].panes[pane_idx]
+        let Some(mut report) = self.window_mgr.windows[win_idx].panes[pane_idx]
             .active_tab_mut()
             .link_copy_note
             .take()
         else {
             return;
         };
+        let dir = self.window_mgr.windows[win_idx].panes[pane_idx]
+            .active_tab()
+            .current_dir
+            .clone();
+        report
+            .legacy
+            .retain(|name| self.announced_legacy_names.insert(dir.join(name)));
         let text = i18n.status_link_copy_reclaimed(&report);
         if text.is_empty() {
             return;
@@ -12872,5 +12883,24 @@ mod range_selection_tests {
             "{}",
             app.status_text
         );
+        assert_eq!(
+            app.status_text
+                .matches(".notes.txt.aifm-linkcopy-0")
+                .count(),
+            1
+        );
+        let once = app.status_text.clone();
+        tab_mut(&mut app, 0, 0).refresh(true);
+        app.show_link_copy_note(0, 0, &i18n);
+        assert_eq!(app.status_text, once);
+        tab_mut(&mut app, 0, 0).filter_query = "n".to_string();
+        tab_mut(&mut app, 0, 0).refresh(true);
+        app.show_link_copy_note(0, 0, &i18n);
+        assert_eq!(app.status_text, once);
+        assert_eq!(
+            std::fs::read(dir.join(".notes.txt.aifm-linkcopy-0")).unwrap(),
+            b"mine"
+        );
+        assert!(!dir.join("notes.txt").exists());
     }
 }

@@ -1192,13 +1192,27 @@ fn kept(p: fs::Permissions) -> fs::Permissions {
 
 #[cfg(all(test, target_os = "linux"))]
 thread_local! {
-    static RENAME_NEW_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RENAME_NEW_FALLBACK: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    static CHECKED_RENAME_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The Linux `rename_new` path treats the flag as unsupported until cleared.
+/// The Linux `rename_new` path treats the flag as `ENOSYS` until cleared.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn force_rename_new_fallback(on: bool) {
-    RENAME_NEW_FALLBACK.with(|slot| slot.set(on));
+    RENAME_NEW_FALLBACK.with(|slot| slot.set(on.then_some(libc::ENOSYS)));
+}
+
+/// The Linux `rename_new` path treats `errno` as the syscall result until cleared.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn force_rename_new_errno(errno: i32) {
+    RENAME_NEW_FALLBACK.with(|slot| slot.set(Some(errno)));
+}
+
+/// Whether `checked_rename` ran since the last call. Linux tests use this to
+/// see that the unsupported-flag fallback reserved the name instead.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn take_checked_rename_used() -> bool {
+    CHECKED_RENAME_USED.with(|slot| slot.replace(false))
 }
 
 /// A rename that fails when something is at `to`, without a gap between the check
@@ -1208,8 +1222,8 @@ pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     #[cfg(test)]
-    if RENAME_NEW_FALLBACK.with(std::cell::Cell::get) {
-        return rename_new_result(from, to, io::Error::from_raw_os_error(libc::ENOSYS));
+    if let Some(errno) = RENAME_NEW_FALLBACK.with(std::cell::Cell::get) {
+        return rename_new_result(from, to, io::Error::from_raw_os_error(errno));
     }
     let f = CString::new(from.as_os_str().as_bytes())?;
     let t = CString::new(to.as_os_str().as_bytes())?;
@@ -1230,11 +1244,15 @@ pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     rename_new_result(from, to, io::Error::last_os_error())
 }
 
-/// `ENOSYS` and `EINVAL` mean the flag is missing, so the checked rename runs.
+/// `EINVAL`, `ENOSYS` and `EOPNOTSUPP` mean the flag is missing. The name is
+/// reserved first, then `rename` replaces only that reservation. A check
+/// followed by `rename` would replace a file created in the gap.
 #[cfg(target_os = "linux")]
 fn rename_new_result(from: &Path, to: &Path, err: io::Error) -> io::Result<()> {
     match err.raw_os_error() {
-        Some(libc::EINVAL) | Some(libc::ENOSYS) => checked_rename(from, to),
+        Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::EOPNOTSUPP) => {
+            reserve_then_rename(from, to)
+        }
         _ => Err(err),
     }
 }
@@ -1319,9 +1337,39 @@ pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 #[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn checked_rename(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(all(test, target_os = "linux"))]
+    CHECKED_RENAME_USED.with(|slot| slot.set(true));
     absent(to)?;
     fs::rename(from, to)
+}
+
+/// Claims `to` exclusively, then moves `from` onto that claim. Used where
+/// `rename` cannot be asked to fail when the destination exists.
+#[cfg(target_os = "linux")]
+fn reserve_then_rename(from: &Path, to: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(from)?;
+    let reserved_dir = meta.is_dir() && !meta.file_type().is_symlink();
+    if reserved_dir {
+        fs::create_dir(to)?;
+    } else {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(to)?;
+    }
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if reserved_dir {
+                let _ = fs::remove_dir(to);
+            } else {
+                let _ = fs::remove_file(to);
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Runs a plan [`check`] passed. Every step is checked again right before it runs and

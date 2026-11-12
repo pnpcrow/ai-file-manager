@@ -431,7 +431,26 @@ fn link_copy_staging(dst: &Path, as_dir: bool) -> Result<LinkCopyClaim, String> 
             .open(&lock)
         {
             Ok(mut file) => {
-                let _ = file.write_all(link_lock_body().as_bytes());
+                let written = {
+                    #[cfg(all(test, unix))]
+                    if LOCK_BODY_FAILS.with(std::cell::Cell::get) {
+                        Err(std::io::Error::other("lock body"))
+                    } else {
+                        file.write_all(link_lock_body().as_bytes())
+                    }
+                    #[cfg(not(all(test, unix)))]
+                    {
+                        file.write_all(link_lock_body().as_bytes())
+                    }
+                };
+                if let Err(err) = written {
+                    drop(file);
+                    let _ = fs::remove_file(&lock);
+                    return Err(format!(
+                        "No temporary name next to {}: {err}",
+                        dst.display()
+                    ));
+                }
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => {
@@ -504,16 +523,22 @@ impl Drop for LinkCopyClaim {
     }
 }
 
-/// Host token written into a lock. Empty when this computer has no name.
+/// Lock text. `aifm-host` is the computer's name, for a person reading the
+/// file. `aifm-mid` is the machine id that decides whether the pid is ours.
+/// Without that id the lock is judged only by how long its time stays still.
 fn link_lock_body() -> String {
-    match local_link_host() {
-        Some(host) => format!("aifm-host:{host}\n"),
-        None => String::new(),
+    let mut body = String::new();
+    if let Some(host) = local_link_host() {
+        body.push_str(&format!("aifm-host:{host}\n"));
     }
+    if let Some(id) = local_machine_id() {
+        body.push_str(&format!("aifm-mid:{id}\n"));
+    }
+    body
 }
 
-/// This computer's name, or nothing when it cannot be read. A lock from
-/// another computer, or a lock with no name, is not judged by pid.
+/// This computer's name, for the lock text only. It is not used to decide
+/// whether a pid is local.
 fn local_link_host() -> Option<String> {
     #[cfg(unix)]
     {
@@ -545,12 +570,136 @@ fn clean_host_token(raw: String) -> Option<String> {
     }
 }
 
+/// This computer's id, or nothing when it cannot be read. macOS has no
+/// machine-id file, and reading `IOPlatformUUID` needs IOKit, so a Mac is
+/// judged like a remote lock: by age only, never by pid.
+fn local_machine_id() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_machine_id()
+    }
+    #[cfg(windows)]
+    {
+        windows_machine_guid()
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_machine_id() -> Option<String> {
+    for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+        if let Some(id) = read_id_line(Path::new(path)) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_id_line(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let id = text.trim();
+    if id.is_empty()
+        || id.contains(['/', '\\', ' ', '\n', '\r'])
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+    {
+        return None;
+    }
+    Some(id.to_string())
+}
+
+#[cfg(windows)]
+fn windows_machine_guid() -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            key: isize,
+            sub: *const u16,
+            options: u32,
+            sam: u32,
+            result: *mut isize,
+        ) -> i32;
+        fn RegQueryValueExW(
+            key: isize,
+            name: *const u16,
+            reserved: *mut u32,
+            kind: *mut u32,
+            data: *mut u8,
+            len: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(key: isize) -> i32;
+    }
+    // `HKEY_LOCAL_MACHINE` is `0x80000002`, sign-extended to a pointer width.
+    const HKEY_LOCAL_MACHINE: isize = -2147483646;
+    const KEY_QUERY_VALUE: u32 = 0x0001;
+    const KEY_WOW64_64KEY: u32 = 0x0100;
+    const REG_SZ: u32 = 1;
+    let sub: Vec<u16> = std::ffi::OsStr::new(r"SOFTWARE\Microsoft\Cryptography")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let value: Vec<u16> = std::ffi::OsStr::new("MachineGuid")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut opened: isize = 0;
+    // SAFETY: `sub` is NUL-terminated and lives across the call. `opened` is
+    // written only on success and is closed before this function returns.
+    let rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            sub.as_ptr(),
+            0,
+            KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+            &mut opened,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let mut buf = [0u8; 128];
+    let mut len = buf.len() as u32;
+    let mut kind = 0u32;
+    // SAFETY: `opened` is a key just opened above. `value` is NUL-terminated.
+    // `buf` is writable for `len` bytes, which starts as the buffer length.
+    let rc = unsafe {
+        RegQueryValueExW(
+            opened,
+            value.as_ptr(),
+            std::ptr::null_mut(),
+            &mut kind,
+            buf.as_mut_ptr(),
+            &mut len,
+        )
+    };
+    // SAFETY: `opened` was returned by RegOpenKeyExW and has not been closed.
+    unsafe { RegCloseKey(opened) };
+    if rc != 0 || kind != REG_SZ || len < 2 {
+        return None;
+    }
+    let bytes = (len as usize).min(buf.len());
+    let wide: Vec<u16> = buf[..bytes]
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .take_while(|unit| *unit != 0)
+        .collect();
+    String::from_utf16(&wide).ok().and_then(clean_host_token)
+}
+
 #[cfg(unix)]
 fn unix_host_name() -> Option<String> {
     let mut buf = [0u8; 256];
-    // SAFETY: `buf` is writable for its whole length. `gethostname` writes a
-    // host name and a trailing NUL, or returns an error and does not ask the
-    // caller to read the buffer.
+    // SAFETY: `buf` is 256 bytes and is filled with zeros. It stays writable
+    // for the whole call. POSIX allows `gethostname` to truncate a name that
+    // does not fit and to leave the buffer without a trailing NUL. On error
+    // the call does not ask the caller to read `buf`. The scan below stops at
+    // the first zero byte, or at the end of the buffer when there is none.
     let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
     if rc != 0 {
         return None;
@@ -613,13 +762,17 @@ fn copy_into_claimed(src: &Path, link: &Path, claim: &mut LinkCopyClaim) -> Resu
         return Err(lost_link_copy_error(link));
     }
     if src.is_dir() {
+        // An empty directory still refreshes the lock. A failed refresh stops
+        // the copy: continuing would leave a lock whose time can go stale
+        // while the staging is still being written.
+        touch_link_lock(&claim.lock, &mut claim.last_touch, true)?;
         let mut total = 0u64;
         for entry in fs::read_dir(src).map_err(|err| err.to_string())? {
             let entry = entry.map_err(|err| err.to_string())?;
             if !claim.stamp.same_file(&claim.staging) {
                 return Err(lost_link_copy_error(link));
             }
-            touch_link_lock(&claim.lock, &mut claim.last_touch);
+            touch_link_lock(&claim.lock, &mut claim.last_touch, false)?;
             let child_dst = claim.staging.join(entry.file_name());
             total += copy_below_claimed(&entry.path(), &child_dst, link, claim)?;
         }
@@ -632,6 +785,8 @@ fn copy_into_claimed(src: &Path, link: &Path, claim: &mut LinkCopyClaim) -> Resu
         if let Some(hook) = FILE_COPY_HOOK.with(|slot| slot.take()) {
             hook(&claim.staging);
         }
+        // An empty file writes no chunk, so the lock is refreshed here too.
+        touch_link_lock(&claim.lock, &mut claim.last_touch, true)?;
         let copied = match claim.file.as_mut() {
             Some(file) => write_open_file(
                 src,
@@ -656,6 +811,11 @@ fn copy_into_claimed(src: &Path, link: &Path, claim: &mut LinkCopyClaim) -> Resu
 }
 
 /// Writes `src` into an already open file. A missing path is not created.
+///
+/// `create_new` applies the process mask, so a source mode such as `0o600`
+/// would otherwise become `0o644`. The mode and the modified time are applied
+/// to this handle after the bytes are written, the same end state `fs::copy`
+/// leaves for the mode. The time uses [`fs::File::set_times`].
 fn write_open_file(
     src: &Path,
     staging: &Path,
@@ -664,6 +824,13 @@ fn write_open_file(
     last_touch: &mut SystemTime,
 ) -> Result<u64, String> {
     let mut input = fs::File::open(src).map_err(|err| {
+        format!(
+            "Failed to copy {} to {}: {err}",
+            src.display(),
+            staging.display()
+        )
+    })?;
+    let meta = input.metadata().map_err(|err| {
         format!(
             "Failed to copy {} to {}: {err}",
             src.display(),
@@ -691,24 +858,66 @@ fn write_open_file(
             )
         })?;
         total += n as u64;
-        touch_link_lock(lock, last_touch);
+        touch_link_lock(lock, last_touch, false)?;
     }
+    finish_open_copy(out, &meta, src, staging)?;
     Ok(total)
 }
 
-/// Refreshes the lock time at most once every two seconds.
-fn touch_link_lock(lock: &Path, last_touch: &mut SystemTime) {
+/// Puts the source mode and modified time on the file that was just written.
+fn finish_open_copy(
+    out: &mut fs::File,
+    meta: &fs::Metadata,
+    src: &Path,
+    staging: &Path,
+) -> Result<(), String> {
+    let failed = |err: std::io::Error| {
+        format!(
+            "Failed to copy {} to {}: {err}",
+            src.display(),
+            staging.display()
+        )
+    };
+    // On Windows `permissions()` is the attribute word, including
+    // FILE_ATTRIBUTE_READONLY, and `set_permissions` writes that word.
+    // `fs::copy` keeps the same attribute through CopyFileExW.
+    out.set_permissions(meta.permissions()).map_err(failed)?;
+    let modified = meta.modified().map_err(failed)?;
+    out.set_times(fs::FileTimes::new().set_modified(modified))
+        .map_err(failed)?;
+    Ok(())
+}
+
+/// Refreshes the lock time. A forced refresh runs even when the last one was
+/// recent, so an empty file or an empty directory still moves the time.
+/// Failure stops the copy. Ignoring it would let another computer treat a
+/// live staging as abandoned while this copy is still writing.
+fn touch_link_lock(lock: &Path, last_touch: &mut SystemTime, force: bool) -> Result<(), String> {
     let now = SystemTime::now();
-    if now
-        .duration_since(*last_touch)
-        .is_ok_and(|age| age.as_secs() < 2)
+    if !force
+        && now
+            .duration_since(*last_touch)
+            .is_ok_and(|age| age.as_secs() < 2)
     {
-        return;
+        return Ok(());
     }
+    let failed = |err: std::io::Error| {
+        format!(
+            "Failed to refresh the link copy lock {}: {err}",
+            lock.display()
+        )
+    };
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(lock)
+        .map_err(failed)?;
+    file.set_modified(now).map_err(failed)?;
     *last_touch = now;
-    if let Ok(file) = fs::OpenOptions::new().write(true).open(lock) {
-        let _ = file.set_modified(now);
+    #[cfg(all(test, unix))]
+    if let Some(hook) = HEARTBEAT_SEEN.with(|slot| slot.take()) {
+        hook(lock);
     }
+    Ok(())
 }
 
 /// A child of a claimed staging directory. `create_dir` does not recreate a
@@ -754,6 +963,10 @@ fn copy_below_claimed(
                 ));
             }
         };
+        #[cfg(all(test, unix))]
+        if let Some(hook) = CHILD_CREATED_HOOK.with(|slot| slot.take()) {
+            hook(dst);
+        }
         if !claim.stamp.same_file(&claim.staging) {
             drop(created);
             let _ = fs::remove_file(dst);
@@ -771,8 +984,15 @@ fn copy_below_claimed(
 
 #[cfg(all(test, unix))]
 thread_local! {
+    static LOCK_BODY_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
     static STAGING_FILL_HOOK: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
     static FILE_COPY_HOOK: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+    static HEARTBEAT_SEEN: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+    static CHILD_CREATED_HOOK: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
 }
 
 /// The next copy into a claimed staging runs `hook` once, before any child
@@ -798,10 +1018,47 @@ pub(crate) fn clear_staging_fill_hook() {
     STAGING_FILL_HOOK.with(|slot| slot.set(None));
 }
 
+/// The next lock body write fails, and the lock file is removed.
+#[cfg(all(test, unix))]
+pub(crate) fn fail_next_lock_body() {
+    LOCK_BODY_FAILS.with(|slot| slot.set(true));
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn clear_lock_body_failure() {
+    LOCK_BODY_FAILS.with(|slot| slot.set(false));
+}
+
+/// After the next lock refresh, `hook` runs once with the lock path.
+#[cfg(all(test, unix))]
+pub(crate) fn watch_next_heartbeat(hook: fn(&Path)) {
+    HEARTBEAT_SEEN.with(|slot| slot.set(Some(hook)));
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn clear_heartbeat_watch() {
+    HEARTBEAT_SEEN.with(|slot| slot.set(None));
+}
+
+/// After the next child file is created, `hook` runs once with its path.
+#[cfg(all(test, unix))]
+pub(crate) fn on_next_child_file(hook: fn(&Path)) {
+    CHILD_CREATED_HOOK.with(|slot| slot.set(Some(hook)));
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn clear_child_file_hook() {
+    CHILD_CREATED_HOOK.with(|slot| slot.set(None));
+}
+
 fn place_staged_over_link(link: &Path, staged: &Path, stamp: &EntryStamp) -> Result<(), String> {
     if !stamp.same_file(staged) {
         return Err(lost_link_copy_error(link));
     }
+    // This rename replaces the symlink on purpose. A no-replace rename would
+    // fail because the link is already there. The rename after the link is
+    // removed goes through `rename_new`, so a name taken in that gap is not
+    // overwritten.
     let first = match fs::rename(staged, link) {
         Ok(()) => return Ok(()),
         Err(err) => err,
@@ -849,7 +1106,7 @@ fn rename_claimed_dir(staged: &Path, link: &Path) -> std::io::Result<()> {
     if let Some(hook) = SECOND_DIR_RENAME.with(|slot| slot.borrow_mut().take()) {
         return hook(staged, link);
     }
-    fs::rename(staged, link)
+    crate::action_plan::rename_new(staged, link)
 }
 
 #[cfg(all(test, unix))]
@@ -1086,9 +1343,10 @@ impl LinkCopyReclaim {
 /// Puts an app temp back, but only the names directly in `dir`.
 ///
 /// The name must carry the `aifmv1` marker. A lock file next to it means a
-/// copy may still be running. A lock from another computer, or a lock with
-/// no host name, is judged only by how recently it was touched. On this
-/// computer a live pid is never reclaimed, however old the lock is. A dead
+/// copy may still be running. The same computer is the machine id in the
+/// lock, not the host name. Another computer, or a lock with no machine id,
+/// is judged only by whether that mtime has sat still for a day of this
+/// process's clock. On this computer a live pid is never reclaimed. A dead
 /// pid is reclaimed. Without a lock, a free intended name gets the temp. A
 /// name that is already there, including a symlink, is not replaced. The
 /// rename itself refuses to replace an existing file or empty directory. A
@@ -1213,42 +1471,84 @@ const LINK_COPY_STALE_AFTER: u64 = 24 * 60 * 60;
 fn link_copy_owner_done(lock: &Path, parsed: &ParsedLinkCopy) -> bool {
     // The start time stored in the name is not the age.
     let _ = parsed.secs;
-    let stale = lock_age_secs(lock).is_some_and(|age| age >= LINK_COPY_STALE_AFTER);
-    if lock_names_this_host(lock) {
+    if lock_names_this_machine(lock) {
         match pid_liveness(parsed.pid) {
             PidLiveness::Alive => false,
             PidLiveness::Dead => true,
-            PidLiveness::Unknown => stale,
+            PidLiveness::Unknown => lock_mtime_held_still(lock),
         }
     } else {
-        stale
+        lock_mtime_held_still(lock)
     }
 }
 
-fn lock_age_secs(lock: &Path) -> Option<u64> {
-    let modified = fs::symlink_metadata(lock).ok()?.modified().ok()?;
-    SystemTime::now()
-        .duration_since(modified)
-        .ok()
-        .map(|age| age.as_secs())
+struct LockSeen {
+    mtime: SystemTime,
+    since: std::time::Instant,
 }
 
-fn lock_names_this_host(lock: &Path) -> bool {
-    match (lock_host_token(lock), local_link_host()) {
+/// mtimes already observed, keyed by the lock path. A lock is old only after
+/// the same mtime has sat still for a day of this process's monotonic clock.
+/// A wall clock that is a day ahead must not reclaim a lock just written by
+/// another computer.
+static LOCK_WATCH: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, LockSeen>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn lock_watch() -> std::sync::MutexGuard<'static, std::collections::HashMap<PathBuf, LockSeen>> {
+    LOCK_WATCH
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+}
+
+fn lock_mtime_held_still(lock: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(lock) else {
+        lock_watch().remove(lock);
+        return false;
+    };
+    let Ok(mtime) = meta.modified() else {
+        return false;
+    };
+    let now = std::time::Instant::now();
+    let mut watch = lock_watch();
+    match watch.get(lock) {
+        Some(seen) if seen.mtime == mtime => {
+            now.saturating_duration_since(seen.since).as_secs() >= LINK_COPY_STALE_AFTER
+        }
+        _ => {
+            watch.insert(lock.to_path_buf(), LockSeen { mtime, since: now });
+            false
+        }
+    }
+}
+
+/// Moves the remembered observation back, so a test can see a still mtime age
+/// out without waiting a day.
+#[cfg(test)]
+pub(crate) fn rewind_lock_watch(lock: &Path, by: std::time::Duration) {
+    if let Some(seen) = lock_watch().get_mut(lock) {
+        if let Some(since) = seen.since.checked_sub(by) {
+            seen.since = since;
+        }
+    }
+}
+
+fn lock_names_this_machine(lock: &Path) -> bool {
+    match (lock_id_line(lock, "aifm-mid:"), local_machine_id()) {
         (Some(theirs), Some(ours)) => theirs == ours,
         _ => false,
     }
 }
 
-fn lock_host_token(lock: &Path) -> Option<String> {
+fn lock_id_line(lock: &Path, prefix: &str) -> Option<String> {
     let text = fs::read_to_string(lock).ok()?;
     for line in text.lines() {
-        let Some(host) = line.strip_prefix("aifm-host:") else {
+        let Some(token) = line.strip_prefix(prefix) else {
             continue;
         };
-        let host = host.trim();
-        if !host.is_empty() {
-            return Some(host.to_string());
+        let token = token.trim();
+        if !token.is_empty() {
+            return Some(token.to_string());
         }
     }
     None
@@ -2667,6 +2967,33 @@ mod listed_entry_tests {
         assert!(linkcopy_names(tmp.path()).is_empty());
     }
 
+    /// A child file copied onto a directory link keeps the source mode.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_link_copy_keeps_a_child_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real-dir");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("kept.txt"), b"keep-target").unwrap();
+        let link = tmp.path().join("link-dir");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let src = tmp.path().join("src-dir");
+        fs::create_dir(&src).unwrap();
+        let child = src.join("secret.txt");
+        fs::write(&child, b"secret").unwrap();
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o600)).unwrap();
+        copy_path_recursive(&src, &link).unwrap();
+        let copied = link.join("secret.txt");
+        assert_eq!(fs::read(&copied).unwrap(), b"secret");
+        assert_eq!(
+            fs::metadata(&copied).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read(real.join("kept.txt")).unwrap(), b"keep-target");
+        assert!(!real.join("secret.txt").exists());
+    }
+
     /// An unreadable file is not copied onto a link. The link and its target
     /// stay, and the temporary name is removed.
     #[cfg(unix)]
@@ -2891,6 +3218,76 @@ mod listed_entry_tests {
             .is_symlink());
     }
 
+    /// A file copied onto a link keeps the source mode and modified time.
+    /// `create_new` alone would apply the process mask, so `0o600` would
+    /// become readable by others.
+    #[cfg(unix)]
+    #[test]
+    fn copying_onto_a_symlink_keeps_the_source_mode_and_mtime() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real.txt");
+        let link = tmp.path().join("link.txt");
+        let src = tmp.path().join("src.txt");
+        let plain = tmp.path().join("plain.txt");
+        fs::write(&real, b"keep-target").unwrap();
+        fs::write(&src, b"secret").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o600)).unwrap();
+        let earlier = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&src)
+            .unwrap()
+            .set_modified(earlier)
+            .unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        fs::copy(&src, &plain).unwrap();
+        copy_path_recursive(&src, &link).unwrap();
+        let source_mode = fs::metadata(&src).unwrap().permissions().mode() & 0o777;
+        let copied_mode = fs::metadata(&link).unwrap().permissions().mode() & 0o777;
+        assert_eq!(source_mode, 0o600);
+        assert_eq!(copied_mode, source_mode);
+        assert_eq!(
+            fs::metadata(&plain).unwrap().permissions().mode() & 0o777,
+            copied_mode
+        );
+        assert_eq!(
+            fs::metadata(&link).unwrap().modified().unwrap(),
+            fs::metadata(&src).unwrap().modified().unwrap()
+        );
+        assert_eq!(fs::read(&real).unwrap(), b"keep-target");
+        assert_eq!(fs::read(&link).unwrap(), b"secret");
+    }
+
+    /// Read-only is part of the mode `set_permissions` writes. On Windows that
+    /// same call writes `FILE_ATTRIBUTE_READONLY`, which `fs::copy` keeps.
+    #[cfg(unix)]
+    #[test]
+    fn copying_onto_a_symlink_keeps_a_readonly_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real.txt");
+        let link = tmp.path().join("link.txt");
+        let src = tmp.path().join("src.txt");
+        let plain = tmp.path().join("plain.txt");
+        fs::write(&real, b"keep-target").unwrap();
+        fs::write(&src, b"secret").unwrap();
+        let mut perms = fs::metadata(&src).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&src, perms).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        fs::copy(&src, &plain).unwrap();
+        copy_path_recursive(&src, &link).unwrap();
+        assert!(fs::metadata(&src).unwrap().permissions().readonly());
+        assert_eq!(
+            fs::metadata(&link).unwrap().permissions().readonly(),
+            fs::metadata(&plain).unwrap().permissions().readonly()
+        );
+        assert!(fs::metadata(&link).unwrap().permissions().readonly());
+        assert_eq!(fs::read(&link).unwrap(), b"secret");
+        assert_eq!(fs::read(&real).unwrap(), b"keep-target");
+    }
+
     /// An id on only one side is a different file, even when the size and
     /// modified time match. Both missing ids still use that pair.
     #[cfg(unix)]
@@ -2987,11 +3384,20 @@ mod listed_entry_tests {
         }
     }
 
-    fn plant_link_lock(dir: &Path, name: &str, host: Option<&str>, age_secs: u64) {
-        let body = match host {
-            Some(host) => format!("aifm-host:{host}\n"),
-            None => String::new(),
-        };
+    fn plant_link_lock(
+        dir: &Path,
+        name: &str,
+        host: Option<&str>,
+        machine: Option<&str>,
+        age_secs: u64,
+    ) {
+        let mut body = String::new();
+        if let Some(host) = host {
+            body.push_str(&format!("aifm-host:{host}\n"));
+        }
+        if let Some(machine) = machine {
+            body.push_str(&format!("aifm-mid:{machine}\n"));
+        }
         let lock = dir.join(format!("{name}.lock"));
         fs::write(&lock, body).unwrap();
         let when = SystemTime::now()
@@ -3005,35 +3411,49 @@ mod listed_entry_tests {
             .unwrap();
     }
 
-    /// A live pid on this computer is kept even after the lock is a day old.
-    #[test]
-    fn a_live_link_copy_lock_is_not_reclaimed() {
-        let tmp = tempfile::tempdir().unwrap();
-        let host = local_link_host().expect("this computer has a name");
-        let pid = std::process::id();
-        let name = format!(".notes.txt.aifm-linkcopy-aifmv1-{pid}-1-0");
-        fs::write(tmp.path().join(&name), b"busy").unwrap();
-        plant_link_lock(tmp.path(), &name, Some(&host), 24 * 60 * 60 + 5);
-        let report = reclaim_link_copies_in(tmp.path());
-        assert!(report.restored.is_empty(), "{report:?}");
-        assert_eq!(fs::read(tmp.path().join(&name)).unwrap(), b"busy");
-        assert!(tmp.path().join(format!("{name}.lock")).is_file());
-    }
-
-    /// A dead pid on this computer is reclaimed. An older unmarked name is
-    /// reported and not moved.
-    #[test]
-    fn a_dead_link_copy_lock_is_reclaimed_and_a_user_file_is_not() {
-        let tmp = tempfile::tempdir().unwrap();
-        let host = local_link_host().expect("this computer has a name");
+    fn dead_pid() -> u32 {
         let mut pid = 300_000u32;
         while pid > 100_000 && !link_copy_pid_is_dead(pid) {
             pid -= 1;
         }
         assert!(link_copy_pid_is_dead(pid), "no unused pid");
+        pid
+    }
+
+    /// A live pid on this computer is kept even after the lock's mtime has
+    /// sat still for a day of this process's clock.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_live_link_copy_lock_is_not_reclaimed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = local_link_host().expect("this computer has a name");
+        let id = local_machine_id().expect("this computer has a machine id");
+        let pid = std::process::id();
+        let name = format!(".notes.txt.aifm-linkcopy-aifmv1-{pid}-1-0");
+        fs::write(tmp.path().join(&name), b"busy").unwrap();
+        plant_link_lock(tmp.path(), &name, Some(&host), Some(&id), 24 * 60 * 60 + 5);
+        let lock = tmp.path().join(format!("{name}.lock"));
+        let report = reclaim_link_copies_in(tmp.path());
+        assert!(report.restored.is_empty(), "{report:?}");
+        rewind_lock_watch(&lock, std::time::Duration::from_secs(24 * 60 * 60 + 5));
+        let report = reclaim_link_copies_in(tmp.path());
+        assert!(report.restored.is_empty(), "{report:?}");
+        assert_eq!(fs::read(tmp.path().join(&name)).unwrap(), b"busy");
+        assert!(lock.is_file());
+    }
+
+    /// A dead pid on this computer is reclaimed at once. An older unmarked
+    /// name is reported and not moved.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_dead_link_copy_lock_is_reclaimed_and_a_user_file_is_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = local_link_host().expect("this computer has a name");
+        let id = local_machine_id().expect("this computer has a machine id");
+        let pid = dead_pid();
         let name = format!(".notes.txt.aifm-linkcopy-aifmv1-{pid}-1-0");
         fs::write(tmp.path().join(&name), b"left").unwrap();
-        plant_link_lock(tmp.path(), &name, Some(&host), 0);
+        plant_link_lock(tmp.path(), &name, Some(&host), Some(&id), 0);
         fs::write(tmp.path().join(".backup.aifm-linkcopy-2024"), b"mine").unwrap();
         let report = reclaim_link_copies_in(tmp.path());
         assert_eq!(report.restored, vec!["notes.txt".to_string()]);
@@ -3050,24 +3470,53 @@ mod listed_entry_tests {
         );
     }
 
-    /// Another computer's pid is ignored. A fresh lock stays. An old one goes.
+    /// A matching host name without a machine id is not this computer. A dead
+    /// pid in that lock is ignored, even when the lock is young.
+    #[test]
+    fn a_hostname_without_a_machine_id_is_not_this_computer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = local_link_host().expect("this computer has a name");
+        let pid = dead_pid();
+        let name = format!(".notes.txt.aifm-linkcopy-aifmv1-{pid}-1-0");
+        fs::write(tmp.path().join(&name), b"stay").unwrap();
+        plant_link_lock(tmp.path(), &name, Some(&host), None, 0);
+        let report = reclaim_link_copies_in(tmp.path());
+        assert!(report.restored.is_empty(), "{report:?}");
+        assert_eq!(fs::read(tmp.path().join(&name)).unwrap(), b"stay");
+        assert!(tmp.path().join(format!("{name}.lock")).is_file());
+    }
+
+    /// Another computer's pid is ignored. The first look never reclaims, even
+    /// when the wall-clock mtime is already a day old. The same mtime is old
+    /// only after it has sat still for a day of this process's clock.
     #[test]
     fn another_hosts_lock_is_judged_by_age_not_by_pid() {
         let tmp = tempfile::tempdir().unwrap();
-        let dead = {
-            let mut pid = 300_000u32;
-            while pid > 100_000 && !link_copy_pid_is_dead(pid) {
-                pid -= 1;
-            }
-            pid
-        };
-        assert!(link_copy_pid_is_dead(dead), "no unused pid");
+        let dead = dead_pid();
         let young = format!(".young.txt.aifm-linkcopy-aifmv1-{dead}-1-0");
         fs::write(tmp.path().join(&young), b"stay").unwrap();
-        plant_link_lock(tmp.path(), &young, Some("other-computer"), 0);
+        plant_link_lock(
+            tmp.path(),
+            &young,
+            Some("other-computer"),
+            Some("other-machine"),
+            0,
+        );
         let old = format!(".old.txt.aifm-linkcopy-aifmv1-{}-1-0", std::process::id());
         fs::write(tmp.path().join(&old), b"old").unwrap();
-        plant_link_lock(tmp.path(), &old, Some("other-computer"), 24 * 60 * 60 + 5);
+        plant_link_lock(
+            tmp.path(),
+            &old,
+            Some("other-computer"),
+            Some("other-machine"),
+            24 * 60 * 60 + 5,
+        );
+        let report = reclaim_link_copies_in(tmp.path());
+        assert!(report.restored.is_empty(), "{report:?}");
+        assert_eq!(fs::read(tmp.path().join(&young)).unwrap(), b"stay");
+        assert_eq!(fs::read(tmp.path().join(&old)).unwrap(), b"old");
+        let old_lock = tmp.path().join(format!("{old}.lock"));
+        rewind_lock_watch(&old_lock, std::time::Duration::from_secs(24 * 60 * 60 + 5));
         let report = reclaim_link_copies_in(tmp.path());
         assert_eq!(fs::read(tmp.path().join(&young)).unwrap(), b"stay");
         assert!(tmp.path().join(format!("{young}.lock")).is_file());
@@ -3330,6 +3779,229 @@ mod listed_entry_tests {
                 let bytes = fs::read(entry.path()).unwrap_or_default();
                 assert_ne!(bytes, b"new-bytes", "{}", entry.path().display());
             }
+        }
+    }
+
+    /// `EOPNOTSUPP` is a missing flag. The fallback reserves the name instead
+    /// of checking and then renaming.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn eopnotsupp_reserves_the_name_instead_of_checking() {
+        let _clear = ClearRenameFallback;
+        crate::action_plan::force_rename_new_errno(libc::EOPNOTSUPP);
+        let _ = crate::action_plan::take_checked_rename_used();
+        let tmp = tempfile::tempdir().unwrap();
+        let staged = tmp.path().join(link_copy_leftover_name("notes.txt", 0));
+        fs::write(&staged, b"temp").unwrap();
+        let report = reclaim_link_copies_in(tmp.path());
+        assert_eq!(report.restored, vec!["notes.txt".to_string()]);
+        assert_eq!(fs::read(tmp.path().join("notes.txt")).unwrap(), b"temp");
+        assert!(!crate::action_plan::take_checked_rename_used());
+        let staged = tmp.path().join(link_copy_leftover_name("other.txt", 1));
+        fs::write(&staged, b"temp-2").unwrap();
+        before_next_noreplace(plant_file);
+        reclaim_link_copies_in(tmp.path());
+        assert_eq!(fs::read(tmp.path().join("other.txt")).unwrap(), b"planted");
+        assert_eq!(
+            fs::read(tmp.path().join("other.txt.aifm-linkkept")).unwrap(),
+            b"temp-2"
+        );
+        assert!(!crate::action_plan::take_checked_rename_used());
+    }
+
+    #[cfg(unix)]
+    struct ClearHeartbeat;
+    #[cfg(unix)]
+    impl Drop for ClearHeartbeat {
+        fn drop(&mut self) {
+            clear_file_copy_hook();
+            clear_staging_fill_hook();
+            clear_heartbeat_watch();
+        }
+    }
+
+    #[cfg(unix)]
+    thread_local! {
+        static SEEN_LOCK_MTIME: std::cell::Cell<Option<SystemTime>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(unix)]
+    fn remember_lock_mtime(lock: &Path) {
+        let when = fs::symlink_metadata(lock).unwrap().modified().unwrap();
+        SEEN_LOCK_MTIME.with(|slot| slot.set(Some(when)));
+    }
+
+    #[cfg(unix)]
+    fn age_sibling_lock(staged: &Path) {
+        let mut name = staged.file_name().unwrap().to_os_string();
+        name.push(".lock");
+        let lock = staged.with_file_name(name);
+        let old = SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(3600))
+            .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(lock)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+
+    /// An empty file and an empty directory still move the lock time forward
+    /// while the copy is running.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_moves_the_lock_mtime_forward() {
+        let _clear = ClearHeartbeat;
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real.txt");
+        let link = tmp.path().join("link.txt");
+        let src = tmp.path().join("src.txt");
+        fs::write(&real, b"keep-target").unwrap();
+        fs::write(&src, b"").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        SEEN_LOCK_MTIME.with(|slot| slot.set(None));
+        replace_claimed_file_on_copy(age_sibling_lock);
+        watch_next_heartbeat(remember_lock_mtime);
+        copy_path_recursive(&src, &link).unwrap();
+        let seen = SEEN_LOCK_MTIME
+            .with(std::cell::Cell::get)
+            .expect("lock was refreshed");
+        let age = SystemTime::now().duration_since(seen).unwrap();
+        assert!(age.as_secs() < 30, "lock mtime stayed in the past: {age:?}");
+        assert_eq!(fs::read(&link).unwrap(), b"");
+
+        let real_dir = tmp.path().join("real-dir");
+        fs::create_dir(&real_dir).unwrap();
+        let link_dir = tmp.path().join("link-dir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        let src_dir = tmp.path().join("src-dir");
+        fs::create_dir(&src_dir).unwrap();
+        SEEN_LOCK_MTIME.with(|slot| slot.set(None));
+        move_staging_on_fill(age_sibling_lock);
+        watch_next_heartbeat(remember_lock_mtime);
+        copy_path_recursive(&src_dir, &link_dir).unwrap();
+        let seen = SEEN_LOCK_MTIME
+            .with(std::cell::Cell::get)
+            .expect("directory lock was refreshed");
+        let age = SystemTime::now().duration_since(seen).unwrap();
+        assert!(
+            age.as_secs() < 30,
+            "directory lock mtime stayed in the past: {age:?}"
+        );
+        assert!(link_dir.is_dir());
+        assert!(!fs::symlink_metadata(&link_dir)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[cfg(unix)]
+    struct ClearChildCreated;
+    #[cfg(unix)]
+    impl Drop for ClearChildCreated {
+        fn drop(&mut self) {
+            clear_child_file_hook();
+        }
+    }
+
+    /// After the child exists, give the staging path a new identity and put
+    /// the child plus a marker back. Only the child should be removed.
+    #[cfg(unix)]
+    fn swap_staging_after_child(child: &Path) {
+        let staging = child.parent().unwrap();
+        let aside = staging.with_file_name("old-staging");
+        let marker = staging.join("marker.txt");
+        fs::write(&marker, b"marker").unwrap();
+        let child_name = child.file_name().unwrap().to_os_string();
+        fs::rename(staging, &aside).unwrap();
+        fs::create_dir(staging).unwrap();
+        fs::rename(aside.join(&child_name), staging.join(&child_name)).unwrap();
+        fs::rename(aside.join("marker.txt"), staging.join("marker.txt")).unwrap();
+    }
+
+    /// A child created inside staging is the only file removed when that
+    /// staging is replaced before the copy continues.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_staging_drops_only_the_new_child() {
+        let _clear = ClearChildCreated;
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real-dir");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("kept.txt"), b"keep-target").unwrap();
+        let link = tmp.path().join("link-dir");
+        std::os::unix::fs::symlink("real-dir", &link).unwrap();
+        let src = tmp.path().join("src-dir");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("secret.txt"), b"secret").unwrap();
+        on_next_child_file(swap_staging_after_child);
+        let err = copy_path_recursive(&src, &link).unwrap_err();
+        assert!(lost_link_copy(&err).is_some(), "{err}");
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(src.join("secret.txt")).unwrap(), b"secret");
+        assert_eq!(fs::read(real.join("kept.txt")).unwrap(), b"keep-target");
+        let mut marker = false;
+        let mut stray_secret = false;
+        let mut stack = vec![tmp.path().to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let kind = fs::symlink_metadata(&path).unwrap().file_type();
+                if kind.is_symlink() {
+                    continue;
+                }
+                if entry.file_name() == "marker.txt" {
+                    marker = true;
+                }
+                if entry.file_name() == "secret.txt" && !path.starts_with(&src) {
+                    stray_secret = true;
+                }
+                if kind.is_dir() {
+                    stack.push(path);
+                }
+            }
+        }
+        assert!(marker, "the marker in the replaced staging was removed");
+        assert!(!stray_secret, "the new child file was left behind");
+    }
+
+    #[cfg(unix)]
+    struct ClearLockBody;
+    #[cfg(unix)]
+    impl Drop for ClearLockBody {
+        fn drop(&mut self) {
+            clear_lock_body_failure();
+        }
+    }
+
+    /// A lock whose body cannot be written is removed, and the copy stops.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_lock_body_removes_the_lock_and_stops_the_copy() {
+        let _clear = ClearLockBody;
+        fail_next_lock_body();
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real.txt");
+        let link = tmp.path().join("link.txt");
+        let src = tmp.path().join("src.txt");
+        fs::write(&real, b"keep-target").unwrap();
+        fs::write(&src, b"new-bytes").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = copy_path_recursive(&src, &link).unwrap_err();
+        assert!(err.contains("lock body"), "{err}");
+        assert_eq!(fs::read_link(&link).unwrap(), real);
+        assert_eq!(fs::read(&real).unwrap(), b"keep-target");
+        for entry in fs::read_dir(tmp.path()).unwrap() {
+            let name = entry.unwrap().file_name();
+            let text = name.to_string_lossy();
+            assert!(!text.ends_with(".lock"), "{text}");
+            assert!(!text.contains("aifm-linkcopy"), "{text}");
         }
     }
 
