@@ -1694,6 +1694,10 @@ fn rename_exclusive(
     to_dir: &ParentDir,
     to: &std::ffi::CString,
 ) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(errno) = take_forced_exclusive_error() {
+        return Err(io::Error::from_raw_os_error(errno));
+    }
     #[cfg(target_os = "linux")]
     {
         // SAFETY: both fds are open directories. Both names are
@@ -1786,8 +1790,10 @@ fn unlink_name(parent: &ParentDir, name: &std::ffi::CString, directory: bool) ->
 }
 
 /// Puts a displaced file back without replacing a name that appeared. A
-/// directory cannot be linked, so it uses an exclusive rename and, when that
-/// flag is missing, a plain rename only while the name is absent.
+/// directory cannot be linked, so it uses an exclusive rename. When that flag
+/// is missing, plain `renameat` runs only if opening the public name fails
+/// with `NotFound`. A symlink fails that open with another error, so the
+/// private name stays and the link is left alone.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn restore_displaced(
     parent: &ParentDir,
@@ -1805,12 +1811,22 @@ fn restore_displaced(
         link_at(parent, secret, parent, parent.name())?;
         return unlink_name(parent, secret, false);
     }
+    #[cfg(test)]
+    if let Some(target) = RESTORE_SYMLINK.with(|slot| slot.take()) {
+        let public = secret_file(&parent.dir, parent.name(), "");
+        std::os::unix::fs::symlink(&target, &public)?;
+    }
     match rename_exclusive(parent, secret, parent, parent.name()) {
         Ok(()) => Ok(()),
-        Err(err)
-            if exclusive_unsupported(&err) && key_at(parent, parent.name(), true).is_none() =>
-        {
-            rename_plain(parent, secret, parent, parent.name())
+        Err(err) if exclusive_unsupported(&err) => {
+            if name_absent(parent, parent.name()) {
+                rename_plain(parent, secret, parent, parent.name())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "reservation name taken",
+                ))
+            }
         }
         Err(err) => Err(err),
     }
@@ -1953,6 +1969,8 @@ thread_local! {
     static RESERVE_RENAME: ReserveRenameHook = const { std::cell::Cell::new(None) };
     static NEXT_SECRET: std::cell::Cell<Option<std::ffi::CString>> = const { std::cell::Cell::new(None) };
     static OCCUPY_RESTORE: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
+    static RESTORE_SYMLINK: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
+    static EXCLUSIVE_FAIL: std::cell::Cell<(u32, i32)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// The next reservation rename runs `hook` before the identity check.
@@ -1967,6 +1985,36 @@ pub(crate) fn clear_reservation_rename_hook() {
     RESERVE_RENAME.with(|slot| slot.set(None));
     NEXT_SECRET.with(|slot| slot.set(None));
     OCCUPY_RESTORE.with(|slot| slot.set(None));
+    RESTORE_SYMLINK.with(|slot| slot.set(None));
+    EXCLUSIVE_FAIL.with(|slot| slot.set((0, 0)));
+}
+
+/// The next directory restore creates a symlink at the public name first.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn plant_symlink_before_directory_restore(target: &Path) {
+    RESTORE_SYMLINK.with(|slot| slot.set(Some(target.to_path_buf())));
+}
+
+/// After `skip` real exclusive renames, the next one fails with `errno`.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn fail_exclusive_after(skip: u32, errno: i32) {
+    EXCLUSIVE_FAIL.with(|slot| slot.set((skip, errno)));
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+fn take_forced_exclusive_error() -> Option<i32> {
+    EXCLUSIVE_FAIL.with(|slot| {
+        let (skip, errno) = slot.get();
+        if errno == 0 {
+            return None;
+        }
+        if skip > 0 {
+            slot.set((skip - 1, errno));
+            return None;
+        }
+        slot.set((0, 0));
+        Some(errno)
+    })
 }
 
 /// The next private name is `name` instead of a fresh one. One use.

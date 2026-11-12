@@ -556,6 +556,10 @@ pub(crate) fn link_lock_body() -> String {
 /// This computer's name. Together with the machine id it decides whether a
 /// pid is local.
 fn local_link_host() -> Option<String> {
+    #[cfg(test)]
+    if let Some(host) = FORCED_HOST.with(|slot| slot.borrow().clone()) {
+        return Some(host);
+    }
     #[cfg(unix)]
     {
         unix_host_name()
@@ -590,6 +594,10 @@ fn clean_host_token(raw: String) -> Option<String> {
 /// id and the host name, and gets a new boot id. Without one, the pid is not
 /// treated as local.
 fn local_boot_token() -> Option<String> {
+    #[cfg(test)]
+    if let Some(token) = FORCED_BOOT.with(|slot| slot.borrow().clone()) {
+        return Some(token);
+    }
     #[cfg(target_os = "linux")]
     {
         read_id_line(Path::new("/proc/sys/kernel/random/boot_id"))
@@ -625,6 +633,10 @@ fn local_pid_namespace() -> Option<String> {
 /// machine-id file, and reading `IOPlatformUUID` needs IOKit, so a Mac is
 /// judged like a remote lock: by age only, never by pid.
 fn local_machine_id() -> Option<String> {
+    #[cfg(test)]
+    if let Some(id) = FORCED_MID.with(|slot| slot.borrow().clone()) {
+        return Some(id);
+    }
     #[cfg(target_os = "linux")]
     {
         linux_machine_id()
@@ -818,6 +830,33 @@ thread_local! {
     static LINK_COPY_SECS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static HEARTBEAT_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SET_TIMES_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FORCED_BOOT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static FORCED_HOST: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static FORCED_MID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The boot token reclaim compares against. Tests pin a string or an integer
+/// so every platform runs the same check.
+#[cfg(test)]
+fn force_local_boot_token(token: &str) {
+    FORCED_BOOT.with(|slot| *slot.borrow_mut() = Some(token.to_string()));
+}
+
+#[cfg(test)]
+fn force_local_host(host: &str) {
+    FORCED_HOST.with(|slot| *slot.borrow_mut() = Some(host.to_string()));
+}
+
+#[cfg(test)]
+fn force_local_machine_id(id: &str) {
+    FORCED_MID.with(|slot| *slot.borrow_mut() = Some(id.to_string()));
+}
+
+#[cfg(test)]
+fn clear_forced_identity() {
+    FORCED_BOOT.with(|slot| *slot.borrow_mut() = None);
+    FORCED_HOST.with(|slot| *slot.borrow_mut() = None);
+    FORCED_MID.with(|slot| *slot.borrow_mut() = None);
 }
 
 /// Fixes the clock a link-copy name uses. `None` is the real time.
@@ -4750,46 +4789,68 @@ mod listed_entry_tests {
             boot.parse::<u64>()
                 .expect("windows boot token is a number of seconds");
         }
-        let Some(boot) = local_boot_token() else {
-            return;
+        let _clear = ClearForcedIdentity;
+        force_local_boot_token("abc-def");
+        assert_boot_reclaim("abc-def", "abc-dee");
+        force_local_boot_token("1000");
+        assert_boot_reclaim("1001", "1002");
+    }
+
+    struct ClearForcedIdentity;
+
+    impl Drop for ClearForcedIdentity {
+        fn drop(&mut self) {
+            clear_forced_identity();
+        }
+    }
+
+    /// A dead pid with this boot is reclaimed. A different boot is left, and
+    /// judged by age. Missing host or machine id is filled in so the check
+    /// still runs.
+    fn assert_boot_reclaim(same_boot: &str, other_boot: &str) {
+        let host = match local_link_host() {
+            Some(host) => host,
+            None => {
+                force_local_host("test-host");
+                "test-host".to_string()
+            }
         };
-        let Ok(boot_n) = boot.parse::<u64>() else {
-            return;
-        };
-        let (Some(host), Some(mid)) = (local_link_host(), local_machine_id()) else {
-            return;
+        let mid = match local_machine_id() {
+            Some(mid) => mid,
+            None => {
+                force_local_machine_id("test-mid");
+                "test-mid".to_string()
+            }
         };
         let pid = dead_pid();
         let pidns = local_pid_namespace();
         let tmp = tempfile::tempdir().unwrap();
-        let near = format!(".near.txt.aifm-linkcopy-aifmv1-{pid}-1-0");
-        let far = format!(".far.txt.aifm-linkcopy-aifmv1-{pid}-1-1");
-        fs::write(tmp.path().join(&near), b"near").unwrap();
-        fs::write(tmp.path().join(&far), b"far").unwrap();
-        let near_boot = boot_n.saturating_add(1).to_string();
-        let far_boot = boot_n.saturating_add(2).to_string();
+        let same_name = format!(".same.txt.aifm-linkcopy-aifmv1-{pid}-1-0");
+        let other_name = format!(".other.txt.aifm-linkcopy-aifmv1-{pid}-1-1");
+        fs::write(tmp.path().join(&same_name), b"same").unwrap();
+        fs::write(tmp.path().join(&other_name), b"other").unwrap();
         plant_link_lock(
             tmp.path(),
-            &near,
+            &same_name,
             Some(&host),
             Some(&mid),
-            Some(&near_boot),
+            Some(same_boot),
             pidns.as_deref(),
             0,
         );
         plant_link_lock(
             tmp.path(),
-            &far,
+            &other_name,
             Some(&host),
             Some(&mid),
-            Some(&far_boot),
+            Some(other_boot),
             pidns.as_deref(),
             0,
         );
         let report = reclaim_link_copies_in(tmp.path());
-        assert_eq!(report.restored, vec!["near.txt".to_string()]);
-        assert_eq!(fs::read(tmp.path().join("near.txt")).unwrap(), b"near");
-        assert_eq!(fs::read(tmp.path().join(&far)).unwrap(), b"far");
+        assert_eq!(report.restored, vec!["same.txt".to_string()], "{report:?}");
+        assert_eq!(fs::read(tmp.path().join("same.txt")).unwrap(), b"same");
+        assert_eq!(fs::read(tmp.path().join(&other_name)).unwrap(), b"other");
     }
 
     #[test]
@@ -4910,6 +4971,49 @@ mod listed_entry_tests {
             }
         }
         assert!(kept, "secret was unlinked after linkat failed");
+    }
+
+    /// The public name is a symlink when a directory is put back, and the
+    /// exclusive flag is missing. The link stays. The directory stays aside.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_directory_restore_does_not_replace_a_symlink() {
+        let _clear = ClearRenameFallback;
+        crate::action_plan::force_rename_new_errno(libc::EOPNOTSUPP);
+        let tmp = tempfile::tempdir().unwrap();
+        let from = tmp.path().join("from-dir");
+        fs::create_dir(&from).unwrap();
+        fs::write(from.join("keep"), b"inside").unwrap();
+        let target = tmp.path().join("real.txt");
+        fs::write(&target, b"target").unwrap();
+        let to = tmp.path().join("link-name");
+        crate::action_plan::fail_next_reservation_rename(arm_directory_restore_over_symlink);
+        let err = crate::action_plan::rename_new(&from, &to).unwrap_err();
+        assert!(
+            fs::symlink_metadata(&to).unwrap().file_type().is_symlink(),
+            "{err}"
+        );
+        assert_eq!(fs::read(&to).unwrap(), b"target");
+        assert_eq!(fs::read(&target).unwrap(), b"target");
+        assert_eq!(fs::read(from.join("keep")).unwrap(), b"inside");
+        // Linux `renameat` of a directory onto a symlink returns ENOTDIR, so
+        // the link remains either way. The old check still calls that rename,
+        // and the error is "Not a directory" instead of this one.
+        let text = err.to_string();
+        assert!(text.contains("reservation name taken"), "{text}");
+        assert!(text.contains(".aifm-reserve-"), "{text}");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn arm_directory_restore_over_symlink(_from: &Path, to: &Path) -> std::io::Result<()> {
+        fs::remove_dir(to)?;
+        fs::create_dir(to)?;
+        let target = to.parent().unwrap().join("real.txt");
+        // The next exclusive rename hides this directory. The one after that
+        // is the restore, and it has to take the missing-flag path.
+        crate::action_plan::fail_exclusive_after(1, libc::EOPNOTSUPP);
+        crate::action_plan::plant_symlink_before_directory_restore(&target);
+        Ok(())
     }
 
     #[test]
