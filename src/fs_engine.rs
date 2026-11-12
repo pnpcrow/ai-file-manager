@@ -531,13 +531,16 @@ impl Drop for LinkCopyClaim {
     }
 }
 
-/// Lock text. The host, machine id, boot id, and on Linux the pid namespace
-/// all have to name this computer before the pid is treated as local. One
-/// missing, or one that does not match, is judged only by how long the mtime
-/// stays still. A copied machine id with another host, another boot, or
-/// another pid namespace is not this computer.
+/// Lock text. The first line is `aifmv1`, which is the marker a leftover
+/// lock must have before it is deleted. The host, machine id, boot id, and
+/// on Linux the pid namespace all have to name this computer before the pid
+/// is treated as local. One missing, or one that does not match, is judged
+/// only by how long the mtime stays still. A copied machine id with another
+/// host, another boot, or another pid namespace is not this computer.
+/// Windows also stores the process start time, so a reused pid is not this
+/// process.
 pub(crate) fn link_lock_body() -> String {
-    let mut body = String::new();
+    let mut body = String::from("aifmv1\n");
     if let Some(host) = local_link_host() {
         body.push_str(&format!("aifm-host:{host}\n"));
     }
@@ -549,6 +552,10 @@ pub(crate) fn link_lock_body() -> String {
     }
     if let Some(pidns) = local_pid_namespace() {
         body.push_str(&format!("aifm-pidns:{pidns}\n"));
+    }
+    #[cfg(windows)]
+    if let Some(start) = current_process_start() {
+        body.push_str(&format!("aifm-start:{start}\n"));
     }
     body
 }
@@ -1563,14 +1570,22 @@ pub fn reclaim_link_copies_in(dir: &Path) -> LinkCopyReclaim {
         }
         if let Some(parsed) = parse_reserve_lock(&name) {
             let secret = dir.join(name.trim_end_matches(".lock"));
+            // Delete only our `aifmv1` lock, and only when the path is still
+            // the file that was read. A date-like user file such as
+            // `.aifm-reserve-2024-01-02.lock` parses as three numbers and is
+            // left alone.
             if fs::symlink_metadata(&secret).is_err()
                 && may_reclaim_reserve(&entry.path(), parsed.pid)
+                && remove_our_orphan_lock(&entry.path())
             {
-                let _ = fs::remove_file(entry.path());
                 forget_lock_watch(&entry.path());
             }
             continue;
         }
+        // A reserve name with no lock is crash recovery. The process died
+        // before the lock was written, or the lock was lost. Those bytes are
+        // moved back on purpose, even when a person could have chosen the
+        // same name. A missing lock is not only a notice.
         if let Some(parsed) = parse_reserve_name(&name) {
             let lock = dir.join(format!("{name}.lock"));
             let intended = parsed.intended.clone().unwrap_or_else(|| {
@@ -1755,17 +1770,133 @@ fn parse_reserve_lock(file_name: &str) -> Option<ParsedReserve> {
     parse_reserve_name(file_name.strip_suffix(".lock")?)
 }
 
+/// Our lock body is the `aifmv1` line written by [`link_lock_body`].
+fn lock_body_is_ours(body: &str) -> bool {
+    body.lines().any(|line| line == "aifmv1")
+}
+
+/// Removes `path` only when it is a regular file, the bytes are our lock,
+/// and the path is still that same file. The identity is the device and
+/// inode, or the Windows file id. A replacement, a directory, or any other
+/// body is left in place.
+fn remove_our_orphan_lock(path: &Path) -> bool {
+    let Ok(before) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !before.is_file() {
+        return false;
+    }
+    let Some(stamp) = EntryStamp::capture(path) else {
+        return false;
+    };
+    if !stamp.has_identity() {
+        return false;
+    }
+    let Ok(body) = fs::read_to_string(path) else {
+        return false;
+    };
+    if !lock_body_is_ours(&body) {
+        return false;
+    }
+    if !stamp.same_file(path) {
+        return false;
+    }
+    let Ok(after) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !after.is_file() {
+        return false;
+    }
+    fs::remove_file(path).is_ok()
+}
+
 fn link_copy_owner_done(lock: &Path, parsed: &ParsedLinkCopy) -> bool {
     // The start time stored in the name is not the age.
     let _ = parsed.secs;
     if lock_names_this_machine(lock) {
-        match pid_liveness(parsed.pid) {
-            PidLiveness::Alive => false,
-            PidLiveness::Dead => true,
-            PidLiveness::Unknown => lock_mtime_held_still(lock),
+        match owner_claim(lock, parsed.pid) {
+            PidClaim::Alive => false,
+            PidClaim::Dead => true,
+            PidClaim::Remote => lock_mtime_held_still(lock),
         }
     } else {
         lock_mtime_held_still(lock)
+    }
+}
+
+/// A local fixed volume may use the pid. Anything else, including a shared
+/// folder, does not: a cloned VM can carry the same machine id, host name,
+/// and boot time, and the other VM's pid is simply missing here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VolumeKind {
+    Fixed,
+    /// A share, a removable disk, or a path with no drive. Not used on Unix:
+    /// the pid namespace already separates machines, and the variant is what
+    /// the shared-folder decision tests.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Other,
+}
+
+/// What `OpenProcess` and the process start time showed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeenStart {
+    Gone,
+    At(u64),
+    /// The process is there, and its start time could not be read.
+    /// Windows only: Unix maps a live pid to [`SeenStart::At`].
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Unreadable,
+    /// The pid could not be classified.
+    Unknown,
+}
+
+/// Whether the pid in a lock is this computer's process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PidClaim {
+    Alive,
+    Dead,
+    /// Do not use the pid. The lock's age decides.
+    Remote,
+}
+
+/// `recorded` is `aifm-start` from the lock. `seen` is the pid's start time
+/// when that process can be opened.
+///
+/// A volume that is not a local fixed drive never uses the pid, so a cloned
+/// VM's reservation on a shared folder is not reclaimed just because the pid
+/// is missing. On a fixed drive a recorded start time has to match. A
+/// different start is another process, and the age rule applies. No recorded
+/// start keeps the older rule: a live pid stays, and a missing pid is done.
+fn pid_claim(volume: VolumeKind, recorded: Option<u64>, seen: SeenStart) -> PidClaim {
+    if volume != VolumeKind::Fixed {
+        return PidClaim::Remote;
+    }
+    match (recorded, seen) {
+        (_, SeenStart::Unreadable) => PidClaim::Alive,
+        (_, SeenStart::Unknown) => PidClaim::Remote,
+        (Some(recorded), SeenStart::At(seen)) if recorded == seen => PidClaim::Alive,
+        (Some(_), SeenStart::At(_)) => PidClaim::Remote,
+        (None, SeenStart::At(_)) => PidClaim::Alive,
+        (_, SeenStart::Gone) => PidClaim::Dead,
+    }
+}
+
+fn owner_claim(lock: &Path, pid: u32) -> PidClaim {
+    #[cfg(windows)]
+    {
+        pid_claim(volume_kind(lock), recorded_start(lock), seen_start(pid))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = lock;
+        // The pid namespace already decided this is the local machine.
+        // There is no separate start time on this platform.
+        let seen = match pid_liveness(pid) {
+            PidLiveness::Alive => SeenStart::At(0),
+            PidLiveness::Dead => SeenStart::Gone,
+            PidLiveness::Unknown => SeenStart::Unknown,
+        };
+        pid_claim(VolumeKind::Fixed, None, seen)
     }
 }
 
@@ -2110,6 +2241,90 @@ fn pid_liveness_windows(pid: u32) -> PidLiveness {
     }
 }
 
+#[cfg(windows)]
+fn volume_kind(path: &Path) -> VolumeKind {
+    let Some(root) = windows_volume_root(path) else {
+        return VolumeKind::Other;
+    };
+    // SAFETY: `root` is NUL-terminated UTF-16 and lives across the call.
+    // GetDriveTypeW only reads that path.
+    let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
+    if kind == DRIVE_FIXED {
+        VolumeKind::Fixed
+    } else {
+        VolumeKind::Other
+    }
+}
+
+#[cfg(windows)]
+fn windows_volume_root(path: &Path) -> Option<Vec<u16>> {
+    let text = path.to_string_lossy();
+    let root = if let Some(rest) = text.strip_prefix(r"\\") {
+        let mut parts = rest.split('\\');
+        let server = parts.next().filter(|part| !part.is_empty())?;
+        let share = parts.next().filter(|part| !part.is_empty())?;
+        format!(r"\\{server}\{share}\")
+    } else {
+        let bytes = text.as_bytes();
+        if bytes.len() < 2 || bytes[1] != b':' || !bytes[0].is_ascii_alphabetic() {
+            return None;
+        }
+        format!("{}:\\", bytes[0] as char)
+    };
+    let mut wide: Vec<u16> = root.encode_utf16().collect();
+    wide.push(0);
+    Some(wide)
+}
+
+#[cfg(windows)]
+fn recorded_start(lock: &Path) -> Option<u64> {
+    lock_id_line(lock, "aifm-start:")?.parse().ok()
+}
+
+#[cfg(windows)]
+fn seen_start(pid: u32) -> SeenStart {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    match pid_liveness(pid) {
+        PidLiveness::Dead => return SeenStart::Gone,
+        PidLiveness::Unknown => return SeenStart::Unknown,
+        PidLiveness::Alive => {}
+    }
+    // SAFETY: the access mask only queries the process. A non-null handle is
+    // closed below. A null handle means the start time cannot be read.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return SeenStart::Unreadable;
+    }
+    let start = process_start_time(handle);
+    // SAFETY: `handle` was just opened and is not null.
+    unsafe { CloseHandle(handle) };
+    match start {
+        Some(start) => SeenStart::At(start),
+        None => SeenStart::Unreadable,
+    }
+}
+
+#[cfg(windows)]
+fn current_process_start() -> Option<u64> {
+    // SAFETY: GetCurrentProcess is a pseudo-handle. It is not closed.
+    process_start_time(unsafe { GetCurrentProcess() })
+}
+
+#[cfg(windows)]
+fn process_start_time(process: *mut std::ffi::c_void) -> Option<u64> {
+    let mut created = FileTime { low: 0, high: 0 };
+    let mut exit = FileTime { low: 0, high: 0 };
+    let mut kernel = FileTime { low: 0, high: 0 };
+    let mut user = FileTime { low: 0, high: 0 };
+    // SAFETY: `process` is a process handle. The four outs are initialized.
+    let ok = unsafe { GetProcessTimes(process, &mut created, &mut exit, &mut kernel, &mut user) };
+    if ok == 0 {
+        return None;
+    }
+    Some((created.high as u64) << 32 | created.low as u64)
+}
+
 #[cfg(test)]
 pub(crate) fn link_copy_pid_is_dead(pid: u32) -> bool {
     pid_liveness(pid) == PidLiveness::Dead
@@ -2150,18 +2365,26 @@ fn reclaim_one_link_copy(
     }
 }
 
+/// The candidate is already there, including when it is a directory.
+fn aside_name_taken(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::IsADirectory
+    )
+}
+
 fn move_link_copy_aside(dir: &Path, intended: &str, temp: &Path) -> std::io::Result<PathBuf> {
     let first = dir.join(format!("{intended}.aifm-linkkept"));
     match rename_noreplace(temp, &first) {
         Ok(()) => return Ok(first),
-        Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => return Err(err),
+        Err(err) if !aside_name_taken(&err) => return Err(err),
         Err(_) => {}
     }
     for n in 2..10_000u32 {
         let path = dir.join(format!("{intended}.aifm-linkkept-{n}"));
         match rename_noreplace(temp, &path) {
             Ok(()) => return Ok(path),
-            Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => return Err(err),
+            Err(err) if !aside_name_taken(&err) => return Err(err),
             Err(_) => {}
         }
     }
@@ -2587,7 +2810,28 @@ extern "system" {
         info: *mut std::ffi::c_void,
         size: u32,
     ) -> i32;
+    fn GetDriveTypeW(root: *const u16) -> u32;
+    fn GetCurrentProcess() -> *mut std::ffi::c_void;
+    fn GetProcessTimes(
+        process: *mut std::ffi::c_void,
+        created: *mut FileTime,
+        exit: *mut FileTime,
+        kernel: *mut FileTime,
+        user: *mut FileTime,
+    ) -> i32;
 }
+
+/// `FILETIME`. The two words are the 100-nanosecond process start.
+#[cfg(windows)]
+#[repr(C)]
+struct FileTime {
+    low: u32,
+    high: u32,
+}
+
+/// `DRIVE_FIXED` from `GetDriveTypeW`. Every other kind is not local.
+#[cfg(windows)]
+const DRIVE_FIXED: u32 = 3;
 
 #[cfg(not(any(unix, windows)))]
 fn entry_key(_path: &Path, _meta: &fs::Metadata) -> Option<EntryKey> {
@@ -3938,11 +4182,49 @@ mod listed_entry_tests {
         let lock = tmp.path().join(format!("{name}.lock"));
         let report = reclaim_link_copies_in(tmp.path());
         assert!(report.restored.is_empty(), "{report:?}");
+        assert!(
+            !lock_watch_contains(&lock),
+            "a live local pid entered the watch"
+        );
         rewind_lock_watch(&lock, std::time::Duration::from_secs(24 * 60 * 60 + 5));
         let report = reclaim_link_copies_in(tmp.path());
         assert!(report.restored.is_empty(), "{report:?}");
+        assert!(
+            !lock_watch_contains(&lock),
+            "a live local pid entered the watch"
+        );
         assert_eq!(fs::read(tmp.path().join(&name)).unwrap(), b"busy");
         assert!(lock.is_file());
+    }
+
+    /// A cloned VM that shares the machine id, host, and boot time is still
+    /// another computer when the folder is not a local fixed drive. A missing
+    /// pid there is not a dead process, so the reservation is not reclaimed.
+    #[test]
+    fn a_cloned_vm_on_a_shared_folder_is_not_reclaimed_by_a_missing_pid() {
+        let cloned = pid_claim(VolumeKind::Other, Some(10), SeenStart::Gone);
+        assert_eq!(cloned, PidClaim::Remote);
+        assert_ne!(cloned, PidClaim::Dead);
+        assert_eq!(
+            pid_claim(VolumeKind::Other, Some(10), SeenStart::At(10)),
+            PidClaim::Remote
+        );
+        assert_eq!(
+            pid_claim(VolumeKind::Fixed, Some(10), SeenStart::At(11)),
+            PidClaim::Remote
+        );
+        assert_eq!(
+            pid_claim(VolumeKind::Fixed, Some(10), SeenStart::At(10)),
+            PidClaim::Alive
+        );
+        assert_eq!(
+            pid_claim(VolumeKind::Fixed, Some(10), SeenStart::Gone),
+            PidClaim::Dead
+        );
+        assert_eq!(
+            pid_claim(VolumeKind::Fixed, None, SeenStart::Unreadable),
+            PidClaim::Alive
+        );
     }
 
     /// A dead pid on this computer is reclaimed at once. An older unmarked
@@ -4311,7 +4593,12 @@ mod listed_entry_tests {
         assert_eq!(fs::read(link.join("new.txt")).unwrap(), b"new-bytes");
     }
 
-    /// An existing aside file is not replaced.
+    /// An existing aside file is not replaced. This is also the test that
+    /// catches `rename_new` calling `renameat2` with flag 0: that syscall
+    /// would replace `notes.txt.aifm-linkkept`. The fallback flag inside
+    /// `rename_exclusive` is covered by
+    /// `rename_noreplace_zero_does_not_replace_an_existing_secret`, which
+    /// never reaches `rename_new`'s own syscall.
     #[test]
     fn an_existing_linkkept_file_is_not_overwritten() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4328,6 +4615,34 @@ mod listed_entry_tests {
             fs::read(tmp.path().join("notes.txt.aifm-linkkept-2")).unwrap(),
             b"temp"
         );
+        assert!(report
+            .aside
+            .iter()
+            .any(|(_, name)| name == "notes.txt.aifm-linkkept-2"));
+    }
+
+    /// A directory at the first aside name is not the end of the search.
+    /// The leftover goes to the next number, and the directory stays.
+    #[test]
+    fn a_linkkept_directory_gets_the_next_number() {
+        assert!(aside_name_taken(&std::io::Error::new(
+            std::io::ErrorKind::IsADirectory,
+            "occupied directory"
+        )));
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("notes.txt"), b"keep").unwrap();
+        let occupied = tmp.path().join("notes.txt.aifm-linkkept");
+        fs::create_dir(&occupied).unwrap();
+        fs::write(occupied.join("inside.txt"), b"dir").unwrap();
+        let staged = tmp.path().join(link_copy_leftover_name("notes.txt", 0));
+        fs::write(&staged, b"temp").unwrap();
+        let report = reclaim_link_copies_in(tmp.path());
+        assert_eq!(fs::read(occupied.join("inside.txt")).unwrap(), b"dir");
+        assert_eq!(
+            fs::read(tmp.path().join("notes.txt.aifm-linkkept-2")).unwrap(),
+            b"temp"
+        );
+        assert!(!staged.exists());
         assert!(report
             .aside
             .iter()
@@ -4864,6 +5179,9 @@ mod listed_entry_tests {
         assert!(!crate::action_plan::macos_reservation_errno(38));
     }
 
+    /// A reserve name with no lock is crash recovery. The process died before
+    /// the lock was written, or the lock was lost, so the bytes are moved
+    /// back on purpose. `.aifm-reserve-9-9-1` becomes `aifm-reserve-kept`.
     #[test]
     fn an_abandoned_reserve_is_restored_and_a_live_one_is_kept() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4923,6 +5241,10 @@ mod listed_entry_tests {
         assert!(note.contains("notes.txt"), "{note}");
     }
 
+    /// The fallback `rename_exclusive` flag. This test forces `EOPNOTSUPP`
+    /// before `rename_new`'s own `renameat2`, so setting only that first
+    /// flag to 0 does not change this result. That first flag is what
+    /// `an_existing_linkkept_file_is_not_overwritten` catches.
     #[cfg(target_os = "linux")]
     #[test]
     fn rename_noreplace_zero_does_not_replace_an_existing_secret() {
@@ -4971,6 +5293,84 @@ mod listed_entry_tests {
             }
         }
         assert!(kept, "secret was unlinked after linkat failed");
+    }
+
+    /// The lock file is already on disk before the private name is created.
+    /// Writing the lock afterwards would leave a name with no lock.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_lock_is_written_before_the_secret_name() {
+        let _clear = ClearRenameFallback;
+        crate::action_plan::force_rename_new_errno(libc::EOPNOTSUPP);
+        crate::action_plan::arm_lock_before_secret_check();
+        let tmp = tempfile::tempdir().unwrap();
+        let from = tmp.path().join("from.txt");
+        let to = tmp.path().join("to.txt");
+        fs::write(&from, b"new").unwrap();
+        let _ = crate::action_plan::rename_new(&from, &to);
+        assert!(
+            crate::action_plan::lock_was_written_before_secret(),
+            "the secret name existed before its lock"
+        );
+        crate::action_plan::arm_lock_before_secret_check();
+        let from_dir = tmp.path().join("from-dir");
+        let to_dir = tmp.path().join("to-dir");
+        fs::create_dir(&from_dir).unwrap();
+        let _ = crate::action_plan::rename_new(&from_dir, &to_dir);
+        assert!(
+            crate::action_plan::lock_was_written_before_secret(),
+            "the secret directory existed before its lock"
+        );
+    }
+
+    /// A failed abandoned-mark write must not leave the bytes under the
+    /// hidden name while this process is still alive.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_abandoned_mark_puts_the_file_on_a_visible_name() {
+        let _clear = ClearRenameFallback;
+        crate::action_plan::force_rename_new_errno(libc::EOPNOTSUPP);
+        crate::action_plan::fail_abandoned_write();
+        let tmp = tempfile::tempdir().unwrap();
+        let from = tmp.path().join("from.txt");
+        let to = tmp.path().join("to.txt");
+        fs::write(&from, b"new").unwrap();
+        crate::action_plan::fail_next_reservation_rename(swap_reservation_and_continue);
+        crate::action_plan::occupy_before_restore(to.clone());
+        let err = crate::action_plan::rename_new(&from, &to).unwrap_err();
+        assert!(err.to_string().contains(".aifm-reserve-"), "{err}");
+        assert_eq!(fs::read(&to).unwrap(), b"blocker");
+        let mut visible = false;
+        for entry in fs::read_dir(tmp.path()).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                if name.contains(".aifm-reserve-") && !name.ends_with(".lock") {
+                    panic!("leftover stayed hidden at {name}");
+                }
+                continue;
+            }
+            if fs::read(entry.path()).ok().as_deref() == Some(&b"stranger"[..]) {
+                visible = true;
+            }
+        }
+        assert!(visible, "abandoned file was not given a visible name");
+    }
+
+    /// `.aifm-reserve-2024-01-02.lock` is a user file that happens to parse as
+    /// three numbers. It stays. A lock we wrote, with the `aifmv1` line and
+    /// no secret beside it, is removed.
+    #[test]
+    fn a_user_dated_reserve_lock_stays_and_ours_is_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let user = dir.join(".aifm-reserve-2024-01-02.lock");
+        fs::write(&user, b"notes\naifm-abandoned:1\n").unwrap();
+        let pid = dead_pid();
+        let ours = dir.join(format!(".aifm-reserve-{pid}-1700000000-1.lock"));
+        fs::write(&ours, link_lock_body()).unwrap();
+        let _ = reclaim_link_copies_in(dir);
+        assert_eq!(fs::read(&user).unwrap(), b"notes\naifm-abandoned:1\n");
+        assert!(!ours.exists(), "our orphan lock was left behind");
     }
 
     /// The public name is a symlink when a directory is put back, and the

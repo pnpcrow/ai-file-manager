@@ -1222,12 +1222,17 @@ pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     #[cfg(test)]
-    if let Some(errno) = RENAME_NEW_FALLBACK.with(std::cell::Cell::get) {
-        return rename_new_result(from, to, io::Error::from_raw_os_error(errno));
+    if !RENAME_HOOK_OFF.with(std::cell::Cell::get) {
+        if let Some(errno) = RENAME_NEW_FALLBACK.with(std::cell::Cell::get) {
+            return rename_new_result(from, to, io::Error::from_raw_os_error(errno));
+        }
     }
     let f = CString::new(from.as_os_str().as_bytes())?;
     let t = CString::new(to.as_os_str().as_bytes())?;
     // SAFETY: two NUL-terminated paths that live across the call.
+    // `RENAME_NOREPLACE` stays the flag. Zeroing it replaces an existing
+    // file, which `an_existing_linkkept_file_is_not_overwritten` catches.
+    // The flag inside `rename_exclusive` is a later call.
     let r = unsafe {
         libc::syscall(
             libc::SYS_renameat2,
@@ -1516,11 +1521,145 @@ impl Drop for HeldSecret {
             let mut body = fs::read_to_string(&lock).unwrap_or_default();
             if !body.contains("aifm-abandoned:") {
                 body.push_str("aifm-abandoned:1\n");
-                let _ = fs::write(&lock, body);
+                if write_abandoned(&lock, &body).is_err() {
+                    // The leftover must not stay hidden under a still-live
+                    // pid. Put it on a visible name now, or drop the lock so
+                    // the next refresh treats the name as crash recovery.
+                    reveal_abandoned_secret(&self.dir, &self.name, &path, &lock);
+                }
             }
         } else {
             let _ = fs::remove_file(lock);
         }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn write_abandoned(lock: &Path, body: &str) -> io::Result<()> {
+    #[cfg(test)]
+    if ABANDON_WRITE_FAILS.with(std::cell::Cell::get) {
+        return Err(io::Error::other("abandoned mark blocked"));
+    }
+    fs::write(lock, body)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+thread_local! {
+    static REVEALING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Puts a leftover secret on a name a person can see. The public name is
+/// tried first, then `{name}.aifm-linkkept` and a numbered sibling. None of
+/// those replace an existing entry. If every name is taken, the lock is
+/// removed so the next refresh moves the secret back as crash recovery.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn reveal_abandoned_secret(dir: &Path, name: &std::ffi::CStr, secret: &Path, lock: &Path) {
+    if REVEALING.with(std::cell::Cell::get) {
+        let _ = fs::remove_file(lock);
+        return;
+    }
+    REVEALING.with(|slot| slot.set(true));
+    let intended = intended_component(name).or_else(|| intended_line(lock));
+    if let Some(intended) = intended {
+        #[cfg(test)]
+        let _hooks = RenameHooksOff::enter();
+        let _ = place_visible(dir, secret, &intended);
+    }
+    let _ = fs::remove_file(lock);
+    REVEALING.with(|slot| slot.set(false));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn place_visible(dir: &Path, secret: &Path, intended: &str) -> bool {
+    if try_place(dir, secret, intended) {
+        return true;
+    }
+    if try_place(dir, secret, &format!("{intended}.aifm-linkkept")) {
+        return true;
+    }
+    for n in 2..100u32 {
+        if try_place(dir, secret, &format!("{intended}.aifm-linkkept-{n}")) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn try_place(dir: &Path, secret: &Path, name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
+        return false;
+    }
+    rename_new(secret, &dir.join(name)).is_ok()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn intended_component(name: &std::ffi::CStr) -> Option<String> {
+    let text = name.to_str().ok()?;
+    let rest = text.strip_prefix('.')?;
+    let mark = ".aifm-reserve-";
+    let idx = rest.rfind(mark)?;
+    if idx == 0 {
+        return None;
+    }
+    let intended = &rest[..idx];
+    if intended.is_empty() || intended.contains('/') || intended.contains('\\') {
+        return None;
+    }
+    Some(intended.to_string())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn intended_line(lock: &Path) -> Option<String> {
+    let body = fs::read_to_string(lock).ok()?;
+    for line in body.lines() {
+        let Some(name) = line.strip_prefix("aifm-intended:") else {
+            continue;
+        };
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+        {
+            continue;
+        }
+        return Some(name.to_string());
+    }
+    None
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+struct RenameHooksOff;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+impl RenameHooksOff {
+    fn enter() -> Self {
+        RENAME_HOOK_OFF.with(|slot| slot.set(true));
+        Self
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+impl Drop for RenameHooksOff {
+    fn drop(&mut self) {
+        RENAME_HOOK_OFF.with(|slot| slot.set(false));
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+fn note_lock_before_secret(parent: &ParentDir, secret: &HeldSecret) {
+    if !EXPECT_LOCK_FIRST.with(std::cell::Cell::get) {
+        return;
+    }
+    let lock = secret_file(&parent.dir, secret.name(), ".lock");
+    let path = secret_file(&parent.dir, secret.name(), "");
+    let lock_ready = fs::symlink_metadata(&lock)
+        .map(|meta| meta.is_file())
+        .unwrap_or(false);
+    let name_absent = fs::symlink_metadata(&path).is_err();
+    if !lock_ready || !name_absent {
+        LOCK_WAS_FIRST.with(|slot| slot.set(false));
     }
 }
 
@@ -1570,6 +1709,8 @@ fn reservation_key(file: &fs::File) -> io::Result<(u64, u64)> {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn reserve_directory(parent: &ParentDir) -> io::Result<(fs::File, HeldSecret)> {
     let mut secret = hold_secret(parent)?;
+    #[cfg(test)]
+    note_lock_before_secret(parent, &secret);
     // SAFETY: `parent.fd` is an open directory and `secret` is one
     // NUL-terminated component. Mode 0o700 is the new directory.
     let rc = unsafe { libc::mkdirat(parent.fd, secret.name().as_ptr(), 0o700) };
@@ -1848,6 +1989,8 @@ fn rename_onto_reservation(
         hook(from, to)?;
     }
     let mut secret = hold_secret(parent)?;
+    #[cfg(test)]
+    note_lock_before_secret(parent, &secret);
     move_entry(parent, parent.name(), parent, secret.name())?;
     secret.arm();
     match unlink_if_key(parent, secret.name(), reserved_dir, key) {
@@ -1971,6 +2114,10 @@ thread_local! {
     static OCCUPY_RESTORE: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
     static RESTORE_SYMLINK: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
     static EXCLUSIVE_FAIL: std::cell::Cell<(u32, i32)> = const { std::cell::Cell::new((0, 0)) };
+    static EXPECT_LOCK_FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LOCK_WAS_FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static ABANDON_WRITE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RENAME_HOOK_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The next reservation rename runs `hook` before the identity check.
@@ -1987,6 +2134,29 @@ pub(crate) fn clear_reservation_rename_hook() {
     OCCUPY_RESTORE.with(|slot| slot.set(None));
     RESTORE_SYMLINK.with(|slot| slot.set(None));
     EXCLUSIVE_FAIL.with(|slot| slot.set((0, 0)));
+    EXPECT_LOCK_FIRST.with(|slot| slot.set(false));
+    LOCK_WAS_FIRST.with(|slot| slot.set(true));
+    ABANDON_WRITE_FAILS.with(|slot| slot.set(false));
+    RENAME_HOOK_OFF.with(|slot| slot.set(false));
+}
+
+/// The next reservation records whether the lock file exists before the
+/// private name is created.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn arm_lock_before_secret_check() {
+    EXPECT_LOCK_FIRST.with(|slot| slot.set(true));
+    LOCK_WAS_FIRST.with(|slot| slot.set(true));
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn lock_was_written_before_secret() -> bool {
+    LOCK_WAS_FIRST.with(std::cell::Cell::get)
+}
+
+/// The next abandoned-mark write fails, so the leftover is put on a visible name.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn fail_abandoned_write() {
+    ABANDON_WRITE_FAILS.with(|slot| slot.set(true));
 }
 
 /// The next directory restore creates a symlink at the public name first.
