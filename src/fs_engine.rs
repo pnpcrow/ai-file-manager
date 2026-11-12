@@ -536,7 +536,7 @@ impl Drop for LinkCopyClaim {
 /// missing, or one that does not match, is judged only by how long the mtime
 /// stays still. A copied machine id with another host, another boot, or
 /// another pid namespace is not this computer.
-fn link_lock_body() -> String {
+pub(crate) fn link_lock_body() -> String {
     let mut body = String::new();
     if let Some(host) = local_link_host() {
         body.push_str(&format!("aifm-host:{host}\n"));
@@ -1492,37 +1492,99 @@ pub fn reclaim_link_copies_in(dir: &Path) -> LinkCopyReclaim {
     let Ok(rd) = fs::read_dir(dir) else {
         return report;
     };
-    let mut temps = Vec::new();
+    let mut pending = Vec::new();
     for entry in rd.flatten() {
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        let Some(parsed) = parse_link_copy_name(&name) else {
-            if legacy_link_copy_name(&name) {
-                report.legacy.push(name);
+        if let Some(parsed) = parse_link_copy_name(&name) {
+            if parsed.is_lock {
+                let staging = dir.join(&parsed.staging_name);
+                if fs::symlink_metadata(&staging).is_err()
+                    && link_copy_owner_done(&entry.path(), &parsed)
+                {
+                    let _ = fs::remove_file(entry.path());
+                    forget_lock_watch(&entry.path());
+                }
+                continue;
             }
+            let lock = dir.join(format!("{name}.lock"));
+            pending.push(PendingReclaim {
+                temp: entry.path(),
+                name,
+                intended: parsed.intended.clone(),
+                lock,
+                kind: PendingKind::Link(parsed),
+            });
             continue;
-        };
-        if parsed.is_lock {
-            let staging = dir.join(&parsed.staging_name);
-            if fs::symlink_metadata(&staging).is_err()
-                && link_copy_owner_done(&entry.path(), &parsed)
+        }
+        if legacy_link_copy_name(&name) {
+            report.legacy.push(name);
+            continue;
+        }
+        if let Some(parsed) = parse_reserve_lock(&name) {
+            let secret = dir.join(name.trim_end_matches(".lock"));
+            if fs::symlink_metadata(&secret).is_err()
+                && may_reclaim_reserve(&entry.path(), parsed.pid)
             {
                 let _ = fs::remove_file(entry.path());
+                forget_lock_watch(&entry.path());
             }
             continue;
         }
-        temps.push((entry.path(), name, parsed.intended.to_string(), parsed));
-    }
-    temps.sort_by(|a, b| a.0.cmp(&b.0));
-    for (temp, name, intended, parsed) in temps {
-        if !may_reclaim_link_copy(dir, &name, &parsed) {
-            continue;
+        if let Some(parsed) = parse_reserve_name(&name) {
+            let lock = dir.join(format!("{name}.lock"));
+            let intended = parsed.intended.clone().unwrap_or_else(|| {
+                lock_id_line(&lock, "aifm-intended:")
+                    .filter(|name| reserve_component_ok(name))
+                    .unwrap_or_else(|| "aifm-reserve-kept".to_string())
+            });
+            pending.push(PendingReclaim {
+                temp: entry.path(),
+                name,
+                intended,
+                lock,
+                kind: PendingKind::Reserve(parsed.pid),
+            });
         }
-        reclaim_one_link_copy(dir, &temp, &name, &intended, &mut report);
+    }
+    // Locks already in the watch go first. Reclaiming one frees its slot, and
+    // the next lock in this same sweep can take that slot. A lock that does
+    // not fit is a first look later, which is never stale.
+    pending.sort_by(|left, right| left.temp.cmp(&right.temp));
+    let mut watched = Vec::new();
+    let mut fresh = Vec::new();
+    for item in pending {
+        if lock_is_watched(&item.lock) {
+            watched.push(item);
+        } else {
+            fresh.push(item);
+        }
+    }
+    for item in watched.into_iter().chain(fresh) {
+        let ready = match &item.kind {
+            PendingKind::Link(parsed) => may_reclaim_link_copy(dir, &item.name, parsed),
+            PendingKind::Reserve(pid) => may_reclaim_reserve(&item.lock, *pid),
+        };
+        if ready {
+            reclaim_one_link_copy(dir, &item.temp, &item.name, &item.intended, &mut report);
+        }
     }
     report.legacy.sort();
     report
+}
+
+struct PendingReclaim {
+    temp: PathBuf,
+    name: String,
+    intended: String,
+    lock: PathBuf,
+    kind: PendingKind,
+}
+
+enum PendingKind {
+    Link(ParsedLinkCopy),
+    Reserve(u32),
 }
 
 /// `.{intended}.aifm-linkcopy-N` with no `aifmv1` token. Not moved.
@@ -1596,6 +1658,64 @@ fn parse_link_copy_name(file_name: &str) -> Option<ParsedLinkCopy> {
 /// never reclaimed, however old that touch is.
 const LINK_COPY_STALE_AFTER: u64 = 24 * 60 * 60;
 
+struct ParsedReserve {
+    intended: Option<String>,
+    pid: u32,
+}
+
+fn reserve_component_ok(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\'])
+}
+
+fn parse_reserve_tail(tail: &str) -> Option<u32> {
+    let mut parts = tail.split('-');
+    let pid = parts.next()?.parse::<u32>().ok()?;
+    let nanos = parts.next()?;
+    let n = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if nanos.is_empty() || !nanos.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if n.is_empty() || !n.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some(pid)
+}
+
+/// `.{intended}.aifm-reserve-{pid}-{nanos}-{n}`, or the older
+/// `.aifm-reserve-{pid}-{nanos}-{n}` with no intended name.
+fn parse_reserve_name(file_name: &str) -> Option<ParsedReserve> {
+    if file_name.ends_with(".lock") {
+        return None;
+    }
+    let rest = file_name.strip_prefix('.')?;
+    let mark = ".aifm-reserve-";
+    if let Some(idx) = rest.rfind(mark) {
+        if idx > 0 {
+            let intended = &rest[..idx];
+            if !reserve_component_ok(intended) {
+                return None;
+            }
+            let pid = parse_reserve_tail(&rest[idx + mark.len()..])?;
+            return Some(ParsedReserve {
+                intended: Some(intended.to_string()),
+                pid,
+            });
+        }
+    }
+    let tail = rest.strip_prefix("aifm-reserve-")?;
+    Some(ParsedReserve {
+        intended: None,
+        pid: parse_reserve_tail(tail)?,
+    })
+}
+
+fn parse_reserve_lock(file_name: &str) -> Option<ParsedReserve> {
+    parse_reserve_name(file_name.strip_suffix(".lock")?)
+}
+
 fn link_copy_owner_done(lock: &Path, parsed: &ParsedLinkCopy) -> bool {
     // The start time stored in the name is not the age.
     let _ = parsed.secs;
@@ -1629,6 +1749,10 @@ const LOCK_WATCH_CAP: usize = 256;
 static LOCK_WATCH: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<PathBuf, LockSeen>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn lock_is_watched(lock: &Path) -> bool {
+    lock_watch().contains_key(lock)
+}
 
 fn lock_watch() -> std::sync::MutexGuard<'static, std::collections::HashMap<PathBuf, LockSeen>> {
     LOCK_WATCH
@@ -1696,9 +1820,16 @@ fn lock_mtime_held_still(lock: &Path) -> bool {
     let mut watch = lock_watch();
     let stale = match watch.get(lock) {
         Some(seen) if seen.mtime == mtime => {
-            now.saturating_duration_since(seen.since).as_secs() >= LINK_COPY_STALE_AFTER
+            let age = now.saturating_duration_since(seen.since);
+            // Tests add this. Windows `Instant` cannot move before the
+            // process started, so a one-day rewind would otherwise be a no-op.
+            #[cfg(test)]
+            let age = age.saturating_add(watch_extra(lock));
+            age.as_secs() >= LINK_COPY_STALE_AFTER
         }
         _ => {
+            #[cfg(test)]
+            clear_watch_extra(lock);
             watch.insert(lock.to_path_buf(), LockSeen { mtime, since: now });
             false
         }
@@ -1712,7 +1843,28 @@ fn lock_mtime_held_still(lock: &Path) -> bool {
 fn forget_lock_watch(lock: &Path) {
     #[cfg(test)]
     let _gate = watch_gate();
+    #[cfg(test)]
+    clear_watch_extra(lock);
     lock_watch().remove(lock);
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static WATCH_EXTRA: std::cell::RefCell<
+        std::collections::HashMap<PathBuf, std::time::Duration>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+#[cfg(test)]
+fn watch_extra(lock: &Path) -> std::time::Duration {
+    WATCH_EXTRA.with(|extra| extra.borrow().get(lock).copied().unwrap_or_default())
+}
+
+#[cfg(test)]
+fn clear_watch_extra(lock: &Path) {
+    WATCH_EXTRA.with(|extra| {
+        extra.borrow_mut().remove(lock);
+    });
 }
 
 /// Drops locks whose file is gone, then the newest observations, until the
@@ -1746,6 +1898,11 @@ pub(crate) fn lock_watch_contains(lock: &Path) -> bool {
 pub(crate) fn rewind_lock_watch(lock: &Path, by: std::time::Duration) {
     let _gate = watch_gate();
     if let Some(seen) = lock_watch().get_mut(lock) {
+        WATCH_EXTRA.with(|extra| {
+            let mut map = extra.borrow_mut();
+            let slot = map.entry(lock.to_path_buf()).or_default();
+            *slot = slot.saturating_add(by);
+        });
         if let Some(since) = seen.since.checked_sub(by) {
             seen.since = since;
         }
@@ -1760,8 +1917,27 @@ pub(crate) fn rewind_lock_watch(lock: &Path, by: std::time::Duration) {
 fn lock_names_this_machine(lock: &Path) -> bool {
     token_matches(lock, "aifm-mid:", local_machine_id())
         && token_matches(lock, "aifm-host:", local_link_host())
-        && token_matches(lock, "aifm-boot:", local_boot_token())
+        && boot_token_matches(lock)
         && pid_namespace_matches(lock)
+}
+
+/// Both sides are boot seconds when they parse as integers. One second of
+/// skew is still this boot. Anything else, including a Linux boot id, has to
+/// match exactly.
+pub(crate) fn same_boot_token(ours: &str, theirs: &str) -> bool {
+    match (ours.parse::<u64>(), theirs.parse::<u64>()) {
+        (Ok(left), Ok(right)) => left.abs_diff(right) <= 1,
+        _ => ours == theirs,
+    }
+}
+
+fn boot_token_matches(lock: &Path) -> bool {
+    match local_boot_token() {
+        Some(ours) => {
+            lock_id_line(lock, "aifm-boot:").is_some_and(|theirs| same_boot_token(&ours, &theirs))
+        }
+        None => false,
+    }
 }
 
 fn token_matches(lock: &Path, prefix: &str, ours: Option<String>) -> bool {
@@ -1804,6 +1980,26 @@ fn may_reclaim_link_copy(dir: &Path, name: &str, parsed: &ParsedLinkCopy) -> boo
         return true;
     }
     link_copy_owner_done(&lock, parsed)
+}
+
+/// Same rule as a link-copy lock. An `aifm-abandoned` line means the owner
+/// already gave up, so a still-live pid does not keep the leftover.
+fn may_reclaim_reserve(lock: &Path, pid: u32) -> bool {
+    if fs::symlink_metadata(lock).is_err() {
+        forget_lock_watch(lock);
+        return true;
+    }
+    if lock_id_line(lock, "aifm-abandoned:").is_some() {
+        return true;
+    }
+    let parsed = ParsedLinkCopy {
+        intended: String::new(),
+        staging_name: String::new(),
+        pid,
+        secs: 0,
+        is_lock: false,
+    };
+    link_copy_owner_done(lock, &parsed)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4536,9 +4732,251 @@ mod listed_entry_tests {
             .is_symlink());
     }
 
+    #[test]
+    fn same_boot_within_one_second_matches_and_two_seconds_does_not() {
+        assert!(same_boot_token("100", "100"));
+        assert!(same_boot_token("100", "101"));
+        assert!(same_boot_token("101", "100"));
+        assert!(!same_boot_token("100", "102"));
+        assert!(!same_boot_token("102", "100"));
+        assert!(same_boot_token("0", "1"));
+        assert!(!same_boot_token("0", "2"));
+        assert!(same_boot_token("abc-def", "abc-def"));
+        assert!(!same_boot_token("abc-def", "abc-dee"));
+        assert!(!same_boot_token("100", "100a"));
+        #[cfg(windows)]
+        {
+            let boot = local_boot_token().expect("windows boot seconds");
+            boot.parse::<u64>()
+                .expect("windows boot token is a number of seconds");
+        }
+        let Some(boot) = local_boot_token() else {
+            return;
+        };
+        let Ok(boot_n) = boot.parse::<u64>() else {
+            return;
+        };
+        let (Some(host), Some(mid)) = (local_link_host(), local_machine_id()) else {
+            return;
+        };
+        let pid = dead_pid();
+        let pidns = local_pid_namespace();
+        let tmp = tempfile::tempdir().unwrap();
+        let near = format!(".near.txt.aifm-linkcopy-aifmv1-{pid}-1-0");
+        let far = format!(".far.txt.aifm-linkcopy-aifmv1-{pid}-1-1");
+        fs::write(tmp.path().join(&near), b"near").unwrap();
+        fs::write(tmp.path().join(&far), b"far").unwrap();
+        let near_boot = boot_n.saturating_add(1).to_string();
+        let far_boot = boot_n.saturating_add(2).to_string();
+        plant_link_lock(
+            tmp.path(),
+            &near,
+            Some(&host),
+            Some(&mid),
+            Some(&near_boot),
+            pidns.as_deref(),
+            0,
+        );
+        plant_link_lock(
+            tmp.path(),
+            &far,
+            Some(&host),
+            Some(&mid),
+            Some(&far_boot),
+            pidns.as_deref(),
+            0,
+        );
+        let report = reclaim_link_copies_in(tmp.path());
+        assert_eq!(report.restored, vec!["near.txt".to_string()]);
+        assert_eq!(fs::read(tmp.path().join("near.txt")).unwrap(), b"near");
+        assert_eq!(fs::read(tmp.path().join(&far)).unwrap(), b"far");
+    }
+
+    #[test]
+    fn macos_reservation_errno_maps_the_four_refusals() {
+        assert!(crate::action_plan::macos_reservation_errno(45));
+        assert!(crate::action_plan::macos_reservation_errno(22));
+        assert!(crate::action_plan::macos_reservation_errno(102));
+        assert!(crate::action_plan::macos_reservation_errno(78));
+        assert!(!crate::action_plan::macos_reservation_errno(17));
+        assert!(!crate::action_plan::macos_reservation_errno(1));
+        assert!(!crate::action_plan::macos_reservation_errno(38));
+    }
+
+    #[test]
+    fn an_abandoned_reserve_is_restored_and_a_live_one_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let pid = std::process::id();
+        let live = format!(".live.txt.aifm-reserve-{pid}-10-1");
+        fs::write(dir.join(&live), b"live").unwrap();
+        fs::write(dir.join(format!("{live}.lock")), link_lock_body()).unwrap();
+        let gone = format!(".gone.txt.aifm-reserve-{pid}-10-2");
+        fs::write(dir.join(&gone), b"saved").unwrap();
+        let mut abandoned = link_lock_body();
+        abandoned.push_str("aifm-abandoned:1\n");
+        fs::write(dir.join(format!("{gone}.lock")), abandoned).unwrap();
+        fs::write(dir.join(".aifm-reserve-9-9-1"), b"old").unwrap();
+        let from_lock = ".aifm-reserve-9-9-2";
+        fs::write(dir.join(from_lock), b"named").unwrap();
+        let mut named = link_lock_body();
+        named.push_str("aifm-intended:from-lock.txt\n");
+        named.push_str("aifm-abandoned:1\n");
+        fs::write(dir.join(format!("{from_lock}.lock")), named).unwrap();
+        let report = reclaim_link_copies_in(dir);
+        assert_eq!(fs::read(dir.join(&live)).unwrap(), b"live");
+        assert!(!report.restored.iter().any(|name| name == "live.txt"));
+        assert_eq!(fs::read(dir.join("gone.txt")).unwrap(), b"saved");
+        assert!(report.restored.iter().any(|name| name == "gone.txt"));
+        assert!(!dir.join(&gone).exists());
+        assert_eq!(fs::read(dir.join("aifm-reserve-kept")).unwrap(), b"old");
+        assert_eq!(fs::read(dir.join("from-lock.txt")).unwrap(), b"named");
+        assert!(!dir.join(from_lock).exists());
+        let note = crate::i18n::I18n::new(crate::config::Language::English)
+            .status_link_copy_reclaimed(&report);
+        assert!(note.contains("gone.txt"), "{note}");
+        assert!(note.contains("aifm-reserve-kept"), "{note}");
+    }
+
+    #[test]
+    fn an_occupied_reserve_is_moved_to_a_visible_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let pid = std::process::id();
+        fs::write(dir.join("notes.txt"), b"mine").unwrap();
+        let hidden = format!(".notes.txt.aifm-reserve-{pid}-11-1");
+        fs::write(dir.join(&hidden), b"saved").unwrap();
+        let mut abandoned = link_lock_body();
+        abandoned.push_str("aifm-abandoned:1\n");
+        fs::write(dir.join(format!("{hidden}.lock")), abandoned).unwrap();
+        let report = reclaim_link_copies_in(dir);
+        assert_eq!(fs::read(dir.join("notes.txt")).unwrap(), b"mine");
+        assert_eq!(report.aside.len(), 1);
+        let (intended, visible) = &report.aside[0];
+        assert_eq!(intended, "notes.txt");
+        assert_eq!(fs::read(dir.join(visible)).unwrap(), b"saved");
+        assert!(!dir.join(&hidden).exists());
+        let note = crate::i18n::I18n::new(crate::config::Language::Korean)
+            .status_link_copy_reclaimed(&report);
+        assert!(note.contains(visible), "{note}");
+        assert!(note.contains("notes.txt"), "{note}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rename_noreplace_zero_does_not_replace_an_existing_secret() {
+        let _clear = ClearRenameFallback;
+        crate::action_plan::force_rename_new_errno(libc::EOPNOTSUPP);
+        crate::action_plan::force_next_secret_name(".aifm-reserve-fixed");
+        let tmp = tempfile::tempdir().unwrap();
+        let occupied = tmp.path().join(".aifm-reserve-fixed");
+        fs::write(&occupied, b"occupied").unwrap();
+        let from = tmp.path().join("from.txt");
+        let to = tmp.path().join("to.txt");
+        fs::write(&from, b"new").unwrap();
+        let result = crate::action_plan::rename_new(&from, &to);
+        assert_eq!(fs::read(&occupied).unwrap_or_default(), b"occupied");
+        let err = result.unwrap_err();
+        assert!(
+            err.to_string().contains("reservation")
+                || err.kind() == std::io::ErrorKind::AlreadyExists,
+            "{err}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_linkat_restore_keeps_the_secret() {
+        let _clear = ClearRenameFallback;
+        crate::action_plan::force_rename_new_errno(libc::EOPNOTSUPP);
+        let tmp = tempfile::tempdir().unwrap();
+        let from = tmp.path().join("from.txt");
+        let to = tmp.path().join("to.txt");
+        fs::write(&from, b"new").unwrap();
+        crate::action_plan::fail_next_reservation_rename(swap_reservation_and_continue);
+        crate::action_plan::occupy_before_restore(to.clone());
+        let err = crate::action_plan::rename_new(&from, &to).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains(".aifm-reserve-"), "{text}");
+        assert_eq!(fs::read(&to).unwrap(), b"blocker");
+        let mut kept = false;
+        for entry in fs::read_dir(tmp.path()).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.contains(".aifm-reserve-")
+                && !name.ends_with(".lock")
+                && fs::read(entry.path()).ok().as_deref() == Some(&b"stranger"[..])
+            {
+                kept = true;
+            }
+        }
+        assert!(kept, "secret was unlinked after linkat failed");
+    }
+
+    #[test]
+    fn a_freed_watch_slot_is_given_to_the_next_lock() {
+        let _hold = watch_gate();
+        let saved = {
+            let mut watch = lock_watch();
+            std::mem::take(&mut *watch)
+        };
+        struct PutBack(std::collections::HashMap<PathBuf, LockSeen>);
+        impl Drop for PutBack {
+            fn drop(&mut self) {
+                *lock_watch() = std::mem::take(&mut self.0);
+            }
+        }
+        let _saved = PutBack(saved);
+        let tmp = tempfile::tempdir().unwrap();
+        let pid = 1u32;
+        for n in 0..LOCK_WATCH_CAP {
+            let intended = format!("old{n}.txt");
+            let name = format!(".{intended}.aifm-linkcopy-aifmv1-{pid}-1-0");
+            fs::write(tmp.path().join(&name), format!("old{n}")).unwrap();
+            plant_link_lock(
+                tmp.path(),
+                &name,
+                Some("other-computer"),
+                None,
+                None,
+                None,
+                0,
+            );
+            let lock = tmp.path().join(format!("{name}.lock"));
+            assert!(!lock_mtime_held_still(&lock));
+            rewind_lock_watch(
+                &lock,
+                std::time::Duration::from_secs(LINK_COPY_STALE_AFTER + 5),
+            );
+        }
+        let next_name = format!(".aaa.txt.aifm-linkcopy-aifmv1-{pid}-1-0");
+        fs::write(tmp.path().join(&next_name), b"next").unwrap();
+        plant_link_lock(
+            tmp.path(),
+            &next_name,
+            Some("other-computer"),
+            None,
+            None,
+            None,
+            0,
+        );
+        let next_lock = tmp.path().join(format!("{next_name}.lock"));
+        let report = reclaim_link_copies_in(tmp.path());
+        assert_eq!(report.restored.len(), LOCK_WATCH_CAP);
+        assert!(
+            tmp.path().join(&next_name).is_file(),
+            "the next lock was reclaimed early"
+        );
+        assert_eq!(fs::read(tmp.path().join(&next_name)).unwrap(), b"next");
+        assert!(
+            lock_watch_contains(&next_lock),
+            "a freed slot was not given to the next lock"
+        );
+        assert!(!lock_mtime_held_still(&next_lock));
+    }
+
     /// `finish_open_copy` itself, without a symlink. Windows writes the time
-    /// and then the read-only attribute. The other order leaves the file
-    /// writable, because a later time change clears that attribute.
+    /// and then the read-only attribute. Once `FILE_ATTRIBUTE_READONLY` is
+    /// set, `SetFileTime` is rejected, so the time has to be written first.
     #[test]
     fn finish_open_copy_keeps_readonly_and_mtime() {
         use std::time::Duration;

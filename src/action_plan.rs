@@ -1244,6 +1244,14 @@ pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     rename_new_result(from, to, io::Error::last_os_error())
 }
 
+/// macOS errno values for a missing exclusive rename. These are the macOS
+/// numbers, so the mapping can be checked on any platform: 45 `ENOTSUP`,
+/// 22 `EINVAL`, 102 `EOPNOTSUPP`, 78 `ENOSYS`.
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn macos_reservation_errno(code: i32) -> bool {
+    matches!(code, 45 | 22 | 102 | 78)
+}
+
 /// `EINVAL`, `ENOSYS` and `EOPNOTSUPP` mean the flag is missing. The name is
 /// reserved first, then `rename` replaces only that reservation. A check
 /// followed by `rename` would replace a file created in the gap.
@@ -1275,9 +1283,7 @@ pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     // `ENOSYS` is 78 on macOS, distinct from `ENOTSUP` (45) and `EOPNOTSUPP`
     // (102). A missing syscall is the same refusal as those three.
     match e.raw_os_error() {
-        Some(libc::ENOTSUP) | Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::EOPNOTSUPP) => {
-            reserve_then_rename(from, to)
-        }
+        Some(code) if macos_reservation_errno(code) => reserve_then_rename(from, to),
         _ => Err(e),
     }
 }
@@ -1367,16 +1373,15 @@ fn reserve_then_rename(from: &Path, to: &Path) -> io::Result<()> {
         // `create_dir` followed by `open` of the public name can observe a
         // different directory.
         let (file, secret) = reserve_directory(&parent)?;
-        if let Err(err) = rename_exclusive(&parent, &secret, &parent, parent.name()) {
-            let _ = unlink_name(&parent, &secret, true);
+        if let Err(err) = rename_exclusive(&parent, secret.name(), &parent, parent.name()) {
+            let _ = unlink_name(&parent, secret.name(), true);
             return Err(err);
         }
         file
     } else {
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(to)?
+        // `openat` `O_CREAT|O_EXCL` on the parent fd, so the name is not
+        // looked up from a path.
+        create_exclusive(&parent)?
     };
     let key = reservation_key(&held)?;
     let renamed = rename_onto_reservation(from, to, &parent, reserved_dir, key);
@@ -1396,6 +1401,7 @@ fn reserve_then_rename(from: &Path, to: &Path) -> io::Result<()> {
 struct ParentDir {
     fd: libc::c_int,
     name: std::ffi::CString,
+    dir: PathBuf,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1425,7 +1431,11 @@ impl ParentDir {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self { fd, name })
+        Ok(Self {
+            fd,
+            name,
+            dir: parent.to_path_buf(),
+        })
     }
 
     fn name(&self) -> &std::ffi::CString {
@@ -1441,8 +1451,14 @@ impl Drop for ParentDir {
     }
 }
 
+/// Private name `.{original}.aifm-reserve-{pid}-{nanos}-{n}`. The original
+/// component is what a later refresh renames the leftover back to.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn secret_name() -> io::Result<std::ffi::CString> {
+fn secret_name(original: &std::ffi::CStr) -> io::Result<std::ffi::CString> {
+    #[cfg(test)]
+    if let Some(forced) = NEXT_SECRET.with(|slot| slot.take()) {
+        return Ok(forced);
+    }
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -1450,8 +1466,96 @@ fn secret_name() -> io::Result<std::ffi::CString> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|age| age.as_nanos())
         .unwrap_or(0);
-    std::ffi::CString::new(format!(".aifm-reserve-{}-{nanos}-{n}", std::process::id()))
-        .map_err(|_| io::Error::other("reservation name"))
+    let pid = std::process::id();
+    let suffix = format!(".aifm-reserve-{pid}-{nanos}-{n}");
+    let mut bytes = Vec::with_capacity(original.to_bytes().len() + suffix.len() + 1);
+    bytes.push(b'.');
+    // A directory entry is at most 255 bytes. A longer original name stays in
+    // the lock (`aifm-intended`) and the private name stays short.
+    if original.to_bytes().len() + suffix.len() < 255 {
+        bytes.extend_from_slice(original.to_bytes());
+    }
+    bytes.extend(suffix.into_bytes());
+    std::ffi::CString::new(bytes).map_err(|_| io::Error::other("reservation name"))
+}
+
+/// The lock is written before the private name exists. While this value is
+/// alive the lock has no `aifm-abandoned` line, so another process treats it
+/// as in progress. Drop marks a leftover abandoned, or removes the lock when
+/// the private name is already gone.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct HeldSecret {
+    dir: PathBuf,
+    name: std::ffi::CString,
+    /// Set once this process has created or moved onto the private name.
+    /// Until then the name may already belong to someone else.
+    armed: bool,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl HeldSecret {
+    fn name(&self) -> &std::ffi::CString {
+        &self.name
+    }
+
+    fn arm(&mut self) {
+        self.armed = true;
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for HeldSecret {
+    fn drop(&mut self) {
+        let lock = secret_file(&self.dir, &self.name, ".lock");
+        if !self.armed {
+            let _ = fs::remove_file(lock);
+            return;
+        }
+        let path = secret_file(&self.dir, &self.name, "");
+        if fs::symlink_metadata(&path).is_ok() {
+            let mut body = fs::read_to_string(&lock).unwrap_or_default();
+            if !body.contains("aifm-abandoned:") {
+                body.push_str("aifm-abandoned:1\n");
+                let _ = fs::write(&lock, body);
+            }
+        } else {
+            let _ = fs::remove_file(lock);
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn secret_file(dir: &Path, name: &std::ffi::CStr, suffix: &str) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    let mut bytes = name.to_bytes().to_vec();
+    bytes.extend_from_slice(suffix.as_bytes());
+    dir.join(std::ffi::OsString::from_vec(bytes))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn hold_secret(parent: &ParentDir) -> io::Result<HeldSecret> {
+    let name = secret_name(&parent.name)?;
+    let lock = secret_file(&parent.dir, &name, ".lock");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock)?;
+    use std::io::Write;
+    let mut body = crate::fs_engine::link_lock_body();
+    let intended = String::from_utf8_lossy(parent.name.to_bytes());
+    if !intended.contains(['\n', '\r']) {
+        body.push_str(&format!("aifm-intended:{intended}\n"));
+    }
+    if let Err(err) = file.write_all(body.as_bytes()) {
+        drop(file);
+        let _ = fs::remove_file(&lock);
+        return Err(err);
+    }
+    Ok(HeldSecret {
+        dir: parent.dir.clone(),
+        name,
+        armed: false,
+    })
 }
 
 /// The file id of an open handle. Compared with a directory entry only after
@@ -1464,33 +1568,35 @@ fn reservation_key(file: &fs::File) -> io::Result<(u64, u64)> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn reserve_directory(parent: &ParentDir) -> io::Result<(fs::File, std::ffi::CString)> {
-    let secret = secret_name()?;
+fn reserve_directory(parent: &ParentDir) -> io::Result<(fs::File, HeldSecret)> {
+    let mut secret = hold_secret(parent)?;
     // SAFETY: `parent.fd` is an open directory and `secret` is one
     // NUL-terminated component. Mode 0o700 is the new directory.
-    let rc = unsafe { libc::mkdirat(parent.fd, secret.as_ptr(), 0o700) };
+    let rc = unsafe { libc::mkdirat(parent.fd, secret.name().as_ptr(), 0o700) };
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    match open_at(parent, &secret, true) {
+    secret.arm();
+    match open_existing(parent, secret.name(), true) {
         Ok(file) => Ok((file, secret)),
         Err(err) => {
-            let _ = unlink_name(parent, &secret, true);
+            let _ = unlink_name(parent, secret.name(), true);
             Err(err)
         }
     }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn open_at(parent: &ParentDir, name: &std::ffi::CString, directory: bool) -> io::Result<fs::File> {
+fn open_at(
+    parent: &ParentDir,
+    name: &std::ffi::CString,
+    flags: libc::c_int,
+) -> io::Result<fs::File> {
     use std::os::unix::io::FromRawFd;
-    let mut flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
-    if directory {
-        flags |= libc::O_DIRECTORY;
-    }
     // SAFETY: `parent.fd` is an open directory and `name` is NUL-terminated.
+    // The mode is used only when `O_CREAT` is set; otherwise it is ignored.
     // On success the fd is owned by the `File` returned below.
-    let fd = unsafe { libc::openat(parent.fd, name.as_ptr(), flags) };
+    let fd = unsafe { libc::openat(parent.fd, name.as_ptr(), flags, 0o600) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -1499,14 +1605,66 @@ fn open_at(parent: &ParentDir, name: &std::ffi::CString, directory: bool) -> io:
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_existing(
+    parent: &ParentDir,
+    name: &std::ffi::CString,
+    directory: bool,
+) -> io::Result<fs::File> {
+    let mut flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    if directory {
+        flags |= libc::O_DIRECTORY;
+    }
+    open_at(parent, name, flags)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn create_exclusive(parent: &ParentDir) -> io::Result<fs::File> {
+    let flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    open_at(parent, parent.name(), flags)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn key_at(parent: &ParentDir, name: &std::ffi::CString, directory: bool) -> Option<(u64, u64)> {
-    let file = open_at(parent, name, directory).ok()?;
+    let file = open_existing(parent, name, directory).ok()?;
     reservation_key(&file).ok()
 }
 
-/// Moves one directory entry. Prefers an exclusive rename so a guessed
-/// private name is not replaced. A filesystem that rejects the flag uses
-/// plain `renameat` onto a name this process just minted.
+/// Opens `name` and unlinks it only when it is still `key`. The handle stays
+/// open until `unlinkat` returns, so the inode cannot be reused first. The
+/// name can still be replaced between that check and `unlinkat`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn unlink_if_key(
+    parent: &ParentDir,
+    name: &std::ffi::CString,
+    directory: bool,
+    key: (u64, u64),
+) -> io::Result<bool> {
+    let file = match open_existing(parent, name, directory) {
+        Ok(file) => file,
+        Err(_) => return Ok(false),
+    };
+    let matches = reservation_key(&file).ok() == Some(key);
+    if !matches {
+        drop(file);
+        return Ok(false);
+    }
+    let result = unlink_name(parent, name, directory);
+    drop(file);
+    result?;
+    Ok(true)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn name_absent(parent: &ParentDir, name: &std::ffi::CString) -> bool {
+    matches!(
+        open_existing(parent, name, false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound
+    )
+}
+
+/// Moves one directory entry. Prefers an exclusive rename. When the flag is
+/// missing, plain `renameat` runs only if the destination name is absent. A
+/// name created between that check and `renameat` can still be replaced.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn move_entry(
     from_dir: &ParentDir,
@@ -1516,7 +1674,15 @@ fn move_entry(
 ) -> io::Result<()> {
     match rename_exclusive(from_dir, from, to_dir, to) {
         Ok(()) => Ok(()),
-        Err(err) if exclusive_unsupported(&err) => rename_plain(from_dir, from, to_dir, to),
+        Err(err) if exclusive_unsupported(&err) => {
+            if !name_absent(to_dir, to) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "reservation name taken",
+                ));
+            }
+            rename_plain(from_dir, from, to_dir, to)
+        }
         Err(err) => Err(err),
     }
 }
@@ -1579,8 +1745,9 @@ fn rename_plain(
     to: &std::ffi::CString,
 ) -> io::Result<()> {
     // SAFETY: both fds are open directories. Both names are NUL-terminated
-    // and live across the call. This can replace an empty directory, so it
-    // is only the fallback when the exclusive flag is unsupported.
+    // and live across the call. A name that appears after the absence check
+    // can still be replaced. This is only the fallback when the exclusive
+    // flag is unsupported.
     let rc = unsafe { libc::renameat(from_dir.fd, from.as_ptr(), to_dir.fd, to.as_ptr()) };
     if rc == 0 {
         Ok(())
@@ -1601,10 +1768,7 @@ fn exclusive_unsupported(err: &io::Error) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        matches!(
-            code,
-            Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::EOPNOTSUPP) | Some(libc::ENOTSUP)
-        )
+        code.is_some_and(macos_reservation_errno)
     }
 }
 
@@ -1631,21 +1795,14 @@ fn restore_displaced(
     directory: bool,
 ) -> io::Result<()> {
     if !directory {
-        // SAFETY: `parent.fd` is an open directory and both names are
-        // NUL-terminated. `linkat` fails when the destination exists, so it
-        // does not replace a file created while this one was set aside.
-        let rc = unsafe {
-            libc::linkat(
-                parent.fd,
-                secret.as_ptr(),
-                parent.fd,
-                parent.name().as_ptr(),
-                0,
-            )
-        };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
+        #[cfg(test)]
+        if let Some(path) = OCCUPY_RESTORE.with(|slot| slot.take()) {
+            let _ = fs::write(path, b"blocker");
         }
+        // `linkat` fails when the destination exists, so it does not replace
+        // a file created while this one was set aside. A failed link leaves
+        // the private name in place; it is not unlinked.
+        link_at(parent, secret, parent, parent.name())?;
         return unlink_name(parent, secret, false);
     }
     match rename_exclusive(parent, secret, parent, parent.name()) {
@@ -1674,28 +1831,37 @@ fn rename_onto_reservation(
     if let Some(hook) = RESERVE_RENAME.with(|slot| slot.take()) {
         hook(from, to)?;
     }
-    let secret = secret_name()?;
-    move_entry(parent, parent.name(), parent, &secret)?;
-    if key_at(parent, &secret, reserved_dir) != Some(key) {
-        // Not our reservation. Put it back, or leave it at the private name
-        // when the public name is taken. Do not delete it.
-        let _ = restore_displaced(parent, &secret, reserved_dir);
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "the reserved name changed",
-        ));
+    let mut secret = hold_secret(parent)?;
+    move_entry(parent, parent.name(), parent, secret.name())?;
+    secret.arm();
+    match unlink_if_key(parent, secret.name(), reserved_dir, key) {
+        Ok(true) => place_source(from, to, parent, reserved_dir),
+        Ok(false) => {
+            // Not our reservation. Put it back, or leave it at the private
+            // name when the public name is taken. Do not delete it.
+            if let Err(err) = restore_displaced(parent, secret.name(), reserved_dir) {
+                let kept = secret.name().to_string_lossy();
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("the reserved name changed; kept {kept}: {err}"),
+                ));
+            }
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the reserved name changed",
+            ))
+        }
+        Err(err) => Err(err),
     }
-    unlink_name(parent, &secret, reserved_dir)?;
-    place_source(from, to, parent, reserved_dir)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn place_source(from: &Path, to: &Path, parent: &ParentDir, reserved_dir: bool) -> io::Result<()> {
+fn place_source(from: &Path, _to: &Path, parent: &ParentDir, reserved_dir: bool) -> io::Result<()> {
     if reserved_dir {
         let from_parent = ParentDir::open(from)?;
         return match rename_exclusive(&from_parent, from_parent.name(), parent, parent.name()) {
             Ok(()) => Ok(()),
-            Err(err) if exclusive_unsupported(&err) => {
+            Err(err) if exclusive_unsupported(&err) && name_absent(parent, parent.name()) => {
                 rename_plain(&from_parent, from_parent.name(), parent, parent.name())
             }
             Err(err) => Err(err),
@@ -1703,7 +1869,8 @@ fn place_source(from: &Path, to: &Path, parent: &ParentDir, reserved_dir: bool) 
     }
     let source = fs::File::open(from)?;
     let source_key = reservation_key(&source)?;
-    link_file(from, to)?;
+    let from_parent = ParentDir::open(from)?;
+    link_at(&from_parent, from_parent.name(), parent, parent.name())?;
     let linked = key_at(parent, parent.name(), false);
     if linked != Some(source_key) {
         // The name does not hold the inode we meant to link. Leave it.
@@ -1717,15 +1884,15 @@ fn place_source(from: &Path, to: &Path, parent: &ParentDir, reserved_dir: bool) 
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn link_file(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let from_c = std::ffi::CString::new(from.as_os_str().as_bytes())
-        .map_err(|_| io::Error::other("source path"))?;
-    let to_c = std::ffi::CString::new(to.as_os_str().as_bytes())
-        .map_err(|_| io::Error::other("reservation name"))?;
-    // SAFETY: both paths are NUL-terminated and live across the call.
-    // `link` fails when `to` already exists.
-    let rc = unsafe { libc::link(from_c.as_ptr(), to_c.as_ptr()) };
+fn link_at(
+    from_dir: &ParentDir,
+    from: &std::ffi::CString,
+    to_dir: &ParentDir,
+    to: &std::ffi::CString,
+) -> io::Result<()> {
+    // SAFETY: both fds are open directories. Both names are NUL-terminated
+    // and live across the call. `linkat` fails when `to` already exists.
+    let rc = unsafe { libc::linkat(from_dir.fd, from.as_ptr(), to_dir.fd, to.as_ptr(), 0) };
     if rc == 0 {
         Ok(())
     } else {
@@ -1739,16 +1906,19 @@ fn remove_path_if_key(path: &Path, key: (u64, u64)) {
     let Ok(parent) = ParentDir::open(path) else {
         return;
     };
-    let Ok(secret) = secret_name() else {
+    let Ok(mut secret) = hold_secret(&parent) else {
         return;
     };
-    if move_entry(&parent, parent.name(), &parent, &secret).is_err() {
+    if move_entry(&parent, parent.name(), &parent, secret.name()).is_err() {
         return;
     }
-    if key_at(&parent, &secret, false) == Some(key) {
-        let _ = unlink_name(&parent, &secret, false);
-    } else {
-        let _ = restore_displaced(&parent, &secret, false);
+    secret.arm();
+    match unlink_if_key(&parent, secret.name(), false, key) {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = restore_displaced(&parent, secret.name(), false);
+        }
+        Err(_) => {}
     }
 }
 
@@ -1758,17 +1928,20 @@ fn remove_path_if_key(path: &Path, key: (u64, u64)) {
 /// was taken. It is not deleted.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn release_reservation(parent: &ParentDir, reserved_dir: bool, key: (u64, u64)) {
-    let Ok(secret) = secret_name() else {
+    let Ok(mut secret) = hold_secret(parent) else {
         return;
     };
-    if move_entry(parent, parent.name(), parent, &secret).is_err() {
+    if move_entry(parent, parent.name(), parent, secret.name()).is_err() {
         return;
     }
-    if key_at(parent, &secret, reserved_dir) != Some(key) {
-        let _ = restore_displaced(parent, &secret, reserved_dir);
-        return;
+    secret.arm();
+    match unlink_if_key(parent, secret.name(), reserved_dir, key) {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = restore_displaced(parent, secret.name(), reserved_dir);
+        }
+        Err(_) => {}
     }
-    let _ = unlink_name(parent, &secret, reserved_dir);
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -1778,6 +1951,8 @@ type ReserveRenameHook = std::cell::Cell<Option<fn(&Path, &Path) -> io::Result<(
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 thread_local! {
     static RESERVE_RENAME: ReserveRenameHook = const { std::cell::Cell::new(None) };
+    static NEXT_SECRET: std::cell::Cell<Option<std::ffi::CString>> = const { std::cell::Cell::new(None) };
+    static OCCUPY_RESTORE: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
 }
 
 /// The next reservation rename runs `hook` before the identity check.
@@ -1790,6 +1965,21 @@ pub(crate) fn fail_next_reservation_rename(hook: fn(&Path, &Path) -> io::Result<
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn clear_reservation_rename_hook() {
     RESERVE_RENAME.with(|slot| slot.set(None));
+    NEXT_SECRET.with(|slot| slot.set(None));
+    OCCUPY_RESTORE.with(|slot| slot.set(None));
+}
+
+/// The next private name is `name` instead of a fresh one. One use.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn force_next_secret_name(name: &str) {
+    let forced = std::ffi::CString::new(name).expect("secret name");
+    NEXT_SECRET.with(|slot| slot.set(Some(forced)));
+}
+
+/// The next file restore writes `blocker` at `path` before `linkat`.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn occupy_before_restore(path: PathBuf) {
+    OCCUPY_RESTORE.with(|slot| slot.set(Some(path)));
 }
 
 /// Runs a plan [`check`] passed. Every step is checked again right before it runs and
