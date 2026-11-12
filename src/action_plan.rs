@@ -1487,7 +1487,9 @@ fn secret_name(original: &std::ffi::CStr) -> io::Result<std::ffi::CString> {
 /// The lock is written before the private name exists. While this value is
 /// alive the lock has no `aifm-abandoned` line, so another process treats it
 /// as in progress. Drop marks a leftover abandoned, or removes the lock when
-/// the private name is already gone.
+/// the private name is already gone. `lock` is the handle from `create_new`.
+/// The abandoned line is written on that handle. The path is opened again
+/// only to check that it is still this file.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct HeldSecret {
     dir: PathBuf,
@@ -1495,6 +1497,10 @@ struct HeldSecret {
     /// Set once this process has created or moved onto the private name.
     /// Until then the name may already belong to someone else.
     armed: bool,
+    lock: fs::File,
+    /// `(dev, ino)` of `lock` at creation. Drop refuses the path when it is
+    /// no longer this file.
+    lock_key: (u64, u64),
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1518,15 +1524,13 @@ impl Drop for HeldSecret {
         }
         let path = secret_file(&self.dir, &self.name, "");
         if fs::symlink_metadata(&path).is_ok() {
-            let mut body = fs::read_to_string(&lock).unwrap_or_default();
-            if !body.contains("aifm-abandoned:") {
-                body.push_str("aifm-abandoned:1\n");
-                if write_abandoned(&lock, &body).is_err() {
-                    // The leftover must not stay hidden under a still-live
-                    // pid. Put it on a visible name now, or drop the lock so
-                    // the next refresh treats the name as crash recovery.
-                    reveal_abandoned_secret(&self.dir, &self.name, &path, &lock);
-                }
+            if write_abandoned(&mut self.lock, &lock, self.lock_key).is_err() {
+                // The leftover must not stay hidden under a still-live
+                // pid. Put it on a visible name now, or drop the lock so
+                // the next refresh treats the name as crash recovery.
+                // A symlink at the lock name takes this path too: writing
+                // through the name would replace the link's target.
+                reveal_abandoned_secret(&self.dir, &self.name, &path, &lock);
             }
         } else {
             let _ = fs::remove_file(lock);
@@ -1534,13 +1538,47 @@ impl Drop for HeldSecret {
     }
 }
 
+/// Appends `aifm-abandoned` on the handle opened with the lock. The path is
+/// opened only to see that it is still that file. `O_NOFOLLOW` is the same
+/// flag as `open_file`: a symlink fails the open, and a different file fails
+/// the `(dev, ino)` check. Either one skips the write. This reservation is
+/// Unix-only, so the identity is not a Windows file id.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn write_abandoned(lock: &Path, body: &str) -> io::Result<()> {
+fn write_abandoned(lock: &mut fs::File, path: &Path, key: (u64, u64)) -> io::Result<()> {
     #[cfg(test)]
     if ABANDON_WRITE_FAILS.with(std::cell::Cell::get) {
         return Err(io::Error::other("abandoned mark blocked"));
     }
-    fs::write(lock, body)
+    let opened = open_lock_nofollow(path)?;
+    if reservation_key(&opened)? != key {
+        return Err(io::Error::other("lock identity changed"));
+    }
+    use std::io::{Seek, SeekFrom, Write};
+    lock.seek(SeekFrom::Start(0))?;
+    let mut body = String::new();
+    lock.read_to_string(&mut body)?;
+    if body.contains("aifm-abandoned:") {
+        return Ok(());
+    }
+    body.push_str("aifm-abandoned:1\n");
+    lock.seek(SeekFrom::Start(0))?;
+    lock.write_all(body.as_bytes())?;
+    lock.set_len(body.len() as u64)
+}
+
+/// Opens `path` only when the last component is not a symlink. A pipe does
+/// not block. The caller compares the opened file with the lock it created.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_lock_nofollow(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    use std::os::unix::fs::OpenOptionsExt;
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("lock is not a regular file"));
+    }
+    Ok(file)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1675,10 +1713,13 @@ fn secret_file(dir: &Path, name: &std::ffi::CStr, suffix: &str) -> PathBuf {
 fn hold_secret(parent: &ParentDir) -> io::Result<HeldSecret> {
     let name = secret_name(&parent.name)?;
     let lock = secret_file(&parent.dir, &name, ".lock");
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lock)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut file = options.open(&lock)?;
     use std::io::Write;
     let mut body = crate::fs_engine::link_lock_body();
     let intended = String::from_utf8_lossy(parent.name.to_bytes());
@@ -1690,10 +1731,20 @@ fn hold_secret(parent: &ParentDir) -> io::Result<HeldSecret> {
         let _ = fs::remove_file(&lock);
         return Err(err);
     }
+    let lock_key = match reservation_key(&file) {
+        Ok(key) => key,
+        Err(err) => {
+            drop(file);
+            let _ = fs::remove_file(&lock);
+            return Err(err);
+        }
+    };
     Ok(HeldSecret {
         dir: parent.dir.clone(),
         name,
         armed: false,
+        lock: file,
+        lock_key,
     })
 }
 
@@ -4703,5 +4754,37 @@ mod tests {
             &f.root,
         );
         assert_eq!(c.copy_bytes, 0, "{:?}", c.problems);
+    }
+
+    /// Drop writes the abandoned line on the lock handle. A symlink that has
+    /// taken the lock name is not followed, and the hidden file is moved to
+    /// the public name. `fs::write` on that path would replace the user file.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_abandoned_mark_does_not_follow_a_lock_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let public = dir.join("notes.txt");
+        let parent = ParentDir::open(&public).unwrap();
+        let mut held = hold_secret(&parent).unwrap();
+        let lock = secret_file(&parent.dir, held.name(), ".lock");
+        let secret = secret_file(&parent.dir, held.name(), "");
+        fs::write(&secret, b"hidden-bytes").unwrap();
+        held.arm();
+        let user = dir.join("user-data.txt");
+        let user_bytes = b"keep-these-bytes";
+        fs::write(&user, user_bytes).unwrap();
+        fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink(&user, &lock).unwrap();
+        drop(held);
+        assert_eq!(fs::read(&user).unwrap(), user_bytes);
+        assert!(fs::symlink_metadata(&user).unwrap().is_file());
+        assert_eq!(fs::read(&public).unwrap(), b"hidden-bytes");
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.contains(".aifm-reserve-") && !name.ends_with(".lock") {
+                panic!("leftover stayed hidden at {name}");
+            }
+        }
     }
 }
