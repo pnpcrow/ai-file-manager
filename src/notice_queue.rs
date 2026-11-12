@@ -388,8 +388,6 @@ impl NoticeQueue {
         }
     }
 
-    /// The notice the slot would paint, if any. Waiting behind another, or
-    /// hidden, does not count.
     /// Replaces the text of the latest notice of `kind`.
     pub fn rewrite_kind(&mut self, kind: NoticeKind, text: String) -> bool {
         let Some(index) = self.items.iter().rposition(|item| item.kind == kind) else {
@@ -399,6 +397,8 @@ impl NoticeQueue {
         true
     }
 
+    /// The notice the slot would paint, if any. Waiting behind another, or
+    /// hidden, does not count.
     pub fn front_text(&self) -> Option<&str> {
         self.front_index()
             .map(|index| self.items[index].text.as_str())

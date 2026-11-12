@@ -12799,4 +12799,78 @@ mod range_selection_tests {
         assert!(!notices.contains("aifm-linkcopy"), "{notices}");
         assert!(notices.contains("missing-real"), "{notices}");
     }
+
+    /// A conflict apply that only fails still refreshes, and the notice names
+    /// the path left after that refresh.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_conflict_apply_names_the_link_copy_left_after_refresh() {
+        let _clear = ClearDirRename;
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::fs::create_dir(left.join("src-dir")).unwrap();
+        std::fs::write(left.join("src-dir").join("new.txt"), b"new-bytes").unwrap();
+        std::os::unix::fs::symlink("missing-real", right.join("src-dir")).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.layout.pane_orientation = PaneOrientation::SinglePane;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        let mut app = AiCommanderApp::with_config(right.clone(), cfg);
+        app.config.language = crate::config::Language::Korean;
+        let right = tab(&app, 0, 0).current_dir.clone();
+        let left_dir = left.join("src-dir");
+        let right_link = right.join("src-dir");
+        let mut dir =
+            crate::ai_needle3::Needle3Engine::analyze_conflict(&left_dir, &right_link, false, true);
+        dir.chosen_decision = crate::ai_needle3::ConflictDecision::OverwriteWithSource;
+        app.needle3.pending_conflicts = vec![dir];
+        app.needle3.open_modal = true;
+        app.needle3.active_tab = 2;
+        crate::fs_engine::fail_next_directory_rename(crate::fs_engine::block_dir_rename);
+        let ctx = egui::Context::default();
+        click_named(
+            &mut app,
+            &ctx,
+            "결정 사항 일괄 적용 실행",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        let aside = right.join("src-dir.aifm-linkkept");
+        assert_eq!(std::fs::read(aside.join("new.txt")).unwrap(), b"new-bytes");
+        let notices = app.needle3.queued_notice_texts().join("\n");
+        assert!(notices.contains(&aside.display().to_string()), "{notices}");
+        assert!(!notices.contains("aifm-linkcopy"), "{notices}");
+        assert!(notices.contains("missing-real"), "{notices}");
+    }
+
+    /// An older temp name is named on the status line and left in place.
+    #[test]
+    fn an_old_link_copy_name_is_reported_and_not_moved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"x").unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.layout.pane_orientation = PaneOrientation::SinglePane;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        let mut app = AiCommanderApp::with_config(dir.clone(), cfg);
+        std::fs::write(dir.join(".notes.txt.aifm-linkcopy-0"), b"mine").unwrap();
+        tab_mut(&mut app, 0, 0).refresh(true);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        app.show_link_copy_note(0, 0, &i18n);
+        assert_eq!(
+            std::fs::read(dir.join(".notes.txt.aifm-linkcopy-0")).unwrap(),
+            b"mine"
+        );
+        assert!(!dir.join("notes.txt").exists());
+        assert!(
+            app.status_text.contains(".notes.txt.aifm-linkcopy-0"),
+            "{}",
+            app.status_text
+        );
+    }
 }

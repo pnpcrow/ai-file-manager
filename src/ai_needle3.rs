@@ -3672,9 +3672,11 @@ impl Needle3Engine {
             )
             .clicked()
             {
-                if self.apply_conflict_resolutions(i18n) > 0 {
-                    changed = true;
-                }
+                // A failure still leaves a copy on disk. Refresh even when
+                // nothing was counted as resolved, so the notice can name the
+                // path that remains.
+                let _ = self.apply_conflict_resolutions(i18n);
+                changed = true;
             }
         });
 

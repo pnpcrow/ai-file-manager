@@ -1345,25 +1345,54 @@ impl I18n {
                 ),
             },
         };
-        if report.failed.is_empty() {
-            return base;
+        let mut text = base;
+        if !report.failed.is_empty() {
+            let failed = report.failed.join(", ");
+            let fail = match self.lang {
+                Language::Korean => format!("임시 복사본을 옮기지 못했습니다: {failed}"),
+                Language::English => format!("Could not move a temporary copy: {failed}"),
+                Language::Japanese => format!("一時コピーを移せませんでした: {failed}"),
+                Language::ChineseSimplified => format!("未能移走临时副本: {failed}"),
+                Language::Spanish => format!("No se pudo mover una copia temporal: {failed}"),
+                Language::German => {
+                    format!("Eine temporäre Kopie konnte nicht verschoben werden: {failed}")
+                }
+            };
+            text = if text.is_empty() {
+                fail
+            } else {
+                format!("{text} {fail}")
+            };
         }
-        let failed = report.failed.join(", ");
-        let fail = match self.lang {
-            Language::Korean => format!("임시 복사본을 옮기지 못했습니다: {failed}"),
-            Language::English => format!("Could not move a temporary copy: {failed}"),
-            Language::Japanese => format!("一時コピーを移せませんでした: {failed}"),
-            Language::ChineseSimplified => format!("未能移走临时副本: {failed}"),
-            Language::Spanish => format!("No se pudo mover una copia temporal: {failed}"),
-            Language::German => {
-                format!("Eine temporäre Kopie konnte nicht verschoben werden: {failed}")
-            }
-        };
-        if base.is_empty() {
-            fail
-        } else {
-            format!("{base} {fail}")
+        if !report.legacy.is_empty() {
+            let names = report.legacy.join(", ");
+            let note = match self.lang {
+                Language::Korean => {
+                    format!("예전 임시 이름처럼 보여 그대로 두었습니다: {names}")
+                }
+                Language::English => {
+                    format!("Left a file that looks like an older temporary name: {names}")
+                }
+                Language::Japanese => {
+                    format!("古い一時名に見えるファイルはそのままにしました: {names}")
+                }
+                Language::ChineseSimplified => {
+                    format!("有文件看起来像旧的临时名，已保持原样: {names}")
+                }
+                Language::Spanish => {
+                    format!("Se dejó un archivo que parece un nombre temporal antiguo: {names}")
+                }
+                Language::German => format!(
+                    "Eine Datei, die wie ein älterer temporärer Name aussieht, blieb liegen: {names}"
+                ),
+            };
+            text = if text.is_empty() {
+                note
+            } else {
+                format!("{text} {note}")
+            };
         }
+        text
     }
 
     /// Overwrites skipped because the volume gave no file id to recheck.
@@ -3367,6 +3396,7 @@ mod u2_tests {
             restored: vec!["notes.txt".to_string()],
             aside: Vec::new(),
             failed: Vec::new(),
+            legacy: Vec::new(),
         };
         let aside = LinkCopyReclaim {
             restored: Vec::new(),
@@ -3375,6 +3405,7 @@ mod u2_tests {
                 "notes.txt.aifm-linkkept".to_string(),
             )],
             failed: Vec::new(),
+            legacy: Vec::new(),
         };
         let lost = [
             "링크 link-dir로 복사를 끝내지 못했습니다. 임시 복사본이 사라져 링크는 그대로 두었습니다.",
@@ -3383,6 +3414,14 @@ mod u2_tests {
             "未能完成向链接 link-dir 的复制。临时副本已消失，链接保持原样。",
             "No se pudo terminar la copia sobre el enlace link-dir. La copia temporal desapareció, así que el enlace sigue igual.",
             "Das Kopieren auf den Link link-dir konnte nicht abgeschlossen werden. Die temporäre Kopie ist verschwunden, der Link bleibt unverändert.",
+        ];
+        let older = [
+            "예전 임시 이름처럼 보여 그대로 두었습니다: .backup.aifm-linkcopy-2024",
+            "Left a file that looks like an older temporary name: .backup.aifm-linkcopy-2024",
+            "古い一時名に見えるファイルはそのままにしました: .backup.aifm-linkcopy-2024",
+            "有文件看起来像旧的临时名，已保持原样: .backup.aifm-linkcopy-2024",
+            "Se dejó un archivo que parece un nombre temporal antiguo: .backup.aifm-linkcopy-2024",
+            "Eine Datei, die wie ein älterer temporärer Name aussieht, blieb liegen: .backup.aifm-linkcopy-2024",
         ];
         for (index, lang) in ALL.iter().enumerate() {
             let i18n = I18n::new(*lang);
@@ -3407,6 +3446,7 @@ mod u2_tests {
                 restored: Vec::new(),
                 aside: Vec::new(),
                 failed: vec![".notes.txt.aifm-linkcopy-aifmv1-1-1-0".to_string()],
+                legacy: Vec::new(),
             };
             let stuck = i18n.status_link_copy_reclaimed(&failed);
             assert!(
@@ -3419,6 +3459,18 @@ mod u2_tests {
                 lost[index],
                 "{lang:?}"
             );
+            let legacy = LinkCopyReclaim {
+                restored: Vec::new(),
+                aside: Vec::new(),
+                failed: Vec::new(),
+                legacy: vec![".backup.aifm-linkcopy-2024".to_string()],
+            };
+            assert_eq!(
+                i18n.status_link_copy_reclaimed(&legacy),
+                older[index],
+                "{lang:?}"
+            );
+            assert_ne!(older[index], back, "{lang:?}");
         }
         for (i, a) in kept.iter().enumerate() {
             for b in &kept[i + 1..] {

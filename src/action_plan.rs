@@ -1190,12 +1190,27 @@ fn kept(p: fs::Permissions) -> fs::Permissions {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static RENAME_NEW_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The Linux `rename_new` path treats the flag as unsupported until cleared.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn force_rename_new_fallback(on: bool) {
+    RENAME_NEW_FALLBACK.with(|slot| slot.set(on));
+}
+
 /// A rename that fails when something is at `to`, without a gap between the check
 /// and the rename where the platform allows.
 #[cfg(target_os = "linux")]
 pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
+    #[cfg(test)]
+    if RENAME_NEW_FALLBACK.with(std::cell::Cell::get) {
+        return rename_new_result(from, to, io::Error::from_raw_os_error(libc::ENOSYS));
+    }
     let f = CString::new(from.as_os_str().as_bytes())?;
     let t = CString::new(to.as_os_str().as_bytes())?;
     // SAFETY: two NUL-terminated paths that live across the call.
@@ -1212,11 +1227,15 @@ pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     if r == 0 {
         return Ok(());
     }
-    let e = io::Error::last_os_error();
-    match e.raw_os_error() {
-        // The file system or kernel does not know the flag.
+    rename_new_result(from, to, io::Error::last_os_error())
+}
+
+/// `ENOSYS` and `EINVAL` mean the flag is missing, so the checked rename runs.
+#[cfg(target_os = "linux")]
+fn rename_new_result(from: &Path, to: &Path, err: io::Error) -> io::Result<()> {
+    match err.raw_os_error() {
         Some(libc::EINVAL) | Some(libc::ENOSYS) => checked_rename(from, to),
-        _ => Err(e),
+        _ => Err(err),
     }
 }
 
