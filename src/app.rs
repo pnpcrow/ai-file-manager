@@ -7,9 +7,9 @@ use crate::config::{
 use crate::fs_engine::{
     combine_file_parts, compare_directories, compare_two_files, compute_checksums,
     copy_path_recursive, create_directory, create_empty_or_text_file, delete_path, format_bytes,
-    list_available_drives, move_path, pack_to_zip, same_listed_entry, search_files_recursive,
-    split_file_into_parts, unpack_zip, DirSyncEntry, FileCategory, FileChecksumInfo,
-    FileCompareResult, FileEntry, SearchResultItem, SyncStatus,
+    list_available_drives, move_path, pack_to_zip, path_present, pick_listed_path,
+    same_listed_entry, search_files_recursive, split_file_into_parts, unpack_zip, DirSyncEntry,
+    FileCategory, FileChecksumInfo, FileCompareResult, FileEntry, SearchResultItem, SyncStatus,
 };
 use crate::i18n::I18n;
 use crate::image_editor::render_image_context_menu;
@@ -80,7 +80,7 @@ fn delete_question(reach: &DeleteTargets) -> DeleteSentence {
         DeleteTargets::AlreadyGone => DeleteSentence::AlreadyGone,
         DeleteTargets::LeftTheList => DeleteSentence::LeftTheList,
         DeleteTargets::Paths(paths) => {
-            let present = paths.iter().filter(|path| path.exists()).count();
+            let present = paths.iter().filter(|path| path_present(path)).count();
             if present == 0 {
                 DeleteSentence::AlreadyGone
             } else {
@@ -101,15 +101,17 @@ fn delete_is_offered(reach: &DeleteTargets) -> bool {
 /// "deleted 0".
 /// The list row `stored` names, if it is still in `tab`. Parent `..` is not a file.
 fn listed_entry_path(tab: &crate::tabs_windows::TabState, stored: &Path) -> Option<PathBuf> {
-    for entry in &tab.entries {
-        if entry.category == FileCategory::ParentDir {
-            continue;
-        }
-        if same_listed_entry(stored, &entry.path) {
-            return Some(entry.path.clone());
-        }
-    }
-    None
+    let listed: Vec<&Path> = tab
+        .entries
+        .iter()
+        .filter(|entry| entry.category != FileCategory::ParentDir)
+        .map(|entry| entry.path.as_path())
+        .collect();
+    // Exact spelling wins inside `pick_listed_path`. A case-only candidate is
+    // returned only when that spelling is absent. On Unix it still has to be
+    // the same entry, so a case-sensitive folder does not fold `A` into `a`.
+    let picked = pick_listed_path(stored, &listed)?;
+    same_listed_entry(stored, picked).then(|| picked.to_path_buf())
 }
 
 fn push_unique_path(out: &mut Vec<PathBuf>, path: PathBuf) {
@@ -126,12 +128,12 @@ fn delete_card_missing(stored: &Path, reach: &DeleteTargets) -> bool {
     match reach {
         DeleteTargets::Paths(paths) => {
             if let Some(resolved) = paths.iter().find(|path| same_listed_entry(stored, path)) {
-                !resolved.exists()
+                !path_present(resolved)
             } else {
-                !stored.exists()
+                !path_present(stored)
             }
         }
-        _ => !stored.exists(),
+        _ => !path_present(stored),
     }
 }
 
@@ -812,7 +814,7 @@ impl AiCommanderApp {
         match reached {
             None => DeleteTargets::TabMissing,
             Some(paths) if paths.is_empty() => {
-                let gone = !targets.is_empty() && targets.iter().all(|path| !path.exists());
+                let gone = !targets.is_empty() && targets.iter().all(|path| !path_present(path));
                 if gone {
                     DeleteTargets::AlreadyGone
                 } else {
@@ -11011,6 +11013,46 @@ mod range_selection_tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"keep-target");
         assert!(tmp.path().join("files").join("a.txt").exists());
         assert_eq!(app.status_text, i18n.status_deleted(1));
+    }
+
+    /// The link was listed while its target existed. The target is then
+    /// removed, so `exists` would call the link already gone. Confirm still
+    /// counts the link and removes the link itself.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_is_deleted_and_counted() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let target = tmp.path().join("link-target.txt");
+        std::fs::write(&target, b"gone-soon").unwrap();
+        let link = tmp.path().join("files").join("dangling.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        tab_mut(&mut app, 0, 0).refresh(false);
+        open_marked_delete(&mut app, &ctx, &["dangling.txt"]);
+        std::fs::remove_file(&target).unwrap();
+        assert!(!link.exists(), "exists followed the missing target");
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let asked = shown_text(&mut app, &ctx);
+        assert!(
+            asked
+                .iter()
+                .any(|text| text == &i18n.dlg_delete_question(1)),
+            "the dangling link was not counted: {asked:?}"
+        );
+        assert!(
+            !asked
+                .iter()
+                .any(|text| text == i18n.delete_already_missing()),
+            "the dangling link was marked already gone: {asked:?}"
+        );
+        confirm_delete(&mut app, &ctx);
+        assert!(
+            std::fs::symlink_metadata(&link).is_err(),
+            "the dangling link was not deleted"
+        );
+        assert_eq!(app.status_text, i18n.status_deleted(1));
+        assert!(tmp.path().join("files").join("a.txt").exists());
     }
 
     /// The path of the file a link points at is not the link's row.

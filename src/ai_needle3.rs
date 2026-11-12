@@ -366,8 +366,13 @@ pub struct ConflictItemAnalysis {
 }
 
 /// The source is missing or is another file, or an overwrite's destination
-/// changed after the analysis. A chosen skip is not this.
+/// changed after the analysis. An overwrite also refuses a stamp that has
+/// only a size and a modified time. A chosen skip is not this.
 fn conflict_paths_changed(item: &ConflictItemAnalysis) -> bool {
+    if item.chosen_decision == ConflictDecision::OverwriteWithSource && !stamps_have_identity(item)
+    {
+        return true;
+    }
     let source_same = item
         .source_stamp
         .as_ref()
@@ -382,6 +387,18 @@ fn conflict_paths_changed(item: &ConflictItemAnalysis) -> bool {
         .dest_stamp
         .as_ref()
         .is_some_and(|stamp| stamp.unchanged(&item.dest_path))
+}
+
+/// Both sides have a device and inode, or a Windows file id. Size and
+/// modified time can match a different file, so they do not allow an overwrite.
+fn stamps_have_identity(item: &ConflictItemAnalysis) -> bool {
+    item.source_stamp
+        .as_ref()
+        .is_some_and(EntryStamp::has_identity)
+        && item
+            .dest_stamp
+            .as_ref()
+            .is_some_and(EntryStamp::has_identity)
 }
 
 fn conflict_result_notice(
@@ -2288,6 +2305,14 @@ impl Needle3Engine {
             // Skip was chosen on purpose. A file that changed while this dialog
             // was open is not moved or copied, and `move_path` itself still
             // replaces a destination when called directly.
+            //
+            // The check and the move or copy are not one operation. A file can
+            // still be replaced after this check and before the system call.
+            // What this stops is a choice made against a file that had already
+            // changed. Without a file id, size and modified time are not enough
+            // to know an overwrite still names that file, so that overwrite is
+            // refused. A destination symlink is removed before the copy, so
+            // the write hits the link the stamp recorded and not its target.
             if item.chosen_decision != ConflictDecision::Skip && conflict_paths_changed(&item) {
                 skipped_changed += 1;
                 continue;
@@ -8940,6 +8965,35 @@ mod tests {
         let i18n = I18n::new(crate::config::Language::Korean);
         assert!(line.contains(&i18n.status_conflicts_changed(1)), "{line}");
         assert!(line.contains(&i18n.status_conflicts_resolved(1)), "{line}");
+    }
+
+    /// No file id: size and modified time are not enough to overwrite.
+    /// The bytes that were there stay, and the status counts a skip.
+    #[test]
+    fn an_overwrite_without_a_file_id_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        let src = left.join("a.txt");
+        let dst = right.join("a.txt");
+        fs::write(&src, b"source-a").unwrap();
+        fs::write(&dst, b"dest-a-longer").unwrap();
+        let mut item = conflict_item(&src, &dst, false, ConflictDecision::OverwriteWithSource);
+        assert!(
+            item.source_stamp
+                .as_ref()
+                .is_some_and(EntryStamp::has_identity),
+            "the test file had no id to strip"
+        );
+        item.source_stamp = item.source_stamp.map(EntryStamp::without_identity);
+        item.dest_stamp = item.dest_stamp.map(EntryStamp::without_identity);
+        let line = apply_ko(vec![item]);
+        assert_eq!(fs::read(&src).unwrap(), b"source-a");
+        assert_eq!(fs::read(&dst).unwrap(), b"dest-a-longer");
+        let i18n = I18n::new(crate::config::Language::Korean);
+        assert_eq!(line, i18n.status_conflicts_changed(1));
     }
 
     /// Editing the same file is not a different file. The move still replaces

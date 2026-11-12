@@ -355,6 +355,11 @@ pub fn copy_path_recursive(src: &Path, dst: &Path) -> Result<u64, String> {
     if !src.exists() {
         return Err(format!("Source does not exist: {}", src.display()));
     }
+    // `fs::copy` follows a symlink and would overwrite the other file. The
+    // conflict stamp is this link (`symlink_metadata`), so the link is removed
+    // and the copy lands on this path. The check and the write then name the
+    // same entry. They are still two steps: the path can change in between.
+    remove_destination_symlink(dst)?;
     if src.is_dir() {
         fs::create_dir_all(dst).map_err(|e| e.to_string())?;
         let mut total_bytes = 0;
@@ -505,12 +510,14 @@ fn same_entry(_: &Path, _: &Path) -> bool {
 
 /// Whether `stored` and `listed` are one directory entry.
 ///
-/// A trailing separator is only spelling: `a.txt` and `a.txt/` compare equal
-/// here, and the caller deletes `listed` (the row's path). A symlink is not
-/// followed, so the link matches the row named for the link and not the file
-/// it points at. On Windows the path is compared without case, the same
-/// criterion [`rename_problem`] uses next to [`same_entry`]. On Unix
-/// [`same_entry`] matches a case-only spelling of one inode.
+/// A trailing separator and a `.` component are only spelling: `a.txt`,
+/// `a.txt/`, and `./a.txt` compare equal here, and the caller deletes
+/// `listed` (the row's path). A symlink is not followed, so the link matches
+/// the row named for the link and not the file it points at. On Windows the
+/// path is compared without case, the same criterion [`rename_problem`] uses
+/// next to [`same_entry`]. On Unix [`same_entry`] matches a case-only
+/// spelling of one inode. A folder that holds both spellings is chosen by
+/// [`pick_listed_path`], which keeps the exact spelling.
 pub(crate) fn same_listed_entry(stored: &Path, listed: &Path) -> bool {
     let stored = lexical_path(stored);
     let listed = lexical_path(listed);
@@ -519,13 +526,44 @@ pub(crate) fn same_listed_entry(stored: &Path, listed: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
-        eq_ignore_case(&stored, &listed)
+        paths_match_ignore_case(&stored, &listed)
     }
     #[cfg(unix)]
     {
         // `stored` is the other spelling. `listed` is the row.
         same_entry(&listed, &stored)
     }
+}
+
+/// The listed path `stored` names.
+///
+/// Exact spelling wins, once a trailing separator and `.` are dropped. A
+/// case-only spelling is used only when no listed path spells it exactly, so
+/// `a.txt` and `A.txt` in one folder stay two files. This does not ask the
+/// volume whether it keeps case: the caller has the names in the list.
+pub(crate) fn pick_listed_path<'a>(stored: &Path, listed: &[&'a Path]) -> Option<&'a Path> {
+    let stored = lexical_path(stored);
+    let mut case_only = None;
+    for path in listed {
+        let spelled = lexical_path(path);
+        if spelled == stored {
+            return Some(*path);
+        }
+        if case_only.is_none() && paths_match_ignore_case(&spelled, &stored) {
+            case_only = Some(*path);
+        }
+    }
+    case_only
+}
+
+fn paths_match_ignore_case(a: &Path, b: &Path) -> bool {
+    let left: Vec<_> = a.components().collect();
+    let right: Vec<_> = b.components().collect();
+    left.len() == right.len()
+        && left.iter().zip(&right).all(|(left, right)| {
+            left.as_os_str().to_string_lossy().to_lowercase()
+                == right.as_os_str().to_string_lossy().to_lowercase()
+        })
 }
 
 /// Drops a trailing separator and a `.` component. Does not follow links or
@@ -536,24 +574,13 @@ fn lexical_path(path: &Path) -> PathBuf {
         .collect()
 }
 
-#[cfg(not(unix))]
-fn eq_ignore_case(a: &Path, b: &Path) -> bool {
-    let left: Vec<_> = a.components().collect();
-    let right: Vec<_> = b.components().collect();
-    if left.len() != right.len() {
-        return false;
-    }
-    left.iter().zip(&right).all(|(left, right)| {
-        left.as_os_str().to_string_lossy().to_lowercase()
-            == right.as_os_str().to_string_lossy().to_lowercase()
-    })
-}
-
 /// Who a path named when a conflict was recorded.
 ///
-/// Unix keeps the device and inode. Windows keeps the file id when the
-/// volume gives one. Otherwise the size and modified time stand in. A
-/// symlink is the link itself: the target is not what gets recorded.
+/// Unix keeps the device and inode. Windows keeps the 128-bit file id when
+/// the volume gives one. A 64-bit index is not kept: on ReFS that value drops
+/// the high half, so it is not an id. Otherwise the size and modified time
+/// stand in, and an overwrite that has only those is refused. A symlink is
+/// the link itself: the target is not what gets recorded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryStamp {
     key: Option<EntryKey>,
@@ -566,7 +593,7 @@ enum EntryKey {
     #[cfg(unix)]
     DevIno(u64, u64),
     #[cfg(windows)]
-    FileId { volume: u32, index: u64 },
+    FileId { volume: u64, file_id: [u8; 16] },
 }
 
 impl EntryStamp {
@@ -577,6 +604,19 @@ impl EntryStamp {
             size: meta.len(),
             modified: meta.modified().ok(),
         })
+    }
+
+    /// A device and inode, or a Windows file id. Size and modified time are
+    /// not this. An overwrite needs it.
+    pub(crate) fn has_identity(&self) -> bool {
+        self.key.is_some()
+    }
+
+    /// Drops the file id so a test can take the size and modified-time path.
+    #[cfg(test)]
+    pub(crate) fn without_identity(mut self) -> Self {
+        self.key = None;
+        self
     }
 
     /// `path` is still this file. Missing is not. Another file at the same
@@ -612,82 +652,65 @@ fn entry_key(_path: &Path, meta: &fs::Metadata) -> Option<EntryKey> {
 }
 
 /// `MetadataExt::volume_serial_number` and `file_index` are unstable on
-/// 1.88 (`windows_by_handle`). The file id comes from `GetFileInformationByHandle`
-/// instead. The open does not follow a reparse point, so a symlink is the link.
-/// A failure leaves no id, and the size plus modified time stand in.
+/// 1.88 (`windows_by_handle`). The id is `FileIdInfo` from
+/// `GetFileInformationByHandleEx`: 128 bits, so a ReFS id is not cut down to
+/// the 64-bit index `GetFileInformationByHandle` would return. That shorter
+/// index is not an id. The open does not follow a reparse point, so a symlink
+/// is the link. A failure or an all-zero id leaves no id, and the size plus
+/// modified time stand in.
 #[cfg(windows)]
 fn entry_key(path: &Path, _meta: &fs::Metadata) -> Option<EntryKey> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    /// `FILE_INFO_BY_HANDLE_CLASS::FileIdInfo`.
+    const FILE_ID_INFO_CLASS: i32 = 18;
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
         .ok()?;
-    let mut info = ByHandleFileInformation::zeroed();
-    // `info` is a fully initialized C struct. The call writes the file id into it.
-    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
-    if ok == 0 {
+    let mut info = FileIdInfo {
+        volume: 0,
+        file_id: [0; 16],
+    };
+    // `info` is a fully initialized C struct. The call writes the 128-bit id.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FILE_ID_INFO_CLASS,
+            &mut info as *mut FileIdInfo as *mut std::ffi::c_void,
+            24,
+        )
+    };
+    if ok == 0 || info.file_id == [0; 16] {
         return None;
     }
-    let index = (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low);
     Some(EntryKey::FileId {
-        volume: info.volume_serial_number,
-        index,
+        volume: info.volume,
+        file_id: info.file_id,
     })
 }
 
 #[cfg(windows)]
 #[repr(C)]
-struct FileTime {
-    low: u32,
-    high: u32,
+struct FileIdInfo {
+    volume: u64,
+    file_id: [u8; 16],
 }
 
 #[cfg(windows)]
-#[repr(C)]
-struct ByHandleFileInformation {
-    file_attributes: u32,
-    creation_time: FileTime,
-    last_access_time: FileTime,
-    last_write_time: FileTime,
-    volume_serial_number: u32,
-    file_size_high: u32,
-    file_size_low: u32,
-    number_of_links: u32,
-    file_index_high: u32,
-    file_index_low: u32,
-}
-
-#[cfg(windows)]
-impl ByHandleFileInformation {
-    fn zeroed() -> Self {
-        Self {
-            file_attributes: 0,
-            creation_time: FileTime { low: 0, high: 0 },
-            last_access_time: FileTime { low: 0, high: 0 },
-            last_write_time: FileTime { low: 0, high: 0 },
-            volume_serial_number: 0,
-            file_size_high: 0,
-            file_size_low: 0,
-            number_of_links: 0,
-            file_index_high: 0,
-            file_index_low: 0,
-        }
-    }
-}
-
-#[cfg(windows)]
-const _: () = assert!(std::mem::size_of::<ByHandleFileInformation>() == 52);
+const _: () = assert!(std::mem::size_of::<FileIdInfo>() == 24);
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
-    fn GetFileInformationByHandle(
+    fn GetFileInformationByHandleEx(
         file: *mut std::ffi::c_void,
-        info: *mut ByHandleFileInformation,
+        class: i32,
+        info: *mut std::ffi::c_void,
+        size: u32,
     ) -> i32;
 }
 
@@ -696,12 +719,63 @@ fn entry_key(_path: &Path, _meta: &fs::Metadata) -> Option<EntryKey> {
     None
 }
 
-/// `Ok(true)` is a file this call removed. `Ok(false)` means it was already gone.
-pub fn delete_path(target: &Path) -> Result<bool, String> {
-    if !target.exists() {
-        return Ok(false);
+/// The path is present as itself. A symlink counts even when its target is gone.
+/// [`Path::exists`] follows the link and would say the link is missing.
+pub(crate) fn path_present(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+fn remove_destination_symlink(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if is_link(&meta) => remove_symlink(path, &meta),
+        _ => Ok(()),
     }
-    if target.is_dir() {
+}
+
+fn is_link(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        let kind = meta.file_type();
+        return kind.is_symlink_dir() || kind.is_symlink_file();
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// Removes the link, not the file it points at. A Windows directory link is
+/// removed with `remove_dir`, which does not delete the directory.
+fn remove_symlink(path: &Path, meta: &fs::Metadata) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        if meta.file_type().is_symlink_dir() {
+            return fs::remove_dir(path)
+                .map_err(|e| format!("Failed to remove link {}: {e}", path.display()));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = meta;
+    fs::remove_file(path).map_err(|e| format!("Failed to remove link {}: {e}", path.display()))
+}
+
+/// `Ok(true)` is a file this call removed. `Ok(false)` means it was already gone.
+/// A symlink is removed as the link. `exists` follows, so a link whose target
+/// is gone would otherwise be reported as already missing and left in place.
+pub fn delete_path(target: &Path) -> Result<bool, String> {
+    let meta = match fs::symlink_metadata(target) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("Failed to remove {}: {e}", target.display())),
+    };
+    if is_link(&meta) {
+        remove_symlink(target, &meta)?;
+        return Ok(true);
+    }
+    if meta.is_dir() {
         fs::remove_dir_all(target)
             .map_err(|e| format!("Failed to remove dir {}: {}", target.display(), e))?;
     } else {
@@ -1373,6 +1447,84 @@ mod listed_entry_tests {
         );
         assert!(EntryStamp::capture(&tmp.path().join("missing")).is_none());
         assert!(!stamp.same_file(&tmp.path().join("gone.txt")));
+    }
+
+    #[test]
+    fn a_dot_slash_prefix_is_the_same_listed_entry() {
+        let file = Path::new("dir/a.txt");
+        let prefixed = Path::new("./dir/a.txt");
+        assert_ne!(file, prefixed);
+        assert!(same_listed_entry(prefixed, file));
+        assert!(same_listed_entry(file, prefixed));
+        assert_eq!(pick_listed_path(prefixed, &[file]), Some(file));
+        assert_eq!(pick_listed_path(file, &[prefixed]), Some(prefixed));
+    }
+
+    /// `a.txt` and `A.txt` in one list stay distinct. The exact spelling is
+    /// the row, even on a volume that would otherwise ignore case.
+    #[test]
+    fn an_exact_spelling_is_chosen_before_a_case_only_name() {
+        let lower = Path::new("folder/a.txt");
+        let upper = Path::new("folder/A.txt");
+        let listed = [lower, upper];
+        assert_eq!(
+            pick_listed_path(Path::new("folder/a.txt"), &listed),
+            Some(lower)
+        );
+        assert_eq!(
+            pick_listed_path(Path::new("folder/A.txt"), &listed),
+            Some(upper)
+        );
+        assert_eq!(
+            pick_listed_path(Path::new("./folder/a.txt"), &listed),
+            Some(lower)
+        );
+    }
+
+    /// No exact spelling: a case-only name is the row. A different name is not.
+    #[test]
+    fn a_case_only_name_is_used_only_when_no_spelling_matches() {
+        let lower = Path::new("folder/a.txt");
+        assert_eq!(
+            pick_listed_path(Path::new("folder/A.TXT"), &[lower]),
+            Some(lower)
+        );
+        assert!(pick_listed_path(Path::new("folder/b.txt"), &[lower]).is_none());
+    }
+
+    /// A link whose target is gone is still the link. `exists` follows and
+    /// would leave it in place.
+    #[cfg(unix)]
+    #[test]
+    fn delete_path_removes_a_dangling_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let link = tmp.path().join("gone-link");
+        std::os::unix::fs::symlink(tmp.path().join("missing"), &link).unwrap();
+        assert!(!link.exists());
+        assert!(path_present(&link));
+        assert!(delete_path(&link).unwrap());
+        assert!(!path_present(&link));
+        assert!(!delete_path(&link).unwrap());
+    }
+
+    /// Copying onto a symlink replaces the link. The file it points at stays.
+    #[cfg(unix)]
+    #[test]
+    fn copying_onto_a_symlink_replaces_the_link_and_leaves_its_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real.txt");
+        let link = tmp.path().join("link.txt");
+        let src = tmp.path().join("src.txt");
+        fs::write(&real, b"keep-target").unwrap();
+        fs::write(&src, b"new-bytes").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        copy_path_recursive(&src, &link).unwrap();
+        assert_eq!(fs::read(&real).unwrap(), b"keep-target");
+        assert_eq!(fs::read(&link).unwrap(), b"new-bytes");
+        assert!(!fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 
     /// The dialog re-check is not this function. A plain move still replaces.
