@@ -1227,6 +1227,28 @@ impl I18n {
         }
     }
 
+    /// Overwrites skipped because the volume gave no file id to recheck.
+    /// FAT, exFAT, and some network volumes are in this set. The files were
+    /// not reported as changed.
+    pub fn status_conflicts_unidentified(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("파일 ID를 확인할 수 없어 건너뛴 항목 {n}개"),
+            Language::English => {
+                format!("Skipped {n} item(s) whose file id could not be confirmed")
+            }
+            Language::Japanese => {
+                format!("ファイル ID を確認できないためスキップした項目 {n} 件")
+            }
+            Language::ChineseSimplified => format!("因无法确认文件 ID 而跳过 {n} 项"),
+            Language::Spanish => {
+                format!("{n} elemento(s) omitidos porque no se pudo confirmar el id de archivo")
+            }
+            Language::German => format!(
+                "{n} Element(e) übersprungen, weil die Datei-ID nicht bestätigt werden konnte"
+            ),
+        }
+    }
+
     /// Why the rename dialog cannot use the name typed.
     pub fn rename_error(&self, e: &crate::fs_engine::RenameError) -> String {
         use crate::fs_engine::RenameError as E;
@@ -2716,6 +2738,14 @@ mod u2_tests {
             "2 elemento(s) omitidos porque cambiaron",
             "2 Element(e) übersprungen, weil sie sich geändert haben",
         ];
+        let unidentified = [
+            "파일 ID를 확인할 수 없어 건너뛴 항목 2개",
+            "Skipped 2 item(s) whose file id could not be confirmed",
+            "ファイル ID を確認できないためスキップした項目 2 件",
+            "因无法确认文件 ID 而跳过 2 项",
+            "2 elemento(s) omitidos porque no se pudo confirmar el id de archivo",
+            "2 Element(e) übersprungen, weil die Datei-ID nicht bestätigt werden konnte",
+        ];
         for (index, lang) in ALL.iter().enumerate() {
             let i18n = I18n::new(*lang);
             assert_eq!(
@@ -2729,11 +2759,23 @@ mod u2_tests {
                 "{lang:?}"
             );
             assert_eq!(i18n.status_conflicts_changed(2), changed[index], "{lang:?}");
+            assert_eq!(
+                i18n.status_conflicts_unidentified(2),
+                unidentified[index],
+                "{lang:?}"
+            );
             assert!(changed[index].contains('2'), "{lang:?}");
+            assert!(unidentified[index].contains('2'), "{lang:?}");
             assert_ne!(changed[index], resolved[index], "{lang:?}");
+            assert_ne!(unidentified[index], changed[index], "{lang:?}");
         }
         for (i, a) in changed.iter().enumerate() {
             for b in &changed[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        for (i, a) in unidentified.iter().enumerate() {
+            for b in &unidentified[i + 1..] {
                 assert_ne!(a, b);
             }
         }

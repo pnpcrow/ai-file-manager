@@ -365,28 +365,41 @@ pub struct ConflictItemAnalysis {
     pub explanation: String,
 }
 
+/// Why apply will not move or copy this conflict.
+enum ConflictSkip {
+    /// The recorded file is missing or a different file is there now.
+    Changed,
+    /// An overwrite has no file id (FAT, exFAT, some network volumes).
+    Unidentified,
+}
+
 /// The source is missing or is another file, or an overwrite's destination
 /// changed after the analysis. An overwrite also refuses a stamp that has
 /// only a size and a modified time. A chosen skip is not this.
-fn conflict_paths_changed(item: &ConflictItemAnalysis) -> bool {
+fn conflict_skip(item: &ConflictItemAnalysis) -> Option<ConflictSkip> {
     if item.chosen_decision == ConflictDecision::OverwriteWithSource && !stamps_have_identity(item)
     {
-        return true;
+        return Some(ConflictSkip::Unidentified);
     }
     let source_same = item
         .source_stamp
         .as_ref()
         .is_some_and(|stamp| stamp.same_file(&item.source_path));
     if !source_same {
-        return true;
+        return Some(ConflictSkip::Changed);
     }
     if item.chosen_decision != ConflictDecision::OverwriteWithSource {
-        return false;
+        return None;
     }
-    !item
+    if item
         .dest_stamp
         .as_ref()
         .is_some_and(|stamp| stamp.unchanged(&item.dest_path))
+    {
+        None
+    } else {
+        Some(ConflictSkip::Changed)
+    }
 }
 
 /// Both sides have a device and inode, or a Windows file id. Size and
@@ -405,23 +418,21 @@ fn conflict_result_notice(
     i18n: &I18n,
     resolved: usize,
     skipped_changed: usize,
+    skipped_unidentified: usize,
     failed: &[String],
 ) -> (NoticeClass, bool, String) {
-    if failed.is_empty() && resolved == 0 && skipped_changed > 0 {
-        return (
-            NoticeClass::Success,
-            false,
-            i18n.status_conflicts_changed(skipped_changed),
-        );
+    let skips = conflict_skip_text(i18n, skipped_changed, skipped_unidentified);
+    if failed.is_empty() && resolved == 0 && !skips.is_empty() {
+        return (NoticeClass::Success, false, skips);
     }
     let mut text = if failed.is_empty() {
         i18n.status_conflicts_resolved(resolved)
     } else {
         i18n.status_conflicts_partial(resolved, &failed.join(", "))
     };
-    if skipped_changed > 0 {
+    if !skips.is_empty() {
         text.push(' ');
-        text.push_str(&i18n.status_conflicts_changed(skipped_changed));
+        text.push_str(&skips);
     }
     let class = if failed.is_empty() {
         NoticeClass::Success
@@ -429,6 +440,20 @@ fn conflict_result_notice(
         NoticeClass::Attention
     };
     (class, !failed.is_empty(), text)
+}
+
+fn conflict_skip_text(i18n: &I18n, skipped_changed: usize, skipped_unidentified: usize) -> String {
+    let mut text = String::new();
+    if skipped_changed > 0 {
+        text.push_str(&i18n.status_conflicts_changed(skipped_changed));
+    }
+    if skipped_unidentified > 0 {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(&i18n.status_conflicts_unidentified(skipped_unidentified));
+    }
+    text
 }
 
 pub struct Needle3Engine {
@@ -2298,6 +2323,7 @@ impl Needle3Engine {
     pub fn apply_conflict_resolutions(&mut self, i18n: &I18n) -> usize {
         let mut resolved = 0usize;
         let mut skipped_changed = 0usize;
+        let mut skipped_unidentified = 0usize;
         let mut failed_names = Vec::new();
         let items = std::mem::take(&mut self.pending_conflicts);
 
@@ -2311,11 +2337,22 @@ impl Needle3Engine {
             // What this stops is a choice made against a file that had already
             // changed. Without a file id, size and modified time are not enough
             // to know an overwrite still names that file, so that overwrite is
-            // refused. A destination symlink is removed before the copy, so
-            // the write hits the link the stamp recorded and not its target.
-            if item.chosen_decision != ConflictDecision::Skip && conflict_paths_changed(&item) {
-                skipped_changed += 1;
-                continue;
+            // refused. A destination symlink is not written through. The copy
+            // is staged beside the link and renamed onto it, which replaces
+            // the link itself and leaves the file it pointed at. A failed copy
+            // deletes only the temporary name and leaves the link.
+            if item.chosen_decision != ConflictDecision::Skip {
+                match conflict_skip(&item) {
+                    Some(ConflictSkip::Changed) => {
+                        skipped_changed += 1;
+                        continue;
+                    }
+                    Some(ConflictSkip::Unidentified) => {
+                        skipped_unidentified += 1;
+                        continue;
+                    }
+                    None => {}
+                }
             }
             match item.chosen_decision {
                 ConflictDecision::Skip => {
@@ -2349,8 +2386,13 @@ impl Needle3Engine {
             }
         }
 
-        let (class, persist, text) =
-            conflict_result_notice(i18n, resolved, skipped_changed, &failed_names);
+        let (class, persist, text) = conflict_result_notice(
+            i18n,
+            resolved,
+            skipped_changed,
+            skipped_unidentified,
+            &failed_names,
+        );
         self.post_notice(Post {
             kind: NoticeKind::ConflictResolved,
             class,
@@ -8993,7 +9035,51 @@ mod tests {
         assert_eq!(fs::read(&src).unwrap(), b"source-a");
         assert_eq!(fs::read(&dst).unwrap(), b"dest-a-longer");
         let i18n = I18n::new(crate::config::Language::Korean);
-        assert_eq!(line, i18n.status_conflicts_changed(1));
+        assert_eq!(line, i18n.status_conflicts_unidentified(1));
+        assert!(!line.contains(&i18n.status_conflicts_changed(1)));
+    }
+
+    /// A file that changed and a file with no id are both skipped, and the
+    /// status names the two reasons apart.
+    #[test]
+    fn a_changed_file_and_an_unconfirmed_id_are_named_apart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        let changed_src = left.join("a.txt");
+        let changed_dst = right.join("a.txt");
+        let bare_src = left.join("b.txt");
+        let bare_dst = right.join("b.txt");
+        fs::write(&changed_src, b"source-a").unwrap();
+        fs::write(&changed_dst, b"dest-a").unwrap();
+        fs::write(&bare_src, b"source-b").unwrap();
+        fs::write(&bare_dst, b"dest-b-longer").unwrap();
+        let changed = conflict_item(
+            &changed_src,
+            &changed_dst,
+            false,
+            ConflictDecision::OverwriteWithSource,
+        );
+        let mut bare = conflict_item(
+            &bare_src,
+            &bare_dst,
+            false,
+            ConflictDecision::OverwriteWithSource,
+        );
+        bare.source_stamp = bare.source_stamp.map(EntryStamp::without_identity);
+        bare.dest_stamp = bare.dest_stamp.map(EntryStamp::without_identity);
+        replace_file(&changed_dst, b"replaced-dest");
+        let line = apply_ko(vec![changed, bare]);
+        assert_eq!(fs::read(&changed_dst).unwrap(), b"replaced-dest");
+        assert_eq!(fs::read(&bare_dst).unwrap(), b"dest-b-longer");
+        let i18n = I18n::new(crate::config::Language::Korean);
+        let changed_text = i18n.status_conflicts_changed(1);
+        let bare_text = i18n.status_conflicts_unidentified(1);
+        assert_ne!(changed_text, bare_text);
+        assert!(line.contains(&changed_text), "{line}");
+        assert!(line.contains(&bare_text), "{line}");
     }
 
     /// Editing the same file is not a different file. The move still replaces

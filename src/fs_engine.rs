@@ -355,11 +355,16 @@ pub fn copy_path_recursive(src: &Path, dst: &Path) -> Result<u64, String> {
     if !src.exists() {
         return Err(format!("Source does not exist: {}", src.display()));
     }
-    // `fs::copy` follows a symlink and would overwrite the other file. The
-    // conflict stamp is this link (`symlink_metadata`), so the link is removed
-    // and the copy lands on this path. The check and the write then name the
-    // same entry. They are still two steps: the path can change in between.
-    remove_destination_symlink(dst)?;
+    // `fs::copy` follows a symlink and would overwrite the other file. Write
+    // the copy beside the link first. `rename` then replaces the link itself
+    // and does not follow it. A failed copy deletes only that temporary name.
+    if path_is_link(dst) {
+        return copy_over_symlink(src, dst);
+    }
+    copy_onto_plain(src, dst)
+}
+
+fn copy_onto_plain(src: &Path, dst: &Path) -> Result<u64, String> {
     if src.is_dir() {
         fs::create_dir_all(dst).map_err(|e| e.to_string())?;
         let mut total_bytes = 0;
@@ -376,6 +381,143 @@ pub fn copy_path_recursive(src: &Path, dst: &Path) -> Result<u64, String> {
         }
         fs::copy(src, dst).map_err(|e| format!("Failed to copy {} to {}: {}", src.display(), dst.display(), e))
     }
+}
+
+/// Copies onto a symlink without removing it until the new bytes are complete.
+fn copy_over_symlink(src: &Path, dst: &Path) -> Result<u64, String> {
+    let staged = link_copy_staging(dst)?;
+    match copy_onto_plain(src, &staged) {
+        Ok(copied) => match place_staged_over_link(dst, &staged) {
+            Ok(()) => Ok(copied),
+            Err(err) => {
+                discard_staging(&staged);
+                Err(err)
+            }
+        },
+        Err(err) => {
+            discard_staging(&staged);
+            Err(err)
+        }
+    }
+}
+
+/// `.{name}.aifm-linkcopy-N` in the link's folder. Not an orphan, a rename
+/// staging file, a download part, or a journaled `.aifm-copy-` part.
+fn link_copy_staging(dst: &Path) -> Result<PathBuf, String> {
+    let parent = dst
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base = dst.file_name().unwrap_or(std::ffi::OsStr::new("item"));
+    for n in 0..10_000u32 {
+        let mut name = std::ffi::OsString::from(".");
+        name.push(base);
+        name.push(format!(".aifm-linkcopy-{n}"));
+        let candidate = parent.join(&name);
+        if fs::symlink_metadata(&candidate).is_err() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!("No temporary name next to {}", dst.display()))
+}
+
+fn place_staged_over_link(link: &Path, staged: &Path) -> Result<(), String> {
+    let first = match fs::rename(staged, link) {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+    // A directory renamed onto a link is refused where the link is not a
+    // directory (`ENOTDIR` on Linux). The copy is already finished, so the
+    // link itself can be removed now. If the rename still fails, the link
+    // is put back and the staged copy is left for the caller to delete.
+    if !staging_is_dir(staged) {
+        return Err(format!(
+            "Failed to replace link {}: {first}",
+            link.display()
+        ));
+    }
+    let Ok(meta) = fs::symlink_metadata(link) else {
+        return Err(format!(
+            "Failed to replace link {}: {first}",
+            link.display()
+        ));
+    };
+    if !is_link(&meta) {
+        return Err(format!(
+            "Failed to replace link {}: {first}",
+            link.display()
+        ));
+    }
+    let target = fs::read_link(link)
+        .map_err(|err| format!("Failed to read link {}: {err}", link.display()))?;
+    let dir_link = link_is_directory(&meta);
+    remove_symlink(link, &meta)?;
+    if let Err(err) = fs::rename(staged, link) {
+        if let Err(restore) = restore_symlink(link, &target, dir_link) {
+            return Err(format!(
+                "Failed to replace link {}: {err}. The link could not be restored: {restore}",
+                link.display()
+            ));
+        }
+        return Err(format!("Failed to replace link {}: {err}", link.display()));
+    }
+    Ok(())
+}
+
+fn staging_is_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| !is_link(&meta) && meta.is_dir())
+}
+
+fn link_is_directory(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        meta.file_type().is_symlink_dir()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+#[cfg(unix)]
+fn restore_symlink(path: &Path, target: &Path, _dir: bool) -> Result<(), String> {
+    std::os::unix::fs::symlink(target, path)
+        .map_err(|err| format!("Failed to restore link {}: {err}", path.display()))
+}
+
+#[cfg(windows)]
+fn restore_symlink(path: &Path, target: &Path, dir: bool) -> Result<(), String> {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+    let result = if dir {
+        symlink_dir(target, path)
+    } else {
+        symlink_file(target, path)
+    };
+    result.map_err(|err| format!("Failed to restore link {}: {err}", path.display()))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn restore_symlink(path: &Path, _target: &Path, _dir: bool) -> Result<(), String> {
+    Err(format!("Failed to restore link {}", path.display()))
+}
+
+fn discard_staging(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if is_link(&meta) {
+        let _ = remove_symlink(path, &meta);
+    } else if meta.is_dir() {
+        let _ = fs::remove_dir_all(path);
+    } else {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn path_is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| is_link(&meta))
 }
 
 pub fn move_path(src: &Path, dst: &Path) -> Result<(), String> {
@@ -621,7 +763,8 @@ impl EntryStamp {
 
     /// `path` is still this file. Missing is not. Another file at the same
     /// name is not. An edit of this file is still this file when its id is
-    /// known. Without an id, a different size or modified time is another file.
+    /// known. An id on only one side is another file. Without an id on either
+    /// side, a different size or modified time is another file.
     pub(crate) fn same_file(&self, path: &Path) -> bool {
         let Some(now) = Self::capture(path) else {
             return false;
@@ -638,10 +781,35 @@ impl EntryStamp {
     }
 
     fn same_key(&self, now: &Self) -> bool {
-        match (&self.key, &now.key) {
-            (Some(saved), Some(current)) => saved == current,
-            _ => self.size == now.size && self.modified == now.modified,
-        }
+        ids_name_the_same_file(
+            self.key.as_ref(),
+            now.key.as_ref(),
+            self.size,
+            now.size,
+            self.modified,
+            now.modified,
+        )
+    }
+}
+
+/// Whether two recorded ids are one file.
+///
+/// Both ids are compared directly. An id on only one side is a different
+/// file: size and modified time are not consulted, including when the id
+/// was stored and the recheck cannot read one. Size and modified time are
+/// used only when neither side has an id. Keep-both still trusts that pair.
+fn ids_name_the_same_file(
+    saved: Option<&EntryKey>,
+    current: Option<&EntryKey>,
+    saved_size: u64,
+    current_size: u64,
+    saved_modified: Option<SystemTime>,
+    current_modified: Option<SystemTime>,
+) -> bool {
+    match (saved, current) {
+        (Some(saved), Some(current)) => saved == current,
+        (None, None) => saved_size == current_size && saved_modified == current_modified,
+        _ => false,
     }
 }
 
@@ -655,19 +823,23 @@ fn entry_key(_path: &Path, meta: &fs::Metadata) -> Option<EntryKey> {
 /// 1.88 (`windows_by_handle`). The id is `FileIdInfo` from
 /// `GetFileInformationByHandleEx`: 128 bits, so a ReFS id is not cut down to
 /// the 64-bit index `GetFileInformationByHandle` would return. That shorter
-/// index is not an id. The open does not follow a reparse point, so a symlink
-/// is the link. A failure or an all-zero id leaves no id, and the size plus
-/// modified time stand in.
+/// index is not an id. The open asks for no access and shares read, write,
+/// and delete, the same way a locked or write-only file can still be queried.
+/// It does not follow a reparse point, so a symlink is the link. A failure or
+/// an all-zero id leaves no id, and the size plus modified time stand in.
 #[cfg(windows)]
 fn entry_key(path: &Path, _meta: &fs::Metadata) -> Option<EntryKey> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
     /// `FILE_INFO_BY_HANDLE_CLASS::FileIdInfo`.
     const FILE_ID_INFO_CLASS: i32 = 18;
     let file = fs::OpenOptions::new()
-        .read(true)
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
         .ok()?;
@@ -725,25 +897,19 @@ pub(crate) fn path_present(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
-fn remove_destination_symlink(path: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if is_link(&meta) => remove_symlink(path, &meta),
-        _ => Ok(()),
-    }
-}
-
 fn is_link(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
+    meta.file_type().is_symlink() || {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTypeExt;
+            let kind = meta.file_type();
+            kind.is_symlink_dir() || kind.is_symlink_file()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileTypeExt;
-        let kind = meta.file_type();
-        return kind.is_symlink_dir() || kind.is_symlink_file();
-    }
-    #[cfg(not(windows))]
-    false
 }
 
 /// Removes the link, not the file it points at. A Windows directory link is
@@ -1507,6 +1673,109 @@ mod listed_entry_tests {
         assert!(!delete_path(&link).unwrap());
     }
 
+    /// Copying a folder onto a symlink replaces the link. The folder it
+    /// points at stays. The staged copy is renamed into place only after it
+    /// is complete.
+    #[cfg(unix)]
+    #[test]
+    fn copying_a_directory_onto_a_symlink_replaces_the_link_and_leaves_its_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real-dir");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("kept.txt"), b"keep-target").unwrap();
+        let link = tmp.path().join("link-dir");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let src = tmp.path().join("src-dir");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("new.txt"), b"new-bytes").unwrap();
+        copy_path_recursive(&src, &link).unwrap();
+        assert_eq!(fs::read(real.join("kept.txt")).unwrap(), b"keep-target");
+        assert!(!real.join("new.txt").exists());
+        assert_eq!(fs::read(link.join("new.txt")).unwrap(), b"new-bytes");
+        assert!(!fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(linkcopy_names(tmp.path()).is_empty());
+    }
+
+    /// An unreadable file is not copied onto a link. The link and its target
+    /// stay, and the temporary name is removed.
+    #[cfg(unix)]
+    #[test]
+    fn copying_an_unreadable_file_onto_a_symlink_leaves_the_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real.txt");
+        let link = tmp.path().join("link.txt");
+        let src = tmp.path().join("src.txt");
+        fs::write(&real, b"keep-target").unwrap();
+        fs::write(&src, b"secret").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut perms = fs::metadata(&src).unwrap().permissions();
+        perms.set_mode(0o000);
+        fs::set_permissions(&src, perms).unwrap();
+        let _restore = RestoreMode {
+            path: &src,
+            mode: 0o644,
+        };
+        if !crate::test_perm::skip_unless_unreadable(
+            &src,
+            "copying_an_unreadable_file_onto_a_symlink_leaves_the_link",
+        ) {
+            return;
+        }
+        let err = copy_path_recursive(&src, &link).unwrap_err();
+        assert!(!err.is_empty());
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_link(&link).unwrap(), real);
+        assert_eq!(fs::read(&real).unwrap(), b"keep-target");
+        assert!(linkcopy_names(tmp.path()).is_empty());
+    }
+
+    /// An unreadable folder is not copied onto a link. The link is not
+    /// replaced by an empty folder, and its target stays.
+    #[cfg(unix)]
+    #[test]
+    fn copying_an_unreadable_directory_onto_a_symlink_leaves_the_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real-dir");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("kept.txt"), b"keep-target").unwrap();
+        let link = tmp.path().join("link-dir");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let src = tmp.path().join("src-dir");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("secret.txt"), b"secret").unwrap();
+        let mut perms = fs::metadata(&src).unwrap().permissions();
+        perms.set_mode(0o000);
+        fs::set_permissions(&src, perms).unwrap();
+        let _restore = RestoreMode {
+            path: &src,
+            mode: 0o755,
+        };
+        if !crate::test_perm::skip_unless_unreadable(
+            &src,
+            "copying_an_unreadable_directory_onto_a_symlink_leaves_the_link",
+        ) {
+            return;
+        }
+        let err = copy_path_recursive(&src, &link).unwrap_err();
+        assert!(!err.is_empty());
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_link(&link).unwrap(), real);
+        assert_eq!(fs::read(real.join("kept.txt")).unwrap(), b"keep-target");
+        assert!(!link.join("secret.txt").exists());
+        assert!(linkcopy_names(tmp.path()).is_empty());
+    }
+
     /// Copying onto a symlink replaces the link. The file it points at stays.
     #[cfg(unix)]
     #[test]
@@ -1527,6 +1796,61 @@ mod listed_entry_tests {
             .is_symlink());
     }
 
+    /// An id on only one side is a different file, even when the size and
+    /// modified time match. Both missing ids still use that pair.
+    #[cfg(unix)]
+    #[test]
+    fn an_id_on_only_one_side_is_a_different_file() {
+        use std::time::Duration;
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        let later = t + Duration::from_secs(1);
+        let saved = EntryKey::DevIno(1, 2);
+        let same = EntryKey::DevIno(1, 2);
+        let other = EntryKey::DevIno(1, 3);
+        assert!(ids_name_the_same_file(
+            Some(&saved),
+            Some(&same),
+            4,
+            9,
+            Some(t),
+            Some(later)
+        ));
+        assert!(!ids_name_the_same_file(
+            Some(&saved),
+            Some(&other),
+            4,
+            4,
+            Some(t),
+            Some(t)
+        ));
+        assert!(!ids_name_the_same_file(
+            Some(&saved),
+            None,
+            4,
+            4,
+            Some(t),
+            Some(t)
+        ));
+        assert!(!ids_name_the_same_file(
+            None,
+            Some(&saved),
+            4,
+            4,
+            Some(t),
+            Some(t)
+        ));
+        assert!(ids_name_the_same_file(None, None, 4, 4, Some(t), Some(t)));
+        assert!(!ids_name_the_same_file(None, None, 4, 5, Some(t), Some(t)));
+        assert!(!ids_name_the_same_file(
+            None,
+            None,
+            4,
+            4,
+            Some(t),
+            Some(later)
+        ));
+    }
+
     /// The dialog re-check is not this function. A plain move still replaces.
     #[test]
     fn move_path_still_replaces_an_existing_file() {
@@ -1538,5 +1862,35 @@ mod listed_entry_tests {
         move_path(&src, &dst).unwrap();
         assert!(!src.exists());
         assert_eq!(fs::read(&dst).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    struct RestoreMode<'a> {
+        path: &'a Path,
+        mode: u32,
+    }
+
+    #[cfg(unix)]
+    impl Drop for RestoreMode<'_> {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = fs::symlink_metadata(self.path) {
+                let mut perms = meta.permissions();
+                perms.set_mode(self.mode);
+                let _ = fs::set_permissions(self.path, perms);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn linkcopy_names(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| {
+                let name = entry.ok()?.file_name();
+                let text = name.to_string_lossy().into_owned();
+                text.contains("aifm-linkcopy").then_some(text)
+            })
+            .collect()
     }
 }
