@@ -1519,7 +1519,7 @@ impl Drop for HeldSecret {
     fn drop(&mut self) {
         let lock = secret_file(&self.dir, &self.name, ".lock");
         if !self.armed {
-            let _ = fs::remove_file(lock);
+            remove_lock_if_ours(&lock, self.lock_key);
             return;
         }
         let path = secret_file(&self.dir, &self.name, "");
@@ -1530,10 +1530,11 @@ impl Drop for HeldSecret {
                 // the next refresh treats the name as crash recovery.
                 // A symlink at the lock name takes this path too: writing
                 // through the name would replace the link's target.
-                reveal_abandoned_secret(&self.dir, &self.name, &path, &lock);
+                // A different `(dev, ino)` is not removed.
+                reveal_abandoned_secret(&self.dir, &self.name, &path, &lock, self.lock_key);
             }
         } else {
-            let _ = fs::remove_file(lock);
+            remove_lock_if_ours(&lock, self.lock_key);
         }
     }
 }
@@ -1591,9 +1592,15 @@ thread_local! {
 /// those replace an existing entry. If every name is taken, the lock is
 /// removed so the next refresh moves the secret back as crash recovery.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn reveal_abandoned_secret(dir: &Path, name: &std::ffi::CStr, secret: &Path, lock: &Path) {
+fn reveal_abandoned_secret(
+    dir: &Path,
+    name: &std::ffi::CStr,
+    secret: &Path,
+    lock: &Path,
+    key: (u64, u64),
+) {
     if REVEALING.with(std::cell::Cell::get) {
-        let _ = fs::remove_file(lock);
+        remove_lock_if_ours(lock, key);
         return;
     }
     REVEALING.with(|slot| slot.set(true));
@@ -1603,8 +1610,22 @@ fn reveal_abandoned_secret(dir: &Path, name: &std::ffi::CStr, secret: &Path, loc
         let _hooks = RenameHooksOff::enter();
         let _ = place_visible(dir, secret, &intended);
     }
-    let _ = fs::remove_file(lock);
+    remove_lock_if_ours(lock, key);
     REVEALING.with(|slot| slot.set(false));
+}
+
+/// Removes `lock` only when that name is still the regular file `key` names.
+/// A different `(dev, ino)`, a symlink, or a pipe is left in place. When
+/// this path is the only link, removing it would delete those bytes.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn remove_lock_if_ours(lock: &Path, key: (u64, u64)) {
+    let Ok(opened) = open_lock_nofollow(lock) else {
+        return;
+    };
+    if reservation_key(&opened).ok() != Some(key) {
+        return;
+    }
+    let _ = fs::remove_file(lock);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -4789,6 +4810,13 @@ mod tests {
                 .any(|w| w == b"aifm-abandoned:"),
             "followed the lock symlink"
         );
+        assert!(
+            fs::symlink_metadata(&lock)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "replaced lock name was removed"
+        );
         assert_eq!(fs::read(&public).unwrap(), b"hidden-bytes");
 
         let public = dir.join("other.txt");
@@ -4807,12 +4835,43 @@ mod tests {
         fs::hard_link(&user, &lock).unwrap();
         drop(held);
         assert_eq!(fs::read(&user).unwrap(), user_bytes);
+        assert_eq!(
+            fs::read(&lock).unwrap(),
+            user_bytes,
+            "replaced lock name was removed"
+        );
         let marked = fs::read(&original).unwrap();
         assert!(
             !marked
                 .windows(b"aifm-abandoned:".len())
                 .any(|w| w == b"aifm-abandoned:"),
             "marked a different file"
+        );
+        assert_eq!(fs::read(&public).unwrap(), b"hidden-bytes");
+    }
+
+    /// The lock path is the only name of the user's bytes. A different
+    /// `(dev, ino)` is not removed, so those bytes stay.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_replaced_lock_name_keeps_its_only_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let public = dir.join("notes.txt");
+        let parent = ParentDir::open(&public).unwrap();
+        let mut held = hold_secret(&parent).unwrap();
+        let lock = secret_file(&parent.dir, held.name(), ".lock");
+        let secret = secret_file(&parent.dir, held.name(), "");
+        fs::write(&secret, b"hidden-bytes").unwrap();
+        held.arm();
+        fs::remove_file(&lock).unwrap();
+        let user_bytes = b"only-copy";
+        fs::write(&lock, user_bytes).unwrap();
+        drop(held);
+        assert_eq!(
+            fs::read(&lock).unwrap(),
+            user_bytes,
+            "replaced lock name was removed"
         );
         assert_eq!(fs::read(&public).unwrap(), b"hidden-bytes");
     }
@@ -4893,5 +4952,24 @@ mod tests {
             Ok(absent) => assert!(!absent, "a fifo was treated as absent"),
             Err(_) => panic!("opening the fifo blocked"),
         }
+    }
+
+    /// `O_NOFOLLOW` does not reject a pipe. `is_file` does. Without it the
+    /// open returns the pipe.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_lock_nofollow_rejects_a_fifo() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("lock");
+        let path_c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `path_c` is NUL-terminated and lives across `mkfifo`.
+        let rc = unsafe { libc::mkfifo(path_c.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        assert!(
+            open_lock_nofollow(&fifo).is_err(),
+            "a fifo was opened as a lock"
+        );
+        assert!(fs::symlink_metadata(&fifo).is_ok());
     }
 }
