@@ -5138,4 +5138,39 @@ mod tests {
         assert_eq!(fs::read(&lock).unwrap(), b"planted-user");
         assert_eq!(fs::read(tmp.path().join("original-lock")).unwrap(), b"ours");
     }
+
+    /// The opened file is already a different inode. The reservation-key
+    /// comparison returns before the second stat. The hook would put our
+    /// file back, and the second stat would then unlink it. Removing only
+    /// that comparison runs the hook.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_reservation_key_mismatch_returns_before_unlink() {
+        struct ClearSwap;
+        impl Drop for ClearSwap {
+            fn drop(&mut self) {
+                LOCK_REMOVE_SWAP.with(|slot| slot.set(None));
+            }
+        }
+        let _clear = ClearSwap;
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = tmp.path().join("held.lock");
+        fs::write(&lock, b"ours").unwrap();
+        let file = fs::File::open(&lock).unwrap();
+        let key = reservation_key(&file).unwrap();
+        drop(file);
+        let aside = tmp.path().join("original-lock");
+        fs::rename(&lock, &aside).unwrap();
+        fs::write(&lock, b"planted-user").unwrap();
+        fn put_ours_back(path: &Path) {
+            let planted = path.with_file_name("planted-aside");
+            fs::rename(path, &planted).unwrap();
+            let aside = path.with_file_name("original-lock");
+            fs::rename(&aside, path).unwrap();
+        }
+        LOCK_REMOVE_SWAP.with(|slot| slot.set(Some(put_ours_back)));
+        remove_lock_if_ours(&lock, key);
+        assert_eq!(fs::read(&lock).unwrap(), b"planted-user");
+        assert_eq!(fs::read(&aside).unwrap(), b"ours");
+    }
 }

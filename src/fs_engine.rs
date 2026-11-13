@@ -433,6 +433,8 @@ fn link_copy_staging(dst: &Path, as_dir: bool) -> Result<LinkCopyClaim, String> 
         let name = link_copy_file_name(base, pid, secs, n);
         let staging = parent.join(&name);
         let lock = parent.join(lock_name(&name));
+        #[cfg(unix)]
+        let lock_key;
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -458,6 +460,21 @@ fn link_copy_staging(dst: &Path, as_dir: bool) -> Result<LinkCopyClaim, String> 
                         "No temporary name next to {}: {err}",
                         dst.display()
                     ));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    match file.metadata() {
+                        Ok(meta) => lock_key = (meta.dev(), meta.ino()),
+                        Err(err) => {
+                            drop(file);
+                            let _ = fs::remove_file(&lock);
+                            return Err(format!(
+                                "No temporary name next to {}: {err}",
+                                dst.display()
+                            ));
+                        }
+                    }
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -492,6 +509,8 @@ fn link_copy_staging(dst: &Path, as_dir: bool) -> Result<LinkCopyClaim, String> 
                     keep_staging: false,
                     file,
                     last_touch: SystemTime::now(),
+                    #[cfg(unix)]
+                    lock_key,
                 });
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -520,6 +539,10 @@ struct LinkCopyClaim {
     /// disappears is not created again.
     file: Option<fs::File>,
     last_touch: SystemTime,
+    /// `(dev, ino)` of the lock opened with `create_new`. Drop unlinks that
+    /// file only.
+    #[cfg(unix)]
+    lock_key: (u64, u64),
 }
 
 impl Drop for LinkCopyClaim {
@@ -527,7 +550,19 @@ impl Drop for LinkCopyClaim {
         if !self.keep_staging && self.stamp.same_file(&self.staging) {
             discard_staging(&self.staging);
         }
-        let _ = fs::remove_file(&self.lock);
+        // The lock name is removed only when it is still the file this claim
+        // created. A replacement, including the only link to someone else's
+        // bytes, stays. The parent fd, the second `fstatat`, and `unlinkat`
+        // are `unlink_if_dev_ino`. A gap remains after the second stat: POSIX
+        // has no inode-conditional unlink.
+        #[cfg(unix)]
+        {
+            let _ = unlink_if_dev_ino(&self.lock, self.lock_key.0, self.lock_key.1);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = fs::remove_file(&self.lock);
+        }
     }
 }
 
@@ -2302,7 +2337,7 @@ fn pid_namespace_matches(lock: &Path) -> bool {
 }
 
 fn lock_id_line(lock: &Path, prefix: &str) -> Option<String> {
-    let text = fs::read_to_string(lock).ok()?;
+    let text = read_lock_body(lock)?;
     for line in text.lines() {
         let Some(token) = line.strip_prefix(prefix) else {
             continue;
@@ -2465,12 +2500,16 @@ fn windows_volume_root_text(path: &str, volume_mount: Option<&str>) -> Option<St
     fallback_volume_root(&strip_verbatim(path))
 }
 
-/// `\\?\` and `\\?\UNC\` with `/` read as `\`. The UNC prefix is matched
-/// without regard to case, so `\\?\unc\server\share` is the same share.
+/// `\\?\`, `\\?\UNC\`, and `\\.\UNC\` with `/` read as `\`. Both UNC prefixes
+/// are matched without regard to case, so `\\?\unc\server\share` and
+/// `\\.\unc\server\share` are that share. `\\.\C:\` is left as a device path.
 #[cfg(any(windows, test))]
 fn strip_verbatim(path: &str) -> String {
     let path = path.replace('/', "\\");
     if let Some(rest) = strip_prefix_ignore_ascii_case(&path, r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = strip_prefix_ignore_ascii_case(&path, r"\\.\UNC\") {
         return format!(r"\\{rest}");
     }
     if let Some(rest) = strip_prefix_ignore_ascii_case(&path, r"\\?\") {
@@ -2520,6 +2559,9 @@ fn fallback_volume_root(path: &str) -> Option<String> {
 #[cfg(any(windows, test))]
 fn unc_volume_root(path: &str) -> Option<String> {
     let rest = path.strip_prefix(r"\\")?;
+    // `\\.\UNC\` and `\\?\UNC\` were rewritten to a normal UNC. A remaining
+    // `\\.\` or `\\?\` is another device path (`\\.\C:\`, `\\?\GLOBALROOT\...`)
+    // and is not a share.
     if rest.starts_with(['?', '.']) {
         return None;
     }
@@ -2539,13 +2581,14 @@ fn volume_root_or_other(path: &str, api: Option<&str>) -> Option<String> {
 }
 
 /// A drive letter or UNC share, after `\\?\` is stripped and `/` is read as
-/// `\`. `\\?\UNC` matches in any case, and `//server/share` is that share.
-/// Anything else is `None` and `api` is not called, so `GetVolumePathNameW`
-/// never sees it and the volume stays Other. That includes a relative path
-/// and a DOS device path such as `\\.\C:\` or `\\?\GLOBALROOT\...`: those are
-/// not a drive letter and not a UNC share, so the pid is not used to reclaim.
-/// A drive or UNC keeps the mount folder `api` returns. A missing answer is
-/// not the drive letter.
+/// `\`. `\\?\UNC` and `\\.\UNC` match in any case, and `//server/share` is
+/// that share. Anything else is `None` and `api` is not called, so
+/// `GetVolumePathNameW` never sees it and the volume stays Other. That
+/// includes a relative path and a DOS device path that is not a UNC share,
+/// such as `\\.\C:\` or `\\?\GLOBALROOT\...`: those are not a drive letter
+/// and not a UNC share, so the pid is not used to reclaim. A drive or UNC
+/// keeps the mount folder `api` returns. A missing answer is not the drive
+/// letter.
 #[cfg(any(windows, test))]
 fn volume_root_if_drive_or_unc(path: &str, api: impl FnOnce() -> Option<String>) -> Option<String> {
     let query = strip_verbatim(path);
@@ -4734,6 +4777,35 @@ mod listed_entry_tests {
         assert_eq!(calls, 3, "a UNC spelling was not sent to the volume API");
     }
 
+    /// `\\.\UNC` is the same share as `\\?\UNC`, in any case, including a
+    /// slash spelling. The volume API is called. `\\.\C:\` and
+    /// `\\?\GLOBALROOT\...` are still device paths and stay Other.
+    #[test]
+    fn a_device_unc_is_queried_and_other_device_paths_stay_other() {
+        let mut calls = 0;
+        for path in [
+            r"\\.\UNC\srv\share\a",
+            r"\\.\unc\srv\share\a",
+            r"\\.\Unc\srv\share\a",
+            "//./unc/srv/share/a",
+        ] {
+            let got = volume_root_if_drive_or_unc(path, || {
+                calls += 1;
+                Some(r"\\srv\share\".to_string())
+            });
+            assert_eq!(got.as_deref(), Some(r"\\srv\share\"), "{path}");
+        }
+        assert_eq!(calls, 4, "a device UNC was not sent to the volume API");
+        for path in [r"\\.\C:\foo", r"\\?\GLOBALROOT\Device\HarddiskVolume1\foo"] {
+            let got = volume_root_if_drive_or_unc(path, || {
+                calls += 1;
+                Some(r"C:\".to_string())
+            });
+            assert!(got.is_none(), "{path} was not Other");
+        }
+        assert_eq!(calls, 4, "a device path was sent to the volume API");
+    }
+
     /// 1024 is too small, so the read is tried once at 32768. A second
     /// failure is `None`. Any other first failure is not retried.
     #[test]
@@ -6130,6 +6202,77 @@ mod listed_entry_tests {
             Ok(body) => assert!(body.is_none(), "a fifo was read as a lock"),
             Err(_) => panic!("reading the fifo blocked"),
         }
+    }
+
+    /// The intended name and the abandoned mark use the same open as
+    /// `read_lock_body`. A symlink is not followed. A pipe does not wait.
+    #[cfg(unix)]
+    #[test]
+    fn lock_id_line_does_not_follow_or_block() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = tmp.path().join("plain.lock");
+        fs::write(&plain, b"aifm-intended:notes.txt\naifm-abandoned:1\n").unwrap();
+        assert_eq!(
+            lock_id_line(&plain, "aifm-intended:").as_deref(),
+            Some("notes.txt")
+        );
+        let target = tmp.path().join("target");
+        fs::write(&target, b"aifm-intended:from-target\naifm-abandoned:1\n").unwrap();
+        let link = tmp.path().join("lock.link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(
+            lock_id_line(&link, "aifm-intended:").is_none(),
+            "a symlink was opened as a lock"
+        );
+        assert!(
+            lock_id_line(&link, "aifm-abandoned:").is_none(),
+            "a symlink was opened as a lock"
+        );
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            b"aifm-intended:from-target\naifm-abandoned:1\n"
+        );
+
+        let fifo = tmp.path().join("lock.fifo");
+        let path_c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `path_c` is NUL-terminated and lives across `mkfifo`.
+        let rc = unsafe { libc::mkfifo(path_c.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        let handle = std::thread::spawn(move || {
+            let line = lock_id_line(&path, "aifm-intended:");
+            let _ = tx.send(line);
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+        if result.is_err() {
+            let _ = fs::OpenOptions::new().write(true).open(&fifo);
+        }
+        let _ = handle.join();
+        match result {
+            Ok(line) => assert!(line.is_none(), "a fifo was read as a lock"),
+            Err(_) => panic!("reading the fifo blocked"),
+        }
+    }
+
+    /// Drop unlinks the lock this claim created. A different file at that
+    /// name stays. The created lock is moved aside first: unlinking it and
+    /// creating again can reuse the inode, and that reused inode is still
+    /// the file this claim made.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_link_copy_lock_stays_when_the_claim_drops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("notes.txt");
+        let claim = link_copy_staging(&dst, false).unwrap();
+        let lock = claim.lock.clone();
+        let aside = tmp.path().join("original-link-lock");
+        fs::rename(&lock, &aside).unwrap();
+        fs::write(&lock, b"only-user").unwrap();
+        drop(claim);
+        assert_eq!(fs::read(&lock).unwrap(), b"only-user");
+        assert!(fs::read(&aside).unwrap().starts_with(b"aifmv1\n"));
     }
 
     /// The name becomes a FIFO after `is_file` and before the read. The open
