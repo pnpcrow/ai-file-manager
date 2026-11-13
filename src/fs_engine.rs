@@ -416,11 +416,13 @@ fn copy_over_symlink(src: &Path, dst: &Path) -> Result<u64, String> {
 /// marker, so a user file such as `.backup.aifm-linkcopy-2024` is not a temp.
 /// The lock body names this computer. Another computer does not read the pid.
 ///
-/// The lock is created with `create_new` before the staging name. It is
-/// removed only after the copy has finished, including a failure that deletes
-/// or keeps the staging. While the copy runs, the lock's modified time is
-/// refreshed. [`reclaim_link_copies_in`] leaves a temp whose lock still
-/// belongs to a live process on this computer.
+/// The lock is created with `create_new` before the staging name. That
+/// handle stays open until the claim is dropped, so the inode or file id
+/// cannot be reused while the copy runs. Drop unlinks the name only when it
+/// is still that file. A failure after the id is known uses the same check.
+/// While the copy runs, the lock's modified time is refreshed on this
+/// handle. [`reclaim_link_copies_in`] leaves a temp whose lock still belongs
+/// to a live process on this computer.
 fn link_copy_staging(dst: &Path, as_dir: bool) -> Result<LinkCopyClaim, String> {
     let parent = dst
         .parent()
@@ -433,50 +435,20 @@ fn link_copy_staging(dst: &Path, as_dir: bool) -> Result<LinkCopyClaim, String> 
         let name = link_copy_file_name(base, pid, secs, n);
         let staging = parent.join(&name);
         let lock = parent.join(lock_name(&name));
-        #[cfg(unix)]
-        let lock_key;
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock)
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(windows)]
         {
-            Ok(mut file) => {
-                let written = {
-                    #[cfg(all(test, unix))]
-                    if LOCK_BODY_FAILS.with(std::cell::Cell::get) {
-                        Err(std::io::Error::other("lock body"))
-                    } else {
-                        file.write_all(link_lock_body().as_bytes())
-                    }
-                    #[cfg(not(all(test, unix)))]
-                    {
-                        file.write_all(link_lock_body().as_bytes())
-                    }
-                };
-                if let Err(err) = written {
-                    drop(file);
-                    let _ = fs::remove_file(&lock);
-                    return Err(format!(
-                        "No temporary name next to {}: {err}",
-                        dst.display()
-                    ));
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    match file.metadata() {
-                        Ok(meta) => lock_key = (meta.dev(), meta.ino()),
-                        Err(err) => {
-                            drop(file);
-                            let _ = fs::remove_file(&lock);
-                            return Err(format!(
-                                "No temporary name next to {}: {err}",
-                                dst.display()
-                            ));
-                        }
-                    }
-                }
-            }
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            };
+            // Drop still holds this handle. Delete sharing lets the name be
+            // replaced. The id check then leaves that replacement in place.
+            options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+        }
+        let mut lock_file = match options.open(&lock) {
+            Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => {
                 return Err(format!(
@@ -484,6 +456,42 @@ fn link_copy_staging(dst: &Path, as_dir: bool) -> Result<LinkCopyClaim, String> 
                     dst.display()
                 ));
             }
+        };
+        let written = {
+            #[cfg(all(test, unix))]
+            if LOCK_BODY_FAILS.with(std::cell::Cell::get) {
+                Err(std::io::Error::other("lock body"))
+            } else {
+                lock_file.write_all(link_lock_body().as_bytes())
+            }
+            #[cfg(not(all(test, unix)))]
+            {
+                lock_file.write_all(link_lock_body().as_bytes())
+            }
+        };
+        if let Err(err) = written {
+            // The id is not known yet. This handle was just created.
+            drop(lock_file);
+            let _ = fs::remove_file(&lock);
+            return Err(format!(
+                "No temporary name next to {}: {err}",
+                dst.display()
+            ));
+        }
+        let lock_stamp = match lock_stamp_of(&lock_file) {
+            Ok(stamp) => stamp,
+            Err(err) => {
+                drop(lock_file);
+                let _ = fs::remove_file(&lock);
+                return Err(format!(
+                    "No temporary name next to {}: {err}",
+                    dst.display()
+                ));
+            }
+        };
+        #[cfg(test)]
+        if let Some(hook) = LOCK_BEFORE_STAGING.with(|slot| slot.take()) {
+            hook(&lock);
         }
         let claimed = if as_dir {
             fs::create_dir(&staging).map(|()| None)
@@ -498,7 +506,7 @@ fn link_copy_staging(dst: &Path, as_dir: bool) -> Result<LinkCopyClaim, String> 
             Ok(file) => {
                 let Some(stamp) = EntryStamp::capture(&staging) else {
                     drop(file);
-                    let _ = fs::remove_file(&lock);
+                    release_claimed_lock(&lock, lock_file, &lock_stamp);
                     discard_staging(&staging);
                     return Err(format!("No temporary name next to {}", dst.display()));
                 };
@@ -508,17 +516,17 @@ fn link_copy_staging(dst: &Path, as_dir: bool) -> Result<LinkCopyClaim, String> 
                     stamp,
                     keep_staging: false,
                     file,
+                    lock_file,
+                    lock_stamp,
                     last_touch: SystemTime::now(),
-                    #[cfg(unix)]
-                    lock_key,
                 });
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                let _ = fs::remove_file(&lock);
+                release_claimed_lock(&lock, lock_file, &lock_stamp);
                 continue;
             }
             Err(err) => {
-                let _ = fs::remove_file(&lock);
+                release_claimed_lock(&lock, lock_file, &lock_stamp);
                 return Err(format!(
                     "No temporary name next to {}: {err}",
                     dst.display()
@@ -538,11 +546,13 @@ struct LinkCopyClaim {
     /// The file created for a file copy. Writes go here, so a path that
     /// disappears is not created again.
     file: Option<fs::File>,
+    /// The lock opened with `create_new`. Held until this claim drops so its
+    /// inode, or its Windows file id, is not reused. The heartbeat calls
+    /// `set_modified` on this handle.
+    lock_file: fs::File,
+    /// Identity read from `lock_file` before the staging name is created.
+    lock_stamp: EntryStamp,
     last_touch: SystemTime,
-    /// `(dev, ino)` of the lock opened with `create_new`. Drop unlinks that
-    /// file only.
-    #[cfg(unix)]
-    lock_key: (u64, u64),
 }
 
 impl Drop for LinkCopyClaim {
@@ -550,20 +560,60 @@ impl Drop for LinkCopyClaim {
         if !self.keep_staging && self.stamp.same_file(&self.staging) {
             discard_staging(&self.staging);
         }
-        // The lock name is removed only when it is still the file this claim
-        // created. A replacement, including the only link to someone else's
-        // bytes, stays. The parent fd, the second `fstatat`, and `unlinkat`
-        // are `unlink_if_dev_ino`. A gap remains after the second stat: POSIX
-        // has no inode-conditional unlink.
-        #[cfg(unix)]
-        {
-            let _ = unlink_if_dev_ino(&self.lock, self.lock_key.0, self.lock_key.1);
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = fs::remove_file(&self.lock);
+        // `lock_file` is still open here, so the inode or file id cannot be
+        // given to a new file at this name. Unix then checks that name with
+        // the parent fd, a second `fstatat`, and `unlinkat`. Windows checks
+        // the file id from this handle and only then calls `remove_file`.
+        // A gap remains after that check: POSIX has no inode-conditional
+        // unlink, and Windows has no parent fd to pin the name.
+        unlink_claimed_lock(&self.lock, &self.lock_file, &self.lock_stamp);
+    }
+}
+
+/// Device and inode, or the Windows file id, of an open lock handle.
+fn lock_stamp_of(file: &fs::File) -> std::io::Result<EntryStamp> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        Ok(EntryStamp {
+            key: Some(EntryKey::DevIno(meta.dev(), meta.ino())),
+            size: 0,
+            modified: None,
+        })
+    }
+    #[cfg(windows)]
+    {
+        file_id_key(file)
+            .map(|key| EntryStamp {
+                key: Some(key),
+                size: 0,
+                modified: None,
+            })
+            .ok_or_else(|| std::io::Error::other("lock file id"))
+    }
+}
+
+/// Unlinks `lock` when it is still `stamp`. `lock_file` stays open for the
+/// call, so a file created at that name after an unlink is a new inode.
+fn unlink_claimed_lock(lock: &Path, lock_file: &fs::File, stamp: &EntryStamp) {
+    let _ = lock_file;
+    #[cfg(unix)]
+    {
+        if let Some(EntryKey::DevIno(dev, ino)) = stamp.key {
+            let _ = unlink_if_dev_ino(lock, dev, ino);
         }
     }
+    #[cfg(windows)]
+    {
+        let _ = remove_confirmed_name(lock, stamp);
+    }
+}
+
+/// Same check as [`unlink_claimed_lock`], then closes the handle.
+fn release_claimed_lock(lock: &Path, lock_file: fs::File, stamp: &EntryStamp) {
+    unlink_claimed_lock(lock, &lock_file, stamp);
+    drop(lock_file);
 }
 
 /// Lock text. The first line is `aifmv1`, which is the marker a leftover
@@ -921,14 +971,14 @@ fn copy_into_claimed(src: &Path, link: &Path, claim: &mut LinkCopyClaim) -> Resu
         // An empty directory still refreshes the lock. A failed refresh stops
         // the copy: continuing would leave a lock whose time can go stale
         // while the staging is still being written.
-        touch_link_lock(&claim.lock, &mut claim.last_touch, true)?;
+        touch_link_lock(&claim.lock_file, &claim.lock, &mut claim.last_touch, true)?;
         let mut total = 0u64;
         for entry in fs::read_dir(src).map_err(|err| err.to_string())? {
             let entry = entry.map_err(|err| err.to_string())?;
             if !claim.stamp.same_file(&claim.staging) {
                 return Err(lost_link_copy_error(link));
             }
-            touch_link_lock(&claim.lock, &mut claim.last_touch, false)?;
+            touch_link_lock(&claim.lock_file, &claim.lock, &mut claim.last_touch, false)?;
             let child_dst = claim.staging.join(entry.file_name());
             total += copy_below_claimed(&entry.path(), &child_dst, link, claim)?;
         }
@@ -942,15 +992,21 @@ fn copy_into_claimed(src: &Path, link: &Path, claim: &mut LinkCopyClaim) -> Resu
             hook(&claim.staging);
         }
         // An empty file writes no chunk, so the lock is refreshed here too.
-        touch_link_lock(&claim.lock, &mut claim.last_touch, true)?;
+        touch_link_lock(&claim.lock_file, &claim.lock, &mut claim.last_touch, true)?;
+        // `claim.file` is borrowed for the write. A second handle of the same
+        // open lock is what `set_modified` uses. The path is not opened again.
+        let mut last_touch = claim.last_touch;
+        let lock_file = claim.lock_file.try_clone().map_err(|err| {
+            format!(
+                "Failed to copy {} to {}: {err}",
+                src.display(),
+                claim.staging.display()
+            )
+        })?;
+        let staging = claim.staging.clone();
+        let lock = claim.lock.clone();
         let copied = match claim.file.as_mut() {
-            Some(file) => write_open_file(
-                src,
-                &claim.staging,
-                &claim.lock,
-                file,
-                &mut claim.last_touch,
-            )?,
+            Some(file) => write_open_file(src, &staging, &lock, &lock_file, file, &mut last_touch)?,
             None => {
                 return Err(format!(
                     "Failed to copy {} to {}",
@@ -959,6 +1015,7 @@ fn copy_into_claimed(src: &Path, link: &Path, claim: &mut LinkCopyClaim) -> Resu
                 ));
             }
         };
+        claim.last_touch = last_touch;
         if !claim.stamp.same_file(&claim.staging) {
             return Err(lost_link_copy_error(link));
         }
@@ -976,6 +1033,7 @@ fn write_open_file(
     src: &Path,
     staging: &Path,
     lock: &Path,
+    lock_file: &fs::File,
     out: &mut fs::File,
     last_touch: &mut SystemTime,
 ) -> Result<u64, String> {
@@ -1014,7 +1072,7 @@ fn write_open_file(
             )
         })?;
         total += n as u64;
-        touch_link_lock(lock, last_touch, false)?;
+        touch_link_lock(lock_file, lock, last_touch, false)?;
     }
     finish_open_copy(out, &meta, src, staging)?;
     Ok(total)
@@ -1062,11 +1120,18 @@ fn write_modified(out: &fs::File, modified: SystemTime) -> std::io::Result<()> {
     out.set_times(fs::FileTimes::new().set_modified(modified))
 }
 
-/// Refreshes the lock time. A forced refresh runs even when the last one was
-/// recent, so an empty file or an empty directory still moves the time.
-/// Failure stops the copy. Ignoring it would let another computer treat a
-/// live staging as abandoned while this copy is still writing.
-fn touch_link_lock(lock: &Path, last_touch: &mut SystemTime, force: bool) -> Result<(), String> {
+/// Refreshes the lock time on the handle the claim is holding. A path reopen
+/// would move the mtime of whatever file now has that name. A forced refresh
+/// runs even when the last one was recent, so an empty file or an empty
+/// directory still moves the time. Failure stops the copy. Ignoring it would
+/// let another computer treat a live staging as abandoned while this copy is
+/// still writing.
+fn touch_link_lock(
+    lock_file: &fs::File,
+    lock: &Path,
+    last_touch: &mut SystemTime,
+    force: bool,
+) -> Result<(), String> {
     let now = SystemTime::now();
     if !force
         && now
@@ -1081,20 +1146,16 @@ fn touch_link_lock(lock: &Path, last_touch: &mut SystemTime, force: bool) -> Res
             lock.display()
         )
     };
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .open(lock)
-        .map_err(failed)?;
     let refreshed = {
         #[cfg(test)]
         if HEARTBEAT_FAILS.with(|slot| slot.replace(false)) {
             Err(std::io::Error::other("lock time"))
         } else {
-            file.set_modified(now)
+            lock_file.set_modified(now)
         }
         #[cfg(not(test))]
         {
-            file.set_modified(now)
+            lock_file.set_modified(now)
         }
     };
     refreshed.map_err(failed)?;
@@ -1158,7 +1219,14 @@ fn copy_below_claimed(
             let _ = fs::remove_file(dst);
             return Err(lost_link_copy_error(link));
         }
-        let copied = write_open_file(src, dst, &claim.lock, &mut created, &mut claim.last_touch);
+        let copied = write_open_file(
+            src,
+            dst,
+            &claim.lock,
+            &claim.lock_file,
+            &mut created,
+            &mut claim.last_touch,
+        );
         if !claim.stamp.same_file(&claim.staging) {
             drop(created);
             let _ = fs::remove_file(dst);
@@ -1171,6 +1239,11 @@ fn copy_below_claimed(
 #[cfg(all(test, unix))]
 thread_local! {
     static LOCK_BODY_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static LOCK_BEFORE_STAGING: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(all(test, unix))]
@@ -1857,7 +1930,9 @@ thread_local! {
 
 /// Bytes of a regular file at `path`. On Unix the open is `O_NOFOLLOW` and
 /// `O_NONBLOCK`: a symlink is not followed, and a pipe does not wait for a
-/// writer. The handle is what gets read, not a second path lookup.
+/// writer. On Windows the open sets `FILE_FLAG_OPEN_REPARSE_POINT`, and a
+/// reparse point is not read. The handle is what gets read, not a second
+/// path lookup.
 fn read_lock_body(path: &Path) -> Option<String> {
     #[cfg(unix)]
     {
@@ -1875,7 +1950,21 @@ fn read_lock_body(path: &Path) -> Option<String> {
     }
     #[cfg(not(unix))]
     {
-        fs::read_to_string(path).ok()
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let mut file = options.open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return None;
+        }
+        let mut body = String::new();
+        std::io::Read::read_to_string(&mut file, &mut body).ok()?;
+        Some(body)
     }
 }
 
@@ -2568,6 +2657,14 @@ fn unc_volume_root(path: &str) -> Option<String> {
     let mut parts = rest.split('\\');
     let server = parts.next().filter(|part| !part.is_empty())?;
     let share = parts.next().filter(|part| !part.is_empty())?;
+    // A colon is not a UNC server name. `\\.\UNC\C:\foo` and `\\?\UNC\C:\foo`
+    // strip to `\\C:\foo`. `GetVolumePathNameW` can return the boot-volume
+    // drive letter when a name has no valid volume qualifier, and that letter
+    // is Fixed. The safe side is Other: this is not a share, the volume API
+    // is not called, and the pid is not used to reclaim.
+    if server.contains(':') {
+        return None;
+    }
     Some(format!(r"\\{server}\{share}\"))
 }
 
@@ -2582,13 +2679,15 @@ fn volume_root_or_other(path: &str, api: Option<&str>) -> Option<String> {
 
 /// A drive letter or UNC share, after `\\?\` is stripped and `/` is read as
 /// `\`. `\\?\UNC` and `\\.\UNC` match in any case, and `//server/share` is
-/// that share. Anything else is `None` and `api` is not called, so
-/// `GetVolumePathNameW` never sees it and the volume stays Other. That
-/// includes a relative path and a DOS device path that is not a UNC share,
-/// such as `\\.\C:\` or `\\?\GLOBALROOT\...`: those are not a drive letter
-/// and not a UNC share, so the pid is not used to reclaim. A drive or UNC
-/// keeps the mount folder `api` returns. A missing answer is not the drive
-/// letter.
+/// that share. A server name that contains `:` is not a share: `\\.\UNC\C:\`
+/// and `\\?\UNC\C:\` stay Other, because the volume API can answer with the
+/// boot drive and that drive is Fixed. Anything else is `None` and `api` is
+/// not called, so `GetVolumePathNameW` never sees it and the volume stays
+/// Other. That includes a relative path and a DOS device path that is not a
+/// UNC share, such as `\\.\C:\` or `\\?\GLOBALROOT\...`: those are not a
+/// drive letter and not a UNC share, so the pid is not used to reclaim. A
+/// drive or UNC keeps the mount folder `api` returns. A missing answer is
+/// not the drive letter.
 #[cfg(any(windows, test))]
 fn volume_root_if_drive_or_unc(path: &str, api: impl FnOnce() -> Option<String>) -> Option<String> {
     let query = strip_verbatim(path);
@@ -3146,19 +3245,26 @@ fn entry_key(_path: &Path, meta: &fs::Metadata) -> Option<EntryKey> {
 #[cfg(windows)]
 fn entry_key(path: &Path, _meta: &fs::Metadata) -> Option<EntryKey> {
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
         FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
-    /// `FILE_INFO_BY_HANDLE_CLASS::FileIdInfo`.
-    const FILE_ID_INFO_CLASS: i32 = 18;
     let file = fs::OpenOptions::new()
         .access_mode(0)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
         .ok()?;
+    file_id_key(&file)
+}
+
+/// 128-bit file id of an already open handle. A failure or an all-zero id
+/// is `None`. The handle is not closed.
+#[cfg(windows)]
+fn file_id_key(file: &fs::File) -> Option<EntryKey> {
+    use std::os::windows::io::AsRawHandle;
+    /// `FILE_INFO_BY_HANDLE_CLASS::FileIdInfo`.
+    const FILE_ID_INFO_CLASS: i32 = 18;
     let mut info = FileIdInfo {
         volume: 0,
         file_id: [0; 16],
@@ -4806,6 +4912,40 @@ mod listed_entry_tests {
         assert_eq!(calls, 4, "a device path was sent to the volume API");
     }
 
+    /// A colon in the server name is not a UNC share. `\\.\UNC\C:\foo` and
+    /// `\\?\UNC\C:\foo` stay Other in any case, so the volume API is not
+    /// called. A normal `\\.\UNC\srv\share` is still that share.
+    #[test]
+    fn a_unc_server_with_a_colon_stays_other() {
+        let mut calls = 0;
+        for path in [
+            r"\\.\UNC\C:\foo",
+            r"\\.\unc\C:\foo",
+            r"\\.\Unc\c:\foo",
+            r"\\?\UNC\C:\foo",
+            r"\\?\unc\C:\foo",
+            r"\\?\Unc\D:\bar",
+            "//./UNC/C:/foo",
+            "//?/unc/C:/foo",
+        ] {
+            let got = volume_root_if_drive_or_unc(path, || {
+                calls += 1;
+                Some(r"C:\".to_string())
+            });
+            assert!(got.is_none(), "{path} was not Other");
+        }
+        assert_eq!(calls, 0, "a colon server was sent to the volume API");
+        assert_eq!(
+            volume_root_if_drive_or_unc(r"\\.\UNC\srv\share", || {
+                calls += 1;
+                Some(r"\\srv\share\".to_string())
+            })
+            .as_deref(),
+            Some(r"\\srv\share\")
+        );
+        assert_eq!(calls, 1, "a device UNC share was not queried");
+    }
+
     /// 1024 is too small, so the read is tried once at 32768. A second
     /// failure is `None`. Any other first failure is not retried.
     #[test]
@@ -6256,10 +6396,39 @@ mod listed_entry_tests {
         }
     }
 
+    /// Windows opens the reparse point itself. The target's lock line is not
+    /// the line this name returns.
+    #[cfg(windows)]
+    #[test]
+    fn read_lock_body_does_not_follow_a_reparse_point() {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = tmp.path().join("plain.lock");
+        fs::write(&plain, b"aifm-intended:notes.txt\n").unwrap();
+        assert_eq!(
+            lock_id_line(&plain, "aifm-intended:").as_deref(),
+            Some("notes.txt")
+        );
+        let target = tmp.path().join("target");
+        fs::write(&target, b"aifm-intended:from-target\n").unwrap();
+        let link = tmp.path().join("lock.link");
+        std::os::windows::fs::symlink_file(&target, &link).unwrap();
+        let meta = fs::symlink_metadata(&link).expect("the reparse point was not created");
+        assert!(
+            meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+            "the name is not a reparse point"
+        );
+        assert!(
+            lock_id_line(&link, "aifm-intended:").is_none(),
+            "a reparse point was opened as a lock"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"aifm-intended:from-target\n");
+    }
+
     /// Drop unlinks the lock this claim created. A different file at that
-    /// name stays. The created lock is moved aside first: unlinking it and
-    /// creating again can reuse the inode, and that reused inode is still
-    /// the file this claim made.
+    /// name stays. The created lock is moved aside, so its inode stays
+    /// allocated under the other name.
     #[cfg(unix)]
     #[test]
     fn a_replaced_link_copy_lock_stays_when_the_claim_drops() {
@@ -6273,6 +6442,129 @@ mod listed_entry_tests {
         drop(claim);
         assert_eq!(fs::read(&lock).unwrap(), b"only-user");
         assert!(fs::read(&aside).unwrap().starts_with(b"aifmv1\n"));
+    }
+
+    /// Drop removes the lock only when the open handle's file id is still
+    /// that name. The lock is moved aside and a new file takes the name.
+    /// Wine `DeleteFile` returns success without removing a name this handle
+    /// still has open, and the next create keeps that file id. A rename
+    /// makes a new id.
+    #[cfg(windows)]
+    #[test]
+    fn a_replaced_link_copy_lock_stays_when_the_claim_drops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("notes.txt");
+        let claim = link_copy_staging(&dst, false).unwrap();
+        let lock = claim.lock.clone();
+        let aside = tmp.path().join("original-link-lock");
+        fs::rename(&lock, &aside).unwrap();
+        fs::write(&lock, b"only-user").unwrap();
+        drop(claim);
+        assert_eq!(fs::read(&lock).unwrap(), b"only-user");
+        assert!(fs::read(&aside).unwrap().starts_with(b"aifmv1\n"));
+    }
+
+    /// Unlink the lock and create a new file at the same name. The claim
+    /// still holds the original handle, so the new file is a different
+    /// inode. Drop leaves it. Wine `DeleteFile` reports success while this
+    /// handle is open and leaves the name in place, so this check is Unix.
+    #[cfg(unix)]
+    #[test]
+    fn a_recreated_link_copy_lock_stays_when_the_claim_drops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("notes.txt");
+        let claim = link_copy_staging(&dst, false).unwrap();
+        let lock = claim.lock.clone();
+        fs::remove_file(&lock).unwrap();
+        fs::write(&lock, b"recreated-user").unwrap();
+        drop(claim);
+        assert_eq!(fs::read(&lock).unwrap(), b"recreated-user");
+    }
+
+    /// The heartbeat updates the open lock handle. The lock is moved aside
+    /// and a new file takes the name. That file keeps the mtime this test set.
+    #[test]
+    fn a_heartbeat_does_not_refresh_a_replaced_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("notes.txt");
+        let mut claim = link_copy_staging(&dst, false).unwrap();
+        let lock = claim.lock.clone();
+        let aside = tmp.path().join("original-lock");
+        fs::rename(&lock, &aside).unwrap();
+        fs::write(&lock, b"user-bytes").unwrap();
+        let stamped = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        fs::File::open(&lock)
+            .unwrap()
+            .set_modified(stamped)
+            .unwrap();
+        touch_link_lock(&claim.lock_file, &lock, &mut claim.last_touch, true).unwrap();
+        let modified = fs::metadata(&lock).unwrap().modified().unwrap();
+        assert_eq!(modified, stamped, "a replaced lock was refreshed");
+        assert_eq!(fs::read(&lock).unwrap(), b"user-bytes");
+        drop(claim);
+        assert_eq!(fs::read(&lock).unwrap(), b"user-bytes");
+    }
+
+    /// Staging creation fails after the lock id is known. The name was
+    /// replaced. Identity unlink leaves that file.
+    #[test]
+    fn a_failed_staging_keeps_a_replaced_lock() {
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                LOCK_BEFORE_STAGING.with(|slot| slot.set(None));
+            }
+        }
+        let _clear = ClearHook;
+        let _clock = ClockGuard;
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("notes.txt");
+        let secs = 1_700_000_111u64;
+        set_link_copy_secs(Some(secs));
+        let staging = tmp.path().join(link_copy_file_name(
+            std::ffi::OsStr::new("notes.txt"),
+            std::process::id(),
+            secs,
+            0,
+        ));
+        fs::write(&staging, b"occupied").unwrap();
+        fn swap(path: &Path) {
+            let aside = path.with_file_name("kept-original-lock");
+            fs::rename(path, &aside).unwrap();
+            fs::write(path, b"user-at-cleanup").unwrap();
+        }
+        LOCK_BEFORE_STAGING.with(|slot| slot.set(Some(swap)));
+        let claim = link_copy_staging(&dst, false).unwrap();
+        let lock = tmp.path().join(lock_name(&link_copy_file_name(
+            std::ffi::OsStr::new("notes.txt"),
+            std::process::id(),
+            secs,
+            0,
+        )));
+        assert_eq!(fs::read(&lock).unwrap(), b"user-at-cleanup");
+        drop(claim);
+        assert_eq!(fs::read(&lock).unwrap(), b"user-at-cleanup");
+    }
+
+    /// `saved_dev == dev` is its own check. The same inode on another device
+    /// is not this lock.
+    #[cfg(unix)]
+    #[test]
+    fn same_dev_ino_rejects_a_different_device() {
+        let stamp = EntryStamp {
+            key: Some(EntryKey::DevIno(11, 22)),
+            size: 0,
+            modified: None,
+        };
+        assert!(stamp.same_dev_ino(11, 22));
+        assert!(
+            !stamp.same_dev_ino(99, 22),
+            "a different device was accepted"
+        );
+        assert!(
+            !stamp.same_dev_ino(11, 99),
+            "a different inode was accepted"
+        );
     }
 
     /// The name becomes a FIFO after `is_file` and before the read. The open
