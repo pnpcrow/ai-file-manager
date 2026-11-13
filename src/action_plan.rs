@@ -1531,7 +1531,14 @@ impl Drop for HeldSecret {
                 // A symlink at the lock name takes this path too: writing
                 // through the name would replace the link's target.
                 // A different `(dev, ino)` is not removed.
-                reveal_abandoned_secret(&self.dir, &self.name, &path, &lock, self.lock_key);
+                reveal_abandoned_secret(
+                    &self.dir,
+                    &self.name,
+                    &path,
+                    &lock,
+                    &mut self.lock,
+                    self.lock_key,
+                );
             }
         } else {
             remove_lock_if_ours(&lock, self.lock_key);
@@ -1589,14 +1596,18 @@ thread_local! {
 
 /// Puts a leftover secret on a name a person can see. The public name is
 /// tried first, then `{name}.aifm-linkkept` and a numbered sibling. None of
-/// those replace an existing entry. If every name is taken, the lock is
-/// removed so the next refresh moves the secret back as crash recovery.
+/// those replace an existing entry. The intended name is read from the open
+/// lock handle, so a long name that never fitted in the private name is
+/// still known after the lock path has been replaced. If those names are
+/// all taken, the secret moves to `aifm-reserve-kept` (and its numbered
+/// siblings). The lock path is removed only when it is still our file.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn reveal_abandoned_secret(
     dir: &Path,
     name: &std::ffi::CStr,
     secret: &Path,
     lock: &Path,
+    lock_file: &mut fs::File,
     key: (u64, u64),
 ) {
     if REVEALING.with(std::cell::Cell::get) {
@@ -1604,19 +1615,25 @@ fn reveal_abandoned_secret(
         return;
     }
     REVEALING.with(|slot| slot.set(true));
-    let intended = intended_component(name).or_else(|| intended_line(lock));
-    if let Some(intended) = intended {
-        #[cfg(test)]
-        let _hooks = RenameHooksOff::enter();
-        let _ = place_visible(dir, secret, &intended);
+    let intended = intended_from_lock(lock_file).or_else(|| intended_component(name));
+    #[cfg(test)]
+    let _hooks = RenameHooksOff::enter();
+    let placed = intended
+        .as_deref()
+        .is_some_and(|intended| place_visible(dir, secret, intended));
+    if !placed {
+        let _ = place_visible(dir, secret, "aifm-reserve-kept");
     }
     remove_lock_if_ours(lock, key);
     REVEALING.with(|slot| slot.set(false));
 }
 
 /// Removes `lock` only when that name is still the regular file `key` names.
-/// A different `(dev, ino)`, a symlink, or a pipe is left in place. When
-/// this path is the only link, removing it would delete those bytes.
+/// The parent is opened once and the name is stated again immediately before
+/// `unlinkat`, same as an orphan lock. A different `(dev, ino)`, a symlink,
+/// or a pipe is left in place. When this path is the only link, removing it
+/// would delete those bytes. A gap remains after the second stat: POSIX has
+/// no inode-conditional unlink.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn remove_lock_if_ours(lock: &Path, key: (u64, u64)) {
     let Ok(opened) = open_lock_nofollow(lock) else {
@@ -1625,7 +1642,19 @@ fn remove_lock_if_ours(lock: &Path, key: (u64, u64)) {
     if reservation_key(&opened).ok() != Some(key) {
         return;
     }
-    let _ = fs::remove_file(lock);
+    drop(opened);
+    // The hook sits between the check and the unlink. The unlink states the
+    // name again, so the file the hook just put here is not removed.
+    #[cfg(test)]
+    if let Some(hook) = LOCK_REMOVE_SWAP.with(|slot| slot.take()) {
+        hook(lock);
+    }
+    let _ = crate::fs_engine::unlink_if_dev_ino(lock, key.0, key.1);
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+thread_local! {
+    static LOCK_REMOVE_SWAP: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1668,9 +1697,19 @@ fn intended_component(name: &std::ffi::CStr) -> Option<String> {
     Some(intended.to_string())
 }
 
+/// `aifm-intended:` from the handle opened with the lock. The path is not
+/// read: that name may already be someone else's file.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn intended_line(lock: &Path) -> Option<String> {
-    let body = fs::read_to_string(lock).ok()?;
+fn intended_from_lock(lock: &mut fs::File) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    lock.seek(SeekFrom::Start(0)).ok()?;
+    let mut body = String::new();
+    lock.read_to_string(&mut body).ok()?;
+    intended_in_body(&body)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn intended_in_body(body: &str) -> Option<String> {
     for line in body.lines() {
         let Some(name) = line.strip_prefix("aifm-intended:") else {
             continue;
@@ -4971,5 +5010,132 @@ mod tests {
             "a fifo was opened as a lock"
         );
         assert!(fs::symlink_metadata(&fifo).is_ok());
+    }
+
+    /// The private name has no original component. The intended name is only
+    /// on the open lock handle. Replacing the lock path must not hide the
+    /// secret or delete the user's only bytes.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_long_name_is_read_from_the_open_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let long = "a".repeat(240);
+        let public = dir.join(&long);
+        let parent = ParentDir::open(&public).unwrap();
+        let mut held = hold_secret(&parent).unwrap();
+        let private = held.name().to_string_lossy().into_owned();
+        assert!(
+            !private.contains(&long),
+            "the long name was stored in the private name"
+        );
+        let lock = secret_file(&parent.dir, held.name(), ".lock");
+        let secret = secret_file(&parent.dir, held.name(), "");
+        fs::write(&secret, b"hidden-bytes").unwrap();
+        held.arm();
+        fs::remove_file(&lock).unwrap();
+        fs::write(&lock, b"only-copy").unwrap();
+        drop(held);
+        assert_eq!(fs::read(&public).unwrap(), b"hidden-bytes");
+        assert_eq!(fs::read(&lock).unwrap(), b"only-copy");
+        assert!(!secret.exists(), "secret stayed hidden");
+    }
+
+    /// The public name through `.aifm-linkkept-99` are taken. The secret still
+    /// moves to `aifm-reserve-kept`, and the user's only bytes at the lock
+    /// path stay.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_full_visible_set_lands_on_reserve_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let public = dir.join("notes.txt");
+        fs::write(&public, b"public-taken").unwrap();
+        fs::write(dir.join("notes.txt.aifm-linkkept"), b"linkkept-taken").unwrap();
+        for n in 2..100u32 {
+            fs::write(
+                dir.join(format!("notes.txt.aifm-linkkept-{n}")),
+                format!("taken-{n}"),
+            )
+            .unwrap();
+        }
+        let parent = ParentDir::open(&public).unwrap();
+        let mut held = hold_secret(&parent).unwrap();
+        let lock = secret_file(&parent.dir, held.name(), ".lock");
+        let secret = secret_file(&parent.dir, held.name(), "");
+        fs::write(&secret, b"hidden-bytes").unwrap();
+        held.arm();
+        fs::remove_file(&lock).unwrap();
+        fs::write(&lock, b"only-copy").unwrap();
+        drop(held);
+        assert_eq!(
+            fs::read(dir.join("aifm-reserve-kept")).unwrap(),
+            b"hidden-bytes"
+        );
+        assert_eq!(fs::read(&lock).unwrap(), b"only-copy");
+        assert_eq!(fs::read(&public).unwrap(), b"public-taken");
+        assert!(!secret.exists(), "secret stayed hidden");
+    }
+
+    /// Not armed yet. The lock name is the only link to the user's bytes.
+    /// `remove_file` in this drop branch deletes them.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_unarmed_drop_keeps_a_replaced_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let public = tmp.path().join("notes.txt");
+        let parent = ParentDir::open(&public).unwrap();
+        let held = hold_secret(&parent).unwrap();
+        let lock = secret_file(&parent.dir, held.name(), ".lock");
+        fs::remove_file(&lock).unwrap();
+        fs::write(&lock, b"only-copy").unwrap();
+        drop(held);
+        assert_eq!(fs::read(&lock).unwrap(), b"only-copy");
+    }
+
+    /// Armed, and the private name is already gone. The other drop branch
+    /// still has to leave a replaced lock in place.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_missing_secret_drop_keeps_a_replaced_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let public = tmp.path().join("notes.txt");
+        let parent = ParentDir::open(&public).unwrap();
+        let mut held = hold_secret(&parent).unwrap();
+        held.arm();
+        let lock = secret_file(&parent.dir, held.name(), ".lock");
+        fs::remove_file(&lock).unwrap();
+        fs::write(&lock, b"only-copy").unwrap();
+        drop(held);
+        assert_eq!(fs::read(&lock).unwrap(), b"only-copy");
+    }
+
+    /// The name changes after the identity check and before the unlink. The
+    /// second stat leaves the planted file. `remove_file` deletes it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn remove_lock_if_ours_leaves_a_file_swapped_before_unlink() {
+        struct ClearSwap;
+        impl Drop for ClearSwap {
+            fn drop(&mut self) {
+                LOCK_REMOVE_SWAP.with(|slot| slot.set(None));
+            }
+        }
+        let _clear = ClearSwap;
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = tmp.path().join("held.lock");
+        fs::write(&lock, b"ours").unwrap();
+        let file = fs::File::open(&lock).unwrap();
+        let key = reservation_key(&file).unwrap();
+        drop(file);
+        fn swap(path: &Path) {
+            let aside = path.with_file_name("original-lock");
+            fs::rename(path, &aside).unwrap();
+            fs::write(path, b"planted-user").unwrap();
+        }
+        LOCK_REMOVE_SWAP.with(|slot| slot.set(Some(swap)));
+        remove_lock_if_ours(&lock, key);
+        assert_eq!(fs::read(&lock).unwrap(), b"planted-user");
+        assert_eq!(fs::read(tmp.path().join("original-lock")).unwrap(), b"ours");
     }
 }

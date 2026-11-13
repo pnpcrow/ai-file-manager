@@ -1792,7 +1792,13 @@ fn remove_our_orphan_lock(path: &Path) -> bool {
     if !stamp.has_identity() {
         return false;
     }
-    let Ok(body) = fs::read_to_string(path) else {
+    // A test can replace the name here, after the type check and before the
+    // read. The read does not follow a symlink and does not wait on a pipe.
+    #[cfg(test)]
+    if let Some(hook) = ORPHAN_BODY_SWAP.with(|slot| slot.take()) {
+        hook(path);
+    }
+    let Some(body) = read_lock_body(path) else {
         return false;
     };
     if !lock_body_is_ours(&body) {
@@ -1811,6 +1817,44 @@ fn remove_our_orphan_lock(path: &Path) -> bool {
 #[cfg(test)]
 thread_local! {
     static ORPHAN_LOCK_SWAP: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+    static ORPHAN_BODY_SWAP: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Bytes of a regular file at `path`. On Unix the open is `O_NOFOLLOW` and
+/// `O_NONBLOCK`: a symlink is not followed, and a pipe does not wait for a
+/// writer. The handle is what gets read, not a second path lookup.
+fn read_lock_body(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        let mut file = options.open(path).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut body = String::new();
+        std::io::Read::read_to_string(&mut file, &mut body).ok()?;
+        Some(body)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::read_to_string(path).ok()
+    }
+}
+
+/// Unlinks `path` when that name is still the regular file `(dev, ino)`.
+/// The parent fd, the second `fstatat`, and `unlinkat` are
+/// [`remove_confirmed_name`]. A different file is left in place.
+#[cfg(unix)]
+pub(crate) fn unlink_if_dev_ino(path: &Path, dev: u64, ino: u64) -> bool {
+    let stamp = EntryStamp {
+        key: Some(EntryKey::DevIno(dev, ino)),
+        size: 0,
+        modified: None,
+    };
+    remove_confirmed_name(path, &stamp)
 }
 
 // Runs after the first identity stat and before the second. A test uses it
@@ -2421,14 +2465,30 @@ fn windows_volume_root_text(path: &str, volume_mount: Option<&str>) -> Option<St
     fallback_volume_root(&strip_verbatim(path))
 }
 
+/// `\\?\` and `\\?\UNC\` with `/` read as `\`. The UNC prefix is matched
+/// without regard to case, so `\\?\unc\server\share` is the same share.
 #[cfg(any(windows, test))]
 fn strip_verbatim(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
-        rest.to_string()
+    let path = path.replace('/', "\\");
+    if let Some(rest) = strip_prefix_ignore_ascii_case(&path, r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = strip_prefix_ignore_ascii_case(&path, r"\\?\") {
+        return rest.to_string();
+    }
+    path
+}
+
+#[cfg(any(windows, test))]
+fn strip_prefix_ignore_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let prefix_bytes = prefix.as_bytes();
+    let text_bytes = text.as_bytes();
+    if text_bytes.len() >= prefix_bytes.len()
+        && text_bytes[..prefix_bytes.len()].eq_ignore_ascii_case(prefix_bytes)
+    {
+        Some(&text[prefix_bytes.len()..])
     } else {
-        path.to_string()
+        None
     }
 }
 
@@ -2478,10 +2538,14 @@ fn volume_root_or_other(path: &str, api: Option<&str>) -> Option<String> {
     windows_volume_root_text(path, Some(mount))
 }
 
-/// A drive letter or UNC share, after `\\?\` is stripped. Anything else is
-/// `None` and `api` is not called, so `GetVolumePathNameW` never sees it
-/// and the volume stays Other. A drive or UNC keeps the mount folder `api`
-/// returns. A missing answer is not the drive letter.
+/// A drive letter or UNC share, after `\\?\` is stripped and `/` is read as
+/// `\`. `\\?\UNC` matches in any case, and `//server/share` is that share.
+/// Anything else is `None` and `api` is not called, so `GetVolumePathNameW`
+/// never sees it and the volume stays Other. That includes a relative path
+/// and a DOS device path such as `\\.\C:\` or `\\?\GLOBALROOT\...`: those are
+/// not a drive letter and not a UNC share, so the pid is not used to reclaim.
+/// A drive or UNC keeps the mount folder `api` returns. A missing answer is
+/// not the drive letter.
 #[cfg(any(windows, test))]
 fn volume_root_if_drive_or_unc(path: &str, api: impl FnOnce() -> Option<String>) -> Option<String> {
     let query = strip_verbatim(path);
@@ -2618,14 +2682,16 @@ fn reclaim_one_link_copy(
     }
     let lock = dir.join(format!("{name}.lock"));
     if rename_noreplace(temp, &target).is_ok() {
-        let _ = fs::remove_file(&lock);
+        // Same check as an orphan lock: a different file at this name, including
+        // the only link to someone else's bytes, is not deleted.
+        let _ = remove_our_orphan_lock(&lock);
         forget_lock_watch(&lock);
         report.restored.push(intended.to_string());
         return;
     }
     match move_link_copy_aside(dir, intended, temp) {
         Ok(aside) => {
-            let _ = fs::remove_file(&lock);
+            let _ = remove_our_orphan_lock(&lock);
             forget_lock_watch(&lock);
             let aside_name = aside
                 .file_name()
@@ -4404,7 +4470,7 @@ mod listed_entry_tests {
         pidns: Option<&str>,
         age_secs: u64,
     ) {
-        let mut body = String::new();
+        let mut body = String::from("aifmv1\n");
         if let Some(host) = host {
             body.push_str(&format!("aifm-host:{host}\n"));
         }
@@ -4620,6 +4686,52 @@ mod listed_entry_tests {
             Some(r"\\srv\share\")
         );
         assert!(volume_root_if_drive_or_unc(r"C:\Mount\file.txt", || None).is_none());
+    }
+
+    /// `\\.\C:\` and `\\?\GLOBALROOT\...` are device paths, not a drive letter
+    /// and not a UNC share. The volume API is not called, so they stay Other
+    /// and the pid is not used. `\\?\unc` in any case, and `//server/share`,
+    /// are UNC and still ask for the mount.
+    #[test]
+    fn a_dos_device_path_is_other_and_unc_spelling_is_queried() {
+        let mut calls = 0;
+        for path in [
+            r"\\.\C:\foo",
+            r"\\.\C:",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\foo",
+        ] {
+            let got = volume_root_if_drive_or_unc(path, || {
+                calls += 1;
+                Some(r"C:\".to_string())
+            });
+            assert!(got.is_none(), "{path} was not Other");
+        }
+        assert_eq!(calls, 0, "a device path was sent to the volume API");
+        assert_eq!(
+            volume_root_if_drive_or_unc(r"\\?\unc\srv\share\a", || {
+                calls += 1;
+                Some(r"\\srv\share\".to_string())
+            })
+            .as_deref(),
+            Some(r"\\srv\share\")
+        );
+        assert_eq!(
+            volume_root_if_drive_or_unc(r"\\?\Unc\srv\share\a", || {
+                calls += 1;
+                Some(r"\\srv\share\".to_string())
+            })
+            .as_deref(),
+            Some(r"\\srv\share\")
+        );
+        assert_eq!(
+            volume_root_if_drive_or_unc("//srv/share/a", || {
+                calls += 1;
+                Some(r"\\srv\share\".to_string())
+            })
+            .as_deref(),
+            Some(r"\\srv\share\")
+        );
+        assert_eq!(calls, 3, "a UNC spelling was not sent to the volume API");
     }
 
     /// 1024 is too small, so the read is tried once at 32768. A second
@@ -5979,6 +6091,114 @@ mod listed_entry_tests {
         }
         let meta = fs::symlink_metadata(&fifo).unwrap();
         assert!(!meta.is_file(), "the fifo was replaced");
+    }
+
+    /// `O_NOFOLLOW` refuses a symlink. Without it the open reads the target.
+    /// `O_NONBLOCK` refuses a pipe. Without it the open waits for a writer.
+    #[cfg(unix)]
+    #[test]
+    fn read_lock_body_does_not_follow_or_block() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        fs::write(&target, b"target-bytes").unwrap();
+        let link = tmp.path().join("lock.link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(
+            read_lock_body(&link).is_none(),
+            "a symlink was opened as a lock"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"target-bytes");
+
+        let fifo = tmp.path().join("lock.fifo");
+        let path_c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `path_c` is NUL-terminated and lives across `mkfifo`.
+        let rc = unsafe { libc::mkfifo(path_c.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        let handle = std::thread::spawn(move || {
+            let body = read_lock_body(&path);
+            let _ = tx.send(body);
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+        if result.is_err() {
+            let _ = fs::OpenOptions::new().write(true).open(&fifo);
+        }
+        let _ = handle.join();
+        match result {
+            Ok(body) => assert!(body.is_none(), "a fifo was read as a lock"),
+            Err(_) => panic!("reading the fifo blocked"),
+        }
+    }
+
+    /// The name becomes a FIFO after `is_file` and before the read. The open
+    /// returns. `read_to_string` would wait for a writer.
+    #[cfg(unix)]
+    #[test]
+    fn an_orphan_lock_that_becomes_a_fifo_before_the_read_stays() {
+        use std::os::unix::ffi::OsStrExt;
+        struct ClearSwap;
+        impl Drop for ClearSwap {
+            fn drop(&mut self) {
+                ORPHAN_BODY_SWAP.with(|slot| slot.set(None));
+            }
+        }
+        let _clear = ClearSwap;
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = tmp.path().join("orphan.lock");
+        fs::write(&lock, link_lock_body()).unwrap();
+        fn swap(path: &Path) {
+            let aside = path.with_file_name("kept-body");
+            fs::rename(path, &aside).unwrap();
+            let path_c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `path_c` is NUL-terminated and lives across `mkfifo`.
+            let rc = unsafe { libc::mkfifo(path_c.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = lock.clone();
+        let handle = std::thread::spawn(move || {
+            // The hook is thread-local, so it has to be armed on this thread.
+            ORPHAN_BODY_SWAP.with(|slot| slot.set(Some(swap)));
+            let removed = remove_our_orphan_lock(&path);
+            let _ = tx.send(removed);
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+        if result.is_err() {
+            let _ = fs::OpenOptions::new().write(true).open(&lock);
+        }
+        let _ = handle.join();
+        match result {
+            Ok(removed) => assert!(!removed, "a fifo was removed"),
+            Err(_) => panic!("reading the fifo blocked"),
+        }
+        assert!(!fs::symlink_metadata(&lock).unwrap().is_file());
+    }
+
+    /// A user file sits at the lock name and its body is not `aifmv1`.
+    /// Reclaim moves the secret and leaves that file. `remove_file` deletes it.
+    #[test]
+    fn a_reclaim_leaves_the_only_bytes_at_the_lock_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let pid = dead_pid();
+        let name = format!(".aifm-reserve-{pid}-1700000000-4");
+        fs::write(dir.join(&name), b"secret-bytes").unwrap();
+        let lock = dir.join(format!("{name}.lock"));
+        let user = b"only-user-bytes\naifm-abandoned:1\n";
+        fs::write(&lock, user).unwrap();
+        let _ = reclaim_link_copies_in(dir);
+        assert_eq!(
+            fs::read(&lock).unwrap(),
+            user,
+            "user lock bytes were removed"
+        );
+        assert_eq!(
+            fs::read(dir.join("aifm-reserve-kept")).unwrap(),
+            b"secret-bytes"
+        );
+        assert!(!dir.join(&name).exists(), "secret stayed hidden");
     }
 
     /// A link-copy lock with no staging file is removed only when the body is
