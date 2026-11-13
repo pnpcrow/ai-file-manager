@@ -458,21 +458,19 @@ fn link_copy_staging(dst: &Path, as_dir: bool) -> Result<LinkCopyClaim, String> 
             }
         };
         let written = {
-            #[cfg(all(test, unix))]
+            #[cfg(test)]
             if LOCK_BODY_FAILS.with(std::cell::Cell::get) {
                 Err(std::io::Error::other("lock body"))
             } else {
                 lock_file.write_all(link_lock_body().as_bytes())
             }
-            #[cfg(not(all(test, unix)))]
+            #[cfg(not(test))]
             {
                 lock_file.write_all(link_lock_body().as_bytes())
             }
         };
         if let Err(err) = written {
-            // The id is not known yet. This handle was just created.
-            drop(lock_file);
-            let _ = fs::remove_file(&lock);
+            discard_created_lock(&lock, lock_file);
             return Err(format!(
                 "No temporary name next to {}: {err}",
                 dst.display()
@@ -481,8 +479,7 @@ fn link_copy_staging(dst: &Path, as_dir: bool) -> Result<LinkCopyClaim, String> 
         let lock_stamp = match lock_stamp_of(&lock_file) {
             Ok(stamp) => stamp,
             Err(err) => {
-                drop(lock_file);
-                let _ = fs::remove_file(&lock);
+                discard_created_lock(&lock, lock_file);
                 return Err(format!(
                     "No temporary name next to {}: {err}",
                     dst.display()
@@ -572,6 +569,10 @@ impl Drop for LinkCopyClaim {
 
 /// Device and inode, or the Windows file id, of an open lock handle.
 fn lock_stamp_of(file: &fs::File) -> std::io::Result<EntryStamp> {
+    #[cfg(test)]
+    if LOCK_STAMP_FAILS_ONCE.with(|slot| slot.replace(false)) {
+        return Err(std::io::Error::other("lock file id"));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -614,6 +615,26 @@ fn unlink_claimed_lock(lock: &Path, lock_file: &fs::File, stamp: &EntryStamp) {
 fn release_claimed_lock(lock: &Path, lock_file: fs::File, stamp: &EntryStamp) {
     unlink_claimed_lock(lock, &lock_file, stamp);
     drop(lock_file);
+}
+
+/// Removes the lock this handle just created, before the handle is closed.
+/// The handle still names that file, so a different file that has taken the
+/// name is left in place. Unix opens the parent, checks `(dev, ino)`, and
+/// `unlinkat`. Windows checks the file id from this handle and only then
+/// `remove_file`. When this handle has no identity (a Windows file id that
+/// is missing or all zero), the name is removed by path after the close.
+fn discard_created_lock(lock: &Path, lock_file: fs::File) {
+    #[cfg(test)]
+    if let Some(hook) = LOCK_FAIL_SWAP.with(|slot| slot.take()) {
+        hook(lock);
+    }
+    match lock_stamp_of(&lock_file) {
+        Ok(stamp) => release_claimed_lock(lock, lock_file, &stamp),
+        Err(_) => {
+            drop(lock_file);
+            let _ = fs::remove_file(lock);
+        }
+    }
 }
 
 /// Lock text. The first line is `aifmv1`, which is the marker a leftover
@@ -1236,13 +1257,11 @@ fn copy_below_claimed(
     }
 }
 
-#[cfg(all(test, unix))]
-thread_local! {
-    static LOCK_BODY_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 #[cfg(test)]
 thread_local! {
+    static LOCK_BODY_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LOCK_STAMP_FAILS_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LOCK_FAIL_SWAP: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
     static LOCK_BEFORE_STAGING: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
 }
 
@@ -2661,7 +2680,8 @@ fn unc_volume_root(path: &str) -> Option<String> {
     // strip to `\\C:\foo`. `GetVolumePathNameW` can return the boot-volume
     // drive letter when a name has no valid volume qualifier, and that letter
     // is Fixed. The safe side is Other: this is not a share, the volume API
-    // is not called, and the pid is not used to reclaim.
+    // is not called, and the pid is not used to reclaim. A colon in the
+    // share name (`\\srv\C:\foo`) is still this share and is still queried.
     if server.contains(':') {
         return None;
     }
@@ -4944,6 +4964,15 @@ mod listed_entry_tests {
             Some(r"\\srv\share\")
         );
         assert_eq!(calls, 1, "a device UNC share was not queried");
+        assert_eq!(
+            volume_root_if_drive_or_unc(r"\\srv\C:\foo", || {
+                calls += 1;
+                Some(r"\\srv\C:\".to_string())
+            })
+            .as_deref(),
+            Some(r"\\srv\C:\")
+        );
+        assert_eq!(calls, 2, "a colon in the share name was not queried");
     }
 
     /// 1024 is too small, so the read is tried once at 32768. A second
@@ -6922,6 +6951,79 @@ mod listed_entry_tests {
             let text = name.to_string_lossy();
             assert!(!text.ends_with(".lock"), "{text}");
             assert!(!text.contains("aifm-linkcopy"), "{text}");
+        }
+    }
+
+    /// A failed lock write or a failed id read deletes only the file this
+    /// handle created. A file that took the name while the handle was open
+    /// stays.
+    #[test]
+    fn a_failed_lock_keeps_a_file_that_took_the_name() {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                LOCK_BODY_FAILS.with(|slot| slot.set(false));
+                LOCK_STAMP_FAILS_ONCE.with(|slot| slot.set(false));
+                LOCK_FAIL_SWAP.with(|slot| slot.set(None));
+            }
+        }
+        let _clear = Clear;
+        let _clock = ClockGuard;
+        set_link_copy_secs(Some(1_700_000_222));
+        fn take_the_name(path: &Path) {
+            let aside = path.with_file_name("kept-original-lock");
+            fs::rename(path, &aside).unwrap();
+            fs::write(path, b"user-after-failed-lock").unwrap();
+        }
+        let cases = [
+            (
+                "write",
+                true,
+                false,
+                "lock body",
+                "a replaced lock was removed after a failed write",
+            ),
+            (
+                "id",
+                false,
+                true,
+                "lock file id",
+                "a replaced lock was removed after a failed id",
+            ),
+        ];
+        for (name, fail_body, fail_stamp, needle, kept) in cases {
+            LOCK_BODY_FAILS.with(|slot| slot.set(fail_body));
+            LOCK_STAMP_FAILS_ONCE.with(|slot| slot.set(fail_stamp));
+            LOCK_FAIL_SWAP.with(|slot| slot.set(Some(take_the_name)));
+            let tmp = tempfile::tempdir().unwrap();
+            let link = tmp.path().join("notes.txt");
+            fs::write(&link, b"keep-me").unwrap();
+            let err = match link_copy_staging(&link, false) {
+                Err(err) => err,
+                Ok(_) => panic!("{name}: the lock failure was ignored"),
+            };
+            assert!(err.contains(needle), "{name}: {err}");
+            let lock = tmp.path().join(lock_name(&link_copy_file_name(
+                std::ffi::OsStr::new("notes.txt"),
+                std::process::id(),
+                1_700_000_222,
+                0,
+            )));
+            let body = fs::read(&lock).unwrap_or_else(|err| panic!("{kept}: {err}"));
+            assert_eq!(body, b"user-after-failed-lock", "{name}");
+            let aside = tmp.path().join("kept-original-lock");
+            assert!(
+                aside.is_file(),
+                "{name}: the original lock was not kept aside"
+            );
+            if fail_stamp {
+                let original = fs::read(&aside).unwrap();
+                assert!(
+                    original.starts_with(b"aifmv1"),
+                    "{name}: {}",
+                    String::from_utf8_lossy(&original)
+                );
+            }
         }
     }
 
