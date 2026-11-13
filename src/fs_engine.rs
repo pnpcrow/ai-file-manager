@@ -1804,17 +1804,8 @@ fn remove_our_orphan_lock(path: &Path) -> bool {
     if let Some(hook) = ORPHAN_LOCK_SWAP.with(|slot| slot.take()) {
         hook(path);
     }
-    if !stamp.same_file(path) {
-        return false;
-    }
-    let Ok(after) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !after.is_file() {
-        return false;
-    }
-    // The name just checked, not a later lookup of a different path.
-    remove_confirmed_name(path)
+    // One parent fd: stat that name, then unlink it. Not a second lookup.
+    remove_confirmed_name(path, &stamp)
 }
 
 #[cfg(test)]
@@ -1822,9 +1813,14 @@ thread_local! {
     static ORPHAN_LOCK_SWAP: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
 }
 
-/// Unlinks the last component of `path` from its parent directory.
+/// Unlinks the last component when it is still `stamp` and a regular file.
+///
+/// The parent is opened once. That fd is the one `fstatat` and `unlinkat`
+/// use, so the parent path is not looked up again. `O_NOFOLLOW` does not
+/// follow a symlink that has taken the parent name. The last component can
+/// still change between the stat and the unlink.
 #[cfg(unix)]
-fn remove_confirmed_name(path: &Path) -> bool {
+fn remove_confirmed_name(path: &Path, stamp: &EntryStamp) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Some(name) = path.file_name() else {
         return false;
@@ -1840,28 +1836,67 @@ fn remove_confirmed_name(path: &Path) -> bool {
         return false;
     };
     // SAFETY: `parent_c` is NUL-terminated and lives across the call.
-    // `O_DIRECTORY` rejects a file that took the parent name. The fd is
-    // closed before this function returns.
+    // `O_NOFOLLOW` refuses a symlink at the parent name. `O_DIRECTORY`
+    // refuses a file. The fd is closed before this function returns.
     let dirfd = unsafe {
         libc::open(
             parent_c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
     };
     if dirfd < 0 {
         return false;
     }
-    // SAFETY: `dirfd` is the open parent and `name_c` is one component.
-    // `unlinkat` removes that name only. A symlink is the link, not its target.
-    let rc = unsafe { libc::unlinkat(dirfd, name_c.as_ptr(), 0) };
+    let deleted = unlink_name_if_ours(dirfd, &name_c, stamp);
     // SAFETY: `dirfd` was opened above and is not used again.
     unsafe { libc::close(dirfd) };
-    rc == 0
+    deleted
 }
 
+/// `true` when `mode` is a regular file, the same test as `is_file`.
+#[cfg(unix)]
+fn mode_is_file(mode: libc::mode_t) -> bool {
+    (mode & libc::S_IFMT) == libc::S_IFREG
+}
+
+#[cfg(unix)]
+fn unlink_name_if_ours(dirfd: libc::c_int, name: &std::ffi::CString, stamp: &EntryStamp) -> bool {
+    // SAFETY: `libc::stat` is a plain C struct. `fstatat` writes it before
+    // any field is read. A failed call leaves it unread.
+    let mut info: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dirfd` is the open parent and `name` is one component.
+    // `AT_SYMLINK_NOFOLLOW` stats that name, not a link target.
+    let rc = unsafe { libc::fstatat(dirfd, name.as_ptr(), &mut info, libc::AT_SYMLINK_NOFOLLOW) };
+    if rc != 0 || !mode_is_file(info.st_mode) {
+        return false;
+    }
+    // `dev_t` is `u64` on Linux and `i32` on macOS. `as u64` matches
+    // `MetadataExt::dev` / `ino`, which is what `EntryStamp` stored.
+    // The cast is a no-op where the field is already `u64`.
+    #[allow(clippy::unnecessary_cast)]
+    let dev = info.st_dev as u64;
+    #[allow(clippy::unnecessary_cast)]
+    let ino = info.st_ino as u64;
+    if !stamp.same_dev_ino(dev, ino) {
+        return false;
+    }
+    // SAFETY: `dirfd` is the open parent and `name` is one component.
+    // `unlinkat` removes that name only. A symlink is the link, not its target.
+    unsafe { libc::unlinkat(dirfd, name.as_ptr(), 0) == 0 }
+}
+
+/// `remove_file` looks the path up again. A different file that lands on
+/// this name after the check can be deleted. Windows has no parent
+/// directory fd to pin the name the way Unix `unlinkat` does.
 #[cfg(not(unix))]
-fn remove_confirmed_name(path: &Path) -> bool {
-    fs::remove_file(path).is_ok()
+fn remove_confirmed_name(path: &Path, stamp: &EntryStamp) -> bool {
+    if !stamp.same_file(path) {
+        return false;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => fs::remove_file(path).is_ok(),
+        _ => false,
+    }
 }
 
 fn link_copy_owner_done(lock: &Path, parsed: &ParsedLinkCopy) -> bool {
@@ -2301,7 +2336,8 @@ fn pid_liveness_windows(pid: u32) -> PidLiveness {
 }
 
 /// Closes a process handle from `OpenProcess`. A failed close is logged and
-/// does not change the liveness answer. The handle is not closed again.
+/// does not change the liveness answer. It is not retried: a second
+/// `CloseHandle` would be a double close if the first one already released it.
 #[cfg(windows)]
 fn close_query_handle(handle: *mut std::ffi::c_void) {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
@@ -2335,6 +2371,10 @@ fn volume_kind(path: &Path) -> VolumeKind {
 /// `GetVolumePathNameW` result when the call worked. A mount folder such as
 /// `C:\Mount\` is kept. Without that answer the drive letter or UNC share is
 /// the root, and `\\?\` / `\\?\UNC\` are stripped first.
+///
+/// [`volume_root_or_other`] does not use that drive-letter fallback when the
+/// API failed. Guessing `C:\` would mark the path Fixed. A failed call is no
+/// root, so the volume is Other and the pid is not used.
 ///
 /// `GetVolumePathNameW` is what sees a folder mounted on a fixed drive.
 /// iSCSI and a shared VHD still come back as `DRIVE_FIXED`; that limit is
@@ -2396,31 +2436,60 @@ fn unc_volume_root(path: &str) -> Option<String> {
     Some(format!(r"\\{server}\{share}\"))
 }
 
+/// Root passed to `GetDriveTypeW`, or `None` when `GetVolumePathNameW` did
+/// not answer. `None` is Other: the pid is not used. A drive-letter guess is
+/// not substituted, because that guess is Fixed on a local disk.
+#[cfg(any(windows, test))]
+fn volume_root_or_other(path: &str, api: Option<&str>) -> Option<String> {
+    let mount = api.map(str::trim).filter(|text| !text.is_empty())?;
+    windows_volume_root_text(path, Some(mount))
+}
+
 #[cfg(windows)]
 fn windows_volume_root(path: &Path) -> Option<Vec<u16>> {
     let text = path.to_string_lossy();
     let query = strip_verbatim(&text);
-    fallback_volume_root(&query)?;
-    let mount = volume_path_name(&query);
-    let root = windows_volume_root_text(&text, mount.as_deref())?;
+    let mount = volume_path_name(&query)?;
+    let root = volume_root_or_other(&text, Some(&mount))?;
     let mut wide: Vec<u16> = root.encode_utf16().collect();
     wide.push(0);
     Some(wide)
 }
 
+/// `GetVolumePathNameW`. A short buffer is grown once. Any other failure,
+/// and a second failure, is `None`.
 #[cfg(windows)]
 fn volume_path_name(path: &str) -> Option<String> {
     let mut wide: Vec<u16> = path.encode_utf16().collect();
     wide.push(0);
-    let mut buf = vec![0u16; 1024];
-    // SAFETY: `wide` is NUL-terminated and lives across the call. `buf` is
-    // writable for 1024 UTF-16 units. The call only writes that buffer.
-    let ok = unsafe { GetVolumePathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    let (text, too_small) = read_volume_path(&wide, 1024);
+    if text.is_some() {
+        return text;
+    }
+    if too_small {
+        return read_volume_path(&wide, 32 * 1024).0;
+    }
+    None
+}
+
+#[cfg(windows)]
+fn read_volume_path(file: &[u16], cap: usize) -> (Option<String>, bool) {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER};
+    let mut buf = vec![0u16; cap];
+    // SAFETY: `file` is NUL-terminated and lives across the call. `buf` is
+    // writable for `cap` UTF-16 units. The call only writes that buffer.
+    let ok = unsafe { GetVolumePathNameW(file.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
     if ok == 0 {
-        return None;
+        // SAFETY: called immediately after the failed `GetVolumePathNameW`,
+        // before another Win32 call replaces the thread's last error.
+        let too_small = unsafe { GetLastError() } == ERROR_INSUFFICIENT_BUFFER;
+        return (None, too_small);
     }
     let end = buf.iter().position(|unit| *unit == 0).unwrap_or(buf.len());
-    String::from_utf16(&buf[..end]).ok()
+    let text = String::from_utf16(&buf[..end])
+        .ok()
+        .filter(|text| !text.is_empty());
+    (text, false)
 }
 
 #[cfg(windows)]
@@ -2849,6 +2918,15 @@ impl EntryStamp {
             return false;
         };
         self.same_key(&now) && self.size == now.size && self.modified == now.modified
+    }
+
+    /// Unix identity of the file `fstatat` just described.
+    #[cfg(unix)]
+    fn same_dev_ino(&self, dev: u64, ino: u64) -> bool {
+        match self.key {
+            Some(EntryKey::DevIno(saved_dev, saved_ino)) => saved_dev == dev && saved_ino == ino,
+            _ => false,
+        }
     }
 
     fn same_key(&self, now: &Self) -> bool {
@@ -4411,6 +4489,18 @@ mod listed_entry_tests {
         assert_eq!(windows_volume_root_text("relative", None), None);
     }
 
+    /// A failed `GetVolumePathNameW` is not the drive letter. That letter
+    /// would be Fixed. `None` is Other, and the pid is not used.
+    #[test]
+    fn a_missing_volume_path_is_not_the_drive_letter() {
+        assert_eq!(volume_root_or_other(r"C:\Mount\file.txt", None), None);
+        assert_eq!(volume_root_or_other(r"C:\Mount\file.txt", Some("")), None);
+        assert_eq!(
+            volume_root_or_other(r"C:\Mount\file.txt", Some(r"C:\Mount\")).as_deref(),
+            Some(r"C:\Mount\")
+        );
+    }
+
     /// A dead pid on this computer is reclaimed at once. An older unmarked
     /// name is reported and not moved.
     #[cfg(not(target_os = "macos"))]
@@ -5596,7 +5686,8 @@ mod listed_entry_tests {
 
     /// A link-copy lock with no staging file is removed only when the body is
     /// `aifmv1`, the path is a regular file, and it is still that file. A
-    /// note and a symlink stay.
+    /// note stays. A symlink stays even when the target body is `aifmv1`:
+    /// both regular-file checks have to be removed before that link is unlinked.
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn a_link_copy_lock_without_our_body_or_a_symlink_stays() {
@@ -5612,8 +5703,13 @@ mod listed_entry_tests {
         fs::write(&user, b"keep-these-bytes").unwrap();
         let link = dir.join(format!(".other.txt.aifm-linkcopy-aifmv1-{pid}-1-1.lock"));
         link_to_file(&user, &link);
+        let target_body = link_lock_body();
+        let target = dir.join("aifmv1-target.txt");
+        fs::write(&target, &target_body).unwrap();
+        let linked = dir.join(format!(".linked.txt.aifm-linkcopy-aifmv1-{pid}-1-3.lock"));
+        link_to_file(&target, &linked);
         let ours = dir.join(format!(".gone.txt.aifm-linkcopy-aifmv1-{pid}-1-2.lock"));
-        fs::write(&ours, link_lock_body()).unwrap();
+        fs::write(&ours, &target_body).unwrap();
         let _ = reclaim_link_copies_in(dir);
         assert_eq!(fs::read(&kept).unwrap(), foreign.as_bytes());
         assert_eq!(fs::read(&user).unwrap(), b"keep-these-bytes");
@@ -5621,6 +5717,13 @@ mod listed_entry_tests {
             .unwrap()
             .file_type()
             .is_symlink());
+        assert!(
+            fs::symlink_metadata(&linked)
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(false),
+            "symlink whose target is aifmv1 was unlinked"
+        );
+        assert_eq!(fs::read(&target).unwrap(), target_body.as_bytes());
         assert!(!ours.exists(), "our link-copy lock was left behind");
     }
 

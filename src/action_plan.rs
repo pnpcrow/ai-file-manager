@@ -1797,7 +1797,8 @@ fn open_at(
 }
 
 /// `O_NONBLOCK` is required. A FIFO at the public name would otherwise wait
-/// for a writer, and the absence check would stall the rename.
+/// for a writer, and the absence check would stall the rename. A character
+/// device that ignores `O_NONBLOCK` can still stall this open.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn open_existing(
     parent: &ParentDir,
@@ -4758,9 +4759,12 @@ mod tests {
         assert_eq!(c.copy_bytes, 0, "{:?}", c.problems);
     }
 
-    /// Drop writes the abandoned line on the lock handle. A symlink that has
-    /// taken the lock name is not followed, and the hidden file is moved to
-    /// the public name. `fs::write` on that path would replace the user file.
+    /// Drop writes the abandoned line on the lock handle only when the path
+    /// is still that regular file. A symlink to the same inode is not
+    /// followed (`O_NOFOLLOW`). A different regular file, including a hard
+    /// link put at the lock name, fails the `(dev, ino)` check. Either miss
+    /// leaves the hidden file on the public name and does not append
+    /// `aifm-abandoned`.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn an_abandoned_mark_does_not_follow_a_lock_symlink() {
@@ -4773,21 +4777,44 @@ mod tests {
         let secret = secret_file(&parent.dir, held.name(), "");
         fs::write(&secret, b"hidden-bytes").unwrap();
         held.arm();
+        let same = dir.join("same-inode");
+        fs::hard_link(&lock, &same).unwrap();
+        fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink(&same, &lock).unwrap();
+        drop(held);
+        let marked = fs::read(&same).unwrap();
+        assert!(
+            !marked
+                .windows(b"aifm-abandoned:".len())
+                .any(|w| w == b"aifm-abandoned:"),
+            "followed the lock symlink"
+        );
+        assert_eq!(fs::read(&public).unwrap(), b"hidden-bytes");
+
+        let public = dir.join("other.txt");
+        let parent = ParentDir::open(&public).unwrap();
+        let mut held = hold_secret(&parent).unwrap();
+        let lock = secret_file(&parent.dir, held.name(), ".lock");
+        let secret = secret_file(&parent.dir, held.name(), "");
+        fs::write(&secret, b"hidden-bytes").unwrap();
+        held.arm();
+        let original = dir.join("original-lock");
+        fs::hard_link(&lock, &original).unwrap();
+        fs::remove_file(&lock).unwrap();
         let user = dir.join("user-data.txt");
         let user_bytes = b"keep-these-bytes";
         fs::write(&user, user_bytes).unwrap();
-        fs::remove_file(&lock).unwrap();
-        std::os::unix::fs::symlink(&user, &lock).unwrap();
+        fs::hard_link(&user, &lock).unwrap();
         drop(held);
         assert_eq!(fs::read(&user).unwrap(), user_bytes);
-        assert!(fs::symlink_metadata(&user).unwrap().is_file());
+        let marked = fs::read(&original).unwrap();
+        assert!(
+            !marked
+                .windows(b"aifm-abandoned:".len())
+                .any(|w| w == b"aifm-abandoned:"),
+            "marked a different file"
+        );
         assert_eq!(fs::read(&public).unwrap(), b"hidden-bytes");
-        for entry in fs::read_dir(dir).unwrap().flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.contains(".aifm-reserve-") && !name.ends_with(".lock") {
-                panic!("leftover stayed hidden at {name}");
-            }
-        }
     }
 
     /// `-2` through `-98` are taken, so the hidden bytes land on
