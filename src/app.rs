@@ -1113,42 +1113,51 @@ impl AiCommanderApp {
                 let tab_id = tab.id;
                 let before = tab.selected_idx;
                 let mut revealed: Option<usize> = None;
-                // Shift extends the mark range. The cursor still moves, and the
-                // scroll request below is the same one a plain arrow uses.
+                // Plain movement selects only the landed row. Shift extends
+                // from the anchor. Ctrl without Shift moves the focus and
+                // leaves the selection. Left and right still switch panes.
                 let shift = i.modifiers.shift;
-                let add_range = shift && i.modifiers.command;
-                let extend = |tab: &mut crate::tabs_windows::TabState, end: usize| {
-                    if shift {
-                        tab.select_range_to(end, add_range, Some(before));
+                let primary = i.modifiers.command;
+                let len = tab.entries.len();
+                let step = |delta: isize| -> usize {
+                    if len == 0 {
+                        return 0;
                     }
+                    let cursor = before.min(len - 1) as isize;
+                    (cursor + delta).clamp(0, len as isize - 1) as usize
+                };
+                let land = |tab: &mut crate::tabs_windows::TabState, end: usize| {
+                    tab.move_selection(end, shift, primary);
                 };
                 if i.key_pressed(egui::Key::ArrowDown) {
-                    tab.move_cursor(1);
-                    extend(tab, tab.selected_idx);
+                    land(tab, step(1));
                     revealed = Some(tab.selected_idx);
                 } else if i.key_pressed(egui::Key::ArrowUp) {
-                    tab.move_cursor(-1);
-                    extend(tab, tab.selected_idx);
+                    land(tab, step(-1));
                     revealed = Some(tab.selected_idx);
                 } else if i.key_pressed(egui::Key::PageDown) {
-                    tab.move_cursor(page as isize);
-                    extend(tab, tab.selected_idx);
+                    land(tab, step(page as isize));
                     revealed = Some(tab.selected_idx);
                 } else if i.key_pressed(egui::Key::PageUp) {
-                    tab.move_cursor(-(page as isize));
-                    extend(tab, tab.selected_idx);
+                    land(tab, step(-(page as isize)));
                     revealed = Some(tab.selected_idx);
                 } else if i.key_pressed(egui::Key::Home) {
-                    tab.selected_idx = 0;
-                    extend(tab, tab.selected_idx);
+                    if len == 0 {
+                        tab.selected_idx = 0;
+                    } else {
+                        land(tab, 0);
+                    }
                     revealed = Some(tab.selected_idx);
-                } else if i.key_pressed(egui::Key::End) && !tab.entries.is_empty() {
-                    tab.selected_idx = tab.entries.len() - 1;
-                    extend(tab, tab.selected_idx);
+                } else if i.key_pressed(egui::Key::End) && len > 0 {
+                    land(tab, len - 1);
                     revealed = Some(tab.selected_idx);
                 } else if i.key_pressed(egui::Key::Insert) {
                     tab.toggle_mark_current();
                     revealed = Some(tab.selected_idx);
+                } else if primary && !shift && i.key_pressed(egui::Key::Space) {
+                    tab.toggle_mark_at(tab.selected_idx);
+                } else if primary && !shift && i.key_pressed(egui::Key::A) {
+                    tab.select_all_files();
                 } else if i.key_pressed(egui::Key::Backspace) {
                     tab.go_up(show_hidden);
                 } else if i.key_pressed(egui::Key::ArrowLeft) {
@@ -3239,6 +3248,7 @@ impl AiCommanderApp {
             }
 
             // 3. Navigation, Breadcrumbs & Filter Bar
+            let modal_open = self.modal_open();
             let tab = self.window_mgr.windows[win_idx].panes[pane_idx].active_tab_mut();
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -3454,6 +3464,7 @@ impl AiCommanderApp {
                     },
                 );
             }
+            let mut row_clicked = false;
             let list_shown =
                 list_scroll.show_rows(ui, row_h, entries_snapshot.len(), |ui, row_range| {
                     for idx in row_range {
@@ -3465,39 +3476,6 @@ impl AiCommanderApp {
 
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
-                            // Commander keeps a mark checkbox per row; the explorer
-                            // marks with Ctrl-click.
-                            if commander {
-                                if entry.category != FileCategory::ParentDir {
-                                    let mut marked = is_marked;
-                                    let spoken =
-                                        crate::explorer_ui::spoken_entry_name(entry, &i18n);
-                                    let mark_name = i18n.mark_entry(&spoken);
-                                    let mark = ui.checkbox(&mut marked, "");
-                                    // The box is drawn with no caption. Its name is not the
-                                    // row's name, and the mark, size and date are the description.
-                                    let mark = crate::ui_kit::named(
-                                        mark,
-                                        egui::WidgetType::Checkbox,
-                                        &mark_name,
-                                        Some(marked),
-                                    );
-                                    let size = if entry.is_dir {
-                                        String::new()
-                                    } else {
-                                        entry.formatted_size()
-                                    };
-                                    crate::ui_kit::describe(
-                                        &mark,
-                                        &i18n.row_description(marked, &size, &entry.modified_str),
-                                    );
-                                    if mark.changed() {
-                                        tab.set_marked(&entry.path, marked);
-                                    }
-                                } else {
-                                    ui.add_space(22.0);
-                                }
-                            }
                             let row = crate::explorer_ui::Row {
                                 entry,
                                 kind_label: i18n.file_kind(entry.category),
@@ -3515,22 +3493,8 @@ impl AiCommanderApp {
 
                             if resp.clicked() {
                                 let mods = ui.input(|i| i.modifiers);
-                                if mods.shift {
-                                    // Ctrl+Shift adds the span. Shift replaces marks
-                                    // with the span.
-                                    tab.select_range_to(
-                                        idx,
-                                        mods.command,
-                                        Some(current_selected_idx),
-                                    );
-                                } else if mods.command && entry.category != FileCategory::ParentDir
-                                {
-                                    tab.toggle_mark_at(idx);
-                                } else {
-                                    // No modifier: drop every mark and select this file.
-                                    tab.select_only(idx);
-                                }
-                                tab.selected_idx = idx;
+                                tab.click_row(idx, mods.shift, mods.command);
+                                row_clicked = true;
                                 activate_this_pane = true;
                                 // A click moves this window's selection. The open preview
                                 // follows only the window that opened it.
@@ -3542,6 +3506,7 @@ impl AiCommanderApp {
                             }
 
                             if resp.double_clicked() {
+                                row_clicked = true;
                                 activate_this_pane = true;
                                 if entry.is_dir {
                                     deferred_actions.push(DeferredPaneAction::Navigate(
@@ -3555,8 +3520,12 @@ impl AiCommanderApp {
                                 }
                             }
 
-                            // Right-Click Context Menu on File / Folder
+                            // Right-Click Context Menu on File / Folder.
+                            // A row already in the selection keeps the whole set.
+                            // Any other row becomes the only selection, and every
+                            // action below reads that same set.
                             resp.context_menu(|ui| {
+                                tab.prepare_context_row(idx);
                                 ui.strong(format!(
                                     "{} {}",
                                     entry.category.icon_glyph(),
@@ -3613,30 +3582,37 @@ impl AiCommanderApp {
                                 }
 
                                 ui.separator();
-                                if ui.button(i18n.fn_f5_copy()).clicked() {
-                                    tab.selected_idx = idx;
+                                let menu_targets = tab.actionable_paths();
+                                if !menu_targets.is_empty()
+                                    && ui.button(i18n.fn_f5_copy()).clicked()
+                                {
                                     deferred_actions.push(DeferredPaneAction::CopyToOpposite(
                                         win_idx, pane_idx,
                                     ));
                                     ui.close_menu();
                                 }
-                                if ui.button(i18n.fn_f6_move()).clicked() {
-                                    tab.selected_idx = idx;
+                                if !menu_targets.is_empty()
+                                    && ui.button(i18n.fn_f6_move()).clicked()
+                                {
                                     deferred_actions.push(DeferredPaneAction::MoveToOpposite(
                                         win_idx, pane_idx,
                                     ));
                                     ui.close_menu();
                                 }
-                                if entry.category != FileCategory::ParentDir
-                                    && ui.button(i18n.dlg_rename()).clicked()
+                                // Rename edits one name. It is offered only when that
+                                // one file is the whole selection.
+                                if menu_targets.len() == 1 && ui.button(i18n.dlg_rename()).clicked()
                                 {
                                     deferred_actions.push(DeferredPaneAction::StartRename(
-                                        entry.path.clone(),
-                                        entry.name.clone(),
+                                        menu_targets[0].clone(),
+                                        menu_targets[0]
+                                            .file_name()
+                                            .map(|name| name.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| entry.name.clone()),
                                     ));
                                     ui.close_menu();
                                 }
-                                if entry.category != FileCategory::ParentDir
+                                if !menu_targets.is_empty()
                                     && ui
                                         .button(
                                             egui::RichText::new(i18n.fn_f8_delete())
@@ -3645,7 +3621,7 @@ impl AiCommanderApp {
                                         .clicked()
                                 {
                                     deferred_actions.push(DeferredPaneAction::ConfirmDelete {
-                                        targets: vec![entry.path.clone()],
+                                        targets: menu_targets.clone(),
                                         window_id,
                                         pane: pane_idx,
                                         tab_id,
@@ -3666,16 +3642,18 @@ impl AiCommanderApp {
                                 }
 
                                 if entry.category != FileCategory::ParentDir {
-                                    if ui.button(i18n.menu_zip()).clicked() {
+                                    let packed = tab.actionable_paths();
+                                    if !packed.is_empty() && ui.button(i18n.menu_zip()).clicked() {
                                         let zip_out =
                                             current_dir_clone.join(format!("{}.zip", entry.name));
-                                        deferred_actions.push(DeferredPaneAction::PackZip(
-                                            zip_out,
-                                            vec![entry.path.clone()],
-                                        ));
+                                        deferred_actions
+                                            .push(DeferredPaneAction::PackZip(zip_out, packed));
                                         ui.close_menu();
                                     }
-                                    if entry.extension.eq_ignore_ascii_case("zip")
+                                    let sole = tab.actionable_paths();
+                                    let this_only = sole.len() == 1 && sole[0] == entry.path;
+                                    if this_only
+                                        && entry.extension.eq_ignore_ascii_case("zip")
                                         && ui.button(i18n.menu_unzip()).clicked()
                                     {
                                         let stem = entry
@@ -3693,19 +3671,20 @@ impl AiCommanderApp {
                                     if !entry.is_dir {
                                         if ui.button(i18n.tool_checksums()).clicked() {
                                             deferred_actions.push(
-                                                DeferredPaneAction::ShowChecksums(vec![entry
-                                                    .path
-                                                    .clone()]),
+                                                DeferredPaneAction::ShowChecksums(
+                                                    tab.actionable_paths(),
+                                                ),
                                             );
                                             ui.close_menu();
                                         }
-                                        if ui.button(i18n.tool_split()).clicked() {
+                                        if this_only && ui.button(i18n.tool_split()).clicked() {
                                             deferred_actions.push(DeferredPaneAction::SplitFile(
                                                 entry.path.clone(),
                                             ));
                                             ui.close_menu();
                                         }
-                                        if entry.name.ends_with(".001")
+                                        if this_only
+                                            && entry.name.ends_with(".001")
                                             && ui.button(i18n.menu_combine()).clicked()
                                         {
                                             deferred_actions.push(
@@ -3729,6 +3708,25 @@ impl AiCommanderApp {
                     row_h,
                 },
             );
+            // A plain click on the list background clears the selection.
+            // A click that hit a row is consumed above.
+            if !row_clicked && !modal_open {
+                let (clicked, shift, primary, pos) = ui.input(|i| {
+                    (
+                        i.pointer.primary_clicked(),
+                        i.modifiers.shift,
+                        i.modifiers.command,
+                        i.pointer.interact_pos(),
+                    )
+                });
+                if clicked && !shift && !primary {
+                    if let Some(pos) = pos {
+                        if list_shown.inner_rect.contains(pos) {
+                            tab.clear_selection();
+                        }
+                    }
+                }
+            }
 
             if activate_this_pane {
                 self.window_mgr.windows[win_idx].active_pane = pane_idx;
@@ -3750,6 +3748,7 @@ impl AiCommanderApp {
                     }
                     if let Some(i) = tab.entries.iter().position(|e| e.path == file) {
                         tab.selected_idx = i;
+                        tab.select_only(i);
                     }
                 }
                 DeferredPaneAction::OpenAiSettings => self.ai_settings.open = true,
@@ -5064,6 +5063,7 @@ impl AiCommanderApp {
                     let before = tab.selected_idx;
                     let tab_id = tab.id;
                     tab.move_cursor(delta);
+                    tab.select_only(tab.selected_idx);
                     if tab.selected_idx != before {
                         self.scroll_reveal
                             .insert((window_id, pane_idx, tab_id), tab.selected_idx);
@@ -5456,7 +5456,9 @@ mod shortcut_guard_tests {
             .active_tab_mut()
             .navigate_to(other, false);
         let tab = win.active_pane_mut().active_tab_mut();
-        tab.selected_idx = tab.entries.iter().position(|e| e.path == file).unwrap();
+        let index = tab.entries.iter().position(|e| e.path == file).unwrap();
+        tab.selected_idx = index;
+        tab.select_only(index);
         (tmp, file, app)
     }
 
@@ -6269,8 +6271,8 @@ mod modal_focus_tests {
         ));
     }
 
-    /// One frame of the running app: painted rows, the icon toolbar, blank mark
-    /// boxes, window glyphs and the terminal's size buttons all have names.
+    /// One frame of the running app: painted rows, the icon toolbar, window
+    /// glyphs and the terminal's size buttons all have names.
     #[test]
     fn one_frame_names_the_explorer_for_a_screen_reader() {
         use egui::accesskit::Role;
@@ -6287,7 +6289,6 @@ mod modal_focus_tests {
         };
         has(Role::Button, "a.txt");
         has(Role::Button, "루트");
-        has(Role::CheckBox, "표시: a.txt");
         has(Role::Button, "복사");
         has(Role::Button, "밝은/어두운 테마 바꾸기");
         has(Role::Button, "AI 패널 닫기");
@@ -6373,7 +6374,9 @@ mod dialog_handoff_tests {
         let tab = app.window_mgr.windows[second]
             .active_pane_mut()
             .active_tab_mut();
-        tab.selected_idx = tab.entries.iter().position(|e| e.path == file).unwrap();
+        let index = tab.entries.iter().position(|e| e.path == file).unwrap();
+        tab.selected_idx = index;
+        tab.select_only(index);
         app.focus_window = None;
         (tmp, file, app)
     }
@@ -6455,7 +6458,11 @@ mod dialog_handoff_tests {
         win.active_pane_mut()
             .active_tab_mut()
             .navigate_to(_tmp.path().join("files"), false);
-        win.active_pane_mut().active_tab_mut().selected_idx = 1;
+        {
+            let tab = win.active_pane_mut().active_tab_mut();
+            tab.selected_idx = 1;
+            tab.select_only(1);
+        }
         frame(&mut app, &ctx, &[egui::Key::F8], true);
         assert!(matches!(app.modal, ModalDialog::ConfirmDelete { .. }));
         assert!(app.dialog_handoff.is_none());
@@ -9808,13 +9815,11 @@ mod keyboard_scroll_tests {
     }
 }
 
-/// Shift ranges, the per-tab anchor, and the mark set (`marked_paths`).
+/// Explorer selection: `marked_paths` is the highlight and the action target.
 ///
-/// The cursor (`selected_idx`) stays a single row. Marks are the multi-selection.
-/// A plain click clears the marks, selects that file, and moves the anchor.
-/// A click on `..` clears the marks and the anchor.
-/// Up and down with no modifier only move the cursor and leave the marks.
-/// Left and right change the pane and leave the marks.
+/// The cursor (`selected_idx`) is the focus. A plain arrow or click selects only
+/// the landed file. Shift extends from the anchor. Ctrl+arrow moves the focus
+/// and leaves the selection. Left and right still change the pane.
 #[cfg(test)]
 mod range_selection_tests {
     use super::{pane_scroll_salt, AiCommanderApp, ModalDialog};
@@ -10539,12 +10544,10 @@ mod range_selection_tests {
                 .iter()
                 .position(|entry| entry.name == "c.txt")
                 .unwrap();
-            let got: Vec<_> = tab
-                .actionable_paths()
-                .iter()
-                .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
-                .collect();
-            assert_eq!(got, ["c.txt"]);
+            assert!(
+                tab.actionable_paths().is_empty(),
+                "a focused file that is not selected is not a target"
+            );
             tab.selected_idx = 0;
             assert!(
                 tab.actionable_paths().is_empty(),
@@ -10553,19 +10556,16 @@ mod range_selection_tests {
         }
     }
 
-    /// Insert and the commander checkbox publish the anchor the next Shift uses.
+    /// Insert toggles the focused file and steps down. That file is the anchor
+    /// the next Shift uses. Ctrl+Down moves the focus without selecting.
     #[test]
-    fn insert_and_the_checkbox_share_the_mark_anchor() {
+    fn insert_toggles_the_focused_file_and_arms_the_anchor() {
         let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
         let ctx = egui::Context::default();
         warm(&mut app, &ctx);
-        press(
-            &mut app,
-            &ctx,
-            Some(egui::Key::ArrowDown),
-            egui::Modifiers::NONE,
-            false,
-        );
+        press(&mut app, &ctx, Some(egui::Key::ArrowDown), primary(), false);
+        assert_eq!(cursor(&app, 0, 0), "a.txt");
+        assert!(marked(&app, 0, 0).is_empty());
         press(
             &mut app,
             &ctx,
@@ -10578,33 +10578,67 @@ mod range_selection_tests {
         press(&mut app, &ctx, Some(egui::Key::ArrowDown), shift(), false);
         assert_eq!(cursor(&app, 0, 0), "c.txt");
         assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt", "c.txt"]);
+    }
 
-        let (_tmp, mut app) = sample(PaneOrientation::HorizontalDual);
+    /// Click A, arrow to B: delete asks for B only.
+    /// The old model kept A's mark, so F8/Delete removed A.
+    #[test]
+    fn an_arrow_replaces_the_mark_so_delete_follows_the_cursor() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
         let ctx = egui::Context::default();
-        let files = app.window_mgr.windows[0].panes[0]
-            .active_tab()
-            .current_dir
-            .clone();
-        app.window_mgr.windows[0].panes[1]
-            .active_tab_mut()
-            .navigate_to(files, false);
         warm(&mut app, &ctx);
-        click_named(
+        click_row(&mut app, &ctx, "a.txt", egui::Modifiers::NONE);
+        assert_eq!(marked(&app, 0, 0), ["a.txt"]);
+        press(
             &mut app,
             &ctx,
-            "표시: c.txt",
-            egui::accesskit::Role::CheckBox,
+            Some(egui::Key::ArrowDown),
             egui::Modifiers::NONE,
+            false,
         );
-        assert_eq!(
-            cursor(&app, 0, 0),
-            "..",
-            "the checkbox does not move the cursor"
+        assert_eq!(cursor(&app, 0, 0), "b.txt");
+        assert_eq!(marked(&app, 0, 0), ["b.txt"]);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
         );
-        assert_eq!(marked(&app, 0, 0), ["c.txt"]);
-        click_row(&mut app, &ctx, "a.txt", shift());
-        assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt", "c.txt"]);
+        match &app.modal {
+            ModalDialog::ConfirmDelete { targets, .. } => {
+                let got: Vec<_> = targets
+                    .iter()
+                    .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                    .collect();
+                assert_eq!(got, ["b.txt"]);
+            }
+            other => panic!("delete did not follow the arrow: {other:?}"),
+        }
+    }
+
+    /// Ctrl+arrow keeps the selection, Ctrl+Space toggles the focus, Ctrl+A
+    /// selects every file except `..`.
+    #[test]
+    fn ctrl_arrow_space_and_a_follow_the_explorer_selection() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        press(&mut app, &ctx, Some(egui::Key::ArrowDown), primary(), false);
+        press(&mut app, &ctx, Some(egui::Key::Space), primary(), false);
         assert_eq!(cursor(&app, 0, 0), "a.txt");
+        assert_eq!(marked(&app, 0, 0), ["a.txt"]);
+        press(&mut app, &ctx, Some(egui::Key::ArrowDown), primary(), false);
+        assert_eq!(cursor(&app, 0, 0), "b.txt");
+        assert_eq!(marked(&app, 0, 0), ["a.txt"]);
+        press(&mut app, &ctx, Some(egui::Key::Space), primary(), false);
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt"]);
+        assert_eq!(cursor(&app, 0, 0), "b.txt");
+        press(&mut app, &ctx, Some(egui::Key::A), primary(), false);
+        assert_eq!(
+            marked(&app, 0, 0),
+            ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"]
+        );
     }
 
     /// The anchor is the path, so a size sort rebuilds the span in the new order.
@@ -10760,6 +10794,10 @@ mod range_selection_tests {
                 .any(|name| name == "a.txt"),
             "a.txt was marked again after the filter cleared"
         );
+        assert!(
+            tab(&app, 0, 0).actionable_paths().is_empty(),
+            "the cursor on b.txt is not a selection"
+        );
         press(
             &mut app,
             &ctx,
@@ -10767,16 +10805,11 @@ mod range_selection_tests {
             egui::Modifiers::NONE,
             false,
         );
-        match &app.modal {
-            ModalDialog::ConfirmDelete { targets, .. } => {
-                let got: Vec<_> = targets
-                    .iter()
-                    .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
-                    .collect();
-                assert_eq!(got, ["b.txt"]);
-            }
-            other => panic!("delete targets changed: {other:?}"),
-        }
+        assert!(
+            matches!(app.modal, ModalDialog::None),
+            "delete used the unselected cursor: {:?}",
+            app.modal
+        );
     }
 
     /// Refresh drops a deleted file's mark, and recreating that name does not select it.
@@ -11282,6 +11315,11 @@ mod range_selection_tests {
         assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt"]);
         assert_eq!(cursor(&app, 0, 0), "c.txt");
         right_click_row(&mut app, &ctx, "e.txt");
+        assert_eq!(
+            marked(&app, 0, 0),
+            ["e.txt"],
+            "right-click outside the selection replaces it"
+        );
         let delete = crate::i18n::I18n::new(app.config.language).fn_f8_delete();
         click_named(
             &mut app,
@@ -11317,6 +11355,35 @@ mod range_selection_tests {
             app.status_text,
             crate::i18n::I18n::new(app.config.language).status_deleted(1)
         );
+    }
+
+    /// Right-click on a row that is already selected keeps every selected file.
+    #[test]
+    fn a_right_click_on_a_selected_row_targets_the_whole_selection() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt", "c.txt", "e.txt"]);
+        right_click_row(&mut app, &ctx, "c.txt");
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "c.txt", "e.txt"]);
+        let delete = crate::i18n::I18n::new(app.config.language).fn_f8_delete();
+        click_named(
+            &mut app,
+            &ctx,
+            delete,
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        match &app.modal {
+            ModalDialog::ConfirmDelete { targets, .. } => {
+                let got: Vec<_> = targets
+                    .iter()
+                    .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                    .collect();
+                assert_eq!(got, ["a.txt", "c.txt", "e.txt"]);
+            }
+            other => panic!("right-click narrowed the selection: {other:?}"),
+        }
     }
 
     /// A keyboard delete stays on the tab that opened it after focus moves,
