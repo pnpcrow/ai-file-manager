@@ -4433,6 +4433,8 @@ mod tests {
         assert!(ended(), "sleep {pid} still runs");
     }
 
+    /// wine 9.0 has no `powershell`, so this and the timeout test fail there
+    /// before the script runs.
     #[cfg(windows)]
     #[test]
     fn an_approved_powershell_script_runs_and_deletes_after_it() {

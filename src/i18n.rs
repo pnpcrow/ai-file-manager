@@ -1177,6 +1177,246 @@ impl I18n {
         }
     }
 
+    /// Conflict apply finished, and every chosen action ran.
+    pub fn status_conflicts_resolved(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("✅ {n}건의 파일 이름 충돌을 처리했습니다."),
+            Language::English => format!("✅ Resolved {n} file conflicts."),
+            Language::Japanese => format!("✅ {n} 件のファイル名の衝突を処理しました。"),
+            Language::ChineseSimplified => format!("✅ 已处理 {n} 个文件名冲突。"),
+            Language::Spanish => format!("✅ Se resolvieron {n} conflicto(s) de nombre."),
+            Language::German => format!("✅ {n} Namenskonflikt(e) wurden verarbeitet."),
+        }
+    }
+
+    /// Some conflict actions ran and some paths could not be finished.
+    pub fn status_conflicts_partial(&self, n: usize, names: &str) -> String {
+        match self.lang {
+            Language::Korean => {
+                format!("⚠ {n}건의 충돌을 처리했습니다. 처리하지 못한 파일: {names}")
+            }
+            Language::English => {
+                format!("⚠ Resolved {n} file conflicts. Could not finish: {names}")
+            }
+            Language::Japanese => {
+                format!("⚠ {n} 件の衝突を処理しました。処理できなかったファイル: {names}")
+            }
+            Language::ChineseSimplified => {
+                format!("⚠ 已处理 {n} 个冲突。未能完成的文件: {names}")
+            }
+            Language::Spanish => {
+                format!("⚠ Se resolvieron {n} conflicto(s). No se pudo terminar: {names}")
+            }
+            Language::German => {
+                format!("⚠ {n} Konflikt(e) verarbeitet. Nicht abgeschlossen: {names}")
+            }
+        }
+    }
+
+    /// Paths that changed while the conflict dialog was open, so apply skipped them.
+    pub fn status_conflicts_changed(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("바뀌어서 건너뛴 항목 {n}개"),
+            Language::English => format!("Skipped {n} item(s) that changed"),
+            Language::Japanese => format!("変わったためスキップした項目 {n} 件"),
+            Language::ChineseSimplified => format!("因已改变而跳过 {n} 项"),
+            Language::Spanish => format!("{n} elemento(s) omitidos porque cambiaron"),
+            Language::German => {
+                format!("{n} Element(e) übersprungen, weil sie sich geändert haben")
+            }
+        }
+    }
+
+    /// A copy left beside a link that could not be replaced or restored.
+    pub fn status_link_copy_kept(&self, staged: &str, link: &str, target: &str) -> String {
+        match self.lang {
+            Language::Korean => format!(
+                "링크 {link}를 바꾸지 못했습니다. 복사본은 {staged}에 남겨 두었고, 원래 대상은 {target}입니다."
+            ),
+            Language::English => format!(
+                "Could not replace link {link}. The copy was left at {staged}. It pointed at {target}."
+            ),
+            Language::Japanese => format!(
+                "リンク {link} を置き換えられませんでした。コピーは {staged} に残しました。元の対象は {target} です。"
+            ),
+            Language::ChineseSimplified => {
+                format!("未能替换链接 {link}。副本留在 {staged}，原目标是 {target}。")
+            }
+            Language::Spanish => format!(
+                "No se pudo sustituir el enlace {link}. La copia quedó en {staged}. Apuntaba a {target}."
+            ),
+            Language::German => format!(
+                "Der Link {link} konnte nicht ersetzt werden. Die Kopie bleibt unter {staged}. Das Ziel war {target}."
+            ),
+        }
+    }
+
+    /// The temporary copy vanished, so the link was not replaced.
+    pub fn status_link_copy_lost(&self, link: &str) -> String {
+        match self.lang {
+            Language::Korean => format!(
+                "링크 {link}로 복사를 끝내지 못했습니다. 임시 복사본이 사라져 링크는 그대로 두었습니다."
+            ),
+            Language::English => format!(
+                "Could not finish copying onto link {link}. The temporary copy disappeared, so the link was left unchanged."
+            ),
+            Language::Japanese => format!(
+                "リンク {link} へのコピーを完了できませんでした。一時コピーが消えたため、リンクはそのままです。"
+            ),
+            Language::ChineseSimplified => {
+                format!("未能完成向链接 {link} 的复制。临时副本已消失，链接保持原样。")
+            }
+            Language::Spanish => format!(
+                "No se pudo terminar la copia sobre el enlace {link}. La copia temporal desapareció, así que el enlace sigue igual."
+            ),
+            Language::German => format!(
+                "Das Kopieren auf den Link {link} konnte nicht abgeschlossen werden. Die temporäre Kopie ist verschwunden, der Link bleibt unverändert."
+            ),
+        }
+    }
+
+    /// Temps from a link copy put back, or moved aside because the name was taken.
+    pub fn status_link_copy_reclaimed(&self, report: &crate::fs_engine::LinkCopyReclaim) -> String {
+        let restored = report.restored.join(", ");
+        let aside = report
+            .aside
+            .iter()
+            .map(|(intended, name)| format!("{intended} → {name}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let base = match (report.restored.is_empty(), report.aside.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => match self.lang {
+                Language::Korean => {
+                    format!("임시 복사본을 원래 이름으로 되돌렸습니다: {restored}")
+                }
+                Language::English => {
+                    format!("Restored a temporary copy to its original name: {restored}")
+                }
+                Language::Japanese => {
+                    format!("一時コピーを元の名前に戻しました: {restored}")
+                }
+                Language::ChineseSimplified => format!("已将临时副本恢复为原名: {restored}"),
+                Language::Spanish => {
+                    format!("Se restauró una copia temporal a su nombre original: {restored}")
+                }
+                Language::German => format!(
+                    "Eine temporäre Kopie wurde unter den ursprünglichen Namen zurückgesetzt: {restored}"
+                ),
+            },
+            (true, false) => match self.lang {
+                Language::Korean => {
+                    format!("원래 이름이 이미 있어 임시 복사본을 옆으로 옮겼습니다: {aside}")
+                }
+                Language::English => format!(
+                    "The original name is in use, so a temporary copy was moved aside: {aside}"
+                ),
+                Language::Japanese => {
+                    format!("元の名前が使われているため、一時コピーを脇へ移しました: {aside}")
+                }
+                Language::ChineseSimplified => {
+                    format!("原名已被占用，临时副本已挪到一旁: {aside}")
+                }
+                Language::Spanish => format!(
+                    "El nombre original está en uso, así que la copia temporal se apartó: {aside}"
+                ),
+                Language::German => format!(
+                    "Der ursprüngliche Name ist belegt, daher wurde eine temporäre Kopie beiseitegelegt: {aside}"
+                ),
+            },
+            _ => match self.lang {
+                Language::Korean => format!(
+                    "임시 복사본을 원래 이름으로 되돌렸습니다: {restored}. 원래 이름이 이미 있어 옆으로 옮겼습니다: {aside}"
+                ),
+                Language::English => format!(
+                    "Restored a temporary copy to its original name: {restored}. The original name is in use, so a temporary copy was moved aside: {aside}"
+                ),
+                Language::Japanese => format!(
+                    "一時コピーを元の名前に戻しました: {restored}. 元の名前が使われているため、脇へ移しました: {aside}"
+                ),
+                Language::ChineseSimplified => format!(
+                    "已将临时副本恢复为原名: {restored}。原名已被占用，已挪到一旁: {aside}"
+                ),
+                Language::Spanish => format!(
+                    "Se restauró una copia temporal a su nombre original: {restored}. El nombre original está en uso, así que se apartó: {aside}"
+                ),
+                Language::German => format!(
+                    "Eine temporäre Kopie wurde unter den ursprünglichen Namen zurückgesetzt: {restored}. Der ursprüngliche Name ist belegt, daher wurde sie beiseitegelegt: {aside}"
+                ),
+            },
+        };
+        let mut text = base;
+        if !report.failed.is_empty() {
+            let failed = report.failed.join(", ");
+            let fail = match self.lang {
+                Language::Korean => format!("임시 복사본을 옮기지 못했습니다: {failed}"),
+                Language::English => format!("Could not move a temporary copy: {failed}"),
+                Language::Japanese => format!("一時コピーを移せませんでした: {failed}"),
+                Language::ChineseSimplified => format!("未能移走临时副本: {failed}"),
+                Language::Spanish => format!("No se pudo mover una copia temporal: {failed}"),
+                Language::German => {
+                    format!("Eine temporäre Kopie konnte nicht verschoben werden: {failed}")
+                }
+            };
+            text = if text.is_empty() {
+                fail
+            } else {
+                format!("{text} {fail}")
+            };
+        }
+        if !report.legacy.is_empty() {
+            let names = report.legacy.join(", ");
+            let note = match self.lang {
+                Language::Korean => {
+                    format!("예전 임시 이름처럼 보여 그대로 두었습니다: {names}")
+                }
+                Language::English => {
+                    format!("Left a file that looks like an older temporary name: {names}")
+                }
+                Language::Japanese => {
+                    format!("古い一時名に見えるファイルはそのままにしました: {names}")
+                }
+                Language::ChineseSimplified => {
+                    format!("有文件看起来像旧的临时名，已保持原样: {names}")
+                }
+                Language::Spanish => {
+                    format!("Se dejó un archivo que parece un nombre temporal antiguo: {names}")
+                }
+                Language::German => format!(
+                    "Eine Datei, die wie ein älterer temporärer Name aussieht, blieb liegen: {names}"
+                ),
+            };
+            text = if text.is_empty() {
+                note
+            } else {
+                format!("{text} {note}")
+            };
+        }
+        text
+    }
+
+    /// Overwrites skipped because the volume gave no file id to recheck.
+    /// FAT, exFAT, and some network volumes are in this set. The files were
+    /// not reported as changed.
+    pub fn status_conflicts_unidentified(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("파일 ID를 확인할 수 없어 건너뛴 항목 {n}개"),
+            Language::English => {
+                format!("Skipped {n} item(s) whose file id could not be confirmed")
+            }
+            Language::Japanese => {
+                format!("ファイル ID を確認できないためスキップした項目 {n} 件")
+            }
+            Language::ChineseSimplified => format!("因无法确认文件 ID 而跳过 {n} 项"),
+            Language::Spanish => {
+                format!("{n} elemento(s) omitidos porque no se pudo confirmar el id de archivo")
+            }
+            Language::German => format!(
+                "{n} Element(e) übersprungen, weil die Datei-ID nicht bestätigt werden konnte"
+            ),
+        }
+    }
+
     /// Why the rename dialog cannot use the name typed.
     pub fn rename_error(&self, e: &crate::fs_engine::RenameError) -> String {
         use crate::fs_engine::RenameError as E;
@@ -2638,6 +2878,77 @@ mod u2_tests {
         );
     }
 
+    /// The conflict result keeps the old Korean and English sentences, and every
+    /// language names how many items changed while the dialog was open.
+    #[test]
+    fn conflict_notices_name_a_change_in_every_language() {
+        let resolved = [
+            "✅ 3건의 파일 이름 충돌을 처리했습니다.",
+            "✅ Resolved 3 file conflicts.",
+            "✅ 3 件のファイル名の衝突を処理しました。",
+            "✅ 已处理 3 个文件名冲突。",
+            "✅ Se resolvieron 3 conflicto(s) de nombre.",
+            "✅ 3 Namenskonflikt(e) wurden verarbeitet.",
+        ];
+        let partial = [
+            "⚠ 1건의 충돌을 처리했습니다. 처리하지 못한 파일: a.txt",
+            "⚠ Resolved 1 file conflicts. Could not finish: a.txt",
+            "⚠ 1 件の衝突を処理しました。処理できなかったファイル: a.txt",
+            "⚠ 已处理 1 个冲突。未能完成的文件: a.txt",
+            "⚠ Se resolvieron 1 conflicto(s). No se pudo terminar: a.txt",
+            "⚠ 1 Konflikt(e) verarbeitet. Nicht abgeschlossen: a.txt",
+        ];
+        let changed = [
+            "바뀌어서 건너뛴 항목 2개",
+            "Skipped 2 item(s) that changed",
+            "変わったためスキップした項目 2 件",
+            "因已改变而跳过 2 项",
+            "2 elemento(s) omitidos porque cambiaron",
+            "2 Element(e) übersprungen, weil sie sich geändert haben",
+        ];
+        let unidentified = [
+            "파일 ID를 확인할 수 없어 건너뛴 항목 2개",
+            "Skipped 2 item(s) whose file id could not be confirmed",
+            "ファイル ID を確認できないためスキップした項目 2 件",
+            "因无法确认文件 ID 而跳过 2 项",
+            "2 elemento(s) omitidos porque no se pudo confirmar el id de archivo",
+            "2 Element(e) übersprungen, weil die Datei-ID nicht bestätigt werden konnte",
+        ];
+        for (index, lang) in ALL.iter().enumerate() {
+            let i18n = I18n::new(*lang);
+            assert_eq!(
+                i18n.status_conflicts_resolved(3),
+                resolved[index],
+                "{lang:?}"
+            );
+            assert_eq!(
+                i18n.status_conflicts_partial(1, "a.txt"),
+                partial[index],
+                "{lang:?}"
+            );
+            assert_eq!(i18n.status_conflicts_changed(2), changed[index], "{lang:?}");
+            assert_eq!(
+                i18n.status_conflicts_unidentified(2),
+                unidentified[index],
+                "{lang:?}"
+            );
+            assert!(changed[index].contains('2'), "{lang:?}");
+            assert!(unidentified[index].contains('2'), "{lang:?}");
+            assert_ne!(changed[index], resolved[index], "{lang:?}");
+            assert_ne!(unidentified[index], changed[index], "{lang:?}");
+        }
+        for (i, a) in changed.iter().enumerate() {
+            for b in &changed[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        for (i, a) in unidentified.iter().enumerate() {
+            for b in &unidentified[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
     #[test]
     fn file_kinds_are_in_six_languages() {
         use crate::fs_engine::FileCategory as C;
@@ -3065,6 +3376,105 @@ mod u2_tests {
                 for (o, e) in lang.iter().zip(en) {
                     assert!(o != e || *e == "AI", "{e:?} is not translated");
                 }
+            }
+        }
+    }
+
+    /// A kept link copy and a reclaim use different sentences in every language.
+    #[test]
+    fn link_copy_notices_are_distinct_in_every_language() {
+        use crate::fs_engine::LinkCopyReclaim;
+        let kept = [
+            "링크 link-dir를 바꾸지 못했습니다. 복사본은 /tmp/staged에 남겨 두었고, 원래 대상은 real-dir입니다.",
+            "Could not replace link link-dir. The copy was left at /tmp/staged. It pointed at real-dir.",
+            "リンク link-dir を置き換えられませんでした。コピーは /tmp/staged に残しました。元の対象は real-dir です。",
+            "未能替换链接 link-dir。副本留在 /tmp/staged，原目标是 real-dir。",
+            "No se pudo sustituir el enlace link-dir. La copia quedó en /tmp/staged. Apuntaba a real-dir.",
+            "Der Link link-dir konnte nicht ersetzt werden. Die Kopie bleibt unter /tmp/staged. Das Ziel war real-dir.",
+        ];
+        let restored = LinkCopyReclaim {
+            restored: vec!["notes.txt".to_string()],
+            aside: Vec::new(),
+            failed: Vec::new(),
+            legacy: Vec::new(),
+        };
+        let aside = LinkCopyReclaim {
+            restored: Vec::new(),
+            aside: vec![(
+                "notes.txt".to_string(),
+                "notes.txt.aifm-linkkept".to_string(),
+            )],
+            failed: Vec::new(),
+            legacy: Vec::new(),
+        };
+        let lost = [
+            "링크 link-dir로 복사를 끝내지 못했습니다. 임시 복사본이 사라져 링크는 그대로 두었습니다.",
+            "Could not finish copying onto link link-dir. The temporary copy disappeared, so the link was left unchanged.",
+            "リンク link-dir へのコピーを完了できませんでした。一時コピーが消えたため、リンクはそのままです。",
+            "未能完成向链接 link-dir 的复制。临时副本已消失，链接保持原样。",
+            "No se pudo terminar la copia sobre el enlace link-dir. La copia temporal desapareció, así que el enlace sigue igual.",
+            "Das Kopieren auf den Link link-dir konnte nicht abgeschlossen werden. Die temporäre Kopie ist verschwunden, der Link bleibt unverändert.",
+        ];
+        let older = [
+            "예전 임시 이름처럼 보여 그대로 두었습니다: .backup.aifm-linkcopy-2024",
+            "Left a file that looks like an older temporary name: .backup.aifm-linkcopy-2024",
+            "古い一時名に見えるファイルはそのままにしました: .backup.aifm-linkcopy-2024",
+            "有文件看起来像旧的临时名，已保持原样: .backup.aifm-linkcopy-2024",
+            "Se dejó un archivo que parece un nombre temporal antiguo: .backup.aifm-linkcopy-2024",
+            "Eine Datei, die wie ein älterer temporärer Name aussieht, blieb liegen: .backup.aifm-linkcopy-2024",
+        ];
+        for (index, lang) in ALL.iter().enumerate() {
+            let i18n = I18n::new(*lang);
+            assert_eq!(
+                i18n.status_link_copy_kept("/tmp/staged", "link-dir", "real-dir"),
+                kept[index],
+                "{lang:?}"
+            );
+            assert!(kept[index].contains("/tmp/staged"), "{lang:?}");
+            assert!(kept[index].contains("link-dir"), "{lang:?}");
+            assert!(kept[index].contains("real-dir"), "{lang:?}");
+            let back = i18n.status_link_copy_reclaimed(&restored);
+            let moved = i18n.status_link_copy_reclaimed(&aside);
+            assert!(back.contains("notes.txt"), "{lang:?} {back}");
+            assert!(
+                moved.contains("notes.txt.aifm-linkkept"),
+                "{lang:?} {moved}"
+            );
+            assert_ne!(back, moved, "{lang:?}");
+            assert_ne!(back, kept[index], "{lang:?}");
+            let failed = LinkCopyReclaim {
+                restored: Vec::new(),
+                aside: Vec::new(),
+                failed: vec![".notes.txt.aifm-linkcopy-aifmv1-1-1-0".to_string()],
+                legacy: Vec::new(),
+            };
+            let stuck = i18n.status_link_copy_reclaimed(&failed);
+            assert!(
+                stuck.contains(".notes.txt.aifm-linkcopy-aifmv1-1-1-0"),
+                "{lang:?} {stuck}"
+            );
+            assert!(!back.contains("aifm-linkcopy"), "{lang:?} {back}");
+            assert_eq!(
+                i18n.status_link_copy_lost("link-dir"),
+                lost[index],
+                "{lang:?}"
+            );
+            let legacy = LinkCopyReclaim {
+                restored: Vec::new(),
+                aside: Vec::new(),
+                failed: Vec::new(),
+                legacy: vec![".backup.aifm-linkcopy-2024".to_string()],
+            };
+            assert_eq!(
+                i18n.status_link_copy_reclaimed(&legacy),
+                older[index],
+                "{lang:?}"
+            );
+            assert_ne!(older[index], back, "{lang:?}");
+        }
+        for (i, a) in kept.iter().enumerate() {
+            for b in &kept[i + 1..] {
+                assert_ne!(a, b);
             }
         }
     }

@@ -7,9 +7,10 @@ use crate::config::{
 use crate::fs_engine::{
     combine_file_parts, compare_directories, compare_two_files, compute_checksums,
     copy_path_recursive, create_directory, create_empty_or_text_file, delete_path, format_bytes,
-    list_available_drives, move_path, pack_to_zip, search_files_recursive, split_file_into_parts,
-    unpack_zip, DirSyncEntry, FileCategory, FileChecksumInfo, FileCompareResult, FileEntry,
-    SearchResultItem, SyncStatus,
+    kept_link_copy, list_available_drives, lost_link_copy, move_path, pack_to_zip, path_present,
+    pick_listed_path, same_listed_entry, search_files_recursive, settled_kept_path,
+    split_file_into_parts, unpack_zip, DirSyncEntry, FileCategory, FileChecksumInfo,
+    FileCompareResult, FileEntry, LinkCopyReclaim, SearchResultItem, SyncStatus,
 };
 use crate::i18n::I18n;
 use crate::image_editor::render_image_context_menu;
@@ -19,8 +20,71 @@ use crate::theme::{ThemeEngine, ThemeLayoutEditorState};
 use crate::tty::TtyManager;
 use crate::ui_icons::{explorer_action_button, VectorIcon};
 use eframe::egui;
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+/// The kept-copy sentence. `reports` is what a refresh just reclaimed, so the
+/// path is where the copy is now. An empty slice keeps the staged path.
+fn link_copy_kept_text_at(i18n: &I18n, err: &str, reports: &[LinkCopyReclaim]) -> Option<String> {
+    let kept = kept_link_copy(err)?;
+    let staged = settled_kept_path(&kept, reports);
+    Some(i18n.status_link_copy_kept(&staged.display().to_string(), &kept.link_name, &kept.target))
+}
+
+/// A kept copy, or a copy that stopped because its staging disappeared.
+fn link_copy_status_text(i18n: &I18n, err: &str, reports: &[LinkCopyReclaim]) -> Option<String> {
+    if let Some(text) = link_copy_kept_text_at(i18n, err, reports) {
+        return Some(text);
+    }
+    lost_link_copy(err).map(|lost| i18n.status_link_copy_lost(&lost.link_name))
+}
+
+fn link_copy_reports(mgr: &WindowManager) -> Vec<LinkCopyReclaim> {
+    let mut reports = Vec::new();
+    for win in &mgr.windows {
+        for pane in &win.panes {
+            for tab in &pane.tabs {
+                if let Some(report) = &tab.link_copy_note {
+                    reports.push(report.clone());
+                }
+            }
+        }
+    }
+    reports
+}
+
+/// Copies the selected sync rows. Errors are returned so a kept link copy
+/// can be shown; other failures stay out of the synced count.
+fn apply_directory_sync(
+    entries: &[DirSyncEntry],
+    left_dir: &Path,
+    right_dir: &Path,
+) -> (usize, Vec<String>) {
+    let mut synced = 0usize;
+    let mut errors = Vec::new();
+    for entry in entries {
+        if !entry.selected_for_sync {
+            continue;
+        }
+        let copied = match entry.status {
+            SyncStatus::OnlyInLeft | SyncStatus::NewerInLeft => entry
+                .left_path
+                .as_ref()
+                .map(|src| copy_path_recursive(src, &right_dir.join(&entry.file_name)).map(|_| ())),
+            SyncStatus::OnlyInRight | SyncStatus::NewerInRight => entry
+                .right_path
+                .as_ref()
+                .map(|src| copy_path_recursive(src, &left_dir.join(&entry.file_name)).map(|_| ())),
+            _ => None,
+        };
+        match copied {
+            Some(Ok(())) => synced += 1,
+            Some(Err(err)) => errors.push(err),
+            None => {}
+        }
+    }
+    (synced, errors)
+}
 
 /// Where a delete confirmation was opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,7 +144,7 @@ fn delete_question(reach: &DeleteTargets) -> DeleteSentence {
         DeleteTargets::AlreadyGone => DeleteSentence::AlreadyGone,
         DeleteTargets::LeftTheList => DeleteSentence::LeftTheList,
         DeleteTargets::Paths(paths) => {
-            let present = paths.iter().filter(|path| path.exists()).count();
+            let present = paths.iter().filter(|path| path_present(path)).count();
             if present == 0 {
                 DeleteSentence::AlreadyGone
             } else {
@@ -99,6 +163,44 @@ fn delete_is_offered(reach: &DeleteTargets) -> bool {
 /// What `delete_path` did. `Ok(false)` is a file that was already missing, so
 /// it is neither a deletion nor a failure. Every call failing must not become
 /// "deleted 0".
+/// The list row `stored` names, if it is still in `tab`. Parent `..` is not a file.
+fn listed_entry_path(tab: &crate::tabs_windows::TabState, stored: &Path) -> Option<PathBuf> {
+    let listed: Vec<&Path> = tab
+        .entries
+        .iter()
+        .filter(|entry| entry.category != FileCategory::ParentDir)
+        .map(|entry| entry.path.as_path())
+        .collect();
+    // Exact spelling wins inside `pick_listed_path`. A case-only candidate is
+    // returned only when that spelling is absent. On Unix it still has to be
+    // the same entry, so a case-sensitive folder does not fold `A` into `a`.
+    let picked = pick_listed_path(stored, &listed)?;
+    same_listed_entry(stored, picked).then(|| picked.to_path_buf())
+}
+
+fn push_unique_path(out: &mut Vec<PathBuf>, path: PathBuf) {
+    if !out.iter().any(|have| have == &path) {
+        out.push(path);
+    }
+}
+
+/// Whether the delete card should mark `stored` as already gone.
+///
+/// A spelling that resolves to a listed path uses that path. `a.txt/` does not
+/// exist as a file, but the listed `a.txt` does, and confirm deletes that one.
+fn delete_card_missing(stored: &Path, reach: &DeleteTargets) -> bool {
+    match reach {
+        DeleteTargets::Paths(paths) => {
+            if let Some(resolved) = paths.iter().find(|path| same_listed_entry(stored, path)) {
+                !path_present(resolved)
+            } else {
+                !path_present(stored)
+            }
+        }
+        _ => !path_present(stored),
+    }
+}
+
 fn attempted_sentence(deleted: usize, failed: usize) -> DeleteSentence {
     if deleted == 0 && failed == 0 {
         DeleteSentence::AlreadyGone
@@ -231,6 +333,9 @@ pub struct AiCommanderApp {
     dialog_handoff: Option<DialogHandoff>,
     /// AI answers the UI is waiting to show, each tagged with the window that asked.
     ai_flights: Vec<AiUiFlight>,
+    /// Older `.{name}.aifm-linkcopy-N` names already shown this session. They
+    /// stay on disk, so a refresh or a filter keystroke must not repeat them.
+    announced_legacy_names: HashSet<PathBuf>,
     /// One-shot requests to bring a file-list row into view.
     /// Keyed by window id, pane, and tab, so a closed window or a new root
     /// cannot scroll a different list. Consumed when that list is drawn.
@@ -370,6 +475,7 @@ impl AiCommanderApp {
             last_active: 0,
             dialog_handoff: None,
             ai_flights: Vec::new(),
+            announced_legacy_names: HashSet::new(),
             scroll_reveal: HashMap::new(),
             pane_list_view: HashMap::new(),
         }
@@ -667,6 +773,33 @@ impl AiCommanderApp {
         self.preview.dismiss();
     }
 
+    fn show_link_copy_note(&mut self, win_idx: usize, pane_idx: usize, i18n: &I18n) {
+        let Some(mut report) = self.window_mgr.windows[win_idx].panes[pane_idx]
+            .active_tab_mut()
+            .link_copy_note
+            .take()
+        else {
+            return;
+        };
+        let dir = self.window_mgr.windows[win_idx].panes[pane_idx]
+            .active_tab()
+            .current_dir
+            .clone();
+        report
+            .legacy
+            .retain(|name| self.announced_legacy_names.insert(dir.join(name)));
+        let text = i18n.status_link_copy_reclaimed(&report);
+        if text.is_empty() {
+            return;
+        }
+        if self.status_text.is_empty() {
+            self.status_text = text;
+        } else {
+            self.status_text.push(' ');
+            self.status_text.push_str(&text);
+        }
+    }
+
     /// Executes Copy (F5) or Move (F6) from `win_idx`/`pane_idx` to the opposite pane,
     /// running the rule-based conflict analysis if destination files already exist.
     pub fn perform_copy_or_move(&mut self, win_idx: usize, is_move: bool) {
@@ -682,6 +815,8 @@ impl AiCommanderApp {
 
         let mut conflicts = Vec::new();
         let mut completed = 0usize;
+        let mut link_errs = Vec::new();
+        let i18n = I18n::new(self.config.language);
 
         for src in sources {
             let Some(fname) = src.file_name() else {
@@ -699,8 +834,13 @@ impl AiCommanderApp {
                 } else {
                     copy_path_recursive(&src, &dst).map(|_| ())
                 };
-                if res.is_ok() {
-                    completed += 1;
+                match res {
+                    Ok(()) => completed += 1,
+                    Err(err) => {
+                        if link_copy_status_text(&i18n, &err, &[]).is_some() {
+                            link_errs.push(err);
+                        }
+                    }
                 }
             }
         }
@@ -719,6 +859,26 @@ impl AiCommanderApp {
             };
             self.window_mgr
                 .refresh_all_windows(self.config.layout.show_hidden_files);
+        }
+        if !link_errs.is_empty() {
+            let reports = if completed > 0 {
+                link_copy_reports(&self.window_mgr)
+            } else {
+                Vec::new()
+            };
+            let notes = link_errs
+                .iter()
+                .filter_map(|err| link_copy_status_text(&i18n, err, &reports))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !notes.is_empty() {
+                if self.status_text.is_empty() {
+                    self.status_text = notes;
+                } else {
+                    self.status_text.push(' ');
+                    self.status_text.push_str(&notes);
+                }
+            }
         }
     }
 
@@ -749,37 +909,16 @@ impl AiCommanderApp {
         };
     }
 
-    /// Paths a selection-delete may still remove, on the tab that opened it.
-    ///
-    /// A secondary window that `close_window` has closed stays in the list with
-    /// `open == false` until the frame drops it. That is the same as a root
-    /// window, which is removed at once: the opening window is gone, so nothing
-    /// is deleted.
-    fn actionable_on_tab(
-        &self,
-        window_id: usize,
-        pane: usize,
-        tab_id: u64,
-    ) -> Option<Vec<PathBuf>> {
-        let window = self
-            .window_mgr
-            .windows
-            .iter()
-            .find(|window| window.window_id == window_id && window.open)?;
-        let tab = window
-            .panes
-            .get(pane)?
-            .tabs
-            .iter()
-            .find(|tab| tab.id == tab_id)?;
-        Some(tab.actionable_paths())
-    }
-
     /// The paths confirm may remove, using the same rule as the question.
     ///
     /// A context-menu delete is the stored row. A selection delete is the stored
     /// paths that are still on that tab's `actionable_paths`. A closed window
     /// (`open == false`) is not that tab, so the reach is empty.
+    ///
+    /// Comparison ignores a trailing separator and, on a case-insensitive
+    /// volume, letter case. The path confirm deletes is the row's `entry.path`,
+    /// not the spelling stored in the dialog. A symlink is matched by its own
+    /// name and is not followed.
     fn delete_targets(
         &self,
         targets: &[PathBuf],
@@ -789,22 +928,15 @@ impl AiCommanderApp {
         tab_id: u64,
     ) -> DeleteTargets {
         let reached = match source {
-            DeleteOrigin::ContextRow => Some(targets.to_vec()),
-            DeleteOrigin::Selection => {
-                self.actionable_on_tab(window_id, pane, tab_id)
-                    .map(|current| {
-                        targets
-                            .iter()
-                            .filter(|path| current.contains(*path))
-                            .cloned()
-                            .collect()
-                    })
+            DeleteOrigin::ContextRow => {
+                Some(self.context_row_paths(window_id, pane, tab_id, targets))
             }
+            DeleteOrigin::Selection => self.selection_paths(window_id, pane, tab_id, targets),
         };
         match reached {
             None => DeleteTargets::TabMissing,
             Some(paths) if paths.is_empty() => {
-                let gone = !targets.is_empty() && targets.iter().all(|path| !path.exists());
+                let gone = !targets.is_empty() && targets.iter().all(|path| !path_present(path));
                 if gone {
                     DeleteTargets::AlreadyGone
                 } else {
@@ -813,6 +945,74 @@ impl AiCommanderApp {
             }
             Some(paths) => DeleteTargets::Paths(paths),
         }
+    }
+
+    /// The tab that opened the dialog, while its window is still open.
+    ///
+    /// A secondary window that `close_window` has closed stays in the list with
+    /// `open == false` until the frame drops it. That is the same as a root
+    /// window, which is removed at once: the opening window is gone, so a
+    /// selection delete removes nothing.
+    fn opening_tab(
+        &self,
+        window_id: usize,
+        pane: usize,
+        tab_id: u64,
+    ) -> Option<&crate::tabs_windows::TabState> {
+        let window = self
+            .window_mgr
+            .windows
+            .iter()
+            .find(|window| window.window_id == window_id && window.open)?;
+        window
+            .panes
+            .get(pane)?
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+    }
+
+    /// A right-click deletes the stored row even after the window is gone.
+    /// While the row is still listed, the path is that row's, not the spelling
+    /// the dialog kept.
+    fn context_row_paths(
+        &self,
+        window_id: usize,
+        pane: usize,
+        tab_id: u64,
+        targets: &[PathBuf],
+    ) -> Vec<PathBuf> {
+        let Some(tab) = self.opening_tab(window_id, pane, tab_id) else {
+            return targets.to_vec();
+        };
+        let mut out = Vec::new();
+        for stored in targets {
+            let path = listed_entry_path(tab, stored).unwrap_or_else(|| stored.clone());
+            push_unique_path(&mut out, path);
+        }
+        out
+    }
+
+    /// Stored paths that are still actionable, as the list spells them.
+    fn selection_paths(
+        &self,
+        window_id: usize,
+        pane: usize,
+        tab_id: u64,
+        targets: &[PathBuf],
+    ) -> Option<Vec<PathBuf>> {
+        let tab = self.opening_tab(window_id, pane, tab_id)?;
+        let actionable = tab.actionable_paths();
+        let mut out = Vec::new();
+        for stored in targets {
+            let Some(path) = listed_entry_path(tab, stored) else {
+                continue;
+            };
+            if actionable.iter().any(|item| item == &path) {
+                push_unique_path(&mut out, path);
+            }
+        }
+        Some(out)
     }
 
     /// A dialog of the app or of the installer hub is open. The rest of the UI is
@@ -2793,6 +2993,7 @@ impl AiCommanderApp {
         let i18n = I18n::new(self.config.language);
         let is_ko = self.config.language == Language::Korean;
         let show_hidden = self.config.layout.show_hidden_files;
+        self.show_link_copy_note(win_idx, pane_idx, &i18n);
 
         let mut deferred_actions: Vec<DeferredPaneAction> = Vec::new();
         let total_windows = self.window_mgr.windows.len();
@@ -3858,6 +4059,12 @@ impl AiCommanderApp {
                 let reach = self.delete_targets(&targets, source, window_id, pane, tab_id);
                 let question = delete_sentence(&i18n, delete_question(&reach));
                 let offer_delete = delete_is_offered(&reach);
+                // The card marks the path confirm will use, so `a.txt/` is not
+                // "already gone" when the listed `a.txt` is still there.
+                let missing_flags: Vec<bool> = targets
+                    .iter()
+                    .map(|path| delete_card_missing(path, &reach))
+                    .collect();
                 let shown = crate::ui_kit::modal(ctx, "file_delete", 460.0, |ui| {
                     let p = crate::ui_kit::Palette::of(ui);
                     ui.horizontal(|ui| {
@@ -3867,7 +4074,7 @@ impl AiCommanderApp {
                     crate::ui_kit::hint(ui, question);
                     ui.add_space(6.0);
                     crate::ui_kit::card(ui, |ui| {
-                        for t in targets.iter().take(10) {
+                        for (t, missing) in targets.iter().take(10).zip(&missing_flags) {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     egui::RichText::new(t.to_string_lossy())
@@ -3875,7 +4082,7 @@ impl AiCommanderApp {
                                         .small()
                                         .color(p.text_2),
                                 );
-                                if !t.exists() {
+                                if *missing {
                                     ui.label(
                                         egui::RichText::new(i18n.delete_already_missing())
                                             .small()
@@ -3888,11 +4095,8 @@ impl AiCommanderApp {
                         // Paths after those still count when they are already gone.
                         if targets.len() > 10 {
                             let hidden = targets.len() - 10;
-                            let missing = targets
-                                .iter()
-                                .skip(10)
-                                .filter(|path| !path.exists())
-                                .count();
+                            let missing =
+                                missing_flags.iter().skip(10).filter(|flag| **flag).count();
                             crate::ui_kit::hint(ui, i18n.delete_hidden_rest(hidden, missing));
                         }
                     });
@@ -4131,33 +4335,18 @@ impl AiCommanderApp {
                         if crate::ui_kit::primary_button(ui, true, i18n.tool_sync_selected())
                             .clicked()
                         {
-                            let mut synced = 0;
-                            for e in entries.iter() {
-                                if !e.selected_for_sync {
-                                    continue;
-                                }
-                                match e.status {
-                                    SyncStatus::OnlyInLeft | SyncStatus::NewerInLeft => {
-                                        if let Some(lp) = &e.left_path {
-                                            let dst = right_dir.join(&e.file_name);
-                                            if copy_path_recursive(lp, &dst).is_ok() {
-                                                synced += 1;
-                                            }
-                                        }
-                                    }
-                                    SyncStatus::OnlyInRight | SyncStatus::NewerInRight => {
-                                        if let Some(rp) = &e.right_path {
-                                            let dst = left_dir.join(&e.file_name);
-                                            if copy_path_recursive(rp, &dst).is_ok() {
-                                                synced += 1;
-                                            }
-                                        }
-                                    }
-                                    _ => {}
+                            let (synced, errors) =
+                                apply_directory_sync(entries, left_dir, right_dir);
+                            self.window_mgr.refresh_all_windows(show_hidden);
+                            let reports = link_copy_reports(&self.window_mgr);
+                            let mut text = i18n.status_synced(synced);
+                            for err in &errors {
+                                if let Some(note) = link_copy_status_text(&i18n, err, &reports) {
+                                    text.push(' ');
+                                    text.push_str(&note);
                                 }
                             }
-                            self.status_text = i18n.status_synced(synced);
-                            self.window_mgr.refresh_all_windows(show_hidden);
+                            self.status_text = text;
                             close_modal = true;
                         }
                         ui.separator();
@@ -4902,6 +5091,8 @@ impl AiCommanderApp {
             &self.config.layout.notice_hide,
         ) {
             self.window_mgr.refresh_all_windows(show_hidden);
+            let reports = link_copy_reports(&self.window_mgr);
+            self.needle3.settle_conflict_link_notice(&i18n, &reports);
         }
         // A removal this frame may have cleared a saved model. Publish it before
         // the next launch, which can be this same frame's dialogs.
@@ -10843,6 +11034,209 @@ mod range_selection_tests {
         );
     }
 
+    fn open_marked_delete(app: &mut AiCommanderApp, ctx: &egui::Context, names: &[&str]) {
+        mark_names(app, 0, 0, names);
+        press(
+            app,
+            ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        assert!(
+            matches!(app.modal, ModalDialog::ConfirmDelete { .. }),
+            "delete dialog did not open"
+        );
+    }
+
+    fn set_delete_target(app: &mut AiCommanderApp, path: std::path::PathBuf) {
+        match &mut app.modal {
+            ModalDialog::ConfirmDelete { targets, .. } => {
+                assert_eq!(targets.len(), 1, "{targets:?}");
+                targets[0] = path;
+            }
+            other => panic!("delete dialog is not open: {other:?}"),
+        }
+    }
+
+    /// `a.txt/` compares equal to the listed `a.txt`, but deleting the stored
+    /// spelling used to report success and leave the file. Confirm deletes the
+    /// row's path, and the question counts that same path.
+    #[test]
+    fn a_trailing_slash_spelling_deletes_the_listed_file() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        open_marked_delete(&mut app, &ctx, &["a.txt"]);
+        let file = tmp.path().join("files").join("a.txt");
+        let slash = std::path::PathBuf::from(format!("{}/", file.display()));
+        set_delete_target(&mut app, slash);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let asked = shown_text(&mut app, &ctx);
+        assert!(
+            asked
+                .iter()
+                .any(|text| text == &i18n.dlg_delete_question(1)),
+            "the question did not count the listed file: {asked:?}"
+        );
+        assert!(
+            !asked
+                .iter()
+                .any(|text| text == i18n.delete_already_missing()),
+            "the listed file was marked already gone: {asked:?}"
+        );
+        confirm_delete(&mut app, &ctx);
+        assert!(!file.exists(), "the listed file was not deleted");
+        assert!(tmp.path().join("files").join("b.txt").exists());
+        assert_eq!(app.status_text, i18n.status_deleted(1));
+    }
+
+    /// The link is the row. Confirm removes the link and leaves the file it
+    /// points at, including when the stored spelling has a trailing separator.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_symlink_is_deleted_and_its_target_stays() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let target = tmp.path().join("outside.txt");
+        std::fs::write(&target, b"keep-target").unwrap();
+        let link = tmp.path().join("files").join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        tab_mut(&mut app, 0, 0).refresh(false);
+        open_marked_delete(&mut app, &ctx, &["link.txt"]);
+        let slash = std::path::PathBuf::from(format!("{}/", link.display()));
+        set_delete_target(&mut app, slash);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let asked = shown_text(&mut app, &ctx);
+        assert!(
+            asked
+                .iter()
+                .any(|text| text == &i18n.dlg_delete_question(1)),
+            "the link was left out of the question: {asked:?}"
+        );
+        confirm_delete(&mut app, &ctx);
+        assert!(
+            std::fs::symlink_metadata(&link).is_err(),
+            "the link was not deleted"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep-target");
+        assert!(tmp.path().join("files").join("a.txt").exists());
+        assert_eq!(app.status_text, i18n.status_deleted(1));
+    }
+
+    /// The link was listed while its target existed. The target is then
+    /// removed, so `exists` would call the link already gone. Confirm still
+    /// counts the link and removes the link itself.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_is_deleted_and_counted() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let target = tmp.path().join("link-target.txt");
+        std::fs::write(&target, b"gone-soon").unwrap();
+        let link = tmp.path().join("files").join("dangling.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        tab_mut(&mut app, 0, 0).refresh(false);
+        open_marked_delete(&mut app, &ctx, &["dangling.txt"]);
+        std::fs::remove_file(&target).unwrap();
+        assert!(!link.exists(), "exists followed the missing target");
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let asked = shown_text(&mut app, &ctx);
+        assert!(
+            asked
+                .iter()
+                .any(|text| text == &i18n.dlg_delete_question(1)),
+            "the dangling link was not counted: {asked:?}"
+        );
+        assert!(
+            !asked
+                .iter()
+                .any(|text| text == i18n.delete_already_missing()),
+            "the dangling link was marked already gone: {asked:?}"
+        );
+        confirm_delete(&mut app, &ctx);
+        assert!(
+            std::fs::symlink_metadata(&link).is_err(),
+            "the dangling link was not deleted"
+        );
+        assert_eq!(app.status_text, i18n.status_deleted(1));
+        assert!(tmp.path().join("files").join("a.txt").exists());
+    }
+
+    /// The path of the file a link points at is not the link's row.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_target_path_is_not_treated_as_the_link() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let target = tmp.path().join("outside.txt");
+        std::fs::write(&target, b"keep-target").unwrap();
+        let link = tmp.path().join("files").join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        tab_mut(&mut app, 0, 0).refresh(false);
+        open_marked_delete(&mut app, &ctx, &["link.txt"]);
+        set_delete_target(&mut app, target.clone());
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let asked = shown_text(&mut app, &ctx);
+        assert!(
+            asked
+                .iter()
+                .any(|text| text == i18n.delete_no_longer_listed()),
+            "the target path was treated as the link: {asked:?}"
+        );
+        confirm_delete(&mut app, &ctx);
+        assert_eq!(app.status_text, i18n.delete_no_longer_listed());
+        assert_ne!(app.status_text, i18n.status_deleted(1));
+        assert!(
+            std::fs::symlink_metadata(&link).is_ok(),
+            "the link was deleted"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep-target");
+        assert!(tmp.path().join("files").join("a.txt").exists());
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn a_case_only_spelling_deletes_the_listed_file() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        open_marked_delete(&mut app, &ctx, &["a.txt"]);
+        let file = tmp.path().join("files").join("a.txt");
+        set_delete_target(&mut app, file.with_file_name("A.TXT"));
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let asked = shown_text(&mut app, &ctx);
+        assert!(
+            asked
+                .iter()
+                .any(|text| text == &i18n.dlg_delete_question(1)),
+            "a case-only spelling left the question: {asked:?}"
+        );
+        confirm_delete(&mut app, &ctx);
+        assert!(!file.exists(), "the listed file was not deleted");
+        assert_eq!(app.status_text, i18n.status_deleted(1));
+    }
+
+    /// Where the volume keeps case, `A.TXT` is not the listed `a.txt`.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_case_only_spelling_does_not_delete_a_different_file() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        open_marked_delete(&mut app, &ctx, &["a.txt"]);
+        let file = tmp.path().join("files").join("a.txt");
+        set_delete_target(&mut app, file.with_file_name("A.TXT"));
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        confirm_delete(&mut app, &ctx);
+        assert!(file.exists(), "a different spelling was deleted");
+        assert_ne!(app.status_text, i18n.status_deleted(1));
+        assert_eq!(app.status_text, i18n.delete_already_gone());
+    }
+
     fn mark_names(app: &mut AiCommanderApp, win: usize, pane: usize, names: &[&str]) {
         let tab = app.window_mgr.windows[win].panes[pane].active_tab_mut();
         for name in names {
@@ -11984,5 +12378,529 @@ mod range_selection_tests {
             names.iter().any(|name| name.contains("기준: a.txt")),
             "anchor label missing: {names:?}"
         );
+    }
+
+    #[cfg(unix)]
+    struct ClearDirRename;
+
+    #[cfg(unix)]
+    impl Drop for ClearDirRename {
+        fn drop(&mut self) {
+            crate::fs_engine::clear_directory_rename_hook();
+        }
+    }
+
+    /// F5 shows the copy that was kept when a directory link cannot be restored.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_link_restore_is_shown_for_a_copy() {
+        let _clear = ClearDirRename;
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir_all(left.join("src-dir")).unwrap();
+        std::fs::write(left.join("src-dir").join("new.txt"), b"new-bytes").unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::os::unix::fs::symlink("missing-real", right.join("src-dir")).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.layout.pane_orientation = PaneOrientation::HorizontalDual;
+        cfg.ai.local_ai_auto_conflict_check = false;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        let mut app = AiCommanderApp::with_config(left, cfg);
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(right, true);
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            let src = tab
+                .entries
+                .iter()
+                .find(|entry| entry.name == "src-dir")
+                .unwrap()
+                .path
+                .clone();
+            tab.marked_paths.insert(src);
+        }
+        crate::fs_engine::fail_next_directory_rename(crate::fs_engine::block_dir_rename);
+        app.perform_copy_or_move(0, false);
+        let right_dir = app.window_mgr.windows[0].panes[1]
+            .active_tab()
+            .current_dir
+            .clone();
+        let staged = staged_link_copy(&right_dir, "src-dir");
+        assert_eq!(std::fs::read(staged.join("new.txt")).unwrap(), b"new-bytes");
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let note =
+            i18n.status_link_copy_kept(&staged.display().to_string(), "src-dir", "missing-real");
+        assert!(app.status_text.contains(&note), "{}", app.status_text);
+    }
+
+    /// The folder-sync window's button writes the kept-copy sentence. Removing
+    /// that sentence leaves only the synced count.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_link_restore_is_shown_after_folder_sync() {
+        let _clear = ClearDirRename;
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir_all(left.join("src-dir")).unwrap();
+        std::fs::write(left.join("src-dir").join("new.txt"), b"new-bytes").unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::os::unix::fs::symlink("missing-real", right.join("src-dir")).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.layout.pane_orientation = PaneOrientation::SinglePane;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        let mut app = AiCommanderApp::with_config(right.clone(), cfg);
+        app.config.language = crate::config::Language::Korean;
+        let right = tab(&app, 0, 0).current_dir.clone();
+        let entry = crate::fs_engine::DirSyncEntry {
+            file_name: "src-dir".to_string(),
+            left_path: Some(left.join("src-dir")),
+            right_path: None,
+            left_size: 0,
+            right_size: 0,
+            status: crate::fs_engine::SyncStatus::OnlyInLeft,
+            selected_for_sync: true,
+        };
+        app.modal = super::ModalDialog::DirectorySyncView {
+            left_dir: left,
+            right_dir: right.clone(),
+            entries: vec![entry],
+        };
+        crate::fs_engine::fail_next_directory_rename(crate::fs_engine::block_dir_rename);
+        let ctx = egui::Context::default();
+        let label = crate::i18n::I18n::new(crate::config::Language::Korean).tool_sync_selected();
+        click_named(
+            &mut app,
+            &ctx,
+            label,
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        let aside = right.join("src-dir.aifm-linkkept");
+        assert_eq!(std::fs::read(aside.join("new.txt")).unwrap(), b"new-bytes");
+        let i18n = crate::i18n::I18n::new(crate::config::Language::Korean);
+        let note =
+            i18n.status_link_copy_kept(&aside.display().to_string(), "src-dir", "missing-real");
+        assert!(app.status_text.contains(&note), "{}", app.status_text);
+        assert!(
+            app.status_text.contains(&i18n.status_synced(0)),
+            "{}",
+            app.status_text
+        );
+    }
+
+    /// A refresh after the failure moves the copy aside, and the sentence
+    /// names that later path.
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_link_copy_is_named_at_the_path_reclaim_leaves() {
+        let _clear = ClearDirRename;
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir_all(left.join("src-dir")).unwrap();
+        std::fs::write(left.join("src-dir").join("new.txt"), b"new-bytes").unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::os::unix::fs::symlink("missing-real", right.join("src-dir")).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.layout.pane_orientation = PaneOrientation::SinglePane;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        let mut app = AiCommanderApp::with_config(right.clone(), cfg);
+        let entry = crate::fs_engine::DirSyncEntry {
+            file_name: "src-dir".to_string(),
+            left_path: Some(left.join("src-dir")),
+            right_path: None,
+            left_size: 0,
+            right_size: 0,
+            status: crate::fs_engine::SyncStatus::OnlyInLeft,
+            selected_for_sync: true,
+        };
+        crate::fs_engine::fail_next_directory_rename(crate::fs_engine::block_dir_rename);
+        let (synced, errors) = super::apply_directory_sync(&[entry], &left, &right);
+        assert_eq!(synced, 0);
+        tab_mut(&mut app, 0, 0).refresh(true);
+        let reports = super::link_copy_reports(&app.window_mgr);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let note = super::link_copy_kept_text_at(
+            &i18n,
+            errors.first().expect("sync hid the error"),
+            &reports,
+        )
+        .unwrap();
+        let dir = app.window_mgr.windows[0].panes[0]
+            .active_tab()
+            .current_dir
+            .clone();
+        let aside = dir.join("src-dir.aifm-linkkept");
+        assert_eq!(std::fs::read(aside.join("new.txt")).unwrap(), b"new-bytes");
+        assert!(!std::fs::read_dir(&dir).unwrap().any(|entry| {
+            entry
+                .ok()
+                .and_then(|entry| entry.file_name().into_string().ok())
+                .is_some_and(|name| name.contains("aifm-linkcopy"))
+        }));
+        assert!(note.contains(&aside.display().to_string()), "{note}");
+        assert!(note.contains("missing-real"), "{note}");
+        assert_eq!(
+            std::fs::read(dir.join("src-dir").join("busy.txt")).unwrap(),
+            b"x"
+        );
+    }
+
+    /// A reclaim note from the folder listing reaches the status line.
+    #[test]
+    fn a_reclaimed_link_copy_is_shown_on_the_status_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"x").unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.layout.pane_orientation = PaneOrientation::SinglePane;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        let mut app = AiCommanderApp::with_config(dir.clone(), cfg);
+        std::fs::write(
+            dir.join(crate::fs_engine::link_copy_leftover_name("notes.txt", 0)),
+            b"hello",
+        )
+        .unwrap();
+        tab_mut(&mut app, 0, 0).refresh(true);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        app.show_link_copy_note(0, 0, &i18n);
+        assert_eq!(std::fs::read(dir.join("notes.txt")).unwrap(), b"hello");
+        assert!(app.status_text.contains("notes.txt"), "{}", app.status_text);
+        app.show_link_copy_note(0, 0, &i18n);
+        assert!(
+            !app.status_text.contains("notes.txtnotes"),
+            "the note was shown twice"
+        );
+    }
+
+    #[cfg(unix)]
+    fn staged_link_copy(dir: &std::path::Path, base: &str) -> std::path::PathBuf {
+        let prefix = format!(".{base}.aifm-linkcopy-aifmv1-");
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(&prefix) && !name.ends_with(".lock"))
+            })
+            .expect("staged link copy")
+    }
+
+    struct ClearNoreplaceFail;
+    impl Drop for ClearNoreplaceFail {
+        fn drop(&mut self) {
+            crate::fs_engine::clear_noreplace_failure();
+        }
+    }
+
+    /// A reclaim that cannot move the temp says so, and leaves the file.
+    #[test]
+    fn a_failed_link_copy_reclaim_is_shown_on_the_status_line() {
+        let _clear = ClearNoreplaceFail;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"x").unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.layout.pane_orientation = PaneOrientation::SinglePane;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        let mut app = AiCommanderApp::with_config(dir.clone(), cfg);
+        let name = crate::fs_engine::link_copy_leftover_name("notes.txt", 0);
+        std::fs::write(dir.join(&name), b"hello").unwrap();
+        crate::fs_engine::fail_link_renames();
+        tab_mut(&mut app, 0, 0).refresh(true);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        app.show_link_copy_note(0, 0, &i18n);
+        assert_eq!(std::fs::read(dir.join(&name)).unwrap(), b"hello");
+        assert!(!dir.join("notes.txt").exists());
+        assert!(app.status_text.contains(&name), "{}", app.status_text);
+    }
+
+    #[cfg(unix)]
+    struct ClearStagingFill;
+    #[cfg(unix)]
+    impl Drop for ClearStagingFill {
+        fn drop(&mut self) {
+            crate::fs_engine::clear_staging_fill_hook();
+        }
+    }
+
+    #[cfg(unix)]
+    fn steal_link_staging(staged: &std::path::Path) {
+        std::fs::rename(staged, staged.with_file_name("moved-staging")).unwrap();
+    }
+
+    /// F5 says the copy stopped when the staging disappears, and the link stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_lost_link_copy_is_shown_for_a_copy() {
+        let _clear = ClearStagingFill;
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir_all(left.join("src-dir")).unwrap();
+        std::fs::write(left.join("src-dir").join("new.txt"), b"new-bytes").unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::os::unix::fs::symlink("missing-real", right.join("src-dir")).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.layout.pane_orientation = PaneOrientation::HorizontalDual;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        let mut app = AiCommanderApp::with_config(left, cfg);
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(right, true);
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            let src = tab
+                .entries
+                .iter()
+                .find(|entry| entry.name == "src-dir")
+                .unwrap()
+                .path
+                .clone();
+            tab.marked_paths.insert(src);
+        }
+        crate::fs_engine::move_staging_on_fill(steal_link_staging);
+        app.perform_copy_or_move(0, false);
+        let right_dir = app.window_mgr.windows[0].panes[1]
+            .active_tab()
+            .current_dir
+            .clone();
+        let link = right_dir.join("src-dir");
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            std::path::Path::new("missing-real")
+        );
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        assert!(
+            app.status_text
+                .contains(&i18n.status_link_copy_lost("src-dir")),
+            "{}",
+            app.status_text
+        );
+    }
+
+    /// The folder-sync button says the copy stopped. Without that sentence the
+    /// status is only the synced count.
+    #[cfg(unix)]
+    #[test]
+    fn a_lost_link_copy_is_shown_after_folder_sync() {
+        let _clear = ClearStagingFill;
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir_all(left.join("src-dir")).unwrap();
+        std::fs::write(left.join("src-dir").join("new.txt"), b"new-bytes").unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::os::unix::fs::symlink("missing-real", right.join("src-dir")).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.layout.pane_orientation = PaneOrientation::SinglePane;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        let mut app = AiCommanderApp::with_config(right.clone(), cfg);
+        app.config.language = crate::config::Language::Korean;
+        let right = tab(&app, 0, 0).current_dir.clone();
+        app.modal = super::ModalDialog::DirectorySyncView {
+            left_dir: left.clone(),
+            right_dir: right.clone(),
+            entries: vec![crate::fs_engine::DirSyncEntry {
+                file_name: "src-dir".to_string(),
+                left_path: Some(left.join("src-dir")),
+                right_path: None,
+                left_size: 0,
+                right_size: 0,
+                status: crate::fs_engine::SyncStatus::OnlyInLeft,
+                selected_for_sync: true,
+            }],
+        };
+        crate::fs_engine::move_staging_on_fill(steal_link_staging);
+        let ctx = egui::Context::default();
+        let label = crate::i18n::I18n::new(crate::config::Language::Korean).tool_sync_selected();
+        click_named(
+            &mut app,
+            &ctx,
+            label,
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(
+            std::fs::read_link(right.join("src-dir")).unwrap(),
+            std::path::Path::new("missing-real")
+        );
+        let i18n = crate::i18n::I18n::new(crate::config::Language::Korean);
+        assert!(
+            app.status_text
+                .contains(&i18n.status_link_copy_lost("src-dir")),
+            "{}",
+            app.status_text
+        );
+        assert!(
+            app.status_text.contains(&i18n.status_synced(0)),
+            "{}",
+            app.status_text
+        );
+    }
+
+    /// After the conflict window applies and the pane refreshes, the notice
+    /// names the path that is still on disk.
+    #[cfg(unix)]
+    #[test]
+    fn a_conflict_notice_names_the_link_copy_left_after_refresh() {
+        let _clear = ClearDirRename;
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::fs::write(left.join("ok.txt"), b"source-ok").unwrap();
+        std::fs::write(right.join("ok.txt"), b"dest-ok").unwrap();
+        std::fs::create_dir(left.join("src-dir")).unwrap();
+        std::fs::write(left.join("src-dir").join("new.txt"), b"new-bytes").unwrap();
+        std::os::unix::fs::symlink("missing-real", right.join("src-dir")).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.layout.pane_orientation = PaneOrientation::SinglePane;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        let mut app = AiCommanderApp::with_config(right.clone(), cfg);
+        app.config.language = crate::config::Language::Korean;
+        let right = tab(&app, 0, 0).current_dir.clone();
+        let left_ok = left.join("ok.txt");
+        let right_ok = right.join("ok.txt");
+        let left_dir = left.join("src-dir");
+        let right_link = right.join("src-dir");
+        let mut ok =
+            crate::ai_needle3::Needle3Engine::analyze_conflict(&left_ok, &right_ok, false, true);
+        ok.chosen_decision = crate::ai_needle3::ConflictDecision::OverwriteWithSource;
+        let mut dir =
+            crate::ai_needle3::Needle3Engine::analyze_conflict(&left_dir, &right_link, false, true);
+        dir.chosen_decision = crate::ai_needle3::ConflictDecision::OverwriteWithSource;
+        app.needle3.pending_conflicts = vec![ok, dir];
+        app.needle3.open_modal = true;
+        app.needle3.active_tab = 2;
+        crate::fs_engine::fail_next_directory_rename(crate::fs_engine::block_dir_rename);
+        let ctx = egui::Context::default();
+        click_named(
+            &mut app,
+            &ctx,
+            "결정 사항 일괄 적용 실행",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        let aside = right.join("src-dir.aifm-linkkept");
+        assert_eq!(std::fs::read(aside.join("new.txt")).unwrap(), b"new-bytes");
+        assert_eq!(std::fs::read(&right_ok).unwrap(), b"source-ok");
+        let notices = app.needle3.queued_notice_texts().join("\n");
+        assert!(notices.contains(&aside.display().to_string()), "{notices}");
+        assert!(!notices.contains("aifm-linkcopy"), "{notices}");
+        assert!(notices.contains("missing-real"), "{notices}");
+    }
+
+    /// A conflict apply that only fails still refreshes, and the notice names
+    /// the path left after that refresh.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_conflict_apply_names_the_link_copy_left_after_refresh() {
+        let _clear = ClearDirRename;
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::fs::create_dir(left.join("src-dir")).unwrap();
+        std::fs::write(left.join("src-dir").join("new.txt"), b"new-bytes").unwrap();
+        std::os::unix::fs::symlink("missing-real", right.join("src-dir")).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.layout.pane_orientation = PaneOrientation::SinglePane;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        let mut app = AiCommanderApp::with_config(right.clone(), cfg);
+        app.config.language = crate::config::Language::Korean;
+        let right = tab(&app, 0, 0).current_dir.clone();
+        let left_dir = left.join("src-dir");
+        let right_link = right.join("src-dir");
+        let mut dir =
+            crate::ai_needle3::Needle3Engine::analyze_conflict(&left_dir, &right_link, false, true);
+        dir.chosen_decision = crate::ai_needle3::ConflictDecision::OverwriteWithSource;
+        app.needle3.pending_conflicts = vec![dir];
+        app.needle3.open_modal = true;
+        app.needle3.active_tab = 2;
+        crate::fs_engine::fail_next_directory_rename(crate::fs_engine::block_dir_rename);
+        let ctx = egui::Context::default();
+        click_named(
+            &mut app,
+            &ctx,
+            "결정 사항 일괄 적용 실행",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        let aside = right.join("src-dir.aifm-linkkept");
+        assert_eq!(std::fs::read(aside.join("new.txt")).unwrap(), b"new-bytes");
+        let notices = app.needle3.queued_notice_texts().join("\n");
+        assert!(notices.contains(&aside.display().to_string()), "{notices}");
+        assert!(!notices.contains("aifm-linkcopy"), "{notices}");
+        assert!(notices.contains("missing-real"), "{notices}");
+    }
+
+    /// An older temp name is named on the status line and left in place.
+    #[test]
+    fn an_old_link_copy_name_is_reported_and_not_moved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"x").unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.layout.pane_orientation = PaneOrientation::SinglePane;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        let mut app = AiCommanderApp::with_config(dir.clone(), cfg);
+        std::fs::write(dir.join(".notes.txt.aifm-linkcopy-0"), b"mine").unwrap();
+        tab_mut(&mut app, 0, 0).refresh(true);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        app.show_link_copy_note(0, 0, &i18n);
+        assert_eq!(
+            std::fs::read(dir.join(".notes.txt.aifm-linkcopy-0")).unwrap(),
+            b"mine"
+        );
+        assert!(!dir.join("notes.txt").exists());
+        assert!(
+            app.status_text.contains(".notes.txt.aifm-linkcopy-0"),
+            "{}",
+            app.status_text
+        );
+        assert_eq!(
+            app.status_text
+                .matches(".notes.txt.aifm-linkcopy-0")
+                .count(),
+            1
+        );
+        let once = app.status_text.clone();
+        tab_mut(&mut app, 0, 0).refresh(true);
+        app.show_link_copy_note(0, 0, &i18n);
+        assert_eq!(app.status_text, once);
+        tab_mut(&mut app, 0, 0).filter_query = "n".to_string();
+        tab_mut(&mut app, 0, 0).refresh(true);
+        app.show_link_copy_note(0, 0, &i18n);
+        assert_eq!(app.status_text, once);
+        assert_eq!(
+            std::fs::read(dir.join(".notes.txt.aifm-linkcopy-0")).unwrap(),
+            b"mine"
+        );
+        assert!(!dir.join("notes.txt").exists());
     }
 }
