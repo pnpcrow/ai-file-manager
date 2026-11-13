@@ -1548,8 +1548,8 @@ pub fn reclaim_link_copies_in(dir: &Path) -> LinkCopyReclaim {
                 let staging = dir.join(&parsed.staging_name);
                 if fs::symlink_metadata(&staging).is_err()
                     && link_copy_owner_done(&entry.path(), &parsed)
+                    && remove_our_orphan_lock(&entry.path())
                 {
-                    let _ = fs::remove_file(entry.path());
                     forget_lock_watch(&entry.path());
                 }
                 continue;
@@ -1798,6 +1798,12 @@ fn remove_our_orphan_lock(path: &Path) -> bool {
     if !lock_body_is_ours(&body) {
         return false;
     }
+    // A test can replace the path here. The check below has to see that
+    // other file and leave both of them in place.
+    #[cfg(test)]
+    if let Some(hook) = ORPHAN_LOCK_SWAP.with(|slot| slot.take()) {
+        hook(path);
+    }
     if !stamp.same_file(path) {
         return false;
     }
@@ -1807,6 +1813,54 @@ fn remove_our_orphan_lock(path: &Path) -> bool {
     if !after.is_file() {
         return false;
     }
+    // The name just checked, not a later lookup of a different path.
+    remove_confirmed_name(path)
+}
+
+#[cfg(test)]
+thread_local! {
+    static ORPHAN_LOCK_SWAP: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Unlinks the last component of `path` from its parent directory.
+#[cfg(unix)]
+fn remove_confirmed_name(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Ok(parent_c) = std::ffi::CString::new(parent.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let Ok(name_c) = std::ffi::CString::new(name.as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `parent_c` is NUL-terminated and lives across the call.
+    // `O_DIRECTORY` rejects a file that took the parent name. The fd is
+    // closed before this function returns.
+    let dirfd = unsafe {
+        libc::open(
+            parent_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if dirfd < 0 {
+        return false;
+    }
+    // SAFETY: `dirfd` is the open parent and `name_c` is one component.
+    // `unlinkat` removes that name only. A symlink is the link, not its target.
+    let rc = unsafe { libc::unlinkat(dirfd, name_c.as_ptr(), 0) };
+    // SAFETY: `dirfd` was opened above and is not used again.
+    unsafe { libc::close(dirfd) };
+    rc == 0
+}
+
+#[cfg(not(unix))]
+fn remove_confirmed_name(path: &Path) -> bool {
     fs::remove_file(path).is_ok()
 }
 
@@ -1867,6 +1921,12 @@ enum PidClaim {
 /// is missing. On a fixed drive a recorded start time has to match. A
 /// different start is another process, and the age rule applies. No recorded
 /// start keeps the older rule: a live pid stays, and a missing pid is done.
+///
+/// Left open: iSCSI and a shared VHD are `DRIVE_FIXED` on Windows, and two
+/// cloned VMs that boot in the same second can share the integer boot token.
+/// That pair is still one computer here. Only a real Windows machine can
+/// show it. A `SUBST` of a network share is asked about by its drive letter;
+/// whether real Windows then reports the target's drive type is unchecked.
 fn pid_claim(volume: VolumeKind, recorded: Option<u64>, seen: SeenStart) -> PidClaim {
     if volume != VolumeKind::Fixed {
         return PidClaim::Remote;
@@ -2220,7 +2280,7 @@ fn pid_liveness_from_kill(rc: i32, errno: Option<i32>) -> PidLiveness {
 #[cfg(windows)]
 fn pid_liveness_windows(pid: u32) -> PidLiveness {
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER,
+        GetLastError, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER,
     };
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     // SAFETY: the access mask only queries the process. A non-null handle is
@@ -2228,8 +2288,7 @@ fn pid_liveness_windows(pid: u32) -> PidLiveness {
     // which `GetLastError` distinguishes.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if !handle.is_null() {
-        // SAFETY: `handle` was just opened and is not null.
-        unsafe { CloseHandle(handle) };
+        close_query_handle(handle);
         return PidLiveness::Alive;
     }
     // SAFETY: called immediately after the failed OpenProcess, before another
@@ -2238,6 +2297,22 @@ fn pid_liveness_windows(pid: u32) -> PidLiveness {
         ERROR_INVALID_PARAMETER => PidLiveness::Dead,
         ERROR_ACCESS_DENIED => PidLiveness::Alive,
         _ => PidLiveness::Unknown,
+    }
+}
+
+/// Closes a process handle from `OpenProcess`. A failed close is logged and
+/// does not change the liveness answer. The handle is not closed again.
+#[cfg(windows)]
+fn close_query_handle(handle: *mut std::ffi::c_void) {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+    // SAFETY: `handle` is a non-null process handle from `OpenProcess` and
+    // this is its only close.
+    let ok = unsafe { CloseHandle(handle) };
+    if ok == 0 {
+        // SAFETY: called immediately after the failed `CloseHandle`, before
+        // another Win32 call replaces the thread's last error.
+        let err = unsafe { GetLastError() };
+        eprintln!("CloseHandle failed ({err})");
     }
 }
 
@@ -2256,24 +2331,96 @@ fn volume_kind(path: &Path) -> VolumeKind {
     }
 }
 
+/// Path string for `GetDriveTypeW`. `volume_mount` is the
+/// `GetVolumePathNameW` result when the call worked. A mount folder such as
+/// `C:\Mount\` is kept. Without that answer the drive letter or UNC share is
+/// the root, and `\\?\` / `\\?\UNC\` are stripped first.
+///
+/// `GetVolumePathNameW` is what sees a folder mounted on a fixed drive.
+/// iSCSI and a shared VHD still come back as `DRIVE_FIXED`; that limit is
+/// documented on [`pid_claim`]. A `SUBST` drive is this letter. Whether real
+/// Windows reports the substituted share as remote is unchecked.
+#[cfg(any(windows, test))]
+fn windows_volume_root_text(path: &str, volume_mount: Option<&str>) -> Option<String> {
+    if let Some(mount) = volume_mount.map(str::trim).filter(|text| !text.is_empty()) {
+        return normalize_volume_mount(mount);
+    }
+    fallback_volume_root(&strip_verbatim(path))
+}
+
+#[cfg(any(windows, test))]
+fn strip_verbatim(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    }
+}
+
+#[cfg(any(windows, test))]
+fn normalize_volume_mount(mount: &str) -> Option<String> {
+    let bare = strip_verbatim(mount.trim_end_matches('\0'));
+    if bare.is_empty() {
+        return None;
+    }
+    if bare.ends_with('\\') {
+        Some(bare)
+    } else {
+        Some(format!("{bare}\\"))
+    }
+}
+
+#[cfg(any(windows, test))]
+fn fallback_volume_root(path: &str) -> Option<String> {
+    if let Some(root) = unc_volume_root(path) {
+        return Some(root);
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        return Some(format!("{}:\\", bytes[0] as char));
+    }
+    None
+}
+
+#[cfg(any(windows, test))]
+fn unc_volume_root(path: &str) -> Option<String> {
+    let rest = path.strip_prefix(r"\\")?;
+    if rest.starts_with(['?', '.']) {
+        return None;
+    }
+    let mut parts = rest.split('\\');
+    let server = parts.next().filter(|part| !part.is_empty())?;
+    let share = parts.next().filter(|part| !part.is_empty())?;
+    Some(format!(r"\\{server}\{share}\"))
+}
+
 #[cfg(windows)]
 fn windows_volume_root(path: &Path) -> Option<Vec<u16>> {
     let text = path.to_string_lossy();
-    let root = if let Some(rest) = text.strip_prefix(r"\\") {
-        let mut parts = rest.split('\\');
-        let server = parts.next().filter(|part| !part.is_empty())?;
-        let share = parts.next().filter(|part| !part.is_empty())?;
-        format!(r"\\{server}\{share}\")
-    } else {
-        let bytes = text.as_bytes();
-        if bytes.len() < 2 || bytes[1] != b':' || !bytes[0].is_ascii_alphabetic() {
-            return None;
-        }
-        format!("{}:\\", bytes[0] as char)
-    };
+    let query = strip_verbatim(&text);
+    fallback_volume_root(&query)?;
+    let mount = volume_path_name(&query);
+    let root = windows_volume_root_text(&text, mount.as_deref())?;
     let mut wide: Vec<u16> = root.encode_utf16().collect();
     wide.push(0);
     Some(wide)
+}
+
+#[cfg(windows)]
+fn volume_path_name(path: &str) -> Option<String> {
+    let mut wide: Vec<u16> = path.encode_utf16().collect();
+    wide.push(0);
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: `wide` is NUL-terminated and lives across the call. `buf` is
+    // writable for 1024 UTF-16 units. The call only writes that buffer.
+    let ok = unsafe { GetVolumePathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if ok == 0 {
+        return None;
+    }
+    let end = buf.iter().position(|unit| *unit == 0).unwrap_or(buf.len());
+    String::from_utf16(&buf[..end]).ok()
 }
 
 #[cfg(windows)]
@@ -2283,7 +2430,6 @@ fn recorded_start(lock: &Path) -> Option<u64> {
 
 #[cfg(windows)]
 fn seen_start(pid: u32) -> SeenStart {
-    use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     match pid_liveness(pid) {
         PidLiveness::Dead => return SeenStart::Gone,
@@ -2297,8 +2443,7 @@ fn seen_start(pid: u32) -> SeenStart {
         return SeenStart::Unreadable;
     }
     let start = process_start_time(handle);
-    // SAFETY: `handle` was just opened and is not null.
-    unsafe { CloseHandle(handle) };
+    close_query_handle(handle);
     match start {
         Some(start) => SeenStart::At(start),
         None => SeenStart::Unreadable,
@@ -2811,6 +2956,7 @@ extern "system" {
         size: u32,
     ) -> i32;
     fn GetDriveTypeW(root: *const u16) -> u32;
+    fn GetVolumePathNameW(file: *const u16, out: *mut u16, cch: u32) -> i32;
     fn GetCurrentProcess() -> *mut std::ffi::c_void;
     fn GetProcessTimes(
         process: *mut std::ffi::c_void,
@@ -4227,6 +4373,44 @@ mod listed_entry_tests {
         );
     }
 
+    /// Drive roots, `\\?\` paths, UNC shares, and a mount folder. The mount
+    /// string is what `GetVolumePathNameW` would return. Without it a mount
+    /// folder falls back to the drive letter.
+    #[test]
+    fn windows_volume_roots_keep_a_mount_and_strip_verbatim_prefixes() {
+        assert_eq!(
+            windows_volume_root_text(r"C:\", None).as_deref(),
+            Some(r"C:\")
+        );
+        assert_eq!(
+            windows_volume_root_text(r"C:\Mount\file.txt", None).as_deref(),
+            Some(r"C:\")
+        );
+        assert_eq!(
+            windows_volume_root_text(r"\\?\C:\foo", None).as_deref(),
+            Some(r"C:\")
+        );
+        assert_eq!(
+            windows_volume_root_text(r"\\?\UNC\srv\share\a", None).as_deref(),
+            Some(r"\\srv\share\")
+        );
+        assert_eq!(
+            windows_volume_root_text(r"\\srv\share\a", None).as_deref(),
+            Some(r"\\srv\share\")
+        );
+        assert_eq!(
+            windows_volume_root_text(r"C:\Mount\file.txt", Some(r"C:\Mount\")).as_deref(),
+            Some(r"C:\Mount\")
+        );
+        assert_eq!(
+            windows_volume_root_text(r"\\?\C:\Mount\file.txt", Some(r"\\?\C:\Mount")).as_deref(),
+            Some(r"C:\Mount\")
+        );
+        assert_eq!(windows_volume_root_text(r"\\srv", None), None);
+        assert_eq!(windows_volume_root_text(r"\\?\UNC\srv", None), None);
+        assert_eq!(windows_volume_root_text("relative", None), None);
+    }
+
     /// A dead pid on this computer is reclaimed at once. An older unmarked
     /// name is reported and not moved.
     #[cfg(not(target_os = "macos"))]
@@ -5051,6 +5235,12 @@ mod listed_entry_tests {
     /// Read-only and the source mtime both survive the copy. On Windows the
     /// time is written before the read-only attribute, because that attribute
     /// can reject a later time change.
+    ///
+    /// wine 9.0 does not show this. `CreateSymbolicLinkW` returns success and
+    /// creates no file, so the copy uses `CopyFileExW`, which drops
+    /// `FILE_ATTRIBUTE_READONLY`. The handle-attribute test
+    /// [`finish_open_copy_keeps_readonly_and_mtime`] passes under that wine.
+    /// wine also has no PowerShell, so the script tests cannot run there.
     #[test]
     fn copying_onto_a_symlink_keeps_readonly_and_mtime() {
         use std::time::Duration;
@@ -5373,6 +5563,67 @@ mod listed_entry_tests {
         assert!(!ours.exists(), "our orphan lock was left behind");
     }
 
+    /// The body is read, then the path is another file. Both stay. Deleting
+    /// without the identity recheck removes `planted-user`.
+    #[test]
+    fn an_orphan_lock_is_not_deleted_after_its_path_is_replaced() {
+        struct ClearSwap;
+        impl Drop for ClearSwap {
+            fn drop(&mut self) {
+                ORPHAN_LOCK_SWAP.with(|slot| slot.set(None));
+            }
+        }
+        let _clear = ClearSwap;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let pid = dead_pid();
+        let lock = dir.join(format!(".aifm-reserve-{pid}-1700000000-7.lock"));
+        let body = link_lock_body();
+        fs::write(&lock, &body).unwrap();
+        fn swap(path: &Path) {
+            let aside = path.with_file_name("original-orphan-lock");
+            fs::rename(path, &aside).unwrap();
+            fs::write(path, b"planted-user").unwrap();
+        }
+        ORPHAN_LOCK_SWAP.with(|slot| slot.set(Some(swap)));
+        let _ = reclaim_link_copies_in(dir);
+        assert_eq!(
+            fs::read(dir.join("original-orphan-lock")).unwrap(),
+            body.as_bytes()
+        );
+        assert_eq!(fs::read(&lock).unwrap(), b"planted-user");
+    }
+
+    /// A link-copy lock with no staging file is removed only when the body is
+    /// `aifmv1`, the path is a regular file, and it is still that file. A
+    /// note and a symlink stay.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_link_copy_lock_without_our_body_or_a_symlink_stays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let pid = dead_pid();
+        let kept = dir.join(format!(".notes.txt.aifm-linkcopy-aifmv1-{pid}-1-0.lock"));
+        let mut foreign = link_lock_body();
+        assert!(foreign.starts_with("aifmv1\n"));
+        foreign.replace_range(.."aifmv1\n".len(), "notes\n");
+        fs::write(&kept, &foreign).unwrap();
+        let user = dir.join("user-bytes.txt");
+        fs::write(&user, b"keep-these-bytes").unwrap();
+        let link = dir.join(format!(".other.txt.aifm-linkcopy-aifmv1-{pid}-1-1.lock"));
+        link_to_file(&user, &link);
+        let ours = dir.join(format!(".gone.txt.aifm-linkcopy-aifmv1-{pid}-1-2.lock"));
+        fs::write(&ours, link_lock_body()).unwrap();
+        let _ = reclaim_link_copies_in(dir);
+        assert_eq!(fs::read(&kept).unwrap(), foreign.as_bytes());
+        assert_eq!(fs::read(&user).unwrap(), b"keep-these-bytes");
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(!ours.exists(), "our link-copy lock was left behind");
+    }
+
     /// The public name is a symlink when a directory is put back, and the
     /// exclusive flag is missing. The link stays. The directory stays aside.
     #[cfg(target_os = "linux")]
@@ -5481,6 +5732,8 @@ mod listed_entry_tests {
     /// `finish_open_copy` itself, without a symlink. Windows writes the time
     /// and then the read-only attribute. Once `FILE_ATTRIBUTE_READONLY` is
     /// set, `SetFileTime` is rejected, so the time has to be written first.
+    /// This is the check that still passes when wine's `CopyFileExW` drops
+    /// the read-only bit.
     #[test]
     fn finish_open_copy_keeps_readonly_and_mtime() {
         use std::time::Duration;

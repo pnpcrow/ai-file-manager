@@ -1796,13 +1796,15 @@ fn open_at(
     Ok(unsafe { fs::File::from_raw_fd(fd) })
 }
 
+/// `O_NONBLOCK` is required. A FIFO at the public name would otherwise wait
+/// for a writer, and the absence check would stall the rename.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn open_existing(
     parent: &ParentDir,
     name: &std::ffi::CString,
     directory: bool,
 ) -> io::Result<fs::File> {
-    let mut flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    let mut flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
     if directory {
         flags |= libc::O_DIRECTORY;
     }
@@ -4785,6 +4787,84 @@ mod tests {
             if name.contains(".aifm-reserve-") && !name.ends_with(".lock") {
                 panic!("leftover stayed hidden at {name}");
             }
+        }
+    }
+
+    /// `-2` through `-98` are taken, so the hidden bytes land on
+    /// `{name}.aifm-linkkept-99`. Stopping the loop at 98 leaves them hidden.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_visible_place_uses_linkkept_99_when_earlier_names_are_taken() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let public = dir.join("notes.txt");
+        fs::write(&public, b"public-taken").unwrap();
+        fs::write(dir.join("notes.txt.aifm-linkkept"), b"linkkept-taken").unwrap();
+        for n in 2..99u32 {
+            fs::write(
+                dir.join(format!("notes.txt.aifm-linkkept-{n}")),
+                format!("taken-{n}"),
+            )
+            .unwrap();
+        }
+        let parent = ParentDir::open(&public).unwrap();
+        let mut held = hold_secret(&parent).unwrap();
+        let lock = secret_file(&parent.dir, held.name(), ".lock");
+        let secret = secret_file(&parent.dir, held.name(), "");
+        fs::write(&secret, b"hidden-bytes").unwrap();
+        held.arm();
+        let user = dir.join("user-data.txt");
+        fs::write(&user, b"keep-these-bytes").unwrap();
+        fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink(&user, &lock).unwrap();
+        drop(held);
+        assert_eq!(
+            fs::read(dir.join("notes.txt.aifm-linkkept-99")).unwrap(),
+            b"hidden-bytes"
+        );
+        assert_eq!(fs::read(&public).unwrap(), b"public-taken");
+        assert_eq!(
+            fs::read(dir.join("notes.txt.aifm-linkkept")).unwrap(),
+            b"linkkept-taken"
+        );
+        assert_eq!(
+            fs::read(dir.join("notes.txt.aifm-linkkept-2")).unwrap(),
+            b"taken-2"
+        );
+        assert_eq!(
+            fs::read(dir.join("notes.txt.aifm-linkkept-98")).unwrap(),
+            b"taken-98"
+        );
+        assert_eq!(fs::read(&user).unwrap(), b"keep-these-bytes");
+    }
+
+    /// A FIFO at the public name is present, and opening it does not wait
+    /// for a writer. Without `O_NONBLOCK` this open blocks.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fifo_public_name_is_present_and_does_not_block() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("notes.txt");
+        let path_c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `path_c` is NUL-terminated and lives across `mkfifo`.
+        let rc = unsafe { libc::mkfifo(path_c.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let opened = fifo.clone();
+        let handle = std::thread::spawn(move || {
+            let parent = ParentDir::open(&opened).unwrap();
+            let absent = name_absent(&parent, parent.name());
+            let _ = tx.send(absent);
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+        if result.is_err() {
+            let _ = fs::OpenOptions::new().write(true).open(&fifo);
+        }
+        let _ = handle.join();
+        match result {
+            Ok(absent) => assert!(!absent, "a fifo was treated as absent"),
+            Err(_) => panic!("opening the fifo blocked"),
         }
     }
 }
