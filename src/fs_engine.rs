@@ -470,19 +470,19 @@ fn link_copy_staging(dst: &Path, as_dir: bool) -> Result<LinkCopyClaim, String> 
             }
         };
         if let Err(err) = written {
-            discard_created_lock(&lock, lock_file);
-            return Err(format!(
-                "No temporary name next to {}: {err}",
-                dst.display()
+            return Err(lock_cleanup_error(
+                dst,
+                &err,
+                discard_created_lock(&lock, lock_file),
             ));
         }
         let lock_stamp = match lock_stamp_of(&lock_file) {
             Ok(stamp) => stamp,
             Err(err) => {
-                discard_created_lock(&lock, lock_file);
-                return Err(format!(
-                    "No temporary name next to {}: {err}",
-                    dst.display()
+                return Err(lock_cleanup_error(
+                    dst,
+                    &err,
+                    discard_created_lock(&lock, lock_file),
                 ));
             }
         };
@@ -503,9 +503,14 @@ fn link_copy_staging(dst: &Path, as_dir: bool) -> Result<LinkCopyClaim, String> 
             Ok(file) => {
                 let Some(stamp) = EntryStamp::capture(&staging) else {
                     drop(file);
-                    release_claimed_lock(&lock, lock_file, &lock_stamp);
+                    let unlink = release_claimed_lock(&lock, lock_file, &lock_stamp);
                     discard_staging(&staging);
-                    return Err(format!("No temporary name next to {}", dst.display()));
+                    return Err(match unlink {
+                        Ok(()) => format!("No temporary name next to {}", dst.display()),
+                        Err(unlink) => {
+                            format!("No temporary name next to {} ({unlink})", dst.display())
+                        }
+                    });
                 };
                 return Ok(LinkCopyClaim {
                     staging,
@@ -519,14 +524,16 @@ fn link_copy_staging(dst: &Path, as_dir: bool) -> Result<LinkCopyClaim, String> 
                 });
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                release_claimed_lock(&lock, lock_file, &lock_stamp);
+                if let Err(unlink) = release_claimed_lock(&lock, lock_file, &lock_stamp) {
+                    eprintln!("unlinkat failed ({unlink})");
+                }
                 continue;
             }
             Err(err) => {
-                release_claimed_lock(&lock, lock_file, &lock_stamp);
-                return Err(format!(
-                    "No temporary name next to {}: {err}",
-                    dst.display()
+                return Err(lock_cleanup_error(
+                    dst,
+                    &err,
+                    release_claimed_lock(&lock, lock_file, &lock_stamp),
                 ));
             }
         }
@@ -563,15 +570,21 @@ impl Drop for LinkCopyClaim {
         // the file id from this handle and only then calls `remove_file`.
         // A gap remains after that check: POSIX has no inode-conditional
         // unlink, and Windows has no parent fd to pin the name.
-        unlink_claimed_lock(&self.lock, &self.lock_file, &self.lock_stamp);
+        if let Err(err) = unlink_claimed_lock(&self.lock, &self.lock_file, &self.lock_stamp) {
+            eprintln!("unlinkat failed ({err})");
+        }
     }
 }
 
 /// Device and inode, or the Windows file id, of an open lock handle.
 fn lock_stamp_of(file: &fs::File) -> std::io::Result<EntryStamp> {
     #[cfg(test)]
-    if LOCK_STAMP_FAILS_ONCE.with(|slot| slot.replace(false)) {
-        return Err(std::io::Error::other("lock file id"));
+    {
+        let left = LOCK_STAMP_FAILS_LEFT.with(|slot| slot.get());
+        if left > 0 {
+            LOCK_STAMP_FAILS_LEFT.with(|slot| slot.set(left - 1));
+            return Err(std::io::Error::other("lock file id"));
+        }
     }
     #[cfg(unix)]
     {
@@ -597,33 +610,55 @@ fn lock_stamp_of(file: &fs::File) -> std::io::Result<EntryStamp> {
 
 /// Unlinks `lock` when it is still `stamp`. `lock_file` stays open for the
 /// call, so a file created at that name after an unlink is a new inode.
-fn unlink_claimed_lock(lock: &Path, lock_file: &fs::File, stamp: &EntryStamp) {
+fn unlink_claimed_lock(
+    lock: &Path,
+    lock_file: &fs::File,
+    stamp: &EntryStamp,
+) -> std::io::Result<()> {
+    // `lock_file` is borrowed, so this unlink runs before the caller closes
+    // it. Closing first lets a new file reuse the inode on this filesystem.
+    #[cfg(test)]
+    {
+        LOCK_UNLINK_SAW_OPEN_HANDLE.with(|slot| slot.set(lock_file.metadata().is_ok()));
+    }
+    #[cfg(not(test))]
     let _ = lock_file;
     #[cfg(unix)]
     {
         if let Some(EntryKey::DevIno(dev, ino)) = stamp.key {
-            let _ = unlink_if_dev_ino(lock, dev, ino);
+            unlink_if_dev_ino(lock, dev, ino)?;
         }
+        Ok(())
     }
     #[cfg(windows)]
     {
         let _ = remove_confirmed_name(lock, stamp);
+        Ok(())
     }
 }
 
 /// Same check as [`unlink_claimed_lock`], then closes the handle.
-fn release_claimed_lock(lock: &Path, lock_file: fs::File, stamp: &EntryStamp) {
-    unlink_claimed_lock(lock, &lock_file, stamp);
+/// The unlink runs first. Closing the handle and then deleting by path can
+/// remove a file that took the name.
+fn release_claimed_lock(
+    lock: &Path,
+    lock_file: fs::File,
+    stamp: &EntryStamp,
+) -> std::io::Result<()> {
+    let deleted = unlink_claimed_lock(lock, &lock_file, stamp);
     drop(lock_file);
+    deleted
 }
 
 /// Removes the lock this handle just created, before the handle is closed.
 /// The handle still names that file, so a different file that has taken the
 /// name is left in place. Unix opens the parent, checks `(dev, ino)`, and
 /// `unlinkat`. Windows checks the file id from this handle and only then
-/// `remove_file`. When this handle has no identity (a Windows file id that
-/// is missing or all zero), the name is removed by path after the close.
-fn discard_created_lock(lock: &Path, lock_file: fs::File) {
+/// `remove_file`. When `lock_stamp_of` fails, the open handle is read again
+/// without that test hook. Only a handle with no identity (metadata failed,
+/// or a Windows file id that is missing or all zero) is removed by path
+/// after the close.
+fn discard_created_lock(lock: &Path, lock_file: fs::File) -> std::io::Result<()> {
     #[cfg(test)]
     if let Some(hook) = LOCK_FAIL_SWAP.with(|slot| slot.take()) {
         hook(lock);
@@ -631,9 +666,57 @@ fn discard_created_lock(lock: &Path, lock_file: fs::File) {
     match lock_stamp_of(&lock_file) {
         Ok(stamp) => release_claimed_lock(lock, lock_file, &stamp),
         Err(_) => {
-            drop(lock_file);
-            let _ = fs::remove_file(lock);
+            #[cfg(test)]
+            DISCARD_TOOK_UNSTAMPED.with(|slot| slot.set(true));
+            match identity_of_open_handle(&lock_file) {
+                Some(stamp) => release_claimed_lock(lock, lock_file, &stamp),
+                None => {
+                    drop(lock_file);
+                    fs::remove_file(lock)
+                }
+            }
         }
+    }
+}
+
+/// The caller's error, plus an unlink failure when cleanup could not remove
+/// the lock this handle created.
+fn lock_cleanup_error(dst: &Path, err: &std::io::Error, cleanup: std::io::Result<()>) -> String {
+    match cleanup {
+        Ok(()) => format!("No temporary name next to {}: {err}", dst.display()),
+        Err(unlink) => format!(
+            "No temporary name next to {}: {err} ({unlink})",
+            dst.display()
+        ),
+    }
+}
+
+/// Identity of an open handle, without the test hook in [`lock_stamp_of`].
+/// `None` is a handle whose metadata cannot be read, or a Windows file id
+/// that is missing or all zero.
+fn identity_of_open_handle(file: &fs::File) -> Option<EntryStamp> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata().ok()?;
+        Some(EntryStamp {
+            key: Some(EntryKey::DevIno(meta.dev(), meta.ino())),
+            size: 0,
+            modified: None,
+        })
+    }
+    #[cfg(windows)]
+    {
+        file_id_key(file).map(|key| EntryStamp {
+            key: Some(key),
+            size: 0,
+            modified: None,
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        None
     }
 }
 
@@ -1260,13 +1343,16 @@ fn copy_below_claimed(
 #[cfg(test)]
 thread_local! {
     static LOCK_BODY_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static LOCK_STAMP_FAILS_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LOCK_STAMP_FAILS_LEFT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     static LOCK_FAIL_SWAP: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
     static LOCK_BEFORE_STAGING: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+    static DISCARD_TOOK_UNSTAMPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LOCK_UNLINK_SAW_OPEN_HANDLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(all(test, unix))]
 thread_local! {
+    static UNLINKAT_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STAGING_FILL_HOOK: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
     static FILE_COPY_HOOK: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
     static HEARTBEAT_SEEN: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
@@ -1938,7 +2024,15 @@ fn remove_our_orphan_lock(path: &Path) -> bool {
         hook(path);
     }
     // One parent fd: stat that name, then unlink it. Not a second lookup.
-    remove_confirmed_name(path, &stamp)
+    // Unix `unlinkat` failure is already logged. This bool is only "removed".
+    #[cfg(unix)]
+    {
+        remove_confirmed_name(path, &stamp).unwrap_or_default()
+    }
+    #[cfg(not(unix))]
+    {
+        remove_confirmed_name(path, &stamp)
+    }
 }
 
 #[cfg(test)]
@@ -1991,7 +2085,7 @@ fn read_lock_body(path: &Path) -> Option<String> {
 /// The parent fd, the second `fstatat`, and `unlinkat` are
 /// [`remove_confirmed_name`]. A different file is left in place.
 #[cfg(unix)]
-pub(crate) fn unlink_if_dev_ino(path: &Path, dev: u64, ino: u64) -> bool {
+pub(crate) fn unlink_if_dev_ino(path: &Path, dev: u64, ino: u64) -> std::io::Result<bool> {
     let stamp = EntryStamp {
         key: Some(EntryKey::DevIno(dev, ino)),
         size: 0,
@@ -2016,20 +2110,20 @@ thread_local! {
 /// that gap is not unlinked. A gap remains after the second stat: POSIX
 /// has no inode-conditional unlink.
 #[cfg(unix)]
-fn remove_confirmed_name(path: &Path, stamp: &EntryStamp) -> bool {
+fn remove_confirmed_name(path: &Path, stamp: &EntryStamp) -> std::io::Result<bool> {
     use std::os::unix::ffi::OsStrExt;
     let Some(name) = path.file_name() else {
-        return false;
+        return Ok(false);
     };
     let parent = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let Ok(parent_c) = std::ffi::CString::new(parent.as_os_str().as_bytes()) else {
-        return false;
+        return Ok(false);
     };
     let Ok(name_c) = std::ffi::CString::new(name.as_bytes()) else {
-        return false;
+        return Ok(false);
     };
     // SAFETY: `parent_c` is NUL-terminated and lives across the call.
     // `O_NOFOLLOW` refuses a symlink at the parent name. `O_DIRECTORY`
@@ -2041,7 +2135,7 @@ fn remove_confirmed_name(path: &Path, stamp: &EntryStamp) -> bool {
         )
     };
     if dirfd < 0 {
-        return false;
+        return Ok(false);
     }
     let deleted = unlink_name_if_ours(dirfd, &name_c, stamp, path);
     // SAFETY: `dirfd` was opened above and is not used again.
@@ -2085,9 +2179,9 @@ fn unlink_name_if_ours(
     name: &std::ffi::CString,
     stamp: &EntryStamp,
     path: &Path,
-) -> bool {
+) -> std::io::Result<bool> {
     if !name_is_our_file(dirfd, name, stamp) {
-        return false;
+        return Ok(false);
     }
     // The hook is the gap between the two stats. The second stat is what
     // refuses the file the hook just put here.
@@ -2098,11 +2192,41 @@ fn unlink_name_if_ours(
     #[cfg(not(test))]
     let _ = path;
     if !name_is_our_file(dirfd, name, stamp) {
-        return false;
+        return Ok(false);
     }
+    #[cfg(test)]
+    let forced = UNLINKAT_FAILS.with(|slot| slot.replace(false));
     // SAFETY: `dirfd` is the open parent and `name` is one component.
     // `unlinkat` removes that name only. A symlink is the link, not its target.
-    unsafe { libc::unlinkat(dirfd, name.as_ptr(), 0) == 0 }
+    // A failure is returned to the caller and logged. It is not ignored.
+    #[cfg(test)]
+    let rc = if forced {
+        -1
+    } else {
+        unsafe { libc::unlinkat(dirfd, name.as_ptr(), 0) }
+    };
+    #[cfg(not(test))]
+    let rc = unsafe { libc::unlinkat(dirfd, name.as_ptr(), 0) };
+    if rc == 0 {
+        return Ok(true);
+    }
+    #[cfg(test)]
+    let cause = if forced {
+        std::io::Error::other("hook")
+    } else {
+        std::io::Error::last_os_error()
+    };
+    #[cfg(not(test))]
+    let cause = std::io::Error::last_os_error();
+    Err(unlinkat_failure(cause))
+}
+
+/// Logs `err` and returns an error whose text starts with `unlinkat failed`.
+#[cfg(unix)]
+fn unlinkat_failure(err: std::io::Error) -> std::io::Error {
+    let err = std::io::Error::other(format!("unlinkat failed: {err}"));
+    eprintln!("{err}");
+    err
 }
 
 /// `remove_file` looks the path up again. A different file that lands on
@@ -6295,7 +6419,7 @@ mod listed_entry_tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let stamp = EntryStamp::capture(&link).unwrap();
         assert!(stamp.has_identity());
-        assert!(!remove_confirmed_name(&link, &stamp));
+        assert!(!remove_confirmed_name(&link, &stamp).unwrap());
         assert!(fs::symlink_metadata(&link)
             .unwrap()
             .file_type()
@@ -6954,31 +7078,51 @@ mod listed_entry_tests {
         }
     }
 
-    /// A failed lock write or a failed id read deletes only the file this
-    /// handle created. A file that took the name while the handle was open
-    /// stays.
+    /// A failed lock write, or a stamp read that fails again inside cleanup,
+    /// deletes only the file this handle created. A file that took the name
+    /// while the handle was open stays. The device half of `(dev, ino)` is
+    /// part of that check. Cleanup unlinks before it closes the handle.
     #[test]
     fn a_failed_lock_keeps_a_file_that_took_the_name() {
         struct Clear;
         impl Drop for Clear {
             fn drop(&mut self) {
                 LOCK_BODY_FAILS.with(|slot| slot.set(false));
-                LOCK_STAMP_FAILS_ONCE.with(|slot| slot.set(false));
+                LOCK_STAMP_FAILS_LEFT.with(|slot| slot.set(0));
                 LOCK_FAIL_SWAP.with(|slot| slot.set(None));
+                DISCARD_TOOK_UNSTAMPED.with(|slot| slot.set(false));
+                LOCK_UNLINK_SAW_OPEN_HANDLE.with(|slot| slot.set(false));
             }
         }
         let _clear = Clear;
         let _clock = ClockGuard;
         set_link_copy_secs(Some(1_700_000_222));
+        #[cfg(unix)]
+        {
+            let stamp = EntryStamp {
+                key: Some(EntryKey::DevIno(11, 22)),
+                size: 0,
+                modified: None,
+            };
+            assert!(stamp.same_dev_ino(11, 22));
+            assert!(
+                !stamp.same_dev_ino(99, 22),
+                "a different device was accepted"
+            );
+        }
         fn take_the_name(path: &Path) {
             let aside = path.with_file_name("kept-original-lock");
             fs::rename(path, &aside).unwrap();
             fs::write(path, b"user-after-failed-lock").unwrap();
         }
+        // `stamp_fails` is how many `lock_stamp_of` calls fail. The id case
+        // fails the call in `link_copy_staging` and the call in
+        // `discard_created_lock`, so cleanup takes the unstamped branch.
         let cases = [
             (
                 "write",
                 true,
+                0u8,
                 false,
                 "lock body",
                 "a replaced lock was removed after a failed write",
@@ -6986,15 +7130,18 @@ mod listed_entry_tests {
             (
                 "id",
                 false,
+                2,
                 true,
                 "lock file id",
                 "a replaced lock was removed after a failed id",
             ),
         ];
-        for (name, fail_body, fail_stamp, needle, kept) in cases {
+        for (name, fail_body, stamp_fails, unstamped, needle, kept) in cases {
             LOCK_BODY_FAILS.with(|slot| slot.set(fail_body));
-            LOCK_STAMP_FAILS_ONCE.with(|slot| slot.set(fail_stamp));
+            LOCK_STAMP_FAILS_LEFT.with(|slot| slot.set(stamp_fails));
             LOCK_FAIL_SWAP.with(|slot| slot.set(Some(take_the_name)));
+            DISCARD_TOOK_UNSTAMPED.with(|slot| slot.set(false));
+            LOCK_UNLINK_SAW_OPEN_HANDLE.with(|slot| slot.set(false));
             let tmp = tempfile::tempdir().unwrap();
             let link = tmp.path().join("notes.txt");
             fs::write(&link, b"keep-me").unwrap();
@@ -7003,6 +7150,12 @@ mod listed_entry_tests {
                 Ok(_) => panic!("{name}: the lock failure was ignored"),
             };
             assert!(err.contains(needle), "{name}: {err}");
+            assert_eq!(
+                DISCARD_TOOK_UNSTAMPED.with(|slot| slot.get()),
+                unstamped,
+                "{name}: unstamped cleanup was {}",
+                if unstamped { "skipped" } else { "taken" }
+            );
             let lock = tmp.path().join(lock_name(&link_copy_file_name(
                 std::ffi::OsStr::new("notes.txt"),
                 std::process::id(),
@@ -7011,12 +7164,16 @@ mod listed_entry_tests {
             )));
             let body = fs::read(&lock).unwrap_or_else(|err| panic!("{kept}: {err}"));
             assert_eq!(body, b"user-after-failed-lock", "{name}");
+            assert!(
+                LOCK_UNLINK_SAW_OPEN_HANDLE.with(|slot| slot.get()),
+                "{name}: the lock handle was closed before the unlink"
+            );
             let aside = tmp.path().join("kept-original-lock");
             assert!(
                 aside.is_file(),
                 "{name}: the original lock was not kept aside"
             );
-            if fail_stamp {
+            if unstamped {
                 let original = fs::read(&aside).unwrap();
                 assert!(
                     original.starts_with(b"aifmv1"),
@@ -7025,6 +7182,44 @@ mod listed_entry_tests {
                 );
             }
         }
+    }
+
+    /// `unlinkat` did not remove the lock. The error reaches the caller.
+    /// Ignoring that result and deleting by path would remove the lock.
+    #[cfg(unix)]
+    #[test]
+    fn an_unlinkat_failure_is_reported() {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                LOCK_BODY_FAILS.with(|slot| slot.set(false));
+                UNLINKAT_FAILS.with(|slot| slot.set(false));
+            }
+        }
+        let _clear = Clear;
+        let _clock = ClockGuard;
+        set_link_copy_secs(Some(1_700_000_333));
+        LOCK_BODY_FAILS.with(|slot| slot.set(true));
+        UNLINKAT_FAILS.with(|slot| slot.set(true));
+        let tmp = tempfile::tempdir().unwrap();
+        let link = tmp.path().join("notes.txt");
+        fs::write(&link, b"keep-me").unwrap();
+        let err = match link_copy_staging(&link, false) {
+            Err(err) => err,
+            Ok(_) => panic!("the lock failure was ignored"),
+        };
+        assert!(err.contains("lock body"), "{err}");
+        assert!(
+            err.contains("unlinkat failed"),
+            "unlinkat failure was discarded: {err}"
+        );
+        let lock = tmp.path().join(lock_name(&link_copy_file_name(
+            std::ffi::OsStr::new("notes.txt"),
+            std::process::id(),
+            1_700_000_333,
+            0,
+        )));
+        assert!(lock.is_file(), "the lock was removed after unlinkat failed");
     }
 
     #[cfg(unix)]
