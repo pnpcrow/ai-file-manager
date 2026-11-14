@@ -27,6 +27,7 @@ pub mod script_safety;
 pub mod search;
 pub mod search_ui;
 pub mod secrets;
+pub mod selection;
 pub mod tabs_windows;
 #[cfg(all(test, unix))]
 mod test_perm;

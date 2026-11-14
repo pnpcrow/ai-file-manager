@@ -2,6 +2,7 @@ use crate::fs_engine::{
     read_directory_entries, reclaim_link_copies_in, FileCategory, FileEntry, LinkCopyReclaim,
     SortColumn, SortSpec,
 };
+use crate::selection::{Mods, Selection};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -11,10 +12,14 @@ pub struct TabState {
     pub current_dir: PathBuf,
     pub path_input: String,
     pub entries: Vec<FileEntry>,
+    /// Keyboard focus. The highlighted selection is `marked_paths`, not this index.
     pub selected_idx: usize,
+    /// The selection. These rows are drawn with the selection background and are
+    /// the only file-action targets. A focused row that is not in this set
+    /// (Ctrl+arrow) is not a target.
     pub marked_paths: HashSet<PathBuf>,
     /// Path where a Shift range starts. An index would name a different file
-    /// after a sort. `None` until a mark gesture sets it. `..` is never stored.
+    /// after a sort. `None` until a selection gesture sets it. `..` is never stored.
     pub selection_anchor: Option<PathBuf>,
     /// Far end of the last Shift range. The next arrow edits only the rows
     /// between this end and the new cursor, instead of rebuilding the span.
@@ -75,6 +80,7 @@ impl TabState {
     }
 
     pub fn refresh(&mut self, show_hidden: bool) {
+        let cursor = self.selected_entry().map(|entry| entry.path.clone());
         let report = reclaim_link_copies_in(&self.current_dir);
         if !report.is_empty() {
             self.link_copy_note = Some(report);
@@ -87,7 +93,15 @@ impl TabState {
         ) {
             Ok(list) => {
                 self.entries = list;
-                if self.entries.is_empty() {
+                if let Some(path) = cursor {
+                    if let Some(index) = self.entries.iter().position(|entry| entry.path == path) {
+                        self.selected_idx = index;
+                    } else if self.entries.is_empty() {
+                        self.selected_idx = 0;
+                    } else {
+                        self.selected_idx = self.selected_idx.min(self.entries.len() - 1);
+                    }
+                } else if self.entries.is_empty() {
                     self.selected_idx = 0;
                 } else if self.selected_idx >= self.entries.len() {
                     self.selected_idx = self.entries.len() - 1;
@@ -168,73 +182,61 @@ impl TabState {
     }
 
     pub fn toggle_mark_current(&mut self) {
-        let Some(entry) = self.entries.get(self.selected_idx).cloned() else {
-            return;
-        };
-        if entry.category == FileCategory::ParentDir {
-            return;
-        }
-        if !self.marked_paths.remove(&entry.path) {
-            self.marked_paths.insert(entry.path.clone());
-        }
-        self.selection_anchor = Some(entry.path);
-        self.forget_shift_range();
-        if self.selected_idx + 1 < self.entries.len() {
-            self.selected_idx += 1;
-        }
+        let rows = self.row_flags();
+        let mut selection = self.snapshot();
+        selection.insert_toggle(&rows);
+        self.write_back(&selection);
     }
 
-    /// Toggles the mark on one row and makes that row the Shift anchor.
-    /// `..` cannot be marked. Returns whether the row was a real item.
+    /// Toggles the selection on one row and makes that row the Shift anchor.
+    /// `..` cannot be selected. Returns whether the row was a real item.
+    /// The focus stays on the row (Ctrl+click and Ctrl+Space).
     pub fn toggle_mark_at(&mut self, index: usize) -> bool {
-        let Some(entry) = self.entries.get(index).cloned() else {
-            return false;
-        };
-        if entry.category == FileCategory::ParentDir {
-            return false;
+        let rows = self.row_flags();
+        let mut selection = self.snapshot();
+        let changed = selection.toggle_at(&rows, index);
+        if changed {
+            self.write_back(&selection);
         }
-        if !self.marked_paths.remove(&entry.path) {
-            self.marked_paths.insert(entry.path.clone());
-        }
-        self.selection_anchor = Some(entry.path);
-        self.forget_shift_range();
-        true
+        changed
     }
 
-    /// A plain click: the marks become this file, and the anchor moves here.
+    /// A plain click: the selection becomes this file, and the anchor moves here.
     /// `..` is not a file, so the selection and the anchor are cleared.
+    /// The focus is left to the caller.
     pub fn select_only(&mut self, index: usize) {
-        self.marked_paths.clear();
-        self.forget_shift_range();
-        let Some(entry) = self.entries.get(index) else {
-            self.selection_anchor = None;
-            return;
-        };
-        if entry.category == FileCategory::ParentDir {
-            self.selection_anchor = None;
-            return;
-        }
-        let path = entry.path.clone();
-        self.marked_paths.insert(path.clone());
-        self.selection_anchor = Some(path);
+        let rows = self.row_flags();
+        let mut selection = self.snapshot();
+        selection.select_only(&rows, index);
+        self.write_back(&selection);
     }
 
-    /// Sets one mark the way the row checkbox does, and moves the anchor there.
-    pub fn set_marked(&mut self, path: &Path, marked: bool) {
-        if self
-            .entries
-            .iter()
-            .any(|entry| entry.path == path && entry.category == FileCategory::ParentDir)
-        {
+    /// Click, Ctrl+click, Shift+click, or Ctrl+Shift+click. Moves the focus too.
+    pub fn click_row(&mut self, index: usize, shift: bool, primary: bool) {
+        let rows = self.row_flags();
+        let mut selection = self.snapshot();
+        selection.click(&rows, index, Mods { shift, primary });
+        self.write_back(&selection);
+    }
+
+    /// Arrow, Home, End, Page Up, or Page Down landing on `target`.
+    pub fn move_selection(&mut self, target: usize, shift: bool, primary: bool) {
+        if self.entries.is_empty() || target >= self.entries.len() {
             return;
         }
-        if marked {
-            self.marked_paths.insert(path.to_path_buf());
-        } else {
-            self.marked_paths.remove(path);
-        }
-        self.selection_anchor = Some(path.to_path_buf());
-        self.forget_shift_range();
+        let before = self.selected_idx.min(self.entries.len() - 1);
+        let rows = self.row_flags();
+        let mut selection = self.snapshot();
+        selection.jump_to(&rows, target, Mods { shift, primary }, Some(before));
+        self.write_back(&selection);
+    }
+
+    /// Right-click. A selected row keeps the set. Any other row replaces it.
+    pub fn prepare_context_row(&mut self, index: usize) {
+        let rows = self.row_flags();
+        let mut selection = self.snapshot();
+        selection.context_click(&rows, index);
+        self.write_back(&selection);
     }
 
     /// Marks the display-order span from the anchor through `target`.
@@ -243,114 +245,10 @@ impl TabState {
     /// `origin` is the cursor before this gesture, used only when there is no
     /// anchor yet. `..` is never marked and never becomes the anchor.
     pub fn select_range_to(&mut self, target: usize, add: bool, origin: Option<usize>) {
-        if self.entries.get(target).is_none() {
-            return;
-        }
-        if self.selection_anchor.is_some() && self.anchor_index().is_none() {
-            self.selection_anchor = None;
-            self.forget_shift_range();
-        }
-        let continued = self.continue_shift_range(target, add, origin);
-        if !continued {
-            let start = if let Some(index) = self.anchor_index() {
-                index
-            } else if let Some(origin) = origin {
-                self.remember_anchor(origin, target);
-                origin
-            } else {
-                self.remember_anchor(target, target);
-                target
-            };
-            let Some(paths) = self.paths_between(start, target) else {
-                return;
-            };
-            if paths.is_empty() {
-                return;
-            }
-            if add {
-                self.marked_paths.extend(paths);
-            } else {
-                self.marked_paths = paths.into_iter().collect();
-            }
-        }
-        self.shift_range_end = self.entries.get(target).map(|entry| entry.path.clone());
-        self.shift_range_additive = add;
-    }
-
-    /// When the previous Shift ended on the cursor we are leaving, edit only
-    /// the rows between that end and `target`.
-    fn continue_shift_range(&mut self, target: usize, add: bool, origin: Option<usize>) -> bool {
-        let Some(origin) = origin else {
-            return false;
-        };
-        let Some(anchor) = self.anchor_index() else {
-            return false;
-        };
-        let Some(end_path) = self.shift_range_end.clone() else {
-            return false;
-        };
-        if self.shift_range_additive != add {
-            return false;
-        }
-        let Some(entry) = self.entries.get(origin) else {
-            return false;
-        };
-        if entry.path != end_path {
-            return false;
-        }
-        self.extend_shift_range(anchor, origin, target, add);
-        true
-    }
-
-    fn extend_shift_range(&mut self, anchor: usize, old_end: usize, new_end: usize, add: bool) {
-        if old_end == new_end || self.entries.is_empty() {
-            return;
-        }
-        // The walk starts past the old end, so the end itself is updated here.
-        self.retouch_row(old_end, anchor, old_end, new_end, add);
-        let step: isize = if new_end > old_end { 1 } else { -1 };
-        let mut index = old_end as isize;
-        let last = new_end as isize;
-        loop {
-            index += step;
-            self.retouch_row(index as usize, anchor, old_end, new_end, add);
-            if index == last {
-                break;
-            }
-        }
-    }
-
-    fn retouch_row(
-        &mut self,
-        index: usize,
-        anchor: usize,
-        old_end: usize,
-        new_end: usize,
-        add: bool,
-    ) {
-        let in_new = Self::index_in_span(anchor, new_end, index);
-        let in_old = Self::index_in_span(anchor, old_end, index);
-        let Some(entry) = self.entries.get(index) else {
-            return;
-        };
-        if entry.category == FileCategory::ParentDir {
-            return;
-        }
-        let path = entry.path.clone();
-        if in_new && !in_old {
-            self.marked_paths.insert(path);
-        } else if in_old && !in_new && !add {
-            self.marked_paths.remove(&path);
-        }
-    }
-
-    fn index_in_span(anchor: usize, end: usize, index: usize) -> bool {
-        let (lo, hi) = if anchor <= end {
-            (anchor, end)
-        } else {
-            (end, anchor)
-        };
-        index >= lo && index <= hi
+        let rows = self.row_flags();
+        let mut selection = self.snapshot();
+        selection.select_range_to(&rows, target, add, origin);
+        self.write_back(&selection);
     }
 
     fn forget_shift_range(&mut self) {
@@ -386,28 +284,7 @@ impl TabState {
             .position(|entry| entry.category != FileCategory::ParentDir && entry.path == *path)
     }
 
-    fn remember_anchor(&mut self, origin: usize, target: usize) {
-        if self.anchor_index().is_some() {
-            return;
-        }
-        let (lo, hi) = if origin <= target {
-            (origin, target)
-        } else {
-            (target, origin)
-        };
-        let path = self
-            .entries
-            .get(origin)
-            .filter(|entry| entry.category != FileCategory::ParentDir)
-            .map(|entry| entry.path.clone())
-            .or_else(|| {
-                self.entries.get(lo..=hi)?.iter().find_map(|entry| {
-                    (entry.category != FileCategory::ParentDir).then(|| entry.path.clone())
-                })
-            });
-        self.selection_anchor = path;
-    }
-
+    #[cfg(test)]
     fn paths_between(&self, start: usize, end: usize) -> Option<Vec<PathBuf>> {
         if self.entries.is_empty() {
             return None;
@@ -431,72 +308,95 @@ impl TabState {
     }
 
     pub fn select_all_files(&mut self) {
-        self.retain_visible_marks();
-        for e in &self.entries {
-            if e.category != FileCategory::ParentDir {
-                self.marked_paths.insert(e.path.clone());
-            }
-        }
-        self.anchor_inside_marks();
+        let rows = self.row_flags();
+        let mut selection = self.snapshot();
+        selection.select_all(&rows);
+        self.write_back(&selection);
     }
 
     pub fn invert_selection(&mut self) {
-        self.retain_visible_marks();
-        for e in &self.entries {
-            if e.category == FileCategory::ParentDir {
-                continue;
-            }
-            if !self.marked_paths.remove(&e.path) {
-                self.marked_paths.insert(e.path.clone());
-            }
-        }
-        self.anchor_inside_marks();
+        let rows = self.row_flags();
+        let mut selection = self.snapshot();
+        selection.invert(&rows);
+        self.write_back(&selection);
     }
 
     pub fn clear_selection(&mut self) {
-        self.marked_paths.clear();
-        self.selection_anchor = None;
-        self.forget_shift_range();
+        let mut selection = self.snapshot();
+        selection.clear();
+        self.write_back(&selection);
     }
 
-    /// After a bulk change, the next Shift should start on a file that is marked.
-    /// The cursor wins when it is one of those files, so the keyboard user stays put.
-    /// Otherwise the anchor is the first marked file in display order, or nothing.
-    fn anchor_inside_marks(&mut self) {
-        if let Some(entry) = self.selected_entry() {
-            if entry.category != FileCategory::ParentDir && self.marked_paths.contains(&entry.path)
-            {
-                self.selection_anchor = Some(entry.path.clone());
-                self.forget_shift_range();
-                return;
-            }
-        }
-        self.forget_shift_range();
-        self.selection_anchor = self
-            .entries
+    /// Selected files in display order. The focus is not a target by itself,
+    /// and `..` never is.
+    pub fn actionable_paths(&self) -> Vec<PathBuf> {
+        self.entries
             .iter()
-            .find(|entry| {
+            .filter(|entry| {
                 entry.category != FileCategory::ParentDir && self.marked_paths.contains(&entry.path)
             })
-            .map(|entry| entry.path.clone());
+            .map(|entry| entry.path.clone())
+            .collect()
     }
 
-    pub fn actionable_paths(&self) -> Vec<PathBuf> {
-        if !self.marked_paths.is_empty() {
-            self.entries
-                .iter()
-                .filter(|e| self.marked_paths.contains(&e.path))
-                .map(|e| e.path.clone())
-                .collect()
-        } else if let Some(entry) = self.selected_entry() {
-            if entry.category != FileCategory::ParentDir {
-                vec![entry.path.clone()]
-            } else {
-                Vec::new()
+    fn row_flags(&self) -> Vec<bool> {
+        self.entries
+            .iter()
+            .map(|entry| entry.category != FileCategory::ParentDir)
+            .collect()
+    }
+
+    fn snapshot(&self) -> Selection {
+        let mut selected = std::collections::BTreeSet::new();
+        for (index, entry) in self.entries.iter().enumerate() {
+            if entry.category != FileCategory::ParentDir && self.marked_paths.contains(&entry.path)
+            {
+                selected.insert(index);
             }
-        } else {
-            Vec::new()
         }
+        let anchor = self.anchor_index();
+        let shift_end = self
+            .shift_range_end
+            .as_ref()
+            .and_then(|path| self.entries.iter().position(|entry| entry.path == *path));
+        let focus = if self.entries.is_empty() {
+            0
+        } else {
+            self.selected_idx.min(self.entries.len() - 1)
+        };
+        Selection {
+            focus,
+            selected,
+            anchor,
+            shift_end,
+            shift_additive: self.shift_range_additive,
+        }
+    }
+
+    fn write_back(&mut self, selection: &Selection) {
+        self.marked_paths = selection
+            .selected
+            .iter()
+            .filter_map(|index| {
+                self.entries.get(*index).and_then(|entry| {
+                    (entry.category != FileCategory::ParentDir).then(|| entry.path.clone())
+                })
+            })
+            .collect();
+        if self.entries.is_empty() {
+            self.selected_idx = 0;
+        } else {
+            self.selected_idx = selection.focus.min(self.entries.len() - 1);
+        }
+        self.selection_anchor = selection.anchor.and_then(|index| {
+            self.entries.get(index).and_then(|entry| {
+                (entry.category != FileCategory::ParentDir).then(|| entry.path.clone())
+            })
+        });
+        self.shift_range_end = selection
+            .shift_end
+            .and_then(|index| self.entries.get(index).map(|entry| entry.path.clone()));
+        self.shift_range_additive = selection.shift_additive;
     }
 
     pub fn toggle_sort(&mut self, col: SortColumn, show_hidden: bool) {
@@ -642,9 +542,8 @@ pub struct WindowManager {
 
 impl WindowManager {
     pub fn new(initial_dir: PathBuf, show_hidden: bool) -> Self {
-        let clean_dir = strip_windows_unc_prefix(
-            std::fs::canonicalize(&initial_dir).unwrap_or(initial_dir),
-        );
+        let clean_dir =
+            strip_windows_unc_prefix(std::fs::canonicalize(&initial_dir).unwrap_or(initial_dir));
         let second_dir = dirs::home_dir().unwrap_or_else(|| clean_dir.clone());
         let mut mgr = Self {
             windows: Vec::new(),
@@ -741,9 +640,11 @@ impl WindowManager {
         let current_dir = win.panes[from_pane].tabs[tab_idx].current_dir.clone();
         let moved_tab = win.panes[from_pane].tabs.remove(tab_idx);
         if win.panes[from_pane].tabs.is_empty() {
-            win.panes[from_pane]
-                .tabs
-                .push(TabState::new(fallback_tab_id, current_dir, show_hidden));
+            win.panes[from_pane].tabs.push(TabState::new(
+                fallback_tab_id,
+                current_dir,
+                show_hidden,
+            ));
             win.panes[from_pane].active_tab = 0;
         } else if win.panes[from_pane].active_tab >= win.panes[from_pane].tabs.len() {
             win.panes[from_pane].active_tab = win.panes[from_pane].tabs.len() - 1;
@@ -783,16 +684,17 @@ impl WindowManager {
         }
 
         let fallback_tab_id = self.alloc_tab_id();
-        let fallback_dir =
-            self.windows[from_win_idx].panes[from_pane].tabs[tab_idx].current_dir.clone();
+        let fallback_dir = self.windows[from_win_idx].panes[from_pane].tabs[tab_idx]
+            .current_dir
+            .clone();
         let moved_tab = self.windows[from_win_idx].panes[from_pane]
             .tabs
             .remove(tab_idx);
 
         if self.windows[from_win_idx].panes[from_pane].tabs.is_empty() {
-            self.windows[from_win_idx].panes[from_pane].tabs.push(
-                TabState::new(fallback_tab_id, fallback_dir, show_hidden),
-            );
+            self.windows[from_win_idx].panes[from_pane]
+                .tabs
+                .push(TabState::new(fallback_tab_id, fallback_dir, show_hidden));
             self.windows[from_win_idx].panes[from_pane].active_tab = 0;
         } else if self.windows[from_win_idx].panes[from_pane].active_tab
             >= self.windows[from_win_idx].panes[from_pane].tabs.len()
@@ -824,7 +726,14 @@ impl WindowManager {
             .clone();
         let new_win_id = self.spawn_window(dir.clone(), dir, show_hidden);
         let new_win_idx = self.windows.len() - 1;
-        let _ = self.move_tab_to_window(from_win_idx, from_pane, tab_idx, new_win_idx, 0, show_hidden);
+        let _ = self.move_tab_to_window(
+            from_win_idx,
+            from_pane,
+            tab_idx,
+            new_win_idx,
+            0,
+            show_hidden,
+        );
         // Remove the initial placeholder tab 0 in the new window so the detached tab is the primary one
         if self.windows[new_win_idx].panes[0].tabs.len() > 1 {
             self.windows[new_win_idx].panes[0].tabs.remove(0);

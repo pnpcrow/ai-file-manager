@@ -2036,52 +2036,6 @@ impl I18n {
         ])
     }
 
-    /// The mark checkbox beside a row: "표시: a.txt".
-    pub fn mark_entry(&self, name: &str) -> String {
-        match self.lang {
-            Language::Korean => format!("표시: {name}"),
-            Language::English => format!("Mark: {name}"),
-            Language::Japanese => format!("マーク: {name}"),
-            Language::ChineseSimplified => format!("标记: {name}"),
-            Language::Spanish => format!("Marcar: {name}"),
-            Language::German => format!("Markieren: {name}"),
-        }
-    }
-
-    pub fn mark_state(&self, marked: bool) -> &'static str {
-        if marked {
-            self.pick([
-                "표시됨",
-                "Marked",
-                "マーク済み",
-                "已标记",
-                "Marcado",
-                "Markiert",
-            ])
-        } else {
-            self.pick([
-                "표시 안 됨",
-                "Not marked",
-                "未マーク",
-                "未标记",
-                "Sin marcar",
-                "Nicht markiert",
-            ])
-        }
-    }
-
-    /// What a screen reader says after a row's name: mark, size, date.
-    pub fn row_description(&self, marked: bool, size: &str, date: &str) -> String {
-        let mut parts = vec![self.mark_state(marked).to_string()];
-        if !size.is_empty() {
-            parts.push(size.to_string());
-        }
-        if !date.is_empty() {
-            parts.push(date.to_string());
-        }
-        parts.join(", ")
-    }
-
     pub fn path_field(&self) -> &'static str {
         self.pick(["경로", "Path", "パス", "路径", "Ruta", "Pfad"])
     }
@@ -2196,12 +2150,12 @@ impl I18n {
     /// Short status-bar reminder for Shift ranges and Ctrl/command toggles.
     pub fn selection_keys_hint(&self) -> &'static str {
         self.pick([
-            "Shift 범위 · Ctrl 표시",
-            "Shift range · Ctrl mark",
-            "Shift 範囲 · Ctrl マーク",
-            "Shift 范围 · Ctrl 标记",
-            "Shift rango · Ctrl marca",
-            "Umschalt Bereich · Strg Markierung",
+            "화살표 선택 · Shift 범위",
+            "Arrows select · Shift range",
+            "矢印で選択 · Shift 範囲",
+            "方向键选择 · Shift 范围",
+            "Flechas seleccionan · Shift rango",
+            "Pfeile wählen · Umschalt Bereich",
         ])
     }
 

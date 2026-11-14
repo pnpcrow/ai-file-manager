@@ -338,7 +338,9 @@ pub struct Row<'a> {
     pub entry: &'a FileEntry,
     pub kind_label: &'a str,
     pub size: String,
+    /// Keyboard focus. Drawn as a ring, including when this row is not selected.
     pub selected: bool,
+    /// In the selection. Drawn with the selection background, and the action target.
     pub marked: bool,
     /// The pane has the keyboard focus (selection drawn in the accent tint).
     pub focused: bool,
@@ -370,16 +372,17 @@ pub fn file_row(
         &response,
         egui::WidgetType::SelectableLabel,
         &spoken_entry_name(row.entry, i18n),
-        // The cursor highlight is `selected`. The screen reader hears the mark.
+        // The selection fill is `marked`. The screen reader hears that, not the
+        // focus ring (`selected`).
         Some(row.marked),
     );
     if !ui.is_rect_visible(rect) {
         return response;
     }
     let painter = ui.painter();
-    let fill = if row.selected && row.focused {
+    let fill = if row.marked && row.focused {
         Some(p.bg_selected)
-    } else if row.selected {
+    } else if row.marked {
         Some(p.bg_subtle)
     } else if response.hovered() {
         Some(p.bg_hover)
@@ -389,15 +392,15 @@ pub fn file_row(
     if let Some(fill) = fill {
         painter.rect_filled(rect.shrink2(Vec2::new(0.0, 1.0)), 6.0, fill);
     }
-    if row.marked {
-        painter.rect_filled(
-            Rect::from_min_size(
-                rect.left_top() + Vec2::new(1.0, 6.0),
-                Vec2::new(3.0, rect.height() - 12.0),
-            ),
-            1.5,
-            p.accent,
-        );
+    // The focus ring stays visible when Ctrl+arrow leaves the selection behind,
+    // and shows which selected row has the cursor.
+    if row.selected {
+        let color = if row.focused {
+            p.accent
+        } else {
+            p.border_strong
+        };
+        painter.rect_stroke(rect.shrink(1.0_f32), 6.0, Stroke::new(1.0_f32, color));
     }
     let rects = columns.layout(rect);
     let (icon, kind) = file_icon(row.entry);
@@ -411,7 +414,7 @@ pub fn file_row(
     let body = font(ui, egui::TextStyle::Body);
     let (stem, ext) = split_name(&row.entry.name, row.entry.is_dir);
     let name_rect = rects.name.with_min_x(rects.name.left() + ICON + 10.0);
-    let name_color = if row.marked { p.accent_text } else { p.text };
+    let name_color = p.text;
     let mut job = egui::text::LayoutJob::default();
     job.append(
         stem,
@@ -864,7 +867,7 @@ mod tests {
                 );
                 let e = entry("report.pdf", false);
                 let i18n = I18n::new(crate::config::Language::Korean);
-                // The spoken selected state is the mark, not the cursor highlight.
+                // The spoken selected state is the selection fill, not the focus ring.
                 file_row(
                     ui,
                     columns,
