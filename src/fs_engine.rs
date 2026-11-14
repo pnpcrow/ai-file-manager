@@ -3683,6 +3683,7 @@ thread_local! {
     static ZIP_OCCUPY_BEFORE_CREATE: std::cell::RefCell<Option<Vec<u8>>> =
         const { std::cell::RefCell::new(None) };
     static ZIP_FAIL_FINISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ZIP_FAIL_BODY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ZIP_SINK_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -3699,10 +3700,17 @@ pub(crate) fn fail_next_zip_finish() {
     ZIP_FAIL_FINISH.with(|slot| slot.set(true));
 }
 
+/// The next [`pack_to_zip`] fails while writing an entry, before `finish`.
+#[cfg(test)]
+pub(crate) fn fail_next_zip_write() {
+    ZIP_FAIL_BODY.with(|slot| slot.set(true));
+}
+
 #[cfg(test)]
 pub(crate) fn clear_zip_test_hooks() {
     ZIP_OCCUPY_BEFORE_CREATE.with(|slot| *slot.borrow_mut() = None);
     ZIP_FAIL_FINISH.with(|slot| slot.set(false));
+    ZIP_FAIL_BODY.with(|slot| slot.set(false));
     ZIP_SINK_FAILS.with(|slot| slot.set(false));
 }
 
@@ -3714,6 +3722,10 @@ struct ZipSink {
 
 impl Write for ZipSink {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        #[cfg(test)]
+        if ZIP_FAIL_BODY.with(|slot| slot.replace(false)) {
+            return Err(std::io::Error::other("zip write failed"));
+        }
         #[cfg(test)]
         if ZIP_SINK_FAILS.with(|slot| slot.get()) {
             return Err(std::io::Error::other("zip finish failed"));
@@ -3759,28 +3771,134 @@ fn open_zip_id(_file: &fs::File) -> Option<()> {
     None
 }
 
-/// Remove `path` only when it is still the file `create_new` opened.
-/// A different file that has taken the name is left alone. Without an id,
-/// nothing is removed.
+/// `held` is a clone of the `create_new` handle. It stays open until the
+/// unlink returns, so that inode cannot be reused by a file that takes the
+/// name. A different name is left in place. A failed unlink of our file is
+/// returned, not dropped.
 #[cfg(unix)]
-fn discard_partial_zip(path: &Path, created: Option<(u64, u64)>) {
-    if let Some((dev, ino)) = created {
-        let _ = unlink_if_dev_ino(path, dev, ino);
+fn discard_held_zip(path: &Path, held: fs::File) -> Result<(), String> {
+    let outcome = match open_zip_id(&held) {
+        Some((dev, ino)) => unlink_if_dev_ino(path, dev, ino),
+        None => Ok(false),
+    };
+    drop(held);
+    match outcome {
+        Ok(_) => Ok(()),
+        Err(err) => Err(err.to_string()),
     }
 }
 
+/// Open `path` without marking it for deletion, re-read its file id, and
+/// set delete disposition on that handle only when the id is `created`.
+/// `FILE_FLAG_DELETE_ON_CLOSE` is not used: it would decide to delete before
+/// the id is known. `held` stays open until this returns.
 #[cfg(windows)]
-fn discard_partial_zip(path: &Path, created: Option<EntryStamp>) {
-    if let Some(stamp) = created {
-        if stamp.has_identity() {
-            let _ = remove_confirmed_name(path, &stamp);
+fn discard_held_zip(path: &Path, held: fs::File) -> Result<(), String> {
+    let created = open_zip_id(&held);
+    let outcome = match created {
+        Some(stamp) if stamp.has_identity() => delete_open_file_if_same_id(path, &stamp),
+        _ => Ok(()),
+    };
+    drop(held);
+    outcome
+}
+
+#[cfg(windows)]
+fn delete_open_file_if_same_id(path: &Path, created: &EntryStamp) -> Result<(), String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_INFO,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    // Share the file the original handle still has open. Do not pass
+    // FILE_FLAG_DELETE_ON_CLOSE.
+    let opened = fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path);
+    let opened = match opened {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("{}: {err}", path.display())),
+    };
+    let Some(now) = file_id_key(&opened) else {
+        return Ok(());
+    };
+    if created.key.as_ref() != Some(&now) {
+        return Ok(());
+    }
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    // SAFETY: `opened` is a live handle this function opened with DELETE
+    // access and without FILE_FLAG_DELETE_ON_CLOSE. `info` is a
+    // FILE_DISPOSITION_INFO and the size is that struct's size. The class
+    // marks this handle's file for deletion when its last handle closes; it
+    // does not look up `path` again. The handle was opened with
+    // FILE_FLAG_OPEN_REPARSE_POINT, so a symlink is the link itself.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            opened.as_raw_handle(),
+            FileDispositionInfo,
+            &info as *const FILE_DISPOSITION_INFO as *const core::ffi::c_void,
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("{}: {err}", path.display()));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn discard_held_zip(path: &Path, held: fs::File) -> Result<(), String> {
+    let _ = (path, held);
+    Ok(())
+}
+
+/// Deletes the partial archive unless [`PartialZip::disarm`] ran.
+/// The check is the same one [`discard_held_zip`] uses.
+struct PartialZip {
+    path: PathBuf,
+    held: Option<fs::File>,
+}
+
+impl PartialZip {
+    fn disarm(&mut self) {
+        self.held.take();
+    }
+
+    fn discard(&mut self) -> Result<(), String> {
+        match self.held.take() {
+            Some(held) => discard_held_zip(&self.path, held),
+            None => Ok(()),
         }
     }
 }
 
-#[cfg(not(any(unix, windows)))]
-fn discard_partial_zip(path: &Path, created: Option<()>) {
-    let _ = (path, created);
+impl Drop for PartialZip {
+    fn drop(&mut self) {
+        // Panic cannot return the unlink error. The `Err` path discards
+        // explicitly and puts that failure in the error text.
+        if self.held.is_some() {
+            let _ = self.discard();
+        }
+    }
+}
+
+fn zip_failure(err: &dyn std::error::Error) -> String {
+    match err.source() {
+        Some(source) => format!("{err}: {source}"),
+        None => err.to_string(),
+    }
+}
+
+fn with_remove_error(err: String, remove: Result<(), String>) -> Result<usize, String> {
+    match remove {
+        Ok(()) => Err(err),
+        Err(remove_err) => Err(format!("{err}; {remove_err}")),
+    }
 }
 
 pub fn pack_to_zip(sources: &[PathBuf], dest_zip: &Path) -> Result<usize, String> {
@@ -3791,6 +3909,7 @@ pub fn pack_to_zip(sources: &[PathBuf], dest_zip: &Path) -> Result<usize, String
     impl Drop for ResetZipFail {
         fn drop(&mut self) {
             ZIP_FAIL_FINISH.with(|slot| slot.set(false));
+            ZIP_FAIL_BODY.with(|slot| slot.set(false));
             ZIP_SINK_FAILS.with(|slot| slot.set(false));
         }
     }
@@ -3807,67 +3926,83 @@ pub fn pack_to_zip(sources: &[PathBuf], dest_zip: &Path) -> Result<usize, String
         .create_new(true)
         .open(dest_zip)
         .map_err(|err| format!("{}: {err}", dest_zip.display()))?;
-    let created = open_zip_id(&file);
+    // The clone keeps the inode alive until the identity-checked delete
+    // finishes. The guard owns it from here, including when a later `?`
+    // leaves the function.
+    let held = match file.try_clone() {
+        Ok(held) => held,
+        Err(err) => {
+            let remove = discard_held_zip(dest_zip, file);
+            return with_remove_error(format!("{}: {err}", dest_zip.display()), remove);
+        }
+    };
+    let mut guard = PartialZip {
+        path: dest_zip.to_path_buf(),
+        held: Some(held),
+    };
     let mut zip = zip::ZipWriter::new(ZipSink { file });
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
-    let mut count = 0;
-
-    for src in sources {
-        if src.is_dir() {
-            let base = src.parent().unwrap_or(src);
-            for entry in WalkDir::new(src).into_iter().flatten() {
-                let path = entry.path();
-                let rel = path.strip_prefix(base).unwrap_or(path);
-                let rel_str = rel.to_string_lossy().replace('\\', "/");
-                if path.is_dir() {
-                    let _ = zip.add_directory(rel_str, options);
-                } else {
-                    zip.start_file(rel_str, options)
-                        .map_err(|e| e.to_string())?;
-                    let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
-                    let mut buf = Vec::new();
-                    f.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-                    zip.write_all(&buf).map_err(|e| e.to_string())?;
-                    count += 1;
+    let packed = (|| -> Result<usize, String> {
+        let mut count = 0;
+        for src in sources {
+            if src.is_dir() {
+                let base = src.parent().unwrap_or(src);
+                for entry in WalkDir::new(src).into_iter().flatten() {
+                    let path = entry.path();
+                    let rel = path.strip_prefix(base).unwrap_or(path);
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    if path.is_dir() {
+                        let _ = zip.add_directory(rel_str, options);
+                    } else {
+                        zip.start_file(rel_str, options)
+                            .map_err(|e| zip_failure(&e))?;
+                        let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
+                        let mut buf = Vec::new();
+                        f.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+                        zip.write_all(&buf).map_err(|e| zip_failure(&e))?;
+                        count += 1;
+                    }
                 }
+            } else if src.is_file() {
+                let name = src
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+                    .to_string();
+                zip.start_file(name, options).map_err(|e| zip_failure(&e))?;
+                let mut f = fs::File::open(src).map_err(|e| e.to_string())?;
+                let mut buf = Vec::new();
+                f.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+                zip.write_all(&buf).map_err(|e| zip_failure(&e))?;
+                count += 1;
             }
-        } else if src.is_file() {
-            let name = src
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("file")
-                .to_string();
-            zip.start_file(name, options).map_err(|e| e.to_string())?;
-            let mut f = fs::File::open(src).map_err(|e| e.to_string())?;
-            let mut buf = Vec::new();
-            f.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-            zip.write_all(&buf).map_err(|e| e.to_string())?;
-            count += 1;
         }
-    }
 
-    #[cfg(test)]
-    let fail_finish = ZIP_FAIL_FINISH.with(|slot| slot.replace(false));
-    #[cfg(test)]
-    if fail_finish {
-        ZIP_SINK_FAILS.with(|slot| slot.set(true));
-    }
-    let finished = zip.finish();
-    #[cfg(test)]
-    ZIP_SINK_FAILS.with(|slot| slot.set(false));
-    match finished {
-        Ok(_) => Ok(count),
-        Err(err) => {
-            // `finish` has closed the handle. Delete only when the path is
-            // still that same file. `ZipError` prints as "i/o error" and
-            // hides the cause, so the source is part of what the caller sees.
-            discard_partial_zip(dest_zip, created);
-            let detail = std::error::Error::source(&err)
-                .map(|source| format!("{err}: {source}"))
-                .unwrap_or_else(|| err.to_string());
-            Err(detail)
+        #[cfg(test)]
+        let fail_finish = ZIP_FAIL_FINISH.with(|slot| slot.replace(false));
+        #[cfg(test)]
+        if fail_finish {
+            ZIP_SINK_FAILS.with(|slot| slot.set(true));
         }
+        let finished = zip.finish();
+        #[cfg(test)]
+        ZIP_SINK_FAILS.with(|slot| slot.set(false));
+        match finished {
+            Ok(_) => Ok(count),
+            // zip 2.6.1 finishes again from Drop. That second attempt can
+            // succeed and leave a complete archive. This still returns the
+            // first error, and the guard below deletes that file when it is
+            // still the one `create_new` opened.
+            Err(err) => Err(zip_failure(&err)),
+        }
+    })();
+    match packed {
+        Ok(count) => {
+            guard.disarm();
+            Ok(count)
+        }
+        Err(err) => with_remove_error(err, guard.discard()),
     }
 }
 
@@ -7495,5 +7630,61 @@ mod zip_tests {
         let aside = path.with_file_name("partial-zip-aside");
         let _ = std::fs::rename(path, aside);
         let _ = std::fs::write(path, b"keep");
+    }
+
+    #[test]
+    fn a_finished_archive_is_left_in_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("notes.txt");
+        std::fs::write(&src, b"notes").unwrap();
+        let dest = tmp.path().join("notes.txt.zip");
+        assert_eq!(pack_to_zip(&[src], &dest).unwrap(), 1);
+        assert!(dest.is_file());
+        assert!(dest.metadata().unwrap().len() > 0);
+    }
+
+    /// A write that fails before `finish` must not leave the partial archive.
+    #[test]
+    fn a_failed_write_removes_the_partial_archive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("notes.txt");
+        std::fs::write(&src, b"notes").unwrap();
+        let dest = tmp.path().join("notes.txt.zip");
+        super::fail_next_zip_write();
+        let err = pack_to_zip(&[src], &dest).unwrap_err();
+        assert!(
+            err.contains("zip write failed"),
+            "the write failure was hidden: {err}"
+        );
+        assert!(!dest.exists(), "the partial archive was left behind");
+    }
+
+    /// Unlink of the file we created failed. The error text says so.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_unlink_is_included_in_the_error() {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                super::UNLINKAT_FAILS.with(|slot| slot.set(false));
+                super::clear_zip_test_hooks();
+            }
+        }
+        let _clear = Clear;
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("notes.txt");
+        std::fs::write(&src, b"notes").unwrap();
+        let dest = tmp.path().join("notes.txt.zip");
+        super::fail_next_zip_finish();
+        super::UNLINKAT_FAILS.with(|slot| slot.set(true));
+        let err = pack_to_zip(&[src], &dest).unwrap_err();
+        assert!(
+            err.contains("zip finish failed"),
+            "the finish error was dropped: {err}"
+        );
+        assert!(
+            err.contains("unlinkat failed"),
+            "the unlink failure was dropped: {err}"
+        );
     }
 }
