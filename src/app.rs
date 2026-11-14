@@ -39,6 +39,15 @@ fn link_copy_status_text(i18n: &I18n, err: &str, reports: &[LinkCopyReclaim]) ->
     lost_link_copy(err).map(|lost| i18n.status_link_copy_lost(&lost.link_name))
 }
 
+/// How many panes this layout draws. Tab walks this many, not a fixed pair.
+fn visible_pane_count(orientation: PaneOrientation) -> usize {
+    match orientation {
+        PaneOrientation::SinglePane => 1,
+        PaneOrientation::HorizontalDual | PaneOrientation::VerticalDual => 2,
+        PaneOrientation::TriplePane => 3,
+    }
+}
+
 fn link_copy_reports(mgr: &WindowManager) -> Vec<LinkCopyReclaim> {
     let mut reports = Vec::new();
     for win in &mgr.windows {
@@ -1110,6 +1119,7 @@ impl AiCommanderApp {
         }
 
         let show_hidden = self.config.layout.show_hidden_files;
+        let pane_count = visible_pane_count(self.config.layout.pane_orientation);
         let mut trigger_copy = false;
         let mut trigger_move = false;
         let mut trigger_mkdir = false;
@@ -1212,7 +1222,16 @@ impl AiCommanderApp {
                 } else if i.key_pressed(egui::Key::ArrowRight) {
                     win.active_pane = 1;
                 } else if i.key_pressed(egui::Key::Tab) && !i.modifiers.ctrl {
-                    win.active_pane = (win.active_pane + 1) % 2;
+                    // Shift+Tab is this same key. Only Ctrl is excluded, so Shift
+                    // already arrives here and walks the panes on screen backward.
+                    // The step changes which pane is focused. It does not touch
+                    // `marked_paths`, the cursor, or the anchor: the highlight
+                    // stays the selection and the file-action target.
+                    win.active_pane = if shift {
+                        (win.active_pane + pane_count - 1) % pane_count
+                    } else {
+                        (win.active_pane + 1) % pane_count
+                    };
                 } else if i.key_pressed(egui::Key::Enter) {
                     if let Some(entry) = tab.selected_entry().cloned() {
                         if entry.is_dir {
@@ -5514,7 +5533,7 @@ mod instance_tests {
 mod shortcut_guard_tests {
     use super::{AiCommanderApp, ModalDialog};
     use crate::ai_runtime::{HubDialog, ModelInstallerHub};
-    use crate::config::AppConfig;
+    use crate::config::{AppConfig, PaneOrientation};
     use crate::llm::manifest::Feature;
     use crate::llm::store::Layout;
     use eframe::egui;
@@ -5611,12 +5630,15 @@ mod shortcut_guard_tests {
         ]
     };
 
-    /// The app for trying `key`: ArrowLeft starts in the right pane so that it
-    /// has something to do.
+    /// The app for trying `key`. ArrowLeft starts in the right pane, and Tab
+    /// starts with two panes on screen. One pane has nowhere else for Tab to go.
     fn app_for(key: egui::Key) -> (tempfile::TempDir, AiCommanderApp) {
         let (tmp, _file, mut app) = app_with_a_selected_file();
         if key == egui::Key::ArrowLeft {
             app.window_mgr.windows[0].active_pane = 1;
+        }
+        if key == egui::Key::Tab {
+            app.config.layout.pane_orientation = PaneOrientation::HorizontalDual;
         }
         (tmp, app)
     }
@@ -13533,5 +13555,306 @@ mod range_selection_tests {
             b"mine"
         );
         assert!(!dir.join("notes.txt").exists());
+    }
+}
+
+/// Tab and Shift+Tab walk the panes on screen.
+///
+/// Two panes wrap the same way as a fixed `% 2`: backward and forward are the
+/// same step. One pane stays put, and three panes visit the third pane.
+/// The highlight, the cursor, and the anchor on every pane stay as they were.
+/// A delete after the move asks for the focused pane's highlight, not the
+/// cursor and not another pane's files.
+#[cfg(test)]
+mod pane_tab_cycle_tests {
+    use super::{visible_pane_count, AiCommanderApp, DeleteOrigin, ModalDialog};
+    use crate::config::{AppConfig, PaneOrientation};
+    use eframe::egui;
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+
+    struct Armed {
+        cursor: &'static str,
+        anchor: &'static str,
+        marks: &'static [&'static str],
+    }
+
+    /// The cursor is a different file from the highlight, so a focus change
+    /// that selected the cursor would show up as a new mark.
+    const ARMED: [Armed; 3] = [
+        Armed {
+            cursor: "b.txt",
+            anchor: "a.txt",
+            marks: &["a.txt"],
+        },
+        Armed {
+            cursor: "d.txt",
+            anchor: "b.txt",
+            marks: &["b.txt", "c.txt"],
+        },
+        Armed {
+            cursor: "a.txt",
+            anchor: "d.txt",
+            marks: &["d.txt"],
+        },
+    ];
+
+    fn loaded(orientation: PaneOrientation) -> (tempfile::TempDir, AiCommanderApp) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        std::fs::create_dir(&dir).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            std::fs::write(dir.join(name), name).unwrap();
+        }
+        let mut cfg = AppConfig::default();
+        cfg.layout.pane_orientation = orientation;
+        let mut app = AiCommanderApp::with_config(dir.clone(), cfg);
+        for pane in 0..3 {
+            app.window_mgr.windows[0].panes[pane]
+                .active_tab_mut()
+                .navigate_to(dir.clone(), false);
+        }
+        arm(&mut app);
+        app.window_mgr.windows[0].active_pane = 0;
+        (tmp, app)
+    }
+
+    fn arm(app: &mut AiCommanderApp) {
+        for (pane, spec) in ARMED.iter().enumerate() {
+            let tab = app.window_mgr.windows[0].panes[pane].active_tab_mut();
+            let cursor = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == spec.cursor)
+                .unwrap_or_else(|| panic!("missing {}", spec.cursor));
+            let anchor = tab
+                .entries
+                .iter()
+                .find(|entry| entry.name == spec.anchor)
+                .unwrap_or_else(|| panic!("missing {}", spec.anchor))
+                .path
+                .clone();
+            let marks: HashSet<PathBuf> = spec
+                .marks
+                .iter()
+                .map(|name| {
+                    tab.entries
+                        .iter()
+                        .find(|entry| entry.name == *name)
+                        .unwrap_or_else(|| panic!("missing {name}"))
+                        .path
+                        .clone()
+                })
+                .collect();
+            tab.selected_idx = cursor;
+            tab.selection_anchor = Some(anchor);
+            tab.marked_paths = marks;
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct PaneView {
+        cursor: String,
+        anchor: Option<String>,
+        marks: Vec<String>,
+    }
+
+    fn views(app: &AiCommanderApp) -> [PaneView; 3] {
+        let mut out = Vec::with_capacity(3);
+        for pane in 0..3 {
+            let tab = app.window_mgr.windows[0].panes[pane].active_tab();
+            let cursor = tab
+                .selected_entry()
+                .map(|entry| entry.name.clone())
+                .unwrap_or_default();
+            let anchor = tab
+                .selection_anchor
+                .as_ref()
+                .and_then(|path| path.file_name())
+                .map(|name| name.to_string_lossy().into_owned());
+            let mut marks: Vec<String> = tab
+                .entries
+                .iter()
+                .filter(|entry| tab.marked_paths.contains(&entry.path))
+                .map(|entry| entry.name.clone())
+                .collect();
+            marks.sort();
+            out.push(PaneView {
+                cursor,
+                anchor,
+                marks,
+            });
+        }
+        out.try_into().expect("three panes")
+    }
+
+    fn press(app: &mut AiCommanderApp, key: egui::Key, modifiers: egui::Modifiers) {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            modifiers,
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.handle_keyboard_shortcuts(ctx, 0));
+    }
+
+    fn tab(app: &mut AiCommanderApp, shift: bool) {
+        press(
+            app,
+            egui::Key::Tab,
+            if shift {
+                egui::Modifiers::SHIFT
+            } else {
+                egui::Modifiers::NONE
+            },
+        );
+    }
+
+    fn step(active: usize, count: usize, backward: bool) -> usize {
+        if backward {
+            (active + count - 1) % count
+        } else {
+            (active + 1) % count
+        }
+    }
+
+    /// The paths a selection-delete dialog is asking about, and which pane opened it.
+    fn asked(app: &AiCommanderApp) -> (usize, Vec<String>) {
+        match &app.modal {
+            ModalDialog::ConfirmDelete {
+                targets,
+                pane,
+                tab_id,
+                source,
+                ..
+            } => {
+                assert_eq!(*source, DeleteOrigin::Selection);
+                let tab = app.window_mgr.windows[0].panes[*pane].active_tab();
+                assert_eq!(*tab_id, tab.id);
+                let mut names: Vec<String> = targets
+                    .iter()
+                    .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                (*pane, names)
+            }
+            other => panic!("delete did not open: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tab_and_shift_tab_cycle_the_panes_on_screen() {
+        let layouts = [
+            (PaneOrientation::SinglePane, 1usize),
+            (PaneOrientation::HorizontalDual, 2),
+            (PaneOrientation::VerticalDual, 2),
+            (PaneOrientation::TriplePane, 3),
+        ];
+        for (orientation, count) in layouts {
+            assert_eq!(visible_pane_count(orientation), count);
+            for backward in [false, true] {
+                let (_tmp, mut app) = loaded(orientation);
+                let before = views(&app);
+                let mut active = 0;
+                // One step past a full wrap, so a third pane is not skipped.
+                for _ in 0..(count + 1) {
+                    tab(&mut app, backward);
+                    active = step(active, count, backward);
+                    assert_eq!(
+                        app.window_mgr.windows[0].active_pane, active,
+                        "{orientation:?} backward={backward}"
+                    );
+                    assert_eq!(
+                        views(&app),
+                        before,
+                        "{orientation:?} backward={backward} changed the selection"
+                    );
+                }
+            }
+        }
+
+        // Ctrl+Tab is not this shortcut. It stays on the pane it started on.
+        let (_tmp, mut app) = loaded(PaneOrientation::TriplePane);
+        let before = views(&app);
+        press(
+            &mut app,
+            egui::Key::Tab,
+            egui::Modifiers {
+                ctrl: true,
+                ..egui::Modifiers::NONE
+            },
+        );
+        press(
+            &mut app,
+            egui::Key::Tab,
+            egui::Modifiers {
+                ctrl: true,
+                shift: true,
+                ..egui::Modifiers::NONE
+            },
+        );
+        assert_eq!(app.window_mgr.windows[0].active_pane, 0);
+        assert_eq!(views(&app), before);
+    }
+
+    #[test]
+    fn tab_focus_uses_that_panes_highlight_as_the_delete_target() {
+        // One pane: Tab stays there. Delete asks for a.txt, not the cursor b.txt.
+        let (_tmp, mut app) = loaded(PaneOrientation::SinglePane);
+        let before = views(&app);
+        tab(&mut app, false);
+        press(&mut app, egui::Key::Delete, egui::Modifiers::NONE);
+        assert_eq!(asked(&app), (0, vec!["a.txt".to_string()]));
+        assert_eq!(views(&app), before);
+        let (_tmp, mut app) = loaded(PaneOrientation::SinglePane);
+        let before = views(&app);
+        tab(&mut app, true);
+        press(&mut app, egui::Key::Delete, egui::Modifiers::NONE);
+        assert_eq!(asked(&app), (0, vec!["a.txt".to_string()]));
+        assert_eq!(views(&app), before);
+
+        // Two panes, both splits. Tab and Shift+Tab land on the other pane.
+        for orientation in [
+            PaneOrientation::HorizontalDual,
+            PaneOrientation::VerticalDual,
+        ] {
+            for backward in [false, true] {
+                let (_tmp, mut app) = loaded(orientation);
+                let before = views(&app);
+                tab(&mut app, backward);
+                press(&mut app, egui::Key::Delete, egui::Modifiers::NONE);
+                assert_eq!(app.window_mgr.windows[0].active_pane, 1);
+                assert_eq!(
+                    asked(&app),
+                    (1, vec!["b.txt".to_string(), "c.txt".to_string()])
+                );
+                assert_eq!(views(&app), before);
+            }
+        }
+
+        // Three panes: Tab, Tab and one Shift+Tab both land on the third pane.
+        // Its highlight is d.txt. The cursor there is a.txt and is not a target.
+        let (_tmp, mut app) = loaded(PaneOrientation::TriplePane);
+        let before = views(&app);
+        tab(&mut app, false);
+        tab(&mut app, false);
+        press(&mut app, egui::Key::Delete, egui::Modifiers::NONE);
+        assert_eq!(app.window_mgr.windows[0].active_pane, 2);
+        assert_eq!(asked(&app), (2, vec!["d.txt".to_string()]));
+        assert_eq!(views(&app), before);
+
+        let (_tmp, mut app) = loaded(PaneOrientation::TriplePane);
+        let before = views(&app);
+        tab(&mut app, true);
+        press(&mut app, egui::Key::Delete, egui::Modifiers::NONE);
+        assert_eq!(app.window_mgr.windows[0].active_pane, 2);
+        assert_eq!(asked(&app), (2, vec!["d.txt".to_string()]));
+        assert_eq!(views(&app), before);
     }
 }
