@@ -3710,11 +3710,13 @@ thread_local! {
     static ZIP_FAIL_FINISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ZIP_FAIL_BODY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ZIP_SINK_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Fail the first sink write of `finish`, then let Drop's retry write.
+    /// Fail the central-directory write inside `finish`, after the compressor
+    /// switch. Drop's second finalize can then complete the archive.
     static ZIP_FAIL_ONE_FINISH_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static ZIP_SINK_FAIL_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static ZIP_COUNT_FINISH_WRITES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static ZIP_FINISH_OK_WRITES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static ZIP_FAIL_CENTRAL_DIRECTORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Runs after `finish` returns and before the partial archive is removed.
+    static ZIP_BEFORE_DISCARD: std::cell::Cell<Option<fn(&Path)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// The next [`pack_to_zip`] writes `bytes` at its destination, then `create_new` fails.
@@ -3736,18 +3738,12 @@ pub(crate) fn fail_next_zip_write() {
     ZIP_FAIL_BODY.with(|slot| slot.set(true));
 }
 
-/// The next [`pack_to_zip`] fails the first write inside `finish`. Drop's
-/// second finalize is allowed to succeed.
+/// The next [`pack_to_zip`] fails the central-directory write inside
+/// `finish`. That is after zip 2.6.1 has switched off the compressor, so
+/// Drop's second finalize can complete a readable archive.
 #[cfg(test)]
 pub(crate) fn fail_next_zip_finish_once() {
     ZIP_FAIL_ONE_FINISH_WRITE.with(|slot| slot.set(true));
-}
-
-/// Successful sink writes after `finish` started. Drop's retry is what
-/// increments this when the first write failed.
-#[cfg(test)]
-pub(crate) fn zip_finish_ok_writes() -> u32 {
-    ZIP_FINISH_OK_WRITES.with(|slot| slot.get())
 }
 
 #[cfg(test)]
@@ -3757,9 +3753,8 @@ pub(crate) fn clear_zip_test_hooks() {
     ZIP_FAIL_BODY.with(|slot| slot.set(false));
     ZIP_SINK_FAILS.with(|slot| slot.set(false));
     ZIP_FAIL_ONE_FINISH_WRITE.with(|slot| slot.set(false));
-    ZIP_SINK_FAIL_ONCE.with(|slot| slot.set(false));
-    ZIP_COUNT_FINISH_WRITES.with(|slot| slot.set(false));
-    ZIP_FINISH_OK_WRITES.with(|slot| slot.set(0));
+    ZIP_FAIL_CENTRAL_DIRECTORY.with(|slot| slot.set(false));
+    ZIP_BEFORE_DISCARD.with(|slot| slot.set(None));
 }
 
 /// The open archive. Writes fail only while a test asks `finish` to fail,
@@ -3774,20 +3769,23 @@ impl Write for ZipSink {
         if ZIP_FAIL_BODY.with(|slot| slot.replace(false)) {
             return Err(std::io::Error::other("zip write failed"));
         }
+        // Central-directory signature, written by
+        // `write_central_directory_header` after `finish_file`. The
+        // compressor trailer is an earlier write, inside `switch_to`, and
+        // must not be the one that fails: that function has already stored
+        // `Closed`, so Drop would not finalize.
         #[cfg(test)]
-        if ZIP_SINK_FAIL_ONCE.with(|slot| slot.replace(false)) {
+        if ZIP_FAIL_CENTRAL_DIRECTORY.with(|slot| slot.get())
+            && buf.starts_with(&[0x50, 0x4b, 0x01, 0x02])
+        {
+            ZIP_FAIL_CENTRAL_DIRECTORY.with(|slot| slot.set(false));
             return Err(std::io::Error::other("zip finish failed"));
         }
         #[cfg(test)]
         if ZIP_SINK_FAILS.with(|slot| slot.get()) {
             return Err(std::io::Error::other("zip finish failed"));
         }
-        let written = self.file.write(buf)?;
-        #[cfg(test)]
-        if ZIP_COUNT_FINISH_WRITES.with(|slot| slot.get()) {
-            ZIP_FINISH_OK_WRITES.with(|slot| slot.set(slot.get().saturating_add(1)));
-        }
-        Ok(written)
+        self.file.write(buf)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -3976,8 +3974,7 @@ pub fn pack_to_zip(sources: &[PathBuf], dest_zip: &Path) -> Result<usize, String
             ZIP_FAIL_BODY.with(|slot| slot.set(false));
             ZIP_SINK_FAILS.with(|slot| slot.set(false));
             ZIP_FAIL_ONE_FINISH_WRITE.with(|slot| slot.set(false));
-            ZIP_SINK_FAIL_ONCE.with(|slot| slot.set(false));
-            ZIP_COUNT_FINISH_WRITES.with(|slot| slot.set(false));
+            ZIP_FAIL_CENTRAL_DIRECTORY.with(|slot| slot.set(false));
         }
     }
     #[cfg(test)]
@@ -4052,21 +4049,26 @@ pub fn pack_to_zip(sources: &[PathBuf], dest_zip: &Path) -> Result<usize, String
         if fail_finish {
             ZIP_SINK_FAILS.with(|slot| slot.set(true));
         }
-        // One failed write, then Drop may finalize successfully. The count
-        // below is those later writes, so a test can see the retry happen.
+        // zip 2.6.1 `GenericZipWriter::switch_to` stores `Closed` before
+        // `DeflateEncoder::finish` writes its trailer. Failing that trailer
+        // means Drop does not call `finalize`. The central-directory
+        // signature is later: `finish_file` has switched back to a plain
+        // writer and patched the local header, and `writing_to_file` is
+        // cleared before `write_central_directory_header`. Failing that
+        // write leaves the writer open at the end of the entry, so Drop's
+        // `finalize` writes the central directory and the EOCD.
         #[cfg(test)]
         if ZIP_FAIL_ONE_FINISH_WRITE.with(|slot| slot.replace(false)) {
-            ZIP_SINK_FAIL_ONCE.with(|slot| slot.set(true));
-            ZIP_COUNT_FINISH_WRITES.with(|slot| slot.set(true));
-            ZIP_FINISH_OK_WRITES.with(|slot| slot.set(0));
+            ZIP_FAIL_CENTRAL_DIRECTORY.with(|slot| slot.set(true));
         }
         let finished = zip.finish();
         #[cfg(test)]
         ZIP_SINK_FAILS.with(|slot| slot.set(false));
         match finished {
             Ok(_) => Ok(count),
-            // zip 2.6.1 finishes again from Drop. That second attempt can
-            // succeed and leave a complete archive. This still returns the
+            // zip 2.6.1 finishes again from Drop when the writer is still
+            // open. A failure after the compressor switch lets that second
+            // finalize write a complete archive. This still returns the
             // first error, and the guard below deletes that file when it is
             // still the one `create_new` opened.
             Err(err) => Err(zip_failure(&err)),
@@ -4077,7 +4079,13 @@ pub fn pack_to_zip(sources: &[PathBuf], dest_zip: &Path) -> Result<usize, String
             guard.disarm();
             Ok(count)
         }
-        Err(err) => with_remove_error(err, guard.discard()),
+        Err(err) => {
+            #[cfg(test)]
+            if let Some(hook) = ZIP_BEFORE_DISCARD.with(|slot| slot.take()) {
+                hook(dest_zip);
+            }
+            with_remove_error(err, guard.discard())
+        }
     }
 }
 
@@ -7845,13 +7853,15 @@ mod zip_tests {
         std::fs::write(parent, b"not-a-dir").unwrap();
     }
 
-    /// The first `finish` fails. Drop's second finalize succeeds and writes
-    /// the archive, and that file is still removed. The error is the first one.
+    /// The first `finish` fails on the central directory. Drop's second
+    /// finalize writes a readable archive, and that file is still removed.
+    /// The error is the first one.
     #[test]
     fn a_successful_drop_finish_still_removes_the_archive() {
         struct Clear;
         impl Drop for Clear {
             fn drop(&mut self) {
+                super::ZIP_BEFORE_DISCARD.with(|slot| slot.set(None));
                 super::clear_zip_test_hooks();
             }
         }
@@ -7861,15 +7871,25 @@ mod zip_tests {
         std::fs::write(&src, b"notes").unwrap();
         let dest = tmp.path().join("notes.txt.zip");
         super::fail_next_zip_finish_once();
+        super::ZIP_BEFORE_DISCARD.with(|slot| slot.set(Some(assert_drop_wrote_notes)));
         let err = pack_to_zip(&[src], &dest).unwrap_err();
         assert!(
             err.contains("zip finish failed"),
             "the first finish error was dropped: {err}"
         );
-        assert!(
-            super::zip_finish_ok_writes() > 0,
-            "Drop's second finish did not write the archive"
-        );
         assert!(!dest.exists(), "the archive Drop finished was left behind");
+    }
+
+    /// Drop has already finalized. `notes.txt` has to be readable before the
+    /// guard deletes the file.
+    fn assert_drop_wrote_notes(path: &std::path::Path) {
+        let file = std::fs::File::open(path).expect("Drop left no archive to read");
+        let mut archive = zip::ZipArchive::new(file).expect("Drop did not write an EOCD");
+        let mut entry = archive
+            .by_name("notes.txt")
+            .expect("Drop's archive has no notes.txt");
+        let mut body = String::new();
+        std::io::Read::read_to_string(&mut entry, &mut body).unwrap();
+        assert_eq!(body, "notes");
     }
 }
