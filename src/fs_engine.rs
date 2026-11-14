@@ -568,8 +568,9 @@ impl Drop for LinkCopyClaim {
         // given to a new file at this name. Unix then checks that name with
         // the parent fd, a second `fstatat`, and `unlinkat`. Windows checks
         // the file id from this handle and only then calls `remove_file`.
-        // A gap remains after that check: POSIX has no inode-conditional
-        // unlink, and Windows has no parent fd to pin the name.
+        // A gap remains after that check on Unix, including macOS: POSIX
+        // has no inode-conditional unlink, and Windows has no parent fd
+        // to pin the name.
         if let Err(err) = unlink_claimed_lock(&self.lock, &self.lock_file, &self.lock_stamp) {
             eprintln!("unlinkat failed ({err})");
         }
@@ -2118,8 +2119,8 @@ thread_local! {
 /// use, so the parent path is not looked up again. `O_NOFOLLOW` does not
 /// follow a symlink that has taken the parent name. The name is stated
 /// twice. A test hook sits between those stats, and a file that lands in
-/// that gap is not unlinked. A gap remains after the second stat: POSIX
-/// has no inode-conditional unlink.
+/// that gap is not unlinked. A gap remains after the second stat on Unix,
+/// including macOS: POSIX has no inode-conditional unlink.
 #[cfg(unix)]
 fn remove_confirmed_name(path: &Path, stamp: &EntryStamp) -> std::io::Result<bool> {
     use std::os::unix::ffi::OsStrExt;
