@@ -80,6 +80,7 @@ impl TabState {
     }
 
     pub fn refresh(&mut self, show_hidden: bool) {
+        let cursor = self.selected_entry().map(|entry| entry.path.clone());
         let report = reclaim_link_copies_in(&self.current_dir);
         if !report.is_empty() {
             self.link_copy_note = Some(report);
@@ -92,7 +93,15 @@ impl TabState {
         ) {
             Ok(list) => {
                 self.entries = list;
-                if self.entries.is_empty() {
+                if let Some(path) = cursor {
+                    if let Some(index) = self.entries.iter().position(|entry| entry.path == path) {
+                        self.selected_idx = index;
+                    } else if self.entries.is_empty() {
+                        self.selected_idx = 0;
+                    } else {
+                        self.selected_idx = self.selected_idx.min(self.entries.len() - 1);
+                    }
+                } else if self.entries.is_empty() {
                     self.selected_idx = 0;
                 } else if self.selected_idx >= self.entries.len() {
                     self.selected_idx = self.entries.len() - 1;

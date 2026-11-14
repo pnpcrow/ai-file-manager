@@ -400,7 +400,7 @@ pub fn file_row(
         } else {
             p.border_strong
         };
-        painter.rect_stroke(rect.shrink(1.0), 6.0, Stroke::new(1.0, color));
+        painter.rect_stroke(rect.shrink(1.0_f32), 6.0, Stroke::new(1.0_f32, color));
     }
     let rects = columns.layout(rect);
     let (icon, kind) = file_icon(row.entry);

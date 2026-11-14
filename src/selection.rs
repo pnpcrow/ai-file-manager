@@ -113,7 +113,11 @@ impl Selection {
         let origin = self.focus.min(rows.len().saturating_sub(1));
         if mods.shift {
             self.select_range_to(rows, index, mods.primary, Some(origin));
-        } else if mods.primary && rows[index] {
+        } else if mods.primary {
+            // Ctrl+click on `..` changes nothing: not the set, the anchor, or the focus.
+            if !rows[index] {
+                return;
+            }
             self.toggle_at(rows, index);
         } else {
             self.select_only(rows, index);
@@ -121,13 +125,18 @@ impl Selection {
         self.focus = index;
     }
 
-    /// Right-click. A row already selected keeps the whole set. Any other row
-    /// becomes the only selection. `..` clears the set.
+    /// Right-click. A row already selected keeps the whole set. Any other file
+    /// becomes the only selection. `..` is not a file: the set stays, so
+    /// cancelling its menu leaves the selection that was already there.
     pub fn context_click(&mut self, rows: &[bool], index: usize) {
         if index >= rows.len() {
             return;
         }
-        if !rows[index] || !self.selected.contains(&index) {
+        if !rows[index] {
+            self.focus = index;
+            return;
+        }
+        if !self.selected.contains(&index) {
             self.select_only(rows, index);
         }
         self.focus = index;
@@ -556,7 +565,32 @@ mod tests {
             "a row outside the set becomes the only target"
         );
         sel.context_click(&rows, 0);
-        assert_eq!(at(&sel), (0, vec![], None));
+        assert_eq!(
+            at(&sel),
+            (0, vec![5], Some(5)),
+            "right-click on .. keeps the selection so a cancelled menu can leave it"
+        );
+    }
+
+    #[test]
+    fn ctrl_click_on_the_parent_keeps_the_selection_and_the_focus() {
+        let rows = rows();
+        let mut sel = Selection::new();
+        sel.click(&rows, 2, Mods::plain());
+        sel.click(&rows, 4, Mods::primary());
+        let before = at(&sel);
+        sel.click(&rows, 0, Mods::primary());
+        assert_eq!(at(&sel), before);
+    }
+
+    #[test]
+    fn a_right_click_on_the_parent_keeps_the_selection() {
+        let rows = rows();
+        let mut sel = Selection::new();
+        sel.click(&rows, 2, Mods::plain());
+        sel.click(&rows, 4, Mods::primary());
+        sel.context_click(&rows, 0);
+        assert_eq!(at(&sel), (0, vec![2, 4], Some(4)));
     }
 
     #[test]

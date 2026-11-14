@@ -3661,8 +3661,30 @@ pub fn inspect_zip_archive(zip_path: &Path) -> Result<Vec<ZipEntryInfo>, String>
     Ok(list)
 }
 
+/// `stem.zip` in `dir`, or `stem (2).zip`, `stem (3).zip`, … when that name exists.
+/// The returned path is not on disk yet, so [`pack_to_zip`] can create it without
+/// replacing a file.
+pub fn unused_zip_path(dir: &Path, stem: &str) -> PathBuf {
+    let first = dir.join(format!("{stem}.zip"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..10_000 {
+        let path = dir.join(format!("{stem} ({n}).zip"));
+        if !path.exists() {
+            return path;
+        }
+    }
+    dir.join(format!("{stem} (10000).zip"))
+}
+
 pub fn pack_to_zip(sources: &[PathBuf], dest_zip: &Path) -> Result<usize, String> {
-    let file = fs::File::create(dest_zip).map_err(|e| e.to_string())?;
+    // `create_new` fails when the path exists. Callers pick a free name first.
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest_zip)
+        .map_err(|err| format!("{}: {err}", dest_zip.display()))?;
     let mut zip = zip::ZipWriter::new(file);
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
@@ -7232,5 +7254,41 @@ mod listed_entry_tests {
                 text.contains("aifm-linkcopy").then_some(text)
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod zip_tests {
+    use super::{pack_to_zip, unused_zip_path};
+
+    #[test]
+    fn pack_to_zip_does_not_replace_an_existing_archive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("notes.txt");
+        std::fs::write(&src, b"notes").unwrap();
+        let dest = tmp.path().join("notes.txt.zip");
+        std::fs::write(&dest, b"keep").unwrap();
+        let err = pack_to_zip(&[src], &dest).unwrap_err();
+        assert!(err.contains("notes.txt.zip"), "{err}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn unused_zip_path_skips_names_that_exist() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            unused_zip_path(tmp.path(), "selection"),
+            tmp.path().join("selection.zip")
+        );
+        std::fs::write(tmp.path().join("selection.zip"), b"a").unwrap();
+        assert_eq!(
+            unused_zip_path(tmp.path(), "selection"),
+            tmp.path().join("selection (2).zip")
+        );
+        std::fs::write(tmp.path().join("selection (2).zip"), b"b").unwrap();
+        assert_eq!(
+            unused_zip_path(tmp.path(), "selection"),
+            tmp.path().join("selection (3).zip")
+        );
     }
 }

@@ -9,8 +9,8 @@ use crate::fs_engine::{
     copy_path_recursive, create_directory, create_empty_or_text_file, delete_path, format_bytes,
     kept_link_copy, list_available_drives, lost_link_copy, move_path, pack_to_zip, path_present,
     pick_listed_path, same_listed_entry, search_files_recursive, settled_kept_path,
-    split_file_into_parts, unpack_zip, DirSyncEntry, FileCategory, FileChecksumInfo,
-    FileCompareResult, FileEntry, LinkCopyReclaim, SearchResultItem, SyncStatus,
+    split_file_into_parts, unpack_zip, unused_zip_path, DirSyncEntry, FileCategory,
+    FileChecksumInfo, FileCompareResult, FileEntry, LinkCopyReclaim, SearchResultItem, SyncStatus,
 };
 use crate::i18n::I18n;
 use crate::image_editor::render_image_context_menu;
@@ -91,8 +91,9 @@ fn apply_directory_sync(
 pub enum DeleteOrigin {
     /// The context menu of one row. Confirm deletes the stored paths.
     ContextRow,
-    /// Keyboard, menu bar, or toolbar. Confirm intersects the stored paths
-    /// with that tab's `actionable_paths` at confirm time.
+    /// Keyboard, menu bar, toolbar, or a context menu that carries more than
+    /// one file. Confirm intersects the stored paths with that tab's
+    /// `actionable_paths` at confirm time. A closed window deletes nothing.
     Selection,
 }
 
@@ -272,14 +273,25 @@ enum DeferredPaneAction {
     OpenPreview(FileEntry),
     OpenPreviewEdit(FileEntry),
     OpenTtyInDir(PathBuf),
-    CopyToOpposite(usize, usize),
-    MoveToOpposite(usize, usize),
+    CopyToOpposite {
+        win: usize,
+        pane: usize,
+        sources: Vec<PathBuf>,
+    },
+    MoveToOpposite {
+        win: usize,
+        pane: usize,
+        sources: Vec<PathBuf>,
+    },
     StartRename(PathBuf, String),
     ConfirmDelete {
         targets: Vec<PathBuf>,
         window_id: usize,
         pane: usize,
         tab_id: u64,
+        /// One row stays [`DeleteOrigin::ContextRow`]. A menu that carries the
+        /// whole selection rechecks the list, the same as a keyboard delete.
+        source: DeleteOrigin,
     },
     PackZip(PathBuf, Vec<PathBuf>),
     UnpackZip(PathBuf, PathBuf),
@@ -723,10 +735,35 @@ impl AiCommanderApp {
             .position(|w| w.open && w.window_id == opener)
     }
 
+    /// The file Quick Look, F3, F4, and the docked preview follow.
+    ///
+    /// The focused row when it is in the selection. Otherwise the first
+    /// selected file in display order. An empty selection is not a target, so
+    /// Ctrl+arrow does not replace the preview with the unselected cursor.
+    fn selection_preview_entry(&self, win_idx: usize) -> Option<FileEntry> {
+        let tab = self
+            .window_mgr
+            .windows
+            .get(win_idx)?
+            .active_pane()
+            .active_tab();
+        if let Some(focus) = tab.selected_entry() {
+            if focus.category != FileCategory::ParentDir && tab.marked_paths.contains(&focus.path) {
+                return Some(focus.clone());
+            }
+        }
+        let path = tab.actionable_paths().into_iter().next()?;
+        tab.entries.iter().find(|entry| entry.path == path).cloned()
+    }
+
     /// Space, or the Quick Look button: open it from this window, or close it.
     /// Closing forgets the opener and a cursor move that was waiting.
+    /// Opening follows the selection, not an unselected cursor.
     fn toggle_quick_look(&mut self, ctx: &egui::Context, win_idx: usize) {
-        let sel = self.selected_entry(win_idx);
+        let sel = self.selection_preview_entry(win_idx);
+        if !self.preview.open && sel.is_none() {
+            return;
+        }
         self.preview.toggle(ctx, sel.as_ref());
         if self.preview.open {
             self.remember_quick_look_opener(win_idx);
@@ -803,11 +840,20 @@ impl AiCommanderApp {
     /// Executes Copy (F5) or Move (F6) from `win_idx`/`pane_idx` to the opposite pane,
     /// running the rule-based conflict analysis if destination files already exist.
     pub fn perform_copy_or_move(&mut self, win_idx: usize, is_move: bool) {
-        let is_ko = self.config.language == Language::Korean;
         let Some(win) = self.window_mgr.windows.get(win_idx) else {
             return;
         };
         let sources = win.active_pane().active_tab().actionable_paths();
+        self.copy_or_move_sources(win_idx, is_move, sources);
+    }
+
+    /// Copy or move `sources` from the active pane of `win_idx` to the opposite pane.
+    /// `sources` is the set captured when the gesture started, not a later read.
+    fn copy_or_move_sources(&mut self, win_idx: usize, is_move: bool, sources: Vec<PathBuf>) {
+        let is_ko = self.config.language == Language::Korean;
+        let Some(win) = self.window_mgr.windows.get(win_idx) else {
+            return;
+        };
         let dst_dir = win.target_pane().active_tab().current_dir.clone();
         if sources.is_empty() {
             return;
@@ -1186,12 +1232,12 @@ impl AiCommanderApp {
             self.toggle_quick_look(ctx, win_idx);
         }
         if trigger_open_preview {
-            if let Some(sel) = self.selected_entry(win_idx) {
+            if let Some(sel) = self.selection_preview_entry(win_idx) {
                 self.open_quick_look(ctx, win_idx, &sel, false);
             }
         }
         if trigger_edit_preview {
-            if let Some(sel) = self.selected_entry(win_idx) {
+            if let Some(sel) = self.selection_preview_entry(win_idx) {
                 self.open_quick_look(ctx, win_idx, &sel, true);
             }
         }
@@ -1231,7 +1277,7 @@ impl AiCommanderApp {
         // While Quick Look is open, only the window that opened it may change the
         // file on show. Another window's keys must not replace that file.
         if !self.preview.open || self.quick_look_opener_index() == Some(win_idx) {
-            let current_sel = self.selected_entry(win_idx);
+            let current_sel = self.selection_preview_entry(win_idx);
             self.preview.sync_with_selection(ctx, current_sel.as_ref());
         }
     }
@@ -1372,11 +1418,14 @@ impl AiCommanderApp {
                     .active_tab()
                     .actionable_paths();
                 if !paths.is_empty() {
-                    let out_zip = self.active_dir(win_idx).join("archive.zip");
-                    if let Ok(cnt) = pack_to_zip(&paths, &out_zip) {
-                        self.status_text =
-                            format!("Packed {} files into {}", cnt, out_zip.display());
-                        self.window_mgr.refresh_all_windows(show_hidden);
+                    let out_zip = unused_zip_path(&self.active_dir(win_idx), "archive");
+                    match pack_to_zip(&paths, &out_zip) {
+                        Ok(cnt) => {
+                            self.status_text =
+                                format!("Packed {} files into {}", cnt, out_zip.display());
+                            self.window_mgr.refresh_all_windows(show_hidden);
+                        }
+                        Err(err) => self.status_text = err,
                     }
                 }
             }
@@ -1398,16 +1447,18 @@ impl AiCommanderApp {
                 }
             }
             ToolbarActionKind::FileCompare => {
-                let l_sel = self.window_mgr.windows[win_idx].panes[0]
-                    .active_tab()
-                    .selected_entry()
-                    .cloned();
-                let r_sel = self.window_mgr.windows[win_idx].panes[1]
-                    .active_tab()
-                    .selected_entry()
-                    .cloned();
-                if let (Some(l), Some(r)) = (l_sel, r_sel) {
-                    if let Ok(result) = compare_two_files(&l.path, &r.path) {
+                let one = |pane: usize| {
+                    let paths = self.window_mgr.windows[win_idx].panes[pane]
+                        .active_tab()
+                        .actionable_paths();
+                    if paths.len() == 1 {
+                        paths.into_iter().next()
+                    } else {
+                        None
+                    }
+                };
+                if let (Some(left), Some(right)) = (one(0), one(1)) {
+                    if let Ok(result) = compare_two_files(&left, &right) {
                         self.modal = ModalDialog::FileCompareView { result };
                     }
                 }
@@ -2460,7 +2511,7 @@ impl AiCommanderApp {
                     .add_sized([btn_w, 24.0], egui::Button::new(i18n.fn_f3_view()))
                     .clicked()
                 {
-                    if let Some(sel) = self.selected_entry(win_idx) {
+                    if let Some(sel) = self.selection_preview_entry(win_idx) {
                         self.open_quick_look(ctx, win_idx, &sel, false);
                     }
                 }
@@ -2468,7 +2519,7 @@ impl AiCommanderApp {
                     .add_sized([btn_w, 24.0], egui::Button::new(i18n.fn_f4_edit()))
                     .clicked()
                 {
-                    if let Some(sel) = self.selected_entry(win_idx) {
+                    if let Some(sel) = self.selection_preview_entry(win_idx) {
                         self.open_quick_look(ctx, win_idx, &sel, true);
                     }
                 }
@@ -2886,7 +2937,7 @@ impl AiCommanderApp {
     /// The docked preview of the selected file.
     fn render_preview_pane(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, win_idx: usize) {
         let i18n = I18n::new(self.config.language);
-        let entry = self.selected_entry(win_idx);
+        let entry = self.selection_preview_entry(win_idx);
         let kind = entry
             .as_ref()
             .map(|e| i18n.file_kind(e.category))
@@ -3586,17 +3637,21 @@ impl AiCommanderApp {
                                 if !menu_targets.is_empty()
                                     && ui.button(i18n.fn_f5_copy()).clicked()
                                 {
-                                    deferred_actions.push(DeferredPaneAction::CopyToOpposite(
-                                        win_idx, pane_idx,
-                                    ));
+                                    deferred_actions.push(DeferredPaneAction::CopyToOpposite {
+                                        win: win_idx,
+                                        pane: pane_idx,
+                                        sources: menu_targets.clone(),
+                                    });
                                     ui.close_menu();
                                 }
                                 if !menu_targets.is_empty()
                                     && ui.button(i18n.fn_f6_move()).clicked()
                                 {
-                                    deferred_actions.push(DeferredPaneAction::MoveToOpposite(
-                                        win_idx, pane_idx,
-                                    ));
+                                    deferred_actions.push(DeferredPaneAction::MoveToOpposite {
+                                        win: win_idx,
+                                        pane: pane_idx,
+                                        sources: menu_targets.clone(),
+                                    });
                                     ui.close_menu();
                                 }
                                 // Rename edits one name. It is offered only when that
@@ -3625,6 +3680,11 @@ impl AiCommanderApp {
                                         window_id,
                                         pane: pane_idx,
                                         tab_id,
+                                        source: if menu_targets.len() == 1 {
+                                            DeleteOrigin::ContextRow
+                                        } else {
+                                            DeleteOrigin::Selection
+                                        },
                                     });
                                     ui.close_menu();
                                 }
@@ -3644,8 +3704,18 @@ impl AiCommanderApp {
                                 if entry.category != FileCategory::ParentDir {
                                     let packed = tab.actionable_paths();
                                     if !packed.is_empty() && ui.button(i18n.menu_zip()).clicked() {
-                                        let zip_out =
-                                            current_dir_clone.join(format!("{}.zip", entry.name));
+                                        // One file keeps its own name. Several files are the
+                                        // selection, so the archive is not named after the row
+                                        // that happened to be clicked. An existing file is kept.
+                                        let stem = if packed.len() == 1 {
+                                            packed[0]
+                                                .file_name()
+                                                .map(|name| name.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| "selection".to_string())
+                                        } else {
+                                            "selection".to_string()
+                                        };
+                                        let zip_out = unused_zip_path(&current_dir_clone, &stem);
                                         deferred_actions
                                             .push(DeferredPaneAction::PackZip(zip_out, packed));
                                         ui.close_menu();
@@ -3721,7 +3791,10 @@ impl AiCommanderApp {
                 });
                 if clicked && !shift && !primary {
                     if let Some(pos) = pos {
-                        if list_shown.inner_rect.contains(pos) {
+                        // A widget on another layer (a context-menu item) is not
+                        // the list background, even when it sits over the list.
+                        let on_list = ui.ctx().layer_id_at(pos) == Some(ui.layer_id());
+                        if list_shown.inner_rect.contains(pos) && on_list {
                             tab.clear_selection();
                         }
                     }
@@ -3769,13 +3842,13 @@ impl AiCommanderApp {
                         self.config.layout.tty_position = DockPosition::Bottom;
                     }
                 }
-                DeferredPaneAction::CopyToOpposite(w, p) => {
-                    self.window_mgr.windows[w].active_pane = p;
-                    self.perform_copy_or_move(w, false);
+                DeferredPaneAction::CopyToOpposite { win, pane, sources } => {
+                    self.window_mgr.windows[win].active_pane = pane;
+                    self.copy_or_move_sources(win, false, sources);
                 }
-                DeferredPaneAction::MoveToOpposite(w, p) => {
-                    self.window_mgr.windows[w].active_pane = p;
-                    self.perform_copy_or_move(w, true);
+                DeferredPaneAction::MoveToOpposite { win, pane, sources } => {
+                    self.window_mgr.windows[win].active_pane = pane;
+                    self.copy_or_move_sources(win, true, sources);
                 }
                 DeferredPaneAction::StartRename(path, name) => {
                     self.modal = ModalDialog::RenameSingle {
@@ -3789,19 +3862,24 @@ impl AiCommanderApp {
                     window_id,
                     pane,
                     tab_id,
+                    source,
                 } => {
                     self.modal = ModalDialog::ConfirmDelete {
                         targets,
-                        source: DeleteOrigin::ContextRow,
+                        source,
                         window_id,
                         pane,
                         tab_id,
                     };
                 }
                 DeferredPaneAction::PackZip(out_zip, sources) => {
-                    if let Ok(cnt) = pack_to_zip(&sources, &out_zip) {
-                        self.status_text = format!("Packed {} files -> {}", cnt, out_zip.display());
-                        self.window_mgr.refresh_all_windows(show_hidden);
+                    match pack_to_zip(&sources, &out_zip) {
+                        Ok(cnt) => {
+                            self.status_text =
+                                format!("Packed {} files -> {}", cnt, out_zip.display());
+                            self.window_mgr.refresh_all_windows(show_hidden);
+                        }
+                        Err(err) => self.status_text = err,
                     }
                 }
                 DeferredPaneAction::UnpackZip(zip_file, dest) => {
@@ -7455,6 +7533,7 @@ mod quick_look_cursor_tests {
             tab.entries.len()
         );
         tab.selected_idx = selected;
+        tab.select_only(selected);
     }
 
     /// The original root has closed, so index 0 is `window_id` 1 and the other
@@ -11375,7 +11454,10 @@ mod range_selection_tests {
             egui::Modifiers::NONE,
         );
         match &app.modal {
-            ModalDialog::ConfirmDelete { targets, .. } => {
+            ModalDialog::ConfirmDelete {
+                source, targets, ..
+            } => {
+                assert_eq!(*source, super::DeleteOrigin::Selection);
                 let got: Vec<_> = targets
                     .iter()
                     .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
@@ -11384,6 +11466,397 @@ mod range_selection_tests {
             }
             other => panic!("right-click narrowed the selection: {other:?}"),
         }
+    }
+
+    /// A context menu that carries several files confirms as a selection.
+    /// Closing the window that opened it must not delete those stored paths.
+    #[test]
+    fn a_context_menu_delete_of_several_files_does_nothing_after_its_window_closes() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt", "b.txt"]);
+        right_click_row(&mut app, &ctx, "a.txt");
+        let delete = crate::i18n::I18n::new(app.config.language).fn_f8_delete();
+        click_named(
+            &mut app,
+            &ctx,
+            delete,
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        let files = tmp.path().join("files");
+        match &app.modal {
+            ModalDialog::ConfirmDelete {
+                source, targets, ..
+            } => {
+                assert_eq!(
+                    *source,
+                    super::DeleteOrigin::Selection,
+                    "a menu that carries the whole selection must recheck the list"
+                );
+                assert_eq!(targets.len(), 2);
+            }
+            other => panic!("right-click did not ask to delete the selection: {other:?}"),
+        }
+        let _ = app.open_window(0, Some(files.clone()));
+        app.window_mgr.close_window(0);
+        confirm_delete(&mut app, &ctx);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        assert_eq!(app.status_text, i18n.status_delete_tab_missing());
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            assert!(
+                files.join(name).exists(),
+                "{name} was deleted after the window that opened the menu closed"
+            );
+        }
+    }
+
+    /// A refresh that drops a path from the list keeps that file. The paths
+    /// still listed are the ones confirm may remove.
+    #[test]
+    fn a_context_menu_delete_skips_a_file_a_refresh_dropped() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt", "b.txt"]);
+        right_click_row(&mut app, &ctx, "b.txt");
+        let delete = crate::i18n::I18n::new(app.config.language).fn_f8_delete();
+        click_named(
+            &mut app,
+            &ctx,
+            delete,
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        let file = tmp.path().join("files").join("a.txt");
+        std::fs::remove_file(&file).unwrap();
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(false);
+        std::fs::write(&file, b"new").unwrap();
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(false);
+        confirm_delete(&mut app, &ctx);
+        assert!(
+            file.exists(),
+            "confirm deleted a.txt after a refresh took it off the list"
+        );
+        assert!(
+            !tmp.path().join("files").join("b.txt").exists(),
+            "b.txt stayed on the list and was not deleted"
+        );
+    }
+
+    /// The copy item stores the selection from the click. A menu click must
+    /// not be treated as a click on empty space, which would clear that selection.
+    #[test]
+    fn a_right_click_copy_uses_the_selection_from_the_click() {
+        let (tmp, mut app) = sample(PaneOrientation::HorizontalDual);
+        let ctx = egui::Context::default();
+        app.config.layout.show_toolbar = false;
+        warm(&mut app, &ctx);
+        let dest = tmp.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(dest.clone(), false);
+        click_row(&mut app, &ctx, "a.txt", egui::Modifiers::NONE);
+        click_row(&mut app, &ctx, "b.txt", primary());
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt"]);
+        right_click_row(&mut app, &ctx, "a.txt");
+        let copy = crate::i18n::I18n::new(app.config.language).fn_f5_copy();
+        click_named(
+            &mut app,
+            &ctx,
+            copy,
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert!(
+            dest.join("a.txt").is_file(),
+            "the menu copy did not write a.txt"
+        );
+        assert!(
+            dest.join("b.txt").is_file(),
+            "the menu copy did not write b.txt"
+        );
+        assert_eq!(
+            marked(&app, 0, 0),
+            ["a.txt", "b.txt"],
+            "the menu click was counted as a click on empty space"
+        );
+        assert!(tmp.path().join("files").join("a.txt").is_file());
+        assert!(tmp.path().join("files").join("b.txt").is_file());
+    }
+
+    /// Move stores the same clicked selection and takes those files across.
+    #[test]
+    fn a_right_click_move_uses_the_selection_from_the_click() {
+        let (tmp, mut app) = sample(PaneOrientation::HorizontalDual);
+        let ctx = egui::Context::default();
+        app.config.layout.show_toolbar = false;
+        warm(&mut app, &ctx);
+        let dest = tmp.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(dest.clone(), false);
+        click_row(&mut app, &ctx, "c.txt", egui::Modifiers::NONE);
+        click_row(&mut app, &ctx, "d.txt", primary());
+        right_click_row(&mut app, &ctx, "c.txt");
+        let mov = crate::i18n::I18n::new(app.config.language).fn_f6_move();
+        click_named(
+            &mut app,
+            &ctx,
+            mov,
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert!(dest.join("c.txt").is_file(), "the menu move left c.txt");
+        assert!(dest.join("d.txt").is_file(), "the menu move left d.txt");
+        assert!(!tmp.path().join("files").join("c.txt").exists());
+        assert!(!tmp.path().join("files").join("d.txt").exists());
+        assert!(tmp.path().join("files").join("a.txt").is_file());
+    }
+
+    /// Ctrl+click on `..` does not toggle or clear the selection, and the focus stays.
+    #[test]
+    fn ctrl_click_on_the_parent_keeps_the_selection() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        click_row(&mut app, &ctx, "a.txt", egui::Modifiers::NONE);
+        click_row(&mut app, &ctx, "c.txt", primary());
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "c.txt"]);
+        assert_eq!(cursor(&app, 0, 0), "c.txt");
+        click_row(&mut app, &ctx, "상위 폴더", primary());
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "c.txt"]);
+        assert_eq!(cursor(&app, 0, 0), "c.txt");
+    }
+
+    /// Right-click `..` and cancel the menu. The selection that was already there stays.
+    #[test]
+    fn cancelling_a_parent_menu_keeps_the_selection() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        click_row(&mut app, &ctx, "a.txt", egui::Modifiers::NONE);
+        click_row(&mut app, &ctx, "c.txt", primary());
+        right_click_row(&mut app, &ctx, "상위 폴더");
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Escape),
+            egui::Modifiers::NONE,
+            false,
+        );
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "c.txt"]);
+    }
+
+    /// Shift from the initial parent row, with no click before it, starts a range there.
+    #[test]
+    fn shift_down_from_the_parent_starts_without_a_click() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        assert_eq!(cursor(&app, 0, 0), "..");
+        assert!(marked(&app, 0, 0).is_empty());
+        press(&mut app, &ctx, Some(egui::Key::ArrowDown), shift(), false);
+        press(&mut app, &ctx, Some(egui::Key::ArrowDown), shift(), false);
+        assert_eq!(cursor(&app, 0, 0), "b.txt");
+        assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt"]);
+    }
+
+    /// Ctrl+Shift moved two or more rows adds that whole span and keeps a mark outside it.
+    #[test]
+    fn ctrl_shift_down_adds_a_span_longer_than_one_row() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        click_row(&mut app, &ctx, "e.txt", egui::Modifiers::NONE);
+        click_row(&mut app, &ctx, "b.txt", primary());
+        assert_eq!(marked(&app, 0, 0), ["b.txt", "e.txt"]);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::ArrowDown),
+            primary_shift(),
+            false,
+        );
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::ArrowDown),
+            primary_shift(),
+            false,
+        );
+        assert_eq!(cursor(&app, 0, 0), "d.txt");
+        assert_eq!(marked(&app, 0, 0), ["b.txt", "c.txt", "d.txt", "e.txt"]);
+    }
+
+    /// A sort moves the row. The next arrow starts from that same file.
+    #[test]
+    fn a_sort_keeps_the_cursor_on_the_same_file() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        click_row(&mut app, &ctx, "b.txt", egui::Modifiers::NONE);
+        app.window_mgr.windows[0]
+            .active_pane_mut()
+            .active_tab_mut()
+            .toggle_sort(SortColumn::Size, false);
+        assert_eq!(
+            names(&app, 0, 0),
+            ["..", "b.txt", "c.txt", "a.txt", "d.txt", "e.txt"]
+        );
+        assert_eq!(cursor(&app, 0, 0), "b.txt");
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::ArrowDown),
+            egui::Modifiers::NONE,
+            false,
+        );
+        assert_eq!(cursor(&app, 0, 0), "c.txt");
+        assert_eq!(marked(&app, 0, 0), ["c.txt"]);
+    }
+
+    /// Preview, F3, and F4 follow the selection. Ctrl+arrow does not point them
+    /// at the unselected cursor.
+    #[test]
+    fn preview_and_f3_follow_the_selection_not_the_ctrl_cursor() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        click_row(&mut app, &ctx, "a.txt", egui::Modifiers::NONE);
+        press(&mut app, &ctx, Some(egui::Key::ArrowDown), primary(), false);
+        assert_eq!(cursor(&app, 0, 0), "b.txt");
+        assert_eq!(marked(&app, 0, 0), ["a.txt"]);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::F3),
+            egui::Modifiers::NONE,
+            false,
+        );
+        assert_eq!(
+            app.preview
+                .current_path
+                .as_ref()
+                .and_then(|path| path.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .as_deref(),
+            Some("a.txt")
+        );
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::F4),
+            egui::Modifiers::NONE,
+            false,
+        );
+        assert_eq!(
+            app.preview
+                .current_path
+                .as_ref()
+                .and_then(|path| path.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .as_deref(),
+            Some("a.txt")
+        );
+    }
+
+    /// Compare uses the one selected file on each pane, not the unselected cursor.
+    #[test]
+    fn file_compare_uses_the_one_selected_file_on_each_pane() {
+        let (tmp, mut app) = sample(PaneOrientation::HorizontalDual);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let files = tmp.path().join("files");
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(files, false);
+        {
+            let tab = tab_mut(&mut app, 0, 0);
+            let path = tab
+                .entries
+                .iter()
+                .find(|entry| entry.name == "a.txt")
+                .unwrap()
+                .path
+                .clone();
+            tab.marked_paths.insert(path);
+            tab.selected_idx = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "b.txt")
+                .unwrap();
+        }
+        {
+            let tab = tab_mut(&mut app, 0, 1);
+            let path = tab
+                .entries
+                .iter()
+                .find(|entry| entry.name == "c.txt")
+                .unwrap()
+                .path
+                .clone();
+            tab.marked_paths.insert(path);
+            tab.selected_idx = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "d.txt")
+                .unwrap();
+        }
+        app.execute_toolbar_action(crate::config::ToolbarActionKind::FileCompare, &ctx, 0);
+        match &app.modal {
+            ModalDialog::FileCompareView { result } => {
+                assert_eq!(
+                    result.left_path.file_name().unwrap().to_string_lossy(),
+                    "a.txt"
+                );
+                assert_eq!(
+                    result.right_path.file_name().unwrap().to_string_lossy(),
+                    "c.txt"
+                );
+            }
+            other => panic!("compare did not use the selected files: {other:?}"),
+        }
+        app.modal = ModalDialog::None;
+        mark_names(&mut app, 0, 0, &["b.txt"]);
+        app.execute_toolbar_action(crate::config::ToolbarActionKind::FileCompare, &ctx, 0);
+        assert!(
+            matches!(app.modal, ModalDialog::None),
+            "two selected files on the left are not one file to compare"
+        );
+    }
+
+    /// Several selected files become `selection.zip`. An existing archive is kept
+    /// and the new one takes the next free number.
+    #[test]
+    fn a_right_click_zip_names_the_selection_and_does_not_overwrite() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let files = tmp.path().join("files");
+        let kept = files.join("selection.zip");
+        std::fs::write(&kept, b"keep").unwrap();
+        click_row(&mut app, &ctx, "a.txt", egui::Modifiers::NONE);
+        click_row(&mut app, &ctx, "b.txt", primary());
+        right_click_row(&mut app, &ctx, "a.txt");
+        let zip = crate::i18n::I18n::new(app.config.language).menu_zip();
+        click_named(
+            &mut app,
+            &ctx,
+            zip,
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(std::fs::read(&kept).unwrap(), b"keep");
+        assert!(files.join("selection (2).zip").is_file());
+        assert!(!files.join("a.txt.zip").exists());
     }
 
     /// A keyboard delete stays on the tab that opened it after focus moves,
