@@ -7899,7 +7899,6 @@ mod zip_tests {
     /// Drop has already finalized. `notes.txt` has to be readable before the
     /// guard deletes the file.
     fn assert_drop_wrote_notes(path: &std::path::Path) {
-        DROP_NOTES_READS.with(|slot| slot.set(slot.get().saturating_add(1)));
         let file = std::fs::File::open(path).expect("Drop left no archive to read");
         let mut archive = zip::ZipArchive::new(file).expect("Drop did not write an EOCD");
         let mut entry = archive
@@ -7908,5 +7907,6 @@ mod zip_tests {
         let mut body = String::new();
         std::io::Read::read_to_string(&mut entry, &mut body).unwrap();
         assert_eq!(body, "notes");
+        DROP_NOTES_READS.with(|slot| slot.set(slot.get().saturating_add(1)));
     }
 }
