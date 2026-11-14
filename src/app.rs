@@ -89,11 +89,12 @@ fn apply_directory_sync(
 /// Where a delete confirmation was opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeleteOrigin {
-    /// The context menu of one row. Confirm deletes the stored paths.
+    /// The context menu of one row, and that row is itself a target.
+    /// Confirm deletes the stored path even when a refresh has taken it off the list.
     ContextRow,
-    /// Keyboard, menu bar, toolbar, or a context menu that carries more than
-    /// one file. Confirm intersects the stored paths with that tab's
-    /// `actionable_paths` at confirm time. A closed window deletes nothing.
+    /// Keyboard, menu bar, toolbar, a menu of several files, or a menu opened
+    /// on a row that is not a target (`..`). Confirm keeps only paths still on
+    /// that tab's `actionable_paths`. A closed window deletes nothing.
     Selection,
 }
 
@@ -234,8 +235,8 @@ pub enum ModalDialog {
     },
     ConfirmDelete {
         targets: Vec<PathBuf>,
-        /// A row's own menu deletes `targets` as stored. A keyboard, menu, or
-        /// toolbar delete keeps only paths still actionable on the opening tab.
+        /// A row's own menu deletes `targets` as stored. A keyboard, menu,
+        /// toolbar, or `..` menu keeps only paths still actionable on the opening tab.
         source: DeleteOrigin,
         /// Window, pane, and tab that opened this dialog. Indexes move; these do not.
         window_id: usize,
@@ -289,8 +290,8 @@ enum DeferredPaneAction {
         window_id: usize,
         pane: usize,
         tab_id: u64,
-        /// One row stays [`DeleteOrigin::ContextRow`]. A menu that carries the
-        /// whole selection rechecks the list, the same as a keyboard delete.
+        /// The clicked row's own menu stays [`DeleteOrigin::ContextRow`].
+        /// Several files, or a row that is not a target (`..`), recheck the list.
         source: DeleteOrigin,
     },
     PackZip(PathBuf, Vec<PathBuf>),
@@ -3675,12 +3676,18 @@ impl AiCommanderApp {
                                         )
                                         .clicked()
                                 {
+                                    // `..` is not a file. Its menu still offers the selection, and
+                                    // even one file is a selection delete: a refresh that
+                                    // drops that file must not delete the stored path.
+                                    let clicked_is_target = entry.category
+                                        != FileCategory::ParentDir
+                                        && menu_targets.iter().any(|path| path == &entry.path);
                                     deferred_actions.push(DeferredPaneAction::ConfirmDelete {
                                         targets: menu_targets.clone(),
                                         window_id,
                                         pane: pane_idx,
                                         tab_id,
-                                        source: if menu_targets.len() == 1 {
+                                        source: if clicked_is_target && menu_targets.len() == 1 {
                                             DeleteOrigin::ContextRow
                                         } else {
                                             DeleteOrigin::Selection
@@ -11549,6 +11556,56 @@ mod range_selection_tests {
         );
     }
 
+    /// One selected file, then delete from the `..` menu. The clicked row is
+    /// not a target, so confirm is a selection delete: a file a refresh took
+    /// off the list stays on disk.
+    #[test]
+    fn a_parent_menu_delete_keeps_a_file_a_refresh_dropped() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        click_row(&mut app, &ctx, "a.txt", egui::Modifiers::NONE);
+        assert_eq!(marked(&app, 0, 0), ["a.txt"]);
+        right_click_row(&mut app, &ctx, "상위 폴더");
+        let delete = crate::i18n::I18n::new(app.config.language).fn_f8_delete();
+        click_named(
+            &mut app,
+            &ctx,
+            delete,
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        match &app.modal {
+            ModalDialog::ConfirmDelete {
+                source, targets, ..
+            } => {
+                assert_eq!(*source, super::DeleteOrigin::Selection);
+                let got: Vec<_> = targets
+                    .iter()
+                    .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                    .collect();
+                assert_eq!(got, ["a.txt"]);
+            }
+            other => panic!("the parent menu did not ask to delete the selection: {other:?}"),
+        }
+        let file = tmp.path().join("files").join("a.txt");
+        std::fs::remove_file(&file).unwrap();
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(false);
+        std::fs::write(&file, b"still").unwrap();
+        confirm_delete(&mut app, &ctx);
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            b"still",
+            "confirm deleted a.txt after the parent menu's file left the list"
+        );
+        assert_eq!(
+            app.status_text,
+            crate::i18n::I18n::new(app.config.language).delete_no_longer_listed()
+        );
+    }
+
     /// The copy item stores the selection from the click. A menu click must
     /// not be treated as a click on empty space, which would clear that selection.
     #[test]
@@ -11857,6 +11914,40 @@ mod range_selection_tests {
         assert_eq!(std::fs::read(&kept).unwrap(), b"keep");
         assert!(files.join("selection (2).zip").is_file());
         assert!(!files.join("a.txt.zip").exists());
+    }
+
+    /// The menu has already chosen `selection.zip`. A file that appears at that
+    /// path before the write is not replaced.
+    #[test]
+    fn a_zip_name_taken_before_the_write_keeps_its_bytes() {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                crate::fs_engine::clear_zip_test_hooks();
+            }
+        }
+        let _clear = Clear;
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let files = tmp.path().join("files");
+        click_row(&mut app, &ctx, "a.txt", egui::Modifiers::NONE);
+        click_row(&mut app, &ctx, "b.txt", primary());
+        right_click_row(&mut app, &ctx, "a.txt");
+        crate::fs_engine::occupy_zip_before_create(b"keep");
+        let zip = crate::i18n::I18n::new(app.config.language).menu_zip();
+        click_named(
+            &mut app,
+            &ctx,
+            zip,
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        let kept = files.join("selection.zip");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"keep");
+        assert!(!files.join("selection (2).zip").exists());
+        assert!(files.join("a.txt").is_file());
+        assert!(files.join("b.txt").is_file());
     }
 
     /// A keyboard delete stays on the tab that opened it after focus moves,

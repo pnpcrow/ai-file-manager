@@ -4,7 +4,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use walkdir::WalkDir;
@@ -3678,14 +3678,137 @@ pub fn unused_zip_path(dir: &Path, stem: &str) -> PathBuf {
     dir.join(format!("{stem} (10000).zip"))
 }
 
+#[cfg(test)]
+thread_local! {
+    static ZIP_OCCUPY_BEFORE_CREATE: std::cell::RefCell<Option<Vec<u8>>> =
+        const { std::cell::RefCell::new(None) };
+    static ZIP_FAIL_FINISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ZIP_SINK_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The next [`pack_to_zip`] writes `bytes` at its destination, then `create_new` fails.
+#[cfg(test)]
+pub(crate) fn occupy_zip_before_create(bytes: &[u8]) {
+    ZIP_OCCUPY_BEFORE_CREATE.with(|slot| *slot.borrow_mut() = Some(bytes.to_vec()));
+}
+
+/// The next [`pack_to_zip`] fails inside `ZipWriter::finish` and removes only
+/// the partial archive it just created.
+#[cfg(test)]
+pub(crate) fn fail_next_zip_finish() {
+    ZIP_FAIL_FINISH.with(|slot| slot.set(true));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_zip_test_hooks() {
+    ZIP_OCCUPY_BEFORE_CREATE.with(|slot| *slot.borrow_mut() = None);
+    ZIP_FAIL_FINISH.with(|slot| slot.set(false));
+    ZIP_SINK_FAILS.with(|slot| slot.set(false));
+}
+
+/// The open archive. Writes fail only while a test asks `finish` to fail,
+/// after the entry bytes are already in the file.
+struct ZipSink {
+    file: fs::File,
+}
+
+impl Write for ZipSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        #[cfg(test)]
+        if ZIP_SINK_FAILS.with(|slot| slot.get()) {
+            return Err(std::io::Error::other("zip finish failed"));
+        }
+        self.file.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        #[cfg(test)]
+        if ZIP_SINK_FAILS.with(|slot| slot.get()) {
+            return Err(std::io::Error::other("zip finish failed"));
+        }
+        self.file.flush()
+    }
+}
+
+impl Seek for ZipSink {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(pos)
+    }
+}
+
+/// Identity of the file `create_new` opened, taken from that handle.
+#[cfg(unix)]
+fn open_zip_id(file: &fs::File) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata().ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn open_zip_id(file: &fs::File) -> Option<EntryStamp> {
+    let meta = file.metadata().ok()?;
+    Some(EntryStamp {
+        key: file_id_key(file),
+        size: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_zip_id(_file: &fs::File) -> Option<()> {
+    None
+}
+
+/// Remove `path` only when it is still the file `create_new` opened.
+/// A different file that has taken the name is left alone. Without an id,
+/// nothing is removed.
+#[cfg(unix)]
+fn discard_partial_zip(path: &Path, created: Option<(u64, u64)>) {
+    if let Some((dev, ino)) = created {
+        let _ = unlink_if_dev_ino(path, dev, ino);
+    }
+}
+
+#[cfg(windows)]
+fn discard_partial_zip(path: &Path, created: Option<EntryStamp>) {
+    if let Some(stamp) = created {
+        if stamp.has_identity() {
+            let _ = remove_confirmed_name(path, &stamp);
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn discard_partial_zip(path: &Path, created: Option<()>) {
+    let _ = (path, created);
+}
+
 pub fn pack_to_zip(sources: &[PathBuf], dest_zip: &Path) -> Result<usize, String> {
-    // `create_new` fails when the path exists. Callers pick a free name first.
+    // An early return must not leave the finish hook armed for the next call.
+    #[cfg(test)]
+    struct ResetZipFail;
+    #[cfg(test)]
+    impl Drop for ResetZipFail {
+        fn drop(&mut self) {
+            ZIP_FAIL_FINISH.with(|slot| slot.set(false));
+            ZIP_SINK_FAILS.with(|slot| slot.set(false));
+        }
+    }
+    #[cfg(test)]
+    let _reset_zip_fail = ResetZipFail;
+    // The name was chosen before this call. A file that appears in that gap
+    // stays: `create_new` fails and does not truncate it.
+    #[cfg(test)]
+    if let Some(bytes) = ZIP_OCCUPY_BEFORE_CREATE.with(|slot| slot.borrow_mut().take()) {
+        let _ = fs::write(dest_zip, bytes);
+    }
     let file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(dest_zip)
         .map_err(|err| format!("{}: {err}", dest_zip.display()))?;
-    let mut zip = zip::ZipWriter::new(file);
+    let created = open_zip_id(&file);
+    let mut zip = zip::ZipWriter::new(ZipSink { file });
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
     let mut count = 0;
@@ -3724,8 +3847,28 @@ pub fn pack_to_zip(sources: &[PathBuf], dest_zip: &Path) -> Result<usize, String
         }
     }
 
-    zip.finish().map_err(|e| e.to_string())?;
-    Ok(count)
+    #[cfg(test)]
+    let fail_finish = ZIP_FAIL_FINISH.with(|slot| slot.replace(false));
+    #[cfg(test)]
+    if fail_finish {
+        ZIP_SINK_FAILS.with(|slot| slot.set(true));
+    }
+    let finished = zip.finish();
+    #[cfg(test)]
+    ZIP_SINK_FAILS.with(|slot| slot.set(false));
+    match finished {
+        Ok(_) => Ok(count),
+        Err(err) => {
+            // `finish` has closed the handle. Delete only when the path is
+            // still that same file. `ZipError` prints as "i/o error" and
+            // hides the cause, so the source is part of what the caller sees.
+            discard_partial_zip(dest_zip, created);
+            let detail = std::error::Error::source(&err)
+                .map(|source| format!("{err}: {source}"))
+                .unwrap_or_else(|| err.to_string());
+            Err(detail)
+        }
+    }
 }
 
 pub fn unpack_zip(zip_path: &Path, dest_dir: &Path) -> Result<usize, String> {
@@ -7290,5 +7433,67 @@ mod zip_tests {
             unused_zip_path(tmp.path(), "selection"),
             tmp.path().join("selection (3).zip")
         );
+    }
+
+    /// The name is already chosen. A file that appears before `create_new`
+    /// keeps its bytes.
+    #[test]
+    fn a_file_that_appears_before_create_new_keeps_its_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("notes.txt");
+        std::fs::write(&src, b"notes").unwrap();
+        let dest = tmp.path().join("notes.txt.zip");
+        super::occupy_zip_before_create(b"keep");
+        let err = pack_to_zip(&[src], &dest).unwrap_err();
+        assert!(err.contains("notes.txt.zip"), "{err}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"keep");
+    }
+
+    /// `finish` fails. The partial archive this call created is removed.
+    #[test]
+    fn a_failed_finish_removes_the_partial_archive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("notes.txt");
+        std::fs::write(&src, b"notes").unwrap();
+        let dest = tmp.path().join("notes.txt.zip");
+        super::fail_next_zip_finish();
+        let err = pack_to_zip(&[src], &dest).unwrap_err();
+        assert!(
+            err.contains("zip finish failed"),
+            "finish did not fail: {err}"
+        );
+        assert!(!dest.exists(), "the partial archive was left behind");
+    }
+
+    /// `finish` fails after another file has taken the name. That file stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_finish_does_not_remove_a_different_file() {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                super::UNLINK_NAME_SWAP.with(|slot| slot.set(None));
+                super::clear_zip_test_hooks();
+            }
+        }
+        let _clear = Clear;
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("notes.txt");
+        std::fs::write(&src, b"notes").unwrap();
+        let dest = tmp.path().join("notes.txt.zip");
+        super::fail_next_zip_finish();
+        super::UNLINK_NAME_SWAP.with(|slot| slot.set(Some(plant_keep)));
+        let err = pack_to_zip(std::slice::from_ref(&src), &dest).unwrap_err();
+        assert!(err.contains("zip finish failed"), "{err}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"keep");
+    }
+
+    #[cfg(unix)]
+    fn plant_keep(path: &std::path::Path) {
+        // Rename keeps the original inode alive, so the new file cannot reuse
+        // it and look like the archive `create_new` opened.
+        let aside = path.with_file_name("partial-zip-aside");
+        let _ = std::fs::rename(path, aside);
+        let _ = std::fs::write(path, b"keep");
     }
 }
