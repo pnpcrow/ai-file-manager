@@ -566,11 +566,12 @@ impl Drop for LinkCopyClaim {
         }
         // `lock_file` is still open here, so the inode or file id cannot be
         // given to a new file at this name. Unix then checks that name with
-        // the parent fd, a second `fstatat`, and `unlinkat`. Windows checks
-        // the file id from this handle and only then calls `remove_file`.
-        // A gap remains after that check on Unix, including macOS: POSIX
-        // has no inode-conditional unlink, and Windows has no parent fd
-        // to pin the name.
+        // the parent fd, a second `fstatat`, and `unlinkat`. A gap remains
+        // after that second stat on Unix, including macOS: POSIX has no
+        // inode-conditional unlink.
+        // Windows checks the file id from this handle and only then calls
+        // `remove_file`. It has no parent fd to pin the name, so a different
+        // file can take the name between that check and the delete.
         if let Err(err) = unlink_claimed_lock(&self.lock, &self.lock_file, &self.lock_stamp) {
             eprintln!("unlinkat failed ({err})");
         }
@@ -3976,6 +3977,7 @@ pub fn pack_to_zip(sources: &[PathBuf], dest_zip: &Path) -> Result<usize, String
             ZIP_SINK_FAILS.with(|slot| slot.set(false));
             ZIP_FAIL_ONE_FINISH_WRITE.with(|slot| slot.set(false));
             ZIP_FAIL_CENTRAL_DIRECTORY.with(|slot| slot.set(false));
+            ZIP_BEFORE_DISCARD.with(|slot| slot.set(None));
         }
     }
     #[cfg(test)]
