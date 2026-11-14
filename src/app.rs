@@ -1113,13 +1113,19 @@ impl AiCommanderApp {
         rows_in_view(offset, view.viewport_h, view.row_h, total)
     }
 
-    fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context, win_idx: usize) {
+    /// `true` when this call used Tab or Shift+Tab to move between panes.
+    ///
+    /// The caller drops widget focus at the end of the frame. egui decides
+    /// `focus_direction` from Tab in `begin_pass`, before this runs, so
+    /// `consume_key` cannot stop a menu or field from taking the key.
+    fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context, win_idx: usize) -> bool {
         if self.shortcuts_blocked(ctx) {
-            return;
+            return false;
         }
 
         let show_hidden = self.config.layout.show_hidden_files;
         let pane_count = visible_pane_count(self.config.layout.pane_orientation);
+        let mut pane_tab = false;
         let mut trigger_copy = false;
         let mut trigger_move = false;
         let mut trigger_mkdir = false;
@@ -1227,11 +1233,18 @@ impl AiCommanderApp {
                     // The step changes which pane is focused. It does not touch
                     // `marked_paths`, the cursor, or the anchor: the highlight
                     // stays the selection and the file-action target.
-                    win.active_pane = if shift {
-                        (win.active_pane + pane_count - 1) % pane_count
-                    } else {
-                        (win.active_pane + 1) % pane_count
-                    };
+                    // One pane has nowhere to go. The single-pane view draws
+                    // `active_pane.min(1)` and does not write that index back, so
+                    // a stored 2 still shows pane 1. Assigning `% 1` would store
+                    // 0 and change the folder on screen. Leave the stored index.
+                    pane_tab = true;
+                    if pane_count > 1 {
+                        win.active_pane = if shift {
+                            (win.active_pane + pane_count - 1) % pane_count
+                        } else {
+                            (win.active_pane + 1) % pane_count
+                        };
+                    }
                 } else if i.key_pressed(egui::Key::Enter) {
                     if let Some(entry) = tab.selected_entry().cloned() {
                         if entry.is_dir {
@@ -1300,6 +1313,7 @@ impl AiCommanderApp {
             let current_sel = self.selection_preview_entry(win_idx);
             self.preview.sync_with_selection(ctx, current_sel.as_ref());
         }
+        pane_tab
     }
 
     /// Windows whose results may still be shown.
@@ -4731,7 +4745,7 @@ impl AiCommanderApp {
                     self.end_searches_in_window(win_idx);
                     self.window_mgr.close_window(win_idx);
                 }
-                self.handle_keyboard_shortcuts(ctx, win_idx);
+                let pane_tab = self.handle_keyboard_shortcuts(ctx, win_idx);
 
                 egui::TopBottomPanel::top(chrome_id("top_bar_win", window_id)).show(ctx, |ui| {
                     crate::ui_kit::inert_behind_modal(ui, inert);
@@ -4759,6 +4773,11 @@ impl AiCommanderApp {
                                 ui.label(egui::RichText::new(handoff_notice(is_ko)).strong());
                             });
                         });
+                }
+                // Same as the root frame: a pane Tab must not leave a widget
+                // holding the keyboard, or the next Tab never reaches here.
+                if pane_tab {
+                    ctx.memory_mut(|mem| mem.stop_text_input());
                 }
                 ThemeEngine::render_chromeless_window_frame(ctx, border_color);
             });
@@ -5023,7 +5042,7 @@ impl AiCommanderApp {
             self.needle3.set_open_windows(&open);
             self.needle3.postpone_screen = true;
         }
-        self.handle_keyboard_shortcuts(ctx, 0);
+        let pane_tab = self.handle_keyboard_shortcuts(ctx, 0);
         // While a dialog is open, nothing behind it takes clicks, Tab or Enter.
         let inert = self.modal_open();
         let root_id = self.window_mgr.windows[0].window_id;
@@ -5227,6 +5246,19 @@ impl AiCommanderApp {
         // Commander Modal Dialogs
         self.render_modals(ctx);
         self.render_legacy_key_prompt(ctx);
+
+        // Tab that moved a pane was already recorded by egui as a widget-focus
+        // move, in `begin_pass`, before these panels were drawn. A menu button
+        // or the filter field takes that focus while the panels paint.
+        // `consume_key` does not clear `focus_direction`. Drop the focus here,
+        // after the panels, so the next frame's `wants_keyboard_input` is false
+        // and the next Tab still reaches the pane handler. A field the user
+        // already focused (path, search, rename) never sets `pane_tab`:
+        // `shortcuts_blocked` returns first, and that field's own Tab is left
+        // to egui.
+        if pane_tab {
+            ctx.memory_mut(|mem| mem.stop_text_input());
+        }
 
         // Secondary Multi-Window Viewports
         self.render_secondary_windows(ctx);
@@ -5583,7 +5615,9 @@ mod shortcut_guard_tests {
             events,
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| app.handle_keyboard_shortcuts(ctx, 0));
+        let _ = ctx.run(input, |ctx| {
+            let _ = app.handle_keyboard_shortcuts(ctx, 0);
+        });
     }
 
     fn open_consent(app: &mut AiCommanderApp) {
@@ -9203,7 +9237,9 @@ mod keyboard_scroll_tests {
             }],
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| app.handle_keyboard_shortcuts(ctx, win_idx));
+        let _ = ctx.run(input, |ctx| {
+            let _ = app.handle_keyboard_shortcuts(ctx, win_idx);
+        });
     }
 
     fn scroll_id(
@@ -12077,7 +12113,9 @@ mod range_selection_tests {
             }],
             ..Default::default()
         };
-        let _ = ctx.run(delete, |ctx| app.handle_keyboard_shortcuts(ctx, second));
+        let _ = ctx.run(delete, |ctx| {
+            let _ = app.handle_keyboard_shortcuts(ctx, second);
+        });
         let window_id = app.window_mgr.windows[second].window_id;
         match &app.modal {
             ModalDialog::ConfirmDelete {
@@ -12554,7 +12592,9 @@ mod range_selection_tests {
             }],
             ..Default::default()
         };
-        let _ = ctx.run(delete, |ctx| app.handle_keyboard_shortcuts(ctx, second));
+        let _ = ctx.run(delete, |ctx| {
+            let _ = app.handle_keyboard_shortcuts(ctx, second);
+        });
         assert!(matches!(app.modal, ModalDialog::ConfirmDelete { .. }));
         assert_eq!(
             app.window_mgr.close_window(second),
@@ -12823,7 +12863,9 @@ mod range_selection_tests {
             }],
             ..Default::default()
         };
-        let _ = ctx.run(down, |ctx| app.handle_keyboard_shortcuts(ctx, 0));
+        let _ = ctx.run(down, |ctx| {
+            let _ = app.handle_keyboard_shortcuts(ctx, 0);
+        });
         assert_eq!(marked(&app, 0, 0), ["c.txt", "d.txt"]);
         assert!(marked(&app, 1, 0).is_empty());
         assert_eq!(anchor_name(&app, 1, 0).as_deref(), Some("c.txt"));
@@ -12840,7 +12882,9 @@ mod range_selection_tests {
             }],
             ..Default::default()
         };
-        let _ = ctx.run(up, |ctx| app.handle_keyboard_shortcuts(ctx, 1));
+        let _ = ctx.run(up, |ctx| {
+            let _ = app.handle_keyboard_shortcuts(ctx, 1);
+        });
         assert_eq!(marked(&app, 1, 0), ["b.txt", "c.txt"]);
         assert_eq!(anchor_name(&app, 1, 0).as_deref(), Some("c.txt"));
         assert_eq!(marked(&app, 0, 0), ["c.txt", "d.txt"]);
@@ -12870,7 +12914,9 @@ mod range_selection_tests {
             }],
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| app.handle_keyboard_shortcuts(ctx, 0));
+        let _ = ctx.run(input, |ctx| {
+            let _ = app.handle_keyboard_shortcuts(ctx, 0);
+        });
         let marked_root = marked(&app, 0, 0);
         assert!(marked_root.len() > 3, "root range was {marked_root:?}");
         assert!(!marked_root.iter().any(|name| name == ".."));
@@ -12892,7 +12938,9 @@ mod range_selection_tests {
             }],
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| app.handle_keyboard_shortcuts(ctx, 1));
+        let _ = ctx.run(input, |ctx| {
+            let _ = app.handle_keyboard_shortcuts(ctx, 1);
+        });
         assert_eq!(marked(&app, 1, 0), ["a.txt"]);
         assert_eq!(marked(&app, 0, 0), marked_root);
         assert_eq!(cursor(&app, 0, 0), "e.txt");
@@ -13567,7 +13615,7 @@ mod range_selection_tests {
 /// cursor and not another pane's files.
 #[cfg(test)]
 mod pane_tab_cycle_tests {
-    use super::{visible_pane_count, AiCommanderApp, DeleteOrigin, ModalDialog};
+    use super::{AiCommanderApp, DeleteOrigin, ModalDialog};
     use crate::config::{AppConfig, PaneOrientation};
     use eframe::egui;
     use std::collections::HashSet;
@@ -13701,7 +13749,9 @@ mod pane_tab_cycle_tests {
             }],
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| app.handle_keyboard_shortcuts(ctx, 0));
+        let _ = ctx.run(input, |ctx| {
+            let _ = app.handle_keyboard_shortcuts(ctx, 0);
+        });
     }
 
     fn tab(app: &mut AiCommanderApp, shift: bool) {
@@ -13716,12 +13766,48 @@ mod pane_tab_cycle_tests {
         );
     }
 
-    fn step(active: usize, count: usize, backward: bool) -> usize {
-        if backward {
-            (active + count - 1) % count
-        } else {
-            (active + 1) % count
-        }
+    /// One painted frame of `frame()`, on a context that is kept across frames.
+    /// `key` is `None` for a frame with no key.
+    fn paint(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        key: Option<egui::Key>,
+        modifiers: egui::Modifiers,
+    ) {
+        let events = key
+            .map(|key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            })
+            .into_iter()
+            .collect();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            predicted_dt: 1.0 / 60.0,
+            modifiers,
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.frame(ctx));
+    }
+
+    fn paint_tab(app: &mut AiCommanderApp, ctx: &egui::Context, shift: bool) {
+        paint(
+            app,
+            ctx,
+            Some(egui::Key::Tab),
+            if shift {
+                egui::Modifiers::SHIFT
+            } else {
+                egui::Modifiers::NONE
+            },
+        );
     }
 
     /// The paths a selection-delete dialog is asking about, and which pane opened it.
@@ -13750,33 +13836,33 @@ mod pane_tab_cycle_tests {
 
     #[test]
     fn tab_and_shift_tab_cycle_the_panes_on_screen() {
-        let layouts = [
-            (PaneOrientation::SinglePane, 1usize),
-            (PaneOrientation::HorizontalDual, 2),
-            (PaneOrientation::VerticalDual, 2),
-            (PaneOrientation::TriplePane, 3),
+        // The first number is the pane before any key. Each later number is
+        // the pane after one Tab or Shift+Tab. These are written out, not
+        // computed from the production formula.
+        let cases: [(PaneOrientation, bool, &[usize]); 8] = [
+            (PaneOrientation::SinglePane, false, &[0, 0, 0, 0, 0]),
+            (PaneOrientation::SinglePane, true, &[0, 0, 0, 0, 0]),
+            (PaneOrientation::HorizontalDual, false, &[0, 1, 0, 1, 0]),
+            (PaneOrientation::HorizontalDual, true, &[0, 1, 0, 1, 0]),
+            (PaneOrientation::VerticalDual, false, &[0, 1, 0, 1, 0]),
+            (PaneOrientation::VerticalDual, true, &[0, 1, 0, 1, 0]),
+            (PaneOrientation::TriplePane, false, &[0, 1, 2, 0, 1]),
+            (PaneOrientation::TriplePane, true, &[0, 2, 1, 0, 2]),
         ];
-        for (orientation, count) in layouts {
-            assert_eq!(visible_pane_count(orientation), count);
-            for backward in [false, true] {
-                let (_tmp, mut app) = loaded(orientation);
-                let before = views(&app);
-                let mut active = 0;
-                // One step past a full wrap, so a third pane is not skipped.
-                for _ in 0..(count + 1) {
-                    tab(&mut app, backward);
-                    active = step(active, count, backward);
-                    assert_eq!(
-                        app.window_mgr.windows[0].active_pane, active,
-                        "{orientation:?} backward={backward}"
-                    );
-                    assert_eq!(
-                        views(&app),
-                        before,
-                        "{orientation:?} backward={backward} changed the selection"
-                    );
-                }
+        for (orientation, backward, expected) in cases {
+            let (_tmp, mut app) = loaded(orientation);
+            let before = views(&app);
+            let mut seen = vec![app.window_mgr.windows[0].active_pane];
+            for _ in 1..expected.len() {
+                tab(&mut app, backward);
+                seen.push(app.window_mgr.windows[0].active_pane);
+                assert_eq!(
+                    views(&app),
+                    before,
+                    "{orientation:?} backward={backward} changed the selection"
+                );
             }
+            assert_eq!(seen, expected, "{orientation:?} backward={backward}");
         }
 
         // Ctrl+Tab is not this shortcut. It stays on the pane it started on.
@@ -13856,5 +13942,110 @@ mod pane_tab_cycle_tests {
         assert_eq!(app.window_mgr.windows[0].active_pane, 2);
         assert_eq!(asked(&app), (2, vec!["d.txt".to_string()]));
         assert_eq!(views(&app), before);
+    }
+
+    /// Consecutive Tab through the real `frame()` path. Calling only
+    /// `handle_keyboard_shortcuts` never paints a widget, so it misses the
+    /// focus egui gives a menu or field on the same Tab.
+    #[test]
+    fn consecutive_tab_through_frame_cycles_three_panes() {
+        let ctx = egui::Context::default();
+        let (_tmp, mut app) = loaded(PaneOrientation::TriplePane);
+        let before = views(&app);
+        for _ in 0..2 {
+            paint(&mut app, &ctx, None, egui::Modifiers::NONE);
+        }
+        assert!(
+            ctx.memory(|mem| mem.focused().is_none()),
+            "a warm frame left a widget with the keyboard"
+        );
+        let mut seen = vec![app.window_mgr.windows[0].active_pane];
+        for _ in 0..3 {
+            paint_tab(&mut app, &ctx, false);
+            seen.push(app.window_mgr.windows[0].active_pane);
+            assert_eq!(views(&app), before);
+        }
+        assert_eq!(seen, vec![0, 1, 2, 0]);
+        assert!(
+            ctx.memory(|mem| mem.focused().is_none()),
+            "the last Tab left a widget with the keyboard"
+        );
+
+        let ctx = egui::Context::default();
+        let (_tmp, mut app) = loaded(PaneOrientation::TriplePane);
+        let before = views(&app);
+        for _ in 0..2 {
+            paint(&mut app, &ctx, None, egui::Modifiers::NONE);
+        }
+        let mut seen = vec![app.window_mgr.windows[0].active_pane];
+        for _ in 0..3 {
+            paint_tab(&mut app, &ctx, true);
+            seen.push(app.window_mgr.windows[0].active_pane);
+            assert_eq!(views(&app), before);
+        }
+        assert_eq!(seen, vec![0, 2, 1, 0]);
+        assert!(ctx.memory(|mem| mem.focused().is_none()));
+    }
+
+    /// One pane draws `active_pane.min(1)`. A stored 2 therefore shows pane 1.
+    /// Tab must not store 0, or that folder changes.
+    #[test]
+    fn single_pane_tab_keeps_the_folder_when_stored_index_is_two() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::fs::write(left.join("left.txt"), "l").unwrap();
+        std::fs::write(right.join("right.txt"), "r").unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.layout.pane_orientation = PaneOrientation::SinglePane;
+        let mut app = AiCommanderApp::with_config(left.clone(), cfg);
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .navigate_to(left.clone(), false);
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(right.clone(), false);
+        app.window_mgr.windows[0].active_pane = 2;
+        let shown = |app: &AiCommanderApp| {
+            let idx = app.window_mgr.windows[0].active_pane.min(1);
+            app.window_mgr.windows[0].panes[idx]
+                .active_tab()
+                .current_dir
+                .clone()
+        };
+        assert_eq!(shown(&app), right);
+
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            paint(&mut app, &ctx, None, egui::Modifiers::NONE);
+        }
+        paint_tab(&mut app, &ctx, false);
+        paint_tab(&mut app, &ctx, true);
+        assert_eq!(app.window_mgr.windows[0].active_pane, 2);
+        assert_eq!(shown(&app), right);
+    }
+
+    /// Tab inside a path field the user opened stays with egui. It does not
+    /// move the pane, and the frame does not clear that keyboard focus.
+    #[test]
+    fn tab_in_the_path_field_does_not_move_the_pane() {
+        let ctx = egui::Context::default();
+        let (_tmp, mut app) = loaded(PaneOrientation::TriplePane);
+        paint(&mut app, &ctx, None, egui::Modifiers::NONE);
+        let window_id = app.window_mgr.windows[0].window_id;
+        let edit_id = egui::Id::new(("aifm-path-edit", window_id, 0usize));
+        let field_id = edit_id.with("field");
+        ctx.data_mut(|data| data.insert_temp(edit_id, true));
+        ctx.memory_mut(|mem| mem.request_focus(field_id));
+        paint(&mut app, &ctx, None, egui::Modifiers::NONE);
+        assert_eq!(ctx.memory(|mem| mem.focused()), Some(field_id));
+        paint_tab(&mut app, &ctx, false);
+        assert_eq!(app.window_mgr.windows[0].active_pane, 0);
+        assert!(
+            ctx.memory(|mem| mem.focused().is_some()),
+            "Tab in the path field cleared keyboard focus"
+        );
     }
 }
