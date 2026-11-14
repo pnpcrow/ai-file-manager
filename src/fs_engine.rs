@@ -7866,6 +7866,7 @@ mod zip_tests {
             fn drop(&mut self) {
                 super::ZIP_BEFORE_DISCARD.with(|slot| slot.set(None));
                 super::clear_zip_test_hooks();
+                DROP_NOTES_READS.with(|slot| slot.set(0));
             }
         }
         let _clear = Clear;
@@ -7873,6 +7874,8 @@ mod zip_tests {
         let src = tmp.path().join("notes.txt");
         std::fs::write(&src, b"notes").unwrap();
         let dest = tmp.path().join("notes.txt.zip");
+        // This thread may have run another test. The count has to start here.
+        DROP_NOTES_READS.with(|slot| slot.set(0));
         super::fail_next_zip_finish_once();
         super::ZIP_BEFORE_DISCARD.with(|slot| slot.set(Some(assert_drop_wrote_notes)));
         let err = pack_to_zip(&[src], &dest).unwrap_err();
@@ -7880,12 +7883,23 @@ mod zip_tests {
             err.contains("zip finish failed"),
             "the first finish error was dropped: {err}"
         );
+        assert_eq!(
+            DROP_NOTES_READS.with(|slot| slot.get()),
+            1,
+            "the readable-archive check did not run once"
+        );
         assert!(!dest.exists(), "the archive Drop finished was left behind");
+    }
+
+    // This thread only. A process-wide counter would mix parallel tests.
+    thread_local! {
+        static DROP_NOTES_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     /// Drop has already finalized. `notes.txt` has to be readable before the
     /// guard deletes the file.
     fn assert_drop_wrote_notes(path: &std::path::Path) {
+        DROP_NOTES_READS.with(|slot| slot.set(slot.get().saturating_add(1)));
         let file = std::fs::File::open(path).expect("Drop left no archive to read");
         let mut archive = zip::ZipArchive::new(file).expect("Drop did not write an EOCD");
         let mut entry = archive
