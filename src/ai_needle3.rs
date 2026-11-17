@@ -604,6 +604,9 @@ pub struct Needle3Engine {
     /// and uses [`Instant::now`].
     /// The last conflict apply, so a refresh can name the path that remains.
     last_conflict: Option<ConflictOutcome>,
+    /// Times [`Self::apply_conflict_resolutions`] has run. A cut paste that
+    /// opened this list waits for the count to move before clearing the clipboard.
+    conflict_applies: u64,
     #[cfg(test)]
     notice_clock: Option<Instant>,
 }
@@ -661,6 +664,7 @@ impl Default for Needle3Engine {
             retired_ids: HashSet::new(),
             loaded_ids: HashSet::new(),
             last_conflict: None,
+            conflict_applies: 0,
             notice_save_error: None,
             notice_save_warned: false,
             notice_ko: true,
@@ -2350,6 +2354,19 @@ impl Needle3Engine {
         }
     }
 
+    /// How many times the conflict list has been applied.
+    pub fn conflict_applies(&self) -> u64 {
+        self.conflict_applies
+    }
+
+    /// Failed moves or copies in the last apply. Zero when none has run.
+    pub fn last_conflict_failures(&self) -> usize {
+        self.last_conflict
+            .as_ref()
+            .map(|outcome| outcome.failures.len())
+            .unwrap_or(0)
+    }
+
     pub fn apply_conflict_resolutions(&mut self, i18n: &I18n) -> usize {
         let mut resolved = 0usize;
         let mut skipped_changed = 0usize;
@@ -2445,6 +2462,7 @@ impl Needle3Engine {
             skipped_unidentified,
             &failed_names,
         );
+        self.conflict_applies = self.conflict_applies.saturating_add(1);
         self.post_notice(Post {
             kind: NoticeKind::ConflictResolved,
             class,
@@ -3639,7 +3657,7 @@ impl Needle3Engine {
         });
 
         if self.pending_conflicts.is_empty() {
-            ui.label(i18n.pick(["현재 대기 중인 파일 충돌이 없습니다. 파일 복사(F5)/이동(F6) 중 동일한 이름의 파일이 발견되면 SHA-256 해시, 이미지 지각 해시(aHash), 텍스트 단어 유사도(Jaccard), 수정 시각을 규칙으로 비교해 이곳에 처리 방법을 추천합니다. 위 버튼으로 현재 폴더 내 중복/복사본 충돌도 즉시 검사할 수 있습니다.", "No pending file conflicts. When a filename collision occurs during Copy (F5) or Move (F6), the app compares SHA-256, image average hash, text word overlap (Jaccard), and timestamps with fixed rules and recommends a resolution here. You can also click the button above to scan the current folder for duplicates.", "処理待ちの衝突はありません。コピー (F5) や移動 (F6) で同じ名前のファイルが見つかると、SHA-256、画像の平均ハッシュ、テキストの単語の重なり (Jaccard)、更新日時を決まったルールで比べ、ここで対処方法をおすすめします。上のボタンで現在のフォルダーの重複もすぐに検査できます。", "当前没有待处理的文件冲突。复制 (F5) 或移动 (F6) 时若发现同名文件，应用会按固定规则比较 SHA-256、图像平均哈希、文本词语重合度 (Jaccard) 和修改时间，并在此推荐处理方式。也可以点击上方按钮立即检查当前文件夹中的重复文件。", "No hay conflictos pendientes. Si al copiar (F5) o mover (F6) aparece un archivo con el mismo nombre, la aplicación compara SHA-256, el hash medio de la imagen, las palabras en común del texto (Jaccard) y las fechas con reglas fijas, y aquí recomienda qué hacer. También puedes usar el botón de arriba para buscar duplicados en la carpeta actual.", "Keine offenen Dateikonflikte. Stößt Kopieren (F5) oder Verschieben (F6) auf eine gleichnamige Datei, vergleicht die App SHA-256, den mittleren Bild-Hash, gemeinsame Wörter im Text (Jaccard) und Zeitstempel nach festen Regeln und empfiehlt hier eine Lösung. Mit der Schaltfläche oben kannst du den aktuellen Ordner auch gleich nach Duplikaten durchsuchen."]));
+            ui.label(i18n.pick(["현재 대기 중인 파일 충돌이 없습니다. 붙여넣기나 옆 탭으로 복사(Ctrl+F5)·이동(Ctrl+F6) 중 동일한 이름의 파일이 발견되면 SHA-256 해시, 이미지 지각 해시(aHash), 텍스트 단어 유사도(Jaccard), 수정 시각을 규칙으로 비교해 이곳에 처리 방법을 추천합니다. 위 버튼으로 현재 폴더 내 중복/복사본 충돌도 즉시 검사할 수 있습니다.", "No pending file conflicts. When a filename collision occurs during paste or a copy (Ctrl+F5) or move (Ctrl+F6) to the other tab, the app compares SHA-256, image average hash, text word overlap (Jaccard), and timestamps with fixed rules and recommends a resolution here. You can also click the button above to scan the current folder for duplicates.", "処理待ちの衝突はありません。貼り付けや隣のタブへのコピー (Ctrl+F5)・移動 (Ctrl+F6) で同じ名前のファイルが見つかると、SHA-256、画像の平均ハッシュ、テキストの単語の重なり (Jaccard)、更新日時を決まったルールで比べ、ここで対処方法をおすすめします。上のボタンで現在のフォルダーの重複もすぐに検査できます。", "当前没有待处理的文件冲突。粘贴，或复制到旁边的标签页 (Ctrl+F5)、移动 (Ctrl+F6) 时若发现同名文件，应用会按固定规则比较 SHA-256、图像平均哈希、文本词语重合度 (Jaccard) 和修改时间，并在此推荐处理方式。也可以点击上方按钮立即检查当前文件夹中的重复文件。", "No hay conflictos pendientes. Si al pegar, o al copiar (Ctrl+F5) o mover (Ctrl+F6) a la otra pestaña, aparece un archivo con el mismo nombre, la aplicación compara SHA-256, el hash medio de la imagen, las palabras en común del texto (Jaccard) y las fechas con reglas fijas, y aquí recomienda qué hacer. También puedes usar el botón de arriba para buscar duplicados en la carpeta actual.", "Keine offenen Dateikonflikte. Stößt Einfügen oder Kopieren (Strg+F5) oder Verschieben (Strg+F6) in den anderen Tab auf eine gleichnamige Datei, vergleicht die App SHA-256, den mittleren Bild-Hash, gemeinsame Wörter im Text (Jaccard) und Zeitstempel nach festen Regeln und empfiehlt hier eine Lösung. Mit der Schaltfläche oben kannst du den aktuellen Ordner auch gleich nach Duplikaten durchsuchen."]));
             return false;
         }
 

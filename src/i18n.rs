@@ -170,15 +170,119 @@ impl I18n {
         }
     }
 
-    pub fn fn_f6_move(&self) -> &'static str {
+    pub fn fn_f6_cut(&self) -> &'static str {
         match self.lang {
-            Language::Korean => "F6 이동/이름변경",
-            Language::English => "F6 Move/Rename",
-            Language::Japanese => "F6 移動/名前変更",
-            Language::ChineseSimplified => "F6 移动/重命名",
-            Language::Spanish => "F6 Mover/Renombrar",
-            Language::German => "F6 Bewegen/Umbenennen",
+            Language::Korean => "F6 잘라내기",
+            Language::English => "F6 Cut",
+            Language::Japanese => "F6 切り取り",
+            Language::ChineseSimplified => "F6 剪切",
+            Language::Spanish => "F6 Cortar",
+            Language::German => "F6 Ausschneiden",
         }
+    }
+
+    /// Edit menu and the file-list menu. F5 and Ctrl+C are the same copy.
+    pub fn menu_copy(&self) -> &'static str {
+        self.pick([
+            "복사 (F5 / Ctrl+C)",
+            "Copy (F5 / Ctrl+C)",
+            "コピー (F5 / Ctrl+C)",
+            "复制 (F5 / Ctrl+C)",
+            "Copiar (F5 / Ctrl+C)",
+            "Kopieren (F5 / Strg+C)",
+        ])
+    }
+
+    /// F6 and Ctrl+X put the selection on the clipboard as a cut.
+    pub fn menu_cut(&self) -> &'static str {
+        self.pick([
+            "잘라내기 (F6 / Ctrl+X)",
+            "Cut (F6 / Ctrl+X)",
+            "切り取り (F6 / Ctrl+X)",
+            "剪切 (F6 / Ctrl+X)",
+            "Cortar (F6 / Ctrl+X)",
+            "Ausschneiden (F6 / Strg+X)",
+        ])
+    }
+
+    /// Ctrl+V pastes into the folder of the active pane.
+    pub fn menu_paste(&self) -> &'static str {
+        self.pick([
+            "붙여넣기 (Ctrl+V)",
+            "Paste (Ctrl+V)",
+            "貼り付け (Ctrl+V)",
+            "粘贴 (Ctrl+V)",
+            "Pegar (Ctrl+V)",
+            "Einfügen (Strg+V)",
+        ])
+    }
+
+    /// Ctrl+F5, the direct copy F5 used to do.
+    pub fn menu_copy_to_other_tab(&self) -> &'static str {
+        self.pick([
+            "옆 탭으로 복사 (Ctrl+F5)",
+            "Copy to the Other Tab (Ctrl+F5)",
+            "隣のタブへコピー (Ctrl+F5)",
+            "复制到旁边的标签页 (Ctrl+F5)",
+            "Copiar a la otra pestaña (Ctrl+F5)",
+            "In den anderen Tab kopieren (Strg+F5)",
+        ])
+    }
+
+    /// Ctrl+F6, the direct move F6 used to do.
+    pub fn menu_move_to_other_tab(&self) -> &'static str {
+        self.pick([
+            "옆 탭으로 이동 (Ctrl+F6)",
+            "Move to the Other Tab (Ctrl+F6)",
+            "隣のタブへ移動 (Ctrl+F6)",
+            "移动到旁边的标签页 (Ctrl+F6)",
+            "Mover a la otra pestaña (Ctrl+F6)",
+            "In den anderen Tab verschieben (Strg+F6)",
+        ])
+    }
+
+    pub fn status_clipboard_copied(&self, count: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("클립보드에 {count}개 항목을 복사했습니다"),
+            Language::English => format!("Copied {count} item(s) to the clipboard"),
+            Language::Japanese => format!("クリップボードに {count} 件コピーしました"),
+            Language::ChineseSimplified => format!("已将 {count} 个项目复制到剪贴板"),
+            Language::Spanish => format!("Se copiaron {count} elementos al portapapeles"),
+            Language::German => format!("{count} Elemente in die Zwischenablage kopiert"),
+        }
+    }
+
+    pub fn status_clipboard_cut(&self, count: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("클립보드에 {count}개 항목을 잘라 냈습니다"),
+            Language::English => format!("Cut {count} item(s) to the clipboard"),
+            Language::Japanese => format!("クリップボードに {count} 件切り取りました"),
+            Language::ChineseSimplified => format!("已将 {count} 个项目剪切到剪贴板"),
+            Language::Spanish => format!("Se cortaron {count} elementos al portapapeles"),
+            Language::German => format!("{count} Elemente in die Zwischenablage ausgeschnitten"),
+        }
+    }
+
+    pub fn status_clipboard_empty(&self) -> &'static str {
+        self.pick([
+            "클립보드에 붙여넣을 파일이 없습니다",
+            "The clipboard has no files to paste",
+            "クリップボードに貼り付けるファイルがありません",
+            "剪贴板中没有可粘贴的文件",
+            "El portapapeles no tiene archivos para pegar",
+            "Die Zwischenablage enthält keine Dateien zum Einfügen",
+        ])
+    }
+
+    pub fn status_clipboard_failed(&self) -> &'static str {
+        self.pick([
+            "클립보드를 열지 못했습니다",
+            "Could not use the clipboard",
+            "クリップボードを使えませんでした",
+            "无法使用剪贴板",
+            "No se pudo usar el portapapeles",
+            "Die Zwischenablage ließ sich nicht verwenden",
+        ])
     }
 
     pub fn fn_f7_mkdir(&self) -> &'static str {
@@ -3418,6 +3522,46 @@ mod u2_tests {
             for b in &kept[i + 1..] {
                 assert_ne!(a, b);
             }
+        }
+    }
+
+    /// Menu labels name the keys that actually perform them.
+    #[test]
+    fn clipboard_menus_name_the_keys_they_run() {
+        for lang in Language::all() {
+            let i18n = I18n::new(*lang);
+            let ctrl = if *lang == Language::German {
+                "Strg"
+            } else {
+                "Ctrl"
+            };
+            let copy = i18n.menu_copy();
+            let cut = i18n.menu_cut();
+            let paste = i18n.menu_paste();
+            let copy_tab = i18n.menu_copy_to_other_tab();
+            let move_tab = i18n.menu_move_to_other_tab();
+            assert!(copy.contains("F5"), "{lang:?} {copy}");
+            assert!(copy.contains(&format!("{ctrl}+C")), "{lang:?} {copy}");
+            assert!(cut.contains("F6"), "{lang:?} {cut}");
+            assert!(cut.contains(&format!("{ctrl}+X")), "{lang:?} {cut}");
+            assert!(paste.contains(&format!("{ctrl}+V")), "{lang:?} {paste}");
+            assert!(
+                !paste.contains("F5") && !paste.contains("F6"),
+                "{lang:?} {paste}"
+            );
+            assert!(
+                copy_tab.contains(&format!("{ctrl}+F5")),
+                "{lang:?} {copy_tab}"
+            );
+            assert!(
+                move_tab.contains(&format!("{ctrl}+F6")),
+                "{lang:?} {move_tab}"
+            );
+            assert!(i18n.fn_f5_copy().contains("F5"), "{lang:?}");
+            assert!(i18n.fn_f6_cut().contains("F6"), "{lang:?}");
+            assert!(!move_tab.contains("Rename") && !move_tab.contains("이름변경"));
+            assert!(!move_tab.contains("Renombrar") && !move_tab.contains("Umbenennen"));
+            assert!(!move_tab.contains("名前変更") && !move_tab.contains("重命名"));
         }
     }
 }
