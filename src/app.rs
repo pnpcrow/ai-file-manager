@@ -15807,7 +15807,7 @@ mod single_pane_copy_tests {
             .add_connection(crate::config::ConnectionPreset::Ollama);
         app.config.ai.set_route(
             crate::ai_connection::AiFeature::Script,
-            crate::config::FeatureRoute::External(id),
+            crate::config::FeatureRoute::External(id.clone()),
         );
         app.large_ai.prompt_input = "정리해 줘".to_string();
         app.ai_panel_open = true;
@@ -15891,21 +15891,32 @@ mod single_pane_copy_tests {
             script.contains("Opposite Target Pane Directory"),
             "two panes left the opposite folder out of the AI prompt"
         );
-        let plan = crate::ai_agent::ScriptPayload::new(
-            crate::ai_agent::Ask::Plan,
-            "p",
-            &visible,
-            app.target_dir(0).as_deref(),
-            &[],
-        )
-        .system;
+        // The script strings above are built here. The plan is what the open
+        // panel draws: `render_ai_panel` passes `target_dir` into that preview.
+        app.config.ai.set_route(
+            crate::ai_connection::AiFeature::Script,
+            crate::config::FeatureRoute::External(id),
+        );
+        app.config.ai.script_execution_experimental = false;
+        app.large_ai.prompt_input = "정리해 줘".to_string();
+        let two_pane = panel_text(&mut app, &ctx);
         assert!(
-            plan.contains(&hidden_text),
-            "two panes left the other folder out of the plan"
+            two_pane.contains("Working folder:"),
+            "the open AI panel did not show the two-pane plan"
+        );
+        // The other pane's tab also names its folder, so the path is read on
+        // the preview line, not anywhere in the window.
+        let plan_line = two_pane
+            .lines()
+            .find(|line| line.contains("Opposite pane folder"))
+            .unwrap_or("");
+        assert!(
+            plan_line.contains(&hidden_text),
+            "the open AI panel left the other folder out of the plan"
         );
         assert!(
-            plan.contains("Opposite pane folder"),
-            "two panes left the opposite folder out of the plan"
+            two_pane.contains("Opposite pane folder"),
+            "the open AI panel left the opposite folder out of the plan"
         );
         let (_, code) = crate::ai_agent::synthesize_local_agent_script(
             "안녕",
