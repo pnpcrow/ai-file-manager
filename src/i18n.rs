@@ -2193,17 +2193,6 @@ impl I18n {
         ])
     }
 
-    pub fn mode_commander3(&self) -> &'static str {
-        self.pick([
-            "커맨더 (3창)",
-            "Commander (3 panes)",
-            "コマンダー (3 画面)",
-            "三栏 (3 窗格)",
-            "Comandante (3 paneles)",
-            "Commander (3 Bereiche)",
-        ])
-    }
-
     pub fn theme_light(&self) -> &'static str {
         self.pick([
             "밝은 테마",
@@ -3141,7 +3130,6 @@ mod u2_tests {
             I18n::status_delete_tab_missing,
             I18n::mode_explorer,
             I18n::mode_commander,
-            I18n::mode_commander3,
             I18n::theme_light,
             I18n::theme_dark,
             I18n::theme_toggle,

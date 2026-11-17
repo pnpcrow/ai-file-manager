@@ -944,7 +944,7 @@ impl AiCommanderApp {
         let Some(win) = self.window_mgr.windows.get(win_idx) else {
             return;
         };
-        let pane = win.active_pane.min(2);
+        let pane = win.active_pane.min(1);
         let window_id = win.window_id;
         let tab_id = win.panes[pane].active_tab().id;
         self.modal = ModalDialog::ConfirmDelete {
@@ -1107,6 +1107,10 @@ impl AiCommanderApp {
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context, win_idx: usize) {
         if self.shortcuts_blocked(ctx) {
             return;
+        }
+        let single = self.config.layout.pane_orientation == PaneOrientation::SinglePane;
+        if let Some(win) = self.window_mgr.windows.get_mut(win_idx) {
+            win.clamp_active_pane(single);
         }
 
         let show_hidden = self.config.layout.show_hidden_files;
@@ -3006,12 +3010,13 @@ impl AiCommanderApp {
 
     fn render_commander_panes(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, win_idx: usize) {
         let orientation = self.config.layout.pane_orientation;
+        let single = orientation == PaneOrientation::SinglePane;
+        self.window_mgr.windows[win_idx].clamp_active_pane(single);
         let avail = ui.available_size();
 
         match orientation {
             PaneOrientation::SinglePane => {
-                let active_pane = self.window_mgr.windows[win_idx].active_pane.min(1);
-                self.render_single_pane(ui, ctx, win_idx, active_pane);
+                self.render_single_pane(ui, ctx, win_idx, 0);
             }
             PaneOrientation::HorizontalDual => {
                 ui.columns(2, |cols| {
@@ -3027,13 +3032,6 @@ impl AiCommanderApp {
                 ui.separator();
                 ui.allocate_ui(egui::vec2(avail.x, half_h), |ui| {
                     self.render_single_pane(ui, ctx, win_idx, 1);
-                });
-            }
-            PaneOrientation::TriplePane => {
-                ui.columns(3, |cols| {
-                    self.render_single_pane(&mut cols[0], ctx, win_idx, 0);
-                    self.render_single_pane(&mut cols[1], ctx, win_idx, 1);
-                    self.render_single_pane(&mut cols[2], ctx, win_idx, 2);
                 });
             }
         }
@@ -5258,7 +5256,7 @@ fn relaunch(exe: std::io::Result<PathBuf>, dir: Option<PathBuf>) -> Option<std::
 #[cfg(test)]
 fn selection_delete_dialog(app: &AiCommanderApp, targets: Vec<PathBuf>) -> ModalDialog {
     let win = &app.window_mgr.windows[0];
-    let pane = win.active_pane.min(2);
+    let pane = win.active_pane.min(1);
     ModalDialog::ConfirmDelete {
         targets,
         source: DeleteOrigin::Selection,
@@ -5874,11 +5872,11 @@ mod modal_focus_tests {
     #[test]
     fn the_screen_behind_the_consent_is_inert() {
         use DockPosition::{Bottom, Floating, Hidden, Top};
-        use PaneOrientation::{HorizontalDual, SinglePane, TriplePane};
+        use PaneOrientation::{HorizontalDual, SinglePane, VerticalDual};
         for (tty, panes, ai) in [
             (Bottom, HorizontalDual, true),
             (Top, SinglePane, true),
-            (Floating, TriplePane, false),
+            (Floating, VerticalDual, false),
             (Hidden, SinglePane, false),
         ] {
             let (_tmp, mut app) = app_in(tty, panes, ai);
@@ -5998,7 +5996,7 @@ mod modal_focus_tests {
         app.ai_settings.open = false;
         let file = tmp.path().join("files").join("a.txt");
         let win = &app.window_mgr.windows[0];
-        let pane = win.active_pane.min(2);
+        let pane = win.active_pane.min(1);
         let window_id = win.window_id;
         let tab_id = win.panes[pane].active_tab().id;
         let delete = || super::ModalDialog::ConfirmDelete {

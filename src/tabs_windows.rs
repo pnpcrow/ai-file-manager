@@ -468,49 +468,54 @@ impl PaneState {
 pub struct CommanderWindow {
     pub window_id: usize,
     pub title: String,
-    pub panes: [PaneState; 3], // 0: Left, 1: Right, 2: Third (for TriplePane mode)
-    pub active_pane: usize,    // 0, 1, or 2
+    /// Left pane, then right pane.
+    pub panes: [PaneState; 2],
+    /// `0` or `1`. A single pane on screen uses `0`.
+    pub active_pane: usize,
     pub open: bool,
 }
 
 impl CommanderWindow {
-    pub fn new(
-        window_id: usize,
-        title: String,
-        left_tab: TabState,
-        right_tab: TabState,
-        third_tab: TabState,
-    ) -> Self {
+    pub fn new(window_id: usize, title: String, left_tab: TabState, right_tab: TabState) -> Self {
         Self {
             window_id,
             title,
-            panes: [
-                PaneState::new(left_tab),
-                PaneState::new(right_tab),
-                PaneState::new(third_tab),
-            ],
+            panes: [PaneState::new(left_tab), PaneState::new(right_tab)],
             active_pane: 0,
             open: true,
         }
     }
 
+    /// Keeps [`Self::active_pane`] in `0..=1`. One pane on screen uses `0`.
+    pub fn clamp_active_pane(&mut self, single: bool) {
+        self.active_pane = if single { 0 } else { self.active_pane.min(1) };
+    }
+
     pub fn active_pane(&self) -> &PaneState {
-        &self.panes[self.active_pane.min(2)]
+        &self.panes[self.active_pane.min(1)]
     }
 
     pub fn active_pane_mut(&mut self) -> &mut PaneState {
-        let idx = self.active_pane.min(2);
-        &mut self.panes[idx]
+        self.active_pane = self.active_pane.min(1);
+        &mut self.panes[self.active_pane]
     }
 
+    /// The other of the two panes. Copy and move land here.
     pub fn target_pane(&self) -> &PaneState {
-        let target_idx = if self.active_pane == 0 { 1 } else { 0 };
-        &self.panes[target_idx]
+        &self.panes[self.other_pane()]
     }
 
     pub fn target_pane_mut(&mut self) -> &mut PaneState {
-        let target_idx = if self.active_pane == 0 { 1 } else { 0 };
-        &mut self.panes[target_idx]
+        let idx = self.other_pane();
+        &mut self.panes[idx]
+    }
+
+    fn other_pane(&self) -> usize {
+        if self.active_pane.min(1) == 0 {
+            1
+        } else {
+            0
+        }
     }
 
     pub fn refresh_all(&mut self, show_hidden: bool) {
@@ -590,16 +595,15 @@ impl WindowManager {
     ) -> usize {
         let win_id = self.next_window_id;
         self.next_window_id += 1;
-        let t1 = TabState::new(self.alloc_tab_id(), left_dir.clone(), show_hidden);
+        let t1 = TabState::new(self.alloc_tab_id(), left_dir, show_hidden);
         let t2 = TabState::new(self.alloc_tab_id(), right_dir, show_hidden);
-        let t3 = TabState::new(self.alloc_tab_id(), left_dir, show_hidden);
         let title = if win_id == 0 {
             "AI Commander - Main Window".to_string()
         } else {
             format!("AI Commander - Window #{}", win_id + 1)
         };
         self.windows
-            .push(CommanderWindow::new(win_id, title, t1, t2, t3));
+            .push(CommanderWindow::new(win_id, title, t1, t2));
         win_id
     }
 
@@ -633,7 +637,10 @@ impl WindowManager {
         let Some(win) = self.windows.get_mut(win_idx) else {
             return false;
         };
-        if from_pane >= 3 || to_pane >= 3 || tab_idx >= win.panes[from_pane].tabs.len() {
+        if from_pane >= win.panes.len()
+            || to_pane >= win.panes.len()
+            || tab_idx >= win.panes[from_pane].tabs.len()
+        {
             return false;
         }
 
@@ -676,8 +683,8 @@ impl WindowManager {
         if from_win_idx >= self.windows.len() || to_win_idx >= self.windows.len() {
             return false;
         }
-        if from_pane >= 3
-            || to_pane >= 3
+        if from_pane >= self.windows[from_win_idx].panes.len()
+            || to_pane >= self.windows[to_win_idx].panes.len()
             || tab_idx >= self.windows[from_win_idx].panes[from_pane].tabs.len()
         {
             return false;
@@ -716,7 +723,7 @@ impl WindowManager {
         show_hidden: bool,
     ) -> Option<usize> {
         if from_win_idx >= self.windows.len()
-            || from_pane >= 3
+            || from_pane >= self.windows[from_win_idx].panes.len()
             || tab_idx >= self.windows[from_win_idx].panes[from_pane].tabs.len()
         {
             return None;
