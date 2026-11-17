@@ -4128,9 +4128,13 @@ fn commit_rename_batch(pairs: &[(PathBuf, PathBuf)]) -> RenameBatch {
 }
 
 /// `move_path` only when `dst` is free. Unix rename replaces an existing file,
-/// and the copy fallback overwrites on every platform.
+/// and the copy fallback overwrites on every platform. The same path is already
+/// the file, so it is not a move into itself.
 fn rename_onto_free(src: &Path, dst: &Path) -> Result<(), String> {
-    if !paths_equal(src, dst) && dst.exists() {
+    if paths_equal(src, dst) {
+        return Ok(());
+    }
+    if dst.exists() {
         return Err(format!("refuse to replace {}", dst.display()));
     }
     move_path(src, dst)

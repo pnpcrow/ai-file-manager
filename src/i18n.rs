@@ -274,6 +274,18 @@ impl I18n {
         ])
     }
 
+    /// A folder was pasted or moved onto itself or into a folder inside it.
+    pub fn status_copy_into_itself(&self) -> &'static str {
+        self.pick([
+            "폴더를 자기 자신이나 그 안에 있는 폴더로는 복사하거나 옮길 수 없습니다",
+            "A folder cannot be copied or moved into itself or into a folder inside it",
+            "フォルダーを自分自身やその中のフォルダーへコピー・移動することはできません",
+            "不能将文件夹复制或移动到自身或其内部的文件夹",
+            "No se puede copiar ni mover una carpeta a sí misma ni a una carpeta que está dentro",
+            "Ein Ordner kann nicht in sich selbst oder in einen Unterordner kopiert oder verschoben werden",
+        ])
+    }
+
     pub fn status_clipboard_failed(&self) -> &'static str {
         self.pick([
             "클립보드를 열지 못했습니다",
@@ -3562,6 +3574,21 @@ mod u2_tests {
             assert!(!move_tab.contains("Rename") && !move_tab.contains("이름변경"));
             assert!(!move_tab.contains("Renombrar") && !move_tab.contains("Umbenennen"));
             assert!(!move_tab.contains("名前変更") && !move_tab.contains("重命名"));
+        }
+        let into_itself = [
+            "폴더를 자기 자신이나 그 안에 있는 폴더로는 복사하거나 옮길 수 없습니다",
+            "A folder cannot be copied or moved into itself or into a folder inside it",
+            "フォルダーを自分自身やその中のフォルダーへコピー・移動することはできません",
+            "不能将文件夹复制或移动到自身或其内部的文件夹",
+            "No se puede copiar ni mover una carpeta a sí misma ni a una carpeta que está dentro",
+            "Ein Ordner kann nicht in sich selbst oder in einen Unterordner kopiert oder verschoben werden",
+        ];
+        for (index, lang) in ALL.iter().enumerate() {
+            assert_eq!(
+                I18n::new(*lang).status_copy_into_itself(),
+                into_itself[index],
+                "{lang:?}"
+            );
         }
     }
 }

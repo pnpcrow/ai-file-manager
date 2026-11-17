@@ -304,6 +304,10 @@ pub fn decode_hdrop(bytes: &[u8]) -> Result<Vec<PathBuf>, HdropError> {
         return Err(HdropError::Truncated);
     }
     let offset = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    // `pFiles` points at the first path. A value inside the header is not a list.
+    if offset < HDROP_HEADER_LEN {
+        return Ok(Vec::new());
+    }
     if offset > bytes.len() {
         return Err(HdropError::BadOffset);
     }
@@ -771,6 +775,17 @@ mod tests {
             decode_hdrop(bytes).unwrap(),
             vec![PathBuf::from(r"C:\a.txt")]
         );
+    }
+
+    #[test]
+    fn an_hdrop_whose_offset_is_inside_the_header_is_empty() {
+        // pFiles = 4, which is less than the 20-byte DROPFILES header.
+        // Without that check the narrow list starting at byte 4 is "A".
+        let bytes: &[u8] = &[
+            4, 0, 0, 0, // pFiles
+            b'A', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // fWide = 0
+        ];
+        assert_eq!(decode_hdrop(bytes).unwrap(), Vec::<PathBuf>::new());
     }
 
     #[test]

@@ -351,11 +351,146 @@ pub fn list_available_drives() -> Vec<PathBuf> {
     drives
 }
 
+/// The copy or move was refused because the destination is the source,
+/// or a folder inside the source.
+pub const COPIED_INTO_ITSELF: &str = "cannot copy or move an item into itself";
+
+/// `dst` is `src`, or a folder inside `src`, after `.` and `..` are folded
+/// and the existing prefix is canonicalized. A trailing separator does not
+/// make them different. On Windows the comparison ignores letter case.
+pub fn destination_is_inside_source(src: &Path, dst: &Path) -> bool {
+    let src_norm = normalized_copy_path(src);
+    let dst_norm = normalized_copy_path(dst);
+    let src_parts = folded_components(&src_norm);
+    let dst_parts = folded_components(&dst_norm);
+    dst_parts.len() >= src_parts.len() && dst_parts[..src_parts.len()] == src_parts[..]
+}
+
+fn folded_components(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|component| {
+            let text = component.as_os_str().to_string_lossy().into_owned();
+            #[cfg(windows)]
+            {
+                text.to_lowercase()
+            }
+            #[cfg(not(windows))]
+            {
+                text
+            }
+        })
+        .collect()
+}
+
+fn normalized_copy_path(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|dir| dir.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let collapsed = collapse_dot_components(&absolute);
+    canonical_existing_prefix(&collapsed).unwrap_or(collapsed)
+}
+
+fn collapse_dot_components(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push(component);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn canonical_existing_prefix(path: &Path) -> Option<PathBuf> {
+    let mut existing = path;
+    let mut rest = Vec::new();
+    loop {
+        if existing.as_os_str().is_empty() {
+            return None;
+        }
+        if fs::symlink_metadata(existing).is_ok() {
+            break;
+        }
+        rest.push(existing.file_name()?.to_os_string());
+        existing = existing.parent()?;
+    }
+    let mut out = dunce::canonicalize(existing).ok()?;
+    for part in rest.into_iter().rev() {
+        out.push(part);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+thread_local! {
+    static COPY_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static COPY_DEPTH_LIMIT: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+}
+
+/// Stops a recursive copy after `limit` entries so a missing self-copy check
+/// cannot hang a test. Production leaves the limit unset.
+#[cfg(test)]
+pub(crate) struct CopyDepthLimit {
+    previous: u32,
+}
+
+#[cfg(test)]
+impl CopyDepthLimit {
+    pub(crate) fn set(limit: u32) -> Self {
+        let previous = COPY_DEPTH_LIMIT.with(|slot| slot.replace(limit));
+        Self { previous }
+    }
+}
+
+#[cfg(test)]
+impl Drop for CopyDepthLimit {
+    fn drop(&mut self) {
+        COPY_DEPTH_LIMIT.with(|slot| slot.set(self.previous));
+    }
+}
+
+struct CopyDepth;
+
+impl CopyDepth {
+    fn enter() -> Result<Self, String> {
+        #[cfg(test)]
+        {
+            let depth = COPY_DEPTH.with(|slot| slot.get());
+            let limit = COPY_DEPTH_LIMIT.with(|slot| slot.get());
+            if depth >= limit {
+                return Err("copy depth limit".to_string());
+            }
+            COPY_DEPTH.with(|slot| slot.set(depth + 1));
+        }
+        Ok(Self)
+    }
+}
+
+#[cfg(test)]
+impl Drop for CopyDepth {
+    fn drop(&mut self) {
+        COPY_DEPTH.with(|slot| slot.set(slot.get().saturating_sub(1)));
+    }
+}
+
 // Core File Operations
 pub fn copy_path_recursive(src: &Path, dst: &Path) -> Result<u64, String> {
     if !src.exists() {
         return Err(format!("Source does not exist: {}", src.display()));
     }
+    if destination_is_inside_source(src, dst) {
+        return Err(COPIED_INTO_ITSELF.to_string());
+    }
+    let _depth = CopyDepth::enter()?;
     // `fs::copy` follows a symlink and would overwrite the other file. Write
     // the copy beside the link first. `rename` then replaces the link itself
     // and does not follow it. A failed copy deletes only that temporary name,
@@ -3101,6 +3236,9 @@ pub fn move_path(src: &Path, dst: &Path) -> Result<(), String> {
     if !src.exists() {
         return Err(format!("Source does not exist: {}", src.display()));
     }
+    if destination_is_inside_source(src, dst) {
+        return Err(COPIED_INTO_ITSELF.to_string());
+    }
     if fs::rename(src, dst).is_ok() {
         return Ok(());
     }
@@ -5110,6 +5248,34 @@ mod listed_entry_tests {
         move_path(&src, &dst).unwrap();
         assert!(!src.exists());
         assert_eq!(fs::read(&dst).unwrap(), b"new");
+    }
+
+    /// A folder copied or moved into itself is refused. The depth cap stops
+    /// the test if that check is removed and the copy starts nesting.
+    #[test]
+    fn copying_or_moving_a_folder_into_itself_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("A");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("note.txt"), b"keep").unwrap();
+        let dest = src.join("sub");
+        let _limit = CopyDepthLimit::set(4);
+
+        let err = copy_path_recursive(&src, &dest).unwrap_err();
+        assert_eq!(err, COPIED_INTO_ITSELF);
+        assert!(!dest.exists(), "the refused copy created A/sub");
+        assert_eq!(fs::read(src.join("note.txt")).unwrap(), b"keep");
+
+        let dotted = src.join(".").join("sub");
+        let err = copy_path_recursive(&src, &dotted).unwrap_err();
+        assert_eq!(err, COPIED_INTO_ITSELF);
+        assert!(!dest.exists());
+
+        let err = move_path(&src, &dest).unwrap_err();
+        assert_eq!(err, COPIED_INTO_ITSELF);
+        assert!(src.join("note.txt").is_file(), "the cut removed A");
+        assert!(!dest.exists(), "the refused move created A/sub");
+        assert_eq!(fs::read(src.join("note.txt")).unwrap(), b"keep");
     }
 
     #[cfg(unix)]
