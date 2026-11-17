@@ -500,14 +500,23 @@ impl CommanderWindow {
         &mut self.panes[self.active_pane]
     }
 
-    /// The other of the two panes. Copy and move land here.
-    pub fn target_pane(&self) -> &PaneState {
-        &self.panes[self.other_pane()]
+    /// The other pane, when both panes are on screen.
+    /// One pane has no copy or move destination.
+    pub fn target_pane(&self, single: bool) -> Option<&PaneState> {
+        if single {
+            None
+        } else {
+            Some(&self.panes[self.other_pane()])
+        }
     }
 
-    pub fn target_pane_mut(&mut self) -> &mut PaneState {
-        let idx = self.other_pane();
-        &mut self.panes[idx]
+    pub fn target_pane_mut(&mut self, single: bool) -> Option<&mut PaneState> {
+        if single {
+            None
+        } else {
+            let idx = self.other_pane();
+            Some(&mut self.panes[idx])
+        }
     }
 
     fn other_pane(&self) -> usize {
