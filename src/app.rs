@@ -356,6 +356,21 @@ pub struct AiCommanderApp {
     /// The file list's real [`egui::ScrollArea`] id and the viewport measured
     /// last frame. The id comes from [`egui::scroll_area::ScrollAreaOutput`].
     pane_list_view: HashMap<(usize, usize), PaneListView>,
+    /// Active pane at the end of the switch-key chain, before the second clamp.
+    /// `None` when a text field ate the key. Tests read this.
+    #[cfg(test)]
+    pane_right_after_keys: Option<usize>,
+    /// Active pane after the second clamp, before F5/F6 and before the draw.
+    /// `None` when that clamp did not run. Tests read this.
+    #[cfg(test)]
+    pane_after_key_clamp: Option<usize>,
+    /// F5's key condition passed. Tests read this. The copy itself may still
+    /// return before touching a file.
+    #[cfg(test)]
+    key_asked_copy: bool,
+    /// F6's key condition passed. Tests read this.
+    #[cfg(test)]
+    key_asked_move: bool,
 }
 
 /// The last frame's file-list viewport, used to page by the rows on screen
@@ -491,6 +506,14 @@ impl AiCommanderApp {
             announced_legacy_names: HashSet::new(),
             scroll_reveal: HashMap::new(),
             pane_list_view: HashMap::new(),
+            #[cfg(test)]
+            pane_right_after_keys: None,
+            #[cfg(test)]
+            pane_after_key_clamp: None,
+            #[cfg(test)]
+            key_asked_copy: false,
+            #[cfg(test)]
+            key_asked_move: false,
         }
     }
 
@@ -739,6 +762,43 @@ impl AiCommanderApp {
             .position(|w| w.open && w.window_id == opener)
     }
 
+    /// Arrow keys in Quick Look move the opener's visible pane.
+    /// One pane must not move the list that is not on screen.
+    fn apply_quick_look_cursor(&mut self, ctx: &egui::Context) {
+        if self.preview.pending_cursor_delta == 0 {
+            return;
+        }
+        let delta = self.preview.pending_cursor_delta;
+        self.preview.pending_cursor_delta = 0;
+        if !self.preview.open {
+            return;
+        }
+        let Some(idx) = self.quick_look_opener_index() else {
+            return;
+        };
+        let single = self.config.layout.pane_orientation == PaneOrientation::SinglePane;
+        let (window_id, pane_idx, tab_id, before, row) = {
+            let window = &mut self.window_mgr.windows[idx];
+            window.single_pane = single;
+            let window_id = window.window_id;
+            let (tab_id, before, row) = {
+                let tab = window.active_pane_mut().active_tab_mut();
+                let before = tab.selected_idx;
+                let tab_id = tab.id;
+                tab.move_cursor(delta);
+                tab.select_only(tab.selected_idx);
+                (tab_id, before, tab.selected_idx)
+            };
+            (window_id, window.active_pane, tab_id, before, row)
+        };
+        if row != before {
+            self.scroll_reveal
+                .insert((window_id, pane_idx, tab_id), row);
+        }
+        let current_sel = self.selected_entry(idx);
+        self.preview.sync_with_selection(ctx, current_sel.as_ref());
+    }
+
     /// The file Quick Look, F3, F4, and the docked preview follow.
     ///
     /// The focused row when it is in the selection. Otherwise the first
@@ -839,6 +899,75 @@ impl AiCommanderApp {
             self.status_text.push(' ');
             self.status_text.push_str(&text);
         }
+    }
+
+    /// One pane is on screen. Window methods that only see `min(1)` use this.
+    fn remember_single_pane(&mut self) {
+        let single = self.config.layout.pane_orientation == PaneOrientation::SinglePane;
+        for win in &mut self.window_mgr.windows {
+            win.single_pane = single;
+        }
+    }
+
+    /// A custom menu or toolbar entry that copies or moves to the other pane.
+    /// One pane leaves that entry off. Other custom commands stay on.
+    fn custom_side_copy_disabled(&self, command: &CustomMenuCommandType) -> bool {
+        self.config.layout.pane_orientation == PaneOrientation::SinglePane
+            && matches!(
+                command,
+                CustomMenuCommandType::BuiltInAction(
+                    ToolbarActionKind::Copy | ToolbarActionKind::Move
+                )
+            )
+    }
+
+    /// A right-click copy or move queued until the menu closed.
+    /// One pane drops it, so the click does not activate the hidden pane.
+    fn apply_opposite_copy(
+        &mut self,
+        win: usize,
+        pane: usize,
+        sources: Vec<PathBuf>,
+        is_move: bool,
+    ) {
+        if self.config.layout.pane_orientation == PaneOrientation::SinglePane {
+            return;
+        }
+        if let Some(window) = self.window_mgr.windows.get_mut(win) {
+            window.active_pane = pane;
+        }
+        self.copy_or_move_sources(win, is_move, sources);
+    }
+
+    /// Puts the active pane back after the switch keys, before F5/F6.
+    fn reclamp_after_keys(&mut self, win_idx: usize) {
+        let single = self.config.layout.pane_orientation == PaneOrientation::SinglePane;
+        let noted = if let Some(win) = self.window_mgr.windows.get_mut(win_idx) {
+            win.clamp_active_pane(single);
+            Some(win.active_pane)
+        } else {
+            None
+        };
+        #[cfg(test)]
+        {
+            self.pane_after_key_clamp = noted;
+        }
+        #[cfg(not(test))]
+        {
+            let _ = noted;
+        }
+    }
+
+    /// Carries a tab to the other pane. One pane keeps the active pane on `0`.
+    fn move_tab_to_other_pane(&mut self, win_idx: usize, pane_idx: usize, tab_idx: usize) {
+        let single = self.config.layout.pane_orientation == PaneOrientation::SinglePane;
+        if let Some(win) = self.window_mgr.windows.get_mut(win_idx) {
+            win.single_pane = single;
+        }
+        let other_pane = if pane_idx == 0 { 1 } else { 0 };
+        let show_hidden = self.config.layout.show_hidden_files;
+        self.window_mgr
+            .move_tab_between_panes(win_idx, pane_idx, tab_idx, other_pane, show_hidden);
     }
 
     /// Copy (F5) or move (F6) from the active pane to the other one.
@@ -1116,9 +1245,17 @@ impl AiCommanderApp {
     }
 
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context, win_idx: usize) {
+        #[cfg(test)]
+        {
+            self.pane_right_after_keys = None;
+            self.pane_after_key_clamp = None;
+            self.key_asked_copy = false;
+            self.key_asked_move = false;
+        }
         if self.shortcuts_blocked(ctx) {
             return;
         }
+        self.remember_single_pane();
         let single = self.config.layout.pane_orientation == PaneOrientation::SinglePane;
         if let Some(win) = self.window_mgr.windows.get_mut(win_idx) {
             win.clamp_active_pane(single);
@@ -1127,6 +1264,9 @@ impl AiCommanderApp {
         let show_hidden = self.config.layout.show_hidden_files;
         let mut trigger_copy = false;
         let mut trigger_move = false;
+        let mut asked_copy = false;
+        let mut asked_move = false;
+        let mut pane_right_after_keys: Option<usize> = None;
         let mut trigger_mkdir = false;
         let mut trigger_delete = false;
         let mut trigger_new_tab = false;
@@ -1152,9 +1292,11 @@ impl AiCommanderApp {
             // F5 and F6 copy to the other pane. One pane has no other pane.
             if i.key_pressed(egui::Key::F5) && !single {
                 trigger_copy = true;
+                asked_copy = true;
             }
             if i.key_pressed(egui::Key::F6) && !single {
                 trigger_move = true;
+                asked_move = true;
             }
             if i.key_pressed(egui::Key::F7) {
                 trigger_mkdir = true;
@@ -1249,13 +1391,22 @@ impl AiCommanderApp {
                     self.scroll_reveal
                         .insert((window_id, pane_idx, tab_id), row);
                 }
+                pane_right_after_keys = Some(win.active_pane);
             }
         });
+        #[cfg(test)]
+        {
+            self.pane_right_after_keys = pane_right_after_keys;
+            self.key_asked_copy = asked_copy;
+            self.key_asked_move = asked_move;
+        }
+        #[cfg(not(test))]
+        {
+            let _ = (pane_right_after_keys, asked_copy, asked_move);
+        }
 
         // A pane switch in this same frame must not survive into F5/F6.
-        if let Some(win) = self.window_mgr.windows.get_mut(win_idx) {
-            win.clamp_active_pane(single);
-        }
+        self.reclamp_after_keys(win_idx);
 
         if trigger_toggle_preview {
             self.toggle_quick_look(ctx, win_idx);
@@ -2288,13 +2439,15 @@ impl AiCommanderApp {
                 }
             }
 
-            // Render user-created Custom Menu Bar items directly on the menu bar
+            // Render user-created Custom Menu Bar items directly on the menu bar.
+            // Copy and move need the other pane, so those entries stay off.
             for custom in &custom_entries_snapshot {
                 if !custom.show_in_menubar {
                     continue;
                 }
+                let enabled = !self.custom_side_copy_disabled(&custom.command);
                 if ui
-                    .button(&custom.label)
+                    .add_enabled(enabled, egui::Button::new(&custom.label))
                     .on_hover_text(&custom.tooltip)
                     .clicked()
                 {
@@ -2446,24 +2599,44 @@ impl AiCommanderApp {
                     }
                 }
 
-                // User-added Custom Toolbar buttons
+                // User-added Custom Toolbar buttons. Copy and move stay off in one pane.
                 for custom in &custom_entries_snapshot {
                     if !custom.show_in_toolbar {
                         continue;
                     }
-                    if explorer_action_button(
-                        ui,
-                        VectorIcon::CustomBolt,
-                        &custom.label,
-                        "Custom",
-                        &custom.tooltip,
-                        show_labels,
-                        borderless,
-                        None,
-                        Some(ThemeEngine::to_color32(self.config.theme.accent)),
-                    )
-                    .clicked()
-                    {
+                    let side_copy_off = self.custom_side_copy_disabled(&custom.command);
+                    let tint = Some(ThemeEngine::to_color32(self.config.theme.accent));
+                    let clicked = if side_copy_off {
+                        ui.add_enabled_ui(false, |ui| {
+                            explorer_action_button(
+                                ui,
+                                VectorIcon::CustomBolt,
+                                &custom.label,
+                                "Custom",
+                                &custom.tooltip,
+                                show_labels,
+                                borderless,
+                                None,
+                                tint,
+                            )
+                        })
+                        .inner
+                        .clicked()
+                    } else {
+                        explorer_action_button(
+                            ui,
+                            VectorIcon::CustomBolt,
+                            &custom.label,
+                            "Custom",
+                            &custom.tooltip,
+                            show_labels,
+                            borderless,
+                            None,
+                            tint,
+                        )
+                        .clicked()
+                    };
+                    if clicked {
                         pending_custom_cmd = Some(custom.command.clone());
                     }
                 }
@@ -3311,14 +3484,7 @@ impl AiCommanderApp {
                     .create_tab_in_window(win_idx, pane_idx, &cur, show_hidden);
             }
             if let Some(t_idx) = move_tab_other_pane {
-                let other_pane = if pane_idx == 0 { 1 } else { 0 };
-                self.window_mgr.move_tab_between_panes(
-                    win_idx,
-                    pane_idx,
-                    t_idx,
-                    other_pane,
-                    show_hidden,
-                );
+                self.move_tab_to_other_pane(win_idx, pane_idx, t_idx);
             }
             if let Some((t_idx, target_win)) = move_tab_target_win {
                 self.window_mgr.move_tab_to_window(
@@ -3890,16 +4056,10 @@ impl AiCommanderApp {
                     }
                 }
                 DeferredPaneAction::CopyToOpposite { win, pane, sources } => {
-                    if self.config.layout.pane_orientation != PaneOrientation::SinglePane {
-                        self.window_mgr.windows[win].active_pane = pane;
-                        self.copy_or_move_sources(win, false, sources);
-                    }
+                    self.apply_opposite_copy(win, pane, sources, false);
                 }
                 DeferredPaneAction::MoveToOpposite { win, pane, sources } => {
-                    if self.config.layout.pane_orientation != PaneOrientation::SinglePane {
-                        self.window_mgr.windows[win].active_pane = pane;
-                        self.copy_or_move_sources(win, true, sources);
-                    }
+                    self.apply_opposite_copy(win, pane, sources, true);
                 }
                 DeferredPaneAction::StartRename(path, name) => {
                     self.modal = ModalDialog::RenameSingle {
@@ -5039,6 +5199,7 @@ impl AiCommanderApp {
         // The root may have been handed over. If it had opened Quick Look, that preview closes.
         self.close_quick_look_if_opener_gone();
         self.prune_list_scroll();
+        self.remember_single_pane();
         // Open ids are known for a root close already applied above. A child
         // ✕ is not known yet: that button runs with the secondary windows.
         // Finished classify and image answers are held until then.
@@ -5179,29 +5340,7 @@ impl AiCommanderApp {
         // Arrow keys in Quick Look move the window that opened it, and only
         // while the preview is still open. A move left over after it closes
         // is dropped. A preview opened from anywhere but the root leaves index 0 alone.
-        if self.preview.pending_cursor_delta != 0 {
-            let delta = self.preview.pending_cursor_delta;
-            self.preview.pending_cursor_delta = 0;
-            if self.preview.open {
-                if let Some(idx) = self.quick_look_opener_index() {
-                    let window_id = self.window_mgr.windows[idx].window_id;
-                    let pane_idx = self.window_mgr.windows[idx].active_pane;
-                    let tab = self.window_mgr.windows[idx]
-                        .active_pane_mut()
-                        .active_tab_mut();
-                    let before = tab.selected_idx;
-                    let tab_id = tab.id;
-                    tab.move_cursor(delta);
-                    tab.select_only(tab.selected_idx);
-                    if tab.selected_idx != before {
-                        self.scroll_reveal
-                            .insert((window_id, pane_idx, tab_id), tab.selected_idx);
-                    }
-                    let current_sel = self.selected_entry(idx);
-                    self.preview.sync_with_selection(ctx, current_sel.as_ref());
-                }
-            }
-        }
+        self.apply_quick_look_cursor(ctx);
 
         // Local organize tools window (rule-based)
         let entries_snapshot = self.window_mgr.windows[0]
@@ -13588,7 +13727,9 @@ mod range_selection_tests {
 #[cfg(test)]
 mod single_pane_copy_tests {
     use super::AiCommanderApp;
-    use crate::config::{AppConfig, PaneOrientation, ToolbarActionKind};
+    use crate::config::{
+        AppConfig, CustomMenuCommandType, CustomMenuEntry, PaneOrientation, ToolbarActionKind,
+    };
     use crate::i18n::I18n;
     use eframe::egui;
 
@@ -13733,6 +13874,28 @@ mod single_pane_copy_tests {
         click_at(app, ctx, at[0]);
     }
 
+    /// Clicks the first accessible node with this name, not only buttons.
+    fn click_labeled(app: &mut AiCommanderApp, ctx: &egui::Context, name: &str) {
+        let update = tree(app, ctx);
+        let mut at: Vec<egui::Pos2> = update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| {
+                if node.name() != Some(name) {
+                    return None;
+                }
+                let bounds = node.bounds()?;
+                Some(egui::pos2(
+                    ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                    ((bounds.y0 + bounds.y1) / 2.0) as f32,
+                ))
+            })
+            .collect();
+        assert!(!at.is_empty(), "no control named {name}");
+        at.sort_by(|left, right| left.x.total_cmp(&right.x));
+        click_at(app, ctx, at[0]);
+    }
+
     fn right_click_row(app: &mut AiCommanderApp, ctx: &egui::Context, name: &str) {
         let update = tree(app, ctx);
         let at = centers(&update, name);
@@ -13824,32 +13987,104 @@ mod single_pane_copy_tests {
         assert_eq!(app.window_mgr.windows[0].active_pane, 0);
     }
 
-    /// Tab and F5 in one `frame()`. The hidden pane must not become the source,
-    /// and the pane switch must not stick after key handling, before the draw.
+    /// Tab, ←, and → in one pane. The active pane is read twice: at the end of
+    /// the key chain, and again after the clamp that runs before F5/F6. Both
+    /// reads happen before the draw. A focused search field eats Tab, so that
+    /// frame never reaches the key chain.
     #[test]
-    fn one_pane_tab_and_f5_in_one_frame_does_not_copy_the_hidden_pane() {
+    fn one_pane_switch_keys_are_read_before_the_draw_clamp() {
         let (tmp, mut app, ctx) = ready(PaneOrientation::SinglePane);
+        ctx.memory_mut(|mem| mem.stop_text_input());
+        assert!(
+            !ctx.wants_keyboard_input(),
+            "a text field already has the key"
+        );
+
+        for key in [egui::Key::Tab, egui::Key::ArrowRight, egui::Key::ArrowLeft] {
+            app.window_mgr.windows[0].active_pane = 0;
+            shortcuts(&mut app, &ctx, &[key]);
+            assert_eq!(
+                app.pane_right_after_keys,
+                Some(0),
+                "{key:?} changed the pane before the clamp"
+            );
+            assert_eq!(
+                app.pane_after_key_clamp,
+                Some(0),
+                "{key:?} was not clamped after the keys"
+            );
+            assert!(
+                !ctx.wants_keyboard_input(),
+                "{key:?} left a text field focused"
+            );
+        }
+
         app.window_mgr.windows[0].active_pane = 0;
         frame(&mut app, &ctx, &[egui::Key::Tab, egui::Key::F5]);
-        assert_eq!(app.window_mgr.windows[0].active_pane, 0);
+        assert_eq!(
+            app.pane_right_after_keys,
+            Some(0),
+            "Tab+F5 changed the pane"
+        );
+        assert_eq!(app.pane_after_key_clamp, Some(0), "Tab+F5 was not clamped");
         files_stay(&tmp);
 
+        ctx.memory_mut(|mem| mem.stop_text_input());
         app.window_mgr.windows[0].active_pane = 0;
         frame(&mut app, &ctx, &[egui::Key::ArrowRight, egui::Key::F6]);
-        assert_eq!(app.window_mgr.windows[0].active_pane, 0);
+        assert_eq!(
+            app.pane_right_after_keys,
+            Some(0),
+            "ArrowRight+F6 changed the pane"
+        );
+        assert_eq!(
+            app.pane_after_key_clamp,
+            Some(0),
+            "ArrowRight+F6 was not clamped"
+        );
         files_stay(&tmp);
 
-        // The draw above puts the pane back to 0. These presses are not drawn,
-        // so a switch that lands on the hidden pane is still visible.
+        // The same clamp, when the hidden pane is already active.
+        app.window_mgr.windows[0].active_pane = 1;
+        app.reclamp_after_keys(0);
+        assert_eq!(
+            app.window_mgr.windows[0].active_pane, 0,
+            "reclamp left the hidden pane active"
+        );
+        assert_eq!(app.pane_after_key_clamp, Some(0));
+
+        let i18n = I18n::new(app.config.language);
+        let search = i18n.search_in_folder();
+        click_labeled(&mut app, &ctx, search);
+        assert!(
+            ctx.wants_keyboard_input(),
+            "the search field did not take the key"
+        );
+        // The click's frame left the field focused. Tab in the next frame is
+        // eaten before the pane keys. A key-only pass is separate: ending a
+        // frame without drawing the field drops the focus.
         app.window_mgr.windows[0].active_pane = 0;
+        frame(&mut app, &ctx, &[egui::Key::Tab]);
+        assert!(
+            app.pane_right_after_keys.is_none(),
+            "a focused frame still handled Tab"
+        );
+        assert_eq!(app.window_mgr.windows[0].active_pane, 0);
+        click_labeled(&mut app, &ctx, search);
+        assert!(
+            ctx.wants_keyboard_input(),
+            "the search field did not take the key again"
+        );
         shortcuts(&mut app, &ctx, &[egui::Key::Tab]);
-        assert_eq!(app.window_mgr.windows[0].active_pane, 0);
-        app.window_mgr.windows[0].active_pane = 0;
-        shortcuts(&mut app, &ctx, &[egui::Key::ArrowRight]);
-        assert_eq!(app.window_mgr.windows[0].active_pane, 0);
-        app.window_mgr.windows[0].active_pane = 0;
-        shortcuts(&mut app, &ctx, &[egui::Key::ArrowLeft]);
-        assert_eq!(app.window_mgr.windows[0].active_pane, 0);
+        assert!(
+            app.pane_right_after_keys.is_none(),
+            "a focused search field still handled Tab"
+        );
+        assert!(
+            app.pane_after_key_clamp.is_none(),
+            "a focused search field still clamped after keys"
+        );
+        files_stay(&tmp);
     }
 
     /// F5, F6, and a direct copy or move leave both folders as they were.
@@ -13857,8 +14092,10 @@ mod single_pane_copy_tests {
     fn one_pane_f5_and_f6_do_not_move_a_file() {
         let (tmp, mut app, ctx) = ready(PaneOrientation::SinglePane);
         frame(&mut app, &ctx, &[egui::Key::F5]);
+        assert!(!app.key_asked_copy, "F5 asked to copy in one pane");
         files_stay(&tmp);
         frame(&mut app, &ctx, &[egui::Key::F6]);
+        assert!(!app.key_asked_move, "F6 asked to move in one pane");
         files_stay(&tmp);
         app.perform_copy_or_move(0, false);
         files_stay(&tmp);
@@ -13923,5 +14160,113 @@ mod single_pane_copy_tests {
             "right-click still offers move"
         );
         files_stay(&tmp);
+    }
+
+    /// A queued right-click copy, aimed at the hidden pane, does not run.
+    #[test]
+    fn one_pane_queued_copy_does_not_move_a_file_or_the_active_pane() {
+        let (tmp, mut app, _ctx) = ready(PaneOrientation::SinglePane);
+        let sources = vec![tmp.path().join("files").join("a.txt")];
+        app.apply_opposite_copy(0, 1, sources.clone(), false);
+        assert_eq!(
+            app.window_mgr.windows[0].active_pane, 0,
+            "queued copy activated the hidden pane"
+        );
+        files_stay(&tmp);
+        app.apply_opposite_copy(0, 1, sources, true);
+        assert_eq!(
+            app.window_mgr.windows[0].active_pane, 0,
+            "queued move activated the hidden pane"
+        );
+        files_stay(&tmp);
+    }
+
+    /// A custom menu and toolbar Copy or Move stay off. Another custom command stays on.
+    #[test]
+    fn one_pane_custom_copy_and_move_stay_off() {
+        let (tmp, mut app, ctx) = ready(PaneOrientation::SinglePane);
+        let copy = custom_entry("옆칸으로복사", ToolbarActionKind::Copy);
+        let mov = custom_entry("옆칸으로이동", ToolbarActionKind::Move);
+        let other = custom_entry("그냥새폴더", ToolbarActionKind::NewFolder);
+        app.config.menubar.custom_entries.extend([copy, mov, other]);
+        for name in ["옆칸으로복사", "옆칸으로이동"] {
+            let update = tree(&mut app, &ctx);
+            let found = buttons(&update, name);
+            assert_eq!(found.len(), 2, "{name} on the menu bar and the toolbar");
+            assert!(
+                found.iter().all(|node| node.is_disabled()),
+                "{name} is still enabled"
+            );
+            click_named(&mut app, &ctx, name);
+            files_stay(&tmp);
+        }
+        let update = tree(&mut app, &ctx);
+        let found = buttons(&update, "그냥새폴더");
+        assert_eq!(found.len(), 2, "그냥새폴더");
+        assert!(
+            found.iter().all(|node| !node.is_disabled()),
+            "a custom command that is not copy or move was turned off"
+        );
+
+        app.config.layout.pane_orientation = PaneOrientation::HorizontalDual;
+        let update = tree(&mut app, &ctx);
+        let found = buttons(&update, "옆칸으로복사");
+        assert_eq!(found.len(), 2, "옆칸으로복사 in two panes");
+        assert!(
+            found.iter().all(|node| !node.is_disabled()),
+            "two panes still disable custom copy"
+        );
+    }
+
+    /// Moving a tab onto the hidden pane leaves the active pane on the visible one.
+    /// A following Quick Look key must not change the hidden pane's cursor.
+    #[test]
+    fn one_pane_tab_move_and_quick_look_stay_on_the_visible_pane() {
+        let (_tmp, mut app, ctx) = ready(PaneOrientation::SinglePane);
+        // A drawn frame already stored the flag. Clear it so this call has to
+        // set it again before the tab moves.
+        app.window_mgr.windows[0].single_pane = false;
+        app.move_tab_to_other_pane(0, 0, 0);
+        assert_eq!(
+            app.window_mgr.windows[0].panes[1].tabs.len(),
+            2,
+            "the tab did not move"
+        );
+        assert_eq!(
+            app.window_mgr.windows[0].active_pane, 0,
+            "moving a tab left the hidden pane active"
+        );
+
+        let hidden_before = app.window_mgr.windows[0].panes[1].active_tab().selected_idx;
+        assert!(
+            hidden_before > 0,
+            "the hidden cursor is already on the first row"
+        );
+        app.window_mgr.windows[0].single_pane = false;
+        app.window_mgr.windows[0].active_pane = 1;
+        app.preview.open = true;
+        app.preview.opener = Some(app.window_mgr.windows[0].window_id);
+        app.preview.pending_cursor_delta = -1;
+        app.apply_quick_look_cursor(&ctx);
+        assert_eq!(
+            app.window_mgr.windows[0].active_pane, 0,
+            "quick look left the hidden pane active"
+        );
+        assert_eq!(
+            app.window_mgr.windows[0].panes[1].active_tab().selected_idx,
+            hidden_before,
+            "quick look moved the hidden pane"
+        );
+    }
+
+    fn custom_entry(label: &str, action: ToolbarActionKind) -> CustomMenuEntry {
+        CustomMenuEntry {
+            id: label.to_string(),
+            label: label.to_string(),
+            tooltip: String::new(),
+            show_in_menubar: true,
+            show_in_toolbar: true,
+            command: CustomMenuCommandType::BuiltInAction(action),
+        }
     }
 }
