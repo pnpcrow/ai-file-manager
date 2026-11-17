@@ -59,12 +59,33 @@ impl Language {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// How the file list is split. One pane, or two (side by side or stacked).
+///
+/// A settings file that still says `TriplePane` loads as [`Self::HorizontalDual`].
+/// That third pane is gone: two folders are compared here, and another window
+/// holds any further folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum PaneOrientation {
     HorizontalDual,
     VerticalDual,
     SinglePane,
-    TriplePane,
+}
+
+impl<'de> Deserialize<'de> for PaneOrientation {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        match raw.as_str() {
+            "HorizontalDual" => Ok(Self::HorizontalDual),
+            "VerticalDual" => Ok(Self::VerticalDual),
+            "SinglePane" => Ok(Self::SinglePane),
+            // The old third-pane setting. Open it as the left/right pair.
+            "TriplePane" => Ok(Self::HorizontalDual),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["HorizontalDual", "VerticalDual", "SinglePane"],
+            )),
+        }
+    }
 }
 
 impl Default for PaneOrientation {
@@ -3627,6 +3648,51 @@ mod tests {
         assert!(layout.show_nav_sidebar && layout.show_preview_pane);
         assert!(layout.show_breadcrumbs && !layout.show_drive_bar);
         assert!(!layout.show_function_key_bar);
+    }
+
+    /// A file saved when a third pane existed opens as the left/right pair.
+    /// The rest of that file stays, and the next save does not write the old name.
+    #[test]
+    fn a_saved_three_pane_layout_opens_as_two() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        let old = r#"{
+            "language": "English",
+            "layout": {
+                "pane_orientation": "TriplePane",
+                "ai_sidebar_width": 420.0,
+                "tty_position": "Bottom",
+                "show_size_column": false
+            },
+            "bookmarks": ["/tmp/kept"]
+        }"#;
+        std::fs::write(&path, old).unwrap();
+        let cfg = AppConfig::load_from(&path);
+        assert!(cfg.save_blocked_for.is_none());
+        assert_eq!(cfg.language, Language::English);
+        assert_eq!(cfg.layout.pane_orientation, PaneOrientation::HorizontalDual);
+        assert_eq!(cfg.layout.ai_sidebar_width, 420.0);
+        assert_eq!(cfg.layout.tty_position, DockPosition::Bottom);
+        assert!(!cfg.layout.show_size_column);
+        assert_eq!(cfg.bookmarks, vec![PathBuf::from("/tmp/kept")]);
+        let again = tmp.path().join("again.json");
+        cfg.save_to(&again).unwrap();
+        let saved = std::fs::read_to_string(&again).unwrap();
+        assert!(
+            saved.contains("\"pane_orientation\": \"HorizontalDual\""),
+            "{saved}"
+        );
+        assert!(!saved.contains("TriplePane"), "{saved}");
+
+        for (saved_name, want) in [
+            ("SinglePane", PaneOrientation::SinglePane),
+            ("HorizontalDual", PaneOrientation::HorizontalDual),
+            ("VerticalDual", PaneOrientation::VerticalDual),
+        ] {
+            let layout: LayoutConfig =
+                serde_json::from_str(&format!(r#"{{"pane_orientation":"{saved_name}"}}"#)).unwrap();
+            assert_eq!(layout.pane_orientation, want, "{saved_name}");
+        }
     }
 
     /// A layout saved before the explorer still loads: the removed AI sidebar

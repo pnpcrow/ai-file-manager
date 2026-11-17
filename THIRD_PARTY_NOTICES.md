@@ -15,7 +15,7 @@ also shown in the app under **Settings → Open-source notices**.
 
 ## Lucide (interface icons)
 
-- Files: 82 SVG icons in `assets/icons/lucide/` (Lucide 1.66.0, unmodified)
+- Files: 81 SVG icons in `assets/icons/lucide/` (Lucide 1.66.0, unmodified)
 - Copyright (c) 2026 Lucide Icons and Contributors. Licence: ISC License.
 - These icons are derived from the Feather project and are also under the MIT
   License, Copyright (c) 2013-present Cole Bemis: arrow-left, arrow-right, arrow-up,

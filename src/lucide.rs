@@ -72,10 +72,6 @@ pub const ICONS: &[(&str, &str)] = &[
         "columns-2",
         include_str!("../assets/icons/lucide/columns-2.svg"),
     ),
-    (
-        "columns-3",
-        include_str!("../assets/icons/lucide/columns-3.svg"),
-    ),
     ("copy", include_str!("../assets/icons/lucide/copy.svg")),
     ("cpu", include_str!("../assets/icons/lucide/cpu.svg")),
     (

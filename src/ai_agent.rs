@@ -224,7 +224,7 @@ impl ScriptPayload {
         ask: Ask,
         prompt: &str,
         active_dir: &Path,
-        target_dir: &Path,
+        target_dir: Option<&Path>,
         selected_paths: &[PathBuf],
     ) -> Self {
         Self {
@@ -696,7 +696,7 @@ impl LargeAiAgent {
         &mut self,
         ai_cfg: &AiConfig,
         active_dir: &Path,
-        target_dir: &Path,
+        target_dir: Option<&Path>,
         selected_paths: &[PathBuf],
         entries: &[FileEntry],
         is_ko: bool,
@@ -840,7 +840,7 @@ impl LargeAiAgent {
         ask: Ask,
         prompt: String,
         active_dir: &Path,
-        target_dir: &Path,
+        target_dir: Option<&Path>,
         selected_paths: &[PathBuf],
         is_ko: bool,
     ) {
@@ -1749,7 +1749,7 @@ impl LargeAiAgent {
         ai_cfg: &mut AiConfig,
         hub: &mut ModelInstallerHub,
         active_dir: &Path,
-        target_dir: &Path,
+        target_dir: Option<&Path>,
         selected_paths: &[PathBuf],
         entries: &[FileEntry],
         i18n: &I18n,
@@ -3099,10 +3099,10 @@ fn add_exec_risks(
 // LOCAL SMART SCRIPT SYNTHESIZER & CLOUD / LOCAL LLM API ADAPTERS
 // ============================================================================
 
-fn synthesize_local_agent_script(
+pub(crate) fn synthesize_local_agent_script(
     prompt: &str,
     active_dir: &Path,
-    target_dir: &Path,
+    target_dir: Option<&Path>,
     selected_paths: &[PathBuf],
     entries: &[FileEntry],
     is_ko: bool,
@@ -3111,7 +3111,6 @@ fn synthesize_local_agent_script(
     let cwd_str = active_dir.to_string_lossy();
     // Quoted for PowerShell: a folder name may hold `'`.
     let cwd_q = ps_quote(active_dir);
-    let dst_q = ps_quote(target_dir);
 
     // Case 1: Extension statistics / summary
     if lower.contains("통계")
@@ -3323,17 +3322,21 @@ fn synthesize_local_agent_script(
         )
     };
 
+    // One pane has no other folder, so the script does not name one.
+    let target_line = match target_dir {
+        Some(dir) => format!("$TargetPaneDir = {}\n", ps_quote(dir)),
+        None => String::new(),
+    };
     let code = format!(
         "# AI Agent Generated Script\n\
          # Request: {}\n\
          $ActiveDir = {}\n\
-         $TargetPaneDir = {}\n\
-         {}\n\
+         {}{}\n\
          Set-Location -LiteralPath $ActiveDir\n\
          Get-ChildItem -LiteralPath $ActiveDir | Select-Object Mode, LastWriteTime, Length, Name | Format-Table -AutoSize",
         prompt.replace('\n', " "),
         cwd_q,
-        dst_q,
+        target_line,
         selected_list
     );
 
@@ -3390,7 +3393,7 @@ fn refused_feedback(prompt: &str, answer: &str, why: &[String]) -> String {
 /// The system message asking for a JSON action plan ([`action_plan`]).
 fn build_plan_instruction(
     active_dir: &Path,
-    target_dir: &Path,
+    target_dir: Option<&Path>,
     selected_paths: &[PathBuf],
 ) -> String {
     let sel_names: Vec<String> = selected_paths
@@ -3402,6 +3405,14 @@ fn build_plan_instruction(
                 .map(|s| s.to_string())
         })
         .collect();
+    // One pane has no other folder, so the plan is not told about one.
+    let opposite = match target_dir {
+        Some(dir) => format!(
+            "Opposite pane folder (reachable only if it is inside the working folder): {}\n",
+            dir.display()
+        ),
+        None => String::new(),
+    };
     format!(
         "You are an AI File Manager Agent. Respond ONLY with one JSON object, without markdown fences or other text:\n\
          {{\"summary\": \"<one sentence>\", \"actions\": [ ... ]}}\n\
@@ -3419,18 +3430,18 @@ fn build_plan_instruction(
          - No other operations: files cannot be read, written or run. At most {} actions.\n\
          - If the request cannot be done with these operations, answer {{\"summary\": \"<why>\", \"actions\": []}}.\n\
          Working folder: {}\n\
-         Opposite pane folder (reachable only if it is inside the working folder): {}\n\
+         {}\
          Selected files: {:?}",
         action_plan::MAX_ACTIONS,
         active_dir.display(),
-        target_dir.display(),
+        opposite,
         sel_names
     )
 }
 
 fn build_system_instruction(
     active_dir: &Path,
-    target_dir: &Path,
+    target_dir: Option<&Path>,
     selected_paths: &[PathBuf],
     shell: Shell,
 ) -> String {
@@ -3462,10 +3473,15 @@ fn build_system_instruction(
             "eval, exec, xargs, sudo, other shells, a command ending in & (background)",
         ),
     };
+    // One pane has no other folder, so the script is not told about one.
+    let opposite = match target_dir {
+        Some(dir) => format!("Opposite Target Pane Directory: {}\n", dir.display()),
+        None => String::new(),
+    };
     format!(
         "You are an AI File Manager Agent on {os}. Respond ONLY with a {lang} script that fulfills the user's request; the app runs it with {lang} and refuses any other language.\n\
          Active Pane Directory: {}\n\
-         Opposite Target Pane Directory: {}\n\
+         {}\
          Selected Files: {:?}\n\
          Put a brief comment at the top explaining what the script does, followed by clean {lang} commands. Do not wrap in markdown backticks.\n\
          The app lists every file change before the user approves, and refuses scripts it cannot list. Rules:\n\
@@ -3476,7 +3492,7 @@ fn build_system_instruction(
          - Put each {delete} on its own line with nothing else; the app moves those paths to its trash after the script.\n\
          - No network commands, {banned}, or links.",
         active_dir.display(),
-        target_dir.display(),
+        opposite,
         sel_names
     )
 }
@@ -4564,7 +4580,7 @@ mod tests {
             "안녕",
         ] {
             let (_, code) =
-                synthesize_local_agent_script(prompt, &work, &work, &[], &entries, true);
+                synthesize_local_agent_script(prompt, &work, Some(&work), &[], &entries, true);
             let plan = script_safety::plan(&code, &work, Shell::PowerShell);
             assert!(plan.can_run(), "{prompt}: {:?}\n{code}", plan.problems);
             let kinds: Vec<_> = plan.changes.iter().map(|c| c.kind).collect();
@@ -4576,7 +4592,8 @@ mod tests {
             };
             assert_eq!(kinds, want, "{prompt}");
         }
-        let (_, code) = synthesize_local_agent_script("백업", &work, &work, &[], &entries, true);
+        let (_, code) =
+            synthesize_local_agent_script("백업", &work, Some(&work), &[], &entries, true);
         let plan = script_safety::plan(&code, &work, Shell::PowerShell);
         let day = plan.changes[0].to.clone();
         assert_eq!(plan.changes[2].to, day.join("o'neil.txt"));
@@ -4588,7 +4605,7 @@ mod tests {
             (Shell::PowerShell, "PowerShell script"),
             (Shell::Sh, "POSIX sh script"),
         ] {
-            let s = build_system_instruction(Path::new("w"), Path::new("t"), &[], shell);
+            let s = build_system_instruction(Path::new("w"), Some(Path::new("t")), &[], shell);
             for rule in [
                 lang,
                 "single quotes",
@@ -4603,7 +4620,7 @@ mod tests {
         }
         // The model is asked for the shell the app runs.
         let asked =
-            ScriptPayload::new(Ask::Script, "p", Path::new("w"), Path::new("t"), &[]).system;
+            ScriptPayload::new(Ask::Script, "p", Path::new("w"), Some(Path::new("t")), &[]).system;
         let here = shell_name(Shell::current()).replace("sh", "POSIX sh");
         let lang = format!("Respond ONLY with a {here} script");
         assert!(asked.contains(&lang), "{asked}");
@@ -4735,7 +4752,7 @@ mod tests {
             prompt_input: "백업".into(),
             ..LargeAiAgent::default()
         };
-        agent.request_script_generation(&cfg, &work, &work, &[], &[], true);
+        agent.request_script_generation(&cfg, &work, Some(&work), &[], &[], true);
         let review = agent.pending_review.as_ref().unwrap();
         assert_eq!(review.shell, Shell::PowerShell);
     }
@@ -4820,7 +4837,7 @@ mod tests {
             prompt_input: "Move all PDFs into a Documents folder".to_string(),
             ..LargeAiAgent::default()
         };
-        agent.request_script_generation(&cfg, &dir, &dir, &[], &[], true);
+        agent.request_script_generation(&cfg, &dir, Some(&dir), &[], &[], true);
         assert!(!agent.is_busy());
         assert!(agent.pending_review.is_none());
         assert!(agent.can_retry);
@@ -4945,7 +4962,8 @@ mod tests {
         assert_eq!(Ask::of(&cfg), Ask::Plan);
         cfg.script_execution_experimental = true;
         assert_eq!(Ask::of(&cfg), Ask::Script);
-        let s = ScriptPayload::new(Ask::Plan, "p", Path::new("w"), Path::new("t"), &[]).system;
+        let s =
+            ScriptPayload::new(Ask::Plan, "p", Path::new("w"), Some(Path::new("t")), &[]).system;
         for rule in [
             "Respond ONLY with one JSON object",
             "\"op\": \"mkdir\"",
@@ -5655,7 +5673,14 @@ mod tests {
                 prompt_input: "Move all PDFs into a Documents folder".to_string(),
                 ..LargeAiAgent::default()
             };
-            agent.request_script_generation(&AiConfig::default(), &dir, &dir, &[], &[], is_ko);
+            agent.request_script_generation(
+                &AiConfig::default(),
+                &dir,
+                Some(&dir),
+                &[],
+                &[],
+                is_ko,
+            );
             let review = agent.pending_review.expect("rule template script");
             assert!(
                 review.explanation.starts_with(tag),

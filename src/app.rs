@@ -356,6 +356,21 @@ pub struct AiCommanderApp {
     /// The file list's real [`egui::ScrollArea`] id and the viewport measured
     /// last frame. The id comes from [`egui::scroll_area::ScrollAreaOutput`].
     pane_list_view: HashMap<(usize, usize), PaneListView>,
+    /// Active pane at the end of the switch-key chain, before the second clamp.
+    /// `None` when a text field ate the key. Tests read this.
+    #[cfg(test)]
+    pane_right_after_keys: Option<usize>,
+    /// Active pane after the second clamp, before F5/F6 and before the draw.
+    /// `None` when that clamp did not run. Tests read this.
+    #[cfg(test)]
+    pane_after_key_clamp: Option<usize>,
+    /// F5's key condition passed. Tests read this. The copy itself may still
+    /// return before touching a file.
+    #[cfg(test)]
+    key_asked_copy: bool,
+    /// F6's key condition passed. Tests read this.
+    #[cfg(test)]
+    key_asked_move: bool,
 }
 
 /// The last frame's file-list viewport, used to page by the rows on screen
@@ -491,6 +506,14 @@ impl AiCommanderApp {
             announced_legacy_names: HashSet::new(),
             scroll_reveal: HashMap::new(),
             pane_list_view: HashMap::new(),
+            #[cfg(test)]
+            pane_right_after_keys: None,
+            #[cfg(test)]
+            pane_after_key_clamp: None,
+            #[cfg(test)]
+            key_asked_copy: false,
+            #[cfg(test)]
+            key_asked_move: false,
         }
     }
 
@@ -552,15 +575,14 @@ impl AiCommanderApp {
     }
 
     /// Opens a new window and brings it to the front. Used by Ctrl/Cmd+N, the toolbar
-    /// and other launches of the app. It shows `dir` when given, else the folders of
-    /// window `from`.
+    /// and other launches of the app. It shows `dir` when given, else the folder of
+    /// window `from`. Two panes also open the other folder. One pane does not: the
+    /// folder that is not on screen is not handed to the new window.
     pub fn open_window(&mut self, from: usize, dir: Option<PathBuf>) -> usize {
         let show_hidden = self.config.layout.show_hidden_files;
-        let (l, r) = match dir {
-            Some(d) => (d, self.target_dir(from)),
-            None => (self.active_dir(from), self.target_dir(from)),
-        };
-        let id = self.window_mgr.spawn_window(l, r, show_hidden);
+        let visible = dir.unwrap_or_else(|| self.active_dir(from));
+        let right = self.target_dir(from).unwrap_or_else(|| visible.clone());
+        let id = self.window_mgr.spawn_window(visible, right, show_hidden);
         self.focus_window = Some(id);
         self.window_mgr.windows.len() - 1
     }
@@ -705,12 +727,18 @@ impl AiCommanderApp {
             .unwrap_or_else(|| PathBuf::from("."))
     }
 
-    pub fn target_dir(&self, win_idx: usize) -> PathBuf {
+    /// The other pane's folder, for a new window and the AI panel.
+    /// One pane returns None: the folder that is not on screen is not a target.
+    /// Copy and move do not use this.
+    pub fn target_dir(&self, win_idx: usize) -> Option<PathBuf> {
+        if self.config.layout.pane_orientation == PaneOrientation::SinglePane {
+            return None;
+        }
         self.window_mgr
             .windows
             .get(win_idx)
-            .map(|w| w.target_pane().active_tab().current_dir.clone())
-            .unwrap_or_else(|| PathBuf::from("."))
+            .and_then(|w| w.target_pane(false))
+            .map(|pane| pane.active_tab().current_dir.clone())
     }
 
     pub fn selected_entry(&self, win_idx: usize) -> Option<FileEntry> {
@@ -734,6 +762,43 @@ impl AiCommanderApp {
             .windows
             .iter()
             .position(|w| w.open && w.window_id == opener)
+    }
+
+    /// Arrow keys in Quick Look move the opener's visible pane.
+    /// One pane must not move the list that is not on screen.
+    fn apply_quick_look_cursor(&mut self, ctx: &egui::Context) {
+        if self.preview.pending_cursor_delta == 0 {
+            return;
+        }
+        let delta = self.preview.pending_cursor_delta;
+        self.preview.pending_cursor_delta = 0;
+        if !self.preview.open {
+            return;
+        }
+        let Some(idx) = self.quick_look_opener_index() else {
+            return;
+        };
+        let single = self.config.layout.pane_orientation == PaneOrientation::SinglePane;
+        let (window_id, pane_idx, tab_id, before, row) = {
+            let window = &mut self.window_mgr.windows[idx];
+            window.single_pane = single;
+            let window_id = window.window_id;
+            let (tab_id, before, row) = {
+                let tab = window.active_pane_mut().active_tab_mut();
+                let before = tab.selected_idx;
+                let tab_id = tab.id;
+                tab.move_cursor(delta);
+                tab.select_only(tab.selected_idx);
+                (tab_id, before, tab.selected_idx)
+            };
+            (window_id, window.active_pane, tab_id, before, row)
+        };
+        if row != before {
+            self.scroll_reveal
+                .insert((window_id, pane_idx, tab_id), row);
+        }
+        let current_sel = self.selected_entry(idx);
+        self.preview.sync_with_selection(ctx, current_sel.as_ref());
     }
 
     /// The file Quick Look, F3, F4, and the docked preview follow.
@@ -838,8 +903,127 @@ impl AiCommanderApp {
         }
     }
 
-    /// Executes Copy (F5) or Move (F6) from `win_idx`/`pane_idx` to the opposite pane,
-    /// running the rule-based conflict analysis if destination files already exist.
+    /// One pane is on screen. Window methods that only see `min(1)` use this.
+    fn remember_single_pane(&mut self) {
+        let single = self.config.layout.pane_orientation == PaneOrientation::SinglePane;
+        for win in &mut self.window_mgr.windows {
+            win.single_pane = single;
+        }
+    }
+
+    /// A custom menu or toolbar entry that needs the other pane: copy, move,
+    /// folder sync, or file compare. One pane leaves that entry off.
+    fn custom_side_copy_disabled(&self, command: &CustomMenuCommandType) -> bool {
+        self.config.layout.pane_orientation == PaneOrientation::SinglePane
+            && matches!(
+                command,
+                CustomMenuCommandType::BuiltInAction(
+                    ToolbarActionKind::Copy
+                        | ToolbarActionKind::Move
+                        | ToolbarActionKind::DirectorySync
+                        | ToolbarActionKind::FileCompare
+                )
+            )
+    }
+
+    /// Folder sync and file compare read the pane that is not drawn. One pane
+    /// closes those dialogs so a switch from two panes cannot leave them up.
+    fn close_side_pair_dialogs(&mut self) {
+        if self.config.layout.pane_orientation != PaneOrientation::SinglePane {
+            return;
+        }
+        if matches!(
+            self.modal,
+            ModalDialog::DirectorySyncView { .. } | ModalDialog::FileCompareView { .. }
+        ) {
+            self.modal = ModalDialog::None;
+        }
+    }
+
+    /// Runs the open folder-sync dialog. One pane copies nothing and closes it,
+    /// so the hidden folder is not a destination.
+    fn sync_open_directories(&mut self) -> bool {
+        if self.config.layout.pane_orientation == PaneOrientation::SinglePane {
+            self.close_side_pair_dialogs();
+            return false;
+        }
+        let (left_dir, right_dir, entries) = match &self.modal {
+            ModalDialog::DirectorySyncView {
+                left_dir,
+                right_dir,
+                entries,
+            } => (left_dir.clone(), right_dir.clone(), entries.clone()),
+            _ => return false,
+        };
+        let (synced, errors) = apply_directory_sync(&entries, &left_dir, &right_dir);
+        let show_hidden = self.config.layout.show_hidden_files;
+        self.window_mgr.refresh_all_windows(show_hidden);
+        let i18n = I18n::new(self.config.language);
+        let reports = link_copy_reports(&self.window_mgr);
+        let mut text = i18n.status_synced(synced);
+        for err in &errors {
+            if let Some(note) = link_copy_status_text(&i18n, err, &reports) {
+                text.push(' ');
+                text.push_str(&note);
+            }
+        }
+        self.status_text = text;
+        self.modal = ModalDialog::None;
+        true
+    }
+
+    /// A right-click copy or move queued until the menu closed.
+    /// One pane drops it, so the click does not activate the hidden pane.
+    fn apply_opposite_copy(
+        &mut self,
+        win: usize,
+        pane: usize,
+        sources: Vec<PathBuf>,
+        is_move: bool,
+    ) {
+        if self.config.layout.pane_orientation == PaneOrientation::SinglePane {
+            return;
+        }
+        if let Some(window) = self.window_mgr.windows.get_mut(win) {
+            window.active_pane = pane;
+        }
+        self.copy_or_move_sources(win, is_move, sources);
+    }
+
+    /// Puts the active pane back after the switch keys, before F5/F6.
+    fn reclamp_after_keys(&mut self, win_idx: usize) {
+        let single = self.config.layout.pane_orientation == PaneOrientation::SinglePane;
+        let noted = if let Some(win) = self.window_mgr.windows.get_mut(win_idx) {
+            win.clamp_active_pane(single);
+            Some(win.active_pane)
+        } else {
+            None
+        };
+        #[cfg(test)]
+        {
+            self.pane_after_key_clamp = noted;
+        }
+        #[cfg(not(test))]
+        {
+            let _ = noted;
+        }
+    }
+
+    /// Carries a tab to the other pane. One pane does not: the tab stays where it is.
+    fn move_tab_to_other_pane(&mut self, win_idx: usize, pane_idx: usize, tab_idx: usize) {
+        let single = self.config.layout.pane_orientation == PaneOrientation::SinglePane;
+        if let Some(win) = self.window_mgr.windows.get_mut(win_idx) {
+            win.single_pane = single;
+        }
+        let other_pane = if pane_idx == 0 { 1 } else { 0 };
+        let show_hidden = self.config.layout.show_hidden_files;
+        self.window_mgr
+            .move_tab_between_panes(win_idx, pane_idx, tab_idx, other_pane, show_hidden);
+    }
+
+    /// Copy (F5) or move (F6) from the active pane to the other one.
+    /// One pane does nothing: there is no pane beside it.
+    /// A file that is already at the destination goes through conflict analysis.
     pub fn perform_copy_or_move(&mut self, win_idx: usize, is_move: bool) {
         let Some(win) = self.window_mgr.windows.get(win_idx) else {
             return;
@@ -848,17 +1032,24 @@ impl AiCommanderApp {
         self.copy_or_move_sources(win_idx, is_move, sources);
     }
 
-    /// Copy or move `sources` from the active pane of `win_idx` to the opposite pane.
+    /// Copy or move `sources` from the active pane of `win_idx` to the other pane.
+    /// One pane returns here, so nothing reaches the pane that is not on screen.
     /// `sources` is the set captured when the gesture started, not a later read.
     fn copy_or_move_sources(&mut self, win_idx: usize, is_move: bool, sources: Vec<PathBuf>) {
-        let is_ko = self.config.language == Language::Korean;
-        let Some(win) = self.window_mgr.windows.get(win_idx) else {
+        let single = self.config.layout.pane_orientation == PaneOrientation::SinglePane;
+        let Some(dst_dir) = self
+            .window_mgr
+            .windows
+            .get(win_idx)
+            .and_then(|win| win.target_pane(single))
+            .map(|pane| pane.active_tab().current_dir.clone())
+        else {
             return;
         };
-        let dst_dir = win.target_pane().active_tab().current_dir.clone();
         if sources.is_empty() {
             return;
         }
+        let is_ko = self.config.language == Language::Korean;
 
         let mut conflicts = Vec::new();
         let mut completed = 0usize;
@@ -944,7 +1135,7 @@ impl AiCommanderApp {
         let Some(win) = self.window_mgr.windows.get(win_idx) else {
             return;
         };
-        let pane = win.active_pane.min(2);
+        let pane = win.active_pane.min(1);
         let window_id = win.window_id;
         let tab_id = win.panes[pane].active_tab().id;
         self.modal = ModalDialog::ConfirmDelete {
@@ -1105,13 +1296,28 @@ impl AiCommanderApp {
     }
 
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context, win_idx: usize) {
+        #[cfg(test)]
+        {
+            self.pane_right_after_keys = None;
+            self.pane_after_key_clamp = None;
+            self.key_asked_copy = false;
+            self.key_asked_move = false;
+        }
         if self.shortcuts_blocked(ctx) {
             return;
+        }
+        self.remember_single_pane();
+        let single = self.config.layout.pane_orientation == PaneOrientation::SinglePane;
+        if let Some(win) = self.window_mgr.windows.get_mut(win_idx) {
+            win.clamp_active_pane(single);
         }
 
         let show_hidden = self.config.layout.show_hidden_files;
         let mut trigger_copy = false;
         let mut trigger_move = false;
+        let mut asked_copy = false;
+        let mut asked_move = false;
+        let mut pane_right_after_keys: Option<usize> = None;
         let mut trigger_mkdir = false;
         let mut trigger_delete = false;
         let mut trigger_new_tab = false;
@@ -1134,11 +1340,14 @@ impl AiCommanderApp {
             if i.key_pressed(egui::Key::F4) {
                 trigger_edit_preview = true;
             }
-            if i.key_pressed(egui::Key::F5) {
+            // F5 and F6 copy to the other pane. One pane has no other pane.
+            if i.key_pressed(egui::Key::F5) && !single {
                 trigger_copy = true;
+                asked_copy = true;
             }
-            if i.key_pressed(egui::Key::F6) {
+            if i.key_pressed(egui::Key::F6) && !single {
                 trigger_move = true;
+                asked_move = true;
             }
             if i.key_pressed(egui::Key::F7) {
                 trigger_mkdir = true;
@@ -1162,7 +1371,8 @@ impl AiCommanderApp {
                 let mut revealed: Option<usize> = None;
                 // Plain movement selects only the landed row. Shift extends
                 // from the anchor. Ctrl without Shift moves the focus and
-                // leaves the selection. Left and right still switch panes.
+                // leaves the selection. Left, right, and Tab switch panes
+                // only when both panes are on screen.
                 let shift = i.modifiers.shift;
                 let primary = i.modifiers.command;
                 let len = tab.entries.len();
@@ -1208,11 +1418,17 @@ impl AiCommanderApp {
                 } else if i.key_pressed(egui::Key::Backspace) {
                     tab.go_up(show_hidden);
                 } else if i.key_pressed(egui::Key::ArrowLeft) {
-                    win.active_pane = 0;
+                    if !single {
+                        win.active_pane = 0;
+                    }
                 } else if i.key_pressed(egui::Key::ArrowRight) {
-                    win.active_pane = 1;
+                    if !single {
+                        win.active_pane = 1;
+                    }
                 } else if i.key_pressed(egui::Key::Tab) && !i.modifiers.ctrl {
-                    win.active_pane = (win.active_pane + 1) % 2;
+                    if !single {
+                        win.active_pane = (win.active_pane + 1) % 2;
+                    }
                 } else if i.key_pressed(egui::Key::Enter) {
                     if let Some(entry) = tab.selected_entry().cloned() {
                         if entry.is_dir {
@@ -1226,8 +1442,22 @@ impl AiCommanderApp {
                     self.scroll_reveal
                         .insert((window_id, pane_idx, tab_id), row);
                 }
+                pane_right_after_keys = Some(win.active_pane);
             }
         });
+        #[cfg(test)]
+        {
+            self.pane_right_after_keys = pane_right_after_keys;
+            self.key_asked_copy = asked_copy;
+            self.key_asked_move = asked_move;
+        }
+        #[cfg(not(test))]
+        {
+            let _ = (pane_right_after_keys, asked_copy, asked_move);
+        }
+
+        // A pane switch in this same frame must not survive into F5/F6.
+        self.reclamp_after_keys(win_idx);
 
         if trigger_toggle_preview {
             self.toggle_quick_look(ctx, win_idx);
@@ -1431,6 +1661,9 @@ impl AiCommanderApp {
                 }
             }
             ToolbarActionKind::DirectorySync => {
+                if self.config.layout.pane_orientation == PaneOrientation::SinglePane {
+                    return;
+                }
                 let left_dir = self.window_mgr.windows[win_idx].panes[0]
                     .active_tab()
                     .current_dir
@@ -1448,6 +1681,9 @@ impl AiCommanderApp {
                 }
             }
             ToolbarActionKind::FileCompare => {
+                if self.config.layout.pane_orientation == PaneOrientation::SinglePane {
+                    return;
+                }
                 let one = |pane: usize| {
                     let paths = self.window_mgr.windows[win_idx].panes[pane]
                         .active_tab()
@@ -1717,11 +1953,20 @@ impl AiCommanderApp {
                     BuiltInMenuSection::Edit => {
                         ui.menu_button(sec_item.section.name(&i18n), |ui| {
                             ui.set_min_width(210.0);
-                            if ui.button(i18n.fn_f5_copy()).clicked() {
+                            // Copy and move need the other pane. One pane leaves them off.
+                            let side_copy =
+                                self.config.layout.pane_orientation != PaneOrientation::SinglePane;
+                            if ui
+                                .add_enabled(side_copy, egui::Button::new(i18n.fn_f5_copy()))
+                                .clicked()
+                            {
                                 pending_builtin_action = Some(ToolbarActionKind::Copy);
                                 ui.close_menu();
                             }
-                            if ui.button(i18n.fn_f6_move()).clicked() {
+                            if ui
+                                .add_enabled(side_copy, egui::Button::new(i18n.fn_f6_move()))
+                                .clicked()
+                            {
                                 pending_builtin_action = Some(ToolbarActionKind::Move);
                                 ui.close_menu();
                             }
@@ -1954,29 +2199,38 @@ impl AiCommanderApp {
                                 pending_builtin_action = Some(ToolbarActionKind::SearchFiles);
                                 ui.close_menu();
                             }
+                            // Sync and file compare read the other pane. One pane leaves them off.
+                            let both_panes =
+                                self.config.layout.pane_orientation != PaneOrientation::SinglePane;
                             if ui
-                                .button(i18n.pick([
-                                    "좌/우 폴더 비교 및 동기화",
-                                    "Compare & Sync Directories",
-                                    "フォルダーの比較と同期",
-                                    "比较并同步文件夹",
-                                    "Comparar y sincronizar carpetas",
-                                    "Ordner vergleichen und synchronisieren",
-                                ]))
+                                .add_enabled(
+                                    both_panes,
+                                    egui::Button::new(i18n.pick([
+                                        "좌/우 폴더 비교 및 동기화",
+                                        "Compare & Sync Directories",
+                                        "フォルダーの比較と同期",
+                                        "比较并同步文件夹",
+                                        "Comparar y sincronizar carpetas",
+                                        "Ordner vergleichen und synchronisieren",
+                                    ])),
+                                )
                                 .clicked()
                             {
                                 pending_builtin_action = Some(ToolbarActionKind::DirectorySync);
                                 ui.close_menu();
                             }
                             if ui
-                                .button(i18n.pick([
-                                    "좌/우 파일 상세 비교 (SHA-256 & Diff)",
-                                    "Compare Left & Right File (Diff)",
-                                    "左右のファイルを比較 (Diff)",
-                                    "比较左右文件 (Diff)",
-                                    "Comparar archivo izquierdo y derecho (Diff)",
-                                    "Linke und rechte Datei vergleichen (Diff)",
-                                ]))
+                                .add_enabled(
+                                    both_panes,
+                                    egui::Button::new(i18n.pick([
+                                        "좌/우 파일 상세 비교 (SHA-256 & Diff)",
+                                        "Compare Left & Right File (Diff)",
+                                        "左右のファイルを比較 (Diff)",
+                                        "比较左右文件 (Diff)",
+                                        "Comparar archivo izquierdo y derecho (Diff)",
+                                        "Linke und rechte Datei vergleichen (Diff)",
+                                    ])),
+                                )
                                 .clicked()
                             {
                                 pending_builtin_action = Some(ToolbarActionKind::FileCompare);
@@ -2251,13 +2505,15 @@ impl AiCommanderApp {
                 }
             }
 
-            // Render user-created Custom Menu Bar items directly on the menu bar
+            // Render user-created Custom Menu Bar items directly on the menu bar.
+            // Copy and move need the other pane, so those entries stay off.
             for custom in &custom_entries_snapshot {
                 if !custom.show_in_menubar {
                     continue;
                 }
+                let enabled = !self.custom_side_copy_disabled(&custom.command);
                 if ui
-                    .button(&custom.label)
+                    .add_enabled(enabled, egui::Button::new(&custom.label))
                     .on_hover_text(&custom.tooltip)
                     .clicked()
                 {
@@ -2369,7 +2625,15 @@ impl AiCommanderApp {
                     let (icon, tint, active) = self.icon_for_toolbar_action(item.action);
                     let organize_held = item.action == ToolbarActionKind::AiOrganize
                         && self.needle3.organize_answer_held();
-                    let clicked = if organize_held {
+                    // One pane has no other folder, so copy, move, sync, and compare stay off.
+                    let side_copy_off = matches!(
+                        item.action,
+                        ToolbarActionKind::Copy
+                            | ToolbarActionKind::Move
+                            | ToolbarActionKind::DirectorySync
+                            | ToolbarActionKind::FileCompare
+                    ) && self.config.layout.pane_orientation == PaneOrientation::SinglePane;
+                    let clicked = if organize_held || side_copy_off {
                         ui.add_enabled_ui(false, |ui| {
                             explorer_action_button(
                                 ui,
@@ -2404,24 +2668,44 @@ impl AiCommanderApp {
                     }
                 }
 
-                // User-added Custom Toolbar buttons
+                // User-added Custom Toolbar buttons. Copy and move stay off in one pane.
                 for custom in &custom_entries_snapshot {
                     if !custom.show_in_toolbar {
                         continue;
                     }
-                    if explorer_action_button(
-                        ui,
-                        VectorIcon::CustomBolt,
-                        &custom.label,
-                        "Custom",
-                        &custom.tooltip,
-                        show_labels,
-                        borderless,
-                        None,
-                        Some(ThemeEngine::to_color32(self.config.theme.accent)),
-                    )
-                    .clicked()
-                    {
+                    let side_copy_off = self.custom_side_copy_disabled(&custom.command);
+                    let tint = Some(ThemeEngine::to_color32(self.config.theme.accent));
+                    let clicked = if side_copy_off {
+                        ui.add_enabled_ui(false, |ui| {
+                            explorer_action_button(
+                                ui,
+                                VectorIcon::CustomBolt,
+                                &custom.label,
+                                "Custom",
+                                &custom.tooltip,
+                                show_labels,
+                                borderless,
+                                None,
+                                tint,
+                            )
+                        })
+                        .inner
+                        .clicked()
+                    } else {
+                        explorer_action_button(
+                            ui,
+                            VectorIcon::CustomBolt,
+                            &custom.label,
+                            "Custom",
+                            &custom.tooltip,
+                            show_labels,
+                            borderless,
+                            None,
+                            tint,
+                        )
+                        .clicked()
+                    };
+                    if clicked {
                         pending_custom_cmd = Some(custom.command.clone());
                     }
                 }
@@ -2913,7 +3197,7 @@ impl AiCommanderApp {
                     &mut self.config.ai,
                     &mut self.needle3.runtime,
                     &active_dir,
-                    &target_dir,
+                    target_dir.as_deref(),
                     &selected_paths,
                     &entries,
                     &i18n,
@@ -3006,12 +3290,13 @@ impl AiCommanderApp {
 
     fn render_commander_panes(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, win_idx: usize) {
         let orientation = self.config.layout.pane_orientation;
+        let single = orientation == PaneOrientation::SinglePane;
+        self.window_mgr.windows[win_idx].clamp_active_pane(single);
         let avail = ui.available_size();
 
         match orientation {
             PaneOrientation::SinglePane => {
-                let active_pane = self.window_mgr.windows[win_idx].active_pane.min(1);
-                self.render_single_pane(ui, ctx, win_idx, active_pane);
+                self.render_single_pane(ui, ctx, win_idx, 0);
             }
             PaneOrientation::HorizontalDual => {
                 ui.columns(2, |cols| {
@@ -3027,13 +3312,6 @@ impl AiCommanderApp {
                 ui.separator();
                 ui.allocate_ui(egui::vec2(avail.x, half_h), |ui| {
                     self.render_single_pane(ui, ctx, win_idx, 1);
-                });
-            }
-            PaneOrientation::TriplePane => {
-                ui.columns(3, |cols| {
-                    self.render_single_pane(&mut cols[0], ctx, win_idx, 0);
-                    self.render_single_pane(&mut cols[1], ctx, win_idx, 1);
-                    self.render_single_pane(&mut cols[2], ctx, win_idx, 2);
                 });
             }
         }
@@ -3194,8 +3472,10 @@ impl AiCommanderApp {
 
                     // Tab Right-Click Context Menu (Move Tab between Panes / Windows!)
                     resp.context_menu(|ui| {
-                        let other_pane = if pane_idx == 0 { 1 } else { 0 };
-                        if ui.button(i18n.move_tab_other_pane()).clicked() {
+                        // One pane has no other pane, so the item is not offered.
+                        if self.config.layout.pane_orientation != PaneOrientation::SinglePane
+                            && ui.button(i18n.move_tab_other_pane()).clicked()
+                        {
                             move_tab_other_pane = Some(t_idx);
                             ui.close_menu();
                         }
@@ -3234,7 +3514,6 @@ impl AiCommanderApp {
                             tab_to_close = Some(t_idx);
                             ui.close_menu();
                         }
-                        let _ = other_pane;
                     });
                 }
 
@@ -3275,14 +3554,7 @@ impl AiCommanderApp {
                     .create_tab_in_window(win_idx, pane_idx, &cur, show_hidden);
             }
             if let Some(t_idx) = move_tab_other_pane {
-                let other_pane = if pane_idx == 0 { 1 } else { 0 };
-                self.window_mgr.move_tab_between_panes(
-                    win_idx,
-                    pane_idx,
-                    t_idx,
-                    other_pane,
-                    show_hidden,
-                );
+                self.move_tab_to_other_pane(win_idx, pane_idx, t_idx);
             }
             if let Some((t_idx, target_win)) = move_tab_target_win {
                 self.window_mgr.move_tab_to_window(
@@ -3635,7 +3907,10 @@ impl AiCommanderApp {
 
                                 ui.separator();
                                 let menu_targets = tab.actionable_paths();
-                                if !menu_targets.is_empty()
+                                let offer_side_copy = self.config.layout.pane_orientation
+                                    != PaneOrientation::SinglePane;
+                                if offer_side_copy
+                                    && !menu_targets.is_empty()
                                     && ui.button(i18n.fn_f5_copy()).clicked()
                                 {
                                     deferred_actions.push(DeferredPaneAction::CopyToOpposite {
@@ -3645,7 +3920,8 @@ impl AiCommanderApp {
                                     });
                                     ui.close_menu();
                                 }
-                                if !menu_targets.is_empty()
+                                if offer_side_copy
+                                    && !menu_targets.is_empty()
                                     && ui.button(i18n.fn_f6_move()).clicked()
                                 {
                                     deferred_actions.push(DeferredPaneAction::MoveToOpposite {
@@ -3850,12 +4126,10 @@ impl AiCommanderApp {
                     }
                 }
                 DeferredPaneAction::CopyToOpposite { win, pane, sources } => {
-                    self.window_mgr.windows[win].active_pane = pane;
-                    self.copy_or_move_sources(win, false, sources);
+                    self.apply_opposite_copy(win, pane, sources, false);
                 }
                 DeferredPaneAction::MoveToOpposite { win, pane, sources } => {
-                    self.window_mgr.windows[win].active_pane = pane;
-                    self.copy_or_move_sources(win, true, sources);
+                    self.apply_opposite_copy(win, pane, sources, true);
                 }
                 DeferredPaneAction::StartRename(path, name) => {
                     self.modal = ModalDialog::RenameSingle {
@@ -3984,10 +4258,12 @@ impl AiCommanderApp {
     }
 
     fn render_modals(&mut self, ctx: &egui::Context) {
+        self.close_side_pair_dialogs();
         let i18n = I18n::new(self.config.language);
         let show_hidden = self.config.layout.show_hidden_files;
         let mut close_modal = false;
         let mut navigate_to_found: Option<PathBuf> = None;
+        let mut run_sync = false;
 
         let mut create_folder = false;
         match &mut self.modal {
@@ -4419,19 +4695,7 @@ impl AiCommanderApp {
                         if crate::ui_kit::primary_button(ui, true, i18n.tool_sync_selected())
                             .clicked()
                         {
-                            let (synced, errors) =
-                                apply_directory_sync(entries, left_dir, right_dir);
-                            self.window_mgr.refresh_all_windows(show_hidden);
-                            let reports = link_copy_reports(&self.window_mgr);
-                            let mut text = i18n.status_synced(synced);
-                            for err in &errors {
-                                if let Some(note) = link_copy_status_text(&i18n, err, &reports) {
-                                    text.push(' ');
-                                    text.push_str(&note);
-                                }
-                            }
-                            self.status_text = text;
-                            close_modal = true;
+                            run_sync = true;
                         }
                         ui.separator();
                         egui::ScrollArea::vertical()
@@ -4540,6 +4804,9 @@ impl AiCommanderApp {
             }
         }
 
+        if run_sync {
+            self.sync_open_directories();
+        }
         if let Some(found_path) = navigate_to_found {
             let dir = if found_path.is_dir() {
                 found_path
@@ -4995,6 +5262,7 @@ impl AiCommanderApp {
         // The root may have been handed over. If it had opened Quick Look, that preview closes.
         self.close_quick_look_if_opener_gone();
         self.prune_list_scroll();
+        self.remember_single_pane();
         // Open ids are known for a root close already applied above. A child
         // ✕ is not known yet: that button runs with the secondary windows.
         // Finished classify and image answers are held until then.
@@ -5135,29 +5403,7 @@ impl AiCommanderApp {
         // Arrow keys in Quick Look move the window that opened it, and only
         // while the preview is still open. A move left over after it closes
         // is dropped. A preview opened from anywhere but the root leaves index 0 alone.
-        if self.preview.pending_cursor_delta != 0 {
-            let delta = self.preview.pending_cursor_delta;
-            self.preview.pending_cursor_delta = 0;
-            if self.preview.open {
-                if let Some(idx) = self.quick_look_opener_index() {
-                    let window_id = self.window_mgr.windows[idx].window_id;
-                    let pane_idx = self.window_mgr.windows[idx].active_pane;
-                    let tab = self.window_mgr.windows[idx]
-                        .active_pane_mut()
-                        .active_tab_mut();
-                    let before = tab.selected_idx;
-                    let tab_id = tab.id;
-                    tab.move_cursor(delta);
-                    tab.select_only(tab.selected_idx);
-                    if tab.selected_idx != before {
-                        self.scroll_reveal
-                            .insert((window_id, pane_idx, tab_id), tab.selected_idx);
-                    }
-                    let current_sel = self.selected_entry(idx);
-                    self.preview.sync_with_selection(ctx, current_sel.as_ref());
-                }
-            }
-        }
+        self.apply_quick_look_cursor(ctx);
 
         // Local organize tools window (rule-based)
         let entries_snapshot = self.window_mgr.windows[0]
@@ -5258,7 +5504,7 @@ fn relaunch(exe: std::io::Result<PathBuf>, dir: Option<PathBuf>) -> Option<std::
 #[cfg(test)]
 fn selection_delete_dialog(app: &AiCommanderApp, targets: Vec<PathBuf>) -> ModalDialog {
     let win = &app.window_mgr.windows[0];
-    let pane = win.active_pane.min(2);
+    let pane = win.active_pane.min(1);
     ModalDialog::ConfirmDelete {
         targets,
         source: DeleteOrigin::Selection,
@@ -5514,7 +5760,7 @@ mod instance_tests {
 mod shortcut_guard_tests {
     use super::{AiCommanderApp, ModalDialog};
     use crate::ai_runtime::{HubDialog, ModelInstallerHub};
-    use crate::config::AppConfig;
+    use crate::config::{AppConfig, PaneOrientation};
     use crate::llm::manifest::Feature;
     use crate::llm::store::Layout;
     use eframe::egui;
@@ -5537,7 +5783,8 @@ mod shortcut_guard_tests {
         let data = Layout::new(tmp.path().join("data"));
         app.needle3.runtime = ModelInstallerHub::new(Some(data));
         let win = &mut app.window_mgr.windows[0];
-        win.target_pane_mut()
+        win.target_pane_mut(false)
+            .expect("the other pane")
             .active_tab_mut()
             .navigate_to(other, false);
         let tab = win.active_pane_mut().active_tab_mut();
@@ -5615,6 +5862,8 @@ mod shortcut_guard_tests {
     /// has something to do.
     fn app_for(key: egui::Key) -> (tempfile::TempDir, AiCommanderApp) {
         let (tmp, _file, mut app) = app_with_a_selected_file();
+        // F5, F6, Tab, and the arrows act on the other pane. One pane ignores them.
+        app.config.layout.pane_orientation = PaneOrientation::HorizontalDual;
         if key == egui::Key::ArrowLeft {
             app.window_mgr.windows[0].active_pane = 1;
         }
@@ -5874,11 +6123,11 @@ mod modal_focus_tests {
     #[test]
     fn the_screen_behind_the_consent_is_inert() {
         use DockPosition::{Bottom, Floating, Hidden, Top};
-        use PaneOrientation::{HorizontalDual, SinglePane, TriplePane};
+        use PaneOrientation::{HorizontalDual, SinglePane, VerticalDual};
         for (tty, panes, ai) in [
             (Bottom, HorizontalDual, true),
             (Top, SinglePane, true),
-            (Floating, TriplePane, false),
+            (Floating, VerticalDual, false),
             (Hidden, SinglePane, false),
         ] {
             let (_tmp, mut app) = app_in(tty, panes, ai);
@@ -5998,7 +6247,7 @@ mod modal_focus_tests {
         app.ai_settings.open = false;
         let file = tmp.path().join("files").join("a.txt");
         let win = &app.window_mgr.windows[0];
-        let pane = win.active_pane.min(2);
+        let pane = win.active_pane.min(1);
         let window_id = win.window_id;
         let tab_id = win.panes[pane].active_tab().id;
         let delete = || super::ModalDialog::ConfirmDelete {
@@ -13081,7 +13330,7 @@ mod range_selection_tests {
         std::fs::create_dir(&right).unwrap();
         std::os::unix::fs::symlink("missing-real", right.join("src-dir")).unwrap();
         let mut cfg = AppConfig::default();
-        cfg.layout.pane_orientation = PaneOrientation::SinglePane;
+        cfg.layout.pane_orientation = PaneOrientation::HorizontalDual;
         cfg.layout.show_nav_sidebar = false;
         cfg.layout.show_preview_pane = false;
         let mut app = AiCommanderApp::with_config(right.clone(), cfg);
@@ -13341,7 +13590,7 @@ mod range_selection_tests {
         std::fs::create_dir(&right).unwrap();
         std::os::unix::fs::symlink("missing-real", right.join("src-dir")).unwrap();
         let mut cfg = AppConfig::default();
-        cfg.layout.pane_orientation = PaneOrientation::SinglePane;
+        cfg.layout.pane_orientation = PaneOrientation::HorizontalDual;
         cfg.layout.show_nav_sidebar = false;
         cfg.layout.show_preview_pane = false;
         let mut app = AiCommanderApp::with_config(right.clone(), cfg);
@@ -13533,5 +13782,1056 @@ mod range_selection_tests {
             b"mine"
         );
         assert!(!dir.join("notes.txt").exists());
+    }
+}
+
+/// One pane keeps the active pane on 0, and copy or move never touches the
+/// pane that is not on screen.
+#[cfg(test)]
+mod single_pane_copy_tests {
+    use super::AiCommanderApp;
+    use crate::config::{
+        AppConfig, CustomMenuCommandType, CustomMenuEntry, PaneOrientation, ToolbarActionKind,
+    };
+    use crate::i18n::I18n;
+    use eframe::egui;
+
+    const SCREEN: egui::Vec2 = egui::vec2(1200.0, 800.0);
+
+    fn app_in(panes: PaneOrientation) -> (tempfile::TempDir, AiCommanderApp) {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = tmp.path().join("files");
+        let hidden = tmp.path().join("hidden");
+        std::fs::create_dir(&files).unwrap();
+        std::fs::create_dir(&hidden).unwrap();
+        std::fs::write(files.join("a.txt"), b"visible").unwrap();
+        std::fs::write(hidden.join("secret.txt"), b"hidden").unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.layout.pane_orientation = panes;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        cfg.layout.show_function_key_bar = false;
+        cfg.layout.show_toolbar = true;
+        cfg.theme.row_height = 30.0;
+        cfg.ai.local_ai_auto_conflict_check = false;
+        let mut app = AiCommanderApp::with_config(files, cfg);
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(hidden, false);
+        (tmp, app)
+    }
+
+    fn mark(app: &mut AiCommanderApp, pane: usize, name: &str) {
+        let tab = app.window_mgr.windows[0].panes[pane].active_tab_mut();
+        let index = tab
+            .entries
+            .iter()
+            .position(|entry| entry.name == name)
+            .unwrap_or_else(|| panic!("{name} is not in pane {pane}"));
+        tab.selected_idx = index;
+        tab.select_only(index);
+    }
+
+    fn keys(keys: &[egui::Key]) -> Vec<egui::Event> {
+        keys.iter()
+            .copied()
+            .map(|key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .collect()
+    }
+
+    fn input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            predicted_dt: 1.0 / 60.0,
+            events,
+            ..Default::default()
+        }
+    }
+
+    /// One `frame()` with these keys pressed together.
+    fn frame(app: &mut AiCommanderApp, ctx: &egui::Context, pressed: &[egui::Key]) {
+        let _ = ctx.run(input(keys(pressed)), |ctx| app.frame(ctx));
+    }
+
+    /// Key handling only, so a later draw cannot put the pane back.
+    fn shortcuts(app: &mut AiCommanderApp, ctx: &egui::Context, pressed: &[egui::Key]) {
+        let _ = ctx.run(input(keys(pressed)), |ctx| {
+            app.handle_keyboard_shortcuts(ctx, 0);
+        });
+    }
+
+    fn warm(app: &mut AiCommanderApp, ctx: &egui::Context) {
+        for _ in 0..3 {
+            frame(app, ctx, &[]);
+        }
+    }
+
+    fn tree(app: &mut AiCommanderApp, ctx: &egui::Context) -> egui::accesskit::TreeUpdate {
+        ctx.enable_accesskit();
+        ctx.run(input(Vec::new()), |ctx| app.frame(ctx))
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on")
+    }
+
+    fn buttons<'a>(
+        update: &'a egui::accesskit::TreeUpdate,
+        name: &str,
+    ) -> Vec<&'a egui::accesskit::Node> {
+        update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| {
+                if node.role() == egui::accesskit::Role::Button && node.name() == Some(name) {
+                    Some(node)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn centers(update: &egui::accesskit::TreeUpdate, name: &str) -> Vec<egui::Pos2> {
+        buttons(update, name)
+            .into_iter()
+            .filter_map(|node| {
+                let bounds = node.bounds()?;
+                Some(egui::pos2(
+                    ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                    ((bounds.y0 + bounds.y1) / 2.0) as f32,
+                ))
+            })
+            .collect()
+    }
+
+    fn click_at(app: &mut AiCommanderApp, ctx: &egui::Context, at: egui::Pos2) {
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut time = ctx.input(|input| input.time);
+        for (step, event) in [egui::Event::PointerMoved(at), button(true), button(false)]
+            .into_iter()
+            .enumerate()
+        {
+            time += if step == 0 { 0.5 } else { 0.05 };
+            let mut raw = input(vec![event]);
+            raw.time = Some(time);
+            let _ = ctx.run(raw, |ctx| app.frame(ctx));
+        }
+    }
+
+    fn click_named(app: &mut AiCommanderApp, ctx: &egui::Context, name: &str) {
+        let update = tree(app, ctx);
+        let mut at = centers(&update, name);
+        assert!(!at.is_empty(), "no button named {name}");
+        at.sort_by(|left, right| left.x.total_cmp(&right.x));
+        click_at(app, ctx, at[0]);
+    }
+
+    /// Clicks the first accessible node with this name, not only buttons.
+    fn click_labeled(app: &mut AiCommanderApp, ctx: &egui::Context, name: &str) {
+        let update = tree(app, ctx);
+        let mut at: Vec<egui::Pos2> = update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| {
+                if node.name() != Some(name) {
+                    return None;
+                }
+                let bounds = node.bounds()?;
+                Some(egui::pos2(
+                    ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                    ((bounds.y0 + bounds.y1) / 2.0) as f32,
+                ))
+            })
+            .collect();
+        assert!(!at.is_empty(), "no control named {name}");
+        at.sort_by(|left, right| left.x.total_cmp(&right.x));
+        click_at(app, ctx, at[0]);
+    }
+
+    /// Right-clicks the topmost button of this name. A tab and a breadcrumb can
+    /// share the folder name; the tab bar is the one higher on the screen.
+    fn right_click_top(app: &mut AiCommanderApp, ctx: &egui::Context, name: &str) {
+        let update = tree(app, ctx);
+        let mut at = centers(&update, name);
+        assert!(!at.is_empty(), "no button named {name}");
+        at.sort_by(|left, right| left.y.total_cmp(&right.y).then(left.x.total_cmp(&right.x)));
+        let at = at[0];
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut time = ctx.input(|input| input.time);
+        for (step, event) in [egui::Event::PointerMoved(at), button(true), button(false)]
+            .into_iter()
+            .enumerate()
+        {
+            time += if step == 0 { 0.5 } else { 0.05 };
+            let mut raw = input(vec![event]);
+            raw.time = Some(time);
+            let _ = ctx.run(raw, |ctx| app.frame(ctx));
+        }
+    }
+
+    fn right_click_row(app: &mut AiCommanderApp, ctx: &egui::Context, name: &str) {
+        let update = tree(app, ctx);
+        let at = centers(&update, name);
+        assert_eq!(at.len(), 1, "row {name}");
+        let at = at[0];
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut time = ctx.input(|input| input.time);
+        for (step, event) in [egui::Event::PointerMoved(at), button(true), button(false)]
+            .into_iter()
+            .enumerate()
+        {
+            time += if step == 0 { 0.5 } else { 0.05 };
+            let mut raw = input(vec![event]);
+            raw.time = Some(time);
+            let _ = ctx.run(raw, |ctx| app.frame(ctx));
+        }
+    }
+
+    fn files_stay(tmp: &tempfile::TempDir) {
+        let files = tmp.path().join("files");
+        let hidden = tmp.path().join("hidden");
+        assert!(
+            files.join("a.txt").is_file(),
+            "a.txt left the visible folder"
+        );
+        assert!(
+            !files.join("secret.txt").exists(),
+            "secret.txt was copied into the visible folder"
+        );
+        assert!(
+            hidden.join("secret.txt").is_file(),
+            "secret.txt left the hidden folder"
+        );
+        assert!(
+            !hidden.join("a.txt").exists(),
+            "a.txt was copied into the hidden folder"
+        );
+    }
+
+    fn ready(panes: PaneOrientation) -> (tempfile::TempDir, AiCommanderApp, egui::Context) {
+        let (tmp, mut app) = app_in(panes);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark(&mut app, 0, "a.txt");
+        mark(&mut app, 1, "secret.txt");
+        app.window_mgr.windows[0].active_pane = 0;
+        (tmp, app, ctx)
+    }
+
+    /// `2` and `5` are outside `0..=1`. The expected numbers are written out,
+    /// not taken from `min`.
+    #[test]
+    fn clamp_active_pane_pins_two_and_five_and_a_drawn_frame() {
+        let (_tmp, mut app) = app_in(PaneOrientation::HorizontalDual);
+        let win = &mut app.window_mgr.windows[0];
+        win.active_pane = 2;
+        win.clamp_active_pane(false);
+        assert_eq!(win.active_pane, 1);
+        win.active_pane = 5;
+        win.clamp_active_pane(false);
+        assert_eq!(win.active_pane, 1);
+        win.active_pane = 2;
+        win.clamp_active_pane(true);
+        assert_eq!(win.active_pane, 0);
+        win.active_pane = 5;
+        win.clamp_active_pane(true);
+        assert_eq!(win.active_pane, 0);
+
+        let ctx = egui::Context::default();
+        app.config.layout.pane_orientation = PaneOrientation::HorizontalDual;
+        app.window_mgr.windows[0].active_pane = 2;
+        frame(&mut app, &ctx, &[]);
+        assert_eq!(app.window_mgr.windows[0].active_pane, 1);
+        app.window_mgr.windows[0].active_pane = 5;
+        frame(&mut app, &ctx, &[]);
+        assert_eq!(app.window_mgr.windows[0].active_pane, 1);
+
+        app.config.layout.pane_orientation = PaneOrientation::SinglePane;
+        app.window_mgr.windows[0].active_pane = 2;
+        frame(&mut app, &ctx, &[]);
+        assert_eq!(app.window_mgr.windows[0].active_pane, 0);
+        app.window_mgr.windows[0].active_pane = 5;
+        frame(&mut app, &ctx, &[]);
+        assert_eq!(app.window_mgr.windows[0].active_pane, 0);
+    }
+
+    /// Tab, ←, and → in one pane. The active pane is read twice: at the end of
+    /// the key chain, and again after the clamp that runs before F5/F6. Both
+    /// reads happen before the draw. A focused search field eats Tab, so that
+    /// frame never reaches the key chain.
+    #[test]
+    fn one_pane_switch_keys_are_read_before_the_draw_clamp() {
+        let (tmp, mut app, ctx) = ready(PaneOrientation::SinglePane);
+        ctx.memory_mut(|mem| mem.stop_text_input());
+        assert!(
+            !ctx.wants_keyboard_input(),
+            "a text field already has the key"
+        );
+
+        for key in [egui::Key::Tab, egui::Key::ArrowRight, egui::Key::ArrowLeft] {
+            app.window_mgr.windows[0].active_pane = 0;
+            shortcuts(&mut app, &ctx, &[key]);
+            assert_eq!(
+                app.pane_right_after_keys,
+                Some(0),
+                "{key:?} changed the pane before the clamp"
+            );
+            assert_eq!(
+                app.pane_after_key_clamp,
+                Some(0),
+                "{key:?} was not clamped after the keys"
+            );
+            assert!(
+                !ctx.wants_keyboard_input(),
+                "{key:?} left a text field focused"
+            );
+        }
+
+        app.window_mgr.windows[0].active_pane = 0;
+        frame(&mut app, &ctx, &[egui::Key::Tab, egui::Key::F5]);
+        assert_eq!(
+            app.pane_right_after_keys,
+            Some(0),
+            "Tab+F5 changed the pane"
+        );
+        assert_eq!(app.pane_after_key_clamp, Some(0), "Tab+F5 was not clamped");
+        files_stay(&tmp);
+
+        ctx.memory_mut(|mem| mem.stop_text_input());
+        app.window_mgr.windows[0].active_pane = 0;
+        frame(&mut app, &ctx, &[egui::Key::ArrowRight, egui::Key::F6]);
+        assert_eq!(
+            app.pane_right_after_keys,
+            Some(0),
+            "ArrowRight+F6 changed the pane"
+        );
+        assert_eq!(
+            app.pane_after_key_clamp,
+            Some(0),
+            "ArrowRight+F6 was not clamped"
+        );
+        files_stay(&tmp);
+
+        // The same clamp, when the hidden pane is already active.
+        app.window_mgr.windows[0].active_pane = 1;
+        app.reclamp_after_keys(0);
+        assert_eq!(
+            app.window_mgr.windows[0].active_pane, 0,
+            "reclamp left the hidden pane active"
+        );
+        assert_eq!(app.pane_after_key_clamp, Some(0));
+
+        let i18n = I18n::new(app.config.language);
+        let search = i18n.search_in_folder();
+        click_labeled(&mut app, &ctx, search);
+        assert!(
+            ctx.wants_keyboard_input(),
+            "the search field did not take the key"
+        );
+        // The click's frame left the field focused. Tab in the next frame is
+        // eaten before the pane keys. A key-only pass is separate: ending a
+        // frame without drawing the field drops the focus.
+        app.window_mgr.windows[0].active_pane = 0;
+        frame(&mut app, &ctx, &[egui::Key::Tab]);
+        assert!(
+            app.pane_right_after_keys.is_none(),
+            "a focused frame still handled Tab"
+        );
+        assert_eq!(app.window_mgr.windows[0].active_pane, 0);
+        click_labeled(&mut app, &ctx, search);
+        assert!(
+            ctx.wants_keyboard_input(),
+            "the search field did not take the key again"
+        );
+        shortcuts(&mut app, &ctx, &[egui::Key::Tab]);
+        assert!(
+            app.pane_right_after_keys.is_none(),
+            "a focused search field still handled Tab"
+        );
+        assert!(
+            app.pane_after_key_clamp.is_none(),
+            "a focused search field still clamped after keys"
+        );
+        files_stay(&tmp);
+    }
+
+    /// The clamp before the panes are drawn. A focused search field makes the
+    /// key path return first, so only this call puts the pane back.
+    #[test]
+    fn one_pane_draw_clamp_runs_while_search_has_focus() {
+        let (_tmp, mut app, ctx) = ready(PaneOrientation::SinglePane);
+        let search = I18n::new(app.config.language).search_in_folder();
+        click_labeled(&mut app, &ctx, search);
+        assert!(
+            ctx.wants_keyboard_input(),
+            "the search field did not take the key"
+        );
+        app.window_mgr.windows[0].active_pane = 1;
+        frame(&mut app, &ctx, &[]);
+        assert!(
+            ctx.wants_keyboard_input(),
+            "the search field lost the key"
+        );
+        assert!(
+            app.pane_after_key_clamp.is_none(),
+            "the key clamp ran while search had focus"
+        );
+        assert_eq!(
+            app.window_mgr.windows[0].active_pane,
+            0,
+            "the draw clamp left the hidden pane active"
+        );
+    }
+
+    /// F5, F6, and a direct copy or move leave both folders as they were.
+    #[test]
+    fn one_pane_f5_and_f6_do_not_move_a_file() {
+        let (tmp, mut app, ctx) = ready(PaneOrientation::SinglePane);
+        frame(&mut app, &ctx, &[egui::Key::F5]);
+        assert!(!app.key_asked_copy, "F5 asked to copy in one pane");
+        files_stay(&tmp);
+        frame(&mut app, &ctx, &[egui::Key::F6]);
+        assert!(!app.key_asked_move, "F6 asked to move in one pane");
+        files_stay(&tmp);
+        app.perform_copy_or_move(0, false);
+        files_stay(&tmp);
+        app.perform_copy_or_move(0, true);
+        files_stay(&tmp);
+        assert!(app.window_mgr.windows[0].target_pane(true).is_none());
+        assert!(app.window_mgr.windows[0].target_pane(false).is_some());
+    }
+
+    /// The Edit menu still shows copy and move, and pressing them does nothing.
+    #[test]
+    fn one_pane_edit_menu_copy_and_move_do_not_move_a_file() {
+        let (tmp, mut app, ctx) = ready(PaneOrientation::SinglePane);
+        let i18n = I18n::new(app.config.language);
+        let menu = i18n.pick(["편집", "Edit", "編集", "编辑", "Editar", "Bearbeiten"]);
+        click_named(&mut app, &ctx, menu);
+        let copy = i18n.fn_f5_copy();
+        let mov = i18n.fn_f6_move();
+        let update = tree(&mut app, &ctx);
+        for (name, found) in [(copy, buttons(&update, copy)), (mov, buttons(&update, mov))] {
+            assert_eq!(found.len(), 1, "edit menu {name}");
+            assert!(found[0].is_disabled(), "edit menu {name} is still enabled");
+        }
+        click_named(&mut app, &ctx, copy);
+        files_stay(&tmp);
+        // The click can leave the menu open, and another click on 편집 would close it.
+        frame(&mut app, &ctx, &[egui::Key::Escape]);
+        click_named(&mut app, &ctx, menu);
+        click_named(&mut app, &ctx, mov);
+        files_stay(&tmp);
+    }
+
+    /// The toolbar copy and move buttons stay off, and pressing them does nothing.
+    #[test]
+    fn one_pane_toolbar_copy_and_move_do_not_move_a_file() {
+        let (tmp, mut app, ctx) = ready(PaneOrientation::SinglePane);
+        let i18n = I18n::new(app.config.language);
+        for action in [ToolbarActionKind::Copy, ToolbarActionKind::Move] {
+            let name = action.name(&i18n);
+            let update = tree(&mut app, &ctx);
+            let found = buttons(&update, name);
+            assert_eq!(found.len(), 1, "toolbar {name}");
+            assert!(found[0].is_disabled(), "toolbar {name} is still enabled");
+            click_named(&mut app, &ctx, name);
+            files_stay(&tmp);
+        }
+    }
+
+    /// The right-click menu does not offer copy or move.
+    #[test]
+    fn one_pane_right_click_has_no_copy_or_move() {
+        let (tmp, mut app, ctx) = ready(PaneOrientation::SinglePane);
+        right_click_row(&mut app, &ctx, "a.txt");
+        let update = tree(&mut app, &ctx);
+        let i18n = I18n::new(app.config.language);
+        assert!(
+            buttons(&update, i18n.fn_f5_copy()).is_empty(),
+            "right-click still offers copy"
+        );
+        assert!(
+            buttons(&update, i18n.fn_f6_move()).is_empty(),
+            "right-click still offers move"
+        );
+        files_stay(&tmp);
+    }
+
+    /// A queued right-click copy, aimed at the hidden pane, does not run.
+    #[test]
+    fn one_pane_queued_copy_does_not_move_a_file_or_the_active_pane() {
+        let (tmp, mut app, _ctx) = ready(PaneOrientation::SinglePane);
+        let sources = vec![tmp.path().join("files").join("a.txt")];
+        app.apply_opposite_copy(0, 1, sources.clone(), false);
+        assert_eq!(
+            app.window_mgr.windows[0].active_pane, 0,
+            "queued copy activated the hidden pane"
+        );
+        files_stay(&tmp);
+        app.apply_opposite_copy(0, 1, sources, true);
+        assert_eq!(
+            app.window_mgr.windows[0].active_pane, 0,
+            "queued move activated the hidden pane"
+        );
+        files_stay(&tmp);
+    }
+
+    /// A custom menu and toolbar Copy or Move stay off. Another custom command stays on.
+    #[test]
+    fn one_pane_custom_copy_and_move_stay_off() {
+        let (tmp, mut app, ctx) = ready(PaneOrientation::SinglePane);
+        let copy = custom_entry("옆칸으로복사", ToolbarActionKind::Copy);
+        let mov = custom_entry("옆칸으로이동", ToolbarActionKind::Move);
+        let other = custom_entry("그냥새폴더", ToolbarActionKind::NewFolder);
+        app.config.menubar.custom_entries.extend([copy, mov, other]);
+        for name in ["옆칸으로복사", "옆칸으로이동"] {
+            let update = tree(&mut app, &ctx);
+            let found = buttons(&update, name);
+            assert_eq!(found.len(), 2, "{name} on the menu bar and the toolbar");
+            assert!(
+                found.iter().all(|node| node.is_disabled()),
+                "{name} is still enabled"
+            );
+            click_named(&mut app, &ctx, name);
+            files_stay(&tmp);
+        }
+        let update = tree(&mut app, &ctx);
+        let found = buttons(&update, "그냥새폴더");
+        assert_eq!(found.len(), 2, "그냥새폴더");
+        assert!(
+            found.iter().all(|node| !node.is_disabled()),
+            "a custom command that is not copy or move was turned off"
+        );
+
+        app.config.layout.pane_orientation = PaneOrientation::HorizontalDual;
+        let update = tree(&mut app, &ctx);
+        let found = buttons(&update, "옆칸으로복사");
+        assert_eq!(found.len(), 2, "옆칸으로복사 in two panes");
+        assert!(
+            found.iter().all(|node| !node.is_disabled()),
+            "two panes still disable custom copy"
+        );
+    }
+
+    /// One pane does not move a tab onto the hidden pane. A following Quick Look
+    /// key must not change the hidden pane's cursor.
+    #[test]
+    fn one_pane_tab_move_and_quick_look_stay_on_the_visible_pane() {
+        let (_tmp, mut app, ctx) = ready(PaneOrientation::SinglePane);
+        // A drawn frame already stored the flag. Clear it so this call has to
+        // set it again before it decides whether the tab can move.
+        app.window_mgr.windows[0].single_pane = false;
+        app.move_tab_to_other_pane(0, 0, 0);
+        assert_eq!(
+            app.window_mgr.windows[0].panes[0].tabs.len(),
+            1,
+            "the tab left the visible pane"
+        );
+        assert_eq!(
+            app.window_mgr.windows[0].panes[1].tabs.len(),
+            1,
+            "the tab moved onto the hidden pane"
+        );
+        assert_eq!(
+            app.window_mgr.windows[0].active_pane, 0,
+            "moving a tab left the hidden pane active"
+        );
+
+        let hidden_before = app.window_mgr.windows[0].panes[1].active_tab().selected_idx;
+        assert!(
+            hidden_before > 0,
+            "the hidden cursor is already on the first row"
+        );
+        app.window_mgr.windows[0].single_pane = false;
+        app.window_mgr.windows[0].active_pane = 1;
+        app.preview.open = true;
+        app.preview.opener = Some(app.window_mgr.windows[0].window_id);
+        app.preview.pending_cursor_delta = -1;
+        app.apply_quick_look_cursor(&ctx);
+        assert_eq!(
+            app.window_mgr.windows[0].active_pane, 0,
+            "quick look left the hidden pane active"
+        );
+        assert_eq!(
+            app.window_mgr.windows[0].panes[1].active_tab().selected_idx,
+            hidden_before,
+            "quick look moved the hidden pane"
+        );
+    }
+
+    /// The tools menu, a custom button, and the toolbar do not offer folder sync
+    /// or file compare in one pane. Two panes still do.
+    #[test]
+    fn one_pane_tools_do_not_offer_folder_sync_or_file_compare() {
+        let (_tmp, mut app, ctx) = ready(PaneOrientation::SinglePane);
+        let i18n = I18n::new(app.config.language);
+        let menu = i18n.pick([
+            "도구",
+            "Tools",
+            "ツール",
+            "工具",
+            "Herramientas",
+            "Werkzeuge",
+        ]);
+        let sync = i18n.pick([
+            "좌/우 폴더 비교 및 동기화",
+            "Compare & Sync Directories",
+            "フォルダーの比較と同期",
+            "比较并同步文件夹",
+            "Comparar y sincronizar carpetas",
+            "Ordner vergleichen und synchronisieren",
+        ]);
+        let compare = i18n.pick([
+            "좌/우 파일 상세 비교 (SHA-256 & Diff)",
+            "Compare Left & Right File (Diff)",
+            "左右のファイルを比較 (Diff)",
+            "比较左右文件 (Diff)",
+            "Comparar archivo izquierdo y derecho (Diff)",
+            "Linke und rechte Datei vergleichen (Diff)",
+        ]);
+        click_named(&mut app, &ctx, menu);
+        let update = tree(&mut app, &ctx);
+        for name in [sync, compare] {
+            let found = buttons(&update, name);
+            assert_eq!(found.len(), 1, "tools menu {name}");
+            assert!(found[0].is_disabled(), "{name} is still enabled");
+        }
+
+        let custom_sync = custom_entry("폴더동기화", ToolbarActionKind::DirectorySync);
+        let custom_compare = custom_entry("파일비교", ToolbarActionKind::FileCompare);
+        app.config
+            .menubar
+            .custom_entries
+            .extend([custom_sync, custom_compare]);
+        for item in &mut app.config.menubar.toolbar_items {
+            if matches!(
+                item.action,
+                ToolbarActionKind::DirectorySync | ToolbarActionKind::FileCompare
+            ) {
+                item.visible = true;
+            }
+        }
+        frame(&mut app, &ctx, &[egui::Key::Escape]);
+        for name in ["폴더동기화", "파일비교"] {
+            let update = tree(&mut app, &ctx);
+            let found = buttons(&update, name);
+            assert_eq!(found.len(), 2, "{name} on the menu bar and the toolbar");
+            assert!(
+                found.iter().all(|node| node.is_disabled()),
+                "{name} is still enabled"
+            );
+        }
+        for action in [
+            ToolbarActionKind::DirectorySync,
+            ToolbarActionKind::FileCompare,
+        ] {
+            let name = action.name(&i18n);
+            let update = tree(&mut app, &ctx);
+            let found = buttons(&update, name);
+            assert_eq!(found.len(), 1, "toolbar {name}");
+            assert!(found[0].is_disabled(), "toolbar {name} is still enabled");
+        }
+
+        app.config.layout.pane_orientation = PaneOrientation::HorizontalDual;
+        click_named(&mut app, &ctx, menu);
+        let update = tree(&mut app, &ctx);
+        for name in [sync, compare] {
+            let found = buttons(&update, name);
+            assert_eq!(found.len(), 1, "two panes {name}");
+            assert!(!found[0].is_disabled(), "two panes still disable {name}");
+        }
+    }
+
+    /// Opening sync or compare, and running an already-open sync, does not copy
+    /// into the folder that is not on screen. Two panes still open the dialog.
+    #[test]
+    fn one_pane_folder_sync_does_not_copy_into_the_hidden_folder() {
+        let (tmp, mut app, ctx) = ready(PaneOrientation::SinglePane);
+        let files = tmp.path().join("files");
+        let hidden = tmp.path().join("hidden");
+        app.execute_toolbar_action(ToolbarActionKind::DirectorySync, &ctx, 0);
+        assert!(
+            matches!(app.modal, super::ModalDialog::None),
+            "sync dialog opened in one pane"
+        );
+        app.execute_toolbar_action(ToolbarActionKind::FileCompare, &ctx, 0);
+        assert!(
+            matches!(app.modal, super::ModalDialog::None),
+            "file compare opened in one pane"
+        );
+        app.modal = super::ModalDialog::DirectorySyncView {
+            left_dir: files.clone(),
+            right_dir: hidden.clone(),
+            entries: vec![crate::fs_engine::DirSyncEntry {
+                file_name: "a.txt".to_string(),
+                left_path: Some(files.join("a.txt")),
+                right_path: None,
+                left_size: 7,
+                right_size: 0,
+                status: crate::fs_engine::SyncStatus::OnlyInLeft,
+                selected_for_sync: true,
+            }],
+        };
+        assert!(!app.sync_open_directories(), "one pane ran the folder sync");
+        files_stay(&tmp);
+        assert!(
+            matches!(app.modal, super::ModalDialog::None),
+            "one pane left the sync dialog open"
+        );
+
+        app.modal = super::ModalDialog::DirectorySyncView {
+            left_dir: files.clone(),
+            right_dir: hidden.clone(),
+            entries: Vec::new(),
+        };
+        frame(&mut app, &ctx, &[]);
+        assert!(
+            matches!(app.modal, super::ModalDialog::None),
+            "the sync dialog stayed open in one pane"
+        );
+        app.modal = super::ModalDialog::FileCompareView {
+            result: crate::fs_engine::FileCompareResult {
+                left_path: files.join("a.txt"),
+                right_path: hidden.join("secret.txt"),
+                identical: false,
+                left_size: 7,
+                right_size: 6,
+                left_sha256: String::new(),
+                right_sha256: String::new(),
+                diff_lines: Vec::new(),
+            },
+        };
+        frame(&mut app, &ctx, &[]);
+        assert!(
+            matches!(app.modal, super::ModalDialog::None),
+            "the file compare dialog stayed open in one pane"
+        );
+        files_stay(&tmp);
+
+        app.config.layout.pane_orientation = PaneOrientation::HorizontalDual;
+        app.execute_toolbar_action(ToolbarActionKind::DirectorySync, &ctx, 0);
+        assert!(
+            matches!(app.modal, super::ModalDialog::DirectorySyncView { .. }),
+            "two panes did not open folder sync"
+        );
+        app.modal = super::ModalDialog::None;
+        files_stay(&tmp);
+    }
+
+    /// The tab menu does not offer a move to the other pane, and a direct move
+    /// stays on the visible pane. Two panes still offer it and still move.
+    #[test]
+    fn one_pane_does_not_move_a_tab_to_the_hidden_pane() {
+        let (_tmp, mut app, ctx) = ready(PaneOrientation::SinglePane);
+        let i18n = I18n::new(app.config.language);
+        let title = app.window_mgr.windows[0].panes[0].active_tab().title();
+        let item = i18n.move_tab_other_pane();
+        right_click_top(&mut app, &ctx, &title);
+        let update = tree(&mut app, &ctx);
+        assert!(
+            buttons(&update, item).is_empty(),
+            "the other-pane tab item is still there"
+        );
+
+        app.window_mgr.windows[0].single_pane = true;
+        let moved = app.window_mgr.move_tab_between_panes(0, 0, 0, 1, false);
+        assert!(!moved, "the tab moved onto the hidden pane");
+        assert_eq!(
+            app.window_mgr.windows[0].panes[0].tabs.len(),
+            1,
+            "the tab left the visible pane"
+        );
+        assert_eq!(
+            app.window_mgr.windows[0].panes[1].tabs.len(),
+            1,
+            "the tab moved onto the hidden pane"
+        );
+
+        app.config.layout.pane_orientation = PaneOrientation::HorizontalDual;
+        app.window_mgr.windows[0].single_pane = false;
+        right_click_top(&mut app, &ctx, &title);
+        let update = tree(&mut app, &ctx);
+        assert_eq!(
+            buttons(&update, item).len(),
+            1,
+            "two panes hid the other-pane tab item"
+        );
+        app.move_tab_to_other_pane(0, 0, 0);
+        assert_eq!(
+            app.window_mgr.windows[0].panes[1].tabs.len(),
+            2,
+            "two panes did not move the tab"
+        );
+    }
+
+    /// Names drawn while the AI panel is open. The preview is one of them.
+    fn panel_text(app: &mut AiCommanderApp, ctx: &egui::Context) -> String {
+        app.ai_panel_open = true;
+        tree(app, ctx)
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.name().map(|name| name.to_string()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// A new window, the AI prompt, and the script target use only the folder
+    /// on screen. Two panes still pass the other folder.
+    #[test]
+    fn one_pane_does_not_hand_the_hidden_folder_onward() {
+        let (tmp, mut app, ctx) = ready(PaneOrientation::SinglePane);
+        let hidden = app.window_mgr.windows[0].panes[1]
+            .active_tab()
+            .current_dir
+            .clone();
+        let visible = app.active_dir(0);
+        let hidden_text = hidden.display().to_string();
+        assert_ne!(hidden, visible);
+        assert!(
+            app.target_dir(0).is_none(),
+            "one pane still names the hidden folder"
+        );
+
+        let opened = app.open_window(0, None);
+        let new_win = &app.window_mgr.windows[opened];
+        for pane in &new_win.panes {
+            assert_ne!(
+                pane.active_tab().current_dir,
+                hidden,
+                "the new window got the hidden folder"
+            );
+            assert_eq!(
+                pane.active_tab().current_dir,
+                visible,
+                "the new window did not use the visible folder"
+            );
+        }
+
+        let script = crate::ai_agent::ScriptPayload::new(
+            crate::ai_agent::Ask::Script,
+            "p",
+            &visible,
+            app.target_dir(0).as_deref(),
+            &[],
+        )
+        .system;
+        assert!(
+            !script.contains(&hidden_text),
+            "the AI prompt names the hidden folder"
+        );
+        assert!(
+            !script.contains("Opposite"),
+            "the AI prompt mentions the opposite folder"
+        );
+        let plan = crate::ai_agent::ScriptPayload::new(
+            crate::ai_agent::Ask::Plan,
+            "p",
+            &visible,
+            app.target_dir(0).as_deref(),
+            &[],
+        )
+        .system;
+        assert!(
+            !plan.contains(&hidden_text),
+            "the AI plan names the hidden folder"
+        );
+        assert!(
+            !plan.contains("Opposite"),
+            "the AI plan mentions the opposite folder"
+        );
+        let (_, code) = crate::ai_agent::synthesize_local_agent_script(
+            "안녕",
+            &visible,
+            app.target_dir(0).as_deref(),
+            &[],
+            &[],
+            true,
+        );
+        assert!(
+            !code.contains(&hidden_text),
+            "the script names the hidden folder"
+        );
+        assert!(
+            !code.contains("$TargetPaneDir"),
+            "the script still names a target folder"
+        );
+
+        // The strings above are built by the test. The panel is the path that
+        // actually sends them: `render_ai_panel` passes `target_dir` in.
+        let id = app
+            .config
+            .ai
+            .add_connection(crate::config::ConnectionPreset::Ollama);
+        app.config.ai.set_route(
+            crate::ai_connection::AiFeature::Script,
+            crate::config::FeatureRoute::External(id.clone()),
+        );
+        app.large_ai.prompt_input = "정리해 줘".to_string();
+        app.ai_panel_open = true;
+        let preview = I18n::new(app.config.language).ai_preview_sent();
+        click_labeled(&mut app, &ctx, preview);
+        let plan_text = panel_text(&mut app, &ctx);
+        assert!(
+            plan_text.contains("Working folder:"),
+            "the open AI panel did not show the plan"
+        );
+        assert!(
+            !plan_text.contains(&hidden_text),
+            "the open AI panel names the hidden folder"
+        );
+        assert!(
+            !plan_text.contains("Opposite"),
+            "the open AI panel mentions the opposite folder"
+        );
+        app.config.ai.script_execution_experimental = true;
+        let script_text = panel_text(&mut app, &ctx);
+        assert!(
+            script_text.contains("Active Pane Directory:"),
+            "the open AI panel did not show the script prompt"
+        );
+        assert!(
+            !script_text.contains(&hidden_text),
+            "the open AI panel script names the hidden folder"
+        );
+        assert!(
+            !script_text.contains("Opposite"),
+            "the open AI panel script mentions the opposite folder"
+        );
+        app.config.ai.script_execution_experimental = false;
+        app.config.ai.set_route(
+            crate::ai_connection::AiFeature::Script,
+            crate::config::FeatureRoute::Off,
+        );
+        app.large_ai.prompt_input = "안녕".to_string();
+        app.large_ai.pending_review = None;
+        let generate = I18n::new(app.config.language).ai_generate_script_btn();
+        click_named(&mut app, &ctx, generate);
+        let template = app
+            .large_ai
+            .pending_review
+            .as_ref()
+            .expect("the open AI panel did not write a rule template")
+            .script_code
+            .clone();
+        assert!(
+            template.contains("$ActiveDir"),
+            "the open AI panel did not write a rule template"
+        );
+        assert!(
+            !template.contains(&hidden_text),
+            "the open AI panel template names the hidden folder"
+        );
+        assert!(
+            !template.contains("$TargetPaneDir"),
+            "the open AI panel template names a target folder"
+        );
+
+        app.config.layout.pane_orientation = PaneOrientation::HorizontalDual;
+        assert_eq!(
+            app.target_dir(0).as_deref(),
+            Some(hidden.as_path()),
+            "two panes did not name the other folder"
+        );
+        let script = crate::ai_agent::ScriptPayload::new(
+            crate::ai_agent::Ask::Script,
+            "p",
+            &visible,
+            app.target_dir(0).as_deref(),
+            &[],
+        )
+        .system;
+        assert!(
+            script.contains(&hidden_text),
+            "two panes left the other folder out of the AI prompt"
+        );
+        assert!(
+            script.contains("Opposite Target Pane Directory"),
+            "two panes left the opposite folder out of the AI prompt"
+        );
+        // The script strings above are built here. The plan is what the open
+        // panel draws: `render_ai_panel` passes `target_dir` into that preview.
+        app.config.ai.set_route(
+            crate::ai_connection::AiFeature::Script,
+            crate::config::FeatureRoute::External(id),
+        );
+        app.config.ai.script_execution_experimental = false;
+        app.large_ai.prompt_input = "정리해 줘".to_string();
+        let two_pane = panel_text(&mut app, &ctx);
+        assert!(
+            two_pane.contains("Working folder:"),
+            "the open AI panel did not show the two-pane plan"
+        );
+        // The other pane's tab also names its folder, so the path is read on
+        // the preview line, not anywhere in the window.
+        let plan_line = two_pane
+            .lines()
+            .find(|line| line.contains("Opposite pane folder"))
+            .unwrap_or("");
+        assert!(
+            plan_line.contains(&hidden_text),
+            "the open AI panel left the other folder out of the plan"
+        );
+        assert!(
+            two_pane.contains("Opposite pane folder"),
+            "the open AI panel left the opposite folder out of the plan"
+        );
+        let (_, code) = crate::ai_agent::synthesize_local_agent_script(
+            "안녕",
+            &visible,
+            app.target_dir(0).as_deref(),
+            &[],
+            &[],
+            true,
+        );
+        assert!(
+            code.contains(&hidden_text),
+            "two panes left the other folder out of the script"
+        );
+        assert!(
+            code.contains("$TargetPaneDir"),
+            "two panes left the target folder out of the script"
+        );
+        let opened = app.open_window(0, None);
+        assert_eq!(
+            app.window_mgr.windows[opened].panes[1]
+                .active_tab()
+                .current_dir,
+            hidden,
+            "two panes did not give the new window the other folder"
+        );
+        let _ = tmp;
+    }
+
+    fn custom_entry(label: &str, action: ToolbarActionKind) -> CustomMenuEntry {
+        CustomMenuEntry {
+            id: label.to_string(),
+            label: label.to_string(),
+            tooltip: String::new(),
+            show_in_menubar: true,
+            show_in_toolbar: true,
+            command: CustomMenuCommandType::BuiltInAction(action),
+        }
     }
 }

@@ -960,20 +960,6 @@ impl ThemeLayoutEditorState {
                     ]),
                 )
                 .changed();
-            changed |= ui
-                .radio_value(
-                    &mut layout.pane_orientation,
-                    PaneOrientation::TriplePane,
-                    i18n.pick([
-                        "⫼ 3분할 패널 (Triple Commander)",
-                        "⫼ Triple Pane",
-                        "⫼ 3 分割",
-                        "⫼ 三窗格",
-                        "⫼ Tres paneles",
-                        "⫼ Drei Bereiche",
-                    ]),
-                )
-                .changed();
         });
 
         ui.separator();
