@@ -382,6 +382,233 @@ impl Default for Selection {
     }
 }
 
+/// How a rubber-band drag combines with the selection from the moment the
+/// drag passed the movement threshold.
+///
+/// Windows Explorer (and the list-view control it is built on) treats Ctrl
+/// as a toggle against that starting selection, including when Shift is held
+/// as well. Shift alone adds the rows under the band and leaves the rest.
+/// Neither replaces the selection with the rows the band touches. Rows that
+/// leave the band fall back to that starting selection, because each update
+/// is computed from it again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Marquee {
+    Replace,
+    Toggle,
+    Add,
+}
+
+impl Marquee {
+    pub fn from_mods(mods: Mods) -> Self {
+        if mods.primary {
+            Self::Toggle
+        } else if mods.shift {
+            Self::Add
+        } else {
+            Self::Replace
+        }
+    }
+}
+
+/// Plain drag on a name that is already selected keeps the set and only
+/// moves the focus. A later OS drag-and-drop needs that set intact.
+/// Modifiers, and a name that is not selected, follow a click instead.
+pub fn row_drag_keeps_selection(already_selected: bool, mods: Mods) -> bool {
+    already_selected && !mods.shift && !mods.primary
+}
+
+/// The rectangle from the press to the pointer, in content space.
+/// `left <= right` and `top <= bottom`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BandRect {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl BandRect {
+    pub fn between(x0: f32, y0: f32, x1: f32, y1: f32) -> Self {
+        Self {
+            left: x0.min(x1),
+            top: y0.min(y1),
+            right: x0.max(x1),
+            bottom: y0.max(y1),
+        }
+    }
+}
+
+/// Selectable or not, every row the band touches. `..` is filtered by
+/// [`Selection::apply_marquee`]. A zero-area line still hits the row it lies in.
+///
+/// Row `index` occupies y `[index * row_h, (index + 1) * row_h)` and x `[0, width]`.
+pub fn rows_touched_by_band(
+    row_count: usize,
+    row_h: f32,
+    width: f32,
+    band: BandRect,
+) -> Vec<usize> {
+    if row_count == 0 || row_h <= 0.0 || width <= 0.0 {
+        return Vec::new();
+    }
+    if !axis_hits(band.left, band.right, 0.0, width) {
+        return Vec::new();
+    }
+    (0..row_count)
+        .filter(|index| {
+            let top = *index as f32 * row_h;
+            axis_hits(band.top, band.bottom, top, top + row_h)
+        })
+        .collect()
+}
+
+/// The focused row is the one whose center is nearest the pointer, in content y.
+pub fn focus_nearest_row(hit: &[usize], pointer_y: f32, row_h: f32) -> Option<usize> {
+    if hit.is_empty() || row_h <= 0.0 {
+        return None;
+    }
+    hit.iter().copied().min_by(|left, right| {
+        let left_d = ((*left as f32 + 0.5) * row_h - pointer_y).abs();
+        let right_d = ((*right as f32 + 0.5) * row_h - pointer_y).abs();
+        left_d.total_cmp(&right_d).then(left.cmp(right))
+    })
+}
+
+/// Inputs for [`marquee_scroll_offset`].
+pub struct MarqueeScroll {
+    pub offset: f32,
+    pub viewport_top: f32,
+    pub viewport_h: f32,
+    pub content_h: f32,
+    pub pointer_y: f32,
+    pub edge: f32,
+    pub speed: f32,
+    pub dt: f32,
+}
+
+/// Scroll offset while a rubber band is held near a vertical edge.
+///
+/// `pointer_y` and `viewport_top` are in screen space. The speed ramps across
+/// `edge` pixels and is capped at four times `speed`, so a pointer far outside
+/// the list does not jump the whole folder in one frame. The result stays
+/// inside the scrollable range.
+pub fn marquee_scroll_offset(scroll: MarqueeScroll) -> f32 {
+    let MarqueeScroll {
+        offset,
+        viewport_top,
+        viewport_h,
+        content_h,
+        pointer_y,
+        edge,
+        speed,
+        dt,
+    } = scroll;
+    let max_offset = (content_h - viewport_h).max(0.0);
+    if edge <= 0.0 || viewport_h <= 0.0 || dt <= 0.0 || speed <= 0.0 {
+        return offset.clamp(0.0, max_offset);
+    }
+    let top_zone = viewport_top + edge;
+    let bottom_zone = viewport_top + viewport_h - edge;
+    let over = if pointer_y < top_zone {
+        -((top_zone - pointer_y) / edge).clamp(0.0, 4.0)
+    } else if pointer_y > bottom_zone {
+        ((pointer_y - bottom_zone) / edge).clamp(0.0, 4.0)
+    } else {
+        0.0
+    };
+    (offset + over * speed * dt).clamp(0.0, max_offset)
+}
+
+fn axis_hits(start: f32, end: f32, begin: f32, finish: f32) -> bool {
+    let (lo, hi) = if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    if hi - lo <= f32::EPSILON {
+        lo >= begin && lo < finish
+    } else {
+        lo < finish && hi > begin
+    }
+}
+
+impl Selection {
+    /// Rubber-band update. `base` is the selection when the drag started.
+    /// `hit` may include `..`; those rows are ignored. `focus` is the row the
+    /// pointer end is nearest, and is left unchanged when it is `None`.
+    ///
+    /// The anchor follows the focus for a replace or a toggle, so the next
+    /// Shift starts there. An add keeps the anchor that was already set.
+    /// The incremental Shift end is cleared: the band is not a Shift-arrow.
+    pub fn apply_marquee(
+        &mut self,
+        rows: &[bool],
+        base: &BTreeSet<usize>,
+        hit: &[usize],
+        mode: Marquee,
+        focus: Option<usize>,
+    ) {
+        let mut covered = BTreeSet::new();
+        for index in hit {
+            if rows.get(*index) == Some(&true) {
+                covered.insert(*index);
+            }
+        }
+        let mut next = match mode {
+            Marquee::Replace => covered,
+            Marquee::Toggle => {
+                let mut set = base.clone();
+                for index in covered {
+                    if !set.remove(&index) {
+                        set.insert(index);
+                    }
+                }
+                set
+            }
+            Marquee::Add => {
+                let mut set = base.clone();
+                set.extend(covered);
+                set
+            }
+        };
+        next.retain(|index| rows.get(*index) == Some(&true));
+        self.selected = next;
+        self.shift_end = None;
+        if let Some(focus) = focus {
+            if focus < rows.len() {
+                self.focus = focus;
+            }
+        }
+        match mode {
+            Marquee::Add => {
+                if self
+                    .anchor
+                    .is_some_and(|index| rows.get(index) != Some(&true))
+                {
+                    self.anchor = None;
+                }
+                if self.anchor.is_none() {
+                    self.anchor = focus.filter(|index| rows.get(*index) == Some(&true));
+                }
+            }
+            Marquee::Replace | Marquee::Toggle => {
+                // The row under the pointer becomes the anchor, selected or not,
+                // the same way Ctrl+click does. No row under the pointer keeps
+                // the anchor when it still names a file.
+                if let Some(focus) = focus.filter(|index| rows.get(*index) == Some(&true)) {
+                    self.anchor = Some(focus);
+                } else if self.selected.is_empty()
+                    || self
+                        .anchor
+                        .is_some_and(|index| rows.get(index) != Some(&true))
+                {
+                    self.anchor = self.selected.iter().next().copied();
+                }
+            }
+        }
+    }
+}
+
 fn index_in_span(anchor: usize, end: usize, index: usize) -> bool {
     let (lo, hi) = if anchor <= end {
         (anchor, end)
@@ -409,7 +636,10 @@ fn indices_between(rows: &[bool], start: usize, end: usize) -> Option<Vec<usize>
 
 #[cfg(test)]
 mod tests {
-    use super::{Mods, Selection};
+    use super::{
+        focus_nearest_row, marquee_scroll_offset, row_drag_keeps_selection, rows_touched_by_band,
+        BandRect, Marquee, MarqueeScroll, Mods, Selection,
+    };
 
     /// `..`, then a, b, c, d, e.
     fn rows() -> Vec<bool> {
@@ -632,5 +862,140 @@ mod tests {
         sel.click(&rows, 2, Mods::plain());
         sel.clear();
         assert_eq!(at(&sel), (2, vec![], None));
+    }
+
+    #[test]
+    fn marquee_modifiers_match_explorer() {
+        assert_eq!(Marquee::from_mods(Mods::plain()), Marquee::Replace);
+        assert_eq!(Marquee::from_mods(Mods::primary()), Marquee::Toggle);
+        assert_eq!(Marquee::from_mods(Mods::shift()), Marquee::Add);
+        // The list-view checks Ctrl first, so Ctrl+Shift toggles.
+        assert_eq!(Marquee::from_mods(Mods::primary_shift()), Marquee::Toggle);
+    }
+
+    #[test]
+    fn a_plain_drag_on_a_selected_name_keeps_the_set() {
+        assert!(row_drag_keeps_selection(true, Mods::plain()));
+        assert!(!row_drag_keeps_selection(false, Mods::plain()));
+        assert!(!row_drag_keeps_selection(true, Mods::primary()));
+        assert!(!row_drag_keeps_selection(true, Mods::shift()));
+        assert!(!row_drag_keeps_selection(true, Mods::primary_shift()));
+    }
+
+    /// Band y 15..42 over rows of height 10 touches rows 1, 2, 3 and 4.
+    /// A line through the date column still hits the whole row. A band past
+    /// the list hits nothing. A horizontal line hits the row it lies in.
+    #[test]
+    fn a_band_touches_the_rows_it_crosses() {
+        let hit = rows_touched_by_band(6, 10.0, 100.0, BandRect::between(0.0, 15.0, 100.0, 42.0));
+        assert_eq!(hit, vec![1, 2, 3, 4]);
+        let date = rows_touched_by_band(6, 10.0, 100.0, BandRect::between(90.0, 20.0, 100.0, 30.0));
+        assert_eq!(date, vec![2]);
+        let outside =
+            rows_touched_by_band(6, 10.0, 100.0, BandRect::between(110.0, 0.0, 140.0, 50.0));
+        assert_eq!(outside, Vec::<usize>::new());
+        let line = rows_touched_by_band(6, 10.0, 100.0, BandRect::between(0.0, 35.0, 10.0, 35.0));
+        assert_eq!(line, vec![3]);
+        assert_eq!(
+            focus_nearest_row(&[1, 2, 3], 35.0, 10.0),
+            Some(3),
+            "the pointer sits on row 3's center"
+        );
+        assert_eq!(focus_nearest_row(&[], 35.0, 10.0), None);
+    }
+
+    #[test]
+    fn replace_selects_only_the_band_and_focuses_the_end() {
+        let rows = rows();
+        let mut sel = Selection::new();
+        sel.click(&rows, 1, Mods::plain());
+        sel.click(&rows, 2, Mods::primary());
+        let base = sel.selected.clone();
+        sel.apply_marquee(&rows, &base, &[0, 3, 4, 5], Marquee::Replace, Some(5));
+        // `..` (0) is covered and still not selected. The old set is gone.
+        assert_eq!(at(&sel), (5, vec![3, 4, 5], Some(5)));
+    }
+
+    #[test]
+    fn replace_over_empty_space_clears_and_leaves_the_focus() {
+        let rows = rows();
+        let mut sel = Selection::new();
+        sel.click(&rows, 2, Mods::plain());
+        let base = sel.selected.clone();
+        sel.apply_marquee(&rows, &base, &[0], Marquee::Replace, None);
+        assert_eq!(at(&sel), (2, vec![], None));
+    }
+
+    #[test]
+    fn ctrl_toggles_rows_in_the_band_and_restores_them_when_they_leave() {
+        let rows = rows();
+        let mut sel = Selection::new();
+        sel.click(&rows, 1, Mods::plain());
+        sel.click(&rows, 3, Mods::primary());
+        let base = sel.selected.clone();
+        assert_eq!(sel.targets(&rows), vec![1, 3]);
+        sel.apply_marquee(&rows, &base, &[3, 4], Marquee::Toggle, Some(4));
+        // 3 was selected, so it goes off. 4 comes on. 1 was outside the band.
+        assert_eq!(at(&sel), (4, vec![1, 4], Some(4)));
+        sel.apply_marquee(&rows, &base, &[1, 2], Marquee::Toggle, Some(2));
+        // 1 flips off, 2 comes on, 3 stays as it was at the start.
+        assert_eq!(at(&sel), (2, vec![2, 3], Some(2)));
+        sel.apply_marquee(&rows, &base, &[], Marquee::Toggle, None);
+        // The band left every row, so the set is the one from the press.
+        // The focus stays on 2, and that file remains the anchor.
+        assert_eq!(at(&sel), (2, vec![1, 3], Some(2)));
+    }
+
+    #[test]
+    fn shift_adds_the_band_and_keeps_the_anchor() {
+        let rows = rows();
+        let mut sel = Selection::new();
+        sel.click(&rows, 1, Mods::plain());
+        sel.click(&rows, 2, Mods::primary());
+        let base = sel.selected.clone();
+        assert_eq!(sel.anchor, Some(2));
+        sel.apply_marquee(&rows, &base, &[4, 5], Marquee::Add, Some(5));
+        assert_eq!(at(&sel), (5, vec![1, 2, 4, 5], Some(2)));
+        // Leaving the band drops only the rows the band had added.
+        sel.apply_marquee(&rows, &base, &[4], Marquee::Add, Some(4));
+        assert_eq!(at(&sel), (4, vec![1, 2, 4], Some(2)));
+    }
+
+    #[test]
+    fn shift_with_no_anchor_uses_the_focused_end() {
+        let rows = rows();
+        let mut sel = Selection::new();
+        sel.focus = 2;
+        let base = sel.selected.clone();
+        sel.apply_marquee(&rows, &base, &[3, 4], Marquee::Add, Some(4));
+        assert_eq!(at(&sel), (4, vec![3, 4], Some(4)));
+    }
+
+    #[test]
+    fn the_edge_of_a_rubber_band_scrolls_and_the_middle_does_not() {
+        // Viewport top 100, height 200, content 1000, edge 20, speed 100, dt 0.5.
+        let at = |offset: f32, pointer_y: f32| {
+            marquee_scroll_offset(MarqueeScroll {
+                offset,
+                viewport_top: 100.0,
+                viewport_h: 200.0,
+                content_h: 1000.0,
+                pointer_y,
+                edge: 20.0,
+                speed: 100.0,
+                dt: 0.5,
+            })
+        };
+        // Pointer on the top edge: one full step up from 200.
+        assert_eq!(at(200.0, 100.0), 150.0);
+        // Middle of the viewport: the offset stays.
+        assert_eq!(at(200.0, 200.0), 200.0);
+        // Halfway into the bottom zone: half of speed*dt, so 200 + 25.
+        assert_eq!(at(200.0, 290.0), 225.0);
+        // Already at the top: the step is clamped.
+        assert_eq!(at(0.0, 100.0), 0.0);
+        // Far below the list: the speed caps at 4x and the offset at the end.
+        // 700 + 4 * 100 * 0.5 = 900, and the list ends at 800.
+        assert_eq!(at(700.0, 400.0), 800.0);
     }
 }

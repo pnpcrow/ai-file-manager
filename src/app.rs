@@ -356,6 +356,9 @@ pub struct AiCommanderApp {
     /// The file list's real [`egui::ScrollArea`] id and the viewport measured
     /// last frame. The id comes from [`egui::scroll_area::ScrollAreaOutput`].
     pane_list_view: HashMap<(usize, usize), PaneListView>,
+    /// Primary-button drag on a file list. `None` when the button is up.
+    /// A name drag selects and moves nothing. A rubber band selects rows.
+    list_drag: Option<ListDrag>,
 }
 
 /// The last frame's file-list viewport, used to page by the rows on screen
@@ -363,8 +366,40 @@ pub struct AiCommanderApp {
 #[derive(Clone, Copy)]
 struct PaneListView {
     scroll_id: egui::Id,
+    /// Screen rect of the rows, excluding the scroll bar.
+    viewport: egui::Rect,
     viewport_h: f32,
     row_h: f32,
+}
+
+/// How close the pointer has to be to the top or bottom of the file list
+/// before a rubber band scrolls it, and how fast that scroll runs.
+const LIST_DRAG_EDGE: f32 = 28.0;
+const LIST_DRAG_SPEED: f32 = 720.0;
+
+/// Which file list is on screen. Passed together so a paint call stays small.
+struct ListPlace {
+    window_id: usize,
+    pane_idx: usize,
+    tab_id: u64,
+}
+
+/// A primary-button drag that started on a file list.
+enum ListDrag {
+    /// Started on a file name. [`crate::tabs_windows::TabState::begin_row_drag`]
+    /// already chose the selection. Further movement does not scroll or move files.
+    Row { window_id: usize, pane_idx: usize },
+    /// Started on empty space or on a row outside the name.
+    RubberBand {
+        window_id: usize,
+        pane_idx: usize,
+        tab_id: u64,
+        press_screen: egui::Pos2,
+        /// Press point in content space, once this list's viewport is known.
+        origin: Option<egui::Pos2>,
+        /// Selection at the moment the drag passed the movement threshold.
+        base: HashSet<PathBuf>,
+    },
 }
 
 /// A dialog opened from a secondary window. Dialogs are drawn in the main window
@@ -491,6 +526,7 @@ impl AiCommanderApp {
             announced_legacy_names: HashSet::new(),
             scroll_reveal: HashMap::new(),
             pane_list_view: HashMap::new(),
+            list_drag: None,
         }
     }
 
@@ -3499,9 +3535,13 @@ impl AiCommanderApp {
             ui.spacing_mut().item_spacing.y = 0.0;
             let reveal_key = (window_id, pane_idx, tab_id);
             let pending_row = self.scroll_reveal.remove(&reveal_key);
+            // Dragging the rows selects them. The wheel, the trackpad and the
+            // scroll bar still scroll. Touch-dragging the list to scroll is off,
+            // because that drag is the rubber band.
             let mut list_scroll = egui::ScrollArea::vertical()
                 .id_salt(pane_scroll_salt(window_id, pane_idx))
-                .auto_shrink([false, false]);
+                .auto_shrink([false, false])
+                .drag_to_scroll(false);
             if let Some(row) = pending_row {
                 list_scroll = aim_list_at_row(
                     &mut self.scroll_reveal,
@@ -3515,6 +3555,24 @@ impl AiCommanderApp {
                         total: entries_snapshot.len(),
                     },
                 );
+            }
+            if let Some(offset) = self.list_drag.as_ref().and_then(|drag| {
+                self.pane_list_view
+                    .get(&(window_id, pane_idx))
+                    .and_then(|view| {
+                        rubber_band_autoscroll(
+                            drag,
+                            view,
+                            ui.ctx(),
+                            window_id,
+                            pane_idx,
+                            entries_snapshot.len(),
+                            row_h,
+                        )
+                    })
+            }) {
+                list_scroll = list_scroll.vertical_scroll_offset(offset);
+                ui.ctx().request_repaint();
             }
             let mut row_clicked = false;
             let list_shown =
@@ -3540,8 +3598,41 @@ impl AiCommanderApp {
                                 marked: is_marked,
                                 focused: is_active_pane,
                             };
-                            let resp =
+                            let row_out =
                                 crate::explorer_ui::file_row(ui, columns, row_h, &row, &i18n);
+                            let resp = row_out.response;
+
+                            // The name is reserved for a later OS file drag. This
+                            // drag only selects. The rest of the row starts a band.
+                            if resp.drag_started() && !modal_open && self.list_drag.is_none() {
+                                let press = ui
+                                    .input(|i| i.pointer.press_origin().or(i.pointer.latest_pos()))
+                                    .unwrap_or(resp.rect.center());
+                                if row_out.name_hit.contains(press) {
+                                    let mods = ui.input(|i| i.modifiers);
+                                    tab.begin_row_drag(idx, mods.shift, mods.command);
+                                    activate_this_pane = true;
+                                    self.list_drag = Some(ListDrag::Row {
+                                        window_id,
+                                        pane_idx,
+                                    });
+                                    if self.preview.open && self.preview.opener == Some(window_id) {
+                                        if let Some(entry) = tab.selected_entry().cloned() {
+                                            self.preview.load_entry(ctx, &entry, false);
+                                        }
+                                    }
+                                } else {
+                                    self.list_drag = Some(ListDrag::RubberBand {
+                                        window_id,
+                                        pane_idx,
+                                        tab_id,
+                                        press_screen: press,
+                                        origin: None,
+                                        base: tab.marked_paths.clone(),
+                                    });
+                                    activate_this_pane = true;
+                                }
+                            }
 
                             if resp.clicked() {
                                 let mods = ui.input(|i| i.modifiers);
@@ -3777,17 +3868,78 @@ impl AiCommanderApp {
                         });
                     }
                 });
-            self.pane_list_view.insert(
-                (window_id, pane_idx),
-                PaneListView {
-                    scroll_id: list_shown.id,
-                    viewport_h: list_shown.inner_rect.height(),
-                    row_h,
-                },
+            let view = PaneListView {
+                scroll_id: list_shown.id,
+                viewport: list_shown.inner_rect,
+                viewport_h: list_shown.inner_rect.height(),
+                row_h,
+            };
+            self.pane_list_view.insert((window_id, pane_idx), view);
+            // The gap under the last row is not a row. A drag there is a band.
+            let content_bottom = list_shown.inner_rect.top()
+                + (entries_snapshot.len() as f32 * row_h - list_shown.state.offset.y).max(0.0);
+            let empty = egui::Rect::from_min_max(
+                egui::pos2(
+                    list_shown.inner_rect.left(),
+                    content_bottom.min(list_shown.inner_rect.bottom()),
+                ),
+                list_shown.inner_rect.right_bottom(),
             );
+            if empty.height() > 1.0 && !modal_open {
+                let empty_resp = ui.interact(
+                    empty,
+                    ui.id().with((window_id, pane_idx, "list-empty")),
+                    egui::Sense::click_and_drag(),
+                );
+                if empty_resp.drag_started() && self.list_drag.is_none() {
+                    let press = ui
+                        .input(|i| i.pointer.press_origin().or(i.pointer.latest_pos()))
+                        .unwrap_or(empty_resp.rect.center());
+                    self.list_drag = Some(ListDrag::RubberBand {
+                        window_id,
+                        pane_idx,
+                        tab_id,
+                        press_screen: press,
+                        origin: None,
+                        base: tab.marked_paths.clone(),
+                    });
+                    activate_this_pane = true;
+                }
+            }
+            if let Some(band) = paint_list_rubber_band(
+                &mut self.list_drag,
+                tab,
+                &view,
+                list_shown.state.offset.y,
+                ui,
+                ListPlace {
+                    window_id,
+                    pane_idx,
+                    tab_id,
+                },
+            ) {
+                let accent = crate::ui_kit::Palette::of(ui).accent;
+                ui.painter()
+                    .rect_filled(band, 1.0, accent.linear_multiply(0.18));
+                ui.painter()
+                    .rect_stroke(band, 1.0, egui::Stroke::new(1.0, accent));
+            }
             // A plain click on the list background clears the selection.
-            // A click that hit a row is consumed above.
-            if !row_clicked && !modal_open {
+            // A click that hit a row is consumed above. A rubber band or a name
+            // drag on this list is not that click, even on the frame the button comes up.
+            let dragging_this_list = match &self.list_drag {
+                Some(ListDrag::Row {
+                    window_id: drag_window,
+                    pane_idx: drag_pane,
+                })
+                | Some(ListDrag::RubberBand {
+                    window_id: drag_window,
+                    pane_idx: drag_pane,
+                    ..
+                }) => *drag_window == window_id && *drag_pane == pane_idx,
+                None => false,
+            };
+            if !row_clicked && !modal_open && !dragging_this_list {
                 let (clicked, shift, primary, pos) = ui.input(|i| {
                     (
                         i.pointer.primary_clicked(),
@@ -4839,6 +4991,151 @@ fn aim_list_at_row(
     scroll.vertical_scroll_offset(next)
 }
 
+/// Screen point to content space. Y grows down the file list, including rows
+/// that are scrolled above the viewport.
+fn content_point(viewport: egui::Rect, offset_y: f32, screen: egui::Pos2) -> egui::Pos2 {
+    egui::pos2(
+        screen.x - viewport.left(),
+        offset_y + (screen.y - viewport.top()),
+    )
+}
+
+fn screen_point(viewport: egui::Rect, offset_y: f32, content: egui::Pos2) -> egui::Pos2 {
+    egui::pos2(
+        viewport.left() + content.x,
+        viewport.top() + content.y - offset_y,
+    )
+}
+
+/// The offset to apply before this list is drawn, when the pointer is held
+/// in the top or bottom edge during a rubber band. `None` when this drag is
+/// not that band, or when the offset would not change.
+fn rubber_band_autoscroll(
+    drag: &ListDrag,
+    view: &PaneListView,
+    ctx: &egui::Context,
+    window_id: usize,
+    pane_idx: usize,
+    rows: usize,
+    row_h: f32,
+) -> Option<f32> {
+    let ListDrag::RubberBand {
+        window_id: drag_window,
+        pane_idx: drag_pane,
+        ..
+    } = drag
+    else {
+        return None;
+    };
+    if *drag_window != window_id || *drag_pane != pane_idx || view.viewport.height() <= 1.0 {
+        return None;
+    }
+    let pointer = ctx.input(|i| i.pointer.latest_pos())?;
+    if !ctx.input(|i| i.pointer.primary_down()) {
+        return None;
+    }
+    let state = egui::scroll_area::State::load(ctx, view.scroll_id)?;
+    let dt = ctx.input(|i| i.stable_dt).min(0.1);
+    let next = crate::selection::marquee_scroll_offset(crate::selection::MarqueeScroll {
+        offset: state.offset.y,
+        viewport_top: view.viewport.top(),
+        viewport_h: view.viewport.height(),
+        content_h: rows as f32 * row_h,
+        pointer_y: pointer.y,
+        edge: LIST_DRAG_EDGE,
+        speed: LIST_DRAG_SPEED,
+        dt,
+    });
+    ((next - state.offset.y).abs() > 0.1).then_some(next)
+}
+
+/// Applies the rubber band for this pane and returns the rectangle to paint,
+/// clipped to the viewport. A name drag and a band on another pane do nothing.
+fn paint_list_rubber_band(
+    drag: &mut Option<ListDrag>,
+    tab: &mut crate::tabs_windows::TabState,
+    view: &PaneListView,
+    offset_y: f32,
+    ui: &egui::Ui,
+    place: ListPlace,
+) -> Option<egui::Rect> {
+    let viewport = view.viewport;
+    let row_h = view.row_h;
+    let ListPlace {
+        window_id,
+        pane_idx,
+        tab_id,
+    } = place;
+    let tab_went_away = matches!(
+        drag,
+        Some(ListDrag::RubberBand {
+            window_id: drag_window,
+            pane_idx: drag_pane,
+            tab_id: drag_tab,
+            ..
+        }) if *drag_window == window_id && *drag_pane == pane_idx && *drag_tab != tab_id
+    );
+    if tab_went_away {
+        *drag = None;
+        return None;
+    }
+    let (origin, base) = match drag {
+        Some(ListDrag::RubberBand {
+            window_id: drag_window,
+            pane_idx: drag_pane,
+            press_screen,
+            origin,
+            base,
+            ..
+        }) if *drag_window == window_id && *drag_pane == pane_idx => {
+            let origin =
+                *origin.get_or_insert_with(|| content_point(viewport, offset_y, *press_screen));
+            (origin, base.clone())
+        }
+        _ => return None,
+    };
+    let (pointer, shift, primary, down) = ui.input(|i| {
+        (
+            i.pointer.latest_pos(),
+            i.modifiers.shift,
+            i.modifiers.command,
+            i.pointer.primary_down(),
+        )
+    });
+    if !down {
+        return None;
+    }
+    let pointer = pointer?;
+    let current = content_point(viewport, offset_y, pointer);
+    let band = crate::selection::BandRect::between(origin.x, origin.y, current.x, current.y);
+    let hit =
+        crate::selection::rows_touched_by_band(tab.entries.len(), row_h, viewport.width(), band);
+    let selectable: Vec<usize> = hit
+        .into_iter()
+        .filter(|&index| {
+            tab.entries
+                .get(index)
+                .is_some_and(|entry| entry.category != FileCategory::ParentDir)
+        })
+        .collect();
+    let focus = crate::selection::focus_nearest_row(&selectable, current.y, row_h);
+    tab.apply_marquee(
+        &selectable,
+        &base,
+        crate::selection::Marquee::from_mods(crate::selection::Mods { shift, primary }),
+        focus,
+    );
+    // The rows were painted before this update. One more frame shows the
+    // selection while the pointer is held still.
+    ui.ctx().request_repaint();
+    let painted = egui::Rect::from_two_pos(
+        screen_point(viewport, offset_y, origin),
+        screen_point(viewport, offset_y, current),
+    )
+    .intersect(viewport);
+    (painted.width() >= 1.0 || painted.height() >= 1.0).then_some(painted)
+}
+
 /// The preview pane belongs to the explorer (one pane). Beside the AI panel it shows
 /// while `room` (the width left after the navigation and AI panels, less the file
 /// list's minimum) fits its minimum width; in a narrower window the AI panel wins.
@@ -5224,6 +5521,11 @@ impl AiCommanderApp {
             ctx,
             ThemeEngine::to_color32(self.config.theme.border),
         );
+        // The panes saw the drag, including on the frame the button comes up,
+        // so a background click does not wipe the band. Drop it after that.
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            self.list_drag = None;
+        }
     }
 }
 
@@ -13533,5 +13835,454 @@ mod range_selection_tests {
             b"mine"
         );
         assert!(!dir.join("notes.txt").exists());
+    }
+}
+
+/// A drag on the file list selects rows and does not scroll.
+///
+/// The list is long enough to scroll. The drag starts away from the top and
+/// bottom edges, so the rubber band itself is not what would move the offset.
+/// Re-enabling drag-to-scroll moves that offset. Removing the band leaves the
+/// old selection in place.
+#[cfg(test)]
+mod drag_selection_tests {
+    use super::{pane_scroll_salt, AiCommanderApp};
+    use crate::config::AppConfig;
+    use crate::explorer_ui::Columns;
+    use eframe::egui;
+
+    const SCREEN: egui::Vec2 = egui::vec2(1200.0, 800.0);
+    /// Ten rows of 30px. `0011.txt` is then 60px below the top of the viewport,
+    /// outside the 28px auto-scroll edge.
+    const OFFSET: f32 = 300.0;
+
+    fn files() -> (tempfile::TempDir, AiCommanderApp) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        std::fs::create_dir(&dir).unwrap();
+        for i in 0..40 {
+            std::fs::write(dir.join(format!("{i:04}.txt")), b"x").unwrap();
+        }
+        let mut cfg = AppConfig::default();
+        cfg.theme.row_height = 30.0;
+        cfg.layout.pane_orientation = crate::config::PaneOrientation::SinglePane;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        cfg.layout.show_function_key_bar = false;
+        let app = AiCommanderApp::with_config(dir, cfg);
+        (tmp, app)
+    }
+
+    fn input(events: Vec<egui::Event>, modifiers: egui::Modifiers, time: f64) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            time: Some(time),
+            predicted_dt: 1.0 / 60.0,
+            modifiers,
+            events,
+            ..Default::default()
+        }
+    }
+
+    fn frame(app: &mut AiCommanderApp, ctx: &egui::Context, modifiers: egui::Modifiers) {
+        let time = ctx.input(|i| i.time) + 1.0 / 60.0;
+        let _ = ctx.run(input(Vec::new(), modifiers, time), |ctx| app.frame(ctx));
+    }
+
+    fn warm(app: &mut AiCommanderApp, ctx: &egui::Context) {
+        for _ in 0..4 {
+            frame(app, ctx, egui::Modifiers::NONE);
+        }
+    }
+
+    struct ListView {
+        id: egui::Id,
+        offset: f32,
+    }
+
+    fn list_view(app: &AiCommanderApp, ctx: &egui::Context) -> ListView {
+        let window_id = app.window_mgr.windows[0].window_id;
+        let mut ready = Vec::new();
+        for children in 2..7 {
+            let mut id = egui::Id::new((egui::ViewportId::ROOT, "central_panel"));
+            for _ in 0..children {
+                id = id.with(egui::Id::new("child"));
+            }
+            id = id.with(egui::Id::new(pane_scroll_salt(window_id, 0)));
+            let Some(state) = egui::scroll_area::State::load(ctx, id) else {
+                continue;
+            };
+            let Some(height) = ctx.viewport(|state| {
+                state
+                    .prev_pass
+                    .widgets
+                    .get(id.with(1usize))
+                    .map(|widget| widget.rect.height())
+            }) else {
+                continue;
+            };
+            if height > 1.0 {
+                ready.push(ListView {
+                    id,
+                    offset: state.offset.y,
+                });
+            }
+        }
+        assert_eq!(ready.len(), 1, "expected one file list");
+        ready.remove(0)
+    }
+
+    fn scroll_to(app: &mut AiCommanderApp, ctx: &egui::Context, offset: f32) -> ListView {
+        warm(app, ctx);
+        let view = list_view(app, ctx);
+        let mut state = egui::scroll_area::State::load(ctx, view.id).unwrap();
+        state.offset.y = offset;
+        state.store(ctx, view.id);
+        frame(app, ctx, egui::Modifiers::NONE);
+        let view = list_view(app, ctx);
+        assert!(
+            (view.offset - offset).abs() < 1.0,
+            "scroll did not stay at {offset}, it is {}",
+            view.offset
+        );
+        view
+    }
+
+    fn names(app: &AiCommanderApp) -> Vec<String> {
+        app.window_mgr.windows[0].panes[0]
+            .active_tab()
+            .entries
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect()
+    }
+
+    fn marked(app: &AiCommanderApp) -> Vec<String> {
+        let tab = app.window_mgr.windows[0].panes[0].active_tab();
+        tab.entries
+            .iter()
+            .filter(|entry| tab.marked_paths.contains(&entry.path))
+            .map(|entry| entry.name.clone())
+            .collect()
+    }
+
+    fn cursor(app: &AiCommanderApp) -> String {
+        app.window_mgr.windows[0].panes[0]
+            .active_tab()
+            .selected_entry()
+            .map(|entry| entry.name.clone())
+            .unwrap_or_default()
+    }
+
+    fn row_rect(app: &mut AiCommanderApp, ctx: &egui::Context, name: &str) -> egui::Rect {
+        ctx.enable_accesskit();
+        let time = ctx.input(|i| i.time) + 1.0 / 60.0;
+        let update = ctx
+            .run(input(Vec::new(), egui::Modifiers::NONE, time), |ctx| {
+                app.frame(ctx)
+            })
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let mut rects = Vec::new();
+        for (_, node) in &update.nodes {
+            if node.role() != egui::accesskit::Role::Button || node.name() != Some(name) {
+                continue;
+            }
+            let Some(bounds) = node.bounds() else {
+                continue;
+            };
+            rects.push(egui::Rect::from_min_max(
+                egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+                egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+            ));
+        }
+        assert_eq!(rects.len(), 1, "{name} bounds: {rects:?}");
+        rects.remove(0)
+    }
+
+    fn columns() -> Columns {
+        Columns {
+            kind: true,
+            size: true,
+            date: true,
+        }
+    }
+
+    /// Press, move in eight steps, and release. One more frame drops the drag.
+    fn drag(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        from: egui::Pos2,
+        to: egui::Pos2,
+        modifiers: egui::Modifiers,
+    ) {
+        let mut time = ctx.input(|i| i.time);
+        let mut step = |events: Vec<egui::Event>, dt: f64| {
+            time += dt;
+            let _ = ctx.run(input(events, modifiers, time), |ctx| app.frame(ctx));
+        };
+        step(vec![egui::Event::PointerMoved(from)], 0.5);
+        step(
+            vec![egui::Event::PointerButton {
+                pos: from,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            }],
+            0.05,
+        );
+        for i in 1..=8 {
+            let t = i as f32 / 8.0;
+            let pos = egui::pos2(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+            step(vec![egui::Event::PointerMoved(pos)], 0.05);
+        }
+        step(
+            vec![egui::Event::PointerButton {
+                pos: to,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }],
+            0.05,
+        );
+        step(Vec::new(), 0.05);
+    }
+
+    fn date_center(row: egui::Rect) -> egui::Pos2 {
+        columns().layout(row).date.expect("date column").center()
+    }
+
+    fn name_point(row: egui::Rect) -> egui::Pos2 {
+        let name = columns().layout(row).name;
+        egui::pos2(name.left() + 8.0, row.center().y)
+    }
+
+    fn primary() -> egui::Modifiers {
+        egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..egui::Modifiers::NONE
+        }
+    }
+
+    fn shift() -> egui::Modifiers {
+        egui::Modifiers::SHIFT
+    }
+
+    /// Dragging across the date column selects those rows and leaves the offset.
+    #[test]
+    fn a_drag_outside_the_name_selects_the_rows_and_does_not_scroll() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        let before = scroll_to(&mut app, &ctx, OFFSET);
+        let drag_rect = before.id.with("area");
+        let scrolls_by_drag =
+            ctx.viewport(|state| state.prev_pass.widgets.get(drag_rect).is_some());
+        assert!(
+            !scrolls_by_drag,
+            "the file list still has egui's drag-to-scroll rect"
+        );
+        assert_eq!(
+            names(&app)[12..=15],
+            [
+                "0011.txt".to_string(),
+                "0012.txt".to_string(),
+                "0013.txt".to_string(),
+                "0014.txt".to_string()
+            ]
+        );
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let to = date_center(row_rect(&mut app, &ctx, "0014.txt"));
+        drag(&mut app, &ctx, from, to, egui::Modifiers::NONE);
+        assert_eq!(
+            marked(&app),
+            ["0011.txt", "0012.txt", "0013.txt", "0014.txt"]
+        );
+        assert_eq!(cursor(&app), "0014.txt");
+        let after = list_view(&app, &ctx);
+        assert!(
+            (after.offset - before.offset).abs() < 1.0,
+            "drag scrolled from {} to {}",
+            before.offset,
+            after.offset
+        );
+    }
+
+    /// The wheel still scrolls after drag-to-scroll is turned off.
+    #[test]
+    fn the_wheel_still_scrolls_the_file_list() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        let before = scroll_to(&mut app, &ctx, OFFSET);
+        let over = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let time = ctx.input(|i| i.time) + 0.05;
+        let _ = ctx.run(
+            input(
+                vec![
+                    egui::Event::PointerMoved(over),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -6.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                egui::Modifiers::NONE,
+                time,
+            ),
+            |ctx| app.frame(ctx),
+        );
+        let after = list_view(&app, &ctx);
+        assert!(
+            (after.offset - (before.offset + 6.0)).abs() < 1.0,
+            "wheel moved the offset from {} to {}",
+            before.offset,
+            after.offset
+        );
+    }
+
+    /// Ctrl toggles the rows under the band against the selection it started with.
+    #[test]
+    fn ctrl_drag_toggles_the_rows_under_the_band() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        let before = scroll_to(&mut app, &ctx, OFFSET);
+        {
+            let tab = app.window_mgr.windows[0].panes[0].active_tab_mut();
+            let keep = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "0009.txt")
+                .unwrap();
+            let flip = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "0012.txt")
+                .unwrap();
+            tab.click_row(keep, false, false);
+            tab.click_row(flip, false, true);
+        }
+        let from = date_center(row_rect(&mut app, &ctx, "0012.txt"));
+        let to = date_center(row_rect(&mut app, &ctx, "0014.txt"));
+        drag(&mut app, &ctx, from, to, primary());
+        assert_eq!(marked(&app), ["0009.txt", "0013.txt", "0014.txt"]);
+        assert_eq!(cursor(&app), "0014.txt");
+        let after = list_view(&app, &ctx);
+        assert!((after.offset - before.offset).abs() < 1.0);
+    }
+
+    /// Shift adds the rows under the band and keeps what was already selected.
+    #[test]
+    fn shift_drag_adds_the_rows_under_the_band() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        scroll_to(&mut app, &ctx, OFFSET);
+        {
+            let tab = app.window_mgr.windows[0].panes[0].active_tab_mut();
+            let keep = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "0009.txt")
+                .unwrap();
+            tab.click_row(keep, false, false);
+        }
+        let from = date_center(row_rect(&mut app, &ctx, "0012.txt"));
+        let to = date_center(row_rect(&mut app, &ctx, "0013.txt"));
+        drag(&mut app, &ctx, from, to, shift());
+        assert_eq!(marked(&app), ["0009.txt", "0012.txt", "0013.txt"]);
+        assert_eq!(cursor(&app), "0013.txt");
+    }
+
+    /// A drag that starts on the icon keeps a selection that already contains
+    /// that file, moves the focus, and does not scroll.
+    #[test]
+    fn a_drag_on_the_name_keeps_the_selection_and_does_not_scroll() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        let before = scroll_to(&mut app, &ctx, OFFSET);
+        {
+            let tab = app.window_mgr.windows[0].panes[0].active_tab_mut();
+            let first = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "0011.txt")
+                .unwrap();
+            let focus = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "0009.txt")
+                .unwrap();
+            tab.click_row(first, false, false);
+            tab.click_row(focus, false, true);
+        }
+        assert_eq!(cursor(&app), "0009.txt");
+        let row = row_rect(&mut app, &ctx, "0011.txt");
+        let from = name_point(row);
+        let to = egui::pos2(from.x, from.y + 36.0);
+        drag(&mut app, &ctx, from, to, egui::Modifiers::NONE);
+        assert_eq!(marked(&app), ["0009.txt", "0011.txt"]);
+        assert_eq!(cursor(&app), "0011.txt");
+        let after = list_view(&app, &ctx);
+        assert!(
+            (after.offset - before.offset).abs() < 1.0,
+            "name drag scrolled from {} to {}",
+            before.offset,
+            after.offset
+        );
+    }
+
+    /// Holding the pointer on the bottom edge scrolls while it is not moving.
+    /// A stationary pointer would not move the offset through drag-to-scroll.
+    #[test]
+    fn holding_the_pointer_on_the_bottom_edge_scrolls_the_list() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let window_id = app.window_mgr.windows[0].window_id;
+        let bottom = app
+            .pane_list_view
+            .get(&(window_id, 0))
+            .expect("list viewport")
+            .viewport
+            .bottom();
+        let edge = egui::pos2(from.x, bottom - 2.0);
+        let mut time = ctx.input(|i| i.time);
+        let modifiers = egui::Modifiers::NONE;
+        let mut deliver = |app: &mut AiCommanderApp, events: Vec<egui::Event>, dt: f64| {
+            time += dt;
+            let _ = ctx.run(input(events, modifiers, time), |ctx| app.frame(ctx));
+        };
+        deliver(&mut app, vec![egui::Event::PointerMoved(from)], 0.5);
+        deliver(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: from,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            }],
+            0.05,
+        );
+        deliver(&mut app, vec![egui::Event::PointerMoved(edge)], 0.05);
+        let arrived = list_view(&app, &ctx).offset;
+        for _ in 0..12 {
+            deliver(&mut app, vec![egui::Event::PointerMoved(edge)], 1.0 / 60.0);
+        }
+        let held = list_view(&app, &ctx).offset;
+        assert!(
+            held > arrived + 40.0,
+            "holding the edge did not scroll: arrived {arrived}, held {held}"
+        );
+        deliver(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: edge,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }],
+            0.05,
+        );
     }
 }
