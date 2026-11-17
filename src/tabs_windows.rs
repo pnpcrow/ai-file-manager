@@ -397,6 +397,11 @@ impl TabState {
 
     /// Puts back the selection from [`Self::snapshot_drag`]. Paths the refresh
     /// removed are dropped. Everything still listed returns as it was.
+    ///
+    /// The cursor file, when it is still listed, becomes the focus again.
+    /// When that file is gone, the focus moves to a file that is still marked,
+    /// or else to the first file still listed. Leaving `selected_idx` as
+    /// `refresh` stored it would point at a different row.
     pub(crate) fn restore_drag(&mut self, snap: DragSnapshot) {
         self.marked_paths = snap
             .marked
@@ -406,10 +411,22 @@ impl TabState {
         self.selection_anchor = snap.anchor.filter(|path| self.lists_file(path));
         self.shift_range_end = snap.shift_end.filter(|path| self.lists_file(path));
         self.shift_range_additive = snap.shift_additive;
-        if let Some(path) = snap.cursor {
-            if let Some(index) = self.entries.iter().position(|entry| entry.path == path) {
-                self.selected_idx = index;
-            }
+        let Some(path) = snap.cursor else {
+            return;
+        };
+        if let Some(index) = self.entries.iter().position(|entry| entry.path == path) {
+            self.selected_idx = index;
+            return;
+        }
+        let remaining = self.entries.iter().position(|entry| {
+            entry.category != FileCategory::ParentDir && self.marked_paths.contains(&entry.path)
+        });
+        let listed = self
+            .entries
+            .iter()
+            .position(|entry| entry.category != FileCategory::ParentDir);
+        if let Some(index) = remaining.or(listed) {
+            self.selected_idx = index;
         }
     }
 

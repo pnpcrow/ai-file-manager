@@ -1208,6 +1208,53 @@ impl AiCommanderApp {
         rows_in_view(offset, view.viewport_h, view.row_h, total)
     }
 
+    /// A selection drag whose folder listing changed is cancelled here, before
+    /// keys and the toolbar read `actionable_paths`. The selection returns to
+    /// the press, the band is dropped, and a later release does not apply it.
+    /// A touch that is scrolling, and a press that has not become a drag, stay
+    /// for the list to handle while it is drawn.
+    fn settle_changed_listing(&mut self) {
+        let Some(press) = self.list_press.as_ref() else {
+            return;
+        };
+        if press.scrolling {
+            return;
+        }
+        let place = press.place;
+        let press_epoch = press.epoch;
+        if !list_drag_is(&self.list_drag, place.window_id, place.pane_idx) {
+            return;
+        }
+        let changed = self
+            .window_mgr
+            .windows
+            .iter()
+            .find(|win| win.window_id == place.window_id)
+            .and_then(|win| win.panes.get(place.pane_idx))
+            .and_then(|pane| pane.tabs.iter().find(|tab| tab.id == place.tab_id))
+            .is_some_and(|tab| tab.listing_epoch != press_epoch);
+        if !changed {
+            return;
+        }
+        let Some(press) = self.list_press.take() else {
+            return;
+        };
+        if let Some(tab) = self
+            .window_mgr
+            .windows
+            .iter_mut()
+            .find(|win| win.window_id == place.window_id)
+            .and_then(|win| win.panes.get_mut(place.pane_idx))
+            .and_then(|pane| pane.tabs.iter_mut().find(|tab| tab.id == place.tab_id))
+        {
+            tab.restore_drag(press.snapshot);
+        }
+        self.list_drag = None;
+        self.list_drag_cancelled = true;
+        self.status_text =
+            crate::i18n::I18n::new(self.config.language).drag_cancelled_listing_changed();
+    }
+
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context, win_idx: usize) {
         if self.shortcuts_blocked(ctx) {
             return;
@@ -5259,6 +5306,10 @@ fn advance_list_gesture(
             i.modifiers.command,
         )
     });
+    // egui's own click (`clicked`) already ran on the row. This release is the
+    // one that outlasted that click, which the one-second hold reaches: after
+    // 0.8s `primary_clicked` is false. `!clicked` keeps a same-frame Ctrl
+    // click from being applied twice.
     if !down && released && !clicked && !*gesture.cancelled && dist <= LIST_CLICK_DISTANCE {
         *gesture.press = None;
         return match hit {
@@ -5603,6 +5654,10 @@ impl AiCommanderApp {
             self.needle3.set_open_windows(&open);
             self.needle3.postpone_screen = true;
         }
+        // The panes restore a drag only while they are drawn, which is after
+        // this. F5, F6, F8 and the toolbar would otherwise act on the band and
+        // the highlight would return to the pre-drag selection too late.
+        self.settle_changed_listing();
         self.handle_keyboard_shortcuts(ctx, 0);
         // While a dialog is open, nothing behind it takes clicks, Tab or Enter.
         let inert = self.modal_open();
@@ -14737,10 +14792,6 @@ mod drag_selection_tests {
         frame(app, ctx, egui::Modifiers::NONE);
     }
 
-    fn cancel_notice(app: &AiCommanderApp) -> String {
-        crate::i18n::I18n::new(app.config.language).drag_cancelled_listing_changed()
-    }
-
     /// `between(0, 42, 100, 15)` is the frame case: 0014.txt up to 0011.txt.
     #[test]
     fn a_drag_upward_selects_those_rows_and_focuses_the_top() {
@@ -14964,7 +15015,10 @@ mod drag_selection_tests {
             marked(&app),
             ["0011.txt", "0012.txt", "0013.txt", "0014.txt"]
         );
-        assert_ne!(app.status_text, cancel_notice(&app));
+        assert_ne!(
+            app.status_text,
+            "폴더 목록이 바뀌어 드래그 선택을 취소했습니다"
+        );
     }
 
     /// A new file during the drag restores the selection from before the press.
@@ -14996,12 +15050,18 @@ mod drag_selection_tests {
             ),
             |ctx| app.frame(ctx),
         );
-        assert_eq!(app.status_text, cancel_notice(&app));
+        assert_eq!(
+            app.status_text,
+            "폴더 목록이 바뀌어 드래그 선택을 취소했습니다"
+        );
         assert_eq!(marked(&app), ["0009.txt"]);
         release_at(&mut app, &ctx, to, false);
         assert_eq!(marked(&app), ["0009.txt"]);
         assert_eq!(cursor(&app), "0009.txt");
-        assert_eq!(app.status_text, cancel_notice(&app));
+        assert_eq!(
+            app.status_text,
+            "폴더 목록이 바뀌어 드래그 선택을 취소했습니다"
+        );
     }
 
     /// The secondary button does not open the row menu while the band is down.
@@ -15084,5 +15144,410 @@ mod drag_selection_tests {
                 text
             );
         }
+    }
+
+    fn deliver(app: &mut AiCommanderApp, ctx: &egui::Context, events: Vec<egui::Event>, time: f64) {
+        let _ = ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
+            app.frame(ctx)
+        });
+    }
+
+    fn key_down(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// F6 on the frame the listing changed moves the pre-press file, not the band.
+    /// F8 on that same kind of frame asks about the pre-press file only.
+    #[test]
+    fn an_f6_on_the_changed_frame_keeps_the_dragged_files() {
+        let (tmp, mut app) = sample(crate::config::PaneOrientation::HorizontalDual, 40);
+        let src = tmp.path().join("files");
+        let dest = tmp.path().join("other");
+        std::fs::create_dir(&dest).unwrap();
+        let show_hidden = app.config.layout.show_hidden_files;
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(dest.clone(), show_hidden);
+        assert_eq!(
+            app.window_mgr.windows[0].panes[1].active_tab().current_dir,
+            dest
+        );
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let keep = entry_index(&app, 0, "0009.txt");
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(keep, false, false);
+        let from = pane_row_point(&app, &ctx, 0, "0011.txt");
+        let to = pane_row_point(&app, &ctx, 0, "0013.txt");
+        press_toward(&mut app, &ctx, from, to, false, 0.0);
+        assert_eq!(marked_pane(&app, 0), ["0011.txt", "0012.txt", "0013.txt"]);
+        std::fs::write(src.join("0099.txt"), b"x").unwrap();
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(show_hidden);
+        let time = ctx.input(|i| i.time) + 0.05;
+        deliver(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(to), key_down(egui::Key::F6)],
+            time,
+        );
+        assert!(src.join("0011.txt").is_file());
+        assert!(src.join("0012.txt").is_file());
+        assert!(src.join("0013.txt").is_file());
+        assert!(!dest.join("0011.txt").exists());
+        assert!(!dest.join("0012.txt").exists());
+        assert!(!dest.join("0013.txt").exists());
+        assert!(dest.join("0009.txt").is_file());
+        assert!(!src.join("0009.txt").exists());
+        assert_eq!(
+            app.status_text,
+            format!("Moved 1 item(s) to {}", dest.display())
+        );
+        assert!(matches!(app.modal, super::ModalDialog::None));
+
+        let (tmp, mut app) = sample(crate::config::PaneOrientation::HorizontalDual, 40);
+        let src = tmp.path().join("files");
+        let show_hidden = app.config.layout.show_hidden_files;
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let keep = entry_index(&app, 0, "0009.txt");
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(keep, false, false);
+        let from = pane_row_point(&app, &ctx, 0, "0011.txt");
+        let to = pane_row_point(&app, &ctx, 0, "0013.txt");
+        press_toward(&mut app, &ctx, from, to, false, 0.0);
+        std::fs::write(src.join("0099.txt"), b"x").unwrap();
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(show_hidden);
+        let time = ctx.input(|i| i.time) + 0.05;
+        deliver(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(to), key_down(egui::Key::F8)],
+            time,
+        );
+        let targets = match &app.modal {
+            super::ModalDialog::ConfirmDelete { targets, .. } => targets.clone(),
+            other => panic!("F8 did not open a delete dialog: {other:?}"),
+        };
+        assert_eq!(targets, vec![src.join("0009.txt")]);
+        assert!(src.join("0011.txt").is_file());
+        assert!(src.join("0012.txt").is_file());
+        assert!(src.join("0013.txt").is_file());
+        assert_eq!(marked_pane(&app, 0), ["0009.txt"]);
+        assert_eq!(
+            app.status_text,
+            "폴더 목록이 바뀌어 드래그 선택을 취소했습니다"
+        );
+    }
+
+    /// Moving on after the cancel does not paint a new band or apply it on release.
+    #[test]
+    fn a_move_after_the_cancel_does_not_build_another_band() {
+        let (tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        scroll_to(&mut app, &ctx, OFFSET);
+        let keep = entry_index(&app, 0, "0009.txt");
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(keep, false, false);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let to = date_center(row_rect(&mut app, &ctx, "0013.txt"));
+        let further = date_center(row_rect(&mut app, &ctx, "0014.txt"));
+        press_toward(&mut app, &ctx, from, to, false, 0.0);
+        assert_eq!(marked(&app), ["0011.txt", "0012.txt", "0013.txt"]);
+        std::fs::write(tmp.path().join("files").join("0099.txt"), b"x").unwrap();
+        let show_hidden = app.config.layout.show_hidden_files;
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(show_hidden);
+        let time = ctx.input(|i| i.time) + 0.05;
+        deliver(&mut app, &ctx, vec![egui::Event::PointerMoved(to)], time);
+        assert_eq!(marked(&app), ["0009.txt"]);
+        assert_eq!(
+            app.status_text,
+            "폴더 목록이 바뀌어 드래그 선택을 취소했습니다"
+        );
+        let time = ctx.input(|i| i.time) + 0.05;
+        deliver(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(further)],
+            time,
+        );
+        assert_eq!(marked(&app), ["0009.txt"]);
+        assert_eq!(cursor(&app), "0009.txt");
+        release_at(&mut app, &ctx, further, false);
+        assert_eq!(marked(&app), ["0009.txt"]);
+        assert_eq!(cursor(&app), "0009.txt");
+        assert_eq!(
+            app.status_text,
+            "폴더 목록이 바뀌어 드래그 선택을 취소했습니다"
+        );
+    }
+
+    /// The file that was marked before the press, and is gone at restore, leaves
+    /// the set. The cursor moves to a file that is still marked.
+    #[test]
+    fn a_vanished_pre_press_file_drops_out_and_the_cursor_moves() {
+        let (tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        scroll_to(&mut app, &ctx, OFFSET);
+        let kept = entry_index(&app, 0, "0008.txt");
+        let gone = entry_index(&app, 0, "0009.txt");
+        {
+            let tab = app.window_mgr.windows[0].panes[0].active_tab_mut();
+            tab.click_row(kept, false, false);
+            tab.click_row(gone, false, true);
+        }
+        assert_eq!(marked(&app), ["0008.txt", "0009.txt"]);
+        assert_eq!(cursor(&app), "0009.txt");
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let to = date_center(row_rect(&mut app, &ctx, "0013.txt"));
+        press_toward(&mut app, &ctx, from, to, false, 0.0);
+        std::fs::remove_file(tmp.path().join("files").join("0009.txt")).unwrap();
+        let show_hidden = app.config.layout.show_hidden_files;
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(show_hidden);
+        let time = ctx.input(|i| i.time) + 0.05;
+        deliver(&mut app, &ctx, vec![egui::Event::PointerMoved(to)], time);
+        assert_eq!(marked(&app), ["0008.txt"]);
+        assert_eq!(
+            app.window_mgr.windows[0].panes[0]
+                .active_tab()
+                .marked_paths
+                .len(),
+            1
+        );
+        assert_eq!(cursor(&app), "0008.txt");
+    }
+
+    fn press_then_shift(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        from: egui::Pos2,
+        dy: f32,
+        touch: bool,
+        elapsed: f64,
+    ) {
+        let time = ctx.input(|i| i.time);
+        let mut press = vec![egui::Event::PointerMoved(from), primary_button(from, true)];
+        if touch {
+            press.insert(0, touch_at(egui::TouchPhase::Start, from));
+        }
+        deliver(app, ctx, press, time + 0.05);
+        let moved = egui::pos2(from.x, from.y + dy);
+        let mut events = vec![egui::Event::PointerMoved(moved)];
+        if touch {
+            events.push(touch_at(egui::TouchPhase::Move, moved));
+        }
+        deliver(app, ctx, events, time + 0.05 + elapsed);
+    }
+
+    /// Six pixels is still inside the click distance. The selection stays.
+    #[test]
+    fn a_mouse_move_of_six_pixels_is_not_a_drag_yet() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        scroll_to(&mut app, &ctx, OFFSET);
+        let keep = entry_index(&app, 0, "0009.txt");
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(keep, false, false);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        press_then_shift(&mut app, &ctx, from, 6.0, false, 0.05);
+        assert_eq!(marked(&app), ["0009.txt"]);
+        assert_eq!(cursor(&app), "0009.txt");
+    }
+
+    /// The next fraction of a pixel starts the band. The row under the pointer is selected.
+    #[test]
+    fn a_mouse_move_just_past_six_pixels_starts_the_drag() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        let before = scroll_to(&mut app, &ctx, OFFSET);
+        let keep = entry_index(&app, 0, "0009.txt");
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(keep, false, false);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        press_then_shift(&mut app, &ctx, from, 6.1, false, 0.05);
+        assert_eq!(marked(&app), ["0011.txt"]);
+        assert_eq!(cursor(&app), "0011.txt");
+        let after = list_view(&app, &ctx);
+        assert!((after.offset - before.offset).abs() < 1.0);
+    }
+
+    /// 1.99s after the touch press is still a scroll.
+    #[test]
+    fn a_touch_move_just_before_two_seconds_scrolls() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        let before = scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        press_then_shift(&mut app, &ctx, from, 40.0, true, 1.99);
+        let scrolled = list_view(&app, &ctx);
+        assert!((scrolled.offset - (before.offset - 40.0)).abs() < 1.0);
+        assert_eq!(marked(&app), Vec::<String>::new());
+    }
+
+    /// At 2.0s the same move is a drag.
+    #[test]
+    fn a_touch_move_at_two_seconds_starts_the_drag() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        let before = scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        press_then_shift(&mut app, &ctx, from, 40.0, true, 2.0);
+        assert_eq!(marked(&app), ["0011.txt", "0012.txt"]);
+        assert_eq!(cursor(&app), "0012.txt");
+        let after = list_view(&app, &ctx);
+        assert!((after.offset - before.offset).abs() < 1.0);
+    }
+
+    /// A press that has not crossed 6px is forgotten when the listing changes.
+    /// No notice, and the later move does not select.
+    #[test]
+    fn a_press_that_is_not_a_drag_yet_is_dropped_without_a_notice() {
+        let (tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        scroll_to(&mut app, &ctx, OFFSET);
+        let keep = entry_index(&app, 0, "0009.txt");
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(keep, false, false);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let to = date_center(row_rect(&mut app, &ctx, "0014.txt"));
+        let time = ctx.input(|i| i.time);
+        deliver(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(from), primary_button(from, true)],
+            time + 0.05,
+        );
+        assert_eq!(marked(&app), ["0009.txt"]);
+        std::fs::write(tmp.path().join("files").join("0099.txt"), b"x").unwrap();
+        let show_hidden = app.config.layout.show_hidden_files;
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(show_hidden);
+        deliver(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(to)],
+            time + 0.2,
+        );
+        assert_eq!(marked(&app), ["0009.txt"]);
+        assert_eq!(cursor(&app), "0009.txt");
+        assert_ne!(
+            app.status_text,
+            "폴더 목록이 바뀌어 드래그 선택을 취소했습니다"
+        );
+    }
+
+    /// A touch that is already scrolling updates its epoch and keeps scrolling.
+    #[test]
+    fn a_touch_scroll_keeps_going_when_the_listing_changes() {
+        let (tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        let before = scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let to = egui::pos2(from.x, from.y + 40.0);
+        press_toward(&mut app, &ctx, from, to, true, 0.0);
+        let scrolled = list_view(&app, &ctx);
+        assert!((scrolled.offset - (before.offset - 40.0)).abs() < 1.0);
+        assert_eq!(marked(&app), Vec::<String>::new());
+        std::fs::write(tmp.path().join("files").join("0099.txt"), b"x").unwrap();
+        let show_hidden = app.config.layout.show_hidden_files;
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(show_hidden);
+        let next = egui::pos2(to.x, to.y + 40.0);
+        let time = ctx.input(|i| i.time) + 0.05;
+        deliver(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(next),
+                touch_at(egui::TouchPhase::Move, next),
+            ],
+            time,
+        );
+        let again = list_view(&app, &ctx);
+        assert!((again.offset - (before.offset - 80.0)).abs() < 1.0);
+        assert_eq!(marked(&app), Vec::<String>::new());
+        assert_ne!(
+            app.status_text,
+            "폴더 목록이 바뀌어 드래그 선택을 취소했습니다"
+        );
+    }
+
+    /// A same-frame Ctrl click toggles once. The long-release path must not run too.
+    #[test]
+    fn a_ctrl_click_in_one_frame_selects_that_file_once() {
+        let (_tmp, mut app) = sample(crate::config::PaneOrientation::SinglePane, 3);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let name = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        let time = ctx.input(|i| i.time) + 0.5;
+        let button = |pressed| egui::Event::PointerButton {
+            pos: name,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: primary(),
+        };
+        let _ = ctx.run(
+            input(
+                vec![egui::Event::PointerMoved(name), button(true), button(false)],
+                primary(),
+                time,
+            ),
+            |ctx| app.frame(ctx),
+        );
+        assert_eq!(marked(&app), ["0001.txt"]);
+        assert_eq!(cursor(&app), "0001.txt");
+    }
+
+    /// Escape does not cancel the band. A later move still extends it.
+    #[test]
+    fn escape_leaves_the_band_in_place() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let mid = date_center(row_rect(&mut app, &ctx, "0012.txt"));
+        let end = date_center(row_rect(&mut app, &ctx, "0014.txt"));
+        press_toward(&mut app, &ctx, from, mid, false, 0.0);
+        assert_eq!(marked(&app), ["0011.txt", "0012.txt"]);
+        let time = ctx.input(|i| i.time) + 0.05;
+        deliver(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(mid), key_down(egui::Key::Escape)],
+            time,
+        );
+        assert_eq!(marked(&app), ["0011.txt", "0012.txt"]);
+        let time = ctx.input(|i| i.time) + 0.05;
+        deliver(&mut app, &ctx, vec![egui::Event::PointerMoved(end)], time);
+        assert_eq!(
+            marked(&app),
+            ["0011.txt", "0012.txt", "0013.txt", "0014.txt"]
+        );
+        assert_eq!(cursor(&app), "0014.txt");
+        assert_ne!(
+            app.status_text,
+            "폴더 목록이 바뀌어 드래그 선택을 취소했습니다"
+        );
     }
 }
