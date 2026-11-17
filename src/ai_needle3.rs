@@ -1447,7 +1447,13 @@ impl Needle3Engine {
             if let Some(parent) = prop.target_path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            let final_target = ensure_unique_destination(&prop.target_path);
+            let final_target = match ensure_unique_destination(&prop.target_path) {
+                Ok(path) => path,
+                Err(_) => {
+                    failed_names.push(prop.file_name.clone());
+                    continue;
+                }
+            };
             if move_path(&prop.source_path, &final_target).is_ok() {
                 moved_pairs.push((final_target, prop.source_path.clone()));
                 count += 1;
@@ -2447,7 +2453,19 @@ impl Needle3Engine {
                     }
                 }
                 ConflictDecision::KeepBothWithSuffix => {
-                    let unique_dst = ensure_unique_destination(&item.dest_path);
+                    let unique_dst = match ensure_unique_destination(&item.dest_path) {
+                        Ok(path) => path,
+                        Err(err) => {
+                            failures.push((item.file_name.clone(), err.clone()));
+                            failed_names.push(conflict_failure_name(
+                                i18n,
+                                item.file_name,
+                                &err,
+                                &[],
+                            ));
+                            continue;
+                        }
+                    };
                     let res = if item.is_move_op {
                         move_path(&item.source_path, &unique_dst)
                     } else {
@@ -4924,9 +4942,9 @@ fn compute_binary_header_similarity(p1: &Path, p2: &Path) -> f32 {
     (matches as f32 / min_n as f32).clamp(0.0, 1.0)
 }
 
-pub fn ensure_unique_destination(dest: &Path) -> PathBuf {
+pub fn ensure_unique_destination(dest: &Path) -> Result<PathBuf, String> {
     if !dest.exists() {
-        return dest.to_path_buf();
+        return Ok(dest.to_path_buf());
     }
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     let stem = dest.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
@@ -4939,10 +4957,10 @@ pub fn ensure_unique_destination(dest: &Path) -> PathBuf {
             parent.join(format!("{}_{}.{}", stem, i, ext))
         };
         if !candidate.exists() {
-            return candidate;
+            return Ok(candidate);
         }
     }
-    dest.to_path_buf()
+    Err(format!("No free name beside {}", dest.display()))
 }
 
 /// The rename plan of [`SmartRenameMode::ImageContent`] from the names the image model
@@ -9205,6 +9223,53 @@ mod tests {
         assert_eq!(fs::read(&dst).unwrap(), b"old");
         assert_eq!(fs::read(dst.with_file_name("note_1.txt")).unwrap(), b"new");
         assert!(!src.exists(), "keep both left the source in place");
+    }
+
+    /// Every `note_1` … `note_9999` is taken. Keep both must not fall back to
+    /// the existing name and overwrite it.
+    #[test]
+    fn keep_both_fails_when_every_suffix_is_taken() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("note.txt");
+        let dir = tmp.path().join("dest");
+        fs::create_dir(&dir).unwrap();
+        let dst = dir.join("note.txt");
+        fs::write(&src, b"new").unwrap();
+        fs::write(&dst, b"old").unwrap();
+        for i in 1..10000 {
+            fs::write(dir.join(format!("note_{i}.txt")), b"x").unwrap();
+        }
+        let mut engine = Needle3Engine::with_pending_conflicts(vec![conflict_item(
+            &src,
+            &dst,
+            true,
+            ConflictDecision::KeepBothWithSuffix,
+        )]);
+        let i18n = I18n::new(crate::config::Language::Korean);
+        let resolved = engine.apply_conflict_resolutions(&i18n);
+        assert_eq!(resolved, 0);
+        assert_eq!(engine.last_conflict_failures(), 1);
+        assert_eq!(fs::read(&dst).unwrap(), b"old");
+        assert_eq!(fs::read(&src).unwrap(), b"new");
+        assert!(!dir.join("note_10000.txt").exists());
+    }
+
+    /// Overwrite of a hard link goes through the copy that must not truncate it.
+    #[test]
+    fn overwrite_of_a_hard_link_keeps_the_source_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.txt");
+        let dst = tmp.path().join("b.txt");
+        fs::write(&src, b"original-bytes").unwrap();
+        fs::hard_link(&src, &dst).unwrap();
+        let _ = apply_ko(vec![conflict_item(
+            &src,
+            &dst,
+            false,
+            ConflictDecision::OverwriteWithSource,
+        )]);
+        assert_eq!(fs::read(&src).unwrap(), b"original-bytes");
+        assert_eq!(fs::read(&dst).unwrap(), b"original-bytes");
     }
 
     /// Overwrite replaces the existing file with the new one.

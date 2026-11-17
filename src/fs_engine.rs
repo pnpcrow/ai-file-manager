@@ -515,10 +515,285 @@ impl Drop for CopyDepth {
     }
 }
 
+// Directories this copy has already entered, by device and inode or by
+// Windows volume serial and file id. A link back to one of them, or to a
+// folder that contains one, is copied as a link. Production used to follow
+// `self → .` and `up → ..` with no cap.
+thread_local! {
+    static COPY_DIR_STACK: std::cell::RefCell<Vec<(EntryKey, PathBuf)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct CopyDirFrame;
+
+impl CopyDirFrame {
+    fn push(id: EntryKey, path: PathBuf) -> Self {
+        COPY_DIR_STACK.with(|stack| stack.borrow_mut().push((id, path)));
+        Self
+    }
+}
+
+impl Drop for CopyDirFrame {
+    fn drop(&mut self) {
+        COPY_DIR_STACK.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
+fn copy_dir_seen(id: &EntryKey) -> bool {
+    COPY_DIR_STACK.with(|stack| stack.borrow().iter().any(|(saved, _)| saved == id))
+}
+
+/// The directory `path` names after a symlink or junction is followed.
+/// A file, a broken link, and a missing path are `None`.
+fn directory_identity(path: &Path) -> Option<EntryKey> {
+    #[cfg(unix)]
+    {
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_dir() {
+            return None;
+        }
+        return entry_key(path, &meta);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        // No `FILE_FLAG_OPEN_REPARSE_POINT`: the id is the target directory,
+        // so a link to a folder already on the stack matches that folder.
+        let file = fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_dir() {
+            return None;
+        }
+        return file_id_key(&file);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// `path` is a link whose target is a directory this copy is already inside,
+/// or a directory that contains one of those. Following it would nest forever.
+fn link_reenters_copy(path: &Path) -> bool {
+    if !path_is_link(path) {
+        return false;
+    }
+    let Some(target) = dunce::canonicalize(path).ok() else {
+        return false;
+    };
+    if directory_identity(path).is_some_and(|id| copy_dir_seen(&id)) {
+        return true;
+    }
+    COPY_DIR_STACK.with(|stack| {
+        stack
+            .borrow()
+            .iter()
+            .any(|(_, stacked)| destination_is_inside_source(&target, stacked))
+    })
+}
+
+fn ensure_parent(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies the link, not the directory it points at. The stored target text
+/// (`self → .`, `up → ..`) is left as it was.
+fn copy_symlink_node(src: &Path, dst: &Path) -> Result<u64, String> {
+    let target = fs::read_link(src).map_err(|e| {
+        format!(
+            "Failed to copy link {} to {}: {e}",
+            src.display(),
+            dst.display()
+        )
+    })?;
+    ensure_parent(dst)?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&target, dst).map_err(|e| {
+            format!(
+                "Failed to copy link {} to {}: {e}",
+                src.display(),
+                dst.display()
+            )
+        })?;
+    }
+    #[cfg(windows)]
+    {
+        let dir = fs::metadata(src).is_ok_and(|meta| meta.is_dir());
+        restore_symlink(dst, &target, dir)?;
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = target;
+        return Err(format!(
+            "Failed to copy link {} to {}",
+            src.display(),
+            dst.display()
+        ));
+    }
+    Ok(0)
+}
+
+/// Same device and inode, or the same Windows volume serial and file id.
+fn same_file_identity(src: &Path, dst: &Path) -> bool {
+    let (Ok(src_meta), Ok(dst_meta)) = (fs::symlink_metadata(src), fs::symlink_metadata(dst))
+    else {
+        return false;
+    };
+    match (entry_key(src, &src_meta), entry_key(dst, &dst_meta)) {
+        (Some(src_id), Some(dst_id)) => src_id == dst_id,
+        _ => false,
+    }
+}
+
+fn file_copy_temp(dst: &Path) -> Result<PathBuf, String> {
+    let parent = dst
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base = dst
+        .file_name()
+        .unwrap_or(std::ffi::OsStr::new("file"))
+        .to_string_lossy();
+    let pid = std::process::id();
+    for n in 0..1000u32 {
+        let path = parent.join(format!(".{base}.aifm-filecopy-{pid}-{n}"));
+        if !path_present(&path) {
+            return Ok(path);
+        }
+    }
+    Err(format!("No temporary name next to {}", dst.display()))
+}
+
+/// `fs::copy` onto an existing file truncates it first. When that file is a
+/// hard link of the source, the truncate wipes the source and the copy
+/// reports `Ok(0)`. The bytes go to a new file in the same folder, and that
+/// name then replaces `dst`.
+fn copy_file_via_temp(src: &Path, dst: &Path) -> Result<u64, String> {
+    let tmp = file_copy_temp(dst)?;
+    let bytes = match fs::copy(src, &tmp) {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "Failed to copy {} to {}: {e}",
+                src.display(),
+                dst.display()
+            ));
+        }
+    };
+    if let Err(err) = replace_copied_file(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(bytes)
+}
+
+fn replace_copied_file(tmp: &Path, dst: &Path) -> Result<(), String> {
+    if fs::rename(tmp, dst).is_ok() {
+        return Ok(());
+    }
+    let meta = fs::symlink_metadata(dst).map_err(|e| {
+        format!(
+            "Failed to replace {} with {}: {e}",
+            dst.display(),
+            tmp.display()
+        )
+    })?;
+    if meta.is_dir() || is_link(&meta) {
+        return Err(format!(
+            "Failed to replace {} with {}",
+            dst.display(),
+            tmp.display()
+        ));
+    }
+    fs::remove_file(dst).map_err(|e| {
+        format!(
+            "Failed to replace {} with {}: {e}",
+            dst.display(),
+            tmp.display()
+        )
+    })?;
+    fs::rename(tmp, dst).map_err(|e| {
+        format!(
+            "Failed to replace {} with {}: {e}",
+            dst.display(),
+            tmp.display()
+        )
+    })
+}
+
+fn copy_file(src: &Path, dst: &Path) -> Result<u64, String> {
+    ensure_parent(dst)?;
+    // An existing file is replaced from a new inode. `fs::copy` straight onto
+    // a hard link of `src` would truncate that inode.
+    if path_present(dst) || same_file_identity(src, dst) {
+        return copy_file_via_temp(src, dst);
+    }
+    fs::copy(src, dst).map_err(|e| {
+        format!(
+            "Failed to copy {} to {}: {}",
+            src.display(),
+            dst.display(),
+            e
+        )
+    })
+}
+
+fn copy_directory(src: &Path, dst: &Path) -> Result<u64, String> {
+    if path_is_link(src) && link_reenters_copy(src) {
+        return copy_symlink_node(src, dst);
+    }
+    if let Some(id) = directory_identity(src) {
+        if copy_dir_seen(&id) {
+            if path_is_link(src) {
+                return copy_symlink_node(src, dst);
+            }
+            return Err(COPIED_INTO_ITSELF.to_string());
+        }
+    }
+    ensure_parent(dst)?;
+    fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    let _frame = directory_identity(src).and_then(|id| {
+        let path = dunce::canonicalize(src).ok()?;
+        Some(CopyDirFrame::push(id, path))
+    });
+    let mut total_bytes = 0u64;
+    for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let child_src = entry.path();
+        let child_dst = dst.join(entry.file_name());
+        total_bytes += copy_path_recursive(&child_src, &child_dst)?;
+    }
+    Ok(total_bytes)
+}
+
 // Core File Operations
 pub fn copy_path_recursive(src: &Path, dst: &Path) -> Result<u64, String> {
     if !src.exists() {
         return Err(format!("Source does not exist: {}", src.display()));
+    }
+    // A link back to a directory already on this copy (`self → .`, `up → ..`)
+    // is copied as the link. Following it first would treat `..` as the parent
+    // and refuse, or nest without a bound.
+    if path_is_link(src) && link_reenters_copy(src) {
+        return copy_symlink_node(src, dst);
     }
     if destination_is_inside_source(src, dst) {
         return Err(COPIED_INTO_ITSELF.to_string());
@@ -535,28 +810,23 @@ pub fn copy_path_recursive(src: &Path, dst: &Path) -> Result<u64, String> {
 }
 
 fn copy_onto_plain(src: &Path, dst: &Path) -> Result<u64, String> {
-    if src.is_dir() {
-        fs::create_dir_all(dst).map_err(|e| e.to_string())?;
-        let mut total_bytes = 0;
-        for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let child_src = entry.path();
-            let child_dst = dst.join(entry.file_name());
-            total_bytes += copy_path_recursive(&child_src, &child_dst)?;
-        }
-        Ok(total_bytes)
+    // `create_dir_all` on the unresolved path walks a symlink before `..`,
+    // so `link/gone/../../sibling` creates `gone` inside the link target.
+    // Resolve first, then create that parent.
+    let dst = resolve_copy_path(dst);
+    if destination_is_inside_source(src, &dst) {
+        return Err(COPIED_INTO_ITSELF.to_string());
+    }
+    let meta = fs::symlink_metadata(src).map_err(|e| e.to_string())?;
+    if is_link(&meta) && link_reenters_copy(src) {
+        return copy_symlink_node(src, &dst);
+    }
+    let followed_dir = (!is_link(&meta) && meta.is_dir())
+        || (is_link(&meta) && fs::metadata(src).is_ok_and(|inner| inner.is_dir()));
+    if followed_dir {
+        copy_directory(src, &dst)
     } else {
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        fs::copy(src, dst).map_err(|e| {
-            format!(
-                "Failed to copy {} to {}: {}",
-                src.display(),
-                dst.display(),
-                e
-            )
-        })
+        copy_file(src, &dst)
     }
 }
 
@@ -5366,12 +5636,19 @@ mod listed_entry_tests {
             .arg(&secret)
             .status()
             .expect("cmd mklink");
-        assert!(status.success(), "junction was not created");
         // Wine can report success and still leave a junction that does not
-        // resolve. A real junction is the secret folder; only then is the copy
-        // a way back into it.
+        // resolve. That is a skip, not a passed refusal: the copy check does
+        // not run, and the line starts with `ignored:`.
+        if !status.success() {
+            eprintln!(
+                "ignored: mklink /J failed ({status}); a_junction_dotdot_into_the_target_is_refused skipped"
+            );
+            return;
+        }
         if dunce::canonicalize(&link).ok().as_ref() != Some(&secret) {
-            eprintln!("junction did not resolve to the target; the copy check was not run");
+            eprintln!(
+                "ignored: junction did not resolve to the target; a_junction_dotdot_into_the_target_is_refused skipped"
+            );
             return;
         }
         let dest = link.join("..").join("secret").join("nested");
@@ -5399,6 +5676,138 @@ mod listed_entry_tests {
         assert_eq!(err, COPIED_INTO_ITSELF);
         assert!(!src.join("nested").exists());
         assert_eq!(fs::read(src.join("note.txt")).unwrap(), b"keep");
+    }
+
+    /// `ß` is not `ss`. `İ` does not fold to `i`. The Kelvin sign is `K`.
+    #[cfg(windows)]
+    #[test]
+    fn ordinal_ignore_case_keeps_eszett_dotted_i_and_kelvin() {
+        assert!(!ordinal_eq_ignore_case("ß", "ss"));
+        assert!(!ordinal_eq_ignore_case("ß", "SS"));
+        assert!(ordinal_eq_ignore_case("ß", "ß"));
+        assert!(!ordinal_eq_ignore_case("İ", "i"));
+        assert!(!ordinal_eq_ignore_case("İ", "I"));
+        assert!(ordinal_eq_ignore_case("İ", "İ"));
+        assert!(ordinal_eq_ignore_case("\u{212A}", "K"));
+        assert!(ordinal_eq_ignore_case("\u{212A}", "k"));
+        assert!(!ordinal_eq_ignore_case("\u{212A}", "ß"));
+    }
+
+    /// `sub/..` is the folder. `Path` equality leaves the `..` in place.
+    #[test]
+    fn same_copy_place_follows_dotdot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("dir");
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(dir.join("sub")).unwrap();
+        let via = dir.join("sub").join("..");
+        assert_ne!(dir.as_path(), via.as_path());
+        assert!(same_copy_place(&dir, &via));
+        assert!(!same_copy_place(&dir, &dir.join("sub")));
+    }
+
+    /// `link/../secret` is the link target. A plain `Path` compare says no.
+    #[cfg(unix)]
+    #[test]
+    fn same_copy_place_follows_a_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secret = tmp.path().join("vault").join("secret");
+        fs::create_dir_all(&secret).unwrap();
+        let other = tmp.path().join("other");
+        fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(&secret, other.join("link")).unwrap();
+        let via = other.join("link").join("..").join("secret");
+        assert_ne!(secret.as_path(), via.as_path());
+        assert!(same_copy_place(&secret, &via));
+        let sibling = other.join("link").join("..").join("other-secret");
+        assert!(!same_copy_place(&secret, &sibling));
+    }
+
+    /// Copying onto a hard link must not truncate the shared inode.
+    #[test]
+    fn copying_onto_a_hard_link_keeps_the_source_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.txt");
+        let dst = tmp.path().join("b.txt");
+        let bytes = b"original-bytes";
+        fs::write(&src, bytes).unwrap();
+        fs::hard_link(&src, &dst).unwrap();
+        let copied = copy_path_recursive(&src, &dst).unwrap();
+        assert_eq!(copied, bytes.len() as u64);
+        assert_eq!(fs::read(&src).unwrap(), bytes);
+        assert_eq!(fs::read(&dst).unwrap(), bytes);
+        assert!(
+            !same_file_identity(&src, &dst),
+            "the overwrite left both names on the source inode"
+        );
+    }
+
+    /// `link/gone/../../sibling` is the folder beside the link target.
+    /// Creating the unresolved parent first leaves `gone` inside the target.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_copy_creates_the_resolved_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secret = tmp.path().join("vault").join("secret");
+        fs::create_dir_all(&secret).unwrap();
+        fs::write(secret.join("keep.txt"), b"keep").unwrap();
+        let other = tmp.path().join("other");
+        fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(&secret, other.join("link")).unwrap();
+        let src = tmp.path().join("note.txt");
+        fs::write(&src, b"new").unwrap();
+        let dest = other
+            .join("link")
+            .join("gone")
+            .join("..")
+            .join("..")
+            .join("sibling")
+            .join("note.txt");
+        copy_path_recursive(&src, &dest).unwrap();
+        let landed = tmp.path().join("vault").join("sibling").join("note.txt");
+        assert_eq!(fs::read(&landed).unwrap(), b"new");
+        assert!(
+            !secret.join("gone").exists(),
+            "create_dir_all walked into the link target"
+        );
+        assert!(!other.join("sibling").exists());
+        assert_eq!(fs::read(secret.join("keep.txt")).unwrap(), b"keep");
+    }
+
+    /// A folder link `self → .` or `up → ..` is copied as that link.
+    /// A move whose rename fails takes the same copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_copied_or_moved_folder_keeps_links_to_dot_and_dotdot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("note.txt"), b"keep").unwrap();
+        std::os::unix::fs::symlink(".", src.join("self")).unwrap();
+        std::os::unix::fs::symlink("..", src.join("up")).unwrap();
+        let _limit = CopyDepthLimit::set(12);
+
+        let copied = tmp.path().join("copied");
+        copy_path_recursive(&src, &copied).unwrap();
+        assert!(copied.join("note.txt").is_file());
+        assert_eq!(fs::read(copied.join("note.txt")).unwrap(), b"keep");
+        assert_eq!(fs::read_link(copied.join("self")).unwrap(), Path::new("."));
+        assert_eq!(fs::read_link(copied.join("up")).unwrap(), Path::new(".."));
+        assert!(fs::symlink_metadata(copied.join("self"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(src.join("note.txt")).unwrap(), b"keep");
+
+        let moved = tmp.path().join("moved");
+        fs::create_dir(&moved).unwrap();
+        fs::write(moved.join("blocker.txt"), b"block").unwrap();
+        move_path(&src, &moved).unwrap();
+        assert!(!src.exists(), "the move fallback left the source");
+        assert_eq!(fs::read(moved.join("note.txt")).unwrap(), b"keep");
+        assert_eq!(fs::read_link(moved.join("self")).unwrap(), Path::new("."));
+        assert_eq!(fs::read_link(moved.join("up")).unwrap(), Path::new(".."));
+        assert_eq!(fs::read(moved.join("blocker.txt")).unwrap(), b"block");
     }
 
     /// A copy that fails after the destination folder exists leaves that folder

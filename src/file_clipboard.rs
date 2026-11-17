@@ -380,6 +380,11 @@ fn decode_narrow(data: &[u8]) -> Result<Vec<PathBuf>, HdropError> {
     Ok(paths)
 }
 
+/// Latin-1: each byte is U+0000..=U+00FF, including bytes at least `0x80`.
+fn latin1_path(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(bytes.iter().copied().map(char::from).collect::<String>())
+}
+
 fn narrow_path(bytes: &[u8]) -> PathBuf {
     #[cfg(windows)]
     {
@@ -401,12 +406,7 @@ fn narrow_path(bytes: &[u8]) -> PathBuf {
                 0,
             );
             if needed <= 0 {
-                return bytes
-                    .iter()
-                    .copied()
-                    .map(char::from)
-                    .collect::<String>()
-                    .into();
+                return latin1_path(bytes);
             }
             let mut wide = vec![0u16; needed as usize];
             let wrote = MultiByteToWideChar(
@@ -418,12 +418,7 @@ fn narrow_path(bytes: &[u8]) -> PathBuf {
                 needed,
             );
             if wrote <= 0 {
-                return bytes
-                    .iter()
-                    .copied()
-                    .map(char::from)
-                    .collect::<String>()
-                    .into();
+                return latin1_path(bytes);
             }
             wide.truncate(wrote as usize);
             wide
@@ -432,7 +427,7 @@ fn narrow_path(bytes: &[u8]) -> PathBuf {
     }
     #[cfg(not(windows))]
     {
-        PathBuf::from(bytes.iter().copied().map(char::from).collect::<String>())
+        latin1_path(bytes)
     }
 }
 
@@ -867,6 +862,49 @@ mod tests {
             decode_hdrop(bytes).unwrap(),
             vec![PathBuf::from(r"C:\a.txt")]
         );
+    }
+
+    /// A narrow list keeps a byte at least `0x80`. Dropping it would yield `a.txt`.
+    #[test]
+    fn a_narrow_hdrop_keeps_a_byte_at_least_0x80() {
+        let bytes: &[u8] = &[
+            20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // fWide = 0
+            0x80, b'a', b'.', b't', b'x', b't', 0, 0xFF, b'.', b't', b'x', b't', 0, 0,
+        ];
+        let paths = decode_hdrop(bytes).unwrap();
+        assert_eq!(paths.len(), 2, "{paths:?}");
+        for path in &paths {
+            let text = path.to_string_lossy();
+            assert!(
+                text.chars().any(|ch| (ch as u32) >= 0x80),
+                "a byte at least 0x80 was dropped: {text}"
+            );
+            assert!(!text.contains('\u{0}'));
+        }
+    }
+
+    /// The fallback used when the ANSI code page cannot decode the bytes.
+    #[test]
+    fn narrow_latin1_fallback_maps_bytes_at_least_0x80() {
+        assert_eq!(
+            latin1_path(&[0x80, b'.', b't', b'x', b't']),
+            PathBuf::from("\u{0080}.txt")
+        );
+        assert_eq!(
+            latin1_path(&[0xFF, b'.', b't', b'x', b't']),
+            PathBuf::from("\u{00FF}.txt")
+        );
+        #[cfg(not(windows))]
+        {
+            let bytes: &[u8] = &[
+                20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xC0, b'.', b't',
+                b'x', b't', 0, 0,
+            ];
+            assert_eq!(
+                decode_hdrop(bytes).unwrap(),
+                vec![PathBuf::from("\u{00C0}.txt")]
+            );
+        }
     }
 
     #[test]

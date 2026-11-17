@@ -14642,6 +14642,14 @@ mod range_selection_tests {
             assert!(app.needle3.pending_conflicts.is_empty());
         };
         let press_clipboard = |app: &mut AiCommanderApp, ctx: &egui::Context, key| {
+            assert!(
+                ctx.wants_keyboard_input() || app.modal_open(),
+                "Ctrl+{key:?} was not aimed at a text field or a dialog"
+            );
+            // The cut names the left folder. Pasting there is the same place
+            // and changes nothing, so the other pane is the paste target.
+            // A shortcut that runs moves `note.txt`.
+            app.window_mgr.windows[0].active_pane = 1;
             press(app, ctx, Some(key), ctrl(), false);
         };
         click_named(
@@ -14679,6 +14687,16 @@ mod range_selection_tests {
             .ai
             .add_connection(crate::config::ConnectionPreset::Ollama);
         app.ai_settings.open = true;
+        // One frame lays the settings window out. The next click focuses the
+        // window, and the one after focuses the address field.
+        let _ = tree(&mut app, &ctx);
+        click_named(
+            &mut app,
+            &ctx,
+            "주소",
+            egui::accesskit::Role::TextInput,
+            egui::Modifiers::NONE,
+        );
         click_named(
             &mut app,
             &ctx,
@@ -15207,9 +15225,9 @@ mod single_pane_copy_tests {
 
     /// One pane does not name an opposite folder. The new window uses the folder
     /// on screen. Two panes still name the other pane. The hidden folder is not
-    /// passed as a target.
+    /// passed as a target. `target_dir` stays `None`.
     #[test]
-    fn one_pane_ai_target_is_the_visible_folder() {
+    fn one_pane_ai_target_is_none() {
         let (tmp, mut app, _ctx) = ready(PaneOrientation::SinglePane);
         let visible = app.window_mgr.windows[0].panes[0]
             .active_tab()
