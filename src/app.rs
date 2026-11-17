@@ -15101,6 +15101,34 @@ mod single_pane_copy_tests {
         files_stay(&tmp);
     }
 
+    /// The clamp before the panes are drawn. A focused search field makes the
+    /// key path return first, so only this call puts the pane back.
+    #[test]
+    fn one_pane_draw_clamp_runs_while_search_has_focus() {
+        let (_tmp, mut app, ctx) = ready(PaneOrientation::SinglePane);
+        let search = I18n::new(app.config.language).search_in_folder();
+        click_labeled(&mut app, &ctx, search);
+        assert!(
+            ctx.wants_keyboard_input(),
+            "the search field did not take the key"
+        );
+        app.window_mgr.windows[0].active_pane = 1;
+        frame(&mut app, &ctx, &[]);
+        assert!(
+            ctx.wants_keyboard_input(),
+            "the search field lost the key"
+        );
+        assert!(
+            app.pane_after_key_clamp.is_none(),
+            "the key clamp ran while search had focus"
+        );
+        assert_eq!(
+            app.window_mgr.windows[0].active_pane,
+            0,
+            "the draw clamp left the hidden pane active"
+        );
+    }
+
     /// F5, F6, and a direct copy or move leave both folders as they were.
     #[test]
     fn one_pane_f5_and_f6_do_not_move_a_file() {
