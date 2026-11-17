@@ -286,7 +286,7 @@ fn test_large_ai_agent_and_script_security_gate() {
     let cfg = AppConfig::default();
     let mut agent = LargeAiAgent::default();
     agent.prompt_input = "현재 폴더의 확장자별 통계를 보여줘".to_string();
-    agent.request_script_generation(&cfg.ai, ws, ws, &[], &[], true);
+    agent.request_script_generation(&cfg.ai, ws, Some(ws), &[], &[], true);
     assert!(agent.pending_review.is_some());
     let rev = agent.pending_review.as_ref().unwrap();
     assert_eq!(rev.audit.overall_risk, SecurityRiskLevel::LowSafe);
@@ -664,7 +664,7 @@ fn test_external_ai_failure_does_not_fall_back_to_rule_template() {
     let ai_cfg = script_connection_config("http://127.0.0.1:9/v1", true);
     let mut agent = LargeAiAgent::default();
     agent.prompt_input = "Move all PDFs into a Documents folder".to_string();
-    agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], false);
+    agent.request_script_generation(&ai_cfg, tmp.path(), Some(tmp.path()), &[], &[], false);
     assert!(agent.is_busy(), "the request runs in the background");
     agent.wait(&ai_cfg, false, std::time::Duration::from_secs(20));
     assert!(
@@ -683,7 +683,7 @@ fn test_external_ai_failure_does_not_fall_back_to_rule_template() {
     );
     let mut agent = LargeAiAgent::default();
     agent.prompt_input = "Move all PDFs into a Documents folder".to_string();
-    agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], false);
+    agent.request_script_generation(&ai_cfg, tmp.path(), Some(tmp.path()), &[], &[], false);
     assert!(agent.pending_review.is_none());
     assert!(agent.can_retry);
 
@@ -691,7 +691,7 @@ fn test_external_ai_failure_does_not_fall_back_to_rule_template() {
     let ai_cfg = AppConfig::default().ai;
     let mut agent = LargeAiAgent::default();
     agent.prompt_input = "Move all PDFs into a Documents folder".to_string();
-    agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], true);
+    agent.request_script_generation(&ai_cfg, tmp.path(), Some(tmp.path()), &[], &[], true);
     let review = agent.pending_review.expect("rule template script expected");
     assert_eq!(review.provider_used, "Rule template script");
     assert!(review.explanation.starts_with("[규칙 템플릿]"));
@@ -709,7 +709,7 @@ fn test_external_ai_error_text_never_shows_api_key() {
     *ai_cfg.script_key_mut() = SECRET.into();
     let mut agent = LargeAiAgent::default();
     agent.prompt_input = "List files".to_string();
-    agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], false);
+    agent.request_script_generation(&ai_cfg, tmp.path(), Some(tmp.path()), &[], &[], false);
     agent.wait(&ai_cfg, false, std::time::Duration::from_secs(20));
     let msg = agent.status_message.unwrap_or_default();
     assert!(msg.contains("failed"), "{}", msg);
@@ -735,7 +735,7 @@ fn test_nothing_is_sent_before_consent() {
     let mut ai_cfg = script_connection_config(&base, false);
     let mut agent = LargeAiAgent::default();
     agent.prompt_input = "List files".to_string();
-    agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], true);
+    agent.request_script_generation(&ai_cfg, tmp.path(), Some(tmp.path()), &[], &[], true);
     let ask = agent.pending_consent.clone().expect("consent asked first");
     assert_eq!(ask.origin, base.trim_end_matches("/v1"));
     assert!(!agent.is_busy());
@@ -745,14 +745,14 @@ fn test_nothing_is_sent_before_consent() {
     // Declining sends nothing.
     assert!(!agent.answer_consent(&mut ai_cfg, false, true));
     assert!(agent.pending_consent.is_none());
-    agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], true);
+    agent.request_script_generation(&ai_cfg, tmp.path(), Some(tmp.path()), &[], &[], true);
     assert!(agent.pending_consent.is_some());
     assert_eq!(count.load(Ordering::SeqCst), 0, "sent after a no");
 
     // After agreeing, the script comes from the server and goes to review.
     assert!(agent.answer_consent(&mut ai_cfg, true, true));
     assert!(agent.save_requested);
-    agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], true);
+    agent.request_script_generation(&ai_cfg, tmp.path(), Some(tmp.path()), &[], &[], true);
     agent.wait(&ai_cfg, true, std::time::Duration::from_secs(20));
     assert_eq!(count.load(Ordering::SeqCst), 1);
     let review = agent.pending_review.take().expect("script for review");
@@ -765,7 +765,7 @@ fn test_nothing_is_sent_before_consent() {
 
     // Taking consent back stops sending again.
     ai_cfg.revoke_consent(&ask.connection_id, ask.feature);
-    agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], true);
+    agent.request_script_generation(&ai_cfg, tmp.path(), Some(tmp.path()), &[], &[], true);
     assert!(agent.pending_consent.is_some());
     assert_eq!(count.load(Ordering::SeqCst), 1);
 }
@@ -787,7 +787,7 @@ fn test_an_address_without_a_scheme_is_reported_before_consent() {
         for is_ko in [true, false] {
             let mut agent = LargeAiAgent::default();
             agent.prompt_input = "List files".to_string();
-            agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], is_ko);
+            agent.request_script_generation(&ai_cfg, tmp.path(), Some(tmp.path()), &[], &[], is_ko);
             assert!(
                 agent.pending_consent.is_none(),
                 "{} asked for consent",
@@ -818,7 +818,7 @@ fn test_a_changed_address_asks_for_consent_again() {
     let mut agent = LargeAiAgent::default();
     agent.prompt_input = "List files".to_string();
     let ask_again = |agent: &mut LargeAiAgent, ai_cfg: &AiConfig| {
-        agent.request_script_generation(ai_cfg, tmp.path(), tmp.path(), &[], &[], false);
+        agent.request_script_generation(ai_cfg, tmp.path(), Some(tmp.path()), &[], &[], false);
         assert!(!agent.is_busy());
         agent.pending_consent.clone().expect("asked")
     };
@@ -870,7 +870,7 @@ fn test_a_server_on_this_computer_is_used_without_a_consent_question() {
     let ai_cfg = script_connection_config(&base, false);
     let mut agent = LargeAiAgent::default();
     agent.prompt_input = "List files".to_string();
-    agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], false);
+    agent.request_script_generation(&ai_cfg, tmp.path(), Some(tmp.path()), &[], &[], false);
     assert!(agent.pending_consent.is_none());
     agent.wait(&ai_cfg, false, std::time::Duration::from_secs(20));
     assert_eq!(count.load(Ordering::SeqCst), 1);
@@ -890,7 +890,7 @@ fn test_an_external_model_writes_a_plan_by_default() {
     ai_cfg.script_execution_experimental = false;
     let mut agent = LargeAiAgent::default();
     agent.prompt_input = "Move PDFs into Documents".to_string();
-    agent.request_script_generation(&ai_cfg, tmp.path(), tmp.path(), &[], &[], false);
+    agent.request_script_generation(&ai_cfg, tmp.path(), Some(tmp.path()), &[], &[], false);
     agent.wait(&ai_cfg, false, std::time::Duration::from_secs(20));
     assert_eq!(count.load(Ordering::SeqCst), 1);
     assert!(

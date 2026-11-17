@@ -634,15 +634,14 @@ impl AiCommanderApp {
     }
 
     /// Opens a new window and brings it to the front. Used by Ctrl/Cmd+N, the toolbar
-    /// and other launches of the app. It shows `dir` when given, else the folders of
-    /// window `from`.
+    /// and other launches of the app. It shows `dir` when given, else the folder of
+    /// window `from`. Two panes also open the other folder. One pane does not: the
+    /// folder that is not on screen is not handed to the new window.
     pub fn open_window(&mut self, from: usize, dir: Option<PathBuf>) -> usize {
         let show_hidden = self.config.layout.show_hidden_files;
-        let (l, r) = match dir {
-            Some(d) => (d, self.target_dir(from)),
-            None => (self.active_dir(from), self.target_dir(from)),
-        };
-        let id = self.window_mgr.spawn_window(l, r, show_hidden);
+        let visible = dir.unwrap_or_else(|| self.active_dir(from));
+        let right = self.target_dir(from).unwrap_or_else(|| visible.clone());
+        let id = self.window_mgr.spawn_window(visible, right, show_hidden);
         self.focus_window = Some(id);
         self.window_mgr.windows.len() - 1
     }
@@ -788,18 +787,18 @@ impl AiCommanderApp {
     }
 
     /// The other pane's folder, for a new window and the AI panel.
-    /// One pane has no other pane, so this is the folder on screen (pane 0).
-    /// The pane that is not drawn is not given to a script or a new window.
-    /// Copy and move do not use this.
-    pub fn target_dir(&self, win_idx: usize) -> PathBuf {
-        let single = self.config.layout.pane_orientation == PaneOrientation::SinglePane;
-        let Some(win) = self.window_mgr.windows.get(win_idx) else {
-            return PathBuf::from(".");
-        };
-        if let Some(pane) = win.target_pane(single) {
-            return pane.active_tab().current_dir.clone();
+    /// One pane returns None: the folder that is not on screen is not a target,
+    /// and it is not written into the prompt as an opposite folder.
+    /// A new window uses the folder on screen instead. Copy and move do not use this.
+    pub fn target_dir(&self, win_idx: usize) -> Option<PathBuf> {
+        if self.config.layout.pane_orientation == PaneOrientation::SinglePane {
+            return None;
         }
-        win.panes[0].active_tab().current_dir.clone()
+        self.window_mgr
+            .windows
+            .get(win_idx)
+            .and_then(|w| w.target_pane(false))
+            .map(|pane| pane.active_tab().current_dir.clone())
     }
 
     pub fn selected_entry(&self, win_idx: usize) -> Option<FileEntry> {
@@ -972,16 +971,65 @@ impl AiCommanderApp {
         }
     }
 
-    /// A custom menu or toolbar entry that copies or moves to the other pane.
-    /// One pane leaves that entry off. Other custom commands stay on.
+    /// A custom menu or toolbar entry that needs the other pane: copy, move,
+    /// folder sync, or file compare. One pane leaves that entry off.
     fn custom_side_copy_disabled(&self, command: &CustomMenuCommandType) -> bool {
         self.config.layout.pane_orientation == PaneOrientation::SinglePane
             && matches!(
                 command,
                 CustomMenuCommandType::BuiltInAction(
-                    ToolbarActionKind::Copy | ToolbarActionKind::Move
+                    ToolbarActionKind::Copy
+                        | ToolbarActionKind::Move
+                        | ToolbarActionKind::DirectorySync
+                        | ToolbarActionKind::FileCompare
                 )
             )
+    }
+
+    /// Folder sync and file compare read the pane that is not drawn. One pane
+    /// closes those dialogs so a switch from two panes cannot leave them up.
+    fn close_side_pair_dialogs(&mut self) {
+        if self.config.layout.pane_orientation != PaneOrientation::SinglePane {
+            return;
+        }
+        if matches!(
+            self.modal,
+            ModalDialog::DirectorySyncView { .. } | ModalDialog::FileCompareView { .. }
+        ) {
+            self.modal = ModalDialog::None;
+        }
+    }
+
+    /// Runs the open folder-sync dialog. One pane copies nothing and closes it,
+    /// so the hidden folder is not a destination.
+    fn sync_open_directories(&mut self) -> bool {
+        if self.config.layout.pane_orientation == PaneOrientation::SinglePane {
+            self.close_side_pair_dialogs();
+            return false;
+        }
+        let (left_dir, right_dir, entries) = match &self.modal {
+            ModalDialog::DirectorySyncView {
+                left_dir,
+                right_dir,
+                entries,
+            } => (left_dir.clone(), right_dir.clone(), entries.clone()),
+            _ => return false,
+        };
+        let (synced, errors) = apply_directory_sync(&entries, &left_dir, &right_dir);
+        let show_hidden = self.config.layout.show_hidden_files;
+        self.window_mgr.refresh_all_windows(show_hidden);
+        let i18n = I18n::new(self.config.language);
+        let reports = link_copy_reports(&self.window_mgr);
+        let mut text = i18n.status_synced(synced);
+        for err in &errors {
+            if let Some(note) = link_copy_status_text(&i18n, err, &reports) {
+                text.push(' ');
+                text.push_str(&note);
+            }
+        }
+        self.status_text = text;
+        self.modal = ModalDialog::None;
+        true
     }
 
     /// A right-click copy or move queued until the menu closed.
@@ -1021,7 +1069,7 @@ impl AiCommanderApp {
         }
     }
 
-    /// Carries a tab to the other pane. One pane keeps the active pane on `0`.
+    /// Carries a tab to the other pane. One pane does not: the tab stays where it is.
     fn move_tab_to_other_pane(&mut self, win_idx: usize, pane_idx: usize, tab_idx: usize) {
         let single = self.config.layout.pane_orientation == PaneOrientation::SinglePane;
         if let Some(win) = self.window_mgr.windows.get_mut(win_idx) {
@@ -1820,6 +1868,9 @@ impl AiCommanderApp {
                 }
             }
             ToolbarActionKind::DirectorySync => {
+                if self.config.layout.pane_orientation == PaneOrientation::SinglePane {
+                    return;
+                }
                 let left_dir = self.window_mgr.windows[win_idx].panes[0]
                     .active_tab()
                     .current_dir
@@ -1837,6 +1888,9 @@ impl AiCommanderApp {
                 }
             }
             ToolbarActionKind::FileCompare => {
+                if self.config.layout.pane_orientation == PaneOrientation::SinglePane {
+                    return;
+                }
                 let one = |pane: usize| {
                     let paths = self.window_mgr.windows[win_idx].panes[pane]
                         .active_tab()
@@ -2370,29 +2424,38 @@ impl AiCommanderApp {
                                 pending_builtin_action = Some(ToolbarActionKind::SearchFiles);
                                 ui.close_menu();
                             }
+                            // Sync and file compare read the other pane. One pane leaves them off.
+                            let both_panes =
+                                self.config.layout.pane_orientation != PaneOrientation::SinglePane;
                             if ui
-                                .button(i18n.pick([
-                                    "좌/우 폴더 비교 및 동기화",
-                                    "Compare & Sync Directories",
-                                    "フォルダーの比較と同期",
-                                    "比较并同步文件夹",
-                                    "Comparar y sincronizar carpetas",
-                                    "Ordner vergleichen und synchronisieren",
-                                ]))
+                                .add_enabled(
+                                    both_panes,
+                                    egui::Button::new(i18n.pick([
+                                        "좌/우 폴더 비교 및 동기화",
+                                        "Compare & Sync Directories",
+                                        "フォルダーの比較と同期",
+                                        "比较并同步文件夹",
+                                        "Comparar y sincronizar carpetas",
+                                        "Ordner vergleichen und synchronisieren",
+                                    ])),
+                                )
                                 .clicked()
                             {
                                 pending_builtin_action = Some(ToolbarActionKind::DirectorySync);
                                 ui.close_menu();
                             }
                             if ui
-                                .button(i18n.pick([
-                                    "좌/우 파일 상세 비교 (SHA-256 & Diff)",
-                                    "Compare Left & Right File (Diff)",
-                                    "左右のファイルを比較 (Diff)",
-                                    "比较左右文件 (Diff)",
-                                    "Comparar archivo izquierdo y derecho (Diff)",
-                                    "Linke und rechte Datei vergleichen (Diff)",
-                                ]))
+                                .add_enabled(
+                                    both_panes,
+                                    egui::Button::new(i18n.pick([
+                                        "좌/우 파일 상세 비교 (SHA-256 & Diff)",
+                                        "Compare Left & Right File (Diff)",
+                                        "左右のファイルを比較 (Diff)",
+                                        "比较左右文件 (Diff)",
+                                        "Comparar archivo izquierdo y derecho (Diff)",
+                                        "Linke und rechte Datei vergleichen (Diff)",
+                                    ])),
+                                )
                                 .clicked()
                             {
                                 pending_builtin_action = Some(ToolbarActionKind::FileCompare);
@@ -2787,10 +2850,14 @@ impl AiCommanderApp {
                     let (icon, tint, active) = self.icon_for_toolbar_action(item.action);
                     let organize_held = item.action == ToolbarActionKind::AiOrganize
                         && self.needle3.organize_answer_held();
-                    // Move goes to the other pane. One pane leaves that button off.
-                    // Copy stays on: it puts the selection on the clipboard.
-                    let side_copy_off = item.action == ToolbarActionKind::Move
-                        && self.config.layout.pane_orientation == PaneOrientation::SinglePane;
+                    // Clipboard copy stays on. Move, folder sync, and file compare
+                    // need the other pane, so one pane leaves those buttons off.
+                    let side_copy_off = matches!(
+                        item.action,
+                        ToolbarActionKind::Move
+                            | ToolbarActionKind::DirectorySync
+                            | ToolbarActionKind::FileCompare
+                    ) && self.config.layout.pane_orientation == PaneOrientation::SinglePane;
                     let clicked = if organize_held || side_copy_off {
                         ui.add_enabled_ui(false, |ui| {
                             explorer_action_button(
@@ -3355,7 +3422,7 @@ impl AiCommanderApp {
                     &mut self.config.ai,
                     &mut self.needle3.runtime,
                     &active_dir,
-                    &target_dir,
+                    target_dir.as_deref(),
                     &selected_paths,
                     &entries,
                     &i18n,
@@ -3630,8 +3697,10 @@ impl AiCommanderApp {
 
                     // Tab Right-Click Context Menu (Move Tab between Panes / Windows!)
                     resp.context_menu(|ui| {
-                        let other_pane = if pane_idx == 0 { 1 } else { 0 };
-                        if ui.button(i18n.move_tab_other_pane()).clicked() {
+                        // One pane has no other pane, so the item is not offered.
+                        if self.config.layout.pane_orientation != PaneOrientation::SinglePane
+                            && ui.button(i18n.move_tab_other_pane()).clicked()
+                        {
                             move_tab_other_pane = Some(t_idx);
                             ui.close_menu();
                         }
@@ -3670,7 +3739,6 @@ impl AiCommanderApp {
                             tab_to_close = Some(t_idx);
                             ui.close_menu();
                         }
-                        let _ = other_pane;
                     });
                 }
 
@@ -4442,10 +4510,12 @@ impl AiCommanderApp {
     }
 
     fn render_modals(&mut self, ctx: &egui::Context) {
+        self.close_side_pair_dialogs();
         let i18n = I18n::new(self.config.language);
         let show_hidden = self.config.layout.show_hidden_files;
         let mut close_modal = false;
         let mut navigate_to_found: Option<PathBuf> = None;
+        let mut run_sync = false;
 
         let mut create_folder = false;
         match &mut self.modal {
@@ -4877,19 +4947,7 @@ impl AiCommanderApp {
                         if crate::ui_kit::primary_button(ui, true, i18n.tool_sync_selected())
                             .clicked()
                         {
-                            let (synced, errors) =
-                                apply_directory_sync(entries, left_dir, right_dir);
-                            self.window_mgr.refresh_all_windows(show_hidden);
-                            let reports = link_copy_reports(&self.window_mgr);
-                            let mut text = i18n.status_synced(synced);
-                            for err in &errors {
-                                if let Some(note) = link_copy_status_text(&i18n, err, &reports) {
-                                    text.push(' ');
-                                    text.push_str(&note);
-                                }
-                            }
-                            self.status_text = text;
-                            close_modal = true;
+                            run_sync = true;
                         }
                         ui.separator();
                         egui::ScrollArea::vertical()
@@ -4998,6 +5056,9 @@ impl AiCommanderApp {
             }
         }
 
+        if run_sync {
+            self.sync_open_directories();
+        }
         if let Some(found_path) = navigate_to_found {
             let dir = if found_path.is_dir() {
                 found_path
@@ -13790,7 +13851,7 @@ mod range_selection_tests {
         std::fs::create_dir(&right).unwrap();
         std::os::unix::fs::symlink("missing-real", right.join("src-dir")).unwrap();
         let mut cfg = AppConfig::default();
-        cfg.layout.pane_orientation = PaneOrientation::SinglePane;
+        cfg.layout.pane_orientation = PaneOrientation::HorizontalDual;
         cfg.layout.show_nav_sidebar = false;
         cfg.layout.show_preview_pane = false;
         let mut app = AiCommanderApp::with_config(right.clone(), cfg);
@@ -14050,7 +14111,7 @@ mod range_selection_tests {
         std::fs::create_dir(&right).unwrap();
         std::os::unix::fs::symlink("missing-real", right.join("src-dir")).unwrap();
         let mut cfg = AppConfig::default();
-        cfg.layout.pane_orientation = PaneOrientation::SinglePane;
+        cfg.layout.pane_orientation = PaneOrientation::HorizontalDual;
         cfg.layout.show_nav_sidebar = false;
         cfg.layout.show_preview_pane = false;
         let mut app = AiCommanderApp::with_config(right.clone(), cfg);
@@ -14805,6 +14866,32 @@ mod single_pane_copy_tests {
         click_at(app, ctx, at[0]);
     }
 
+    /// Right-clicks the topmost button of this name. A tab and a breadcrumb can
+    /// share the folder name; the tab bar is the one higher on the screen.
+    fn right_click_top(app: &mut AiCommanderApp, ctx: &egui::Context, name: &str) {
+        let update = tree(app, ctx);
+        let mut at = centers(&update, name);
+        assert!(!at.is_empty(), "no button named {name}");
+        at.sort_by(|left, right| left.y.total_cmp(&right.y).then(left.x.total_cmp(&right.x)));
+        let at = at[0];
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut time = ctx.input(|input| input.time);
+        for (step, event) in [egui::Event::PointerMoved(at), button(true), button(false)]
+            .into_iter()
+            .enumerate()
+        {
+            time += if step == 0 { 0.5 } else { 0.05 };
+            let mut raw = input(vec![event]);
+            raw.time = Some(time);
+            let _ = ctx.run(raw, |ctx| app.frame(ctx));
+        }
+    }
+
     fn right_click_row(app: &mut AiCommanderApp, ctx: &egui::Context, name: &str) {
         let update = tree(app, ctx);
         let at = centers(&update, name);
@@ -15118,8 +15205,9 @@ mod single_pane_copy_tests {
         files_stay(&tmp);
     }
 
-    /// One pane gives the AI and a new window the folder on screen.
-    /// Two panes still give the other pane. The hidden folder is not a target.
+    /// One pane does not name an opposite folder. The new window uses the folder
+    /// on screen. Two panes still name the other pane. The hidden folder is not
+    /// passed as a target.
     #[test]
     fn one_pane_ai_target_is_the_visible_folder() {
         let (tmp, mut app, _ctx) = ready(PaneOrientation::SinglePane);
@@ -15133,7 +15221,11 @@ mod single_pane_copy_tests {
             .clone();
         assert_ne!(visible, hidden);
         app.window_mgr.windows[0].active_pane = 1;
-        assert_eq!(app.target_dir(0), visible);
+        assert!(
+            app.target_dir(0).is_none(),
+            "one pane named a folder: {:?}",
+            app.target_dir(0)
+        );
         let script = script_for(&app, &visible);
         assert!(
             script.contains(&visible.display().to_string()),
@@ -15143,15 +15235,20 @@ mod single_pane_copy_tests {
             !script.contains(&hidden.display().to_string()),
             "the script named the hidden folder: {script}"
         );
+        assert!(
+            !script.contains("$TargetPaneDir"),
+            "one pane still names a target folder: {script}"
+        );
         let plan = crate::ai_agent::ScriptPayload::new(
             crate::ai_agent::Ask::Plan,
             "hello",
             &visible,
-            &app.target_dir(0),
+            app.target_dir(0).as_deref(),
             &[],
         )
         .system;
         assert!(!plan.contains(&hidden.display().to_string()), "{plan}");
+        assert!(!plan.contains("Opposite"), "{plan}");
         app.window_mgr.windows[0].active_pane = 0;
         let spawned = app.open_window(0, None);
         let win = app
@@ -15165,14 +15262,18 @@ mod single_pane_copy_tests {
 
         app.config.layout.pane_orientation = PaneOrientation::HorizontalDual;
         app.window_mgr.windows[0].active_pane = 0;
-        assert_eq!(app.target_dir(0), hidden);
+        assert_eq!(app.target_dir(0).as_deref(), Some(hidden.as_path()));
         let other = script_for(&app, &visible);
         assert!(
             other.contains(&hidden.display().to_string()),
             "two panes dropped the other folder: {other}"
         );
+        assert!(
+            other.contains("$TargetPaneDir"),
+            "two panes dropped the target folder: {other}"
+        );
         app.window_mgr.windows[0].active_pane = 1;
-        assert_eq!(app.target_dir(0), visible);
+        assert_eq!(app.target_dir(0).as_deref(), Some(visible.as_path()));
         let _ = tmp;
     }
 
@@ -15180,7 +15281,7 @@ mod single_pane_copy_tests {
         let mut agent = crate::ai_agent::LargeAiAgent::default();
         agent.prompt_input = "hello there".to_string();
         let target = app.target_dir(0);
-        agent.request_script_generation(&app.config.ai, active, &target, &[], &[], true);
+        agent.request_script_generation(&app.config.ai, active, target.as_deref(), &[], &[], true);
         agent.pending_review.unwrap().script_code
     }
 
@@ -15267,19 +15368,24 @@ mod single_pane_copy_tests {
         );
     }
 
-    /// Moving a tab onto the hidden pane leaves the active pane on the visible one.
-    /// A following Quick Look key must not change the hidden pane's cursor.
+    /// One pane does not move a tab onto the hidden pane. A following Quick Look
+    /// key must not change the hidden pane's cursor.
     #[test]
     fn one_pane_tab_move_and_quick_look_stay_on_the_visible_pane() {
         let (_tmp, mut app, ctx) = ready(PaneOrientation::SinglePane);
         // A drawn frame already stored the flag. Clear it so this call has to
-        // set it again before the tab moves.
+        // set it again before it decides whether the tab can move.
         app.window_mgr.windows[0].single_pane = false;
         app.move_tab_to_other_pane(0, 0, 0);
         assert_eq!(
+            app.window_mgr.windows[0].panes[0].tabs.len(),
+            1,
+            "the tab left the visible pane"
+        );
+        assert_eq!(
             app.window_mgr.windows[0].panes[1].tabs.len(),
-            2,
-            "the tab did not move"
+            1,
+            "the tab moved onto the hidden pane"
         );
         assert_eq!(
             app.window_mgr.windows[0].active_pane, 0,
@@ -15306,6 +15412,341 @@ mod single_pane_copy_tests {
             hidden_before,
             "quick look moved the hidden pane"
         );
+    }
+
+    /// The tools menu, a custom button, and the toolbar do not offer folder sync
+    /// or file compare in one pane. Two panes still do.
+    #[test]
+    fn one_pane_tools_do_not_offer_folder_sync_or_file_compare() {
+        let (_tmp, mut app, ctx) = ready(PaneOrientation::SinglePane);
+        let i18n = I18n::new(app.config.language);
+        let menu = i18n.pick([
+            "도구",
+            "Tools",
+            "ツール",
+            "工具",
+            "Herramientas",
+            "Werkzeuge",
+        ]);
+        let sync = i18n.pick([
+            "좌/우 폴더 비교 및 동기화",
+            "Compare & Sync Directories",
+            "フォルダーの比較と同期",
+            "比较并同步文件夹",
+            "Comparar y sincronizar carpetas",
+            "Ordner vergleichen und synchronisieren",
+        ]);
+        let compare = i18n.pick([
+            "좌/우 파일 상세 비교 (SHA-256 & Diff)",
+            "Compare Left & Right File (Diff)",
+            "左右のファイルを比較 (Diff)",
+            "比较左右文件 (Diff)",
+            "Comparar archivo izquierdo y derecho (Diff)",
+            "Linke und rechte Datei vergleichen (Diff)",
+        ]);
+        click_named(&mut app, &ctx, menu);
+        let update = tree(&mut app, &ctx);
+        for name in [sync, compare] {
+            let found = buttons(&update, name);
+            assert_eq!(found.len(), 1, "tools menu {name}");
+            assert!(found[0].is_disabled(), "{name} is still enabled");
+        }
+
+        let custom_sync = custom_entry("폴더동기화", ToolbarActionKind::DirectorySync);
+        let custom_compare = custom_entry("파일비교", ToolbarActionKind::FileCompare);
+        app.config
+            .menubar
+            .custom_entries
+            .extend([custom_sync, custom_compare]);
+        for item in &mut app.config.menubar.toolbar_items {
+            if matches!(
+                item.action,
+                ToolbarActionKind::DirectorySync | ToolbarActionKind::FileCompare
+            ) {
+                item.visible = true;
+            }
+        }
+        frame(&mut app, &ctx, &[egui::Key::Escape]);
+        for name in ["폴더동기화", "파일비교"] {
+            let update = tree(&mut app, &ctx);
+            let found = buttons(&update, name);
+            assert_eq!(found.len(), 2, "{name} on the menu bar and the toolbar");
+            assert!(
+                found.iter().all(|node| node.is_disabled()),
+                "{name} is still enabled"
+            );
+        }
+        for action in [
+            ToolbarActionKind::DirectorySync,
+            ToolbarActionKind::FileCompare,
+        ] {
+            let name = action.name(&i18n);
+            let update = tree(&mut app, &ctx);
+            let found = buttons(&update, name);
+            assert_eq!(found.len(), 1, "toolbar {name}");
+            assert!(found[0].is_disabled(), "toolbar {name} is still enabled");
+        }
+
+        app.config.layout.pane_orientation = PaneOrientation::HorizontalDual;
+        click_named(&mut app, &ctx, menu);
+        let update = tree(&mut app, &ctx);
+        for name in [sync, compare] {
+            let found = buttons(&update, name);
+            assert_eq!(found.len(), 1, "two panes {name}");
+            assert!(!found[0].is_disabled(), "two panes still disable {name}");
+        }
+    }
+
+    /// Opening sync or compare, and running an already-open sync, does not copy
+    /// into the folder that is not on screen. Two panes still open the dialog.
+    #[test]
+    fn one_pane_folder_sync_does_not_copy_into_the_hidden_folder() {
+        let (tmp, mut app, ctx) = ready(PaneOrientation::SinglePane);
+        let files = tmp.path().join("files");
+        let hidden = tmp.path().join("hidden");
+        app.execute_toolbar_action(ToolbarActionKind::DirectorySync, &ctx, 0);
+        assert!(
+            matches!(app.modal, super::ModalDialog::None),
+            "sync dialog opened in one pane"
+        );
+        app.execute_toolbar_action(ToolbarActionKind::FileCompare, &ctx, 0);
+        assert!(
+            matches!(app.modal, super::ModalDialog::None),
+            "file compare opened in one pane"
+        );
+        app.modal = super::ModalDialog::DirectorySyncView {
+            left_dir: files.clone(),
+            right_dir: hidden.clone(),
+            entries: vec![crate::fs_engine::DirSyncEntry {
+                file_name: "a.txt".to_string(),
+                left_path: Some(files.join("a.txt")),
+                right_path: None,
+                left_size: 7,
+                right_size: 0,
+                status: crate::fs_engine::SyncStatus::OnlyInLeft,
+                selected_for_sync: true,
+            }],
+        };
+        assert!(!app.sync_open_directories(), "one pane ran the folder sync");
+        files_stay(&tmp);
+        assert!(
+            matches!(app.modal, super::ModalDialog::None),
+            "one pane left the sync dialog open"
+        );
+
+        app.modal = super::ModalDialog::DirectorySyncView {
+            left_dir: files.clone(),
+            right_dir: hidden.clone(),
+            entries: Vec::new(),
+        };
+        frame(&mut app, &ctx, &[]);
+        assert!(
+            matches!(app.modal, super::ModalDialog::None),
+            "the sync dialog stayed open in one pane"
+        );
+        app.modal = super::ModalDialog::FileCompareView {
+            result: crate::fs_engine::FileCompareResult {
+                left_path: files.join("a.txt"),
+                right_path: hidden.join("secret.txt"),
+                identical: false,
+                left_size: 7,
+                right_size: 6,
+                left_sha256: String::new(),
+                right_sha256: String::new(),
+                diff_lines: Vec::new(),
+            },
+        };
+        frame(&mut app, &ctx, &[]);
+        assert!(
+            matches!(app.modal, super::ModalDialog::None),
+            "the file compare dialog stayed open in one pane"
+        );
+        files_stay(&tmp);
+
+        app.config.layout.pane_orientation = PaneOrientation::HorizontalDual;
+        app.execute_toolbar_action(ToolbarActionKind::DirectorySync, &ctx, 0);
+        assert!(
+            matches!(app.modal, super::ModalDialog::DirectorySyncView { .. }),
+            "two panes did not open folder sync"
+        );
+        app.modal = super::ModalDialog::None;
+        files_stay(&tmp);
+    }
+
+    /// The tab menu does not offer a move to the other pane, and a direct move
+    /// stays on the visible pane. Two panes still offer it and still move.
+    #[test]
+    fn one_pane_does_not_move_a_tab_to_the_hidden_pane() {
+        let (_tmp, mut app, ctx) = ready(PaneOrientation::SinglePane);
+        let i18n = I18n::new(app.config.language);
+        let title = app.window_mgr.windows[0].panes[0].active_tab().title();
+        let item = i18n.move_tab_other_pane();
+        right_click_top(&mut app, &ctx, &title);
+        let update = tree(&mut app, &ctx);
+        assert!(
+            buttons(&update, item).is_empty(),
+            "the other-pane tab item is still there"
+        );
+
+        app.window_mgr.windows[0].single_pane = true;
+        let moved = app.window_mgr.move_tab_between_panes(0, 0, 0, 1, false);
+        assert!(!moved, "the tab moved onto the hidden pane");
+        assert_eq!(
+            app.window_mgr.windows[0].panes[0].tabs.len(),
+            1,
+            "the tab left the visible pane"
+        );
+        assert_eq!(
+            app.window_mgr.windows[0].panes[1].tabs.len(),
+            1,
+            "the tab moved onto the hidden pane"
+        );
+
+        app.config.layout.pane_orientation = PaneOrientation::HorizontalDual;
+        app.window_mgr.windows[0].single_pane = false;
+        right_click_top(&mut app, &ctx, &title);
+        let update = tree(&mut app, &ctx);
+        assert_eq!(
+            buttons(&update, item).len(),
+            1,
+            "two panes hid the other-pane tab item"
+        );
+        app.move_tab_to_other_pane(0, 0, 0);
+        assert_eq!(
+            app.window_mgr.windows[0].panes[1].tabs.len(),
+            2,
+            "two panes did not move the tab"
+        );
+    }
+
+    /// A new window, the AI prompt, and the script target use only the folder
+    /// on screen. Two panes still pass the other folder.
+    #[test]
+    fn one_pane_does_not_hand_the_hidden_folder_onward() {
+        let (tmp, mut app, _ctx) = ready(PaneOrientation::SinglePane);
+        let hidden = app.window_mgr.windows[0].panes[1]
+            .active_tab()
+            .current_dir
+            .clone();
+        let visible = app.active_dir(0);
+        let hidden_text = hidden.display().to_string();
+        assert_ne!(hidden, visible);
+        assert!(
+            app.target_dir(0).is_none(),
+            "one pane still names the hidden folder"
+        );
+
+        let opened = app.open_window(0, None);
+        let new_win = &app.window_mgr.windows[opened];
+        for pane in &new_win.panes {
+            assert_ne!(
+                pane.active_tab().current_dir,
+                hidden,
+                "the new window got the hidden folder"
+            );
+            assert_eq!(
+                pane.active_tab().current_dir,
+                visible,
+                "the new window did not use the visible folder"
+            );
+        }
+
+        let script = crate::ai_agent::ScriptPayload::new(
+            crate::ai_agent::Ask::Script,
+            "p",
+            &visible,
+            app.target_dir(0).as_deref(),
+            &[],
+        )
+        .system;
+        assert!(
+            !script.contains(&hidden_text),
+            "the AI prompt names the hidden folder"
+        );
+        assert!(
+            !script.contains("Opposite"),
+            "the AI prompt mentions the opposite folder"
+        );
+        let plan = crate::ai_agent::ScriptPayload::new(
+            crate::ai_agent::Ask::Plan,
+            "p",
+            &visible,
+            app.target_dir(0).as_deref(),
+            &[],
+        )
+        .system;
+        assert!(
+            !plan.contains(&hidden_text),
+            "the AI plan names the hidden folder"
+        );
+        assert!(
+            !plan.contains("Opposite"),
+            "the AI plan mentions the opposite folder"
+        );
+        let (_, code) = crate::ai_agent::synthesize_local_agent_script(
+            "안녕",
+            &visible,
+            app.target_dir(0).as_deref(),
+            &[],
+            &[],
+            true,
+        );
+        assert!(
+            !code.contains(&hidden_text),
+            "the script names the hidden folder"
+        );
+        assert!(
+            !code.contains("$TargetPaneDir"),
+            "the script still names a target folder"
+        );
+
+        app.config.layout.pane_orientation = PaneOrientation::HorizontalDual;
+        assert_eq!(
+            app.target_dir(0).as_deref(),
+            Some(hidden.as_path()),
+            "two panes did not name the other folder"
+        );
+        let script = crate::ai_agent::ScriptPayload::new(
+            crate::ai_agent::Ask::Script,
+            "p",
+            &visible,
+            app.target_dir(0).as_deref(),
+            &[],
+        )
+        .system;
+        assert!(
+            script.contains(&hidden_text),
+            "two panes left the other folder out of the AI prompt"
+        );
+        assert!(
+            script.contains("Opposite Target Pane Directory"),
+            "two panes left the opposite folder out of the AI prompt"
+        );
+        let (_, code) = crate::ai_agent::synthesize_local_agent_script(
+            "안녕",
+            &visible,
+            app.target_dir(0).as_deref(),
+            &[],
+            &[],
+            true,
+        );
+        assert!(
+            code.contains(&hidden_text),
+            "two panes left the other folder out of the script"
+        );
+        assert!(
+            code.contains("$TargetPaneDir"),
+            "two panes left the target folder out of the script"
+        );
+        let opened = app.open_window(0, None);
+        assert_eq!(
+            app.window_mgr.windows[opened].panes[1]
+                .active_tab()
+                .current_dir,
+            hidden,
+            "two panes did not give the new window the other folder"
+        );
+        let _ = tmp;
     }
 
     fn custom_entry(label: &str, action: ToolbarActionKind) -> CustomMenuEntry {
