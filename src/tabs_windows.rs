@@ -660,6 +660,10 @@ impl WindowManager {
         let Some(win) = self.windows.get_mut(win_idx) else {
             return false;
         };
+        // One pane has nowhere to put the tab. Leave it on the pane that is drawn.
+        if win.single_pane {
+            return false;
+        }
         if from_pane >= win.panes.len()
             || to_pane >= win.panes.len()
             || tab_idx >= win.panes[from_pane].tabs.len()
