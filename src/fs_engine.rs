@@ -683,6 +683,7 @@ fn same_file_identity(src: &Path, dst: &Path) -> bool {
 struct ClaimedTemp {
     path: PathBuf,
     file: Option<fs::File>,
+    lock: Option<PathBuf>,
     keep: bool,
 }
 
@@ -691,6 +692,9 @@ impl Drop for ClaimedTemp {
         self.file.take();
         if !self.keep {
             let _ = fs::remove_file(&self.path);
+            if let Some(lock) = self.lock.take() {
+                let _ = fs::remove_file(lock);
+            }
         }
     }
 }
@@ -706,7 +710,10 @@ fn file_copy_temp(dst: &Path) -> Result<ClaimedTemp, String> {
         .to_string_lossy();
     let pid = std::process::id();
     for n in 0..1000u32 {
-        let path = parent.join(format!(".{base}.aifm-filecopy-{pid}-{n}"));
+        // `aifmv1` is this app's marker, the same token a link-copy name
+        // carries. A file that only looks like `aifm-filecopy` is not reclaimed.
+        let path = parent.join(format!(".{base}.aifm-filecopy-aifmv1-{pid}-{n}"));
+        let lock = parent.join(format!(".{base}.aifm-filecopy-aifmv1-{pid}-{n}.lock"));
         // `create_new` is the claim. A check then a later create can take a
         // name another copy just made, and would truncate that file.
         match fs::OpenOptions::new()
@@ -714,13 +721,29 @@ fn file_copy_temp(dst: &Path) -> Result<ClaimedTemp, String> {
             .create_new(true)
             .open(&path)
         {
-            Ok(file) => {
-                return Ok(ClaimedTemp {
-                    path,
-                    file: Some(file),
-                    keep: false,
-                });
-            }
+            Ok(file) => match claim_file_copy_lock(&lock) {
+                Ok(()) => {
+                    return Ok(ClaimedTemp {
+                        path,
+                        file: Some(file),
+                        lock: Some(lock),
+                        keep: false,
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
+                Err(err) => {
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                    return Err(format!(
+                        "No temporary name next to {}: {err}",
+                        dst.display()
+                    ));
+                }
+            },
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => {
                 return Err(format!(
@@ -731,6 +754,21 @@ fn file_copy_temp(dst: &Path) -> Result<ClaimedTemp, String> {
         }
     }
     Err(format!("No temporary name next to {}", dst.display()))
+}
+
+/// The lock beside a file-copy temp. Its body is [`link_lock_body`], so
+/// reclaim can tell this computer from another machine that reused the shape.
+fn claim_file_copy_lock(lock: &Path) -> std::io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(lock)?;
+    if let Err(err) = file.write_all(link_lock_body().as_bytes()) {
+        drop(file);
+        let _ = fs::remove_file(lock);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Writes `src` into the handle `file_copy_temp` is still holding. A second
@@ -775,8 +813,15 @@ fn copy_file_via_temp(src: &Path, dst: &Path) -> Result<u64, String> {
         ));
     };
     let bytes = write_claimed_copy(src, &path, out)?;
-    // Windows will not replace a file whose handle is still open.
-    tmp.file.take();
+    // Unix renames this open file. Closing first lets another name take the
+    // path, and the rename then moves that other file onto `dst` or drops
+    // the inode that holds these bytes. Windows `ReplaceFileW` cannot
+    // replace a file whose handle is still open, so the handle closes only
+    // on that platform, and only after the bytes are already in the file.
+    #[cfg(windows)]
+    {
+        tmp.file.take();
+    }
     if let Err(err) = replace_copied_file(&path, dst) {
         // The destination is already gone. This file is the copy.
         if !path_present(dst) {
@@ -785,6 +830,9 @@ fn copy_file_via_temp(src: &Path, dst: &Path) -> Result<u64, String> {
         return Err(err);
     }
     tmp.keep = true;
+    if let Some(lock) = tmp.lock.take() {
+        let _ = fs::remove_file(lock);
+    }
     Ok(bytes)
 }
 
@@ -928,10 +976,11 @@ fn copy_file_in_place(src: &Path, dst: &Path) -> Result<u64, String> {
     let mut input = fs::File::open(src).map_err(failed)?;
     // `File::open` follows a symlink. `same_file_identity` does not: it
     // reads the link with `symlink_metadata`, so the link's own id is not
-    // the file this handle names. When that followed id is `dst`, truncating
-    // `dst` empties the file the link points at. The bytes go through a
-    // temporary name instead.
-    if opened_file_matches(dst, &input) {
+    // the file this handle names. When that followed id is `dst`, or when
+    // the handle's id did not come back, truncating `dst` can empty the
+    // file the link points at and still return `Ok`. A missing id is not
+    // proof the files differ. The bytes go through a temporary name instead.
+    if opened_file_key(&input).is_none() || opened_file_matches(dst, &input) {
         drop(input);
         return copy_file_via_temp(src, dst);
     }
@@ -956,12 +1005,22 @@ fn copy_file_in_place(src: &Path, dst: &Path) -> Result<u64, String> {
 #[cfg(unix)]
 fn opened_file_key(file: &fs::File) -> Option<EntryKey> {
     use std::os::unix::fs::MetadataExt;
+    #[cfg(test)]
+    if HIDE_OPENED_FILE_KEYS.with(|slot| slot.get()) {
+        let _ = file;
+        return None;
+    }
     let meta = file.metadata().ok()?;
     Some(EntryKey::DevIno(meta.dev(), meta.ino()))
 }
 
 #[cfg(windows)]
 fn opened_file_key(file: &fs::File) -> Option<EntryKey> {
+    #[cfg(test)]
+    if HIDE_OPENED_FILE_KEYS.with(|slot| slot.get()) {
+        let _ = file;
+        return None;
+    }
     file_id_key(file)
 }
 
@@ -972,6 +1031,9 @@ fn opened_file_key(file: &fs::File) -> Option<EntryKey> {
 }
 
 fn opened_file_matches(dst: &Path, file: &fs::File) -> bool {
+    // `None` is not "a different file". The caller sends that handle through
+    // a temporary name. Returning false here only means the ids were not
+    // both present and equal.
     let Some(opened) = opened_file_key(file) else {
         return false;
     };
@@ -1715,6 +1777,7 @@ thread_local! {
     static SET_TIMES_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static COPY_BYTES_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static HIDE_ENTRY_KEYS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static HIDE_OPENED_FILE_KEYS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static REPLACE_RENAMES_LEFT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static FORCED_DIR_IDS: std::cell::RefCell<Vec<(PathBuf, EntryKey)>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -2185,6 +2248,28 @@ impl Drop for HideEntryKeys {
     }
 }
 
+/// The id of an already open read handle comes back missing until this guard
+/// drops. `HideEntryKeys` does not do this: that one hides path ids only.
+#[cfg(test)]
+struct HideOpenedFileKeys {
+    previous: bool,
+}
+
+#[cfg(test)]
+impl HideOpenedFileKeys {
+    fn arm() -> Self {
+        let previous = HIDE_OPENED_FILE_KEYS.with(|slot| slot.replace(true));
+        Self { previous }
+    }
+}
+
+#[cfg(test)]
+impl Drop for HideOpenedFileKeys {
+    fn drop(&mut self) {
+        HIDE_OPENED_FILE_KEYS.with(|slot| slot.set(self.previous));
+    }
+}
+
 /// The next `count` replacement renames fail.
 #[cfg(test)]
 struct RenameFails {
@@ -2606,10 +2691,11 @@ pub fn reclaim_link_copies_in(dir: &Path) -> LinkCopyReclaim {
             });
             continue;
         }
-        // `.{name}.aifm-filecopy-{pid}-{n}` has no lock. A live pid may still
-        // be writing that handle. A dead pid is the same restore as a rename
-        // temp: the intended name when it is free, and an aside name when it
-        // is not. Children of `dir` are not visited.
+        // `.{name}.aifm-filecopy-aifmv1-{pid}-{n}` plus the lock beside it.
+        // The token is this app's marker. A name without it is left alone,
+        // even when the pid in it is dead on this computer. A lock that does
+        // not name this computer is the link-copy rule: the pid is not used.
+        // Children of `dir` are not visited.
         if let Some(parsed) = parse_file_copy_name(&name) {
             if entry.file_type().is_ok_and(|kind| kind.is_file()) {
                 let lock = dir.join(format!("{name}.lock"));
@@ -2640,7 +2726,7 @@ pub fn reclaim_link_copies_in(dir: &Path) -> LinkCopyReclaim {
         let ready = match &item.kind {
             PendingKind::Link(parsed) => may_reclaim_link_copy(dir, &item.name, parsed),
             PendingKind::Reserve(pid) => may_reclaim_reserve(&item.lock, *pid),
-            PendingKind::FileCopy(pid) => pid_liveness(*pid) == PidLiveness::Dead,
+            PendingKind::FileCopy(pid) => may_reclaim_file_copy(dir, &item.name, *pid),
         };
         if ready {
             reclaim_one_link_copy(dir, &item.temp, &item.name, &item.intended, &mut report);
@@ -2669,12 +2755,12 @@ struct ParsedFileCopy {
     pid: u32,
 }
 
-/// `.{intended}.aifm-filecopy-{pid}-{n}`. The intended name is the destination
-/// the copy was replacing. A user file that only contains the marker is not
-/// this shape.
+/// `.{intended}.aifm-filecopy-aifmv1-{pid}-{n}`. The `aifmv1` token is the
+/// same marker a link-copy name carries. Without it the name is not ours,
+/// so a dead pid in a lookalike is not enough to move the file.
 fn parse_file_copy_name(file_name: &str) -> Option<ParsedFileCopy> {
     let rest = file_name.strip_prefix('.')?;
-    let mark = ".aifm-filecopy-";
+    let mark = ".aifm-filecopy-aifmv1-";
     let idx = rest.rfind(mark)?;
     if idx == 0 {
         return None;
@@ -3447,6 +3533,25 @@ fn lock_id_line(lock: &Path, prefix: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// A file-copy temp with our token. A lock is judged like a link-copy lock:
+/// this computer and a dead pid, or a foreign lock only after its mtime has
+/// sat still. No lock still needs a dead pid, so a live copy is not moved.
+fn may_reclaim_file_copy(dir: &Path, name: &str, pid: u32) -> bool {
+    let lock = dir.join(format!("{name}.lock"));
+    if fs::symlink_metadata(&lock).is_ok() {
+        let parsed = ParsedLinkCopy {
+            intended: String::new(),
+            staging_name: String::new(),
+            pid,
+            secs: 0,
+            is_lock: false,
+        };
+        return link_copy_owner_done(&lock, &parsed);
+    }
+    forget_lock_watch(&lock);
+    pid_liveness(pid) == PidLiveness::Dead
 }
 
 fn may_reclaim_link_copy(dir: &Path, name: &str, parsed: &ParsedLinkCopy) -> bool {
@@ -6215,6 +6320,42 @@ mod listed_entry_tests {
         assert_eq!(copied, bytes.len() as u64);
     }
 
+    /// The open handle's id is missing. That is not a different file: the
+    /// source is still a symlink to the destination's inode. Truncating
+    /// would empty both names and return `Ok`.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_missing_open_handle_id_does_not_truncate_a_followed_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real.txt");
+        let hard = tmp.path().join("hard.txt");
+        let link = tmp.path().join("link.txt");
+        let bytes = b"original-bytes";
+        fs::write(&real, bytes).unwrap();
+        fs::hard_link(&real, &hard).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let created = std::os::windows::fs::symlink_file(&real, &link).is_ok()
+                && fs::symlink_metadata(&link).is_ok_and(|meta| is_link(&meta));
+            if !created {
+                eprintln!(
+                    "ignored: symlink_file did not leave a symlink; a_missing_open_handle_id_does_not_truncate_a_followed_symlink skipped"
+                );
+                return;
+            }
+        }
+        let _hide = HideOpenedFileKeys::arm();
+        let copied = copy_path_recursive(&link, &hard).unwrap();
+        drop(_hide);
+        assert_eq!(fs::read(&real).unwrap(), bytes);
+        assert_eq!(fs::read(&hard).unwrap(), bytes);
+        assert_eq!(copied, bytes.len() as u64);
+    }
+
     /// An existing file whose id cannot be read is not truncated in place.
     /// A hard link of the source would otherwise become empty bytes.
     #[test]
@@ -6354,9 +6495,10 @@ mod listed_entry_tests {
         let dst = tmp.path().join("b.txt");
         fs::write(&src, b"original-bytes").unwrap();
         fs::hard_link(&src, &dst).unwrap();
-        let occupied = tmp
-            .path()
-            .join(format!(".b.txt.aifm-filecopy-{}-0", std::process::id()));
+        let occupied = tmp.path().join(format!(
+            ".b.txt.aifm-filecopy-aifmv1-{}-0",
+            std::process::id()
+        ));
         fs::write(&occupied, b"occupied").unwrap();
         copy_path_recursive(&src, &dst).unwrap();
         assert_eq!(fs::read(&occupied).unwrap(), b"occupied");
@@ -6411,10 +6553,8 @@ mod listed_entry_tests {
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.path())
             .filter(|path| {
-                path.file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .contains("aifm-filecopy")
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                name.contains("aifm-filecopy") && !name.ends_with(".lock")
             })
             .collect();
         assert_eq!(temps.len(), 1, "{temps:?}");
@@ -7890,17 +8030,17 @@ mod listed_entry_tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let dead = dead_pid();
-        let live = format!(".live.txt.aifm-filecopy-{}-0", std::process::id());
+        let live = format!(".live.txt.aifm-filecopy-aifmv1-{}-0", std::process::id());
         fs::write(dir.join(&live), b"live").unwrap();
-        let gone = format!(".gone.txt.aifm-filecopy-{dead}-1");
+        let gone = format!(".gone.txt.aifm-filecopy-aifmv1-{dead}-1");
         fs::write(dir.join(&gone), b"saved").unwrap();
         fs::write(dir.join("taken.txt"), b"mine").unwrap();
-        let taken = format!(".taken.txt.aifm-filecopy-{dead}-2");
+        let taken = format!(".taken.txt.aifm-filecopy-aifmv1-{dead}-2");
         fs::write(dir.join(&taken), b"copy").unwrap();
         fs::write(dir.join(".notes.aifm-filecopy-backup"), b"user").unwrap();
         let sub = dir.join("sub");
         fs::create_dir(&sub).unwrap();
-        let nested = format!(".nested.txt.aifm-filecopy-{dead}-0");
+        let nested = format!(".nested.txt.aifm-filecopy-aifmv1-{dead}-0");
         fs::write(sub.join(&nested), b"nested").unwrap();
         let report = reclaim_link_copies_in(dir);
         assert_eq!(fs::read(dir.join(&live)).unwrap(), b"live");
@@ -7920,6 +8060,32 @@ mod listed_entry_tests {
         );
         assert_eq!(fs::read(sub.join(&nested)).unwrap(), b"nested");
         assert!(!sub.join("nested.txt").exists());
+    }
+
+    /// A dead pid in the old shape is not enough. The name needs this app's
+    /// `aifmv1` token. A tokenized name whose lock is another computer is
+    /// not moved just because that pid is missing here.
+    #[test]
+    fn a_file_copy_without_our_token_or_lock_is_left_in_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let dead = dead_pid();
+        let foreign = format!(".notes.txt.aifm-filecopy-{dead}-7");
+        fs::write(dir.join(&foreign), b"theirs").unwrap();
+        let other = format!(".other.txt.aifm-filecopy-aifmv1-{dead}-1");
+        fs::write(dir.join(&other), b"foreign-bytes").unwrap();
+        fs::write(
+            dir.join(format!("{other}.lock")),
+            "aifmv1\naifm-host:other-host\naifm-mid:other-mid\naifm-boot:not-this-boot\n",
+        )
+        .unwrap();
+        let report = reclaim_link_copies_in(dir);
+        assert_eq!(fs::read(dir.join(&foreign)).unwrap(), b"theirs");
+        assert!(!dir.join("notes.txt").exists(), "{report:?}");
+        assert_eq!(fs::read(dir.join(&other)).unwrap(), b"foreign-bytes");
+        assert!(!dir.join("other.txt").exists(), "{report:?}");
+        assert!(report.restored.is_empty(), "{report:?}");
+        assert!(report.aside.is_empty(), "{report:?}");
     }
 
     /// A reserve name with no lock is crash recovery. The process died before

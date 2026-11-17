@@ -325,7 +325,7 @@ impl I18n {
     /// own sentence stays as it was returned.
     pub fn copy_error(&self, err: &str) -> String {
         if let Some(rest) = err.strip_prefix("Failed to create ") {
-            let (path, os_err) = rest.split_once(": ").unwrap_or((rest, ""));
+            let (path, os_err) = split_create_failure(rest);
             let phrase = self.failed_to_create(path);
             if os_err.is_empty() {
                 return phrase;
@@ -2838,6 +2838,12 @@ impl I18n {
     }
 }
 
+/// Path and the operating-system sentence in `Failed to create {path}: {err}`.
+/// The path may contain `: `, so the split is the last separator, not the first.
+fn split_create_failure(rest: &str) -> (&str, &str) {
+    rest.rsplit_once(": ").unwrap_or((rest, ""))
+}
+
 #[cfg(test)]
 mod u2_tests {
     use super::*;
@@ -2850,6 +2856,18 @@ mod u2_tests {
         Language::Spanish,
         Language::German,
     ];
+
+    #[test]
+    fn a_colon_in_a_create_path_stays_with_the_path() {
+        let rest = "/tmp/blocked: side: File exists (os error 17)";
+        let (path, os) = super::split_create_failure(rest);
+        assert_eq!(path, "/tmp/blocked: side");
+        assert_eq!(os, "File exists (os error 17)");
+        let text = I18n::new(Language::Korean).copy_error(&format!("Failed to create {rest}"));
+        let phrase = I18n::new(Language::Korean).failed_to_create(path);
+        assert_eq!(text, format!("{phrase}: {os}"));
+        assert!(!text.contains("Failed to create"), "{text}");
+    }
 
     #[test]
     fn the_wrong_endpoint_note_is_distinct_in_every_language() {
