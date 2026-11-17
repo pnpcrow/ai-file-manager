@@ -297,6 +297,47 @@ impl I18n {
         ])
     }
 
+    /// `Failed to create {path}` from a copy that could not make a parent.
+    pub fn failed_to_create(&self, path: &str) -> String {
+        match self.lang {
+            Language::Korean => format!("만들지 못했습니다: {path}"),
+            Language::English => format!("Failed to create {path}"),
+            Language::Japanese => format!("作成できませんでした: {path}"),
+            Language::ChineseSimplified => format!("未能创建: {path}"),
+            Language::Spanish => format!("No se pudo crear: {path}"),
+            Language::German => format!("Erstellen fehlgeschlagen: {path}"),
+        }
+    }
+
+    /// `No free name beside {path}` when every keep-both suffix is taken.
+    pub fn no_free_name_beside(&self, path: &str) -> String {
+        match self.lang {
+            Language::Korean => format!("{path} 옆에 빈 이름이 없습니다"),
+            Language::English => format!("No free name beside {path}"),
+            Language::Japanese => format!("{path} の隣に空いている名前がありません"),
+            Language::ChineseSimplified => format!("{path} 旁边没有空余的名字"),
+            Language::Spanish => format!("No hay un nombre libre junto a {path}"),
+            Language::German => format!("Kein freier Name neben {path}"),
+        }
+    }
+
+    /// App phrases in a copy error, in this language. The operating system's
+    /// own sentence stays as it was returned.
+    pub fn copy_error(&self, err: &str) -> String {
+        if let Some(rest) = err.strip_prefix("Failed to create ") {
+            let (path, os_err) = rest.split_once(": ").unwrap_or((rest, ""));
+            let phrase = self.failed_to_create(path);
+            if os_err.is_empty() {
+                return phrase;
+            }
+            return format!("{phrase}: {os_err}");
+        }
+        if let Some(path) = err.strip_prefix("No free name beside ") {
+            return self.no_free_name_beside(path);
+        }
+        err.to_string()
+    }
+
     pub fn fn_f7_mkdir(&self) -> &'static str {
         match self.lang {
             Language::Korean => "F7 새 폴더",

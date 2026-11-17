@@ -1249,7 +1249,7 @@ impl AiCommanderApp {
                         if link_copy_status_text(&i18n, &err, &[]).is_some() {
                             link_errs.push(err);
                         } else {
-                            plain_errs.push(err);
+                            plain_errs.push(i18n.copy_error(&err));
                         }
                     }
                 }
@@ -14640,11 +14640,19 @@ mod range_selection_tests {
         std::fs::write(&blocked, b"x").unwrap();
         let mut app = panes_at(&left, &right);
         app.status_text.clear();
-        let counts = app.transfer_into(false, vec![src], blocked);
+        app.config.language = crate::config::Language::Korean;
+        let counts = app.transfer_into(false, vec![src], blocked.clone());
         assert_eq!(counts.completed, 0);
         assert_eq!(counts.failed, 1);
+        let phrase = crate::i18n::I18n::new(crate::config::Language::Korean)
+            .failed_to_create(&blocked.display().to_string());
         assert!(
-            app.status_text.contains("Failed to create"),
+            app.status_text.contains(&format!("{phrase}: ")),
+            "{}",
+            app.status_text
+        );
+        assert!(
+            !app.status_text.contains("Failed to create"),
             "{}",
             app.status_text
         );
