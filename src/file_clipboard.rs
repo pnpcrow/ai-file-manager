@@ -142,7 +142,7 @@ pub fn paste_plan(sources: &[PathBuf], dest_dir: &Path) -> PastePlan {
             continue;
         }
         let dest = dest_dir.join(name);
-        if &dest == source {
+        if crate::fs_engine::same_copy_place(&dest, source) {
             plan.same_place.push(source.clone());
         } else {
             plan.jobs.push(PasteTarget {
@@ -362,8 +362,8 @@ fn path_from_wide(units: &[u16]) -> Result<PathBuf, HdropError> {
 }
 
 /// Narrow `CF_HDROP`: bytes until a NUL, then another NUL ends the list.
-/// Each byte becomes that Unicode scalar. ASCII paths match the shell; a
-/// DBCS path is the wide list Explorer actually writes.
+/// Windows decodes each path with the ANSI code page (`GetACP`). Other
+/// builds map each byte to U+0000..=U+00FF. Explorer writes wide lists.
 fn decode_narrow(data: &[u8]) -> Result<Vec<PathBuf>, HdropError> {
     let mut paths = Vec::new();
     let mut start = 0;
@@ -374,11 +374,66 @@ fn decode_narrow(data: &[u8]) -> Result<Vec<PathBuf>, HdropError> {
         if index == start {
             break;
         }
-        let text: String = data[start..index].iter().copied().map(char::from).collect();
-        paths.push(PathBuf::from(text));
+        paths.push(narrow_path(&data[start..index]));
         start = index + 1;
     }
     Ok(paths)
+}
+
+fn narrow_path(bytes: &[u8]) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::Globalization::{GetACP, MultiByteToWideChar};
+        if bytes.is_empty() {
+            return PathBuf::new();
+        }
+        // SAFETY: `bytes` is the path's bytes and the first call only asks for
+        // the wide length. The second writes into `wide`, which has that length.
+        let wide = unsafe {
+            let acp = GetACP();
+            let needed = MultiByteToWideChar(
+                acp,
+                0,
+                bytes.as_ptr(),
+                bytes.len() as i32,
+                std::ptr::null_mut(),
+                0,
+            );
+            if needed <= 0 {
+                return bytes
+                    .iter()
+                    .copied()
+                    .map(char::from)
+                    .collect::<String>()
+                    .into();
+            }
+            let mut wide = vec![0u16; needed as usize];
+            let wrote = MultiByteToWideChar(
+                acp,
+                0,
+                bytes.as_ptr(),
+                bytes.len() as i32,
+                wide.as_mut_ptr(),
+                needed,
+            );
+            if wrote <= 0 {
+                return bytes
+                    .iter()
+                    .copied()
+                    .map(char::from)
+                    .collect::<String>()
+                    .into();
+            }
+            wide.truncate(wrote as usize);
+            wide
+        };
+        PathBuf::from(std::ffi::OsString::from_wide(&wide))
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(bytes.iter().copied().map(char::from).collect::<String>())
+    }
 }
 
 /// The operation stored in a `Preferred DropEffect` blob, if it is one.
@@ -455,7 +510,6 @@ fn with_backend<R>(f: impl FnOnce(&mut dyn ClipboardBackend) -> R) -> R {
     }
 }
 
-#[cfg(not(test))]
 fn with_production_backend<R>(f: impl FnOnce(&mut dyn ClipboardBackend) -> R) -> R {
     #[cfg(windows)]
     {
@@ -532,6 +586,7 @@ impl ClipboardSession {
     fn open() -> Result<Self, ClipboardError> {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::System::DataExchange::OpenClipboard;
+        // SAFETY: a null owner opens the clipboard for this thread. Drop closes it.
         unsafe { OpenClipboard(HWND(std::ptr::null_mut())) }
             .map_err(|err| ClipboardError::new(format!("clipboard: {err}")))?;
         Ok(Self)
@@ -542,6 +597,7 @@ impl ClipboardSession {
 impl Drop for ClipboardSession {
     fn drop(&mut self) {
         use windows::Win32::System::DataExchange::CloseClipboard;
+        // SAFETY: this session opened the clipboard on this thread.
         unsafe {
             let _ = CloseClipboard();
         }
@@ -551,6 +607,7 @@ impl Drop for ClipboardSession {
 #[cfg(windows)]
 fn empty_clipboard() -> Result<(), ClipboardError> {
     use windows::Win32::System::DataExchange::EmptyClipboard;
+    // SAFETY: the clipboard is open on this thread.
     unsafe { EmptyClipboard() }.map_err(|err| ClipboardError::new(format!("clipboard: {err}")))
 }
 
@@ -560,6 +617,7 @@ fn preferred_format() -> Result<u32, ClipboardError> {
     use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
     let mut wide: Vec<u16> = PREFERRED_DROP_EFFECT.encode_utf16().collect();
     wide.push(0);
+    // SAFETY: `wide` is NUL-terminated UTF-16 and outlives the call.
     let format = unsafe { RegisterClipboardFormatW(PCWSTR(wide.as_ptr())) };
     if format == 0 {
         Err(ClipboardError::new(
@@ -573,6 +631,7 @@ fn preferred_format() -> Result<u32, ClipboardError> {
 #[cfg(windows)]
 fn format_available(format: u32) -> bool {
     use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    // SAFETY: the clipboard is open on this thread.
     unsafe { IsClipboardFormatAvailable(format) }.is_ok()
 }
 
@@ -582,9 +641,12 @@ fn put_format(format: u32, bytes: &[u8]) -> Result<(), ClipboardError> {
     use windows::Win32::System::DataExchange::SetClipboardData;
     let global = global_copy(bytes)?;
     let handle = HANDLE(global.0);
+    // SAFETY: the clipboard is open. On success it owns `handle`. On failure
+    // we still own it and GlobalFree releases it.
     match unsafe { SetClipboardData(format, handle) } {
         Ok(_) => Ok(()),
         Err(err) => {
+            // SAFETY: SetClipboardData did not take ownership.
             unsafe {
                 let _ = GlobalFree(global);
             }
@@ -593,47 +655,77 @@ fn put_format(format: u32, bytes: &[u8]) -> Result<(), ClipboardError> {
     }
 }
 
+/// Unlocks a `GlobalLock` when dropped, including after a panic.
+#[cfg(windows)]
+struct UnlockOnDrop(windows::Win32::Foundation::HGLOBAL);
+
+#[cfg(windows)]
+impl Drop for UnlockOnDrop {
+    fn drop(&mut self) {
+        // SAFETY: this guard exists only while `global` is locked. FALSE from
+        // GlobalUnlock means the lock count hit zero, which is success.
+        unsafe {
+            let _ = windows::Win32::System::Memory::GlobalUnlock(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn lock_global(
+    global: windows::Win32::Foundation::HGLOBAL,
+) -> Result<(*mut core::ffi::c_void, UnlockOnDrop), ClipboardError> {
+    // SAFETY: `global` is a moveable allocation. A null return does not lock it.
+    let ptr = unsafe { windows::Win32::System::Memory::GlobalLock(global) };
+    if ptr.is_null() {
+        return Err(ClipboardError::new("clipboard: the file list is locked"));
+    }
+    Ok((ptr, UnlockOnDrop(global)))
+}
+
 #[cfg(windows)]
 fn read_format(format: u32) -> Result<Vec<u8>, ClipboardError> {
     use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::System::DataExchange::GetClipboardData;
-    use windows::Win32::System::Memory::{GlobalLock, GlobalSize};
+    use windows::Win32::System::Memory::GlobalSize;
+    // SAFETY: the clipboard is open and this format was reported available.
     let handle = unsafe { GetClipboardData(format) }
         .map_err(|err| ClipboardError::new(format!("clipboard: {err}")))?;
     let global = HGLOBAL(handle.0);
+    // SAFETY: `global` is the handle GetClipboardData just returned.
     let size = unsafe { GlobalSize(global) };
     if size == 0 {
         return Err(ClipboardError::new("clipboard: empty file list"));
     }
-    let ptr = unsafe { GlobalLock(global) };
-    if ptr.is_null() {
-        return Err(ClipboardError::new("clipboard: the file list is locked"));
-    }
+    let (ptr, _guard) = lock_global(global)?;
+    // SAFETY: `ptr` addresses `size` bytes of the locked block. The copy
+    // finishes before `_guard` unlocks.
     let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, size) }.to_vec();
-    // FALSE here means the lock count hit zero, which is a successful unlock.
-    unsafe {
-        let _ = windows::Win32::System::Memory::GlobalUnlock(global);
-    }
     Ok(bytes)
 }
 
 #[cfg(windows)]
 fn global_copy(bytes: &[u8]) -> Result<windows::Win32::Foundation::HGLOBAL, ClipboardError> {
     use windows::Win32::Foundation::GlobalFree;
-    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GMEM_MOVEABLE, GMEM_ZEROINIT};
+    use windows::Win32::System::Memory::{GlobalAlloc, GMEM_MOVEABLE, GMEM_ZEROINIT};
+    // SAFETY: the size is the byte length of the blob copied below.
     let global = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len()) }
         .map_err(|err| ClipboardError::new(format!("clipboard: {err}")))?;
-    let ptr = unsafe { GlobalLock(global) };
-    if ptr.is_null() {
-        unsafe {
-            let _ = GlobalFree(global);
+    let lock = lock_global(global);
+    let (ptr, guard) = match lock {
+        Ok(locked) => locked,
+        Err(err) => {
+            // SAFETY: the allocation was not locked, so GlobalFree can release it.
+            unsafe {
+                let _ = GlobalFree(global);
+            }
+            return Err(err);
         }
-        return Err(ClipboardError::new("clipboard: could not lock new data"));
-    }
+    };
+    // SAFETY: `ptr` is locked memory of at least `bytes.len()`, zero-filled.
     unsafe {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
-        let _ = windows::Win32::System::Memory::GlobalUnlock(global);
     }
+    drop(guard);
     Ok(global)
 }
 
@@ -789,6 +881,30 @@ mod tests {
     }
 
     #[test]
+    fn an_hdrop_offset_past_the_buffer_is_rejected() {
+        let mut bytes = vec![0u8; HDROP_HEADER_LEN];
+        bytes[0] = 40;
+        assert_eq!(decode_hdrop(&bytes), Err(HdropError::BadOffset));
+    }
+
+    #[test]
+    fn an_odd_wide_hdrop_is_rejected() {
+        let mut bytes = vec![0u8; HDROP_HEADER_LEN + 1];
+        bytes[0] = HDROP_HEADER_LEN as u8;
+        bytes[16] = 1;
+        bytes[HDROP_HEADER_LEN] = b'A';
+        assert_eq!(decode_hdrop(&bytes), Err(HdropError::OddWideLength));
+    }
+
+    #[test]
+    fn a_wide_list_that_is_only_one_nul_is_empty() {
+        let mut bytes = vec![0u8; HDROP_HEADER_LEN + 2];
+        bytes[0] = HDROP_HEADER_LEN as u8;
+        bytes[16] = 1;
+        assert_eq!(decode_hdrop(&bytes).unwrap(), Vec::<PathBuf>::new());
+    }
+
+    #[test]
     fn paste_joins_the_folder_and_skips_the_same_path() {
         let sources = [
             PathBuf::from("left").join("notes.txt"),
@@ -819,6 +935,11 @@ mod tests {
         let plan = paste_plan(&[PathBuf::new()], &dest);
         assert_eq!(plan.jobs, Vec::<PasteTarget>::new());
         assert_eq!(plan.same_place, Vec::<PathBuf>::new());
+
+        let dotted = PathBuf::from("left").join(".").join("notes.txt");
+        let plan = paste_plan(&[dotted.clone()], &PathBuf::from("left"));
+        assert_eq!(plan.jobs, Vec::<PasteTarget>::new());
+        assert_eq!(plan.same_place, vec![dotted]);
     }
 
     #[test]
@@ -884,9 +1005,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_production_list_round_trips_once() {
+        #[cfg(windows)]
+        let _lock = shell_lock();
+        with_production_backend(|clip| {
+            let path = PathBuf::from("notes.txt");
+            clip.set_files(&[path.clone()], ClipboardOp::Copy).unwrap();
+            let got = clip.files().unwrap().unwrap();
+            assert_eq!(got.op, ClipboardOp::Copy);
+            assert_eq!(got.paths, vec![path]);
+            clip.clear().unwrap();
+            assert_eq!(clip.files().unwrap(), None);
+        });
+    }
+
+    #[cfg(windows)]
+    fn shell_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    #[cfg(windows)]
+    fn put_shell_hdrop(paths: &[PathBuf], effect: Option<u32>) {
+        let _opened = ClipboardSession::open().unwrap();
+        empty_clipboard().unwrap();
+        put_format(CF_HDROP, &encode_hdrop(paths)).unwrap();
+        if let Some(dword) = effect {
+            put_format(preferred_format().unwrap(), &dword.to_le_bytes()).unwrap();
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn the_shell_clipboard_round_trips_a_copy_and_a_cut() {
+        let _lock = shell_lock();
         let mut clip = WindowsClipboard;
         let path = PathBuf::from(r"C:\temp\aifm-clip.txt");
         clip.set_files(&[path.clone()], ClipboardOp::Copy).unwrap();
@@ -899,5 +1052,38 @@ mod tests {
         assert_eq!(got.paths, vec![path]);
         clip.clear().unwrap();
         assert_eq!(clip.files().unwrap(), None);
+    }
+
+    /// No Preferred DropEffect, and Explorer's dword 5, are both a copy.
+    /// The paste leaves the source in place.
+    #[cfg(windows)]
+    #[test]
+    fn a_shell_list_without_an_effect_or_with_dword_5_pastes_as_a_copy() {
+        let _lock = shell_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("note.txt");
+        let dest_dir = tmp.path().join("dest");
+        std::fs::write(&src, b"keep").unwrap();
+        std::fs::create_dir(&dest_dir).unwrap();
+        for effect in [None, Some(DROP_EFFECT_EXPLORER_COPY)] {
+            put_shell_hdrop(&[src.clone()], effect);
+            let mut clip = WindowsClipboard;
+            let got = clip.files().unwrap().unwrap();
+            assert_eq!(got.op, ClipboardOp::Copy, "effect {effect:?}");
+            assert_eq!(got.paths, vec![src.clone()]);
+            let dest = dest_dir.join("note.txt");
+            let _ = std::fs::remove_file(&dest);
+            match got.op {
+                ClipboardOp::Copy => {
+                    crate::fs_engine::copy_path_recursive(&src, &dest).unwrap();
+                }
+                ClipboardOp::Cut => {
+                    crate::fs_engine::move_path(&src, &dest).unwrap();
+                }
+            }
+            assert_eq!(std::fs::read(&src).unwrap(), b"keep", "effect {effect:?}");
+            assert_eq!(std::fs::read(&dest).unwrap(), b"keep");
+        }
+        WindowsClipboard.clear().unwrap();
     }
 }

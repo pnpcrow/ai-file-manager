@@ -355,31 +355,69 @@ pub fn list_available_drives() -> Vec<PathBuf> {
 /// or a folder inside the source.
 pub const COPIED_INTO_ITSELF: &str = "cannot copy or move an item into itself";
 
-/// `dst` is `src`, or a folder inside `src`, after `.` and `..` are folded
-/// and the existing prefix is canonicalized. A trailing separator does not
-/// make them different. On Windows the comparison ignores letter case.
+/// `dst` is `src`, or a folder inside `src`, after each existing component is
+/// canonicalized. A symlink or junction is followed before a later `..`, so
+/// `link/../secret` is the link target's sibling, not the link's sibling.
+/// A trailing separator does not make them different. On Windows the
+/// comparison ignores letter case.
 pub fn destination_is_inside_source(src: &Path, dst: &Path) -> bool {
     let src_norm = normalized_copy_path(src);
     let dst_norm = normalized_copy_path(dst);
-    let src_parts = folded_components(&src_norm);
-    let dst_parts = folded_components(&dst_norm);
-    dst_parts.len() >= src_parts.len() && dst_parts[..src_parts.len()] == src_parts[..]
+    let src_parts = path_components(&src_norm);
+    let dst_parts = path_components(&dst_norm);
+    dst_parts.len() >= src_parts.len() && names_match(&src_parts, &dst_parts[..src_parts.len()])
 }
 
-fn folded_components(path: &Path) -> Vec<String> {
+/// The two paths name the same place after [`normalized_copy_path`].
+pub fn same_copy_place(left: &Path, right: &Path) -> bool {
+    destination_is_inside_source(left, right) && destination_is_inside_source(right, left)
+}
+
+fn path_components(path: &Path) -> Vec<String> {
     path.components()
-        .map(|component| {
-            let text = component.as_os_str().to_string_lossy().into_owned();
-            #[cfg(windows)]
-            {
-                text.to_lowercase()
-            }
-            #[cfg(not(windows))]
-            {
-                text
-            }
-        })
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
         .collect()
+}
+
+/// Windows compares with `CompareStringOrdinal` (ignore case). That is not the
+/// volume's linguistic table: `ß` does not match `ss`, and `İ` follows the
+/// ordinal table, which can still disagree with `LCMapString`.
+fn names_match(left: &[String], right: &[String]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(left, right)| name_eq(left, right))
+}
+
+fn name_eq(left: &str, right: &str) -> bool {
+    #[cfg(windows)]
+    {
+        ordinal_eq_ignore_case(left, right)
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
+#[cfg(windows)]
+fn ordinal_eq_ignore_case(left: &str, right: &str) -> bool {
+    use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
+    let left: Vec<u16> = left.encode_utf16().collect();
+    let right: Vec<u16> = right.encode_utf16().collect();
+    // SAFETY: both buffers are valid UTF-16 for the lengths passed. The call
+    // does not write them.
+    let result = unsafe {
+        CompareStringOrdinal(
+            left.as_ptr(),
+            left.len() as i32,
+            right.as_ptr(),
+            right.len() as i32,
+            1,
+        )
+    };
+    result == CSTR_EQUAL
 }
 
 fn normalized_copy_path(path: &Path) -> PathBuf {
@@ -390,11 +428,12 @@ fn normalized_copy_path(path: &Path) -> PathBuf {
             .map(|dir| dir.join(path))
             .unwrap_or_else(|_| path.to_path_buf())
     };
-    let collapsed = collapse_dot_components(&absolute);
-    canonical_existing_prefix(&collapsed).unwrap_or(collapsed)
+    resolve_copy_path(&absolute)
 }
 
-fn collapse_dot_components(path: &Path) -> PathBuf {
+/// Follows each existing component, including a symlink or a junction, and
+/// only then applies `..`. A component that is not on disk yet is appended.
+fn resolve_copy_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
@@ -404,30 +443,24 @@ fn collapse_dot_components(path: &Path) -> PathBuf {
                     out.push(component);
                 }
             }
+            std::path::Component::Normal(name) => {
+                let next = out.join(name);
+                if fs::symlink_metadata(&next).is_ok() {
+                    if let Ok(canon) = dunce::canonicalize(&next) {
+                        out = canon;
+                        continue;
+                    }
+                }
+                out.push(name);
+            }
             other => out.push(other),
         }
     }
-    out
-}
-
-fn canonical_existing_prefix(path: &Path) -> Option<PathBuf> {
-    let mut existing = path;
-    let mut rest = Vec::new();
-    loop {
-        if existing.as_os_str().is_empty() {
-            return None;
-        }
-        if fs::symlink_metadata(existing).is_ok() {
-            break;
-        }
-        rest.push(existing.file_name()?.to_os_string());
-        existing = existing.parent()?;
+    if out.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        out
     }
-    let mut out = dunce::canonicalize(existing).ok()?;
-    for part in rest.into_iter().rev() {
-        out.push(part);
-    }
-    Some(out)
 }
 
 #[cfg(test)]
@@ -5276,6 +5309,113 @@ mod listed_entry_tests {
         assert!(src.join("note.txt").is_file(), "the cut removed A");
         assert!(!dest.exists(), "the refused move created A/sub");
         assert_eq!(fs::read(src.join("note.txt")).unwrap(), b"keep");
+
+        // `rename` of a file onto itself succeeds, so the copy fallback is not
+        // what refuses this. Removing only `move_path`'s check makes this Ok.
+        let file = tmp.path().join("note-file.txt");
+        fs::write(&file, b"file").unwrap();
+        let err = move_path(&file, &file).unwrap_err();
+        assert_eq!(err, COPIED_INTO_ITSELF);
+        assert_eq!(fs::read(&file).unwrap(), b"file");
+    }
+
+    /// `link/../secret` is the link target's sibling once the link is followed.
+    /// Folding `..` first would call that `other/secret` and copy forever.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_dotdot_into_the_target_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secret = tmp.path().join("vault").join("secret");
+        fs::create_dir_all(&secret).unwrap();
+        fs::write(secret.join("note.txt"), b"keep").unwrap();
+        let other = tmp.path().join("other");
+        fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(&secret, other.join("link")).unwrap();
+        let dest = other.join("link").join("..").join("secret").join("nested");
+        let _limit = CopyDepthLimit::set(4);
+
+        let err = copy_path_recursive(&secret, &dest).unwrap_err();
+        assert_eq!(err, COPIED_INTO_ITSELF);
+        assert!(
+            !secret.join("nested").exists(),
+            "the copy nested inside vault/secret"
+        );
+        assert!(!other.join("secret").exists());
+        assert_eq!(fs::read(secret.join("note.txt")).unwrap(), b"keep");
+
+        let err = move_path(&secret, &dest).unwrap_err();
+        assert_eq!(err, COPIED_INTO_ITSELF);
+        assert!(secret.join("note.txt").is_file());
+        assert!(!secret.join("nested").exists());
+    }
+
+    /// A junction is followed before `..`, the same as a symlink.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_dotdot_into_the_target_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secret = tmp.path().join("vault").join("secret");
+        fs::create_dir_all(&secret).unwrap();
+        fs::write(secret.join("note.txt"), b"keep").unwrap();
+        let other = tmp.path().join("other");
+        fs::create_dir(&other).unwrap();
+        let link = other.join("link");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&secret)
+            .status()
+            .expect("cmd mklink");
+        assert!(status.success(), "junction was not created");
+        let dest = link.join("..").join("secret").join("nested");
+        let _limit = CopyDepthLimit::set(4);
+        let err = copy_path_recursive(&secret, &dest).unwrap_err();
+        assert_eq!(err, COPIED_INTO_ITSELF);
+        assert!(
+            !secret.join("nested").exists(),
+            "the copy nested inside vault/secret"
+        );
+        assert_eq!(fs::read(secret.join("note.txt")).unwrap(), b"keep");
+    }
+
+    /// `Secret` and `secret` are the same folder on a case-insensitive volume.
+    #[cfg(windows)]
+    #[test]
+    fn a_different_case_destination_inside_the_folder_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("Secret");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("note.txt"), b"keep").unwrap();
+        let dest = tmp.path().join("secret").join("nested");
+        let _limit = CopyDepthLimit::set(4);
+        let err = copy_path_recursive(&src, &dest).unwrap_err();
+        assert_eq!(err, COPIED_INTO_ITSELF);
+        assert!(!src.join("nested").exists());
+        assert_eq!(fs::read(src.join("note.txt")).unwrap(), b"keep");
+    }
+
+    /// A copy that fails after the destination folder exists leaves that folder
+    /// and the files already written, and does not change the source.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_that_fails_midway_keeps_the_partial_destination() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        fs::create_dir(&src).unwrap();
+        let blocked = src.join("secret.txt");
+        fs::write(&blocked, b"hide").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&blocked).unwrap().permissions();
+        perms.set_mode(0o000);
+        fs::set_permissions(&blocked, perms.clone()).unwrap();
+        let err = copy_path_recursive(&src, &dst);
+        perms.set_mode(0o644);
+        fs::set_permissions(&blocked, perms).unwrap();
+        assert!(err.is_err(), "the unreadable file was copied");
+        assert!(dst.is_dir(), "the destination folder was rolled back");
+        assert!(!dst.join("secret.txt").exists());
+        assert_eq!(fs::read(&blocked).unwrap(), b"hide");
     }
 
     #[cfg(unix)]
