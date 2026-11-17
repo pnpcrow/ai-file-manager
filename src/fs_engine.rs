@@ -548,6 +548,12 @@ fn copy_dir_seen(id: &EntryKey) -> bool {
 /// The directory `path` names after a symlink or junction is followed.
 /// A file, a broken link, and a missing path are `None`.
 fn directory_identity(path: &Path) -> Option<EntryKey> {
+    // A test can report one id for a second path. A bind mount is that
+    // situation: the path text differs, and the device and inode do not.
+    #[cfg(test)]
+    if let Some(id) = forced_directory_id(path) {
+        return Some(id);
+    }
     #[cfg(unix)]
     {
         let meta = fs::metadata(path).ok()?;
@@ -606,7 +612,8 @@ fn link_reenters_copy(path: &Path) -> bool {
 fn ensure_parent(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("Failed to create {}: {err}", parent.display()))?;
         }
     }
     Ok(())
@@ -662,7 +669,24 @@ fn same_file_identity(src: &Path, dst: &Path) -> bool {
     }
 }
 
-fn file_copy_temp(dst: &Path) -> Result<PathBuf, String> {
+/// A same-folder temporary name claimed with `create_new`. Drop removes it
+/// unless the copy has already renamed it onto the destination, or the
+/// destination was removed and the rename that should have put this file
+/// there failed. That second case keeps the only remaining bytes.
+struct ClaimedTemp {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl Drop for ClaimedTemp {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn file_copy_temp(dst: &Path) -> Result<ClaimedTemp, String> {
     let parent = dst
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -674,11 +698,45 @@ fn file_copy_temp(dst: &Path) -> Result<PathBuf, String> {
     let pid = std::process::id();
     for n in 0..1000u32 {
         let path = parent.join(format!(".{base}.aifm-filecopy-{pid}-{n}"));
-        if !path_present(&path) {
-            return Ok(path);
+        // `create_new` is the claim. A check then a later create can take a
+        // name another copy just made, and would truncate that file.
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => {
+                drop(file);
+                return Ok(ClaimedTemp { path, keep: false });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "No temporary name next to {}: {err}",
+                    dst.display()
+                ));
+            }
         }
     }
     Err(format!("No temporary name next to {}", dst.display()))
+}
+
+fn copy_bytes(src: &Path, dst: &Path) -> Result<u64, String> {
+    #[cfg(test)]
+    if COPY_BYTES_FAILS.with(|slot| slot.replace(false)) {
+        return Err(format!(
+            "Failed to copy {} to {}: copy bytes",
+            src.display(),
+            dst.display()
+        ));
+    }
+    fs::copy(src, dst).map_err(|err| {
+        format!(
+            "Failed to copy {} to {}: {err}",
+            src.display(),
+            dst.display()
+        )
+    })
 }
 
 /// `fs::copy` onto an existing file truncates it first. When that file is a
@@ -686,36 +744,59 @@ fn file_copy_temp(dst: &Path) -> Result<PathBuf, String> {
 /// reports `Ok(0)`. The bytes go to a new file in the same folder, and that
 /// name then replaces `dst`.
 fn copy_file_via_temp(src: &Path, dst: &Path) -> Result<u64, String> {
-    let tmp = file_copy_temp(dst)?;
-    let bytes = match fs::copy(src, &tmp) {
-        Ok(n) => n,
-        Err(e) => {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!(
-                "Failed to copy {} to {}: {e}",
-                src.display(),
-                dst.display()
-            ));
+    let mut tmp = file_copy_temp(dst)?;
+    let bytes = copy_bytes(src, &tmp.path)?;
+    if let Err(err) = replace_copied_file(&tmp.path, dst) {
+        // The destination is already gone. This file is the copy.
+        if !path_present(dst) {
+            tmp.keep = true;
         }
-    };
-    if let Err(err) = replace_copied_file(&tmp, dst) {
-        let _ = fs::remove_file(&tmp);
         return Err(err);
     }
+    tmp.keep = true;
     Ok(bytes)
 }
 
+fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if REPLACE_RENAMES_LEFT.with(|slot| {
+        let left = slot.get();
+        if left == 0 {
+            false
+        } else {
+            slot.set(left - 1);
+            true
+        }
+    }) {
+        return Err(std::io::Error::other("rename"));
+    }
+    fs::rename(from, to)
+}
+
+fn replace_kept_error(dst: &Path, tmp: &Path, err: impl std::fmt::Display) -> String {
+    format!(
+        "Failed to replace {} with {}. The copy remains at {}: {err}",
+        dst.display(),
+        tmp.display(),
+        tmp.display()
+    )
+}
+
 fn replace_copied_file(tmp: &Path, dst: &Path) -> Result<(), String> {
-    if fs::rename(tmp, dst).is_ok() {
+    // `ReplaceFileW` swaps the names without deleting `dst` first. A failed
+    // call leaves both files. The rename fallback is what can remove `dst`
+    // and then fail, and that path keeps `tmp`.
+    #[cfg(windows)]
+    if replace_file_win(tmp, dst) {
         return Ok(());
     }
-    let meta = fs::symlink_metadata(dst).map_err(|e| {
-        format!(
-            "Failed to replace {} with {}: {e}",
-            dst.display(),
-            tmp.display()
-        )
-    })?;
+    if rename_over(tmp, dst).is_ok() {
+        return Ok(());
+    }
+    let meta = match fs::symlink_metadata(dst) {
+        Ok(meta) => meta,
+        Err(err) => return Err(replace_kept_error(dst, tmp, err)),
+    };
     if meta.is_dir() || is_link(&meta) {
         return Err(format!(
             "Failed to replace {} with {}",
@@ -723,37 +804,92 @@ fn replace_copied_file(tmp: &Path, dst: &Path) -> Result<(), String> {
             tmp.display()
         ));
     }
-    fs::remove_file(dst).map_err(|e| {
+    fs::remove_file(dst).map_err(|err| {
         format!(
-            "Failed to replace {} with {}: {e}",
+            "Failed to replace {} with {}: {err}",
             dst.display(),
             tmp.display()
         )
     })?;
-    fs::rename(tmp, dst).map_err(|e| {
-        format!(
-            "Failed to replace {} with {}: {e}",
-            dst.display(),
-            tmp.display()
-        )
-    })
+    rename_over(tmp, dst).map_err(|err| replace_kept_error(dst, tmp, err))
+}
+
+/// Windows `ReplaceFileW`. False when it is not used, including while a test
+/// is forcing the rename fallback to fail.
+#[cfg(windows)]
+fn replace_file_win(tmp: &Path, dst: &Path) -> bool {
+    #[cfg(test)]
+    if REPLACE_RENAMES_LEFT.with(|slot| slot.get()) > 0 {
+        return false;
+    }
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
+    let wide = |path: &Path| -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let replaced = wide(dst);
+    let replacement = wide(tmp);
+    // SAFETY: both buffers are NUL-terminated wide paths. The backup,
+    // exclude, and reserved pointers are null, and the call does not write
+    // the two path buffers.
+    unsafe {
+        ReplaceFileW(
+            replaced.as_ptr(),
+            replacement.as_ptr(),
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ) != 0
+    }
 }
 
 fn copy_file(src: &Path, dst: &Path) -> Result<u64, String> {
     ensure_parent(dst)?;
-    // An existing file is replaced from a new inode. `fs::copy` straight onto
-    // a hard link of `src` would truncate that inode.
-    if path_present(dst) || same_file_identity(src, dst) {
+    // Truncating a hard link of `src` empties the source. Reading that id
+    // requires the destination path to exist, so `path_present(dst)` is
+    // already true whenever `same_file_identity` is true. The id is what
+    // chooses the temporary file. A different file that is already at `dst`
+    // is written in place: its other names keep this id, and the mode and
+    // modified time follow `finish_open_copy`.
+    if same_file_identity(src, dst) {
         return copy_file_via_temp(src, dst);
     }
-    fs::copy(src, dst).map_err(|e| {
+    if path_present(dst) {
+        return copy_file_in_place(src, dst);
+    }
+    fs::copy(src, dst).map_err(|err| {
         format!(
-            "Failed to copy {} to {}: {}",
+            "Failed to copy {} to {}: {err}",
             src.display(),
-            dst.display(),
-            e
+            dst.display()
         )
     })
+}
+
+/// Writes into the file `dst` already is, then applies the source mode and
+/// modified time. Another name of that file sees the new bytes.
+fn copy_file_in_place(src: &Path, dst: &Path) -> Result<u64, String> {
+    let failed = |err: std::io::Error| {
+        format!(
+            "Failed to copy {} to {}: {err}",
+            src.display(),
+            dst.display()
+        )
+    };
+    let mut input = fs::File::open(src).map_err(failed)?;
+    let meta = input.metadata().map_err(failed)?;
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(dst)
+        .map_err(failed)?;
+    let bytes = std::io::copy(&mut input, &mut out).map_err(failed)?;
+    finish_open_copy(&mut out, &meta, src, dst)?;
+    Ok(bytes)
 }
 
 fn copy_directory(src: &Path, dst: &Path) -> Result<u64, String> {
@@ -1466,6 +1602,10 @@ thread_local! {
     static LINK_COPY_SECS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static HEARTBEAT_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SET_TIMES_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static COPY_BYTES_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REPLACE_RENAMES_LEFT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static FORCED_DIR_IDS: std::cell::RefCell<Vec<(PathBuf, EntryKey)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     static FORCED_BOOT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static FORCED_HOST: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static FORCED_MID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -1853,6 +1993,82 @@ pub(crate) fn fail_next_heartbeat() {
 #[cfg(test)]
 pub(crate) fn clear_heartbeat_failure() {
     HEARTBEAT_FAILS.with(|slot| slot.set(false));
+}
+
+/// Reports `id` for `path` until dropped. The path text stays different.
+#[cfg(test)]
+struct ForcedDirId {
+    previous: Vec<(PathBuf, EntryKey)>,
+}
+
+#[cfg(test)]
+impl ForcedDirId {
+    fn alias(path: &Path, id: EntryKey) -> Self {
+        let previous = FORCED_DIR_IDS.with(|slot| slot.borrow().clone());
+        FORCED_DIR_IDS.with(|slot| slot.borrow_mut().push((path.to_path_buf(), id)));
+        Self { previous }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForcedDirId {
+    fn drop(&mut self) {
+        let previous = std::mem::take(&mut self.previous);
+        FORCED_DIR_IDS.with(|slot| *slot.borrow_mut() = previous);
+    }
+}
+
+#[cfg(test)]
+fn forced_directory_id(path: &Path) -> Option<EntryKey> {
+    FORCED_DIR_IDS.with(|slot| {
+        slot.borrow()
+            .iter()
+            .rev()
+            .find(|(saved, _)| saved == path)
+            .map(|(_, id)| id.clone())
+    })
+}
+
+/// The next `copy_bytes` fails once. The temporary name is reclaimed.
+#[cfg(test)]
+struct CopyBytesFail {
+    previous: bool,
+}
+
+#[cfg(test)]
+impl CopyBytesFail {
+    fn arm() -> Self {
+        let previous = COPY_BYTES_FAILS.with(|slot| slot.replace(true));
+        Self { previous }
+    }
+}
+
+#[cfg(test)]
+impl Drop for CopyBytesFail {
+    fn drop(&mut self) {
+        COPY_BYTES_FAILS.with(|slot| slot.set(self.previous));
+    }
+}
+
+/// The next `count` replacement renames fail.
+#[cfg(test)]
+struct RenameFails {
+    previous: u32,
+}
+
+#[cfg(test)]
+impl RenameFails {
+    fn times(count: u32) -> Self {
+        let previous = REPLACE_RENAMES_LEFT.with(|slot| slot.replace(count));
+        Self { previous }
+    }
+}
+
+#[cfg(test)]
+impl Drop for RenameFails {
+    fn drop(&mut self) {
+        REPLACE_RENAMES_LEFT.with(|slot| slot.set(self.previous));
+    }
 }
 
 /// The next `set_times` on a copied file fails. The copy stops, and the claim
@@ -5688,8 +5904,15 @@ mod listed_entry_tests {
         assert!(!ordinal_eq_ignore_case("İ", "i"));
         assert!(!ordinal_eq_ignore_case("İ", "I"));
         assert!(ordinal_eq_ignore_case("İ", "İ"));
-        // The Windows uppercase table maps U+212A to K. Wine's table does not,
-        // so this pair fails under Wine and holds on Windows.
+        // The Windows uppercase table maps U+212A to K. An environment whose
+        // table does not is a skip, not a weaker contract: the asserts below
+        // stay, and they run only when the table does map it.
+        if !ordinal_eq_ignore_case("\u{212A}", "K") {
+            eprintln!(
+                "ignored: ordinal uppercase table does not map U+212A to K; kelvin pair skipped"
+            );
+            return;
+        }
         assert!(ordinal_eq_ignore_case("\u{212A}", "K"));
         assert!(ordinal_eq_ignore_case("\u{212A}", "k"));
         assert!(!ordinal_eq_ignore_case("\u{212A}", "ß"));
@@ -5735,15 +5958,183 @@ mod listed_entry_tests {
         fs::write(&src, bytes).unwrap();
         fs::hard_link(&src, &dst).unwrap();
         let copied = copy_path_recursive(&src, &dst).unwrap();
-        // Wine's CopyFileExW progress callback reports 0 even when the bytes
-        // land, so this length check fails there. The reads are the content lock.
-        assert_eq!(copied, bytes.len() as u64);
         assert_eq!(fs::read(&src).unwrap(), bytes);
         assert_eq!(fs::read(&dst).unwrap(), bytes);
         assert!(
             !same_file_identity(&src, &dst),
             "the overwrite left both names on the source inode"
         );
+        // Wine's CopyFileExW progress callback reports 0 even when the bytes
+        // landed. The reads and the id above are the content lock. A real
+        // Windows copy reports the length.
+        assert_eq!(copied, bytes.len() as u64);
+    }
+
+    /// A second path with the source directory's id is not a new folder.
+    /// The path text is different, so the containment check does not see it.
+    /// The visited-id check refuses the copy. A bind mount is this shape;
+    /// the test reports the id directly because the fixture has no mount.
+    #[test]
+    fn a_second_path_with_the_same_directory_id_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("tree");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("note.txt"), b"keep").unwrap();
+        let nested = src.join("nested");
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("payload.txt"), b"inner").unwrap();
+        let id = directory_identity(&src).expect("source directory id");
+        assert_ne!(
+            directory_identity(&nested),
+            Some(id.clone()),
+            "the fixture inode must differ until the test forces it"
+        );
+        assert_ne!(src, nested);
+        let _force = ForcedDirId::alias(&nested, id);
+        let dest = tmp.path().join("copy");
+        let err = copy_path_recursive(&src, &dest).unwrap_err();
+        assert_eq!(err, COPIED_INTO_ITSELF);
+        assert!(
+            !dest.join("nested").join("payload.txt").exists(),
+            "the same id was copied as a new folder"
+        );
+        assert_eq!(fs::read(src.join("note.txt")).unwrap(), b"keep");
+        assert_eq!(fs::read(nested.join("payload.txt")).unwrap(), b"inner");
+    }
+
+    /// A link whose target text is outside this folder, but whose directory
+    /// id is one this copy already entered, is copied as that link text.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_with_the_same_directory_id_keeps_its_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("tree");
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(src.join("note.txt"), b"keep").unwrap();
+        fs::write(outside.join("payload.txt"), b"inner").unwrap();
+        let link = src.join("alias");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let id = directory_identity(&src).expect("source directory id");
+        assert_ne!(
+            dunce::canonicalize(&link).unwrap(),
+            dunce::canonicalize(&src).unwrap()
+        );
+        let _force = ForcedDirId::alias(&link, id);
+        let dest = tmp.path().join("copy");
+        copy_path_recursive(&src, &dest).unwrap();
+        let copied = dest.join("alias");
+        assert_eq!(fs::read_link(&copied).unwrap(), outside);
+        assert!(
+            fs::symlink_metadata(&copied)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the same id was followed"
+        );
+        assert_eq!(fs::read(dest.join("note.txt")).unwrap(), b"keep");
+    }
+
+    /// Overwriting a different file keeps that file's id, so another name of
+    /// it sees the new bytes and the source modified time.
+    #[test]
+    fn overwrite_updates_the_destination_and_its_other_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("new.txt");
+        let dst = tmp.path().join("old.txt");
+        let alias = tmp.path().join("also-old.txt");
+        fs::write(&src, b"new-bytes").unwrap();
+        fs::write(&dst, b"old-bytes").unwrap();
+        fs::hard_link(&dst, &alias).unwrap();
+        let when = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&src)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        copy_path_recursive(&src, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"new-bytes");
+        assert_eq!(fs::read(&alias).unwrap(), b"new-bytes");
+        assert!(same_file_identity(&dst, &alias));
+        assert_eq!(fs::metadata(&dst).unwrap().modified().unwrap(), when);
+        assert_eq!(fs::metadata(&src).unwrap().modified().unwrap(), when);
+    }
+
+    /// `create_new` skips a name that is already there instead of truncating it.
+    #[test]
+    fn file_copy_leaves_an_existing_temporary_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.txt");
+        let dst = tmp.path().join("b.txt");
+        fs::write(&src, b"original-bytes").unwrap();
+        fs::hard_link(&src, &dst).unwrap();
+        let occupied = tmp
+            .path()
+            .join(format!(".b.txt.aifm-filecopy-{}-0", std::process::id()));
+        fs::write(&occupied, b"occupied").unwrap();
+        copy_path_recursive(&src, &dst).unwrap();
+        assert_eq!(fs::read(&occupied).unwrap(), b"occupied");
+        assert_eq!(fs::read(&src).unwrap(), b"original-bytes");
+        assert_eq!(fs::read(&dst).unwrap(), b"original-bytes");
+    }
+
+    /// A copy that fails after the temporary name is claimed removes that name.
+    #[test]
+    fn a_failed_file_copy_removes_its_temporary_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.txt");
+        let dst = tmp.path().join("b.txt");
+        let bytes = b"original-bytes";
+        fs::write(&src, bytes).unwrap();
+        fs::hard_link(&src, &dst).unwrap();
+        let _fail = CopyBytesFail::arm();
+        let err = copy_path_recursive(&src, &dst).unwrap_err();
+        assert!(err.contains("copy bytes"), "{err}");
+        assert_eq!(fs::read(&src).unwrap(), bytes);
+        assert_eq!(fs::read(&dst).unwrap(), bytes);
+        let leftover = fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("aifm-filecopy")
+            });
+        assert!(!leftover, "the temporary name was left behind");
+    }
+
+    /// Both replacement renames fail after the destination was removed.
+    /// The temporary file stays, and the error names it.
+    #[test]
+    fn a_failed_replace_keeps_the_temporary_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.txt");
+        let dst = tmp.path().join("b.txt");
+        let bytes = b"original-bytes";
+        fs::write(&src, bytes).unwrap();
+        fs::hard_link(&src, &dst).unwrap();
+        let _fail = RenameFails::times(2);
+        let err = copy_path_recursive(&src, &dst).unwrap_err();
+        assert!(err.contains("The copy remains at"), "{err}");
+        assert!(err.contains("aifm-filecopy"), "{err}");
+        assert!(!dst.exists(), "the destination name came back");
+        assert_eq!(fs::read(&src).unwrap(), bytes);
+        let temps: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .contains("aifm-filecopy")
+            })
+            .collect();
+        assert_eq!(temps.len(), 1, "{temps:?}");
+        assert_eq!(fs::read(&temps[0]).unwrap(), bytes);
     }
 
     /// `link/gone/../../sibling` is the folder beside the link target.

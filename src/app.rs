@@ -1221,6 +1221,7 @@ impl AiCommanderApp {
         let mut failed = 0usize;
         let mut nested = 0usize;
         let mut link_errs = Vec::new();
+        let mut plain_errs = Vec::new();
         let i18n = I18n::new(self.config.language);
 
         for job in plan.jobs {
@@ -1247,6 +1248,8 @@ impl AiCommanderApp {
                         failed += 1;
                         if link_copy_status_text(&i18n, &err, &[]).is_some() {
                             link_errs.push(err);
+                        } else {
+                            plain_errs.push(err);
                         }
                     }
                 }
@@ -1298,6 +1301,15 @@ impl AiCommanderApp {
                     self.status_text.push(' ');
                     self.status_text.push_str(&notes);
                 }
+            }
+        }
+        if !plain_errs.is_empty() {
+            let notes = plain_errs.join(" ");
+            if self.status_text.is_empty() {
+                self.status_text = notes;
+            } else {
+                self.status_text.push(' ');
+                self.status_text.push_str(&notes);
             }
         }
         file_clipboard::TransferCounts {
@@ -14613,6 +14625,32 @@ mod range_selection_tests {
         );
     }
 
+    /// A copy that fails for a reason other than a link copy puts that reason
+    /// on the status line. A count alone used to hide it.
+    #[test]
+    fn a_plain_copy_failure_names_the_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        let src = left.join("note.txt");
+        std::fs::write(&src, b"bytes").unwrap();
+        let blocked = tmp.path().join("blocked");
+        std::fs::write(&blocked, b"x").unwrap();
+        let mut app = panes_at(&left, &right);
+        app.status_text.clear();
+        let counts = app.transfer_into(false, vec![src], blocked);
+        assert_eq!(counts.completed, 0);
+        assert_eq!(counts.failed, 1);
+        assert!(
+            app.status_text.contains("Failed to create"),
+            "{}",
+            app.status_text
+        );
+        assert!(app.status_text.contains("blocked"), "{}", app.status_text);
+    }
+
     /// Ctrl+C, Ctrl+X, and Ctrl+V do nothing while a text field or a dialog has the keys.
     #[test]
     fn clipboard_keys_do_nothing_in_a_text_field_or_dialog() {
@@ -15114,17 +15152,13 @@ mod single_pane_copy_tests {
         );
         app.window_mgr.windows[0].active_pane = 1;
         frame(&mut app, &ctx, &[]);
-        assert!(
-            ctx.wants_keyboard_input(),
-            "the search field lost the key"
-        );
+        assert!(ctx.wants_keyboard_input(), "the search field lost the key");
         assert!(
             app.pane_after_key_clamp.is_none(),
             "the key clamp ran while search had focus"
         );
         assert_eq!(
-            app.window_mgr.windows[0].active_pane,
-            0,
+            app.window_mgr.windows[0].active_pane, 0,
             "the draw clamp left the hidden pane active"
         );
     }

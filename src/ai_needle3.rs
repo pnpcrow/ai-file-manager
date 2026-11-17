@@ -469,7 +469,7 @@ fn conflict_failure_name(
     if let Some(lost) = lost_link_copy(err) {
         return i18n.status_link_copy_lost(&lost.link_name);
     }
-    file_name
+    format!("{file_name}: {err}")
 }
 
 fn conflict_skip_text(i18n: &I18n, skipped_changed: usize, skipped_unidentified: usize) -> String {
@@ -9249,6 +9249,11 @@ mod tests {
         let resolved = engine.apply_conflict_resolutions(&i18n);
         assert_eq!(resolved, 0);
         assert_eq!(engine.last_conflict_failures(), 1);
+        let line = engine.status_line().unwrap_or("");
+        assert!(
+            line.contains("No free name beside"),
+            "the status line hid the reason: {line}"
+        );
         assert_eq!(fs::read(&dst).unwrap(), b"old");
         assert_eq!(fs::read(&src).unwrap(), b"new");
         assert!(!dir.join("note_10000.txt").exists());
