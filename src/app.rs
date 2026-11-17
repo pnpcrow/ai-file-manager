@@ -15637,11 +15637,22 @@ mod single_pane_copy_tests {
         );
     }
 
+    /// Names drawn while the AI panel is open. The preview is one of them.
+    fn panel_text(app: &mut AiCommanderApp, ctx: &egui::Context) -> String {
+        app.ai_panel_open = true;
+        tree(app, ctx)
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.name().map(|name| name.to_string()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// A new window, the AI prompt, and the script target use only the folder
     /// on screen. Two panes still pass the other folder.
     #[test]
     fn one_pane_does_not_hand_the_hidden_folder_onward() {
-        let (tmp, mut app, _ctx) = ready(PaneOrientation::SinglePane);
+        let (tmp, mut app, ctx) = ready(PaneOrientation::SinglePane);
         let hidden = app.window_mgr.windows[0].panes[1]
             .active_tab()
             .current_dir
@@ -15718,6 +15729,76 @@ mod single_pane_copy_tests {
             "the script still names a target folder"
         );
 
+        // The strings above are built by the test. The panel is the path that
+        // actually sends them: `render_ai_panel` passes `target_dir` in.
+        let id = app
+            .config
+            .ai
+            .add_connection(crate::config::ConnectionPreset::Ollama);
+        app.config.ai.set_route(
+            crate::ai_connection::AiFeature::Script,
+            crate::config::FeatureRoute::External(id),
+        );
+        app.large_ai.prompt_input = "정리해 줘".to_string();
+        app.ai_panel_open = true;
+        let preview = I18n::new(app.config.language).ai_preview_sent();
+        click_labeled(&mut app, &ctx, preview);
+        let plan_text = panel_text(&mut app, &ctx);
+        assert!(
+            plan_text.contains("Working folder:"),
+            "the open AI panel did not show the plan"
+        );
+        assert!(
+            !plan_text.contains(&hidden_text),
+            "the open AI panel names the hidden folder"
+        );
+        assert!(
+            !plan_text.contains("Opposite"),
+            "the open AI panel mentions the opposite folder"
+        );
+        app.config.ai.script_execution_experimental = true;
+        let script_text = panel_text(&mut app, &ctx);
+        assert!(
+            script_text.contains("Active Pane Directory:"),
+            "the open AI panel did not show the script prompt"
+        );
+        assert!(
+            !script_text.contains(&hidden_text),
+            "the open AI panel script names the hidden folder"
+        );
+        assert!(
+            !script_text.contains("Opposite"),
+            "the open AI panel script mentions the opposite folder"
+        );
+        app.config.ai.script_execution_experimental = false;
+        app.config.ai.set_route(
+            crate::ai_connection::AiFeature::Script,
+            crate::config::FeatureRoute::Off,
+        );
+        app.large_ai.prompt_input = "안녕".to_string();
+        app.large_ai.pending_review = None;
+        let generate = I18n::new(app.config.language).ai_generate_script_btn();
+        click_named(&mut app, &ctx, generate);
+        let template = app
+            .large_ai
+            .pending_review
+            .as_ref()
+            .expect("the open AI panel did not write a rule template")
+            .script_code
+            .clone();
+        assert!(
+            template.contains("$ActiveDir"),
+            "the open AI panel did not write a rule template"
+        );
+        assert!(
+            !template.contains(&hidden_text),
+            "the open AI panel template names the hidden folder"
+        );
+        assert!(
+            !template.contains("$TargetPaneDir"),
+            "the open AI panel template names a target folder"
+        );
+
         app.config.layout.pane_orientation = PaneOrientation::HorizontalDual;
         assert_eq!(
             app.target_dir(0).as_deref(),
@@ -15739,6 +15820,22 @@ mod single_pane_copy_tests {
         assert!(
             script.contains("Opposite Target Pane Directory"),
             "two panes left the opposite folder out of the AI prompt"
+        );
+        let plan = crate::ai_agent::ScriptPayload::new(
+            crate::ai_agent::Ask::Plan,
+            "p",
+            &visible,
+            app.target_dir(0).as_deref(),
+            &[],
+        )
+        .system;
+        assert!(
+            plan.contains(&hidden_text),
+            "two panes left the other folder out of the plan"
+        );
+        assert!(
+            plan.contains("Opposite pane folder"),
+            "two panes left the opposite folder out of the plan"
         );
         let (_, code) = crate::ai_agent::synthesize_local_agent_script(
             "안녕",
