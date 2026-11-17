@@ -33,6 +33,21 @@ pub struct TabState {
     pub last_error: Option<String>,
     /// A link-copy temp this refresh put back or moved aside. The pane shows it once.
     pub link_copy_note: Option<LinkCopyReclaim>,
+    /// Bumps when [`Self::refresh`] replaces the list with different paths or a
+    /// different order. A refresh that reads the same items in the same order
+    /// leaves it alone, so a drag in progress can continue.
+    pub(crate) listing_epoch: u64,
+}
+
+/// Selection at the moment a list press starts, before a drag changes it.
+/// Restored when a refresh changes the listing mid-drag.
+#[derive(Clone)]
+pub(crate) struct DragSnapshot {
+    marked: HashSet<PathBuf>,
+    cursor: Option<PathBuf>,
+    anchor: Option<PathBuf>,
+    shift_end: Option<PathBuf>,
+    shift_additive: bool,
 }
 
 impl TabState {
@@ -60,6 +75,7 @@ impl TabState {
             locked: false,
             last_error: None,
             link_copy_note: None,
+            listing_epoch: 0,
         };
         tab.refresh(show_hidden);
         tab
@@ -92,6 +108,14 @@ impl TabState {
             show_hidden,
         ) {
             Ok(list) => {
+                let changed = list.len() != self.entries.len()
+                    || list
+                        .iter()
+                        .zip(self.entries.iter())
+                        .any(|(next, prev)| next.path != prev.path);
+                if changed {
+                    self.listing_epoch = self.listing_epoch.wrapping_add(1);
+                }
                 self.entries = list;
                 if let Some(path) = cursor {
                     if let Some(index) = self.entries.iter().position(|entry| entry.path == path) {
@@ -361,6 +385,34 @@ impl TabState {
         self.write_back(&selection);
     }
 
+    pub(crate) fn snapshot_drag(&self) -> DragSnapshot {
+        DragSnapshot {
+            marked: self.marked_paths.clone(),
+            cursor: self.selected_entry().map(|entry| entry.path.clone()),
+            anchor: self.selection_anchor.clone(),
+            shift_end: self.shift_range_end.clone(),
+            shift_additive: self.shift_range_additive,
+        }
+    }
+
+    /// Puts back the selection from [`Self::snapshot_drag`]. Paths the refresh
+    /// removed are dropped. Everything still listed returns as it was.
+    pub(crate) fn restore_drag(&mut self, snap: DragSnapshot) {
+        self.marked_paths = snap
+            .marked
+            .into_iter()
+            .filter(|path| self.lists_file(path))
+            .collect();
+        self.selection_anchor = snap.anchor.filter(|path| self.lists_file(path));
+        self.shift_range_end = snap.shift_end.filter(|path| self.lists_file(path));
+        self.shift_range_additive = snap.shift_additive;
+        if let Some(path) = snap.cursor {
+            if let Some(index) = self.entries.iter().position(|entry| entry.path == path) {
+                self.selected_idx = index;
+            }
+        }
+    }
+
     pub fn clear_selection(&mut self) {
         let mut selection = self.snapshot();
         selection.clear();
@@ -377,6 +429,12 @@ impl TabState {
             })
             .map(|entry| entry.path.clone())
             .collect()
+    }
+
+    fn lists_file(&self, path: &Path) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.category != FileCategory::ParentDir && entry.path == path)
     }
 
     fn row_flags(&self) -> Vec<bool> {

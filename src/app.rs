@@ -359,6 +359,12 @@ pub struct AiCommanderApp {
     /// Primary-button drag on a file list. `None` when the button is up.
     /// A name drag selects and moves nothing. A rubber band selects rows.
     list_drag: Option<ListDrag>,
+    /// The press that may become `list_drag`, or a touch scroll.
+    /// Held until the button comes up so a long still press stays a click.
+    list_press: Option<ListPress>,
+    /// A refresh changed the list while the button was still down. Releasing
+    /// must not apply the band or clear the restored selection.
+    list_drag_cancelled: bool,
 }
 
 /// The last frame's file-list viewport, used to page by the rows on screen
@@ -377,11 +383,71 @@ struct PaneListView {
 const LIST_DRAG_EDGE: f32 = 28.0;
 const LIST_DRAG_SPEED: f32 = 720.0;
 
+/// Same distance egui uses for `max_click_dist` (6px). A press that stays
+/// inside it is a click no matter how long it is held. A mouse that leaves
+/// it is a drag on that frame. The 0.8s `max_click_duration` is not used.
+const LIST_CLICK_DISTANCE: f32 = 6.0;
+
+/// Desktop Windows press-and-hold. The touch visual-feedback guideline shows
+/// the context menu, or the self-revealing interaction, after about 2000 ms:
+/// <https://learn.microsoft.com/en-us/previous-versions/windows/jj883710(v=win.10)>
+/// A touch that moves before this scrolls the list. A touch that waits and
+/// then moves is a drag. The embedded `GID_HOLD` default of 901 ms is a
+/// different platform and is not used here.
+const TOUCH_HOLD_BEFORE_DRAG: f64 = 2.0;
+
 /// Which file list is on screen. Passed together so a paint call stays small.
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct ListPlace {
     window_id: usize,
     pane_idx: usize,
     tab_id: u64,
+}
+
+/// Where the press landed. `on_name` is the icon plus the drawn file name.
+#[derive(Clone, Copy)]
+struct PressHit {
+    index: usize,
+    on_name: bool,
+}
+
+/// A primary press on a file list, before it is a drag or a touch scroll.
+struct ListPress {
+    place: ListPlace,
+    origin: egui::Pos2,
+    hit: Option<PressHit>,
+    touch: bool,
+    scrolling: bool,
+    last: egui::Pos2,
+    started: f64,
+    snapshot: crate::tabs_windows::DragSnapshot,
+    epoch: u64,
+}
+
+/// What [`advance_list_gesture`] did, so the pane can activate and the preview
+/// can follow without that function borrowing the whole app.
+enum GestureEffect {
+    None,
+    Activate,
+    /// `click` is a long still release. A name drag leaves it false.
+    Row {
+        click: bool,
+    },
+}
+
+/// The widget a press landed on. `row` is the entry index and its name hit.
+struct PressTarget {
+    rect: egui::Rect,
+    row: Option<(usize, egui::Rect)>,
+}
+
+/// The drag fields [`advance_list_gesture`] needs. Split out so the call stays small.
+struct ListGesture<'a> {
+    press: &'a mut Option<ListPress>,
+    drag: &'a mut Option<ListDrag>,
+    cancelled: &'a mut bool,
+    status: &'a mut String,
+    language: crate::config::Language,
 }
 
 /// A primary-button drag that started on a file list.
@@ -527,6 +593,8 @@ impl AiCommanderApp {
             scroll_reveal: HashMap::new(),
             pane_list_view: HashMap::new(),
             list_drag: None,
+            list_press: None,
+            list_drag_cancelled: false,
         }
     }
 
@@ -3535,9 +3603,10 @@ impl AiCommanderApp {
             ui.spacing_mut().item_spacing.y = 0.0;
             let reveal_key = (window_id, pane_idx, tab_id);
             let pending_row = self.scroll_reveal.remove(&reveal_key);
-            // Dragging the rows selects them. The wheel, the trackpad and the
-            // scroll bar still scroll. Touch-dragging the list to scroll is off,
-            // because that drag is the rubber band.
+            // A mouse drag selects. The wheel, the trackpad and the scroll bar
+            // still scroll. A touch that moves before the long-press scrolls by
+            // shifting this offset, because drag-to-scroll would also scroll a
+            // mouse drag.
             let mut list_scroll = egui::ScrollArea::vertical()
                 .id_salt(pane_scroll_salt(window_id, pane_idx))
                 .auto_shrink([false, false])
@@ -3575,6 +3644,11 @@ impl AiCommanderApp {
                 ui.ctx().request_repaint();
             }
             let mut row_clicked = false;
+            // Set on an earlier frame. The press frame itself is too short for
+            // egui's touch long-press, which is what opens a context menu.
+            let press_on_this_pane = self.list_press.as_ref().is_some_and(|press| {
+                press.place.window_id == window_id && press.place.pane_idx == pane_idx
+            });
             let list_shown =
                 list_scroll.show_rows(ui, row_h, entries_snapshot.len(), |ui, row_range| {
                     for idx in row_range {
@@ -3604,34 +3678,23 @@ impl AiCommanderApp {
 
                             // The name is reserved for a later OS file drag. This
                             // drag only selects. The rest of the row starts a band.
-                            if resp.drag_started() && !modal_open && self.list_drag.is_none() {
-                                let press = ui
-                                    .input(|i| i.pointer.press_origin().or(i.pointer.latest_pos()))
-                                    .unwrap_or(resp.rect.center());
-                                if row_out.name_hit.contains(press) {
-                                    let mods = ui.input(|i| i.modifiers);
-                                    tab.begin_row_drag(idx, mods.shift, mods.command);
-                                    activate_this_pane = true;
-                                    self.list_drag = Some(ListDrag::Row {
-                                        window_id,
-                                        pane_idx,
-                                    });
-                                    if self.preview.open && self.preview.opener == Some(window_id) {
-                                        if let Some(entry) = tab.selected_entry().cloned() {
-                                            self.preview.load_entry(ctx, &entry, false);
-                                        }
-                                    }
-                                } else {
-                                    self.list_drag = Some(ListDrag::RubberBand {
+                            // Movement, not egui's 0.8s drag timeout, decides that.
+                            if !modal_open {
+                                note_list_press(
+                                    &mut self.list_press,
+                                    self.list_drag_cancelled,
+                                    ui,
+                                    ListPlace {
                                         window_id,
                                         pane_idx,
                                         tab_id,
-                                        press_screen: press,
-                                        origin: None,
-                                        base: tab.marked_paths.clone(),
-                                    });
-                                    activate_this_pane = true;
-                                }
+                                    },
+                                    tab,
+                                    PressTarget {
+                                        rect: resp.rect,
+                                        row: Some((idx, row_out.name_hit)),
+                                    },
+                                );
                             }
 
                             if resp.clicked() {
@@ -3667,204 +3730,220 @@ impl AiCommanderApp {
                             // A row already in the selection keeps the whole set.
                             // Any other row becomes the only selection, and every
                             // action below reads that same set.
-                            resp.context_menu(|ui| {
-                                tab.prepare_context_row(idx);
-                                ui.strong(format!(
-                                    "{} {}",
-                                    entry.category.icon_glyph(),
-                                    entry.name
-                                ));
-                                ui.separator();
-
-                                if ui.button(i18n.fn_preview()).clicked() {
-                                    deferred_actions
-                                        .push(DeferredPaneAction::OpenPreview(entry.clone()));
-                                    ui.close_menu();
-                                }
-
-                                if !entry.is_dir
-                                    && matches!(
-                                        entry.category,
-                                        FileCategory::Text
-                                            | FileCategory::Code
-                                            | FileCategory::Document
-                                    )
-                                    && ui.button(i18n.fn_f4_edit()).clicked()
-                                {
-                                    deferred_actions
-                                        .push(DeferredPaneAction::OpenPreviewEdit(entry.clone()));
-                                    ui.close_menu();
-                                }
-
-                                // Image Quick Edit Menu directly inside the Right-Click Context Menu!
-                                if entry.category == FileCategory::Image {
-                                    if let Some(edit_res) =
-                                        render_image_context_menu(ui, &entry.path, &i18n, is_ko)
-                                    {
-                                        match edit_res {
-                                            Ok(out_path) => {
-                                                deferred_actions.push(
-                                                    DeferredPaneAction::StatusMessage(format!(
-                                                        "✅ Image edited: {}",
-                                                        out_path.display()
-                                                    )),
-                                                );
-                                                deferred_actions
-                                                    .push(DeferredPaneAction::RefreshAll);
-                                            }
-                                            Err(err) => {
-                                                deferred_actions.push(
-                                                    DeferredPaneAction::StatusMessage(format!(
-                                                        "❌ Image edit error: {}",
-                                                        err
-                                                    )),
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-
-                                ui.separator();
-                                let menu_targets = tab.actionable_paths();
-                                if !menu_targets.is_empty()
-                                    && ui.button(i18n.fn_f5_copy()).clicked()
-                                {
-                                    deferred_actions.push(DeferredPaneAction::CopyToOpposite {
-                                        win: win_idx,
-                                        pane: pane_idx,
-                                        sources: menu_targets.clone(),
-                                    });
-                                    ui.close_menu();
-                                }
-                                if !menu_targets.is_empty()
-                                    && ui.button(i18n.fn_f6_move()).clicked()
-                                {
-                                    deferred_actions.push(DeferredPaneAction::MoveToOpposite {
-                                        win: win_idx,
-                                        pane: pane_idx,
-                                        sources: menu_targets.clone(),
-                                    });
-                                    ui.close_menu();
-                                }
-                                // Rename edits one name. It is offered only when that
-                                // one file is the whole selection.
-                                if menu_targets.len() == 1 && ui.button(i18n.dlg_rename()).clicked()
-                                {
-                                    deferred_actions.push(DeferredPaneAction::StartRename(
-                                        menu_targets[0].clone(),
-                                        menu_targets[0]
-                                            .file_name()
-                                            .map(|name| name.to_string_lossy().into_owned())
-                                            .unwrap_or_else(|| entry.name.clone()),
+                            // A drag does not open this menu. Neither does the press that is
+                            // still deciding: egui turns a still touch into a secondary
+                            // click after 0.8s, and that would select the row.
+                            let menu_blocked = self.list_drag_cancelled
+                                || list_drag_is(&self.list_drag, window_id, pane_idx)
+                                || press_on_this_pane;
+                            if !menu_blocked {
+                                resp.context_menu(|ui| {
+                                    tab.prepare_context_row(idx);
+                                    ui.strong(format!(
+                                        "{} {}",
+                                        entry.category.icon_glyph(),
+                                        entry.name
                                     ));
-                                    ui.close_menu();
-                                }
-                                if !menu_targets.is_empty()
-                                    && ui
-                                        .button(
-                                            egui::RichText::new(i18n.fn_f8_delete())
-                                                .color(crate::ui_kit::Palette::of(ui).danger),
-                                        )
-                                        .clicked()
-                                {
-                                    // `..` is not a file. Its menu still offers the selection, and
-                                    // even one file is a selection delete: a refresh that
-                                    // drops that file must not delete the stored path.
-                                    let clicked_is_target = entry.category
-                                        != FileCategory::ParentDir
-                                        && menu_targets.iter().any(|path| path == &entry.path);
-                                    deferred_actions.push(DeferredPaneAction::ConfirmDelete {
-                                        targets: menu_targets.clone(),
-                                        window_id,
-                                        pane: pane_idx,
-                                        tab_id,
-                                        source: if clicked_is_target && menu_targets.len() == 1 {
-                                            DeleteOrigin::ContextRow
-                                        } else {
-                                            DeleteOrigin::Selection
-                                        },
-                                    });
-                                    ui.close_menu();
-                                }
+                                    ui.separator();
 
-                                ui.separator();
-                                let tty_dir = if entry.is_dir {
-                                    entry.path.clone()
-                                } else {
-                                    current_dir_clone.clone()
-                                };
-                                if ui.button(i18n.tty_new_in_current_dir()).clicked() {
-                                    deferred_actions
-                                        .push(DeferredPaneAction::OpenTtyInDir(tty_dir));
-                                    ui.close_menu();
-                                }
-
-                                if entry.category != FileCategory::ParentDir {
-                                    let packed = tab.actionable_paths();
-                                    if !packed.is_empty() && ui.button(i18n.menu_zip()).clicked() {
-                                        // One file keeps its own name. Several files are the
-                                        // selection, so the archive is not named after the row
-                                        // that happened to be clicked. An existing file is kept.
-                                        let stem = if packed.len() == 1 {
-                                            packed[0]
-                                                .file_name()
-                                                .map(|name| name.to_string_lossy().into_owned())
-                                                .unwrap_or_else(|| "selection".to_string())
-                                        } else {
-                                            "selection".to_string()
-                                        };
-                                        let zip_out = unused_zip_path(&current_dir_clone, &stem);
+                                    if ui.button(i18n.fn_preview()).clicked() {
                                         deferred_actions
-                                            .push(DeferredPaneAction::PackZip(zip_out, packed));
+                                            .push(DeferredPaneAction::OpenPreview(entry.clone()));
                                         ui.close_menu();
                                     }
-                                    let sole = tab.actionable_paths();
-                                    let this_only = sole.len() == 1 && sole[0] == entry.path;
-                                    if this_only
-                                        && entry.extension.eq_ignore_ascii_case("zip")
-                                        && ui.button(i18n.menu_unzip()).clicked()
+
+                                    if !entry.is_dir
+                                        && matches!(
+                                            entry.category,
+                                            FileCategory::Text
+                                                | FileCategory::Code
+                                                | FileCategory::Document
+                                        )
+                                        && ui.button(i18n.fn_f4_edit()).clicked()
                                     {
-                                        let stem = entry
-                                            .path
-                                            .file_stem()
-                                            .and_then(|s| s.to_str())
-                                            .unwrap_or("extracted");
-                                        let dest = current_dir_clone.join(stem);
-                                        deferred_actions.push(DeferredPaneAction::UnpackZip(
-                                            entry.path.clone(),
-                                            dest,
+                                        deferred_actions.push(DeferredPaneAction::OpenPreviewEdit(
+                                            entry.clone(),
                                         ));
                                         ui.close_menu();
                                     }
-                                    if !entry.is_dir {
-                                        if ui.button(i18n.tool_checksums()).clicked() {
-                                            deferred_actions.push(
-                                                DeferredPaneAction::ShowChecksums(
-                                                    tab.actionable_paths(),
-                                                ),
-                                            );
+
+                                    // Image Quick Edit Menu directly inside the Right-Click Context Menu!
+                                    if entry.category == FileCategory::Image {
+                                        if let Some(edit_res) =
+                                            render_image_context_menu(ui, &entry.path, &i18n, is_ko)
+                                        {
+                                            match edit_res {
+                                                Ok(out_path) => {
+                                                    deferred_actions.push(
+                                                        DeferredPaneAction::StatusMessage(format!(
+                                                            "✅ Image edited: {}",
+                                                            out_path.display()
+                                                        )),
+                                                    );
+                                                    deferred_actions
+                                                        .push(DeferredPaneAction::RefreshAll);
+                                                }
+                                                Err(err) => {
+                                                    deferred_actions.push(
+                                                        DeferredPaneAction::StatusMessage(format!(
+                                                            "❌ Image edit error: {}",
+                                                            err
+                                                        )),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    ui.separator();
+                                    let menu_targets = tab.actionable_paths();
+                                    if !menu_targets.is_empty()
+                                        && ui.button(i18n.fn_f5_copy()).clicked()
+                                    {
+                                        deferred_actions.push(DeferredPaneAction::CopyToOpposite {
+                                            win: win_idx,
+                                            pane: pane_idx,
+                                            sources: menu_targets.clone(),
+                                        });
+                                        ui.close_menu();
+                                    }
+                                    if !menu_targets.is_empty()
+                                        && ui.button(i18n.fn_f6_move()).clicked()
+                                    {
+                                        deferred_actions.push(DeferredPaneAction::MoveToOpposite {
+                                            win: win_idx,
+                                            pane: pane_idx,
+                                            sources: menu_targets.clone(),
+                                        });
+                                        ui.close_menu();
+                                    }
+                                    // Rename edits one name. It is offered only when that
+                                    // one file is the whole selection.
+                                    if menu_targets.len() == 1
+                                        && ui.button(i18n.dlg_rename()).clicked()
+                                    {
+                                        deferred_actions.push(DeferredPaneAction::StartRename(
+                                            menu_targets[0].clone(),
+                                            menu_targets[0]
+                                                .file_name()
+                                                .map(|name| name.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| entry.name.clone()),
+                                        ));
+                                        ui.close_menu();
+                                    }
+                                    if !menu_targets.is_empty()
+                                        && ui
+                                            .button(
+                                                egui::RichText::new(i18n.fn_f8_delete())
+                                                    .color(crate::ui_kit::Palette::of(ui).danger),
+                                            )
+                                            .clicked()
+                                    {
+                                        // `..` is not a file. Its menu still offers the selection, and
+                                        // even one file is a selection delete: a refresh that
+                                        // drops that file must not delete the stored path.
+                                        let clicked_is_target = entry.category
+                                            != FileCategory::ParentDir
+                                            && menu_targets.iter().any(|path| path == &entry.path);
+                                        deferred_actions.push(DeferredPaneAction::ConfirmDelete {
+                                            targets: menu_targets.clone(),
+                                            window_id,
+                                            pane: pane_idx,
+                                            tab_id,
+                                            source: if clicked_is_target && menu_targets.len() == 1
+                                            {
+                                                DeleteOrigin::ContextRow
+                                            } else {
+                                                DeleteOrigin::Selection
+                                            },
+                                        });
+                                        ui.close_menu();
+                                    }
+
+                                    ui.separator();
+                                    let tty_dir = if entry.is_dir {
+                                        entry.path.clone()
+                                    } else {
+                                        current_dir_clone.clone()
+                                    };
+                                    if ui.button(i18n.tty_new_in_current_dir()).clicked() {
+                                        deferred_actions
+                                            .push(DeferredPaneAction::OpenTtyInDir(tty_dir));
+                                        ui.close_menu();
+                                    }
+
+                                    if entry.category != FileCategory::ParentDir {
+                                        let packed = tab.actionable_paths();
+                                        if !packed.is_empty()
+                                            && ui.button(i18n.menu_zip()).clicked()
+                                        {
+                                            // One file keeps its own name. Several files are the
+                                            // selection, so the archive is not named after the row
+                                            // that happened to be clicked. An existing file is kept.
+                                            let stem = if packed.len() == 1 {
+                                                packed[0]
+                                                    .file_name()
+                                                    .map(|name| name.to_string_lossy().into_owned())
+                                                    .unwrap_or_else(|| "selection".to_string())
+                                            } else {
+                                                "selection".to_string()
+                                            };
+                                            let zip_out =
+                                                unused_zip_path(&current_dir_clone, &stem);
+                                            deferred_actions
+                                                .push(DeferredPaneAction::PackZip(zip_out, packed));
                                             ui.close_menu();
                                         }
-                                        if this_only && ui.button(i18n.tool_split()).clicked() {
-                                            deferred_actions.push(DeferredPaneAction::SplitFile(
+                                        let sole = tab.actionable_paths();
+                                        let this_only = sole.len() == 1 && sole[0] == entry.path;
+                                        if this_only
+                                            && entry.extension.eq_ignore_ascii_case("zip")
+                                            && ui.button(i18n.menu_unzip()).clicked()
+                                        {
+                                            let stem = entry
+                                                .path
+                                                .file_stem()
+                                                .and_then(|s| s.to_str())
+                                                .unwrap_or("extracted");
+                                            let dest = current_dir_clone.join(stem);
+                                            deferred_actions.push(DeferredPaneAction::UnpackZip(
                                                 entry.path.clone(),
+                                                dest,
                                             ));
                                             ui.close_menu();
                                         }
-                                        if this_only
-                                            && entry.name.ends_with(".001")
-                                            && ui.button(i18n.menu_combine()).clicked()
-                                        {
-                                            deferred_actions.push(
-                                                DeferredPaneAction::CombineParts(
-                                                    entry.path.clone(),
-                                                ),
-                                            );
-                                            ui.close_menu();
+                                        if !entry.is_dir {
+                                            if ui.button(i18n.tool_checksums()).clicked() {
+                                                deferred_actions.push(
+                                                    DeferredPaneAction::ShowChecksums(
+                                                        tab.actionable_paths(),
+                                                    ),
+                                                );
+                                                ui.close_menu();
+                                            }
+                                            if this_only && ui.button(i18n.tool_split()).clicked() {
+                                                deferred_actions.push(
+                                                    DeferredPaneAction::SplitFile(
+                                                        entry.path.clone(),
+                                                    ),
+                                                );
+                                                ui.close_menu();
+                                            }
+                                            if this_only
+                                                && entry.name.ends_with(".001")
+                                                && ui.button(i18n.menu_combine()).clicked()
+                                            {
+                                                deferred_actions.push(
+                                                    DeferredPaneAction::CombineParts(
+                                                        entry.path.clone(),
+                                                    ),
+                                                );
+                                                ui.close_menu();
+                                            }
                                         }
                                     }
-                                }
-                            });
+                                });
+                            }
                         });
                     }
                 });
@@ -3886,24 +3965,58 @@ impl AiCommanderApp {
                 list_shown.inner_rect.right_bottom(),
             );
             if empty.height() > 1.0 && !modal_open {
-                let empty_resp = ui.interact(
+                let _empty_resp = ui.interact(
                     empty,
                     ui.id().with((window_id, pane_idx, "list-empty")),
                     egui::Sense::click_and_drag(),
                 );
-                if empty_resp.drag_started() && self.list_drag.is_none() {
-                    let press = ui
-                        .input(|i| i.pointer.press_origin().or(i.pointer.latest_pos()))
-                        .unwrap_or(empty_resp.rect.center());
-                    self.list_drag = Some(ListDrag::RubberBand {
+                note_list_press(
+                    &mut self.list_press,
+                    self.list_drag_cancelled,
+                    ui,
+                    ListPlace {
                         window_id,
                         pane_idx,
                         tab_id,
-                        press_screen: press,
-                        origin: None,
-                        base: tab.marked_paths.clone(),
-                    });
+                    },
+                    tab,
+                    PressTarget {
+                        rect: empty,
+                        row: None,
+                    },
+                );
+            }
+            let place = ListPlace {
+                window_id,
+                pane_idx,
+                tab_id,
+            };
+            let language = self.config.language;
+            let effect = {
+                let mut gesture = ListGesture {
+                    press: &mut self.list_press,
+                    drag: &mut self.list_drag,
+                    cancelled: &mut self.list_drag_cancelled,
+                    status: &mut self.status_text,
+                    language,
+                };
+                advance_list_gesture(&mut gesture, tab, ui, &view, place)
+            };
+            match effect {
+                GestureEffect::None => {}
+                GestureEffect::Activate => {
                     activate_this_pane = true;
+                }
+                GestureEffect::Row { click } => {
+                    activate_this_pane = true;
+                    if click {
+                        row_clicked = true;
+                    }
+                    if self.preview.open && self.preview.opener == Some(window_id) {
+                        if let Some(entry) = tab.selected_entry().cloned() {
+                            self.preview.load_entry(ctx, &entry, false);
+                        }
+                    }
                 }
             }
             if let Some(band) = paint_list_rubber_band(
@@ -3920,9 +4033,9 @@ impl AiCommanderApp {
             ) {
                 let accent = crate::ui_kit::Palette::of(ui).accent;
                 ui.painter()
-                    .rect_filled(band, 1.0, accent.linear_multiply(0.18));
+                    .rect_filled(band, 1.0_f32, accent.linear_multiply(0.18));
                 ui.painter()
-                    .rect_stroke(band, 1.0, egui::Stroke::new(1.0, accent));
+                    .rect_stroke(band, 1.0_f32, egui::Stroke::new(1.0_f32, accent));
             }
             // A plain click on the list background clears the selection.
             // A click that hit a row is consumed above. A rubber band or a name
@@ -3939,7 +4052,7 @@ impl AiCommanderApp {
                 }) => *drag_window == window_id && *drag_pane == pane_idx,
                 None => false,
             };
-            if !row_clicked && !modal_open && !dragging_this_list {
+            if !row_clicked && !modal_open && !dragging_this_list && !self.list_drag_cancelled {
                 let (clicked, shift, primary, pos) = ui.input(|i| {
                     (
                         i.pointer.primary_clicked(),
@@ -5007,6 +5120,195 @@ fn screen_point(viewport: egui::Rect, offset_y: f32, content: egui::Pos2) -> egu
     )
 }
 
+fn list_drag_is(drag: &Option<ListDrag>, window_id: usize, pane_idx: usize) -> bool {
+    match drag {
+        Some(ListDrag::Row {
+            window_id: drag_window,
+            pane_idx: drag_pane,
+        })
+        | Some(ListDrag::RubberBand {
+            window_id: drag_window,
+            pane_idx: drag_pane,
+            ..
+        }) => *drag_window == window_id && *drag_pane == pane_idx,
+        None => false,
+    }
+}
+
+fn pointer_pos(ui: &egui::Ui) -> Option<egui::Pos2> {
+    ui.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()))
+}
+
+/// Records the press on this list. A later frame decides click, drag, or touch scroll.
+fn note_list_press(
+    press: &mut Option<ListPress>,
+    cancelled: bool,
+    ui: &egui::Ui,
+    place: ListPlace,
+    tab: &crate::tabs_windows::TabState,
+    target: PressTarget,
+) {
+    if cancelled || press.is_some() || !ui.input(|i| i.pointer.primary_pressed()) {
+        return;
+    }
+    let Some(pos) = pointer_pos(ui) else {
+        return;
+    };
+    if !target.rect.contains(pos) {
+        return;
+    }
+    // A popup (the row menu) sits on another layer. A click there is not a list press.
+    if ui.ctx().layer_id_at(pos) != Some(ui.layer_id()) {
+        return;
+    }
+    let hit = target.row.map(|(index, name)| PressHit {
+        index,
+        on_name: name.contains(pos),
+    });
+    *press = Some(ListPress {
+        place,
+        origin: pos,
+        hit,
+        touch: ui.input(|i| i.any_touches()),
+        scrolling: false,
+        last: pos,
+        started: ui.input(|i| i.time),
+        snapshot: tab.snapshot_drag(),
+        epoch: tab.listing_epoch,
+    });
+}
+
+/// Finger moving down (`dy` positive) follows the content, matching egui's
+/// `offset -= pointer_delta`.
+fn scroll_list_by(ctx: &egui::Context, view: &PaneListView, rows: usize, dy: f32) {
+    if dy == 0.0 {
+        return;
+    }
+    let Some(mut state) = egui::scroll_area::State::load(ctx, view.scroll_id) else {
+        return;
+    };
+    let max = (rows as f32 * view.row_h - view.viewport_h).max(0.0_f32);
+    state.offset.y = (state.offset.y - dy).clamp(0.0_f32, max);
+    state.store(ctx, view.scroll_id);
+}
+
+fn advance_list_gesture(
+    gesture: &mut ListGesture<'_>,
+    tab: &mut crate::tabs_windows::TabState,
+    ui: &egui::Ui,
+    view: &PaneListView,
+    place: ListPlace,
+) -> GestureEffect {
+    let Some(press_place) = gesture.press.as_ref().map(|press| press.place) else {
+        return GestureEffect::None;
+    };
+    if press_place != place {
+        return GestureEffect::None;
+    }
+    let epoch = gesture.press.as_ref().map(|press| press.epoch).unwrap_or(0);
+    if epoch != tab.listing_epoch {
+        let scrolling = gesture.press.as_ref().is_some_and(|press| press.scrolling);
+        if list_drag_is(gesture.drag, place.window_id, place.pane_idx) {
+            if let Some(press) = gesture.press.take() {
+                tab.restore_drag(press.snapshot);
+            }
+            *gesture.drag = None;
+            *gesture.cancelled = true;
+            *gesture.status =
+                crate::i18n::I18n::new(gesture.language).drag_cancelled_listing_changed();
+            return GestureEffect::None;
+        }
+        if scrolling {
+            if let Some(press) = gesture.press.as_mut() {
+                press.epoch = tab.listing_epoch;
+            }
+        } else {
+            *gesture.press = None;
+            return GestureEffect::None;
+        }
+    }
+
+    if gesture.press.as_ref().is_some_and(|press| press.scrolling) {
+        if let Some(pos) = pointer_pos(ui) {
+            if let Some(press) = gesture.press.as_mut() {
+                let dy = pos.y - press.last.y;
+                press.last = pos;
+                scroll_list_by(ui.ctx(), view, tab.entries.len(), dy);
+            }
+        }
+        return GestureEffect::None;
+    }
+    if list_drag_is(gesture.drag, place.window_id, place.pane_idx) {
+        return GestureEffect::None;
+    }
+    let Some(pos) = pointer_pos(ui) else {
+        return GestureEffect::None;
+    };
+    let (origin, touch, started, hit) = {
+        let press = gesture.press.as_ref().expect("this list's press");
+        (press.origin, press.touch, press.started, press.hit)
+    };
+    let dist = pos.distance(origin);
+    let (down, released, clicked, time, shift, primary) = ui.input(|i| {
+        (
+            i.pointer.primary_down(),
+            i.pointer.primary_released(),
+            i.pointer.primary_clicked(),
+            i.time,
+            i.modifiers.shift,
+            i.modifiers.command,
+        )
+    });
+    if !down && released && !clicked && !*gesture.cancelled && dist <= LIST_CLICK_DISTANCE {
+        *gesture.press = None;
+        return match hit {
+            Some(hit) => {
+                tab.click_row(hit.index, shift, primary);
+                GestureEffect::Row { click: true }
+            }
+            None => {
+                if !shift && !primary {
+                    tab.clear_selection();
+                }
+                GestureEffect::Activate
+            }
+        };
+    }
+    if down && dist > LIST_CLICK_DISTANCE {
+        if touch && time - started < TOUCH_HOLD_BEFORE_DRAG {
+            if let Some(press) = gesture.press.as_mut() {
+                press.scrolling = true;
+                press.last = pos;
+            }
+            scroll_list_by(ui.ctx(), view, tab.entries.len(), pos.y - origin.y);
+            ui.ctx().request_repaint();
+            return GestureEffect::None;
+        }
+        return match hit {
+            Some(hit) if hit.on_name => {
+                tab.begin_row_drag(hit.index, shift, primary);
+                *gesture.drag = Some(ListDrag::Row {
+                    window_id: place.window_id,
+                    pane_idx: place.pane_idx,
+                });
+                GestureEffect::Row { click: false }
+            }
+            _ => {
+                *gesture.drag = Some(ListDrag::RubberBand {
+                    window_id: place.window_id,
+                    pane_idx: place.pane_idx,
+                    tab_id: place.tab_id,
+                    press_screen: origin,
+                    origin: None,
+                    base: tab.marked_paths.clone(),
+                });
+                GestureEffect::Activate
+            }
+        };
+    }
+    GestureEffect::None
+}
+
 /// The offset to apply before this list is drawn, when the pointer is held
 /// in the top or bottom edge during a rubber band. `None` when this drag is
 /// not that band, or when the offset would not change.
@@ -5525,6 +5827,8 @@ impl AiCommanderApp {
         // so a background click does not wipe the band. Drop it after that.
         if !ctx.input(|i| i.pointer.primary_down()) {
             self.list_drag = None;
+            self.list_press = None;
+            self.list_drag_cancelled = false;
         }
     }
 }
@@ -13856,21 +14160,28 @@ mod drag_selection_tests {
     /// outside the 28px auto-scroll edge.
     const OFFSET: f32 = 300.0;
 
-    fn files() -> (tempfile::TempDir, AiCommanderApp) {
+    fn sample(
+        orientation: crate::config::PaneOrientation,
+        count: usize,
+    ) -> (tempfile::TempDir, AiCommanderApp) {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("files");
         std::fs::create_dir(&dir).unwrap();
-        for i in 0..40 {
+        for i in 0..count {
             std::fs::write(dir.join(format!("{i:04}.txt")), b"x").unwrap();
         }
         let mut cfg = AppConfig::default();
         cfg.theme.row_height = 30.0;
-        cfg.layout.pane_orientation = crate::config::PaneOrientation::SinglePane;
+        cfg.layout.pane_orientation = orientation;
         cfg.layout.show_nav_sidebar = false;
         cfg.layout.show_preview_pane = false;
         cfg.layout.show_function_key_bar = false;
         let app = AiCommanderApp::with_config(dir, cfg);
         (tmp, app)
+    }
+
+    fn files() -> (tempfile::TempDir, AiCommanderApp) {
+        sample(crate::config::PaneOrientation::SinglePane, 40)
     }
 
     fn input(events: Vec<egui::Event>, modifiers: egui::Modifiers, time: f64) -> egui::RawInput {
@@ -14284,5 +14595,494 @@ mod drag_selection_tests {
             }],
             0.05,
         );
+    }
+
+    /// A point on the row, outside the file name, in that pane's list.
+    fn pane_row_point(
+        app: &AiCommanderApp,
+        ctx: &egui::Context,
+        pane: usize,
+        name: &str,
+    ) -> egui::Pos2 {
+        let window_id = app.window_mgr.windows[0].window_id;
+        let view = app
+            .pane_list_view
+            .get(&(window_id, pane))
+            .unwrap_or_else(|| panic!("pane {pane} has no file list"));
+        let offset = egui::scroll_area::State::load(ctx, view.scroll_id)
+            .unwrap_or_else(|| panic!("pane {pane} has no scroll state"))
+            .offset
+            .y;
+        let index = entry_index(app, pane, name) as f32;
+        egui::pos2(
+            view.viewport.right() - 12.0,
+            view.viewport.top() + (index * view.row_h - offset) + view.row_h * 0.5,
+        )
+    }
+
+    fn marked_pane(app: &AiCommanderApp, pane: usize) -> Vec<String> {
+        let tab = app.window_mgr.windows[0].panes[pane].active_tab();
+        tab.entries
+            .iter()
+            .filter(|entry| tab.marked_paths.contains(&entry.path))
+            .map(|entry| entry.name.clone())
+            .collect()
+    }
+
+    fn entry_index(app: &AiCommanderApp, pane: usize, name: &str) -> usize {
+        app.window_mgr.windows[0].panes[pane]
+            .active_tab()
+            .entries
+            .iter()
+            .position(|entry| entry.name == name)
+            .unwrap_or_else(|| panic!("{name} is not in pane {pane}"))
+    }
+
+    fn click_once(app: &mut AiCommanderApp, ctx: &egui::Context, at: egui::Pos2) {
+        let time = ctx.input(|i| i.time) + 0.5;
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = ctx.run(
+            input(
+                vec![egui::Event::PointerMoved(at), button(true), button(false)],
+                egui::Modifiers::NONE,
+                time,
+            ),
+            |ctx| app.frame(ctx),
+        );
+    }
+
+    fn touch_at(phase: egui::TouchPhase, pos: egui::Pos2) -> egui::Event {
+        egui::Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(0),
+            phase,
+            pos,
+            force: None,
+        }
+    }
+
+    fn primary_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// Press, then move. The button stays down. `touch` sends [`egui::Event::Touch`]
+    /// on the press and on every move. `hold` is how long the press sits still
+    /// before the first move.
+    fn press_toward(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        from: egui::Pos2,
+        to: egui::Pos2,
+        touch: bool,
+        hold: f64,
+    ) -> f64 {
+        let mut time = ctx.input(|i| i.time);
+        let mut deliver = |events: Vec<egui::Event>, dt: f64| {
+            time += dt;
+            let _ = ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
+                app.frame(ctx)
+            });
+        };
+        let mut approach = vec![egui::Event::PointerMoved(from)];
+        if touch {
+            approach.push(touch_at(egui::TouchPhase::Start, from));
+        }
+        deliver(approach, 0.5);
+        let mut press = vec![primary_button(from, true)];
+        if touch {
+            press.insert(0, touch_at(egui::TouchPhase::Start, from));
+        }
+        deliver(press, 0.05);
+        let mut waited = 0.0;
+        while waited < hold {
+            let step = (hold - waited).min(0.5);
+            waited += step;
+            let mut still = vec![egui::Event::PointerMoved(from)];
+            if touch {
+                still.push(touch_at(egui::TouchPhase::Move, from));
+            }
+            deliver(still, step);
+        }
+        for i in 1..=8 {
+            let t = i as f32 / 8.0;
+            let pos = egui::pos2(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+            let mut moved = vec![egui::Event::PointerMoved(pos)];
+            if touch {
+                moved.push(touch_at(egui::TouchPhase::Move, pos));
+            }
+            deliver(moved, 0.05);
+        }
+        time
+    }
+
+    fn release_at(app: &mut AiCommanderApp, ctx: &egui::Context, at: egui::Pos2, touch: bool) {
+        let time = ctx.input(|i| i.time) + 0.05;
+        let mut events = vec![primary_button(at, false)];
+        if touch {
+            events.push(touch_at(egui::TouchPhase::End, at));
+        }
+        let _ = ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
+            app.frame(ctx)
+        });
+        frame(app, ctx, egui::Modifiers::NONE);
+    }
+
+    fn cancel_notice(app: &AiCommanderApp) -> String {
+        crate::i18n::I18n::new(app.config.language).drag_cancelled_listing_changed()
+    }
+
+    /// `between(0, 42, 100, 15)` is the frame case: 0014.txt up to 0011.txt.
+    #[test]
+    fn a_drag_upward_selects_those_rows_and_focuses_the_top() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        let before = scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0014.txt"));
+        let to = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        drag(&mut app, &ctx, from, to, egui::Modifiers::NONE);
+        assert_eq!(
+            marked(&app),
+            ["0011.txt", "0012.txt", "0013.txt", "0014.txt"]
+        );
+        assert_eq!(cursor(&app), "0011.txt");
+        let after = list_view(&app, &ctx);
+        assert!(
+            (after.offset - before.offset).abs() < 1.0,
+            "upward drag scrolled from {} to {}",
+            before.offset,
+            after.offset
+        );
+    }
+
+    /// Starting a drag on the pane that is not active makes it the active pane.
+    #[test]
+    fn a_drag_on_the_left_or_right_pane_activates_that_pane() {
+        let (_tmp, mut app) = sample(crate::config::PaneOrientation::HorizontalDual, 40);
+        let ctx = egui::Context::default();
+        // The right pane opens on the home folder. Point it at the same files.
+        let dir = app.window_mgr.windows[0].panes[0]
+            .active_tab()
+            .current_dir
+            .clone();
+        let show_hidden = app.config.layout.show_hidden_files;
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(dir, show_hidden);
+        warm(&mut app, &ctx);
+        assert_eq!(app.window_mgr.windows[0].active_pane, 0);
+        let right_from = pane_row_point(&app, &ctx, 1, "0001.txt");
+        let right_to = pane_row_point(&app, &ctx, 1, "0003.txt");
+        let left_from = pane_row_point(&app, &ctx, 0, "0001.txt");
+        let left_to = pane_row_point(&app, &ctx, 0, "0003.txt");
+        assert!(left_from.x < right_from.x);
+        drag(&mut app, &ctx, right_from, right_to, egui::Modifiers::NONE);
+        assert_eq!(app.window_mgr.windows[0].active_pane, 1);
+        assert_eq!(marked_pane(&app, 1), ["0001.txt", "0002.txt", "0003.txt"]);
+        assert_eq!(marked_pane(&app, 0), Vec::<String>::new());
+        drag(&mut app, &ctx, left_from, left_to, egui::Modifiers::NONE);
+        assert_eq!(app.window_mgr.windows[0].active_pane, 0);
+        assert_eq!(marked_pane(&app, 0), ["0001.txt", "0002.txt", "0003.txt"]);
+    }
+
+    /// One frame, no movement. The background clears. A name leaves that file only.
+    #[test]
+    fn a_still_click_in_one_frame_clears_the_background_and_selects_the_name() {
+        let (_tmp, mut app) = sample(crate::config::PaneOrientation::SinglePane, 3);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let first = entry_index(&app, 0, "0000.txt");
+        let second = entry_index(&app, 0, "0001.txt");
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(first, false, false);
+        assert_eq!(marked(&app), ["0000.txt"]);
+        let last = row_rect(&mut app, &ctx, "0002.txt");
+        let empty = egui::pos2(last.center().x, last.bottom() + 24.0);
+        click_once(&mut app, &ctx, empty);
+        assert_eq!(marked(&app), Vec::<String>::new());
+        {
+            let tab = app.window_mgr.windows[0].panes[0].active_tab_mut();
+            tab.click_row(first, false, false);
+            tab.click_row(second, false, true);
+        }
+        assert_eq!(marked(&app), ["0000.txt", "0001.txt"]);
+        let name = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        click_once(&mut app, &ctx, name);
+        assert_eq!(marked(&app), ["0001.txt"]);
+        assert_eq!(cursor(&app), "0001.txt");
+    }
+
+    /// Held past egui's 0.8s click timeout, without leaving the click distance.
+    /// The name is a click, so the other selected file is dropped.
+    #[test]
+    fn a_mouse_held_still_for_a_second_is_still_a_click() {
+        let (_tmp, mut app) = sample(crate::config::PaneOrientation::SinglePane, 3);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let first = entry_index(&app, 0, "0000.txt");
+        let second = entry_index(&app, 0, "0001.txt");
+        {
+            let tab = app.window_mgr.windows[0].panes[0].active_tab_mut();
+            tab.click_row(first, false, false);
+            tab.click_row(second, false, true);
+        }
+        let name = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        let mut time = ctx.input(|i| i.time);
+        let mut deliver = |events: Vec<egui::Event>, dt: f64| {
+            time += dt;
+            let _ = ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
+                app.frame(ctx)
+            });
+        };
+        deliver(vec![egui::Event::PointerMoved(name)], 0.5);
+        deliver(vec![primary_button(name, true)], 0.05);
+        let mut waited = 0.0;
+        while waited < 1.0 {
+            waited += 0.25;
+            deliver(vec![egui::Event::PointerMoved(name)], 0.25);
+        }
+        deliver(vec![primary_button(name, false)], 0.05);
+        frame(&mut app, &ctx, egui::Modifiers::NONE);
+        assert_eq!(marked(&app), ["0001.txt"]);
+        assert_eq!(cursor(&app), "0001.txt");
+    }
+
+    /// The mouse does not wait out the touch hold. The first move is the drag.
+    #[test]
+    fn a_mouse_drag_starts_on_the_first_move() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        let before = scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let to = egui::pos2(from.x, from.y + 40.0);
+        press_toward(&mut app, &ctx, from, to, false, 0.0);
+        assert_eq!(marked(&app), ["0011.txt", "0012.txt"]);
+        assert_eq!(cursor(&app), "0012.txt");
+        let after = list_view(&app, &ctx);
+        assert!(
+            (after.offset - before.offset).abs() < 1.0,
+            "mouse drag scrolled from {} to {}",
+            before.offset,
+            after.offset
+        );
+    }
+
+    /// A touch that moves at once scrolls. Holding it for 1s, still under the
+    /// 2s press-and-hold, scrolls too.
+    #[test]
+    fn a_touch_that_moves_before_two_seconds_scrolls() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        let before = scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let to = egui::pos2(from.x, from.y + 40.0);
+        press_toward(&mut app, &ctx, from, to, true, 0.0);
+        let scrolled = list_view(&app, &ctx);
+        assert!(
+            (scrolled.offset - (before.offset - 40.0)).abs() < 1.0,
+            "immediate touch moved the offset from {} to {}",
+            before.offset,
+            scrolled.offset
+        );
+        assert_eq!(marked(&app), Vec::<String>::new());
+        release_at(&mut app, &ctx, to, true);
+        assert_eq!(marked(&app), Vec::<String>::new());
+
+        let again = scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let to = egui::pos2(from.x, from.y + 40.0);
+        press_toward(&mut app, &ctx, from, to, true, 1.0);
+        let held = list_view(&app, &ctx);
+        assert!(
+            (held.offset - (again.offset - 40.0)).abs() < 1.0,
+            "a 1s touch moved the offset from {} to {}",
+            again.offset,
+            held.offset
+        );
+        assert_eq!(marked(&app), Vec::<String>::new());
+    }
+
+    /// A touch held for the 2s press-and-hold, then moved, is a drag.
+    #[test]
+    fn a_touch_held_for_two_seconds_then_moved_selects() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        let before = scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0014.txt"));
+        let to = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        press_toward(&mut app, &ctx, from, to, true, 2.0);
+        assert_eq!(
+            marked(&app),
+            ["0011.txt", "0012.txt", "0013.txt", "0014.txt"]
+        );
+        assert_eq!(cursor(&app), "0011.txt");
+        let after = list_view(&app, &ctx);
+        assert!(
+            (after.offset - before.offset).abs() < 1.0,
+            "held touch scrolled from {} to {}",
+            before.offset,
+            after.offset
+        );
+    }
+
+    /// The same paths in the same order do not cancel the drag.
+    #[test]
+    fn a_refresh_with_the_same_listing_keeps_the_drag() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let middle = date_center(row_rect(&mut app, &ctx, "0012.txt"));
+        press_toward(&mut app, &ctx, from, middle, false, 0.0);
+        assert_eq!(marked(&app), ["0011.txt", "0012.txt"]);
+        let show_hidden = app.config.layout.show_hidden_files;
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(show_hidden);
+        let end = date_center(row_rect(&mut app, &ctx, "0014.txt"));
+        let time = ctx.input(|i| i.time) + 0.05;
+        let _ = ctx.run(
+            input(
+                vec![egui::Event::PointerMoved(end)],
+                egui::Modifiers::NONE,
+                time,
+            ),
+            |ctx| app.frame(ctx),
+        );
+        release_at(&mut app, &ctx, end, false);
+        assert_eq!(
+            marked(&app),
+            ["0011.txt", "0012.txt", "0013.txt", "0014.txt"]
+        );
+        assert_ne!(app.status_text, cancel_notice(&app));
+    }
+
+    /// A new file during the drag restores the selection from before the press.
+    #[test]
+    fn a_refresh_that_changes_the_list_cancels_the_drag() {
+        let (tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        scroll_to(&mut app, &ctx, OFFSET);
+        let keep = entry_index(&app, 0, "0009.txt");
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(keep, false, false);
+        assert_eq!(marked(&app), ["0009.txt"]);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let to = date_center(row_rect(&mut app, &ctx, "0013.txt"));
+        press_toward(&mut app, &ctx, from, to, false, 0.0);
+        assert_eq!(marked(&app), ["0011.txt", "0012.txt", "0013.txt"]);
+        std::fs::write(tmp.path().join("files").join("0099.txt"), b"x").unwrap();
+        let show_hidden = app.config.layout.show_hidden_files;
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(show_hidden);
+        let time = ctx.input(|i| i.time) + 0.05;
+        let _ = ctx.run(
+            input(
+                vec![egui::Event::PointerMoved(to)],
+                egui::Modifiers::NONE,
+                time,
+            ),
+            |ctx| app.frame(ctx),
+        );
+        assert_eq!(app.status_text, cancel_notice(&app));
+        assert_eq!(marked(&app), ["0009.txt"]);
+        release_at(&mut app, &ctx, to, false);
+        assert_eq!(marked(&app), ["0009.txt"]);
+        assert_eq!(cursor(&app), "0009.txt");
+        assert_eq!(app.status_text, cancel_notice(&app));
+    }
+
+    /// The secondary button does not open the row menu while the band is down.
+    #[test]
+    fn a_right_click_during_a_drag_does_not_open_the_menu() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let to = date_center(row_rect(&mut app, &ctx, "0014.txt"));
+        press_toward(&mut app, &ctx, from, to, false, 0.0);
+        assert_eq!(
+            marked(&app),
+            ["0011.txt", "0012.txt", "0013.txt", "0014.txt"]
+        );
+        ctx.enable_accesskit();
+        let time = ctx.input(|i| i.time) + 0.05;
+        let secondary = |pressed| egui::Event::PointerButton {
+            pos: to,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let update = ctx
+            .run(
+                input(
+                    vec![
+                        egui::Event::PointerMoved(to),
+                        secondary(true),
+                        secondary(false),
+                    ],
+                    egui::Modifiers::NONE,
+                    time,
+                ),
+                |ctx| app.frame(ctx),
+            )
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let delete = crate::i18n::I18n::new(app.config.language).fn_f8_delete();
+        let opened = update
+            .nodes
+            .iter()
+            .any(|(_, node)| node.name() == Some(delete));
+        assert!(!opened, "the row menu opened during the drag");
+        assert_eq!(
+            marked(&app),
+            ["0011.txt", "0012.txt", "0013.txt", "0014.txt"]
+        );
+    }
+
+    #[test]
+    fn the_cancel_notice_is_written_in_every_language() {
+        use crate::config::Language::{
+            ChineseSimplified, English, German, Japanese, Korean, Spanish,
+        };
+        let texts = [
+            (Korean, "폴더 목록이 바뀌어 드래그 선택을 취소했습니다"),
+            (
+                English,
+                "The folder listing changed, so the drag selection was canceled",
+            ),
+            (
+                Japanese,
+                "フォルダーの一覧が変わったため、ドラッグ選択を取り消しました",
+            ),
+            (ChineseSimplified, "文件夹列表已变化，拖动选择已取消"),
+            (
+                Spanish,
+                "La lista de la carpeta cambió y se canceló la selección por arrastre",
+            ),
+            (
+                German,
+                "Der Ordnerinhalt hat sich geändert, die Zieh-Auswahl wurde abgebrochen",
+            ),
+        ];
+        for (language, text) in texts {
+            assert_eq!(
+                crate::i18n::I18n::new(language).drag_cancelled_listing_changed(),
+                text
+            );
+        }
     }
 }

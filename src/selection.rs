@@ -904,6 +904,28 @@ mod tests {
         assert_eq!(focus_nearest_row(&[], 35.0, 10.0), None);
     }
 
+    /// Dragging upward is the same rectangle. `between` orders y, and a band
+    /// whose top is already below its bottom still hits those rows.
+    #[test]
+    fn a_band_dragged_upward_touches_the_same_rows() {
+        let band = BandRect::between(0.0, 42.0, 100.0, 15.0);
+        assert_eq!(band.left, 0.0);
+        assert_eq!(band.top, 15.0);
+        assert_eq!(band.right, 100.0);
+        assert_eq!(band.bottom, 42.0);
+        assert_eq!(rows_touched_by_band(6, 10.0, 100.0, band), vec![1, 2, 3, 4]);
+        let inverted = BandRect {
+            left: 0.0,
+            top: 42.0,
+            right: 100.0,
+            bottom: 15.0,
+        };
+        assert_eq!(
+            rows_touched_by_band(6, 10.0, 100.0, inverted),
+            vec![1, 2, 3, 4]
+        );
+    }
+
     #[test]
     fn replace_selects_only_the_band_and_focuses_the_end() {
         let rows = rows();
