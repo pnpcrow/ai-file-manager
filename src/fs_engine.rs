@@ -614,13 +614,15 @@ fn link_reenters_copy(path: &Path) -> bool {
     })
 }
 
-/// A copy or move failure. `Failed to create` keeps the path and the
-/// operating-system sentence apart. Joining them with `: ` and splitting
-/// that text again cannot tell a colon in the path from one in the sentence.
+/// A copy or move failure. `Failed to create` and a failed lock-time
+/// refresh keep the path and the operating-system sentence apart. Joining
+/// them with `: ` and splitting that text again cannot tell a colon in the
+/// path from one in the sentence.
 #[derive(Debug, Clone)]
 pub struct CopyReport {
     text: String,
     create: Option<(String, String)>,
+    refresh_lock: Option<(String, String)>,
 }
 
 impl CopyReport {
@@ -628,6 +630,7 @@ impl CopyReport {
         Self {
             text: text.into(),
             create: None,
+            refresh_lock: None,
         }
     }
 
@@ -637,6 +640,20 @@ impl CopyReport {
         Self {
             text: format!("Failed to create {path}: {os}"),
             create: Some((path, os)),
+            refresh_lock: None,
+        }
+    }
+
+    /// The lock path and the operating-system sentence. The display text
+    /// stays the English sentence the engine already returned, so a search
+    /// for `lock time` still finds it. Neither field is cut out of `text`.
+    fn refresh_lock(path: &Path, err: &std::io::Error) -> Self {
+        let path = path.display().to_string();
+        let os = err.to_string();
+        Self {
+            text: format!("Failed to refresh the link copy lock {path}: {os}"),
+            create: None,
+            refresh_lock: Some((path, os)),
         }
     }
 
@@ -644,6 +661,14 @@ impl CopyReport {
     /// create failure. Neither field is cut out of `text`.
     pub fn failed_create(&self) -> Option<(&str, &str)> {
         self.create
+            .as_ref()
+            .map(|(path, os)| (path.as_str(), os.as_str()))
+    }
+
+    /// The lock path and the operating-system sentence, when a refresh of
+    /// the link-copy lock failed. Neither field is cut out of `text`.
+    pub fn failed_refresh_lock(&self) -> Option<(&str, &str)> {
+        self.refresh_lock
             .as_ref()
             .map(|(path, os)| (path.as_str(), os.as_str()))
     }
@@ -659,6 +684,12 @@ impl CopyReport {
     #[cfg(test)]
     pub(crate) fn create_for_test(path: &Path, err: &std::io::Error) -> Self {
         Self::create(path, err)
+    }
+
+    /// [`Self::refresh_lock`] for tests in other modules.
+    #[cfg(test)]
+    pub(crate) fn refresh_lock_for_test(path: &Path, err: &std::io::Error) -> Self {
+        Self::refresh_lock(path, err)
     }
 }
 
@@ -910,14 +941,14 @@ fn write_claimed_copy(
     out: &mut fs::File,
     lock: &Path,
     lock_file: &fs::File,
-) -> Result<u64, String> {
+) -> Result<u64, CopyReport> {
     #[cfg(test)]
     if COPY_BYTES_FAILS.with(|slot| slot.replace(false)) {
-        return Err(format!(
+        return Err(CopyReport::plain(format!(
             "Failed to copy {} to {}: copy bytes",
             src.display(),
             tmp.display()
-        ));
+        )));
     }
     let failed = |err: std::io::Error| {
         format!(
@@ -953,7 +984,7 @@ fn write_claimed_copy(
 /// hard link of the source, the truncate wipes the source and the copy
 /// reports `Ok(0)`. The bytes go to a new file in the same folder, and that
 /// name then replaces `dst`.
-fn copy_file_via_temp(src: &Path, dst: &Path) -> Result<u64, String> {
+fn copy_file_via_temp(src: &Path, dst: &Path) -> Result<u64, CopyReport> {
     let mut tmp = file_copy_temp(dst)?;
     let path = tmp.path.clone();
     let lock_path = tmp
@@ -966,11 +997,11 @@ fn copy_file_via_temp(src: &Path, dst: &Path) -> Result<u64, String> {
         .and_then(|file| file.try_clone().ok())
         .ok_or_else(|| format!("Failed to copy {} to {}", src.display(), dst.display()))?;
     let Some(out) = tmp.file.as_mut() else {
-        return Err(format!(
+        return Err(CopyReport::plain(format!(
             "Failed to copy {} to {}",
             src.display(),
             dst.display()
-        ));
+        )));
     };
     let bytes = write_claimed_copy(src, &path, out, &lock_path, &lock_file)?;
     // Unix renames this open file. Closing first lets another name take the
@@ -991,7 +1022,7 @@ fn copy_file_via_temp(src: &Path, dst: &Path) -> Result<u64, String> {
         if !path_present(dst) {
             tmp.keep = true;
         }
-        return Err(err);
+        return Err(err.into());
     }
     tmp.keep = true;
     tmp.release_lock();
@@ -1058,6 +1089,25 @@ fn replace_copied_file(tmp: &Path, dst: &Path) -> Result<(), String> {
     if !path_present(tmp) {
         return Err(replace_kept_error(dst, tmp, "the temporary copy is gone"));
     }
+    // Open the temp and read its id before `dst` is deleted. A file that
+    // takes the temp's name in the gap after `path_present` is not this
+    // copy. A missing id is the same refusal. The handle stays open across
+    // the check so the id is the file that was opened, not a later lookup.
+    let opened = match fs::File::open(tmp) {
+        Ok(file) => file,
+        Err(_) => return Err(replace_kept_error(dst, tmp, "the temporary copy is gone")),
+    };
+    let Some(stamp) = identity_of_open_handle(&opened) else {
+        return Err(replace_kept_error(dst, tmp, "the temporary copy is gone"));
+    };
+    #[cfg(test)]
+    if let Some(hook) = AFTER_TEMP_OPEN.with(|slot| slot.take()) {
+        hook(tmp);
+    }
+    if !stamp.same_file(tmp) {
+        return Err(replace_kept_error(dst, tmp, "the temporary copy is gone"));
+    }
+    drop(opened);
     fs::remove_file(dst).map_err(|err| {
         format!(
             "Failed to replace {} with {}: {err}",
@@ -1112,10 +1162,10 @@ fn copy_file(src: &Path, dst: &Path) -> Result<u64, CopyReport> {
     // written in place: its other names keep this id, and the mode and
     // modified time follow `finish_open_copy`.
     if same_file_identity(src, dst) || existing_file_id_missing(dst) {
-        return copy_file_via_temp(src, dst).map_err(CopyReport::from);
+        return copy_file_via_temp(src, dst);
     }
     if path_present(dst) {
-        return copy_file_in_place(src, dst).map_err(CopyReport::from);
+        return copy_file_in_place(src, dst);
     }
     fs::copy(src, dst).map_err(|err| {
         CopyReport::plain(format!(
@@ -1140,7 +1190,7 @@ fn existing_file_id_missing(dst: &Path) -> bool {
 
 /// Writes into the file `dst` already is, then applies the source mode and
 /// modified time. Another name of that file sees the new bytes.
-fn copy_file_in_place(src: &Path, dst: &Path) -> Result<u64, String> {
+fn copy_file_in_place(src: &Path, dst: &Path) -> Result<u64, CopyReport> {
     let failed = |err: std::io::Error| {
         format!(
             "Failed to copy {} to {}: {err}",
@@ -1291,7 +1341,7 @@ pub fn copy_path_recursive(src: &Path, dst: &Path) -> Result<u64, CopyReport> {
     // and does not follow it. A failed copy deletes only that temporary name,
     // unless the link was already removed and could not be restored.
     if path_is_link(dst) {
-        return copy_over_symlink(src, dst).map_err(CopyReport::from);
+        return copy_over_symlink(src, dst);
     }
     copy_onto_plain(src, dst)
 }
@@ -1318,7 +1368,7 @@ fn copy_onto_plain(src: &Path, dst: &Path) -> Result<u64, CopyReport> {
 }
 
 /// Copies onto a symlink without removing it until the new bytes are complete.
-fn copy_over_symlink(src: &Path, dst: &Path) -> Result<u64, String> {
+fn copy_over_symlink(src: &Path, dst: &Path) -> Result<u64, CopyReport> {
     let mut claim = link_copy_staging(dst, src.is_dir())?;
     match copy_into_claimed(src, dst, &mut claim) {
         Ok(copied) => match place_staged_over_link(dst, &claim.staging, &claim.stamp) {
@@ -1329,7 +1379,7 @@ fn copy_over_symlink(src: &Path, dst: &Path) -> Result<u64, String> {
                 if kept_link_copy(&err).is_some() {
                     claim.keep_staging = true;
                 }
-                Err(err)
+                Err(err.into())
             }
         },
         Err(err) => Err(err),
@@ -1582,9 +1632,10 @@ fn release_claimed_lock(
 /// name is left in place. Unix opens the parent, checks `(dev, ino)`, and
 /// `unlinkat`. Windows checks the file id from this handle and only then
 /// `remove_file`. When `lock_stamp_of` fails, the open handle is read again
-/// without that test hook. Only a handle with no identity (metadata failed,
-/// or a Windows file id that is missing or all zero) is removed by path
-/// after the close.
+/// without that test hook. A handle with no identity (metadata failed, or a
+/// Windows file id that is missing or all zero) is not deleted by path:
+/// the lock is created with share-delete, so the name can already be
+/// another file. That file is left.
 fn discard_created_lock(lock: &Path, lock_file: fs::File) -> std::io::Result<()> {
     #[cfg(test)]
     if let Some(hook) = LOCK_FAIL_SWAP.with(|slot| slot.take()) {
@@ -1599,7 +1650,7 @@ fn discard_created_lock(lock: &Path, lock_file: fs::File) -> std::io::Result<()>
                 Some(stamp) => release_claimed_lock(lock, lock_file, &stamp),
                 None => {
                     drop(lock_file);
-                    fs::remove_file(lock)
+                    Ok(())
                 }
             }
         }
@@ -1622,6 +1673,14 @@ fn lock_cleanup_error(dst: &Path, err: &std::io::Error, cleanup: std::io::Result
 /// `None` is a handle whose metadata cannot be read, or a Windows file id
 /// that is missing or all zero.
 fn identity_of_open_handle(file: &fs::File) -> Option<EntryStamp> {
+    // A test stands in for a handle whose id cannot be read. A Windows file
+    // id of all zeros is already `None` from `file_id_key`. Network files
+    // can report that. Deleting by path in that case is a guess.
+    #[cfg(test)]
+    if OPEN_HANDLE_ID_HIDDEN.with(|slot| slot.get()) {
+        let _ = file;
+        return None;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -1962,6 +2021,11 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static BEFORE_RENAME: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
     static HEARTBEAT_SEEN: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+    static HEARTBEAT_EVERY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static HEARTBEAT_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static OPEN_HANDLE_ID_HIDDEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static AFTER_TEMP_OPEN: std::cell::Cell<Option<fn(&Path)>> =
+        const { std::cell::Cell::new(None) };
     static FORCED_DIR_IDS: std::cell::RefCell<Vec<(PathBuf, EntryKey)>> =
         const { std::cell::RefCell::new(Vec::new()) };
     static FORCED_BOOT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -2001,13 +2065,17 @@ pub(crate) fn set_link_copy_secs(secs: Option<u64>) {
 
 /// Fills a staging name that was already claimed. Does not create that name
 /// again. If it was moved or replaced, the copy fails and the link stays.
-fn copy_into_claimed(src: &Path, link: &Path, claim: &mut LinkCopyClaim) -> Result<u64, String> {
+fn copy_into_claimed(
+    src: &Path,
+    link: &Path,
+    claim: &mut LinkCopyClaim,
+) -> Result<u64, CopyReport> {
     #[cfg(all(test, unix))]
     if let Some(hook) = STAGING_FILL_HOOK.with(|slot| slot.take()) {
         hook(&claim.staging);
     }
     if !claim.stamp.same_file(&claim.staging) {
-        return Err(lost_link_copy_error(link));
+        return Err(lost_link_copy_error(link).into());
     }
     if src.is_dir() {
         // An empty directory still refreshes the lock. A failed refresh stops
@@ -2018,14 +2086,14 @@ fn copy_into_claimed(src: &Path, link: &Path, claim: &mut LinkCopyClaim) -> Resu
         for entry in fs::read_dir(src).map_err(|err| err.to_string())? {
             let entry = entry.map_err(|err| err.to_string())?;
             if !claim.stamp.same_file(&claim.staging) {
-                return Err(lost_link_copy_error(link));
+                return Err(lost_link_copy_error(link).into());
             }
             touch_link_lock(&claim.lock_file, &claim.lock, &mut claim.last_touch, false)?;
             let child_dst = claim.staging.join(entry.file_name());
             total += copy_below_claimed(&entry.path(), &child_dst, link, claim)?;
         }
         if !claim.stamp.same_file(&claim.staging) {
-            return Err(lost_link_copy_error(link));
+            return Err(lost_link_copy_error(link).into());
         }
         Ok(total)
     } else {
@@ -2050,16 +2118,16 @@ fn copy_into_claimed(src: &Path, link: &Path, claim: &mut LinkCopyClaim) -> Resu
         let copied = match claim.file.as_mut() {
             Some(file) => write_open_file(src, &staging, &lock, &lock_file, file, &mut last_touch)?,
             None => {
-                return Err(format!(
+                return Err(CopyReport::plain(format!(
                     "Failed to copy {} to {}",
                     src.display(),
                     claim.staging.display()
-                ));
+                )));
             }
         };
         claim.last_touch = last_touch;
         if !claim.stamp.same_file(&claim.staging) {
-            return Err(lost_link_copy_error(link));
+            return Err(lost_link_copy_error(link).into());
         }
         Ok(copied)
     }
@@ -2078,7 +2146,7 @@ fn write_open_file(
     lock_file: &fs::File,
     out: &mut fs::File,
     last_touch: &mut SystemTime,
-) -> Result<u64, String> {
+) -> Result<u64, CopyReport> {
     let mut input = fs::File::open(src).map_err(|err| {
         format!(
             "Failed to copy {} to {}: {err}",
@@ -2173,21 +2241,21 @@ fn touch_link_lock(
     lock: &Path,
     last_touch: &mut SystemTime,
     force: bool,
-) -> Result<(), String> {
+) -> Result<(), CopyReport> {
     let now = SystemTime::now();
-    if !force
+    let recent = !force
         && now
             .duration_since(*last_touch)
-            .is_ok_and(|age| age.as_secs() < 2)
-    {
+            .is_ok_and(|age| age.as_secs() < 2);
+    // A test that copies several chunks in well under two seconds still has
+    // to see the refresh inside the write loop, not only the forced one
+    // before the first byte.
+    #[cfg(test)]
+    let recent = recent && !HEARTBEAT_EVERY.with(|slot| slot.get());
+    if recent {
         return Ok(());
     }
-    let failed = |err: std::io::Error| {
-        format!(
-            "Failed to refresh the link copy lock {}: {err}",
-            lock.display()
-        )
-    };
+    let failed = |err: std::io::Error| CopyReport::refresh_lock(lock, &err);
     let refreshed = {
         #[cfg(test)]
         if HEARTBEAT_FAILS.with(|slot| slot.replace(false)) {
@@ -2216,18 +2284,18 @@ fn copy_below_claimed(
     dst: &Path,
     link: &Path,
     claim: &mut LinkCopyClaim,
-) -> Result<u64, String> {
+) -> Result<u64, CopyReport> {
     if !claim.stamp.same_file(&claim.staging) {
-        return Err(lost_link_copy_error(link));
+        return Err(lost_link_copy_error(link).into());
     }
     if src.is_dir() {
         match fs::create_dir(dst) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Err(lost_link_copy_error(link));
+                return Err(lost_link_copy_error(link).into());
             }
-            Err(err) => return Err(err.to_string()),
+            Err(err) => return Err(err.to_string().into()),
         }
         let mut total = 0u64;
         for entry in fs::read_dir(src).map_err(|err| err.to_string())? {
@@ -2236,7 +2304,7 @@ fn copy_below_claimed(
         }
         Ok(total)
     } else if dst.parent().is_some_and(|parent| !parent.exists()) {
-        Err(lost_link_copy_error(link))
+        Err(lost_link_copy_error(link).into())
     } else {
         let mut created = match fs::OpenOptions::new()
             .write(true)
@@ -2245,11 +2313,11 @@ fn copy_below_claimed(
         {
             Ok(file) => file,
             Err(err) => {
-                return Err(format!(
+                return Err(CopyReport::plain(format!(
                     "Failed to copy {} to {}: {err}",
                     src.display(),
                     dst.display()
-                ));
+                )));
             }
         };
         #[cfg(all(test, unix))]
@@ -2257,9 +2325,8 @@ fn copy_below_claimed(
             hook(dst);
         }
         if !claim.stamp.same_file(&claim.staging) {
-            drop(created);
-            let _ = fs::remove_file(dst);
-            return Err(lost_link_copy_error(link));
+            release_open_file(dst, created);
+            return Err(lost_link_copy_error(link).into());
         }
         let copied = write_open_file(
             src,
@@ -2269,10 +2336,13 @@ fn copy_below_claimed(
             &mut created,
             &mut claim.last_touch,
         );
+        #[cfg(all(test, unix))]
+        if let Some(hook) = CHILD_AFTER_WRITE.with(|slot| slot.take()) {
+            hook(dst);
+        }
         if !claim.stamp.same_file(&claim.staging) {
-            drop(created);
-            let _ = fs::remove_file(dst);
-            return Err(lost_link_copy_error(link));
+            release_open_file(dst, created);
+            return Err(lost_link_copy_error(link).into());
         }
         copied
     }
@@ -2294,6 +2364,7 @@ thread_local! {
     static STAGING_FILL_HOOK: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
     static FILE_COPY_HOOK: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
     static CHILD_CREATED_HOOK: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+    static CHILD_AFTER_WRITE: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
 }
 
 /// The next copy into a claimed staging runs `hook` once, before any child
@@ -2494,6 +2565,18 @@ pub(crate) fn on_next_child_file(hook: fn(&Path)) {
 #[cfg(all(test, unix))]
 pub(crate) fn clear_child_file_hook() {
     CHILD_CREATED_HOOK.with(|slot| slot.set(None));
+}
+
+/// After the child file is written, `hook` runs once before the staging id
+/// is checked again.
+#[cfg(all(test, unix))]
+pub(crate) fn on_child_file_after_write(hook: fn(&Path)) {
+    CHILD_AFTER_WRITE.with(|slot| slot.set(Some(hook)));
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn clear_child_after_write() {
+    CHILD_AFTER_WRITE.with(|slot| slot.set(None));
 }
 
 fn place_staged_over_link(link: &Path, staged: &Path, stamp: &EntryStamp) -> Result<(), String> {
@@ -3222,6 +3305,12 @@ thread_local! {
     static UNLINK_NAME_SWAP: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(all(test, not(unix)))]
+thread_local! {
+    static CONFIRM_REMOVE_SWAP: std::cell::Cell<Option<fn(&Path)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Unlinks the last component when it is still `stamp` and a regular file.
 ///
 /// The parent is opened once. That fd is the one `fstatat` and `unlinkat`
@@ -3364,11 +3453,19 @@ fn unlinkat_failure(err: std::io::Error) -> std::io::Error {
     err
 }
 
-/// `remove_file` looks the path up again. A different file that lands on
-/// this name after the check can be deleted. Windows has no parent
-/// directory fd to pin the name the way Unix `unlinkat` does.
+/// The name is compared twice. A file that takes the name between the two
+/// comparisons is left. Windows has no parent directory fd, so a file that
+/// takes the name after the second comparison can still be deleted. That
+/// remaining gap is a platform limit.
 #[cfg(not(unix))]
 fn remove_confirmed_name(path: &Path, stamp: &EntryStamp) -> bool {
+    if !stamp.same_file(path) {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(hook) = CONFIRM_REMOVE_SWAP.with(|slot| slot.take()) {
+        hook(path);
+    }
     if !stamp.same_file(path) {
         return false;
     }
@@ -5891,6 +5988,96 @@ mod listed_entry_tests {
         assert!(!real.join("secret.txt").exists());
     }
 
+    #[cfg(unix)]
+    fn plant_child_on_a_new_staging(dst: &Path) {
+        let staging = dst.parent().expect("a child has a parent").to_path_buf();
+        let mut aside_name = staging.file_name().unwrap_or_default().to_os_string();
+        aside_name.push(".aside");
+        let aside = staging.with_file_name(aside_name);
+        fs::rename(&staging, &aside).unwrap();
+        fs::create_dir(&staging).unwrap();
+        fs::write(dst, b"not-ours").unwrap();
+    }
+
+    #[cfg(unix)]
+    fn planted_child_stays(root: &Path) {
+        let planted: Vec<_> = fs::read_dir(root)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .flat_map(|dir| {
+                fs::read_dir(&dir)
+                    .unwrap()
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| entry.path())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|path| fs::read(path).ok().as_deref() == Some(b"not-ours".as_slice()))
+            .collect();
+        assert_eq!(planted.len(), 1, "{planted:?}");
+    }
+
+    /// The staging directory moves after the child is created and before the
+    /// bytes are written. The open handle is the file that moved with the
+    /// staging. `remove_file` on the child path would delete the file planted
+    /// there. The handle id does not match that file, so it stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_created_on_a_moved_staging_does_not_delete_the_planted_file() {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                clear_child_file_hook();
+            }
+        }
+        let _clear = Clear;
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real-dir");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("kept.txt"), b"keep-target").unwrap();
+        let link = tmp.path().join("link-dir");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let src = tmp.path().join("src-dir");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("secret.txt"), b"secret").unwrap();
+        on_next_child_file(plant_child_on_a_new_staging);
+        let err = copy_path_recursive(&src, &link).unwrap_err();
+        assert!(err.contains("aifm-linkcopy-lost"), "{err}");
+        planted_child_stays(tmp.path());
+        assert_eq!(fs::read(real.join("kept.txt")).unwrap(), b"keep-target");
+        assert!(!real.join("secret.txt").exists());
+    }
+
+    /// The staging directory moves after the child bytes are written. The
+    /// same open handle is what decides the delete. A path delete removes
+    /// the planted file.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_written_on_a_moved_staging_does_not_delete_the_planted_file() {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                clear_child_after_write();
+            }
+        }
+        let _clear = Clear;
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real-dir");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("kept.txt"), b"keep-target").unwrap();
+        let link = tmp.path().join("link-dir");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let src = tmp.path().join("src-dir");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("secret.txt"), b"secret").unwrap();
+        on_child_file_after_write(plant_child_on_a_new_staging);
+        let err = copy_path_recursive(&src, &link).unwrap_err();
+        assert!(err.contains("aifm-linkcopy-lost"), "{err}");
+        planted_child_stays(tmp.path());
+        assert_eq!(fs::read(real.join("kept.txt")).unwrap(), b"keep-target");
+    }
+
     /// An unreadable file is not copied onto a link. The link and its target
     /// stay, and the temporary name is removed.
     #[cfg(unix)]
@@ -6846,6 +7033,88 @@ mod listed_entry_tests {
         );
     }
 
+    /// The handle id cannot be read (a zero Windows id is the same `None`).
+    /// Drop does not delete by path. A file planted on the lock name stays.
+    /// The tests above still have a readable id that does not match the
+    /// planted file, so they pass even if this branch deletes by path.
+    #[test]
+    fn a_file_copy_with_no_open_id_leaves_a_replaced_lock() {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                RELEASE_SWAP.with(|slot| slot.set(None));
+                OPEN_HANDLE_ID_HIDDEN.with(|slot| slot.set(false));
+            }
+        }
+        let _clear = Clear;
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.txt");
+        let dst = tmp.path().join("b.txt");
+        fs::write(&src, b"original-bytes").unwrap();
+        fs::hard_link(&src, &dst).unwrap();
+        OPEN_HANDLE_ID_HIDDEN.with(|slot| slot.set(true));
+        RELEASE_SWAP.with(|slot| slot.set(Some(plant_replaced_lock)));
+        let _fail = CopyBytesFail::arm();
+        let _err = copy_path_recursive(&src, &dst).unwrap_err();
+        let planted: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| fs::read(path).ok().as_deref() == Some(b"not-ours".as_slice()))
+            .collect();
+        assert_eq!(planted.len(), 1, "{planted:?}");
+        assert!(
+            planted[0]
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .ends_with(".lock"),
+            "{planted:?}"
+        );
+    }
+
+    fn count_file_copy_refresh(path: &Path) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if name.contains("aifm-filecopy") && name.ends_with(".lock") {
+            HEARTBEAT_COUNT.with(|slot| slot.set(slot.get() + 1));
+        }
+        watch_next_heartbeat(count_file_copy_refresh);
+    }
+
+    /// The refresh inside the write loop runs on the second chunk as well as
+    /// the first. The forced refresh before the loop is not that call: a
+    /// file of two chunks counts at least three, and removing the loop call
+    /// leaves one.
+    #[test]
+    fn a_file_copy_refreshes_the_lock_on_a_later_chunk() {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                HEARTBEAT_EVERY.with(|slot| slot.set(false));
+                HEARTBEAT_COUNT.with(|slot| slot.set(0));
+                clear_heartbeat_watch();
+            }
+        }
+        let _clear = Clear;
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.txt");
+        let dst = tmp.path().join("b.txt");
+        let mut bytes = vec![b'x'; 64 * 1024 + 1];
+        bytes[0] = b'a';
+        fs::write(&src, &bytes).unwrap();
+        fs::hard_link(&src, &dst).unwrap();
+        HEARTBEAT_EVERY.with(|slot| slot.set(true));
+        HEARTBEAT_COUNT.with(|slot| slot.set(0));
+        watch_next_heartbeat(count_file_copy_refresh);
+        copy_path_recursive(&src, &dst).unwrap();
+        let refreshes = HEARTBEAT_COUNT.with(|slot| slot.get());
+        assert!(
+            refreshes >= 3,
+            "later chunks did not refresh the lock ({refreshes})"
+        );
+        assert_eq!(fs::read(&dst).unwrap(), bytes);
+    }
+
     fn hide_file_copy_temp(path: &Path) {
         let _ = fs::remove_file(path);
     }
@@ -6873,6 +7142,46 @@ mod listed_entry_tests {
         assert!(err.contains("the temporary copy is gone"), "{err}");
         assert_eq!(fs::read(&dst).unwrap(), bytes);
         assert_eq!(fs::read(&src).unwrap(), bytes);
+    }
+
+    fn swap_temp_after_open(path: &Path) {
+        plant_other_file(path);
+    }
+
+    /// The temp is still there when its presence is checked, then another
+    /// file takes the name before the destination is deleted. The open
+    /// handle's id is not that file, so the destination stays.
+    #[test]
+    fn a_temp_swapped_after_it_is_opened_does_not_remove_the_destination() {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                AFTER_TEMP_OPEN.with(|slot| slot.set(None));
+            }
+        }
+        let _clear = Clear;
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.txt");
+        let dst = tmp.path().join("b.txt");
+        let bytes = b"original-bytes";
+        fs::write(&src, bytes).unwrap();
+        fs::hard_link(&src, &dst).unwrap();
+        // The first rename is the one that would replace `dst` before this
+        // gap. Failing it is what reaches the delete. The planted file must
+        // not be renamed onto `dst` afterwards.
+        let _fail = RenameFails::times(1);
+        AFTER_TEMP_OPEN.with(|slot| slot.set(Some(swap_temp_after_open)));
+        let err = copy_path_recursive(&src, &dst).unwrap_err();
+        assert!(err.contains("the temporary copy is gone"), "{err}");
+        assert_eq!(fs::read(&dst).unwrap(), bytes);
+        assert_eq!(fs::read(&src).unwrap(), bytes);
+        let planted: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| fs::read(path).ok().as_deref() == Some(b"not-ours".as_slice()))
+            .collect();
+        assert_eq!(planted.len(), 1, "{planted:?}");
     }
 
     /// The file-copy lock is refreshed on the open handle while the bytes
@@ -8992,6 +9301,35 @@ mod listed_entry_tests {
         assert_eq!(fs::read(&target).unwrap(), b"aifm-intended:from-target\n");
     }
 
+    /// The name matches, then another file takes it, then the name is
+    /// checked again. The second check is what leaves the planted file.
+    /// Windows has no parent fd, so a swap after that second check can
+    /// still be deleted. That remaining gap is a platform limit.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_swapped_before_the_second_check_stays() {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                CONFIRM_REMOVE_SWAP.with(|slot| slot.set(None));
+            }
+        }
+        let _clear = Clear;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("notes.txt");
+        fs::write(&path, b"ours").unwrap();
+        let stamp = EntryStamp::capture(&path).unwrap();
+        fn swap(path: &Path) {
+            let aside = path.with_file_name("ours-aside");
+            fs::rename(path, &aside).unwrap();
+            fs::write(path, b"not-ours").unwrap();
+        }
+        CONFIRM_REMOVE_SWAP.with(|slot| slot.set(Some(swap)));
+        assert!(!remove_confirmed_name(&path, &stamp));
+        assert_eq!(fs::read(&path).unwrap(), b"not-ours");
+        assert_eq!(fs::read(tmp.path().join("ours-aside")).unwrap(), b"ours");
+    }
+
     /// Drop unlinks the lock this claim created. A different file at that
     /// name stays. The created lock is moved aside, so its inode stays
     /// allocated under the other name.
@@ -9595,6 +9933,72 @@ mod listed_entry_tests {
                 );
             }
         }
+    }
+
+    /// `lock_stamp_of` failed and the open handle's id cannot be read.
+    /// Cleanup does not `remove_file` the lock path. A file that took the
+    /// name while the handle was open stays. The id case above still has a
+    /// readable handle id, so it never takes this branch.
+    #[test]
+    fn a_lock_with_no_open_id_is_not_deleted_by_path() {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                LOCK_STAMP_FAILS_LEFT.with(|slot| slot.set(0));
+                LOCK_FAIL_SWAP.with(|slot| slot.set(None));
+                DISCARD_TOOK_UNSTAMPED.with(|slot| slot.set(false));
+                LOCK_UNLINK_SAW_OPEN_HANDLE.with(|slot| slot.set(false));
+                OPEN_HANDLE_ID_HIDDEN.with(|slot| slot.set(false));
+            }
+        }
+        let _clear = Clear;
+        fn take_the_name(path: &Path) {
+            let aside = path.with_file_name("kept-original-lock");
+            fs::rename(path, &aside).unwrap();
+            fs::write(path, b"user-after-failed-lock").unwrap();
+        }
+        LOCK_STAMP_FAILS_LEFT.with(|slot| slot.set(2));
+        LOCK_FAIL_SWAP.with(|slot| slot.set(Some(take_the_name)));
+        OPEN_HANDLE_ID_HIDDEN.with(|slot| slot.set(true));
+        DISCARD_TOOK_UNSTAMPED.with(|slot| slot.set(false));
+        LOCK_UNLINK_SAW_OPEN_HANDLE.with(|slot| slot.set(false));
+        let tmp = tempfile::tempdir().unwrap();
+        let link = tmp.path().join("notes.txt");
+        fs::write(&link, b"keep-me").unwrap();
+        let err = match link_copy_staging(&link, false) {
+            Err(err) => err,
+            Ok(_) => panic!("the lock failure was ignored"),
+        };
+        assert!(err.contains("lock file id"), "{err}");
+        assert!(
+            DISCARD_TOOK_UNSTAMPED.with(|slot| slot.get()),
+            "unstamped cleanup was skipped"
+        );
+        assert!(
+            !LOCK_UNLINK_SAW_OPEN_HANDLE.with(|slot| slot.get()),
+            "a handle with no id was unlinked"
+        );
+        let aside = fs::read(tmp.path().join("kept-original-lock")).unwrap();
+        assert!(
+            aside.starts_with(b"aifmv1"),
+            "{}",
+            String::from_utf8_lossy(&aside)
+        );
+        let lock = fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .find(|path| {
+                fs::read(path).ok().as_deref() == Some(b"user-after-failed-lock".as_slice())
+            })
+            .expect("the planted lock was deleted");
+        assert!(
+            lock.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .ends_with(".lock"),
+            "{lock:?}"
+        );
     }
 
     /// `unlinkat` did not remove the lock. The error reaches the caller.

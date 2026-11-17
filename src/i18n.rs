@@ -309,6 +309,24 @@ impl I18n {
         }
     }
 
+    /// `Failed to refresh the link copy lock {path}` when the lock time
+    /// could not be moved. The operating-system sentence is appended by
+    /// [`Self::copy_error`] and is not part of this phrase.
+    pub fn failed_to_refresh_lock(&self, path: &str) -> String {
+        match self.lang {
+            Language::Korean => format!("링크 복사 락 시간을 고치지 못했습니다: {path}"),
+            Language::English => format!("Failed to refresh the link copy lock {path}"),
+            Language::Japanese => format!("リンクコピーのロック時刻を更新できませんでした: {path}"),
+            Language::ChineseSimplified => format!("未能更新链接复制锁的时间: {path}"),
+            Language::Spanish => {
+                format!("No se pudo actualizar la hora del bloqueo de la copia de enlace: {path}")
+            }
+            Language::German => {
+                format!("Die Zeit der Link-Kopie-Sperre ließ sich nicht aktualisieren: {path}")
+            }
+        }
+    }
+
     /// `No free name beside {path}` when every keep-both suffix is taken.
     pub fn no_free_name_beside(&self, path: &str) -> String {
         match self.lang {
@@ -321,12 +339,19 @@ impl I18n {
         }
     }
 
-    /// App phrases in a copy error, in this language. A create failure passes
-    /// the path and the operating-system sentence separately. The sentence
-    /// stays as the engine received it.
+    /// App phrases in a copy error, in this language. A create failure and a
+    /// failed lock refresh pass the path and the operating-system sentence
+    /// separately. The sentence stays as the engine received it.
     pub fn copy_error(&self, err: &crate::fs_engine::CopyReport) -> String {
         if let Some((path, os_err)) = err.failed_create() {
             let phrase = self.failed_to_create(path);
+            if os_err.is_empty() {
+                return phrase;
+            }
+            return format!("{phrase}: {os_err}");
+        }
+        if let Some((path, os_err)) = err.failed_refresh_lock() {
+            let phrase = self.failed_to_refresh_lock(path);
             if os_err.is_empty() {
                 return phrase;
             }
@@ -2898,6 +2923,38 @@ mod u2_tests {
                 assert!(!text.contains("decoy"), "{text}");
             }
         }
+    }
+
+    /// A failed lock refresh keeps the path and the operating-system sentence
+    /// in separate fields. Splitting the display text on `: ` would put the
+    /// colon in the path, or the colon in the sentence, on the wrong side.
+    /// Korean (and the other five languages) use the stored fields.
+    #[test]
+    fn a_lock_refresh_keeps_a_colon_with_its_side() {
+        let path = "/tmp/blocked: side.lock";
+        let os = "lock time: extra";
+        let err = std::io::Error::other(os);
+        let mut report =
+            crate::fs_engine::CopyReport::refresh_lock_for_test(std::path::Path::new(path), &err);
+        report.set_text("Failed to refresh the link copy lock decoy: path: lock time: extra");
+        let (got_path, got_os) = report.failed_refresh_lock().unwrap();
+        assert_eq!(got_path, path);
+        assert_eq!(got_os, os);
+        for lang in ALL {
+            let i18n = I18n::new(lang);
+            let text = i18n.copy_error(&report);
+            let phrase = i18n.failed_to_refresh_lock(path);
+            assert_eq!(text, format!("{phrase}: {os}"), "{lang:?} {text}");
+            assert!(!text.contains("decoy"), "{text}");
+        }
+        let korean = I18n::new(Language::Korean).copy_error(&report);
+        assert!(
+            korean.starts_with("링크 복사 락 시간을 고치지 못했습니다:"),
+            "{korean}"
+        );
+        assert!(!korean.contains("Failed to refresh"), "{korean}");
+        assert!(korean.contains(path), "{korean}");
+        assert!(korean.ends_with(os), "{korean}");
     }
 
     #[test]
