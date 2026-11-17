@@ -554,7 +554,7 @@ fn directory_identity(path: &Path) -> Option<EntryKey> {
         if !meta.is_dir() {
             return None;
         }
-        return entry_key(path, &meta);
+        entry_key(path, &meta)
     }
     #[cfg(windows)]
     {
@@ -574,7 +574,7 @@ fn directory_identity(path: &Path) -> Option<EntryKey> {
         if !meta.is_dir() {
             return None;
         }
-        return file_id_key(&file);
+        file_id_key(&file)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -5688,6 +5688,8 @@ mod listed_entry_tests {
         assert!(!ordinal_eq_ignore_case("İ", "i"));
         assert!(!ordinal_eq_ignore_case("İ", "I"));
         assert!(ordinal_eq_ignore_case("İ", "İ"));
+        // The Windows uppercase table maps U+212A to K. Wine's table does not,
+        // so this pair fails under Wine and holds on Windows.
         assert!(ordinal_eq_ignore_case("\u{212A}", "K"));
         assert!(ordinal_eq_ignore_case("\u{212A}", "k"));
         assert!(!ordinal_eq_ignore_case("\u{212A}", "ß"));
@@ -5733,6 +5735,8 @@ mod listed_entry_tests {
         fs::write(&src, bytes).unwrap();
         fs::hard_link(&src, &dst).unwrap();
         let copied = copy_path_recursive(&src, &dst).unwrap();
+        // Wine's CopyFileExW progress callback reports 0 even when the bytes
+        // land, so this length check fails there. The reads are the content lock.
         assert_eq!(copied, bytes.len() as u64);
         assert_eq!(fs::read(&src).unwrap(), bytes);
         assert_eq!(fs::read(&dst).unwrap(), bytes);
