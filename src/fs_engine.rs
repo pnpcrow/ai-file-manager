@@ -5367,6 +5367,13 @@ mod listed_entry_tests {
             .status()
             .expect("cmd mklink");
         assert!(status.success(), "junction was not created");
+        // Wine can report success and still leave a junction that does not
+        // resolve. A real junction is the secret folder; only then is the copy
+        // a way back into it.
+        if dunce::canonicalize(&link).ok().as_ref() != Some(&secret) {
+            eprintln!("junction did not resolve to the target; the copy check was not run");
+            return;
+        }
         let dest = link.join("..").join("secret").join("nested");
         let _limit = CopyDepthLimit::set(4);
         let err = copy_path_recursive(&secret, &dest).unwrap_err();
