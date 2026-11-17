@@ -321,11 +321,11 @@ impl I18n {
         }
     }
 
-    /// App phrases in a copy error, in this language. The operating system's
-    /// own sentence stays as it was returned.
-    pub fn copy_error(&self, err: &str) -> String {
-        if let Some(rest) = err.strip_prefix("Failed to create ") {
-            let (path, os_err) = split_create_failure(rest);
+    /// App phrases in a copy error, in this language. A create failure passes
+    /// the path and the operating-system sentence separately. The sentence
+    /// stays as the engine received it.
+    pub fn copy_error(&self, err: &crate::fs_engine::CopyReport) -> String {
+        if let Some((path, os_err)) = err.failed_create() {
             let phrase = self.failed_to_create(path);
             if os_err.is_empty() {
                 return phrase;
@@ -2838,12 +2838,6 @@ impl I18n {
     }
 }
 
-/// Path and the operating-system sentence in `Failed to create {path}: {err}`.
-/// The path may contain `: `, so the split is the last separator, not the first.
-fn split_create_failure(rest: &str) -> (&str, &str) {
-    rest.rsplit_once(": ").unwrap_or((rest, ""))
-}
-
 #[cfg(test)]
 mod u2_tests {
     use super::*;
@@ -2857,16 +2851,53 @@ mod u2_tests {
         Language::German,
     ];
 
+    fn report_with_decoy(path: &str, os: &str) -> crate::fs_engine::CopyReport {
+        let io_err = std::io::Error::other(os);
+        let mut report =
+            crate::fs_engine::CopyReport::create_for_test(std::path::Path::new(path), &io_err);
+        // The display text is not what the translation reads. A split of this
+        // text would put part of the sentence into the path, or the reverse.
+        report.set_text(format!("Failed to create decoy: path: {os}"));
+        report
+    }
+
     #[test]
     fn a_colon_in_a_create_path_stays_with_the_path() {
-        let rest = "/tmp/blocked: side: File exists (os error 17)";
-        let (path, os) = super::split_create_failure(rest);
-        assert_eq!(path, "/tmp/blocked: side");
-        assert_eq!(os, "File exists (os error 17)");
-        let text = I18n::new(Language::Korean).copy_error(&format!("Failed to create {rest}"));
-        let phrase = I18n::new(Language::Korean).failed_to_create(path);
-        assert_eq!(text, format!("{phrase}: {os}"));
-        assert!(!text.contains("Failed to create"), "{text}");
+        let path = "/tmp/blocked: side";
+        let os = "File exists (os error 17)";
+        let report = report_with_decoy(path, os);
+        let (got_path, got_os) = report.failed_create().unwrap();
+        assert_eq!(got_path, path);
+        assert_eq!(got_os, os);
+        for lang in ALL {
+            let i18n = I18n::new(lang);
+            let text = i18n.copy_error(&report);
+            let phrase = i18n.failed_to_create(path);
+            assert_eq!(text, format!("{phrase}: {os}"), "{lang:?} {text}");
+            assert!(!text.contains("decoy"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_colon_in_the_os_sentence_stays_with_the_sentence() {
+        let path = "/tmp/blocked";
+        let sentences = [
+            "Too many references: cannot splice",
+            "Logon failure: the user has not been granted the requested logon type at this computer.",
+        ];
+        for os in sentences {
+            let report = report_with_decoy(path, os);
+            let (got_path, got_os) = report.failed_create().unwrap();
+            assert_eq!(got_path, path);
+            assert_eq!(got_os, os);
+            for lang in ALL {
+                let i18n = I18n::new(lang);
+                let text = i18n.copy_error(&report);
+                let phrase = i18n.failed_to_create(path);
+                assert_eq!(text, format!("{phrase}: {os}"), "{lang:?} {text}");
+                assert!(!text.contains("decoy"), "{text}");
+            }
+        }
     }
 
     #[test]

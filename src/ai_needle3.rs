@@ -449,13 +449,13 @@ struct ConflictOutcome {
     resolved: usize,
     skipped_changed: usize,
     skipped_unidentified: usize,
-    failures: Vec<(String, String)>,
+    failures: Vec<(String, crate::fs_engine::CopyReport)>,
 }
 
 fn conflict_failure_name(
     i18n: &I18n,
     file_name: String,
-    err: &str,
+    err: &crate::fs_engine::CopyReport,
     reports: &[LinkCopyReclaim],
 ) -> String {
     if let Some(kept) = kept_link_copy(err) {
@@ -2456,6 +2456,7 @@ impl Needle3Engine {
                     let unique_dst = match ensure_unique_destination(&item.dest_path) {
                         Ok(path) => path,
                         Err(err) => {
+                            let err = crate::fs_engine::CopyReport::from(err);
                             failures.push((item.file_name.clone(), err.clone()));
                             failed_names.push(conflict_failure_name(
                                 i18n,
@@ -4244,7 +4245,7 @@ fn rename_onto_free(src: &Path, dst: &Path) -> Result<(), String> {
     if dst.exists() {
         return Err(format!("refuse to replace {}", dst.display()));
     }
-    move_path(src, dst)
+    move_path(src, dst).map_err(|err| err.to_string())
 }
 
 fn fresh_staging_path(src: &Path, taken: &[PathBuf]) -> PathBuf {

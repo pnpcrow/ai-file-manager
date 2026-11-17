@@ -60,7 +60,7 @@ fn apply_directory_sync(
     entries: &[DirSyncEntry],
     left_dir: &Path,
     right_dir: &Path,
-) -> (usize, Vec<String>) {
+) -> (usize, Vec<crate::fs_engine::CopyReport>) {
     let mut synced = 0usize;
     let mut errors = Vec::new();
     for entry in entries {
