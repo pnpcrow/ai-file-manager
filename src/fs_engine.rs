@@ -6971,7 +6971,12 @@ mod listed_entry_tests {
         fs::write(&blocked, b"x").unwrap();
         let err = copy_path_recursive(&src, &blocked.join("child.txt")).unwrap_err();
         let (path, os) = err.failed_create().expect("create failure lost its parts");
-        assert_eq!(path, blocked.display().to_string());
+        // Windows `dunce::canonicalize` keeps the `\\?\` prefix when a
+        // component contains `:`. The stored path is that resolved parent.
+        // The name is what a split on `: ` would cut off.
+        let name = blocked.file_name().unwrap().to_string_lossy();
+        assert!(path.ends_with(name.as_ref()), "{path}");
+        assert!(path.contains(": "), "{path}");
         assert!(!os.is_empty(), "{err}");
         assert!(!path.contains(os), "{path} / {os}");
     }
