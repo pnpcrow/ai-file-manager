@@ -365,6 +365,12 @@ pub struct AiCommanderApp {
     /// A refresh changed the list while the button was still down. Releasing
     /// must not apply the band or clear the restored selection.
     list_drag_cancelled: bool,
+    /// `max_click_duration` from before a finger asked for the 2s menu.
+    /// Restored when the finger is up, or when the window loses focus.
+    saved_click_duration: Option<f64>,
+    /// A touch that lost its window without `TouchPhase::End` or `Cancel`.
+    /// egui keeps that touch, but it must not keep the 2s delay or open a menu.
+    abandoned_touches: HashSet<egui::ViewportId>,
 }
 
 /// The last frame's file-list viewport, used to page by the rows on screen
@@ -600,6 +606,8 @@ impl AiCommanderApp {
             list_drag: None,
             list_press: None,
             list_drag_cancelled: false,
+            saved_click_duration: None,
+            abandoned_touches: HashSet::new(),
         }
     }
 
@@ -5007,7 +5015,12 @@ impl AiCommanderApp {
             let window_id = self.window_mgr.windows[win_idx].window_id;
             let focus = self.focus_window == Some(window_id);
             let is_ko = self.config.language == Language::Korean;
+            // The root already wrote its own delay. This viewport's begin_pass
+            // copies whatever is current, so the child gets its own value here.
+            self.sync_touch_menu_delay_for(ctx, vp_id);
             ctx.show_viewport_immediate(vp_id, builder, |ctx, _class| {
+                // Focus can arrive in this pass, after the copy above.
+                self.sync_touch_menu_delay(ctx);
                 if focus {
                     self.bring_forward(ctx);
                 }
@@ -5616,26 +5629,94 @@ impl AiCommanderApp {
     /// egui turns a still touch into a secondary click when the hold exceeds
     /// `max_click_duration` (default 0.8s). A finger waits 2s for that menu and
     /// uses 0.8s only to choose scroll or drag, so the long-touch is delayed
-    /// while a touch is down and restored when it is not.
+    /// while a touch is down.
+    ///
+    /// The delay is per window. [`Options`](egui::Options) is one value for the
+    /// whole context, and each viewport copies it at the start of its own pass.
+    /// Call this for the viewport that is about to run, and again for the root
+    /// after the children, so the next root pass does not keep a child's value.
+    ///
+    /// Losing focus does not deliver `TouchPhase::End` or `Cancel` (Windows
+    /// leaves the touch up and drops a bare `POINTER_FLAG_CANCELED`). The
+    /// saved duration comes back anyway, and the stuck primary press is
+    /// dropped so the leftover touch cannot open the menu. A `Cancel` egui
+    /// does receive removes the touch but not the primary button. That press
+    /// is dropped too.
     ///
     /// A pen is not a separate event. winit's `Touch` and egui's `Event::Touch`
     /// carry a device id, a touch id, a phase, a position and a force, and no
     /// tool kind. A pen the platform delivers as a touch takes this same path.
-    /// The value is read at the start of the next frame.
-    fn arm_touch_menu_delay(&self, ctx: &egui::Context) {
-        let touching = ctx.input(|i| i.any_touches());
+    /// A pen the platform delivers as a mouse does not. The value is read at
+    /// the start of the next pass.
+    fn sync_touch_menu_delay(&mut self, ctx: &egui::Context) {
+        self.sync_touch_menu_delay_for(ctx, ctx.viewport_id());
+    }
+
+    fn sync_touch_menu_delay_for(&mut self, ctx: &egui::Context, viewport: egui::ViewportId) {
+        let (active, touching, primary_down, started, cancelled) =
+            ctx.input_for(viewport, |input| {
+                let blurred = input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::WindowFocused(false)));
+                let active = input.focused && input.viewport().focused != Some(false) && !blurred;
+                let started = input.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Touch {
+                            phase: egui::TouchPhase::Start,
+                            ..
+                        }
+                    )
+                });
+                let cancelled = input.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Touch {
+                            phase: egui::TouchPhase::Cancel,
+                            ..
+                        }
+                    )
+                });
+                (
+                    active,
+                    input.any_touches(),
+                    input.pointer.any_down(),
+                    started,
+                    cancelled,
+                )
+            });
+        if started || !touching {
+            self.abandoned_touches.remove(&viewport);
+        }
+        if !active && touching {
+            self.abandoned_touches.insert(viewport);
+        }
+        // Focus loss and Cancel both leave the primary button down. egui's
+        // `PointerGone` does not release it, and winit's touch-cancel sends
+        // that instead of a button-up. Drop the press before this pass draws,
+        // or the leftover hold becomes a long-touch.
+        if (!active || cancelled || self.abandoned_touches.contains(&viewport)) && primary_down {
+            ctx.input_mut_for(viewport, |input| {
+                input.pointer = Default::default();
+            });
+        }
+        let delay = active && touching && !self.abandoned_touches.contains(&viewport);
         ctx.options_mut(|options| {
-            options.input_options.max_click_duration = if touching {
-                TOUCH_STILL_BEFORE_MENU
-            } else {
-                0.8
-            };
+            if delay {
+                if self.saved_click_duration.is_none() {
+                    self.saved_click_duration = Some(options.input_options.max_click_duration);
+                }
+                options.input_options.max_click_duration = TOUCH_STILL_BEFORE_MENU;
+            } else if let Some(saved) = self.saved_click_duration.take() {
+                options.input_options.max_click_duration = saved;
+            }
         });
     }
 
     /// One frame of the app; [`eframe::App::update`] without the frame handle.
     fn frame(&mut self, ctx: &egui::Context) {
-        self.arm_touch_menu_delay(ctx);
+        self.sync_touch_menu_delay(ctx);
         // The built-in light or dark theme follows the system's setting, if chosen.
         let system_change = crate::theme::system_theme_change(&self.config, ctx.system_theme());
         if let Some(theme) = system_change.clone() {
@@ -5885,6 +5966,9 @@ impl AiCommanderApp {
 
         // Secondary Multi-Window Viewports
         self.render_secondary_windows(ctx);
+        // A child pass copies this value for itself. Put the root's back, so
+        // the next root pass does not keep the child's delay.
+        self.sync_touch_menu_delay(ctx);
         // A child closed in that pass is gone now. If it opened Quick Look, close that too.
         self.close_quick_look_if_opener_gone();
         // A result that arrived while that child was closing — by the window
@@ -15770,5 +15854,387 @@ mod drag_selection_tests {
         assert!(!delete && !rename, "menu opened after the drag");
         assert_eq!(marked(&app), ["0011.txt", "0012.txt"]);
         assert_eq!(cursor(&app), "0012.txt");
+    }
+
+    fn click_duration(ctx: &egui::Context) -> f64 {
+        ctx.options(|options| options.input_options.max_click_duration)
+    }
+
+    /// `focused` is both [`egui::RawInput::focused`] and the viewport flag.
+    /// A blur also sends [`egui::Event::WindowFocused`].
+    fn input_focused(events: Vec<egui::Event>, time: f64, focused: bool) -> egui::RawInput {
+        let mut raw = input(events, egui::Modifiers::NONE, time);
+        raw.focused = focused;
+        raw.viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .focused = Some(focused);
+        if !focused {
+            raw.events.push(egui::Event::WindowFocused(false));
+        }
+        raw
+    }
+
+    /// Focus loss does not deliver touch-up. The click duration returns to the
+    /// value from before the finger, and the stuck press does not open a menu.
+    #[test]
+    fn losing_focus_during_a_touch_restores_the_saved_click_duration() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.55);
+        warm(&mut app, &ctx);
+        assert_eq!(click_duration(&ctx), 0.55);
+        let at = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        ctx.enable_accesskit();
+        let mut time = ctx.input(|i| i.time);
+        let mut step =
+            |app: &mut AiCommanderApp, events: Vec<egui::Event>, dt: f64, focused: bool| {
+                time += dt;
+                let update = ctx
+                    .run(input_focused(events, time, focused), |ctx| app.frame(ctx))
+                    .platform_output
+                    .accesskit_update
+                    .expect("AccessKit is on");
+                let (delete, _) = menu_names(app, &update);
+                delete
+            };
+        let still = vec![
+            touch_at(egui::TouchPhase::Move, at),
+            egui::Event::PointerMoved(at),
+        ];
+        step(
+            &mut app,
+            vec![
+                touch_at(egui::TouchPhase::Start, at),
+                egui::Event::PointerMoved(at),
+                primary_button(at, true),
+            ],
+            0.05,
+            true,
+        );
+        let early = step(&mut app, still, 1.0, true);
+        assert!(!early, "menu opened at 1s");
+        assert_eq!(click_duration(&ctx), super::TOUCH_STILL_BEFORE_MENU);
+        assert!(ctx.input(|i| i.pointer.primary_down()));
+        // No touch-up. Windows does not send Cancelled for a focus loss.
+        let blurred = step(&mut app, Vec::new(), 0.2, false);
+        assert!(!blurred, "menu opened when focus left");
+        assert_eq!(
+            click_duration(&ctx),
+            0.55,
+            "focus loss left the 2s click duration in place"
+        );
+        assert!(
+            !ctx.input(|i| i.pointer.any_down()),
+            "the primary button stayed down after focus loss"
+        );
+        assert_eq!(marked(&app), Vec::<String>::new());
+        let later = step(&mut app, Vec::new(), 3.0, true);
+        assert!(!later, "the leftover touch opened the menu");
+        assert_eq!(click_duration(&ctx), 0.55);
+        assert_eq!(marked(&app), Vec::<String>::new());
+    }
+
+    /// winit's touch cancel sends `PointerGone` and does not release the button.
+    #[test]
+    fn a_touch_cancel_releases_the_primary_button_and_restores_the_click_duration() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.55);
+        warm(&mut app, &ctx);
+        let at = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        let mut time = ctx.input(|i| i.time);
+        time += 0.05;
+        let _ = ctx.run(
+            input_focused(
+                vec![
+                    touch_at(egui::TouchPhase::Start, at),
+                    egui::Event::PointerMoved(at),
+                    primary_button(at, true),
+                ],
+                time,
+                true,
+            ),
+            |ctx| app.frame(ctx),
+        );
+        time += 0.4;
+        let _ = ctx.run(
+            input_focused(
+                vec![
+                    touch_at(egui::TouchPhase::Move, at),
+                    egui::Event::PointerMoved(at),
+                ],
+                time,
+                true,
+            ),
+            |ctx| app.frame(ctx),
+        );
+        assert_eq!(click_duration(&ctx), super::TOUCH_STILL_BEFORE_MENU);
+        assert!(ctx.input(|i| i.pointer.primary_down()));
+        time += 0.05;
+        let _ = ctx.run(
+            input_focused(
+                vec![
+                    touch_at(egui::TouchPhase::Cancel, at),
+                    egui::Event::PointerGone,
+                ],
+                time,
+                true,
+            ),
+            |ctx| app.frame(ctx),
+        );
+        assert!(
+            !ctx.input(|i| i.pointer.any_down()),
+            "cancel left the primary button down"
+        );
+        assert_eq!(click_duration(&ctx), 0.55);
+        assert!(!ctx.input(|i| i.any_touches()));
+    }
+
+    struct ChildFeed {
+        events: Vec<egui::Event>,
+        time: f64,
+        focused: bool,
+        frames: u32,
+        has_delete: bool,
+        primary_clicked: bool,
+    }
+
+    fn child_row_point(app: &AiCommanderApp, ctx: &egui::Context, name: &str) -> egui::Pos2 {
+        let window = &app.window_mgr.windows[1];
+        let view = app
+            .pane_list_view
+            .get(&(window.window_id, 0))
+            .expect("the secondary window has no file list");
+        let offset = egui::scroll_area::State::load(ctx, view.scroll_id)
+            .map(|state| state.offset.y)
+            .unwrap_or(0.0);
+        let index = window.panes[0]
+            .active_tab()
+            .entries
+            .iter()
+            .position(|entry| entry.name == name)
+            .unwrap_or_else(|| panic!("{name} is not in the secondary window"))
+            as f32;
+        egui::pos2(
+            view.viewport.left() + 80.0,
+            view.viewport.top() + (index * view.row_h - offset) + view.row_h * 0.5,
+        )
+    }
+
+    fn marked_window(app: &AiCommanderApp, index: usize) -> Vec<String> {
+        let tab = app.window_mgr.windows[index].panes[0].active_tab();
+        tab.entries
+            .iter()
+            .filter(|entry| tab.marked_paths.contains(&entry.path))
+            .map(|entry| entry.name.clone())
+            .collect()
+    }
+
+    /// The secondary viewport is a real pass, not an embedded one. Its still
+    /// touch waits 2s. A mouse there stays at 0.8s while the root has a finger.
+    #[test]
+    fn a_secondary_viewport_has_its_own_click_duration() {
+        let result = std::thread::spawn(secondary_viewport_click_duration).join();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn secondary_viewport_click_duration() {
+        use std::sync::{Arc, Mutex};
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        app.open_window(0, None);
+        let feed = Arc::new(Mutex::new(ChildFeed {
+            events: Vec::new(),
+            time: 0.0,
+            focused: true,
+            frames: 0,
+            has_delete: false,
+            primary_clicked: false,
+        }));
+        let renderer_feed = Arc::clone(&feed);
+        let delete = crate::i18n::I18n::new(app.config.language)
+            .fn_f8_delete()
+            .to_string();
+        ctx.set_embed_viewports(false);
+        struct RestoreEmbed(egui::Context);
+        impl Drop for RestoreEmbed {
+            fn drop(&mut self) {
+                self.0.set_embed_viewports(true);
+            }
+        }
+        let _restore = RestoreEmbed(ctx.clone());
+        egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+            let (events, time, focused) = {
+                let slot = renderer_feed.lock().expect("child feed");
+                (slot.events.clone(), slot.time, slot.focused)
+            };
+            let mut input = egui::RawInput {
+                viewport_id: viewport.ids.this,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+                time: Some(time),
+                predicted_dt: 1.0 / 60.0,
+                focused,
+                events,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(viewport.ids.this)
+                .or_default()
+                .focused = Some(focused);
+            ctx.enable_accesskit();
+            let mut primary_clicked = false;
+            let output = ctx.run(input, |ctx| {
+                (viewport.viewport_ui_cb)(ctx);
+                // `run` pops the viewport before it returns, so the child's
+                // click has to be read here, inside its own pass.
+                primary_clicked = ctx.input(|i| i.pointer.primary_clicked());
+            });
+            let has_delete = output
+                .platform_output
+                .accesskit_update
+                .is_some_and(|update| {
+                    update
+                        .nodes
+                        .iter()
+                        .any(|(_, node)| node.name() == Some(delete.as_str()))
+                });
+            let mut slot = renderer_feed.lock().expect("child feed");
+            slot.frames += 1;
+            slot.has_delete = has_delete;
+            slot.primary_clicked = primary_clicked;
+        });
+
+        let mut root_time = 1.0;
+        let root = |app: &mut AiCommanderApp, events: Vec<egui::Event>, time: f64| {
+            let _ = ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
+                app.frame(ctx)
+            });
+        };
+        for _ in 0..3 {
+            feed.lock().expect("child feed").time = root_time;
+            root_time += 0.05;
+            root(&mut app, Vec::new(), root_time);
+        }
+        assert!(
+            feed.lock().expect("child feed").frames >= 1,
+            "the secondary viewport never ran"
+        );
+        let at = child_row_point(&app, &ctx, "0001.txt");
+        let press_time = root_time;
+        {
+            let mut slot = feed.lock().expect("child feed");
+            slot.time = press_time;
+            slot.events = vec![
+                touch_at(egui::TouchPhase::Start, at),
+                egui::Event::PointerMoved(at),
+                primary_button(at, true),
+            ];
+        }
+        root_time += 0.05;
+        root(&mut app, Vec::new(), root_time);
+        {
+            let mut slot = feed.lock().expect("child feed");
+            slot.time = press_time + 0.9;
+            slot.events = vec![
+                touch_at(egui::TouchPhase::Move, at),
+                egui::Event::PointerMoved(at),
+            ];
+        }
+        root_time += 0.05;
+        root(&mut app, Vec::new(), root_time);
+        assert!(
+            !feed.lock().expect("child feed").has_delete,
+            "the secondary window opened its menu at 0.9s"
+        );
+        assert_eq!(marked_window(&app, 1), Vec::<String>::new());
+        {
+            let mut slot = feed.lock().expect("child feed");
+            slot.time = press_time + 2.2;
+            slot.events = vec![
+                touch_at(egui::TouchPhase::Move, at),
+                egui::Event::PointerMoved(at),
+            ];
+        }
+        root_time += 0.05;
+        root(&mut app, Vec::new(), root_time);
+        assert!(
+            feed.lock().expect("child feed").has_delete,
+            "the secondary window had no menu after 2s"
+        );
+        assert_eq!(marked_window(&app, 1), ["0001.txt"]);
+
+        // Lift the child finger, then hold the root while the child uses a mouse.
+        {
+            let mut slot = feed.lock().expect("child feed");
+            slot.time = press_time + 2.3;
+            slot.events = vec![
+                touch_at(egui::TouchPhase::End, at),
+                primary_button(at, false),
+                egui::Event::PointerGone,
+            ];
+        }
+        let root_at = egui::pos2(4.0, 4.0);
+        root(
+            &mut app,
+            vec![
+                touch_at(egui::TouchPhase::Start, root_at),
+                egui::Event::PointerMoved(root_at),
+                primary_button(root_at, true),
+            ],
+            {
+                root_time += 0.05;
+                root_time
+            },
+        );
+        let mouse_at = child_row_point(&app, &ctx, "0002.txt");
+        let mouse_time = press_time + 2.4;
+        {
+            let mut slot = feed.lock().expect("child feed");
+            slot.time = mouse_time;
+            slot.events = vec![
+                egui::Event::PointerMoved(mouse_at),
+                primary_button(mouse_at, true),
+            ];
+        }
+        root(
+            &mut app,
+            vec![
+                touch_at(egui::TouchPhase::Move, root_at),
+                egui::Event::PointerMoved(root_at),
+            ],
+            {
+                root_time += 0.05;
+                root_time
+            },
+        );
+        {
+            let mut slot = feed.lock().expect("child feed");
+            slot.time = mouse_time + 0.9;
+            slot.events = vec![
+                egui::Event::PointerMoved(mouse_at),
+                primary_button(mouse_at, false),
+            ];
+        }
+        root(
+            &mut app,
+            vec![
+                touch_at(egui::TouchPhase::Move, root_at),
+                egui::Event::PointerMoved(root_at),
+            ],
+            {
+                root_time += 0.05;
+                root_time
+            },
+        );
+        assert!(
+            !feed.lock().expect("child feed").primary_clicked,
+            "the secondary mouse inherited the root finger's 2s click"
+        );
+        assert_eq!(click_duration(&ctx), super::TOUCH_STILL_BEFORE_MENU);
     }
 }
