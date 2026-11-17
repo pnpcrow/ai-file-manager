@@ -366,8 +366,9 @@ pub struct AiCommanderApp {
     /// must not apply the band or clear the restored selection.
     list_drag_cancelled: bool,
     /// `max_click_duration` from before a finger asked for the 2s menu.
-    /// Restored when that touch ends. A focus loss does not end it, so the
-    /// wait stays [`CLICK_WITHOUT_LONG_TOUCH`] until the touch is gone.
+    /// Restored when that touch ends, or when an abandoned touch passes
+    /// [`ABANDONED_TOUCH_LIMIT`]. Until that limit, a focus loss keeps the
+    /// wait at [`CLICK_WITHOUT_LONG_TOUCH`].
     saved_click_duration: Option<f64>,
     /// Touch ids whose `Start` this viewport has seen and whose `End` or
     /// `Cancel` it has not. egui's touch set is private.
@@ -375,7 +376,14 @@ pub struct AiCommanderApp {
     /// Ids moved out of [`Self::live_touch_ids`] when this viewport lost focus
     /// and the touch did not end. A later `Start` lifts an id only when it is
     /// one of these and the primary button is pressed on that frame.
+    /// Cleared if `End` has not arrived within [`ABANDONED_TOUCH_LIMIT`].
     abandoned_touch_ids: HashMap<egui::ViewportId, BTreeSet<egui::TouchId>>,
+    /// egui time when [`Self::abandoned_touch_ids`] last became non-empty.
+    abandoned_since: HashMap<egui::ViewportId, f64>,
+    /// The touch id the pointer follows: the `Start` that pressed the primary
+    /// button. egui-winit presses only for that id. A press is a finger while
+    /// this id is still in [`Self::live_touch_ids`].
+    pointer_touch_ids: HashMap<egui::ViewportId, egui::TouchId>,
 }
 
 /// The last frame's file-list viewport, used to page by the rows on screen
@@ -417,6 +425,12 @@ const TOUCH_STILL_BEFORE_MENU: f64 = 2.0;
 /// never greater than infinity, so the leftover touch cannot open the menu.
 /// A release is still a click (`press_duration < infinity`).
 const CLICK_WITHOUT_LONG_TOUCH: f64 = f64::INFINITY;
+
+/// How long an abandoned touch may keep that infinite click. Past this, `End`
+/// is not coming: the saved duration returns, and a toolbar or dialog button
+/// can time out. The wait is the touch menu ([`TOUCH_STILL_BEFORE_MENU`]).
+/// A mouse click and a short drag after focus returns finish inside it.
+const ABANDONED_TOUCH_LIMIT: f64 = TOUCH_STILL_BEFORE_MENU;
 
 /// Which file list is on screen. Passed together so a paint call stays small.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -620,6 +634,8 @@ impl AiCommanderApp {
             saved_click_duration: None,
             live_touch_ids: HashMap::new(),
             abandoned_touch_ids: HashMap::new(),
+            abandoned_since: HashMap::new(),
+            pointer_touch_ids: HashMap::new(),
         }
     }
 
@@ -3478,7 +3494,7 @@ impl AiCommanderApp {
             // 3. Navigation, Breadcrumbs & Filter Bar
             let modal_open = self.modal_open();
             // Read before `tab` borrows this window. A later press only needs the bool.
-            let phantom_touch = self.phantom_touch(ui.ctx());
+            let finger = self.live_finger(ui.ctx());
             let tab = self.window_mgr.windows[win_idx].panes[pane_idx].active_tab_mut();
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -3752,7 +3768,7 @@ impl AiCommanderApp {
                                 note_list_press(
                                     &mut self.list_press,
                                     self.list_drag_cancelled,
-                                    phantom_touch,
+                                    finger,
                                     ui,
                                     ListPlace {
                                         window_id,
@@ -4042,7 +4058,7 @@ impl AiCommanderApp {
                 note_list_press(
                     &mut self.list_press,
                     self.list_drag_cancelled,
-                    phantom_touch,
+                    finger,
                     ui,
                     ListPlace {
                         window_id,
@@ -4899,6 +4915,36 @@ impl AiCommanderApp {
         egui::ViewportId::from_hash_of(format!("commander_secondary_win_{}", window_id))
     }
 
+    fn forget_viewport_touches(&mut self, viewport: egui::ViewportId) {
+        self.live_touch_ids.remove(&viewport);
+        self.abandoned_touch_ids.remove(&viewport);
+        self.abandoned_since.remove(&viewport);
+        self.pointer_touch_ids.remove(&viewport);
+    }
+
+    /// Secondary viewports that are about to disappear: every closed child,
+    /// and the first still-open child (it becomes the root viewport).
+    fn forget_leaving_secondary_touches(&mut self) {
+        let mut handed = false;
+        let leaving: Vec<usize> = self
+            .window_mgr
+            .windows
+            .iter()
+            .skip(1)
+            .filter(|win| {
+                let leave = !win.open || !handed;
+                if win.open {
+                    handed = true;
+                }
+                leave
+            })
+            .map(|win| win.window_id)
+            .collect();
+        for window_id in leaving {
+            self.forget_viewport_touches(Self::secondary_viewport(window_id));
+        }
+    }
+
     /// This frame's close for `id`, from the root pass's viewport map.
     /// `input_for` is the previous pass, so a close that arrived now is not in it.
     /// While a child is embedded, `viewport()` is the root, not that child.
@@ -4951,6 +4997,9 @@ impl AiCommanderApp {
         self.close_children_requested_this_frame(ctx);
         self.before_closing_root();
         self.end_searches_in_window(0);
+        // The next open window leaves its secondary viewport, and closed
+        // children are dropped. Forget those ids before the vec changes.
+        self.forget_leaving_secondary_touches();
         if let Closed::RootHandedOver { new_root } = self.window_mgr.close_window(0) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             let (outer, inner) = ctx.input_for(Self::secondary_viewport(new_root), |i| {
@@ -5090,6 +5139,8 @@ impl AiCommanderApp {
         while idx > 1 {
             idx -= 1;
             if !self.window_mgr.windows[idx].open {
+                let window_id = self.window_mgr.windows[idx].window_id;
+                self.forget_viewport_touches(Self::secondary_viewport(window_id));
                 self.window_mgr.windows.remove(idx);
             }
         }
@@ -5218,7 +5269,7 @@ fn pointer_pos(ui: &egui::Ui) -> Option<egui::Pos2> {
 fn note_list_press(
     press: &mut Option<ListPress>,
     cancelled: bool,
-    phantom_touch: bool,
+    finger: bool,
     ui: &egui::Ui,
     place: ListPlace,
     tab: &crate::tabs_windows::TabState,
@@ -5245,9 +5296,9 @@ fn note_list_press(
         place,
         origin: pos,
         hit,
-        // A focus loss leaves the touch in egui, so `any_touches` stays true.
-        // That leftover is not a finger: the mouse keeps the 6px drag.
-        touch: ui.input(|i| i.any_touches()) && !phantom_touch,
+        // The pointer's live touch id is a finger, even if another id was
+        // abandoned. An abandoned id alone is not: the mouse keeps the 6px drag.
+        touch: finger,
         scrolling: false,
         last: pos,
         started: ui.input(|i| i.time),
@@ -5663,12 +5714,20 @@ impl AiCommanderApp {
     /// press after the window returns is a real press. While an abandoned id
     /// remains, the click duration cannot long-touch.
     ///
-    /// The abandoned id is dropped only when that same id starts again and the
-    /// primary button is pressed on that frame. egui-winit's `on_touch` presses
-    /// the button only when `pointer_touch_id` is empty or is this touch's id,
-    /// and a focus loss does not clear `pointer_touch_id`. A `Start` with any
-    /// other id adds `Event::Touch` and does not press, so it must not lift
-    /// the mark or bring back the 2s menu.
+    /// The abandoned id is dropped when that same id starts again and the
+    /// primary button is pressed on that frame, or when [`ABANDONED_TOUCH_LIMIT`]
+    /// passes with no `End`. egui-winit's `on_touch` presses the button only
+    /// when `pointer_touch_id` is empty or is this touch's id, and a focus loss
+    /// does not clear `pointer_touch_id`. A `Start` with any other id adds
+    /// `Event::Touch` and does not press, so it must not lift the mark or
+    /// bring back the 2s menu. That other id stays out of the live set while
+    /// an abandoned id remains.
+    ///
+    /// A press is a finger when the id the pointer follows is in the live set
+    /// and the primary button is down. Another abandoned id on the same
+    /// viewport does not turn that finger into a mouse. The infinite click
+    /// lasts only until the limit, so a toolbar or dialog button can time out
+    /// once `End` has failed to arrive.
     ///
     /// `PointerState::down` is private, so the press is dropped by replacing
     /// `input.pointer`. That also clears the pointer position. The next move
@@ -5684,10 +5743,16 @@ impl AiCommanderApp {
         self.sync_touch_menu_delay_for(ctx, ctx.viewport_id());
     }
 
-    fn phantom_touch(&self, ctx: &egui::Context) -> bool {
-        self.abandoned_touch_ids
-            .get(&ctx.viewport_id())
-            .is_some_and(|ids| !ids.is_empty())
+    /// The pointer's touch id is still live and the primary button is down.
+    fn live_finger(&self, ctx: &egui::Context) -> bool {
+        let viewport = ctx.viewport_id();
+        let followed = self.pointer_touch_ids.get(&viewport).copied();
+        let live = followed.is_some_and(|id| {
+            self.live_touch_ids
+                .get(&viewport)
+                .is_some_and(|ids| ids.contains(&id))
+        });
+        live && ctx.input(|input| input.pointer.primary_down())
     }
 
     fn remember_click_duration(&mut self, current: f64) {
@@ -5700,7 +5765,7 @@ impl AiCommanderApp {
     }
 
     fn sync_touch_menu_delay_for(&mut self, ctx: &egui::Context, viewport: egui::ViewportId) {
-        let (active, touching, primary_down, primary_pressed, touches) =
+        let (active, touching, primary_down, primary_pressed, time, touches) =
             ctx.input_for(viewport, |input| {
                 let blurred = input
                     .events
@@ -5720,6 +5785,7 @@ impl AiCommanderApp {
                     input.any_touches(),
                     input.pointer.any_down(),
                     input.pointer.primary_pressed(),
+                    input.time,
                     touches,
                 )
             });
@@ -5732,6 +5798,7 @@ impl AiCommanderApp {
         // them, so a new press is not treated as the focus-loss frame.
         let carried = live.clone();
         let mut cancelled = false;
+        let mut followed = None;
         for (id, phase) in touches {
             match phase {
                 egui::TouchPhase::Start => {
@@ -5739,18 +5806,21 @@ impl AiCommanderApp {
                     if same_id_pressed {
                         abandoned.remove(&id);
                         live.insert(id);
+                        followed = Some(id);
                     } else if abandoned.is_empty() {
                         live.insert(id);
+                        if primary_pressed && active {
+                            followed = Some(id);
+                        }
                     }
                 }
-                egui::TouchPhase::End => {
+                egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                    cancelled |= phase == egui::TouchPhase::Cancel;
                     live.remove(&id);
                     abandoned.remove(&id);
-                }
-                egui::TouchPhase::Cancel => {
-                    cancelled = true;
-                    live.remove(&id);
-                    abandoned.remove(&id);
+                    if self.pointer_touch_ids.get(&viewport) == Some(&id) {
+                        self.pointer_touch_ids.remove(&viewport);
+                    }
                 }
                 egui::TouchPhase::Move => {}
             }
@@ -5759,6 +5829,8 @@ impl AiCommanderApp {
         if !touching {
             live.clear();
             abandoned.clear();
+            followed = None;
+            self.pointer_touch_ids.remove(&viewport);
         } else if !active {
             let mut lost = false;
             for id in carried {
@@ -5771,6 +5843,33 @@ impl AiCommanderApp {
                 release = true;
             }
         }
+        let mut expired = false;
+        if abandoned.is_empty() {
+            self.abandoned_since.remove(&viewport);
+        } else {
+            let since = *self.abandoned_since.entry(viewport).or_insert(time);
+            if time - since >= ABANDONED_TOUCH_LIMIT {
+                abandoned.clear();
+                self.abandoned_since.remove(&viewport);
+                expired = true;
+            }
+        }
+        if self
+            .pointer_touch_ids
+            .get(&viewport)
+            .is_some_and(|id| !live.contains(id))
+        {
+            self.pointer_touch_ids.remove(&viewport);
+        }
+        if let Some(id) = followed {
+            self.pointer_touch_ids.insert(viewport, id);
+        }
+        let finger = active
+            && primary_down
+            && self
+                .pointer_touch_ids
+                .get(&viewport)
+                .is_some_and(|id| live.contains(id));
         if !live.is_empty() {
             self.live_touch_ids.insert(viewport, live);
         }
@@ -5785,7 +5884,6 @@ impl AiCommanderApp {
                 input.pointer = Default::default();
             });
         }
-        let finger = active && self.live_touch_ids.contains_key(&viewport) && !phantom;
         ctx.options_mut(|options| {
             let current = options.input_options.max_click_duration;
             if finger {
@@ -5796,6 +5894,8 @@ impl AiCommanderApp {
                 options.input_options.max_click_duration = CLICK_WITHOUT_LONG_TOUCH;
             } else if let Some(saved) = self.saved_click_duration.take() {
                 options.input_options.max_click_duration = saved;
+            } else if expired {
+                options.input_options.max_click_duration = TOUCH_HOLD_BEFORE_DRAG;
             }
         });
     }
@@ -16032,9 +16132,19 @@ mod drag_selection_tests {
         assert_eq!(marked(&app), Vec::<String>::new());
         let later = step(&mut app, Vec::new(), 3.0, true);
         assert!(!later, "the leftover touch opened the menu");
-        assert_eq!(click_duration(&ctx), super::CLICK_WITHOUT_LONG_TOUCH);
+        assert_eq!(
+            click_duration(&ctx),
+            0.55,
+            "the abandoned touch kept the infinite click past the limit"
+        );
+        assert!(
+            app.abandoned_touch_ids
+                .get(&egui::ViewportId::ROOT)
+                .is_none_or(|ids| ids.is_empty()),
+            "the abandoned touch was still marked after the limit"
+        );
         assert_eq!(marked(&app), Vec::<String>::new());
-        // The saved 0.55 comes back when the touch actually ends.
+        // The saved 0.55 is already back. Ending the touch keeps it.
         let ended = step(
             &mut app,
             vec![touch_at(egui::TouchPhase::End, at)],
@@ -16287,6 +16397,267 @@ mod drag_selection_tests {
         );
         assert_eq!(marked(&app), ["0013.txt"]);
         assert_ne!(click_duration(&ctx), super::TOUCH_STILL_BEFORE_MENU);
+    }
+
+    /// Past the abandoned-touch limit the infinite click is gone. A press that
+    /// started while the mark was up and lasted 3.5s is not a click.
+    #[test]
+    fn an_abandoned_touch_stops_the_infinite_click_after_two_seconds() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.55);
+        warm(&mut app, &ctx);
+        let at = egui::pos2(4.0, 4.0);
+        let mut time = ctx.input(|i| i.time);
+        let mut step =
+            |app: &mut AiCommanderApp, events: Vec<egui::Event>, dt: f64, focused: bool| {
+                time += dt;
+                deliver_focused(app, &ctx, events, time, focused);
+            };
+        step(
+            &mut app,
+            vec![
+                touch_at(egui::TouchPhase::Start, at),
+                egui::Event::PointerMoved(at),
+                primary_button(at, true),
+            ],
+            0.05,
+            true,
+        );
+        step(&mut app, Vec::new(), 0.2, false);
+        step(
+            &mut app,
+            vec![egui::Event::PointerMoved(at), primary_button(at, true)],
+            0.05,
+            true,
+        );
+        // 0.95 + 1.05 + 1.5 = 3.5s from this press to the release.
+        step(&mut app, vec![egui::Event::PointerMoved(at)], 0.95, true);
+        assert_eq!(
+            click_duration(&ctx),
+            super::CLICK_WITHOUT_LONG_TOUCH,
+            "the infinite click ended before the limit"
+        );
+        step(&mut app, vec![egui::Event::PointerMoved(at)], 1.05, true);
+        assert_eq!(
+            click_duration(&ctx),
+            0.55,
+            "the abandoned touch kept the infinite click past the limit"
+        );
+        assert!(
+            app.abandoned_touch_ids
+                .get(&egui::ViewportId::ROOT)
+                .is_none_or(|ids| ids.is_empty()),
+            "the abandoned touch was still marked after the limit"
+        );
+        step(&mut app, vec![primary_button(at, false)], 1.5, true);
+        assert!(
+            !ctx.input(|input| input.pointer.primary_clicked()),
+            "a 3.5s press was still a click"
+        );
+    }
+
+    /// One finger is abandoned. The finger the pointer follows is still live,
+    /// so it scrolls before 0.8s and opens the menu at 2s.
+    #[test]
+    fn a_live_finger_beside_an_abandoned_id_keeps_the_touch_rules() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        let before = scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let mut time = ctx.input(|i| i.time);
+        let mut step =
+            |app: &mut AiCommanderApp, events: Vec<egui::Event>, dt: f64, focused: bool| {
+                time += dt;
+                deliver_focused(app, &ctx, events, time, focused);
+            };
+        step(
+            &mut app,
+            vec![
+                touch_id(egui::TouchPhase::Start, from, 0),
+                egui::Event::PointerMoved(from),
+                primary_button(from, true),
+            ],
+            0.05,
+            true,
+        );
+        step(
+            &mut app,
+            vec![touch_id(egui::TouchPhase::Start, from, 1)],
+            0.05,
+            true,
+        );
+        step(&mut app, Vec::new(), 0.2, false);
+        step(
+            &mut app,
+            vec![
+                touch_id(egui::TouchPhase::Start, from, 0),
+                egui::Event::PointerMoved(from),
+                primary_button(from, true),
+            ],
+            0.05,
+            true,
+        );
+        assert_eq!(click_duration(&ctx), super::TOUCH_STILL_BEFORE_MENU);
+        assert!(
+            app.live_touch_ids
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|ids| ids.contains(&egui::TouchId(0))),
+            "the pointer's touch id was not live"
+        );
+        assert!(
+            app.abandoned_touch_ids
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|ids| ids.contains(&egui::TouchId(1))),
+            "the other touch id was not abandoned"
+        );
+        let to = egui::pos2(from.x, from.y + 40.0);
+        step(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(to),
+                touch_id(egui::TouchPhase::Move, to, 0),
+            ],
+            0.79,
+            true,
+        );
+        let scrolled = list_view(&app, &ctx);
+        assert!(
+            (scrolled.offset - (before.offset - 40.0)).abs() < 1.0,
+            "the live finger did not scroll: {} -> {}",
+            before.offset,
+            scrolled.offset
+        );
+        assert_eq!(marked(&app), Vec::<String>::new());
+
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.55);
+        warm(&mut app, &ctx);
+        let at = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        ctx.enable_accesskit();
+        let mut time = ctx.input(|i| i.time);
+        let mut step =
+            |app: &mut AiCommanderApp, events: Vec<egui::Event>, dt: f64, focused: bool| {
+                time += dt;
+                let update = ctx
+                    .run(input_focused(events, time, focused), |ctx| app.frame(ctx))
+                    .platform_output
+                    .accesskit_update
+                    .expect("AccessKit is on");
+                let (delete, _) = menu_names(app, &update);
+                delete
+            };
+        step(
+            &mut app,
+            vec![
+                touch_id(egui::TouchPhase::Start, at, 0),
+                egui::Event::PointerMoved(at),
+                primary_button(at, true),
+            ],
+            0.05,
+            true,
+        );
+        step(
+            &mut app,
+            vec![touch_id(egui::TouchPhase::Start, at, 1)],
+            0.05,
+            true,
+        );
+        step(&mut app, Vec::new(), 0.2, false);
+        let pressed = step(
+            &mut app,
+            vec![
+                touch_id(egui::TouchPhase::Start, at, 0),
+                egui::Event::PointerMoved(at),
+                primary_button(at, true),
+            ],
+            0.05,
+            true,
+        );
+        assert!(!pressed, "the live finger opened the menu on press");
+        assert_eq!(click_duration(&ctx), super::TOUCH_STILL_BEFORE_MENU);
+        let early = step(
+            &mut app,
+            vec![
+                touch_id(egui::TouchPhase::Move, at, 0),
+                egui::Event::PointerMoved(at),
+            ],
+            1.9,
+            true,
+        );
+        assert!(!early, "the live finger opened the menu before 2s");
+        let opened = step(
+            &mut app,
+            vec![
+                touch_id(egui::TouchPhase::Move, at, 0),
+                egui::Event::PointerMoved(at),
+            ],
+            0.4,
+            true,
+        );
+        assert!(opened, "the live finger had no menu at 2s");
+        assert_eq!(marked(&app), ["0001.txt"]);
+    }
+
+    /// Closing a secondary window, and handing the root to one, drops that
+    /// window's secondary viewport from both touch maps.
+    #[test]
+    fn closing_a_window_forgets_its_secondary_touch_ids() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        let plant = |app: &mut AiCommanderApp, viewport: egui::ViewportId| {
+            app.live_touch_ids.insert(
+                viewport,
+                std::collections::BTreeSet::from([egui::TouchId(4)]),
+            );
+            app.abandoned_touch_ids.insert(
+                viewport,
+                std::collections::BTreeSet::from([egui::TouchId(9)]),
+            );
+        };
+        app.open_window(0, None);
+        let closed_id = app.window_mgr.windows[1].window_id;
+        let closed_vp = AiCommanderApp::secondary_viewport(closed_id);
+        plant(&mut app, closed_vp);
+        app.window_mgr.close_window(1);
+        frame(&mut app, &ctx, egui::Modifiers::NONE);
+        assert_eq!(app.window_mgr.windows.len(), 1);
+        assert!(
+            !app.live_touch_ids.contains_key(&closed_vp),
+            "closing a secondary window left its live touch ids"
+        );
+        assert!(
+            !app.abandoned_touch_ids.contains_key(&closed_vp),
+            "closing a secondary window left its abandoned touch ids"
+        );
+
+        app.open_window(0, None);
+        app.open_window(0, None);
+        let new_root = app.window_mgr.windows[1].window_id;
+        let stays = app.window_mgr.windows[2].window_id;
+        let new_root_vp = AiCommanderApp::secondary_viewport(new_root);
+        let stays_vp = AiCommanderApp::secondary_viewport(stays);
+        plant(&mut app, new_root_vp);
+        plant(&mut app, stays_vp);
+        app.close_root(&ctx);
+        assert_eq!(app.window_mgr.windows[0].window_id, new_root);
+        assert!(
+            !app.live_touch_ids.contains_key(&new_root_vp),
+            "handing over the root left the new root's live touch ids"
+        );
+        assert!(
+            !app.abandoned_touch_ids.contains_key(&new_root_vp),
+            "handing over the root left the new root's abandoned touch ids"
+        );
+        assert!(
+            app.live_touch_ids.contains_key(&stays_vp),
+            "the window that stayed secondary lost its live touch ids"
+        );
+        assert!(
+            app.abandoned_touch_ids.contains_key(&stays_vp),
+            "the window that stayed secondary lost its abandoned touch ids"
+        );
     }
 
     /// winit's touch cancel sends `PointerGone` and does not release the button.
