@@ -472,6 +472,9 @@ pub struct CommanderWindow {
     pub panes: [PaneState; 2],
     /// `0` or `1`. A single pane on screen uses `0`.
     pub active_pane: usize,
+    /// One pane is on screen. The active pane then stays on `0`, including
+    /// after a tab is carried onto the pane that is not drawn.
+    pub single_pane: bool,
     pub open: bool,
 }
 
@@ -482,6 +485,7 @@ impl CommanderWindow {
             title,
             panes: [PaneState::new(left_tab), PaneState::new(right_tab)],
             active_pane: 0,
+            single_pane: false,
             open: true,
         }
     }
@@ -492,12 +496,22 @@ impl CommanderWindow {
     }
 
     pub fn active_pane(&self) -> &PaneState {
-        &self.panes[self.active_pane.min(1)]
+        &self.panes[self.shown_pane()]
     }
 
     pub fn active_pane_mut(&mut self) -> &mut PaneState {
-        self.active_pane = self.active_pane.min(1);
-        &mut self.panes[self.active_pane]
+        let idx = self.shown_pane();
+        self.active_pane = idx;
+        &mut self.panes[idx]
+    }
+
+    /// The pane a read or a cursor move may touch. One pane on screen is `0`.
+    fn shown_pane(&self) -> usize {
+        if self.single_pane {
+            0
+        } else {
+            self.active_pane.min(1)
+        }
     }
 
     /// The other pane, when both panes are on screen.
@@ -667,7 +681,10 @@ impl WindowManager {
         }
 
         win.panes[to_pane].add_tab(moved_tab);
-        win.active_pane = to_pane;
+        // The tab may land on the pane that is not drawn. The active pane stays
+        // on the one the user can see, or the next Quick Look key edits the
+        // hidden list.
+        win.active_pane = if win.single_pane { 0 } else { to_pane };
         true
     }
 
