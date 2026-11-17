@@ -385,16 +385,21 @@ const LIST_DRAG_SPEED: f32 = 720.0;
 
 /// Same distance egui uses for `max_click_dist` (6px). A press that stays
 /// inside it is a click no matter how long it is held. A mouse that leaves
-/// it is a drag on that frame. The 0.8s `max_click_duration` is not used.
+/// it is a drag on that frame.
 const LIST_CLICK_DISTANCE: f32 = 6.0;
 
-/// Desktop Windows press-and-hold. The touch visual-feedback guideline shows
-/// the context menu, or the self-revealing interaction, after about 2000 ms:
+/// A touch that moves before this scrolls. A touch that moves after it is a drag.
+/// This is egui's default `max_click_duration` (0.8s). The mouse still uses that
+/// default for its own click. A touch does not: while a finger is down,
+/// [`AiCommanderApp::arm_touch_menu_delay`] sets the long-touch to
+/// [`TOUCH_STILL_BEFORE_MENU`].
+const TOUCH_HOLD_BEFORE_DRAG: f64 = 0.8;
+
+/// A touch that stays still longer than this opens the row menu. egui treats a
+/// long-touch as a secondary click when the hold exceeds `max_click_duration`
+/// (`>`), so the menu appears on the first frame after 2.0s.
 /// <https://learn.microsoft.com/en-us/previous-versions/windows/jj883710(v=win.10)>
-/// A touch that moves before this scrolls the list. A touch that waits and
-/// then moves is a drag. The embedded `GID_HOLD` default of 901 ms is a
-/// different platform and is not used here.
-const TOUCH_HOLD_BEFORE_DRAG: f64 = 2.0;
+const TOUCH_STILL_BEFORE_MENU: f64 = 2.0;
 
 /// Which file list is on screen. Passed together so a paint call stays small.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3691,11 +3696,6 @@ impl AiCommanderApp {
                 ui.ctx().request_repaint();
             }
             let mut row_clicked = false;
-            // Set on an earlier frame. The press frame itself is too short for
-            // egui's touch long-press, which is what opens a context menu.
-            let press_on_this_pane = self.list_press.as_ref().is_some_and(|press| {
-                press.place.window_id == window_id && press.place.pane_idx == pane_idx
-            });
             let list_shown =
                 list_scroll.show_rows(ui, row_h, entries_snapshot.len(), |ui, row_range| {
                     for idx in row_range {
@@ -3777,12 +3777,11 @@ impl AiCommanderApp {
                             // A row already in the selection keeps the whole set.
                             // Any other row becomes the only selection, and every
                             // action below reads that same set.
-                            // A drag does not open this menu. Neither does the press that is
-                            // still deciding: egui turns a still touch into a secondary
-                            // click after 0.8s, and that would select the row.
+                            // A drag does not open this menu. A still touch does, once egui's
+                            // long-touch fires. That wait is 2s while a finger is down,
+                            // and the menu's `prepare_context_row` selects an unselected row.
                             let menu_blocked = self.list_drag_cancelled
-                                || list_drag_is(&self.list_drag, window_id, pane_idx)
-                                || press_on_this_pane;
+                                || list_drag_is(&self.list_drag, window_id, pane_idx);
                             if !menu_blocked {
                                 resp.context_menu(|ui| {
                                     tab.prepare_context_row(idx);
@@ -5614,8 +5613,29 @@ impl AiCommanderApp {
         }
     }
 
+    /// egui turns a still touch into a secondary click when the hold exceeds
+    /// `max_click_duration` (default 0.8s). A finger waits 2s for that menu and
+    /// uses 0.8s only to choose scroll or drag, so the long-touch is delayed
+    /// while a touch is down and restored when it is not.
+    ///
+    /// A pen is not a separate event. winit's `Touch` and egui's `Event::Touch`
+    /// carry a device id, a touch id, a phase, a position and a force, and no
+    /// tool kind. A pen the platform delivers as a touch takes this same path.
+    /// The value is read at the start of the next frame.
+    fn arm_touch_menu_delay(&self, ctx: &egui::Context) {
+        let touching = ctx.input(|i| i.any_touches());
+        ctx.options_mut(|options| {
+            options.input_options.max_click_duration = if touching {
+                TOUCH_STILL_BEFORE_MENU
+            } else {
+                0.8
+            };
+        });
+    }
+
     /// One frame of the app; [`eframe::App::update`] without the frame handle.
     fn frame(&mut self, ctx: &egui::Context) {
+        self.arm_touch_menu_delay(ctx);
         // The built-in light or dark theme follows the system's setting, if chosen.
         let system_change = crate::theme::system_theme_change(&self.config, ctx.system_theme());
         if let Some(theme) = system_change.clone() {
@@ -14928,10 +14948,10 @@ mod drag_selection_tests {
         );
     }
 
-    /// A touch that moves at once scrolls. Holding it for 1s, still under the
-    /// 2s press-and-hold, scrolls too.
+    /// A touch that moves at once scrolls. A touch held past the 0.8s hold, then
+    /// moved, is a drag and the list does not scroll.
     #[test]
-    fn a_touch_that_moves_before_two_seconds_scrolls() {
+    fn a_touch_that_moves_at_once_scrolls_and_after_the_hold_drags() {
         let (_tmp, mut app) = files();
         let ctx = egui::Context::default();
         let before = scroll_to(&mut app, &ctx, OFFSET);
@@ -14955,15 +14975,16 @@ mod drag_selection_tests {
         press_toward(&mut app, &ctx, from, to, true, 1.0);
         let held = list_view(&app, &ctx);
         assert!(
-            (held.offset - (again.offset - 40.0)).abs() < 1.0,
-            "a 1s touch moved the offset from {} to {}",
+            (held.offset - again.offset).abs() < 1.0,
+            "a 1s touch scrolled from {} to {}",
             again.offset,
             held.offset
         );
-        assert_eq!(marked(&app), Vec::<String>::new());
+        assert_eq!(marked(&app), ["0011.txt", "0012.txt"]);
+        assert_eq!(cursor(&app), "0012.txt");
     }
 
-    /// A touch held for the 2s press-and-hold, then moved, is a drag.
+    /// A touch held for the 2s menu wait, then moved, is a drag.
     #[test]
     fn a_touch_held_for_two_seconds_then_moved_selects() {
         let (_tmp, mut app) = files();
@@ -15015,6 +15036,61 @@ mod drag_selection_tests {
             marked(&app),
             ["0011.txt", "0012.txt", "0013.txt", "0014.txt"]
         );
+        assert_ne!(
+            app.status_text,
+            "폴더 목록이 바뀌어 드래그 선택을 취소했습니다"
+        );
+    }
+
+    /// Size and modified time are not part of the listing epoch. The drag goes on.
+    #[test]
+    fn a_refresh_that_changes_only_size_and_mtime_keeps_the_drag() {
+        let (tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let middle = date_center(row_rect(&mut app, &ctx, "0012.txt"));
+        press_toward(&mut app, &ctx, from, middle, false, 0.0);
+        assert_eq!(marked(&app), ["0011.txt", "0012.txt"]);
+        let path = tmp.path().join("files").join("0011.txt");
+        std::fs::write(&path, b"much-longer-than-x").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+            )
+            .unwrap();
+        let show_hidden = app.config.layout.show_hidden_files;
+        let epoch = app.window_mgr.windows[0].panes[0]
+            .active_tab()
+            .listing_epoch;
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(show_hidden);
+        assert_eq!(
+            app.window_mgr.windows[0].panes[0]
+                .active_tab()
+                .listing_epoch,
+            epoch
+        );
+        let end = date_center(row_rect(&mut app, &ctx, "0014.txt"));
+        let time = ctx.input(|i| i.time) + 0.05;
+        let _ = ctx.run(
+            input(
+                vec![egui::Event::PointerMoved(end)],
+                egui::Modifiers::NONE,
+                time,
+            ),
+            |ctx| app.frame(ctx),
+        );
+        release_at(&mut app, &ctx, end, false);
+        assert_eq!(
+            marked(&app),
+            ["0011.txt", "0012.txt", "0013.txt", "0014.txt"]
+        );
+        assert_eq!(cursor(&app), "0014.txt");
         assert_ne!(
             app.status_text,
             "폴더 목록이 바뀌어 드래그 선택을 취소했습니다"
@@ -15389,27 +15465,27 @@ mod drag_selection_tests {
         assert!((after.offset - before.offset).abs() < 1.0);
     }
 
-    /// 1.99s after the touch press is still a scroll.
+    /// 0.79s after the touch press is still a scroll.
     #[test]
-    fn a_touch_move_just_before_two_seconds_scrolls() {
+    fn a_touch_move_just_before_the_hold_scrolls() {
         let (_tmp, mut app) = files();
         let ctx = egui::Context::default();
         let before = scroll_to(&mut app, &ctx, OFFSET);
         let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
-        press_then_shift(&mut app, &ctx, from, 40.0, true, 1.99);
+        press_then_shift(&mut app, &ctx, from, 40.0, true, 0.79);
         let scrolled = list_view(&app, &ctx);
         assert!((scrolled.offset - (before.offset - 40.0)).abs() < 1.0);
         assert_eq!(marked(&app), Vec::<String>::new());
     }
 
-    /// At 2.0s the same move is a drag.
+    /// 0.81s after the touch press the same move is a drag.
     #[test]
-    fn a_touch_move_at_two_seconds_starts_the_drag() {
+    fn a_touch_move_just_after_the_hold_starts_the_drag() {
         let (_tmp, mut app) = files();
         let ctx = egui::Context::default();
         let before = scroll_to(&mut app, &ctx, OFFSET);
         let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
-        press_then_shift(&mut app, &ctx, from, 40.0, true, 2.0);
+        press_then_shift(&mut app, &ctx, from, 40.0, true, 0.81);
         assert_eq!(marked(&app), ["0011.txt", "0012.txt"]);
         assert_eq!(cursor(&app), "0012.txt");
         let after = list_view(&app, &ctx);
@@ -15549,5 +15625,150 @@ mod drag_selection_tests {
             app.status_text,
             "폴더 목록이 바뀌어 드래그 선택을 취소했습니다"
         );
+    }
+
+    fn menu_names(app: &AiCommanderApp, update: &egui::accesskit::TreeUpdate) -> (bool, bool) {
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let delete = i18n.fn_f8_delete();
+        let rename = i18n.dlg_rename();
+        let mut has_delete = false;
+        let mut has_rename = false;
+        for (_, node) in &update.nodes {
+            has_delete |= node.name() == Some(delete);
+            has_rename |= node.name() == Some(rename);
+        }
+        (has_delete, has_rename)
+    }
+
+    /// A still touch selects an unselected file and opens its menu after 2s.
+    /// The next frame, with the finger still down, keeps that menu and that file.
+    #[test]
+    fn a_still_touch_opens_the_menu_after_two_seconds_and_keeps_it() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let at = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        ctx.enable_accesskit();
+        let mut time = ctx.input(|i| i.time);
+        let mut step = |app: &mut AiCommanderApp, events: Vec<egui::Event>, dt: f64| {
+            time += dt;
+            let update = ctx
+                .run(input(events, egui::Modifiers::NONE, time), |ctx| {
+                    app.frame(ctx)
+                })
+                .platform_output
+                .accesskit_update
+                .expect("AccessKit is on");
+            let (delete, rename) = menu_names(app, &update);
+            (delete, rename, marked(app), cursor(app))
+        };
+        let still = vec![
+            touch_at(egui::TouchPhase::Move, at),
+            egui::Event::PointerMoved(at),
+        ];
+        step(
+            &mut app,
+            vec![
+                touch_at(egui::TouchPhase::Start, at),
+                egui::Event::PointerMoved(at),
+                primary_button(at, true),
+            ],
+            0.05,
+        );
+        let early = step(&mut app, still.clone(), 1.9);
+        assert!(!early.0 && !early.1, "menu opened before 2s: {early:?}");
+        assert_eq!(early.2, Vec::<String>::new());
+        let opened = step(&mut app, still.clone(), 0.2);
+        assert!(opened.0, "delete is missing after 2s: {opened:?}");
+        assert!(opened.1, "rename is missing after 2s: {opened:?}");
+        assert_eq!(opened.2, ["0001.txt"]);
+        assert_eq!(opened.3, "0001.txt");
+        let next = step(&mut app, still, 0.05);
+        assert!(next.0 && next.1, "menu closed on the next frame: {next:?}");
+        assert_eq!(next.2, ["0001.txt"]);
+        assert_eq!(next.3, "0001.txt");
+    }
+
+    /// A still touch on a file that is already selected keeps the whole set.
+    #[test]
+    fn a_still_touch_on_a_selected_file_keeps_the_set() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let first = entry_index(&app, 0, "0000.txt");
+        let second = entry_index(&app, 0, "0001.txt");
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(first, false, false);
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(second, false, true);
+        assert_eq!(marked(&app), ["0000.txt", "0001.txt"]);
+        let at = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        ctx.enable_accesskit();
+        let mut time = ctx.input(|i| i.time);
+        let press = vec![
+            touch_at(egui::TouchPhase::Start, at),
+            egui::Event::PointerMoved(at),
+            primary_button(at, true),
+        ];
+        time += 0.05;
+        let _ = ctx.run(input(press, egui::Modifiers::NONE, time), |ctx| {
+            app.frame(ctx)
+        });
+        time += 2.1;
+        let update = ctx
+            .run(
+                input(
+                    vec![
+                        touch_at(egui::TouchPhase::Move, at),
+                        egui::Event::PointerMoved(at),
+                    ],
+                    egui::Modifiers::NONE,
+                    time,
+                ),
+                |ctx| app.frame(ctx),
+            )
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let (delete, rename) = menu_names(&app, &update);
+        assert!(delete, "the set's menu has no delete");
+        assert!(!rename, "rename is for one file");
+        assert_eq!(marked(&app), ["0000.txt", "0001.txt"]);
+        assert_eq!(cursor(&app), "0001.txt");
+    }
+
+    /// Once the touch drag has started, waiting past 2s does not open the menu.
+    #[test]
+    fn a_touch_drag_does_not_open_the_menu_after_two_seconds() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        press_then_shift(&mut app, &ctx, from, 40.0, true, 0.81);
+        assert_eq!(marked(&app), ["0011.txt", "0012.txt"]);
+        ctx.enable_accesskit();
+        let at = egui::pos2(from.x, from.y + 40.0);
+        let time = ctx.input(|i| i.time) + 1.5;
+        let update = ctx
+            .run(
+                input(
+                    vec![
+                        egui::Event::PointerMoved(at),
+                        touch_at(egui::TouchPhase::Move, at),
+                    ],
+                    egui::Modifiers::NONE,
+                    time,
+                ),
+                |ctx| app.frame(ctx),
+            )
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let (delete, rename) = menu_names(&app, &update);
+        assert!(!delete && !rename, "menu opened after the drag");
+        assert_eq!(marked(&app), ["0011.txt", "0012.txt"]);
+        assert_eq!(cursor(&app), "0012.txt");
     }
 }
