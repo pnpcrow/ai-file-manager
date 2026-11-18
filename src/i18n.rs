@@ -170,15 +170,197 @@ impl I18n {
         }
     }
 
-    pub fn fn_f6_move(&self) -> &'static str {
+    pub fn fn_f6_cut(&self) -> &'static str {
         match self.lang {
-            Language::Korean => "F6 이동/이름변경",
-            Language::English => "F6 Move/Rename",
-            Language::Japanese => "F6 移動/名前変更",
-            Language::ChineseSimplified => "F6 移动/重命名",
-            Language::Spanish => "F6 Mover/Renombrar",
-            Language::German => "F6 Bewegen/Umbenennen",
+            Language::Korean => "F6 잘라내기",
+            Language::English => "F6 Cut",
+            Language::Japanese => "F6 切り取り",
+            Language::ChineseSimplified => "F6 剪切",
+            Language::Spanish => "F6 Cortar",
+            Language::German => "F6 Ausschneiden",
         }
+    }
+
+    /// Edit menu and the file-list menu. F5 and Ctrl+C are the same copy.
+    pub fn menu_copy(&self) -> &'static str {
+        self.pick([
+            "복사 (F5 / Ctrl+C)",
+            "Copy (F5 / Ctrl+C)",
+            "コピー (F5 / Ctrl+C)",
+            "复制 (F5 / Ctrl+C)",
+            "Copiar (F5 / Ctrl+C)",
+            "Kopieren (F5 / Strg+C)",
+        ])
+    }
+
+    /// F6 and Ctrl+X put the selection on the clipboard as a cut.
+    pub fn menu_cut(&self) -> &'static str {
+        self.pick([
+            "잘라내기 (F6 / Ctrl+X)",
+            "Cut (F6 / Ctrl+X)",
+            "切り取り (F6 / Ctrl+X)",
+            "剪切 (F6 / Ctrl+X)",
+            "Cortar (F6 / Ctrl+X)",
+            "Ausschneiden (F6 / Strg+X)",
+        ])
+    }
+
+    /// Ctrl+V pastes into the folder of the active pane.
+    pub fn menu_paste(&self) -> &'static str {
+        self.pick([
+            "붙여넣기 (Ctrl+V)",
+            "Paste (Ctrl+V)",
+            "貼り付け (Ctrl+V)",
+            "粘贴 (Ctrl+V)",
+            "Pegar (Ctrl+V)",
+            "Einfügen (Strg+V)",
+        ])
+    }
+
+    /// Ctrl+F5, the direct copy F5 used to do.
+    pub fn menu_copy_to_other_tab(&self) -> &'static str {
+        self.pick([
+            "옆 탭으로 복사 (Ctrl+F5)",
+            "Copy to the Other Tab (Ctrl+F5)",
+            "隣のタブへコピー (Ctrl+F5)",
+            "复制到旁边的标签页 (Ctrl+F5)",
+            "Copiar a la otra pestaña (Ctrl+F5)",
+            "In den anderen Tab kopieren (Strg+F5)",
+        ])
+    }
+
+    /// Ctrl+F6, the direct move F6 used to do.
+    pub fn menu_move_to_other_tab(&self) -> &'static str {
+        self.pick([
+            "옆 탭으로 이동 (Ctrl+F6)",
+            "Move to the Other Tab (Ctrl+F6)",
+            "隣のタブへ移動 (Ctrl+F6)",
+            "移动到旁边的标签页 (Ctrl+F6)",
+            "Mover a la otra pestaña (Ctrl+F6)",
+            "In den anderen Tab verschieben (Strg+F6)",
+        ])
+    }
+
+    pub fn status_clipboard_copied(&self, count: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("클립보드에 {count}개 항목을 복사했습니다"),
+            Language::English => format!("Copied {count} item(s) to the clipboard"),
+            Language::Japanese => format!("クリップボードに {count} 件コピーしました"),
+            Language::ChineseSimplified => format!("已将 {count} 个项目复制到剪贴板"),
+            Language::Spanish => format!("Se copiaron {count} elementos al portapapeles"),
+            Language::German => format!("{count} Elemente in die Zwischenablage kopiert"),
+        }
+    }
+
+    pub fn status_clipboard_cut(&self, count: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("클립보드에 {count}개 항목을 잘라 냈습니다"),
+            Language::English => format!("Cut {count} item(s) to the clipboard"),
+            Language::Japanese => format!("クリップボードに {count} 件切り取りました"),
+            Language::ChineseSimplified => format!("已将 {count} 个项目剪切到剪贴板"),
+            Language::Spanish => format!("Se cortaron {count} elementos al portapapeles"),
+            Language::German => format!("{count} Elemente in die Zwischenablage ausgeschnitten"),
+        }
+    }
+
+    pub fn status_clipboard_empty(&self) -> &'static str {
+        self.pick([
+            "클립보드에 붙여넣을 파일이 없습니다",
+            "The clipboard has no files to paste",
+            "クリップボードに貼り付けるファイルがありません",
+            "剪贴板中没有可粘贴的文件",
+            "El portapapeles no tiene archivos para pegar",
+            "Die Zwischenablage enthält keine Dateien zum Einfügen",
+        ])
+    }
+
+    /// A folder was pasted or moved onto itself or into a folder inside it.
+    pub fn status_copy_into_itself(&self) -> &'static str {
+        self.pick([
+            "폴더를 자기 자신이나 그 안에 있는 폴더로는 복사하거나 옮길 수 없습니다",
+            "A folder cannot be copied or moved into itself or into a folder inside it",
+            "フォルダーを自分自身やその中のフォルダーへコピー・移動することはできません",
+            "不能将文件夹复制或移动到自身或其内部的文件夹",
+            "No se puede copiar ni mover una carpeta a sí misma ni a una carpeta que está dentro",
+            "Ein Ordner kann nicht in sich selbst oder in einen Unterordner kopiert oder verschoben werden",
+        ])
+    }
+
+    pub fn status_clipboard_failed(&self) -> &'static str {
+        self.pick([
+            "클립보드를 열지 못했습니다",
+            "Could not use the clipboard",
+            "クリップボードを使えませんでした",
+            "无法使用剪贴板",
+            "No se pudo usar el portapapeles",
+            "Die Zwischenablage ließ sich nicht verwenden",
+        ])
+    }
+
+    /// `Failed to create {path}` from a copy that could not make a parent.
+    pub fn failed_to_create(&self, path: &str) -> String {
+        match self.lang {
+            Language::Korean => format!("만들지 못했습니다: {path}"),
+            Language::English => format!("Failed to create {path}"),
+            Language::Japanese => format!("作成できませんでした: {path}"),
+            Language::ChineseSimplified => format!("未能创建: {path}"),
+            Language::Spanish => format!("No se pudo crear: {path}"),
+            Language::German => format!("Erstellen fehlgeschlagen: {path}"),
+        }
+    }
+
+    /// `Failed to refresh the link copy lock {path}` when the lock time
+    /// could not be moved. The operating-system sentence is appended by
+    /// [`Self::copy_error`] and is not part of this phrase.
+    pub fn failed_to_refresh_lock(&self, path: &str) -> String {
+        match self.lang {
+            Language::Korean => format!("링크 복사 락 시간을 고치지 못했습니다: {path}"),
+            Language::English => format!("Failed to refresh the link copy lock {path}"),
+            Language::Japanese => format!("リンクコピーのロック時刻を更新できませんでした: {path}"),
+            Language::ChineseSimplified => format!("未能更新链接复制锁的时间: {path}"),
+            Language::Spanish => {
+                format!("No se pudo actualizar la hora del bloqueo de la copia de enlace: {path}")
+            }
+            Language::German => {
+                format!("Die Zeit der Link-Kopie-Sperre ließ sich nicht aktualisieren: {path}")
+            }
+        }
+    }
+
+    /// `No free name beside {path}` when every keep-both suffix is taken.
+    pub fn no_free_name_beside(&self, path: &str) -> String {
+        match self.lang {
+            Language::Korean => format!("{path} 옆에 빈 이름이 없습니다"),
+            Language::English => format!("No free name beside {path}"),
+            Language::Japanese => format!("{path} の隣に空いている名前がありません"),
+            Language::ChineseSimplified => format!("{path} 旁边没有空余的名字"),
+            Language::Spanish => format!("No hay un nombre libre junto a {path}"),
+            Language::German => format!("Kein freier Name neben {path}"),
+        }
+    }
+
+    /// App phrases in a copy error, in this language. A create failure and a
+    /// failed lock refresh pass the path and the operating-system sentence
+    /// separately. The sentence stays as the engine received it.
+    pub fn copy_error(&self, err: &crate::fs_engine::CopyReport) -> String {
+        if let Some((path, os_err)) = err.failed_create() {
+            let phrase = self.failed_to_create(path);
+            if os_err.is_empty() {
+                return phrase;
+            }
+            return format!("{phrase}: {os_err}");
+        }
+        if let Some((path, os_err)) = err.failed_refresh_lock() {
+            let phrase = self.failed_to_refresh_lock(path);
+            if os_err.is_empty() {
+                return phrase;
+            }
+            return format!("{phrase}: {os_err}");
+        }
+        if let Some(path) = err.strip_prefix("No free name beside ") {
+            return self.no_free_name_beside(path);
+        }
+        err.to_string()
     }
 
     pub fn fn_f7_mkdir(&self) -> &'static str {
@@ -2708,6 +2890,87 @@ mod u2_tests {
         Language::German,
     ];
 
+    fn report_with_decoy(path: &str, os: &str) -> crate::fs_engine::CopyReport {
+        let io_err = std::io::Error::other(os);
+        let mut report =
+            crate::fs_engine::CopyReport::create_for_test(std::path::Path::new(path), &io_err);
+        // The display text is not what the translation reads. A split of this
+        // text would put part of the sentence into the path, or the reverse.
+        report.set_text(format!("Failed to create decoy: path: {os}"));
+        report
+    }
+
+    #[test]
+    fn a_colon_in_a_create_path_stays_with_the_path() {
+        let path = "/tmp/blocked: side";
+        let os = "File exists (os error 17)";
+        let report = report_with_decoy(path, os);
+        let (got_path, got_os) = report.failed_create().unwrap();
+        assert_eq!(got_path, path);
+        assert_eq!(got_os, os);
+        for lang in ALL {
+            let i18n = I18n::new(lang);
+            let text = i18n.copy_error(&report);
+            let phrase = i18n.failed_to_create(path);
+            assert_eq!(text, format!("{phrase}: {os}"), "{lang:?} {text}");
+            assert!(!text.contains("decoy"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_colon_in_the_os_sentence_stays_with_the_sentence() {
+        let path = "/tmp/blocked";
+        let sentences = [
+            "Too many references: cannot splice",
+            "Logon failure: the user has not been granted the requested logon type at this computer.",
+        ];
+        for os in sentences {
+            let report = report_with_decoy(path, os);
+            let (got_path, got_os) = report.failed_create().unwrap();
+            assert_eq!(got_path, path);
+            assert_eq!(got_os, os);
+            for lang in ALL {
+                let i18n = I18n::new(lang);
+                let text = i18n.copy_error(&report);
+                let phrase = i18n.failed_to_create(path);
+                assert_eq!(text, format!("{phrase}: {os}"), "{lang:?} {text}");
+                assert!(!text.contains("decoy"), "{text}");
+            }
+        }
+    }
+
+    /// A failed lock refresh keeps the path and the operating-system sentence
+    /// in separate fields. Splitting the display text on `: ` would put the
+    /// colon in the path, or the colon in the sentence, on the wrong side.
+    /// Korean (and the other five languages) use the stored fields.
+    #[test]
+    fn a_lock_refresh_keeps_a_colon_with_its_side() {
+        let path = "/tmp/blocked: side.lock";
+        let os = "lock time: extra";
+        let err = std::io::Error::other(os);
+        let mut report =
+            crate::fs_engine::CopyReport::refresh_lock_for_test(std::path::Path::new(path), &err);
+        report.set_text("Failed to refresh the link copy lock decoy: path: lock time: extra");
+        let (got_path, got_os) = report.failed_refresh_lock().unwrap();
+        assert_eq!(got_path, path);
+        assert_eq!(got_os, os);
+        for lang in ALL {
+            let i18n = I18n::new(lang);
+            let text = i18n.copy_error(&report);
+            let phrase = i18n.failed_to_refresh_lock(path);
+            assert_eq!(text, format!("{phrase}: {os}"), "{lang:?} {text}");
+            assert!(!text.contains("decoy"), "{text}");
+        }
+        let korean = I18n::new(Language::Korean).copy_error(&report);
+        assert!(
+            korean.starts_with("링크 복사 락 시간을 고치지 못했습니다:"),
+            "{korean}"
+        );
+        assert!(!korean.contains("Failed to refresh"), "{korean}");
+        assert!(korean.contains(path), "{korean}");
+        assert!(korean.ends_with(os), "{korean}");
+    }
+
     #[test]
     fn the_wrong_endpoint_note_is_distinct_in_every_language() {
         let notes: Vec<&str> = ALL
@@ -3432,6 +3695,61 @@ mod u2_tests {
             for b in &kept[i + 1..] {
                 assert_ne!(a, b);
             }
+        }
+    }
+
+    /// Menu labels name the keys that actually perform them.
+    #[test]
+    fn clipboard_menus_name_the_keys_they_run() {
+        for lang in Language::all() {
+            let i18n = I18n::new(*lang);
+            let ctrl = if *lang == Language::German {
+                "Strg"
+            } else {
+                "Ctrl"
+            };
+            let copy = i18n.menu_copy();
+            let cut = i18n.menu_cut();
+            let paste = i18n.menu_paste();
+            let copy_tab = i18n.menu_copy_to_other_tab();
+            let move_tab = i18n.menu_move_to_other_tab();
+            assert!(copy.contains("F5"), "{lang:?} {copy}");
+            assert!(copy.contains(&format!("{ctrl}+C")), "{lang:?} {copy}");
+            assert!(cut.contains("F6"), "{lang:?} {cut}");
+            assert!(cut.contains(&format!("{ctrl}+X")), "{lang:?} {cut}");
+            assert!(paste.contains(&format!("{ctrl}+V")), "{lang:?} {paste}");
+            assert!(
+                !paste.contains("F5") && !paste.contains("F6"),
+                "{lang:?} {paste}"
+            );
+            assert!(
+                copy_tab.contains(&format!("{ctrl}+F5")),
+                "{lang:?} {copy_tab}"
+            );
+            assert!(
+                move_tab.contains(&format!("{ctrl}+F6")),
+                "{lang:?} {move_tab}"
+            );
+            assert!(i18n.fn_f5_copy().contains("F5"), "{lang:?}");
+            assert!(i18n.fn_f6_cut().contains("F6"), "{lang:?}");
+            assert!(!move_tab.contains("Rename") && !move_tab.contains("이름변경"));
+            assert!(!move_tab.contains("Renombrar") && !move_tab.contains("Umbenennen"));
+            assert!(!move_tab.contains("名前変更") && !move_tab.contains("重命名"));
+        }
+        let into_itself = [
+            "폴더를 자기 자신이나 그 안에 있는 폴더로는 복사하거나 옮길 수 없습니다",
+            "A folder cannot be copied or moved into itself or into a folder inside it",
+            "フォルダーを自分自身やその中のフォルダーへコピー・移動することはできません",
+            "不能将文件夹复制或移动到自身或其内部的文件夹",
+            "No se puede copiar ni mover una carpeta a sí misma ni a una carpeta que está dentro",
+            "Ein Ordner kann nicht in sich selbst oder in einen Unterordner kopiert oder verschoben werden",
+        ];
+        for (index, lang) in ALL.iter().enumerate() {
+            assert_eq!(
+                I18n::new(*lang).status_copy_into_itself(),
+                into_itself[index],
+                "{lang:?}"
+            );
         }
     }
 }

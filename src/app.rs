@@ -4,6 +4,7 @@ use crate::config::{
     AppConfig, BuiltInMenuSection, CustomMenuCommandType, DockPosition, Language, LegacyKeyChoice,
     PaneOrientation, ToolbarActionKind,
 };
+use crate::file_clipboard::{self, ClipboardOp};
 use crate::fs_engine::{
     combine_file_parts, compare_directories, compare_two_files, compute_checksums,
     copy_path_recursive, create_directory, create_empty_or_text_file, delete_path, format_bytes,
@@ -59,7 +60,7 @@ fn apply_directory_sync(
     entries: &[DirSyncEntry],
     left_dir: &Path,
     right_dir: &Path,
-) -> (usize, Vec<String>) {
+) -> (usize, Vec<crate::fs_engine::CopyReport>) {
     let mut synced = 0usize;
     let mut errors = Vec::new();
     for entry in entries {
@@ -284,6 +285,18 @@ enum DeferredPaneAction {
         pane: usize,
         sources: Vec<PathBuf>,
     },
+    /// F5 / Ctrl+C. The paths are the selection from the click.
+    CopyToClipboard {
+        sources: Vec<PathBuf>,
+    },
+    /// F6 / Ctrl+X.
+    CutToClipboard {
+        sources: Vec<PathBuf>,
+    },
+    /// Ctrl+V. `dest` is the folder of the pane the menu was opened on.
+    PasteInto {
+        dest: PathBuf,
+    },
     StartRename(PathBuf, String),
     ConfirmDelete {
         targets: Vec<PathBuf>,
@@ -356,6 +369,9 @@ pub struct AiCommanderApp {
     /// The file list's real [`egui::ScrollArea`] id and the viewport measured
     /// last frame. The id comes from [`egui::scroll_area::ScrollAreaOutput`].
     pane_list_view: HashMap<(usize, usize), PaneListView>,
+    /// A cut paste opened the conflict list. Cleared when that list is applied
+    /// if the clipboard still holds these paths and nothing failed.
+    cut_clear_after_apply: Option<CutClear>,
     /// Primary-button drag on a file list. `None` when the button is up.
     /// A name drag selects and moves nothing. A rubber band selects rows.
     list_drag: Option<ListDrag>,
@@ -394,13 +410,55 @@ pub struct AiCommanderApp {
     /// `None` when that clamp did not run. Tests read this.
     #[cfg(test)]
     pane_after_key_clamp: Option<usize>,
-    /// F5's key condition passed. Tests read this. The copy itself may still
-    /// return before touching a file.
+    /// The other-pane copy key passed. Tests read this. The copy itself may
+    /// still return before touching a file.
     #[cfg(test)]
     key_asked_copy: bool,
-    /// F6's key condition passed. Tests read this.
+    /// The other-pane move key passed. Tests read this.
     #[cfg(test)]
     key_asked_move: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static COPY_OR_MOVE_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn copy_or_move_calls() -> u32 {
+    COPY_OR_MOVE_CALLS.with(|calls| calls.get())
+}
+
+/// Paths of a cut that is waiting on the conflict list.
+#[derive(Clone)]
+struct CutClear {
+    paths: Vec<PathBuf>,
+    seen_applies: u64,
+    seen_cancels: u64,
+}
+
+/// F5/F6 and the clipboard chords. `key_pressed` ignores modifiers, so Ctrl
+/// is decided here and only one action is returned.
+fn pressed_pane_action(input: &egui::InputState) -> Option<file_clipboard::PaneAction> {
+    let mods = file_clipboard::KeyMods {
+        ctrl: input.modifiers.ctrl,
+        shift: input.modifiers.shift,
+        alt: input.modifiers.alt,
+    };
+    let key = if input.key_pressed(egui::Key::F5) {
+        file_clipboard::PaneKey::F5
+    } else if input.key_pressed(egui::Key::F6) {
+        file_clipboard::PaneKey::F6
+    } else if input.key_pressed(egui::Key::C) {
+        file_clipboard::PaneKey::C
+    } else if input.key_pressed(egui::Key::X) {
+        file_clipboard::PaneKey::X
+    } else if input.key_pressed(egui::Key::V) {
+        file_clipboard::PaneKey::V
+    } else {
+        return None;
+    };
+    file_clipboard::pane_action(key, mods)
 }
 
 /// The last frame's file-list viewport, used to page by the rows on screen
@@ -648,6 +706,7 @@ impl AiCommanderApp {
             announced_legacy_names: HashSet::new(),
             scroll_reveal: HashMap::new(),
             pane_list_view: HashMap::new(),
+            cut_clear_after_apply: None,
             list_drag: None,
             list_press: None,
             list_drag_cancelled: false,
@@ -878,8 +937,9 @@ impl AiCommanderApp {
     }
 
     /// The other pane's folder, for a new window and the AI panel.
-    /// One pane returns None: the folder that is not on screen is not a target.
-    /// Copy and move do not use this.
+    /// One pane returns None: the folder that is not on screen is not a target,
+    /// and it is not written into the prompt as an opposite folder.
+    /// A new window uses the folder on screen instead. Copy and move do not use this.
     pub fn target_dir(&self, win_idx: usize) -> Option<PathBuf> {
         if self.config.layout.pane_orientation == PaneOrientation::SinglePane {
             return None;
@@ -1171,10 +1231,12 @@ impl AiCommanderApp {
             .move_tab_between_panes(win_idx, pane_idx, tab_idx, other_pane, show_hidden);
     }
 
-    /// Copy (F5) or move (F6) from the active pane to the other one.
+    /// Ctrl+F5 copies and Ctrl+F6 moves into the other pane.
     /// One pane does nothing: there is no pane beside it.
     /// A file that is already at the destination goes through conflict analysis.
     pub fn perform_copy_or_move(&mut self, win_idx: usize, is_move: bool) {
+        #[cfg(test)]
+        COPY_OR_MOVE_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
         let Some(win) = self.window_mgr.windows.get(win_idx) else {
             return;
         };
@@ -1196,43 +1258,155 @@ impl AiCommanderApp {
         else {
             return;
         };
+        let _ = self.transfer_into(is_move, sources, dst_dir);
+    }
+
+    /// F5 / Ctrl+C, or F6 / Ctrl+X. An empty selection leaves the clipboard as it is.
+    fn put_selection_on_clipboard(&mut self, win_idx: usize, op: ClipboardOp) {
+        let Some(win) = self.window_mgr.windows.get(win_idx) else {
+            return;
+        };
+        let sources = win.active_pane().active_tab().actionable_paths();
+        self.put_paths_on_clipboard(op, sources);
+    }
+
+    fn put_paths_on_clipboard(&mut self, op: ClipboardOp, sources: Vec<PathBuf>) {
         if sources.is_empty() {
             return;
         }
-        let is_ko = self.config.language == Language::Korean;
+        let i18n = I18n::new(self.config.language);
+        match file_clipboard::set_files(&sources, op) {
+            Ok(()) => {
+                self.status_text = match op {
+                    ClipboardOp::Copy => i18n.status_clipboard_copied(sources.len()),
+                    ClipboardOp::Cut => i18n.status_clipboard_cut(sources.len()),
+                };
+            }
+            Err(_) => self.status_text = i18n.status_clipboard_failed().to_string(),
+        }
+    }
 
+    /// Ctrl+V. Files land in the active pane's folder.
+    fn paste_into_active(&mut self, win_idx: usize) {
+        let Some(win) = self.window_mgr.windows.get(win_idx) else {
+            return;
+        };
+        let dest = win.active_pane().active_tab().current_dir.clone();
+        self.paste_into(dest);
+    }
+
+    fn paste_into(&mut self, dest: PathBuf) {
+        let i18n = I18n::new(self.config.language);
+        let files = match file_clipboard::files() {
+            Ok(Some(files)) => files,
+            Ok(None) => {
+                self.status_text = i18n.status_clipboard_empty().to_string();
+                return;
+            }
+            Err(_) => {
+                self.status_text = i18n.status_clipboard_failed().to_string();
+                return;
+            }
+        };
+        let is_cut = files.op == ClipboardOp::Cut;
+        let paths = files.paths.clone();
+        let counts = self.transfer_into(is_cut, files.paths, dest);
+        match file_clipboard::cut_clipboard_after(is_cut, counts) {
+            file_clipboard::CutClipboard::ClearNow => {
+                self.cut_clear_after_apply = None;
+                let _ = file_clipboard::clear_if_cut_is(&paths);
+            }
+            file_clipboard::CutClipboard::AfterConflicts => {
+                self.cut_clear_after_apply = Some(CutClear {
+                    paths,
+                    seen_applies: self.needle3.conflict_applies(),
+                    seen_cancels: self.needle3.conflict_cancels(),
+                });
+            }
+            file_clipboard::CutClipboard::Keep => {}
+        }
+    }
+
+    /// After the conflict list from a cut paste has been applied, drop that
+    /// cut if the clipboard was not replaced and the apply did not fail.
+    fn finish_cut_clipboard(&mut self) {
+        self.finish_cut_clipboard_with(self.needle3.last_conflict_failures());
+    }
+
+    /// `failures` is the apply's failure count from before settle drops it.
+    fn finish_cut_clipboard_with(&mut self, failures: usize) {
+        let Some(pending) = self.cut_clear_after_apply.clone() else {
+            return;
+        };
+        // Cancel and a finished skip both end the cut. Sources that were not
+        // moved stay on disk, and this paste no longer carries them.
+        if self.needle3.conflict_cancels() != pending.seen_cancels {
+            self.cut_clear_after_apply = None;
+            let _ = file_clipboard::clear_if_cut_is(&pending.paths);
+            return;
+        }
+        if self.needle3.conflict_applies() == pending.seen_applies
+            || !self.needle3.pending_conflicts.is_empty()
+        {
+            return;
+        }
+        self.cut_clear_after_apply = None;
+        if failures == 0 {
+            let _ = file_clipboard::clear_if_cut_is(&pending.paths);
+        }
+    }
+
+    /// Copy or move `sources` into `dst_dir`. A name that is already there
+    /// goes through the same conflict list as a direct pane transfer.
+    fn transfer_into(
+        &mut self,
+        is_move: bool,
+        sources: Vec<PathBuf>,
+        dst_dir: PathBuf,
+    ) -> file_clipboard::TransferCounts {
+        let is_ko = self.config.language == Language::Korean;
+        let plan = file_clipboard::paste_plan(&sources, &dst_dir);
         let mut conflicts = Vec::new();
         let mut completed = 0usize;
+        let mut failed = 0usize;
+        let mut nested = 0usize;
         let mut link_errs = Vec::new();
+        let mut plain_errs = Vec::new();
         let i18n = I18n::new(self.config.language);
 
-        for src in sources {
-            let Some(fname) = src.file_name() else {
-                continue;
-            };
-            let dst = dst_dir.join(fname);
-            if src == dst {
+        for job in plan.jobs {
+            if crate::fs_engine::destination_is_inside_source(&job.source, &job.dest) {
+                nested += 1;
                 continue;
             }
-            if dst.exists() && self.config.ai.local_ai_auto_conflict_check {
-                conflicts.push(Needle3Engine::analyze_conflict(&src, &dst, is_move, is_ko));
+            if job.dest.exists() && self.config.ai.local_ai_auto_conflict_check {
+                conflicts.push(Needle3Engine::analyze_conflict(
+                    &job.source,
+                    &job.dest,
+                    is_move,
+                    is_ko,
+                ));
             } else {
                 let res = if is_move {
-                    move_path(&src, &dst)
+                    move_path(&job.source, &job.dest)
                 } else {
-                    copy_path_recursive(&src, &dst).map(|_| ())
+                    copy_path_recursive(&job.source, &job.dest).map(|_| ())
                 };
                 match res {
                     Ok(()) => completed += 1,
                     Err(err) => {
+                        failed += 1;
                         if link_copy_status_text(&i18n, &err, &[]).is_some() {
                             link_errs.push(err);
+                        } else {
+                            plain_errs.push(i18n.copy_error(&err));
                         }
                     }
                 }
             }
         }
 
+        let queued = conflicts.len();
         if !conflicts.is_empty() {
             self.needle3.pending_conflicts = conflicts;
             self.needle3.open_modal = true;
@@ -1247,6 +1421,17 @@ impl AiCommanderApp {
             };
             self.window_mgr
                 .refresh_all_windows(self.config.layout.show_hidden_files);
+        }
+        if nested > 0 {
+            let note = i18n.status_copy_into_itself();
+            if completed == 0 && queued == 0 && link_errs.is_empty() && failed == 0 {
+                self.status_text = note.to_string();
+            } else if !self.status_text.contains(note) {
+                if !self.status_text.is_empty() {
+                    self.status_text.push(' ');
+                }
+                self.status_text.push_str(note);
+            }
         }
         if !link_errs.is_empty() {
             let reports = if completed > 0 {
@@ -1267,6 +1452,22 @@ impl AiCommanderApp {
                     self.status_text.push_str(&notes);
                 }
             }
+        }
+        if !plain_errs.is_empty() {
+            let notes = plain_errs.join(" ");
+            if self.status_text.is_empty() {
+                self.status_text = notes;
+            } else {
+                self.status_text.push(' ');
+                self.status_text.push_str(&notes);
+            }
+        }
+        file_clipboard::TransferCounts {
+            completed,
+            conflicts: queued,
+            // A folder refused as inside itself is a failed item. A cut that
+            // moved something else must keep the clipboard.
+            failed: failed + nested,
         }
     }
 
@@ -1510,8 +1711,7 @@ impl AiCommanderApp {
         }
 
         let show_hidden = self.config.layout.show_hidden_files;
-        let mut trigger_copy = false;
-        let mut trigger_move = false;
+        let mut file_action = None;
         let mut asked_copy = false;
         let mut asked_move = false;
         let mut pane_right_after_keys: Option<usize> = None;
@@ -1537,14 +1737,19 @@ impl AiCommanderApp {
             if i.key_pressed(egui::Key::F4) {
                 trigger_edit_preview = true;
             }
-            // F5 and F6 copy to the other pane. One pane has no other pane.
-            if i.key_pressed(egui::Key::F5) && !single {
-                trigger_copy = true;
-                asked_copy = true;
-            }
-            if i.key_pressed(egui::Key::F6) && !single {
-                trigger_move = true;
-                asked_move = true;
+            if file_action.is_none() {
+                file_action = pressed_pane_action(i);
+                // Ctrl+F5 / Ctrl+F6 are the other-pane copy and move.
+                // One pane has no other pane, so those keys do not count.
+                match file_action {
+                    Some(file_clipboard::PaneAction::CopyToOtherPane) if !single => {
+                        asked_copy = true;
+                    }
+                    Some(file_clipboard::PaneAction::MoveToOtherPane) if !single => {
+                        asked_move = true;
+                    }
+                    _ => {}
+                }
             }
             if i.key_pressed(egui::Key::F7) {
                 trigger_mkdir = true;
@@ -1669,11 +1874,25 @@ impl AiCommanderApp {
                 self.open_quick_look(ctx, win_idx, &sel, true);
             }
         }
-        if trigger_copy {
-            self.perform_copy_or_move(win_idx, false);
-        }
-        if trigger_move {
-            self.perform_copy_or_move(win_idx, true);
+        match file_action {
+            Some(file_clipboard::PaneAction::Copy) => {
+                self.put_selection_on_clipboard(win_idx, ClipboardOp::Copy);
+            }
+            Some(file_clipboard::PaneAction::Cut) => {
+                self.put_selection_on_clipboard(win_idx, ClipboardOp::Cut);
+            }
+            Some(file_clipboard::PaneAction::Paste) => self.paste_into_active(win_idx),
+            Some(file_clipboard::PaneAction::CopyToOtherPane) if !single => {
+                self.perform_copy_or_move(win_idx, false);
+            }
+            Some(file_clipboard::PaneAction::MoveToOtherPane) if !single => {
+                self.perform_copy_or_move(win_idx, true);
+            }
+            Some(
+                file_clipboard::PaneAction::CopyToOtherPane
+                | file_clipboard::PaneAction::MoveToOtherPane,
+            ) => {}
+            None => {}
         }
         if trigger_mkdir {
             self.modal = ModalDialog::CreateFolder {
@@ -1817,7 +2036,7 @@ impl AiCommanderApp {
                 };
             }
             ToolbarActionKind::Copy => {
-                self.perform_copy_or_move(win_idx, false);
+                self.put_selection_on_clipboard(win_idx, ClipboardOp::Copy);
             }
             ToolbarActionKind::Move => {
                 self.perform_copy_or_move(win_idx, true);
@@ -2149,19 +2368,37 @@ impl AiCommanderApp {
                     }
                     BuiltInMenuSection::Edit => {
                         ui.menu_button(sec_item.section.name(&i18n), |ui| {
-                            ui.set_min_width(210.0);
-                            // Copy and move need the other pane. One pane leaves them off.
-                            let side_copy =
-                                self.config.layout.pane_orientation != PaneOrientation::SinglePane;
-                            if ui
-                                .add_enabled(side_copy, egui::Button::new(i18n.fn_f5_copy()))
-                                .clicked()
-                            {
+                            ui.set_min_width(280.0);
+                            if ui.button(i18n.menu_copy()).clicked() {
                                 pending_builtin_action = Some(ToolbarActionKind::Copy);
                                 ui.close_menu();
                             }
+                            if ui.button(i18n.menu_cut()).clicked() {
+                                self.put_selection_on_clipboard(win_idx, ClipboardOp::Cut);
+                                ui.close_menu();
+                            }
+                            if ui.button(i18n.menu_paste()).clicked() {
+                                self.paste_into_active(win_idx);
+                                ui.close_menu();
+                            }
+                            // The other tab is not there in one pane, so these stay off.
+                            let side_copy =
+                                self.config.layout.pane_orientation != PaneOrientation::SinglePane;
                             if ui
-                                .add_enabled(side_copy, egui::Button::new(i18n.fn_f6_move()))
+                                .add_enabled(
+                                    side_copy,
+                                    egui::Button::new(i18n.menu_copy_to_other_tab()),
+                                )
+                                .clicked()
+                            {
+                                self.perform_copy_or_move(win_idx, false);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .add_enabled(
+                                    side_copy,
+                                    egui::Button::new(i18n.menu_move_to_other_tab()),
+                                )
                                 .clicked()
                             {
                                 pending_builtin_action = Some(ToolbarActionKind::Move);
@@ -2822,11 +3059,11 @@ impl AiCommanderApp {
                     let (icon, tint, active) = self.icon_for_toolbar_action(item.action);
                     let organize_held = item.action == ToolbarActionKind::AiOrganize
                         && self.needle3.organize_answer_held();
-                    // One pane has no other folder, so copy, move, sync, and compare stay off.
+                    // Clipboard copy stays on. Move, folder sync, and file compare
+                    // need the other pane, so one pane leaves those buttons off.
                     let side_copy_off = matches!(
                         item.action,
-                        ToolbarActionKind::Copy
-                            | ToolbarActionKind::Move
+                        ToolbarActionKind::Move
                             | ToolbarActionKind::DirectorySync
                             | ToolbarActionKind::FileCompare
                     ) && self.config.layout.pane_orientation == PaneOrientation::SinglePane;
@@ -3009,13 +3246,13 @@ impl AiCommanderApp {
                     .add_sized([btn_w, 24.0], egui::Button::new(i18n.fn_f5_copy()))
                     .clicked()
                 {
-                    self.perform_copy_or_move(win_idx, false);
+                    self.put_selection_on_clipboard(win_idx, ClipboardOp::Copy);
                 }
                 if ui
-                    .add_sized([btn_w, 24.0], egui::Button::new(i18n.fn_f6_move()))
+                    .add_sized([btn_w, 24.0], egui::Button::new(i18n.fn_f6_cut()))
                     .clicked()
                 {
-                    self.perform_copy_or_move(win_idx, true);
+                    self.put_selection_on_clipboard(win_idx, ClipboardOp::Cut);
                 }
                 if ui
                     .add_sized([btn_w, 24.0], egui::Button::new(i18n.fn_f7_mkdir()))
@@ -3851,7 +4088,7 @@ impl AiCommanderApp {
                     } else {
                         "Refresh folder contents"
                     },
-                    "F5",
+                    "",
                     show_labels,
                     borderless,
                     None,
@@ -4180,11 +4417,35 @@ impl AiCommanderApp {
 
                                     ui.separator();
                                     let menu_targets = tab.actionable_paths();
+                                    if !menu_targets.is_empty()
+                                        && ui.button(i18n.menu_copy()).clicked()
+                                    {
+                                        deferred_actions.push(
+                                            DeferredPaneAction::CopyToClipboard {
+                                                sources: menu_targets.clone(),
+                                            },
+                                        );
+                                        ui.close_menu();
+                                    }
+                                    if !menu_targets.is_empty()
+                                        && ui.button(i18n.menu_cut()).clicked()
+                                    {
+                                        deferred_actions.push(DeferredPaneAction::CutToClipboard {
+                                            sources: menu_targets.clone(),
+                                        });
+                                        ui.close_menu();
+                                    }
+                                    if ui.button(i18n.menu_paste()).clicked() {
+                                        deferred_actions.push(DeferredPaneAction::PasteInto {
+                                            dest: current_dir_clone.clone(),
+                                        });
+                                        ui.close_menu();
+                                    }
                                     let offer_side_copy = self.config.layout.pane_orientation
                                         != PaneOrientation::SinglePane;
                                     if offer_side_copy
                                         && !menu_targets.is_empty()
-                                        && ui.button(i18n.fn_f5_copy()).clicked()
+                                        && ui.button(i18n.menu_copy_to_other_tab()).clicked()
                                     {
                                         deferred_actions.push(DeferredPaneAction::CopyToOpposite {
                                             win: win_idx,
@@ -4195,7 +4456,7 @@ impl AiCommanderApp {
                                     }
                                     if offer_side_copy
                                         && !menu_targets.is_empty()
-                                        && ui.button(i18n.fn_f6_move()).clicked()
+                                        && ui.button(i18n.menu_move_to_other_tab()).clicked()
                                     {
                                         deferred_actions.push(DeferredPaneAction::MoveToOpposite {
                                             win: win_idx,
@@ -4508,6 +4769,13 @@ impl AiCommanderApp {
                 DeferredPaneAction::MoveToOpposite { win, pane, sources } => {
                     self.apply_opposite_copy(win, pane, sources, true);
                 }
+                DeferredPaneAction::CopyToClipboard { sources } => {
+                    self.put_paths_on_clipboard(ClipboardOp::Copy, sources);
+                }
+                DeferredPaneAction::CutToClipboard { sources } => {
+                    self.put_paths_on_clipboard(ClipboardOp::Cut, sources);
+                }
+                DeferredPaneAction::PasteInto { dest } => self.paste_into(dest),
                 DeferredPaneAction::StartRename(path, name) => {
                     self.modal = ModalDialog::RenameSingle {
                         target_path: path,
@@ -6445,9 +6713,16 @@ impl AiCommanderApp {
             inert,
             &self.config.layout.notice_hide,
         ) {
+            // Apply stores the failure count on `last_conflict`. Settle takes
+            // that value, so read it first. A skip-all still has zero failures
+            // and still clears the cut.
+            let failures = self.needle3.last_conflict_failures();
             self.window_mgr.refresh_all_windows(show_hidden);
             let reports = link_copy_reports(&self.window_mgr);
             self.needle3.settle_conflict_link_notice(&i18n, &reports);
+            self.finish_cut_clipboard_with(failures);
+        } else {
+            self.finish_cut_clipboard();
         }
         // A removal this frame may have cleared a saved model. Publish it before
         // the next launch, which can be this same frame's dialogs.
@@ -6848,6 +7123,34 @@ mod shortcut_guard_tests {
         let _ = ctx.run(input, |ctx| app.handle_keyboard_shortcuts(ctx, 0));
     }
 
+    fn press_mods(app: &mut AiCommanderApp, key: egui::Key, modifiers: egui::Modifiers) {
+        let ctx = egui::Context::default();
+        // `InputState::modifiers` is the frame's modifier state, not the field
+        // on the key event.
+        let input = egui::RawInput {
+            modifiers,
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.handle_keyboard_shortcuts(ctx, 0));
+    }
+
+    fn ctrl_key() -> egui::Modifiers {
+        egui::Modifiers {
+            alt: false,
+            ctrl: true,
+            shift: false,
+            mac_cmd: false,
+            command: false,
+        }
+    }
+
     fn open_consent(app: &mut AiCommanderApp) {
         app.needle3.runtime.ask_install(Feature::Classify);
         assert!(matches!(
@@ -6902,6 +7205,240 @@ mod shortcut_guard_tests {
             app.window_mgr.windows[0].active_pane = 1;
         }
         (tmp, app)
+    }
+
+    /// F5 puts the file on the clipboard. It does not write the other pane.
+    #[test]
+    fn f5_copies_to_the_clipboard_and_leaves_the_other_pane() {
+        let (tmp, file, mut app) = app_with_a_selected_file();
+        press(&mut app, &[egui::Key::F5]);
+        assert!(
+            !tmp.path().join("other").join("b.txt").exists(),
+            "F5 copied the file into the other pane"
+        );
+        let clip = crate::file_clipboard::files().unwrap().unwrap();
+        assert_eq!(clip.op, crate::file_clipboard::ClipboardOp::Copy);
+        assert_eq!(clip.paths, vec![file]);
+    }
+
+    /// Ctrl+F5 is the direct copy F5 used to perform.
+    #[test]
+    fn ctrl_f5_copies_into_the_other_pane() {
+        let (tmp, file, mut app) = app_with_a_selected_file();
+        app.config.layout.pane_orientation = crate::config::PaneOrientation::HorizontalDual;
+        press_mods(&mut app, egui::Key::F5, ctrl_key());
+        assert!(tmp.path().join("other").join("b.txt").is_file());
+        assert!(file.is_file());
+    }
+
+    /// F6 cuts. Ctrl+V in the other pane moves the file and clears the cut.
+    #[test]
+    fn f6_cuts_and_ctrl_v_moves_into_the_active_folder() {
+        let (tmp, file, mut app) = app_with_a_selected_file();
+        press(&mut app, &[egui::Key::F6]);
+        let clip = crate::file_clipboard::files().unwrap().unwrap();
+        assert_eq!(clip.op, crate::file_clipboard::ClipboardOp::Cut);
+        assert_eq!(clip.paths, vec![file.clone()]);
+        assert!(file.is_file(), "a cut must not move the file yet");
+        app.config.layout.pane_orientation = crate::config::PaneOrientation::HorizontalDual;
+        app.window_mgr.windows[0].active_pane = 1;
+        press_mods(&mut app, egui::Key::V, ctrl_key());
+        assert!(tmp.path().join("other").join("b.txt").is_file());
+        assert!(!file.exists());
+        assert!(crate::file_clipboard::files().unwrap().is_none());
+    }
+
+    /// Ctrl+C and Ctrl+V copy. The clipboard stays, so a copy can be pasted again.
+    #[test]
+    fn ctrl_c_and_ctrl_v_copy_into_the_active_folder() {
+        let (tmp, file, mut app) = app_with_a_selected_file();
+        press_mods(&mut app, egui::Key::C, ctrl_key());
+        app.config.layout.pane_orientation = crate::config::PaneOrientation::HorizontalDual;
+        app.window_mgr.windows[0].active_pane = 1;
+        press_mods(&mut app, egui::Key::V, ctrl_key());
+        assert!(tmp.path().join("other").join("b.txt").is_file());
+        assert!(file.is_file());
+        assert_eq!(
+            crate::file_clipboard::files().unwrap().unwrap().op,
+            crate::file_clipboard::ClipboardOp::Copy
+        );
+    }
+
+    /// The same name still opens the conflict list instead of overwriting.
+    #[test]
+    fn pasting_onto_the_same_name_opens_the_conflict_list() {
+        let (tmp, file, mut app) = app_with_a_selected_file();
+        let existing = tmp.path().join("other").join("b.txt");
+        std::fs::write(&existing, b"old").unwrap();
+        app.config.ai.local_ai_auto_conflict_check = true;
+        app.config.layout.pane_orientation = crate::config::PaneOrientation::HorizontalDual;
+        press(&mut app, &[egui::Key::F6]);
+        app.window_mgr.windows[0].active_pane = 1;
+        press_mods(&mut app, egui::Key::V, ctrl_key());
+        assert!(
+            !app.needle3.pending_conflicts.is_empty(),
+            "paste did not open the conflict list"
+        );
+        assert_eq!(std::fs::read(&existing).unwrap(), b"old");
+        assert!(file.is_file());
+        assert_eq!(
+            crate::file_clipboard::files().unwrap().unwrap().op,
+            crate::file_clipboard::ClipboardOp::Cut
+        );
+    }
+
+    /// A cut that moved one file and refused a folder into itself stays on the clipboard.
+    #[test]
+    fn a_partial_cut_keeps_the_clipboard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        let folder = dir.join("A");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(dir.join("note.txt"), b"move-me").unwrap();
+        std::fs::write(folder.join("keep.txt"), b"keep").unwrap();
+        let mut app = AiCommanderApp::with_config(dir.clone(), AppConfig::default());
+        let _limit = crate::fs_engine::CopyDepthLimit::set(4);
+        app.window_mgr.windows[0]
+            .active_pane_mut()
+            .active_tab_mut()
+            .select_all_files();
+        press(&mut app, &[egui::Key::F6]);
+        app.window_mgr.windows[0]
+            .active_pane_mut()
+            .active_tab_mut()
+            .navigate_to(folder.clone(), false);
+        press_mods(&mut app, egui::Key::V, ctrl_key());
+        assert_eq!(std::fs::read(folder.join("note.txt")).unwrap(), b"move-me");
+        assert!(!dir.join("note.txt").exists());
+        assert!(!folder.join("A").exists(), "the cut nested A inside A");
+        assert_eq!(
+            crate::file_clipboard::files().unwrap().unwrap().op,
+            crate::file_clipboard::ClipboardOp::Cut
+        );
+    }
+
+    /// A finished cut is not pasted a second time.
+    #[test]
+    fn pasting_a_cut_twice_does_not_move_again() {
+        let (tmp, file, mut app) = app_with_a_selected_file();
+        press(&mut app, &[egui::Key::F6]);
+        app.config.layout.pane_orientation = crate::config::PaneOrientation::HorizontalDual;
+        app.window_mgr.windows[0].active_pane = 1;
+        press_mods(&mut app, egui::Key::V, ctrl_key());
+        assert!(crate::file_clipboard::files().unwrap().is_none());
+        press_mods(&mut app, egui::Key::V, ctrl_key());
+        assert!(tmp.path().join("other").join("b.txt").is_file());
+        assert!(!file.exists());
+        assert!(crate::file_clipboard::files().unwrap().is_none());
+    }
+
+    /// The source was removed before paste. Nothing is written and the cut stays.
+    #[test]
+    fn pasting_a_cut_whose_source_is_gone_keeps_the_clipboard() {
+        let (tmp, file, mut app) = app_with_a_selected_file();
+        press(&mut app, &[egui::Key::F6]);
+        std::fs::remove_file(&file).unwrap();
+        app.config.layout.pane_orientation = crate::config::PaneOrientation::HorizontalDual;
+        app.window_mgr.windows[0].active_pane = 1;
+        press_mods(&mut app, egui::Key::V, ctrl_key());
+        assert!(!tmp.path().join("other").join("b.txt").exists());
+        assert_eq!(
+            crate::file_clipboard::files().unwrap().unwrap().op,
+            crate::file_clipboard::ClipboardOp::Cut
+        );
+    }
+
+    /// Pasting folder A into A is refused for both a copy and a cut.
+    #[test]
+    fn pasting_a_folder_into_itself_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        std::fs::create_dir(&dir).unwrap();
+        let folder = dir.join("A");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("note.txt"), b"keep").unwrap();
+        let mut app = AiCommanderApp::with_config(dir, AppConfig::default());
+        let _limit = crate::fs_engine::CopyDepthLimit::set(4);
+        let select = |app: &mut AiCommanderApp| {
+            let tab = app.window_mgr.windows[0].active_pane_mut().active_tab_mut();
+            let index = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "A")
+                .unwrap();
+            tab.selected_idx = index;
+            tab.select_only(index);
+        };
+        select(&mut app);
+        press(&mut app, &[egui::Key::F5]);
+        app.window_mgr.windows[0]
+            .active_pane_mut()
+            .active_tab_mut()
+            .navigate_to(folder.clone(), false);
+        press_mods(&mut app, egui::Key::V, ctrl_key());
+        let note = crate::i18n::I18n::new(app.config.language).status_copy_into_itself();
+        assert_eq!(app.status_text, note);
+        assert!(!folder.join("A").exists(), "the copy nested A inside A");
+        assert_eq!(std::fs::read(folder.join("note.txt")).unwrap(), b"keep");
+
+        app.window_mgr.windows[0]
+            .active_pane_mut()
+            .active_tab_mut()
+            .navigate_to(tmp.path().join("files"), false);
+        select(&mut app);
+        press(&mut app, &[egui::Key::F6]);
+        app.window_mgr.windows[0]
+            .active_pane_mut()
+            .active_tab_mut()
+            .navigate_to(folder.clone(), false);
+        press_mods(&mut app, egui::Key::V, ctrl_key());
+        assert_eq!(app.status_text, note);
+        assert!(folder.join("note.txt").is_file(), "the cut removed A");
+        assert!(!folder.join("A").exists(), "the cut nested A inside A");
+        assert_eq!(
+            crate::file_clipboard::files().unwrap().unwrap().op,
+            crate::file_clipboard::ClipboardOp::Cut
+        );
+    }
+
+    /// The in-process clipboard is shared by every window of this process.
+    #[test]
+    fn a_copy_in_one_window_pastes_into_another() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::fs::write(left.join("note.txt"), b"from-left").unwrap();
+        std::fs::write(left.join("cut.txt"), b"to-move").unwrap();
+        let mut app = AiCommanderApp::with_config(left.clone(), AppConfig::default());
+        let select = |app: &mut AiCommanderApp, name: &str| {
+            let tab = app.window_mgr.windows[0].active_pane_mut().active_tab_mut();
+            let index = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == name)
+                .unwrap();
+            tab.selected_idx = index;
+            tab.select_only(index);
+        };
+        select(&mut app, "note.txt");
+        press(&mut app, &[egui::Key::F5]);
+        let other = app.open_window(0, Some(right.clone()));
+        assert_eq!(other, 1);
+        app.paste_into_active(other);
+        assert_eq!(std::fs::read(right.join("note.txt")).unwrap(), b"from-left");
+        assert_eq!(std::fs::read(left.join("note.txt")).unwrap(), b"from-left");
+
+        select(&mut app, "cut.txt");
+        press(&mut app, &[egui::Key::F6]);
+        app.paste_into_active(other);
+        assert_eq!(std::fs::read(right.join("cut.txt")).unwrap(), b"to-move");
+        assert!(
+            !left.join("cut.txt").exists(),
+            "the cut stayed in the first window"
+        );
+        assert!(crate::file_clipboard::files().unwrap().is_none());
     }
 
     /// Without a dialog F8 asks to delete the selected file: the frames above reach
@@ -12906,7 +13443,7 @@ mod range_selection_tests {
         click_row(&mut app, &ctx, "b.txt", primary());
         assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt"]);
         right_click_row(&mut app, &ctx, "a.txt");
-        let copy = crate::i18n::I18n::new(app.config.language).fn_f5_copy();
+        let copy = crate::i18n::I18n::new(app.config.language).menu_copy_to_other_tab();
         click_named(
             &mut app,
             &ctx,
@@ -12946,7 +13483,7 @@ mod range_selection_tests {
         click_row(&mut app, &ctx, "c.txt", egui::Modifiers::NONE);
         click_row(&mut app, &ctx, "d.txt", primary());
         right_click_row(&mut app, &ctx, "c.txt");
-        let mov = crate::i18n::I18n::new(app.config.language).fn_f6_move();
+        let mov = crate::i18n::I18n::new(app.config.language).menu_move_to_other_tab();
         click_named(
             &mut app,
             &ctx,
@@ -14817,6 +15354,444 @@ mod range_selection_tests {
         );
         assert!(!dir.join("notes.txt").exists());
     }
+
+    fn ctrl() -> egui::Modifiers {
+        egui::Modifiers {
+            ctrl: true,
+            ..egui::Modifiers::NONE
+        }
+    }
+
+    fn all_names(update: &egui::accesskit::TreeUpdate) -> String {
+        update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.name().map(|name| name.to_string()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Left pane on `left`, right pane on `right`, conflict checking on.
+    fn panes_at(left: &std::path::Path, right: &std::path::Path) -> AiCommanderApp {
+        let mut cfg = AppConfig::default();
+        cfg.layout.pane_orientation = PaneOrientation::HorizontalDual;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        cfg.layout.show_breadcrumbs = false;
+        cfg.ai.local_ai_auto_conflict_check = true;
+        let mut app = AiCommanderApp::with_config(left.to_path_buf(), cfg);
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(right.to_path_buf(), false);
+        app
+    }
+
+    fn cut_everything_into_the_other_pane(app: &mut AiCommanderApp, ctx: &egui::Context) {
+        tab_mut(app, 0, 0).select_all_files();
+        press(app, ctx, Some(egui::Key::F6), egui::Modifiers::NONE, false);
+        app.window_mgr.windows[0].active_pane = 1;
+        press(app, ctx, Some(egui::Key::V), ctrl(), false);
+    }
+
+    /// Cancel drops the names still waiting. A file already moved stays.
+    /// The window does not open again, and that cut is no longer a paste.
+    #[test]
+    fn cancel_drops_the_remaining_conflict_and_does_not_reopen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::fs::write(left.join("free.txt"), b"free-src").unwrap();
+        std::fs::write(left.join("clash.txt"), b"new-bytes").unwrap();
+        std::fs::write(right.join("clash.txt"), b"old-bytes").unwrap();
+        let mut app = panes_at(&left, &right);
+        let ctx = egui::Context::default();
+        cut_everything_into_the_other_pane(&mut app, &ctx);
+        assert!(
+            app.needle3.open_modal && !app.needle3.pending_conflicts.is_empty(),
+            "the clash did not open the conflict window"
+        );
+        assert_eq!(std::fs::read(right.join("free.txt")).unwrap(), b"free-src");
+        click_named(
+            &mut app,
+            &ctx,
+            "취소",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert!(!app.needle3.open_modal);
+        assert!(app.needle3.pending_conflicts.is_empty());
+        assert_eq!(
+            std::fs::read(right.join("clash.txt")).unwrap(),
+            b"old-bytes"
+        );
+        assert_eq!(std::fs::read(left.join("clash.txt")).unwrap(), b"new-bytes");
+        assert_eq!(std::fs::read(right.join("free.txt")).unwrap(), b"free-src");
+        assert!(crate::file_clipboard::files().unwrap().is_none());
+        run(&mut app, &ctx);
+        assert!(!app.needle3.open_modal, "the conflict window opened again");
+        assert!(app.needle3.pending_conflicts.is_empty());
+        press(&mut app, &ctx, Some(egui::Key::V), ctrl(), false);
+        assert_eq!(
+            std::fs::read(right.join("clash.txt")).unwrap(),
+            b"old-bytes"
+        );
+        assert!(left.join("clash.txt").is_file());
+        assert!(!app.needle3.open_modal);
+    }
+
+    /// Esc is the same as Cancel.
+    #[test]
+    fn escape_cancels_the_conflict_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::fs::write(left.join("clash.txt"), b"new-bytes").unwrap();
+        std::fs::write(right.join("clash.txt"), b"old-bytes").unwrap();
+        let mut app = panes_at(&left, &right);
+        let ctx = egui::Context::default();
+        cut_everything_into_the_other_pane(&mut app, &ctx);
+        let shown = all_names(&tree(&mut app, &ctx));
+        assert!(shown.contains("새 파일"), "{shown}");
+        assert!(shown.contains("기존 파일"), "{shown}");
+        assert!(shown.contains("만든 날짜"), "{shown}");
+        assert!(shown.contains("수정한 날짜"), "{shown}");
+        assert!(shown.contains("9 B"), "{shown}");
+        assert!(shown.contains("clash.txt"), "{shown}");
+        assert!(shown.contains("⏭ 건너뛰기"), "{shown}");
+        assert!(shown.contains("새 파일로 덮어쓰기"), "{shown}");
+        assert!(shown.contains("둘 다 남기기"), "{shown}");
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Escape),
+            egui::Modifiers::NONE,
+            false,
+        );
+        assert!(!app.needle3.open_modal);
+        assert!(app.needle3.pending_conflicts.is_empty());
+        assert_eq!(
+            std::fs::read(right.join("clash.txt")).unwrap(),
+            b"old-bytes"
+        );
+        assert_eq!(std::fs::read(left.join("clash.txt")).unwrap(), b"new-bytes");
+        assert!(crate::file_clipboard::files().unwrap().is_none());
+        run(&mut app, &ctx);
+        assert!(
+            !app.needle3.open_modal,
+            "Esc left the conflict window to reopen"
+        );
+    }
+
+    fn decide_and_apply(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        decision: crate::ai_needle3::ConflictDecision,
+    ) {
+        app.needle3.pending_conflicts[0].chosen_decision = decision;
+        click_named(
+            app,
+            ctx,
+            "결정 사항 일괄 적용 실행",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+    }
+
+    /// Skip finishes the cut. The files stay, and the cut is not pasted again.
+    #[test]
+    fn skip_all_leaves_the_files_and_clears_the_cut() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::fs::write(left.join("clash.txt"), b"new-bytes").unwrap();
+        std::fs::write(right.join("clash.txt"), b"old-bytes").unwrap();
+        let mut app = panes_at(&left, &right);
+        let ctx = egui::Context::default();
+        cut_everything_into_the_other_pane(&mut app, &ctx);
+        decide_and_apply(&mut app, &ctx, crate::ai_needle3::ConflictDecision::Skip);
+        assert_eq!(std::fs::read(left.join("clash.txt")).unwrap(), b"new-bytes");
+        assert_eq!(
+            std::fs::read(right.join("clash.txt")).unwrap(),
+            b"old-bytes"
+        );
+        assert!(crate::file_clipboard::files().unwrap().is_none());
+        press(&mut app, &ctx, Some(egui::Key::V), ctrl(), false);
+        assert!(left.join("clash.txt").is_file());
+        assert_eq!(
+            std::fs::read(right.join("clash.txt")).unwrap(),
+            b"old-bytes"
+        );
+        assert!(
+            app.needle3.pending_conflicts.is_empty(),
+            "skip left a conflict to apply again"
+        );
+    }
+
+    /// Keep both stores the new file as `clash_1.txt`.
+    #[test]
+    fn keep_both_from_the_conflict_window_renames_the_new_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::fs::write(left.join("clash.txt"), b"new-bytes").unwrap();
+        std::fs::write(right.join("clash.txt"), b"old-bytes").unwrap();
+        let mut app = panes_at(&left, &right);
+        let ctx = egui::Context::default();
+        cut_everything_into_the_other_pane(&mut app, &ctx);
+        decide_and_apply(
+            &mut app,
+            &ctx,
+            crate::ai_needle3::ConflictDecision::KeepBothWithSuffix,
+        );
+        assert_eq!(
+            std::fs::read(right.join("clash.txt")).unwrap(),
+            b"old-bytes"
+        );
+        assert_eq!(
+            std::fs::read(right.join("clash_1.txt")).unwrap(),
+            b"new-bytes"
+        );
+        assert!(!left.join("clash.txt").exists());
+        assert!(crate::file_clipboard::files().unwrap().is_none());
+    }
+
+    /// Overwrite replaces the existing file with the new one.
+    #[test]
+    fn overwrite_from_the_conflict_window_replaces_the_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::fs::write(left.join("clash.txt"), b"new-bytes").unwrap();
+        std::fs::write(right.join("clash.txt"), b"old-bytes").unwrap();
+        let mut app = panes_at(&left, &right);
+        let ctx = egui::Context::default();
+        cut_everything_into_the_other_pane(&mut app, &ctx);
+        decide_and_apply(
+            &mut app,
+            &ctx,
+            crate::ai_needle3::ConflictDecision::OverwriteWithSource,
+        );
+        assert_eq!(
+            std::fs::read(right.join("clash.txt")).unwrap(),
+            b"new-bytes"
+        );
+        assert!(!left.join("clash.txt").exists());
+        assert!(!right.join("clash_1.txt").exists());
+        assert!(crate::file_clipboard::files().unwrap().is_none());
+    }
+
+    /// Puts write permission back so the temp directory can be removed.
+    #[cfg(unix)]
+    struct RestoreWrite {
+        dir: std::path::PathBuf,
+        file: std::path::PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl Drop for RestoreWrite {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(&self.dir) {
+                let mut mode = meta.permissions();
+                mode.set_mode(0o755);
+                let _ = std::fs::set_permissions(&self.dir, mode);
+            }
+            if let Ok(meta) = std::fs::metadata(&self.file) {
+                let mut mode = meta.permissions();
+                mode.set_mode(0o644);
+                let _ = std::fs::set_permissions(&self.file, mode);
+            }
+        }
+    }
+
+    /// An apply that fails leaves the cut, so it can be pasted again.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_conflict_apply_keeps_the_cut() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::fs::write(left.join("clash.txt"), b"new-bytes").unwrap();
+        std::fs::write(right.join("clash.txt"), b"old-bytes").unwrap();
+        let mut app = panes_at(&left, &right);
+        let ctx = egui::Context::default();
+        cut_everything_into_the_other_pane(&mut app, &ctx);
+        // Rename needs a writable directory. `fs::copy` writes the existing
+        // file, so that file is not writable either. Root would ignore both.
+        use std::os::unix::fs::PermissionsExt;
+        let clash = right.join("clash.txt");
+        let mut dir_mode = std::fs::metadata(&right).unwrap().permissions();
+        dir_mode.set_mode(0o555);
+        std::fs::set_permissions(&right, dir_mode).unwrap();
+        let mut file_mode = std::fs::metadata(&clash).unwrap().permissions();
+        file_mode.set_mode(0o444);
+        std::fs::set_permissions(&clash, file_mode).unwrap();
+        let restore = RestoreWrite {
+            dir: right.clone(),
+            file: clash.clone(),
+        };
+        app.needle3.pending_conflicts[0].chosen_decision =
+            crate::ai_needle3::ConflictDecision::OverwriteWithSource;
+        click_named(
+            &mut app,
+            &ctx,
+            "결정 사항 일괄 적용 실행",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        drop(restore);
+        assert_eq!(
+            std::fs::read(right.join("clash.txt")).unwrap(),
+            b"old-bytes"
+        );
+        assert_eq!(std::fs::read(left.join("clash.txt")).unwrap(), b"new-bytes");
+        assert_eq!(
+            crate::file_clipboard::files().unwrap().unwrap().op,
+            crate::file_clipboard::ClipboardOp::Cut
+        );
+    }
+
+    /// A copy that fails for a reason other than a link copy puts that reason
+    /// on the status line. A count alone used to hide it.
+    #[test]
+    fn a_plain_copy_failure_names_the_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        let src = left.join("note.txt");
+        std::fs::write(&src, b"bytes").unwrap();
+        let blocked = tmp.path().join("blocked");
+        std::fs::write(&blocked, b"x").unwrap();
+        let mut app = panes_at(&left, &right);
+        app.status_text.clear();
+        app.config.language = crate::config::Language::Korean;
+        let counts = app.transfer_into(false, vec![src], blocked.clone());
+        assert_eq!(counts.completed, 0);
+        assert_eq!(counts.failed, 1);
+        let phrase = crate::i18n::I18n::new(crate::config::Language::Korean)
+            .failed_to_create(&blocked.display().to_string());
+        assert!(
+            app.status_text.contains(&format!("{phrase}: ")),
+            "{}",
+            app.status_text
+        );
+        assert!(
+            !app.status_text.contains("Failed to create"),
+            "{}",
+            app.status_text
+        );
+        assert!(app.status_text.contains("blocked"), "{}", app.status_text);
+    }
+
+    /// Ctrl+C, Ctrl+X, and Ctrl+V do nothing while a text field or a dialog has the keys.
+    #[test]
+    fn clipboard_keys_do_nothing_in_a_text_field_or_dialog() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::fs::write(left.join("note.txt"), b"keep").unwrap();
+        let mut app = panes_at(&left, &right);
+        let ctx = egui::Context::default();
+        tab_mut(&mut app, 0, 0).select_all_files();
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::F6),
+            egui::Modifiers::NONE,
+            false,
+        );
+        let before = crate::file_clipboard::files().unwrap().unwrap();
+        let unchanged = |app: &AiCommanderApp| {
+            assert_eq!(std::fs::read(left.join("note.txt")).unwrap(), b"keep");
+            assert!(!right.join("note.txt").exists());
+            let clip = crate::file_clipboard::files().unwrap().unwrap();
+            assert_eq!(clip.op, before.op);
+            assert_eq!(clip.paths, before.paths);
+            assert!(app.needle3.pending_conflicts.is_empty());
+        };
+        let press_clipboard = |app: &mut AiCommanderApp, ctx: &egui::Context, key| {
+            assert!(
+                ctx.wants_keyboard_input() || app.modal_open(),
+                "Ctrl+{key:?} was not aimed at a text field or a dialog"
+            );
+            // The cut names the left folder. Pasting there is the same place
+            // and changes nothing, so the other pane is the paste target.
+            // A shortcut that runs moves `note.txt`.
+            app.window_mgr.windows[0].active_pane = 1;
+            press(app, ctx, Some(key), ctrl(), false);
+        };
+        click_named(
+            &mut app,
+            &ctx,
+            "이 폴더에서 찾기",
+            egui::accesskit::Role::TextInput,
+            egui::Modifiers::NONE,
+        );
+        press_clipboard(&mut app, &ctx, egui::Key::V);
+        press_clipboard(&mut app, &ctx, egui::Key::C);
+        press_clipboard(&mut app, &ctx, egui::Key::X);
+        unchanged(&app);
+
+        click_named(
+            &mut app,
+            &ctx,
+            "경로",
+            egui::accesskit::Role::TextInput,
+            egui::Modifiers::NONE,
+        );
+        press_clipboard(&mut app, &ctx, egui::Key::V);
+        unchanged(&app);
+
+        app.modal = ModalDialog::RenameSingle {
+            target_path: left.join("note.txt"),
+            new_name: "note.txt".to_string(),
+            problem: None,
+        };
+        press_clipboard(&mut app, &ctx, egui::Key::V);
+        unchanged(&app);
+        app.modal = ModalDialog::None;
+
+        app.config
+            .ai
+            .add_connection(crate::config::ConnectionPreset::Ollama);
+        app.ai_settings.open = true;
+        // One frame lays the settings window out. The next click focuses the
+        // window, and the one after focuses the address field.
+        let _ = tree(&mut app, &ctx);
+        click_named(
+            &mut app,
+            &ctx,
+            "주소",
+            egui::accesskit::Role::TextInput,
+            egui::Modifiers::NONE,
+        );
+        click_named(
+            &mut app,
+            &ctx,
+            "주소",
+            egui::accesskit::Role::TextInput,
+            egui::Modifiers::NONE,
+        );
+        press_clipboard(&mut app, &ctx, egui::Key::V);
+        press_clipboard(&mut app, &ctx, egui::Key::X);
+        unchanged(&app);
+    }
 }
 
 /// A drag on the file list selects rows and does not scroll.
@@ -15854,7 +16829,8 @@ mod drag_selection_tests {
         }
     }
 
-    /// F6 on the frame the listing changed moves the pre-press file, not the band.
+    /// Ctrl+F6 on the frame the listing changed moves the pre-press file, not the band.
+    /// F6 is the clipboard cut, so the move this test locks is Ctrl+F6.
     /// F8 on that same kind of frame asks about the pre-press file only.
     #[test]
     fn an_f6_on_the_changed_frame_keeps_the_dragged_files() {
@@ -15885,11 +16861,20 @@ mod drag_selection_tests {
             .active_tab_mut()
             .refresh(show_hidden);
         let time = ctx.input(|i| i.time) + 0.05;
-        deliver(
-            &mut app,
-            &ctx,
-            vec![egui::Event::PointerMoved(to), key_down(egui::Key::F6)],
-            time,
+        let ctrl = egui::Modifiers {
+            alt: false,
+            ctrl: true,
+            shift: false,
+            mac_cmd: false,
+            command: false,
+        };
+        let mut move_key = key_down(egui::Key::F6);
+        if let egui::Event::Key { modifiers, .. } = &mut move_key {
+            *modifiers = ctrl;
+        }
+        let _ = ctx.run(
+            input(vec![egui::Event::PointerMoved(to), move_key], ctrl, time),
+            |ctx| app.frame(ctx),
         );
         assert!(src.join("0011.txt").is_file());
         assert!(src.join("0012.txt").is_file());
@@ -15941,6 +16926,53 @@ mod drag_selection_tests {
             app.status_text,
             "폴더 목록이 바뀌어 드래그 선택을 취소했습니다"
         );
+    }
+
+    /// F6 on that same frame is a clipboard cut of the restored file, not the band.
+    /// `settle_changed_listing` puts the pre-press selection back before the key.
+    #[test]
+    fn an_f6_cut_on_the_changed_frame_puts_only_the_pre_press_file_on_the_clipboard() {
+        let (tmp, mut app) = sample(crate::config::PaneOrientation::HorizontalDual, 40);
+        let src = tmp.path().join("files");
+        let dest = tmp.path().join("other");
+        std::fs::create_dir(&dest).unwrap();
+        let show_hidden = app.config.layout.show_hidden_files;
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(dest.clone(), show_hidden);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let keep = entry_index(&app, 0, "0009.txt");
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(keep, false, false);
+        let from = pane_row_point(&app, &ctx, 0, "0011.txt");
+        let to = pane_row_point(&app, &ctx, 0, "0013.txt");
+        press_toward(&mut app, &ctx, from, to, false, 0.0);
+        assert_eq!(marked_pane(&app, 0), ["0011.txt", "0012.txt", "0013.txt"]);
+        std::fs::write(src.join("0099.txt"), b"x").unwrap();
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(show_hidden);
+        let time = ctx.input(|i| i.time) + 0.05;
+        deliver(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(to), key_down(egui::Key::F6)],
+            time,
+        );
+        let clip = crate::file_clipboard::files()
+            .unwrap()
+            .expect("F6 put nothing on the clipboard");
+        assert_eq!(clip.op, crate::file_clipboard::ClipboardOp::Cut);
+        assert_eq!(clip.paths, vec![src.join("0009.txt")]);
+        assert!(src.join("0011.txt").is_file());
+        assert!(src.join("0012.txt").is_file());
+        assert!(src.join("0013.txt").is_file());
+        assert!(!dest.join("0011.txt").exists());
+        assert!(!dest.join("0012.txt").exists());
+        assert!(!dest.join("0013.txt").exists());
+        let _ = tmp;
     }
 
     /// Moving on after the cancel does not paint a new band or apply it on release.
@@ -18647,17 +19679,13 @@ mod single_pane_copy_tests {
         );
         app.window_mgr.windows[0].active_pane = 1;
         frame(&mut app, &ctx, &[]);
-        assert!(
-            ctx.wants_keyboard_input(),
-            "the search field lost the key"
-        );
+        assert!(ctx.wants_keyboard_input(), "the search field lost the key");
         assert!(
             app.pane_after_key_clamp.is_none(),
             "the key clamp ran while search had focus"
         );
         assert_eq!(
-            app.window_mgr.windows[0].active_pane,
-            0,
+            app.window_mgr.windows[0].active_pane, 0,
             "the draw clamp left the hidden pane active"
         );
     }
@@ -18680,61 +19708,215 @@ mod single_pane_copy_tests {
         assert!(app.window_mgr.windows[0].target_pane(false).is_some());
     }
 
-    /// The Edit menu still shows copy and move, and pressing them does nothing.
+    /// Clipboard copy, cut, and paste stay. Copy and move to the other tab are off.
     #[test]
-    fn one_pane_edit_menu_copy_and_move_do_not_move_a_file() {
+    fn one_pane_edit_menu_leaves_the_other_tab_off() {
         let (tmp, mut app, ctx) = ready(PaneOrientation::SinglePane);
         let i18n = I18n::new(app.config.language);
         let menu = i18n.pick(["편집", "Edit", "編集", "编辑", "Editar", "Bearbeiten"]);
         click_named(&mut app, &ctx, menu);
-        let copy = i18n.fn_f5_copy();
-        let mov = i18n.fn_f6_move();
         let update = tree(&mut app, &ctx);
-        for (name, found) in [(copy, buttons(&update, copy)), (mov, buttons(&update, mov))] {
+        for name in [i18n.menu_copy(), i18n.menu_cut(), i18n.menu_paste()] {
+            let found = buttons(&update, name);
+            assert_eq!(found.len(), 1, "edit menu {name}");
+            assert!(!found[0].is_disabled(), "edit menu {name} is off");
+        }
+        let copy_tab = i18n.menu_copy_to_other_tab();
+        let move_tab = i18n.menu_move_to_other_tab();
+        for name in [copy_tab, move_tab] {
+            let found = buttons(&update, name);
             assert_eq!(found.len(), 1, "edit menu {name}");
             assert!(found[0].is_disabled(), "edit menu {name} is still enabled");
         }
-        click_named(&mut app, &ctx, copy);
+        click_named(&mut app, &ctx, copy_tab);
         files_stay(&tmp);
-        // The click can leave the menu open, and another click on 편집 would close it.
         frame(&mut app, &ctx, &[egui::Key::Escape]);
         click_named(&mut app, &ctx, menu);
+        click_named(&mut app, &ctx, move_tab);
+        files_stay(&tmp);
+    }
+
+    /// Clipboard copy stays. Move, which needs the other pane, stays off.
+    #[test]
+    fn one_pane_toolbar_move_stays_off_and_copy_does_not_move_a_file() {
+        let (tmp, mut app, ctx) = ready(PaneOrientation::SinglePane);
+        let i18n = I18n::new(app.config.language);
+        let copy = ToolbarActionKind::Copy.name(&i18n);
+        let mov = ToolbarActionKind::Move.name(&i18n);
+        let update = tree(&mut app, &ctx);
+        let copy_buttons = buttons(&update, copy);
+        assert_eq!(copy_buttons.len(), 1, "toolbar {copy}");
+        assert!(!copy_buttons[0].is_disabled(), "toolbar copy is off");
+        let move_buttons = buttons(&update, mov);
+        assert_eq!(move_buttons.len(), 1, "toolbar {mov}");
+        assert!(
+            move_buttons[0].is_disabled(),
+            "toolbar move is still enabled"
+        );
+        click_named(&mut app, &ctx, copy);
+        files_stay(&tmp);
         click_named(&mut app, &ctx, mov);
         files_stay(&tmp);
     }
 
-    /// The toolbar copy and move buttons stay off, and pressing them does nothing.
+    /// The right-click menu keeps clipboard paste and hides the other tab.
     #[test]
-    fn one_pane_toolbar_copy_and_move_do_not_move_a_file() {
-        let (tmp, mut app, ctx) = ready(PaneOrientation::SinglePane);
-        let i18n = I18n::new(app.config.language);
-        for action in [ToolbarActionKind::Copy, ToolbarActionKind::Move] {
-            let name = action.name(&i18n);
-            let update = tree(&mut app, &ctx);
-            let found = buttons(&update, name);
-            assert_eq!(found.len(), 1, "toolbar {name}");
-            assert!(found[0].is_disabled(), "toolbar {name} is still enabled");
-            click_named(&mut app, &ctx, name);
-            files_stay(&tmp);
-        }
-    }
-
-    /// The right-click menu does not offer copy or move.
-    #[test]
-    fn one_pane_right_click_has_no_copy_or_move() {
+    fn one_pane_right_click_has_no_other_tab_copy_or_move() {
         let (tmp, mut app, ctx) = ready(PaneOrientation::SinglePane);
         right_click_row(&mut app, &ctx, "a.txt");
         let update = tree(&mut app, &ctx);
         let i18n = I18n::new(app.config.language);
+        assert_eq!(buttons(&update, i18n.menu_copy()).len(), 1);
+        assert_eq!(buttons(&update, i18n.menu_paste()).len(), 1);
         assert!(
-            buttons(&update, i18n.fn_f5_copy()).is_empty(),
-            "right-click still offers copy"
+            buttons(&update, i18n.menu_copy_to_other_tab()).is_empty(),
+            "right-click still offers copy to the other tab"
         );
         assert!(
-            buttons(&update, i18n.fn_f6_move()).is_empty(),
-            "right-click still offers move"
+            buttons(&update, i18n.menu_move_to_other_tab()).is_empty(),
+            "right-click still offers move to the other tab"
         );
         files_stay(&tmp);
+    }
+
+    /// The key handler does not enter the other-pane copy while one pane is on screen.
+    #[test]
+    fn one_pane_ctrl_f5_does_not_enter_the_other_pane_copy() {
+        let (tmp, mut app, ctx) = ready(PaneOrientation::SinglePane);
+        let calls = super::copy_or_move_calls();
+        frame_mods(&mut app, &ctx, egui::Key::F5, ctrl_key());
+        assert_eq!(
+            super::copy_or_move_calls(),
+            calls,
+            "Ctrl+F5 entered the other-pane copy"
+        );
+        frame_mods(&mut app, &ctx, egui::Key::F6, ctrl_key());
+        assert_eq!(super::copy_or_move_calls(), calls);
+        assert_eq!(app.window_mgr.windows[0].active_pane, 0);
+        files_stay(&tmp);
+        assert!(crate::file_clipboard::files().unwrap().is_none());
+    }
+
+    /// `target_pane(true)` is not a destination, even when the copy is called.
+    #[test]
+    fn one_pane_target_pane_is_not_a_copy_destination() {
+        let (tmp, mut app, _ctx) = ready(PaneOrientation::SinglePane);
+        let win = &app.window_mgr.windows[0];
+        assert!(win.target_pane(true).is_none());
+        assert!(win.target_pane(false).is_some());
+        let calls = super::copy_or_move_calls();
+        app.perform_copy_or_move(0, false);
+        assert_eq!(super::copy_or_move_calls(), calls + 1);
+        files_stay(&tmp);
+        app.perform_copy_or_move(0, true);
+        files_stay(&tmp);
+    }
+
+    /// One pane does not name an opposite folder. The new window uses the folder
+    /// on screen. Two panes still name the other pane. The hidden folder is not
+    /// passed as a target. `target_dir` stays `None`.
+    #[test]
+    fn one_pane_ai_target_is_none() {
+        let (tmp, mut app, _ctx) = ready(PaneOrientation::SinglePane);
+        let visible = app.window_mgr.windows[0].panes[0]
+            .active_tab()
+            .current_dir
+            .clone();
+        let hidden = app.window_mgr.windows[0].panes[1]
+            .active_tab()
+            .current_dir
+            .clone();
+        assert_ne!(visible, hidden);
+        app.window_mgr.windows[0].active_pane = 1;
+        assert!(
+            app.target_dir(0).is_none(),
+            "one pane named a folder: {:?}",
+            app.target_dir(0)
+        );
+        let script = script_for(&app, &visible);
+        assert!(
+            script.contains(&visible.display().to_string()),
+            "the script did not name the visible folder: {script}"
+        );
+        assert!(
+            !script.contains(&hidden.display().to_string()),
+            "the script named the hidden folder: {script}"
+        );
+        assert!(
+            !script.contains("$TargetPaneDir"),
+            "one pane still names a target folder: {script}"
+        );
+        let plan = crate::ai_agent::ScriptPayload::new(
+            crate::ai_agent::Ask::Plan,
+            "hello",
+            &visible,
+            app.target_dir(0).as_deref(),
+            &[],
+        )
+        .system;
+        assert!(!plan.contains(&hidden.display().to_string()), "{plan}");
+        assert!(!plan.contains("Opposite"), "{plan}");
+        app.window_mgr.windows[0].active_pane = 0;
+        let spawned = app.open_window(0, None);
+        let win = app
+            .window_mgr
+            .windows
+            .iter()
+            .find(|win| win.window_id == spawned)
+            .unwrap();
+        assert_eq!(win.panes[0].active_tab().current_dir, visible);
+        assert_eq!(win.panes[1].active_tab().current_dir, visible);
+
+        app.config.layout.pane_orientation = PaneOrientation::HorizontalDual;
+        app.window_mgr.windows[0].active_pane = 0;
+        assert_eq!(app.target_dir(0).as_deref(), Some(hidden.as_path()));
+        let other = script_for(&app, &visible);
+        assert!(
+            other.contains(&hidden.display().to_string()),
+            "two panes dropped the other folder: {other}"
+        );
+        assert!(
+            other.contains("$TargetPaneDir"),
+            "two panes dropped the target folder: {other}"
+        );
+        app.window_mgr.windows[0].active_pane = 1;
+        assert_eq!(app.target_dir(0).as_deref(), Some(visible.as_path()));
+        let _ = tmp;
+    }
+
+    fn script_for(app: &AiCommanderApp, active: &std::path::Path) -> String {
+        let mut agent = crate::ai_agent::LargeAiAgent::default();
+        agent.prompt_input = "hello there".to_string();
+        let target = app.target_dir(0);
+        agent.request_script_generation(&app.config.ai, active, target.as_deref(), &[], &[], true);
+        agent.pending_review.unwrap().script_code
+    }
+
+    fn ctrl_key() -> egui::Modifiers {
+        egui::Modifiers {
+            alt: false,
+            ctrl: true,
+            shift: false,
+            mac_cmd: false,
+            command: false,
+        }
+    }
+
+    fn frame_mods(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+    ) {
+        let mut raw = input(vec![egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }]);
+        raw.modifiers = modifiers;
+        let _ = ctx.run(raw, |ctx| app.frame(ctx));
     }
 
     /// A queued right-click copy, aimed at the hidden pane, does not run.

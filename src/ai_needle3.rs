@@ -314,27 +314,27 @@ impl ConflictDecision {
     pub fn name(&self, i18n: &I18n) -> &'static str {
         i18n.pick(match self {
             Self::Skip => [
-                "⏭ 건너뛰기 (기존 파일 유지)",
-                "⏭ Skip (Keep Existing)",
-                "⏭ スキップ (既存のファイルを残す)",
-                "⏭ 跳过 (保留现有文件)",
-                "⏭ Omitir (conservar el existente)",
-                "⏭ Überspringen (vorhandene behalten)",
+                "⏭ 건너뛰기",
+                "⏭ Skip",
+                "⏭ スキップ",
+                "⏭ 跳过",
+                "⏭ Omitir",
+                "⏭ Überspringen",
             ],
             Self::OverwriteWithSource => [
-                "🔄 덮어쓰기 (원본 파일로 교체)",
-                "🔄 Overwrite with Source",
-                "🔄 上書き (元のファイルで置き換え)",
-                "🔄 覆盖 (用源文件替换)",
-                "🔄 Sobrescribir con el origen",
-                "🔄 Mit Quelle überschreiben",
+                "🔄 새 파일로 덮어쓰기",
+                "🔄 Replace with the new file",
+                "🔄 新しいファイルで置き換え",
+                "🔄 用新文件覆盖",
+                "🔄 Reemplazar con el archivo nuevo",
+                "🔄 Durch die neue Datei ersetzen",
             ],
             Self::KeepBothWithSuffix => [
-                "📑 둘 다 유지 (새 이름으로 저장)",
-                "📑 Keep Both (Auto-Rename)",
-                "📑 両方残す (新しい名前で保存)",
-                "📑 两者都保留 (以新名称保存)",
-                "📑 Conservar ambos (renombrar)",
+                "📑 둘 다 남기기 (이름 바꾸기)",
+                "📑 Keep both (rename)",
+                "📑 両方残す (名前を変える)",
+                "📑 两者都保留 (重命名)",
+                "📑 Conservar ambos (cambiar el nombre)",
                 "📑 Beide behalten (umbenennen)",
             ],
         })
@@ -357,6 +357,9 @@ pub struct ConflictItemAnalysis {
     pub dest_size: u64,
     pub source_modified: String,
     pub dest_modified: String,
+    /// Birth time when the volume stores one. `-` when it does not.
+    pub source_created: String,
+    pub dest_created: String,
     pub exact_sha256_match: bool,
     pub content_similarity: f32, // 0.0 .. 1.0 (hash, image perceptual aHash, or text Jaccard)
     pub recommended_decision: ConflictDecision,
@@ -446,13 +449,13 @@ struct ConflictOutcome {
     resolved: usize,
     skipped_changed: usize,
     skipped_unidentified: usize,
-    failures: Vec<(String, String)>,
+    failures: Vec<(String, crate::fs_engine::CopyReport)>,
 }
 
 fn conflict_failure_name(
     i18n: &I18n,
     file_name: String,
-    err: &str,
+    err: &crate::fs_engine::CopyReport,
     reports: &[LinkCopyReclaim],
 ) -> String {
     if let Some(kept) = kept_link_copy(err) {
@@ -466,7 +469,7 @@ fn conflict_failure_name(
     if let Some(lost) = lost_link_copy(err) {
         return i18n.status_link_copy_lost(&lost.link_name);
     }
-    file_name
+    format!("{file_name}: {}", i18n.copy_error(err))
 }
 
 fn conflict_skip_text(i18n: &I18n, skipped_changed: usize, skipped_unidentified: usize) -> String {
@@ -604,6 +607,14 @@ pub struct Needle3Engine {
     /// and uses [`Instant::now`].
     /// The last conflict apply, so a refresh can name the path that remains.
     last_conflict: Option<ConflictOutcome>,
+    /// Times [`Self::apply_conflict_resolutions`] has run. A cut paste that
+    /// opened this list waits for the count to move before clearing the clipboard.
+    conflict_applies: u64,
+    /// Times the conflict list was closed without applying. A cut paste that
+    /// opened the list ends on this, the same as a finished skip.
+    conflict_cancels: u64,
+    /// The Cancel button asked to drop the list. Applied after the window.
+    conflict_cancel_requested: bool,
     #[cfg(test)]
     notice_clock: Option<Instant>,
 }
@@ -661,6 +672,9 @@ impl Default for Needle3Engine {
             retired_ids: HashSet::new(),
             loaded_ids: HashSet::new(),
             last_conflict: None,
+            conflict_applies: 0,
+            conflict_cancels: 0,
+            conflict_cancel_requested: false,
             notice_save_error: None,
             notice_save_warned: false,
             notice_ko: true,
@@ -1433,7 +1447,13 @@ impl Needle3Engine {
             if let Some(parent) = prop.target_path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            let final_target = ensure_unique_destination(&prop.target_path);
+            let final_target = match ensure_unique_destination(&prop.target_path) {
+                Ok(path) => path,
+                Err(_) => {
+                    failed_names.push(prop.file_name.clone());
+                    continue;
+                }
+            };
             if move_path(&prop.source_path, &final_target).is_ok() {
                 moved_pairs.push((final_target, prop.source_path.clone()));
                 count += 1;
@@ -2217,18 +2237,11 @@ impl Needle3Engine {
         let src_time = src_meta.as_ref().and_then(|m| m.modified().ok());
         let dst_time = dst_meta.as_ref().and_then(|m| m.modified().ok());
 
-        let source_modified = src_time
-            .map(|t| {
-                let dt: DateTime<Local> = t.into();
-                dt.format("%Y-%m-%d %H:%M:%S").to_string()
-            })
-            .unwrap_or_else(|| "-".to_string());
-        let dest_modified = dst_time
-            .map(|t| {
-                let dt: DateTime<Local> = t.into();
-                dt.format("%Y-%m-%d %H:%M:%S").to_string()
-            })
-            .unwrap_or_else(|| "-".to_string());
+        let source_modified = Self::clock_text(src_time);
+        let dest_modified = Self::clock_text(dst_time);
+        let source_created =
+            Self::clock_text(src_meta.as_ref().and_then(|meta| meta.created().ok()));
+        let dest_created = Self::clock_text(dst_meta.as_ref().and_then(|meta| meta.created().ok()));
 
         let mut exact_sha256_match = false;
         if source_size == dest_size && source.is_file() && dest.is_file() {
@@ -2254,6 +2267,8 @@ impl Needle3Engine {
                 dest_size,
                 source_modified,
                 dest_modified,
+                source_created,
+                dest_created,
                 exact_sha256_match: true,
                 content_similarity: 1.0,
                 recommended_decision: ConflictDecision::Skip,
@@ -2341,6 +2356,8 @@ impl Needle3Engine {
             dest_size,
             source_modified,
             dest_modified,
+            source_created,
+            dest_created,
             exact_sha256_match: false,
             content_similarity: similarity,
             recommended_decision: recommended,
@@ -2348,6 +2365,32 @@ impl Needle3Engine {
             confidence,
             explanation,
         }
+    }
+
+    fn clock_text(time: Option<std::time::SystemTime>) -> String {
+        time.map(|time| {
+            let dt: DateTime<Local> = time.into();
+            dt.format("%Y-%m-%d %H:%M:%S").to_string()
+        })
+        .unwrap_or_else(|| "-".to_string())
+    }
+
+    /// How many times the conflict list has been applied.
+    pub fn conflict_applies(&self) -> u64 {
+        self.conflict_applies
+    }
+
+    /// How many times the list was closed without applying.
+    pub fn conflict_cancels(&self) -> u64 {
+        self.conflict_cancels
+    }
+
+    /// Failed moves or copies in the last apply. Zero when none has run.
+    pub fn last_conflict_failures(&self) -> usize {
+        self.last_conflict
+            .as_ref()
+            .map(|outcome| outcome.failures.len())
+            .unwrap_or(0)
     }
 
     pub fn apply_conflict_resolutions(&mut self, i18n: &I18n) -> usize {
@@ -2410,7 +2453,20 @@ impl Needle3Engine {
                     }
                 }
                 ConflictDecision::KeepBothWithSuffix => {
-                    let unique_dst = ensure_unique_destination(&item.dest_path);
+                    let unique_dst = match ensure_unique_destination(&item.dest_path) {
+                        Ok(path) => path,
+                        Err(err) => {
+                            let err = crate::fs_engine::CopyReport::from(err);
+                            failures.push((item.file_name.clone(), err.clone()));
+                            failed_names.push(conflict_failure_name(
+                                i18n,
+                                item.file_name,
+                                &err,
+                                &[],
+                            ));
+                            continue;
+                        }
+                    };
                     let res = if item.is_move_op {
                         move_path(&item.source_path, &unique_dst)
                     } else {
@@ -2445,6 +2501,7 @@ impl Needle3Engine {
             skipped_unidentified,
             &failed_names,
         );
+        self.conflict_applies = self.conflict_applies.saturating_add(1);
         self.post_notice(Post {
             kind: NoticeKind::ConflictResolved,
             class,
@@ -2682,6 +2739,11 @@ impl Needle3Engine {
 
         let mut disk_changed = false;
         let mut open = self.open_modal;
+        // Esc closes this window. With a conflict list still waiting, that is
+        // the same as Cancel: the list is dropped below and does not reopen.
+        if open && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            open = false;
+        }
 
         // A crash or a failed Apply can leave `.{name}.aifm-rename-*` in this
         // folder, including a file the user named that way on purpose. Reclaim
@@ -2792,6 +2854,16 @@ impl Needle3Engine {
                 }
             });
 
+        if self.conflict_cancel_requested {
+            open = false;
+            self.conflict_cancel_requested = false;
+        }
+        // Closing with names still waiting is Cancel. Finished copies stay.
+        // The list is dropped, so the next frame does not open this window again.
+        if !open && !self.pending_conflicts.is_empty() {
+            self.pending_conflicts.clear();
+            self.conflict_cancels = self.conflict_cancels.saturating_add(1);
+        }
         self.open_modal = open;
         // A painted success closes itself after its hold. Wake the window
         // then even if the user does not move the pointer or press a key.
@@ -3639,7 +3711,7 @@ impl Needle3Engine {
         });
 
         if self.pending_conflicts.is_empty() {
-            ui.label(i18n.pick(["현재 대기 중인 파일 충돌이 없습니다. 파일 복사(F5)/이동(F6) 중 동일한 이름의 파일이 발견되면 SHA-256 해시, 이미지 지각 해시(aHash), 텍스트 단어 유사도(Jaccard), 수정 시각을 규칙으로 비교해 이곳에 처리 방법을 추천합니다. 위 버튼으로 현재 폴더 내 중복/복사본 충돌도 즉시 검사할 수 있습니다.", "No pending file conflicts. When a filename collision occurs during Copy (F5) or Move (F6), the app compares SHA-256, image average hash, text word overlap (Jaccard), and timestamps with fixed rules and recommends a resolution here. You can also click the button above to scan the current folder for duplicates.", "処理待ちの衝突はありません。コピー (F5) や移動 (F6) で同じ名前のファイルが見つかると、SHA-256、画像の平均ハッシュ、テキストの単語の重なり (Jaccard)、更新日時を決まったルールで比べ、ここで対処方法をおすすめします。上のボタンで現在のフォルダーの重複もすぐに検査できます。", "当前没有待处理的文件冲突。复制 (F5) 或移动 (F6) 时若发现同名文件，应用会按固定规则比较 SHA-256、图像平均哈希、文本词语重合度 (Jaccard) 和修改时间，并在此推荐处理方式。也可以点击上方按钮立即检查当前文件夹中的重复文件。", "No hay conflictos pendientes. Si al copiar (F5) o mover (F6) aparece un archivo con el mismo nombre, la aplicación compara SHA-256, el hash medio de la imagen, las palabras en común del texto (Jaccard) y las fechas con reglas fijas, y aquí recomienda qué hacer. También puedes usar el botón de arriba para buscar duplicados en la carpeta actual.", "Keine offenen Dateikonflikte. Stößt Kopieren (F5) oder Verschieben (F6) auf eine gleichnamige Datei, vergleicht die App SHA-256, den mittleren Bild-Hash, gemeinsame Wörter im Text (Jaccard) und Zeitstempel nach festen Regeln und empfiehlt hier eine Lösung. Mit der Schaltfläche oben kannst du den aktuellen Ordner auch gleich nach Duplikaten durchsuchen."]));
+            ui.label(i18n.pick(["현재 대기 중인 파일 충돌이 없습니다. 붙여넣기나 옆 탭으로 복사(Ctrl+F5)·이동(Ctrl+F6) 중 동일한 이름의 파일이 발견되면 SHA-256 해시, 이미지 지각 해시(aHash), 텍스트 단어 유사도(Jaccard), 수정 시각을 규칙으로 비교해 이곳에 처리 방법을 추천합니다. 위 버튼으로 현재 폴더 내 중복/복사본 충돌도 즉시 검사할 수 있습니다.", "No pending file conflicts. When a filename collision occurs during paste or a copy (Ctrl+F5) or move (Ctrl+F6) to the other tab, the app compares SHA-256, image average hash, text word overlap (Jaccard), and timestamps with fixed rules and recommends a resolution here. You can also click the button above to scan the current folder for duplicates.", "処理待ちの衝突はありません。貼り付けや隣のタブへのコピー (Ctrl+F5)・移動 (Ctrl+F6) で同じ名前のファイルが見つかると、SHA-256、画像の平均ハッシュ、テキストの単語の重なり (Jaccard)、更新日時を決まったルールで比べ、ここで対処方法をおすすめします。上のボタンで現在のフォルダーの重複もすぐに検査できます。", "当前没有待处理的文件冲突。粘贴，或复制到旁边的标签页 (Ctrl+F5)、移动 (Ctrl+F6) 时若发现同名文件，应用会按固定规则比较 SHA-256、图像平均哈希、文本词语重合度 (Jaccard) 和修改时间，并在此推荐处理方式。也可以点击上方按钮立即检查当前文件夹中的重复文件。", "No hay conflictos pendientes. Si al pegar, o al copiar (Ctrl+F5) o mover (Ctrl+F6) a la otra pestaña, aparece un archivo con el mismo nombre, la aplicación compara SHA-256, el hash medio de la imagen, las palabras en común del texto (Jaccard) y las fechas con reglas fijas, y aquí recomienda qué hacer. También puedes usar el botón de arriba para buscar duplicados en la carpeta actual.", "Keine offenen Dateikonflikte. Stößt Einfügen oder Kopieren (Strg+F5) oder Verschieben (Strg+F6) in den anderen Tab auf eine gleichnamige Datei, vergleicht die App SHA-256, den mittleren Bild-Hash, gemeinsame Wörter im Text (Jaccard) und Zeitstempel nach festen Regeln und empfiehlt hier eine Lösung. Mit der Schaltfläche oben kannst du den aktuellen Ordner auch gleich nach Duplikaten durchsuchen."]));
             return false;
         }
 
@@ -3678,6 +3750,19 @@ impl Needle3Engine {
                 let _ = self.apply_conflict_resolutions(i18n);
                 changed = true;
             }
+            if ui
+                .button(i18n.pick([
+                    "취소",
+                    "Cancel",
+                    "キャンセル",
+                    "取消",
+                    "Cancelar",
+                    "Abbrechen",
+                ]))
+                .clicked()
+            {
+                self.conflict_cancel_requested = true;
+            }
         });
 
         ui.separator();
@@ -3704,19 +3789,60 @@ impl Needle3Engine {
                         );
                     });
 
-                    ui.horizontal_wrapped(|ui| {
-                        ui.small(format!(
-                            "원본(Source): {} ({})",
-                            format_bytes(item.source_size),
-                            item.source_modified
-                        ));
-                        ui.separator();
-                        ui.small(format!(
-                            "대상(Existing): {} ({})",
-                            format_bytes(item.dest_size),
-                            item.dest_modified
-                        ));
-                    });
+                    let side =
+                        |title: &str, name: &str, size: u64, created: &str, modified: &str| {
+                            format!(
+                                "{title}: {name}  {} {}  {} {}  {} {}",
+                                i18n.pick(["크기", "Size", "サイズ", "大小", "Tamaño", "Größe"]),
+                                format_bytes(size),
+                                i18n.pick([
+                                    "만든 날짜",
+                                    "Date created",
+                                    "作成日",
+                                    "创建日期",
+                                    "Fecha de creación",
+                                    "Erstellt",
+                                ]),
+                                created,
+                                i18n.pick([
+                                    "수정한 날짜",
+                                    "Date modified",
+                                    "更新日",
+                                    "修改日期",
+                                    "Fecha de modificación",
+                                    "Geändert",
+                                ]),
+                                modified
+                            )
+                        };
+                    ui.label(side(
+                        i18n.pick([
+                            "새 파일",
+                            "New file",
+                            "新しいファイル",
+                            "新文件",
+                            "Archivo nuevo",
+                            "Neue Datei",
+                        ]),
+                        &item.file_name,
+                        item.source_size,
+                        &item.source_created,
+                        &item.source_modified,
+                    ));
+                    ui.label(side(
+                        i18n.pick([
+                            "기존 파일",
+                            "Existing file",
+                            "既存のファイル",
+                            "现有文件",
+                            "Archivo existente",
+                            "Vorhandene Datei",
+                        ]),
+                        &item.file_name,
+                        item.dest_size,
+                        &item.dest_created,
+                        &item.dest_modified,
+                    ));
 
                     ui.colored_label(
                         crate::ui_kit::Palette::of(ui).accent_text,
@@ -4110,12 +4236,16 @@ fn commit_rename_batch(pairs: &[(PathBuf, PathBuf)]) -> RenameBatch {
 }
 
 /// `move_path` only when `dst` is free. Unix rename replaces an existing file,
-/// and the copy fallback overwrites on every platform.
+/// and the copy fallback overwrites on every platform. The same path is already
+/// the file, so it is not a move into itself.
 fn rename_onto_free(src: &Path, dst: &Path) -> Result<(), String> {
-    if !paths_equal(src, dst) && dst.exists() {
+    if paths_equal(src, dst) {
+        return Ok(());
+    }
+    if dst.exists() {
         return Err(format!("refuse to replace {}", dst.display()));
     }
-    move_path(src, dst)
+    move_path(src, dst).map_err(|err| err.to_string())
 }
 
 fn fresh_staging_path(src: &Path, taken: &[PathBuf]) -> PathBuf {
@@ -4813,9 +4943,9 @@ fn compute_binary_header_similarity(p1: &Path, p2: &Path) -> f32 {
     (matches as f32 / min_n as f32).clamp(0.0, 1.0)
 }
 
-pub fn ensure_unique_destination(dest: &Path) -> PathBuf {
+pub fn ensure_unique_destination(dest: &Path) -> Result<PathBuf, String> {
     if !dest.exists() {
-        return dest.to_path_buf();
+        return Ok(dest.to_path_buf());
     }
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     let stem = dest.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
@@ -4828,10 +4958,10 @@ pub fn ensure_unique_destination(dest: &Path) -> PathBuf {
             parent.join(format!("{}_{}.{}", stem, i, ext))
         };
         if !candidate.exists() {
-            return candidate;
+            return Ok(candidate);
         }
     }
-    dest.to_path_buf()
+    Err(format!("No free name beside {}", dest.display()))
 }
 
 /// The rename plan of [`SmartRenameMode::ImageContent`] from the names the image model
@@ -9043,6 +9173,154 @@ mod tests {
         );
         let i18n = I18n::new(crate::config::Language::Korean);
         assert_eq!(line, i18n.status_conflicts_changed(2));
+    }
+
+    /// Both names, sizes, and the created and modified times are on the row.
+    #[test]
+    fn a_conflict_row_records_both_names_sizes_and_dates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("note.txt");
+        let dst = tmp.path().join("dest").join("note.txt");
+        fs::create_dir(tmp.path().join("dest")).unwrap();
+        fs::write(&src, b"newer-bytes").unwrap();
+        fs::write(&dst, b"old").unwrap();
+        let item = Needle3Engine::analyze_conflict(&src, &dst, true, true);
+        assert_eq!(item.file_name, "note.txt");
+        assert_eq!(item.source_size, b"newer-bytes".len() as u64);
+        assert_eq!(item.dest_size, b"old".len() as u64);
+        assert!(
+            item.source_modified.contains('-') && item.dest_modified.contains('-'),
+            "modified {} / {}",
+            item.source_modified,
+            item.dest_modified
+        );
+        assert!(!item.source_created.is_empty());
+        assert!(!item.dest_created.is_empty());
+        let i18n = I18n::new(crate::config::Language::Korean);
+        assert!(ConflictDecision::Skip.name(&i18n).contains("건너뛰기"));
+        assert!(ConflictDecision::OverwriteWithSource
+            .name(&i18n)
+            .contains("덮어쓰기"));
+        assert!(ConflictDecision::KeepBothWithSuffix
+            .name(&i18n)
+            .contains("둘 다"));
+    }
+
+    /// Keep both writes the new file under `note_1.txt` and leaves the old one.
+    #[test]
+    fn keep_both_renames_the_new_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("note.txt");
+        let dst = tmp.path().join("dest").join("note.txt");
+        fs::create_dir(tmp.path().join("dest")).unwrap();
+        fs::write(&src, b"new").unwrap();
+        fs::write(&dst, b"old").unwrap();
+        let _ = apply_ko(vec![conflict_item(
+            &src,
+            &dst,
+            true,
+            ConflictDecision::KeepBothWithSuffix,
+        )]);
+        assert_eq!(fs::read(&dst).unwrap(), b"old");
+        assert_eq!(fs::read(dst.with_file_name("note_1.txt")).unwrap(), b"new");
+        assert!(!src.exists(), "keep both left the source in place");
+    }
+
+    /// Every `note_1` … `note_9999` is taken. Keep both must not fall back to
+    /// the existing name and overwrite it.
+    #[test]
+    fn keep_both_fails_when_every_suffix_is_taken() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("note.txt");
+        let dir = tmp.path().join("dest");
+        fs::create_dir(&dir).unwrap();
+        let dst = dir.join("note.txt");
+        fs::write(&src, b"new").unwrap();
+        fs::write(&dst, b"old").unwrap();
+        for i in 1..10000 {
+            fs::write(dir.join(format!("note_{i}.txt")), b"x").unwrap();
+        }
+        let mut engine = Needle3Engine::with_pending_conflicts(vec![conflict_item(
+            &src,
+            &dst,
+            true,
+            ConflictDecision::KeepBothWithSuffix,
+        )]);
+        let i18n = I18n::new(crate::config::Language::Korean);
+        let resolved = engine.apply_conflict_resolutions(&i18n);
+        assert_eq!(resolved, 0);
+        assert_eq!(engine.last_conflict_failures(), 1);
+        let line = engine.status_line().unwrap_or("");
+        let phrase = i18n.no_free_name_beside(&dst.display().to_string());
+        assert!(
+            line.contains(&phrase),
+            "the status line hid the reason: {line}"
+        );
+        assert!(
+            !line.contains("No free name beside"),
+            "the status line kept the English phrase: {line}"
+        );
+        assert_eq!(fs::read(&dst).unwrap(), b"old");
+        assert_eq!(fs::read(&src).unwrap(), b"new");
+        assert!(!dir.join("note_10000.txt").exists());
+    }
+
+    /// Overwrite of a hard link goes through the copy that must not truncate it.
+    #[test]
+    fn overwrite_of_a_hard_link_keeps_the_source_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.txt");
+        let dst = tmp.path().join("b.txt");
+        fs::write(&src, b"original-bytes").unwrap();
+        fs::hard_link(&src, &dst).unwrap();
+        let _ = apply_ko(vec![conflict_item(
+            &src,
+            &dst,
+            false,
+            ConflictDecision::OverwriteWithSource,
+        )]);
+        assert_eq!(fs::read(&src).unwrap(), b"original-bytes");
+        assert_eq!(fs::read(&dst).unwrap(), b"original-bytes");
+    }
+
+    /// Overwrite replaces the existing file with the new one.
+    #[test]
+    fn overwrite_replaces_the_existing_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("note.txt");
+        let dst = tmp.path().join("dest").join("note.txt");
+        fs::create_dir(tmp.path().join("dest")).unwrap();
+        fs::write(&src, b"new").unwrap();
+        fs::write(&dst, b"old").unwrap();
+        let _ = apply_ko(vec![conflict_item(
+            &src,
+            &dst,
+            true,
+            ConflictDecision::OverwriteWithSource,
+        )]);
+        assert_eq!(fs::read(&dst).unwrap(), b"new");
+        assert!(!src.exists());
+        assert!(!dst.with_file_name("note_1.txt").exists());
+    }
+
+    /// Skip leaves both files where they are.
+    #[test]
+    fn skip_leaves_both_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("note.txt");
+        let dst = tmp.path().join("dest").join("note.txt");
+        fs::create_dir(tmp.path().join("dest")).unwrap();
+        fs::write(&src, b"new").unwrap();
+        fs::write(&dst, b"old").unwrap();
+        let _ = apply_ko(vec![conflict_item(
+            &src,
+            &dst,
+            true,
+            ConflictDecision::Skip,
+        )]);
+        assert_eq!(fs::read(&src).unwrap(), b"new");
+        assert_eq!(fs::read(&dst).unwrap(), b"old");
+        assert!(!dst.with_file_name("note_1.txt").exists());
     }
 
     /// An overwrite does not replace a destination that changed after analysis.
