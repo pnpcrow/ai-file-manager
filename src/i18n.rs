@@ -1312,6 +1312,20 @@ impl I18n {
         format!("… +{hidden} ({note})")
     }
 
+    /// The folder listing changed while a drag selection was in progress.
+    /// The drag was cancelled and the selection put back.
+    pub fn drag_cancelled_listing_changed(&self) -> String {
+        self.pick([
+            "폴더 목록이 바뀌어 드래그 선택을 취소했습니다",
+            "The folder listing changed, so the drag selection was canceled",
+            "フォルダーの一覧が変わったため、ドラッグ選択を取り消しました",
+            "文件夹列表已变化，拖动选择已取消",
+            "La lista de la carpeta cambió y se canceló la selección por arrastre",
+            "Der Ordnerinhalt hat sich geändert, die Zieh-Auswahl wurde abgebrochen",
+        ])
+        .to_string()
+    }
+
     pub fn status_deleted(&self, n: usize) -> String {
         match self.lang {
             Language::Korean => format!("항목 {n}개를 삭제했습니다"),

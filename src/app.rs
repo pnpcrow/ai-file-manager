@@ -21,7 +21,7 @@ use crate::theme::{ThemeEngine, ThemeLayoutEditorState};
 use crate::tty::TtyManager;
 use crate::ui_icons::{explorer_action_button, VectorIcon};
 use eframe::egui;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// The kept-copy sentence. `reports` is what a refresh just reclaimed, so the
@@ -372,6 +372,36 @@ pub struct AiCommanderApp {
     /// A cut paste opened the conflict list. Cleared when that list is applied
     /// if the clipboard still holds these paths and nothing failed.
     cut_clear_after_apply: Option<CutClear>,
+    /// Primary-button drag on a file list. `None` when the button is up.
+    /// A name drag selects and moves nothing. A rubber band selects rows.
+    list_drag: Option<ListDrag>,
+    /// The press that may become `list_drag`, or a touch scroll.
+    /// Held until the button comes up so a long still press stays a click.
+    list_press: Option<ListPress>,
+    /// A refresh changed the list while the button was still down. Releasing
+    /// must not apply the band or clear the restored selection.
+    list_drag_cancelled: bool,
+    /// `max_click_duration` from before a finger asked for the 2s menu.
+    /// Restored when that touch ends, or when an abandoned touch passes
+    /// [`ABANDONED_TOUCH_LIMIT`]. Until that limit, a focus loss keeps the
+    /// wait at [`CLICK_WITHOUT_LONG_TOUCH`]. Cleared only when no viewport
+    /// still needs that infinite click, so one window's restore cannot
+    /// leave another at the 0.8s fallback.
+    saved_click_duration: Option<f64>,
+    /// Touch ids whose `Start` this viewport has seen and whose `End` or
+    /// `Cancel` it has not. egui's touch set is private.
+    live_touch_ids: HashMap<egui::ViewportId, BTreeSet<egui::TouchId>>,
+    /// Ids moved out of [`Self::live_touch_ids`] when this viewport lost focus
+    /// and the touch did not end. A later `Start` lifts an id only when it is
+    /// one of these and the primary button is pressed on that frame.
+    /// Cleared if `End` has not arrived within [`ABANDONED_TOUCH_LIMIT`].
+    abandoned_touch_ids: HashMap<egui::ViewportId, BTreeSet<egui::TouchId>>,
+    /// egui time when [`Self::abandoned_touch_ids`] last became non-empty.
+    abandoned_since: HashMap<egui::ViewportId, f64>,
+    /// The touch id the pointer follows: the `Start` that pressed the primary
+    /// button. egui-winit presses only for that id. A press is a finger while
+    /// this id is still in [`Self::live_touch_ids`].
+    pointer_touch_ids: HashMap<egui::ViewportId, egui::TouchId>,
     /// Active pane at the end of the switch-key chain, before the second clamp.
     /// `None` when a text field ate the key. Tests read this.
     #[cfg(test)]
@@ -436,8 +466,120 @@ fn pressed_pane_action(input: &egui::InputState) -> Option<file_clipboard::PaneA
 #[derive(Clone, Copy)]
 struct PaneListView {
     scroll_id: egui::Id,
+    /// Screen rect of the rows, excluding the scroll bar.
+    viewport: egui::Rect,
     viewport_h: f32,
     row_h: f32,
+}
+
+/// How close the pointer has to be to the top or bottom of the file list
+/// before a rubber band scrolls it, and how fast that scroll runs.
+const LIST_DRAG_EDGE: f32 = 28.0;
+const LIST_DRAG_SPEED: f32 = 720.0;
+
+/// Same distance egui uses for `max_click_dist` (6px). A press that stays
+/// inside it is a click no matter how long it is held. A mouse that leaves
+/// it is a drag on that frame.
+const LIST_CLICK_DISTANCE: f32 = 6.0;
+
+/// A touch that moves before this scrolls. A touch that moves after it is a drag.
+/// This is egui's default `max_click_duration` (0.8s). The mouse still uses that
+/// default for its own click. A touch does not: while a finger is down,
+/// [`AiCommanderApp::sync_touch_menu_delay`] sets the long-touch to
+/// [`TOUCH_STILL_BEFORE_MENU`].
+const TOUCH_HOLD_BEFORE_DRAG: f64 = 0.8;
+
+/// A touch that stays still longer than this opens the row menu. egui treats a
+/// long-touch as a secondary click when the hold exceeds `max_click_duration`
+/// (`>`), so the menu appears on the first frame after 2.0s.
+/// <https://learn.microsoft.com/en-us/previous-versions/windows/jj883710(v=win.10)>
+const TOUCH_STILL_BEFORE_MENU: f64 = 2.0;
+
+/// Click duration while a touch was left behind by a focus loss. egui's
+/// long-touch is `any_touches && hold > max_click_duration`, and a hold is
+/// never greater than infinity, so the leftover touch cannot open the menu.
+/// A release is still a click (`press_duration < infinity`).
+const CLICK_WITHOUT_LONG_TOUCH: f64 = f64::INFINITY;
+
+/// How long an abandoned touch may keep that infinite click. Past this, `End`
+/// is not coming: the saved duration returns, and a toolbar or dialog button
+/// can time out. The wait is the touch menu ([`TOUCH_STILL_BEFORE_MENU`]).
+/// A mouse click and a short drag after focus returns finish inside it.
+/// The finite duration would let egui's long-touch open a menu on the next
+/// press; [`AiCommanderApp::leftover_touch_blocks_menu`] keeps that closed
+/// while `any_touches` is still true and the pointer is not a live finger.
+const ABANDONED_TOUCH_LIMIT: f64 = TOUCH_STILL_BEFORE_MENU;
+
+/// Which file list is on screen. Passed together so a paint call stays small.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ListPlace {
+    window_id: usize,
+    pane_idx: usize,
+    tab_id: u64,
+}
+
+/// Where the press landed. `on_name` is the icon plus the drawn file name.
+#[derive(Clone, Copy)]
+struct PressHit {
+    index: usize,
+    on_name: bool,
+}
+
+/// A primary press on a file list, before it is a drag or a touch scroll.
+struct ListPress {
+    place: ListPlace,
+    origin: egui::Pos2,
+    hit: Option<PressHit>,
+    touch: bool,
+    scrolling: bool,
+    last: egui::Pos2,
+    started: f64,
+    snapshot: crate::tabs_windows::DragSnapshot,
+    epoch: u64,
+}
+
+/// What [`advance_list_gesture`] did, so the pane can activate and the preview
+/// can follow without that function borrowing the whole app.
+enum GestureEffect {
+    None,
+    Activate,
+    /// `click` is a long still release. A name drag leaves it false.
+    Row {
+        click: bool,
+    },
+}
+
+/// The widget a press landed on. `row` is the entry index and its name hit.
+struct PressTarget {
+    rect: egui::Rect,
+    row: Option<(usize, egui::Rect)>,
+}
+
+/// The drag fields [`advance_list_gesture`] needs. Split out so the call stays small.
+struct ListGesture<'a> {
+    press: &'a mut Option<ListPress>,
+    drag: &'a mut Option<ListDrag>,
+    cancelled: &'a mut bool,
+    status: &'a mut String,
+    language: crate::config::Language,
+}
+
+/// A primary-button drag that started on a file list.
+enum ListDrag {
+    /// Started on a file name. [`crate::tabs_windows::TabState::begin_row_drag`]
+    /// already chose the selection. Further movement does not scroll or move files.
+    Row { window_id: usize, pane_idx: usize },
+    /// Started on empty space or on a row outside the name.
+    RubberBand {
+        window_id: usize,
+        pane_idx: usize,
+        tab_id: u64,
+        press_screen: egui::Pos2,
+        /// Press point in content space, once this list's viewport is known.
+        origin: Option<egui::Pos2>,
+        /// Selection at the moment the drag passed the movement threshold.
+        base: HashSet<PathBuf>,
+    },
 }
 
 /// A dialog opened from a secondary window. Dialogs are drawn in the main window
@@ -565,6 +707,14 @@ impl AiCommanderApp {
             scroll_reveal: HashMap::new(),
             pane_list_view: HashMap::new(),
             cut_clear_after_apply: None,
+            list_drag: None,
+            list_press: None,
+            list_drag_cancelled: false,
+            saved_click_duration: None,
+            live_touch_ids: HashMap::new(),
+            abandoned_touch_ids: HashMap::new(),
+            abandoned_since: HashMap::new(),
+            pointer_touch_ids: HashMap::new(),
             #[cfg(test)]
             pane_right_after_keys: None,
             #[cfg(test)]
@@ -1494,6 +1644,53 @@ impl AiCommanderApp {
             .map(|state| state.offset.y)
             .unwrap_or(0.0);
         rows_in_view(offset, view.viewport_h, view.row_h, total)
+    }
+
+    /// A selection drag whose folder listing changed is cancelled here, before
+    /// keys and the toolbar read `actionable_paths`. The selection returns to
+    /// the press, the band is dropped, and a later release does not apply it.
+    /// A touch that is scrolling, and a press that has not become a drag, stay
+    /// for the list to handle while it is drawn.
+    fn settle_changed_listing(&mut self) {
+        let Some(press) = self.list_press.as_ref() else {
+            return;
+        };
+        if press.scrolling {
+            return;
+        }
+        let place = press.place;
+        let press_epoch = press.epoch;
+        if !list_drag_is(&self.list_drag, place.window_id, place.pane_idx) {
+            return;
+        }
+        let changed = self
+            .window_mgr
+            .windows
+            .iter()
+            .find(|win| win.window_id == place.window_id)
+            .and_then(|win| win.panes.get(place.pane_idx))
+            .and_then(|pane| pane.tabs.iter().find(|tab| tab.id == place.tab_id))
+            .is_some_and(|tab| tab.listing_epoch != press_epoch);
+        if !changed {
+            return;
+        }
+        let Some(press) = self.list_press.take() else {
+            return;
+        };
+        if let Some(tab) = self
+            .window_mgr
+            .windows
+            .iter_mut()
+            .find(|win| win.window_id == place.window_id)
+            .and_then(|win| win.panes.get_mut(place.pane_idx))
+            .and_then(|pane| pane.tabs.iter_mut().find(|tab| tab.id == place.tab_id))
+        {
+            tab.restore_drag(press.snapshot);
+        }
+        self.list_drag = None;
+        self.list_drag_cancelled = true;
+        self.status_text =
+            crate::i18n::I18n::new(self.config.language).drag_cancelled_listing_changed();
     }
 
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context, win_idx: usize) {
@@ -3604,6 +3801,11 @@ impl AiCommanderApp {
 
         let show_labels = self.config.layout.show_button_labels;
         let borderless = self.config.layout.borderless_buttons;
+        // egui still reports the touch that focus loss never ended. Once the
+        // click duration is finite again, a held primary button is a long-touch
+        // for one frame. That frame is closed inside the menu. A secondary
+        // click still opens it, and a finger the pointer follows may open it.
+        let block_leftover_touch_menu = self.leftover_touch_blocks_menu(ctx);
 
         frame.show(ui, |ui| {
             // 1. Material Filter Chips — Drive & Bookmark Bar
@@ -3708,7 +3910,12 @@ impl AiCommanderApp {
                     }
 
                     // Tab Right-Click Context Menu (Move Tab between Panes / Windows!)
+                    // A leftover touch is not a finger. Close only its long-touch
+                    // frame. A secondary click still opens this menu.
                     resp.context_menu(|ui| {
+                        if Self::dismiss_leftover_long_touch(ui, &resp, block_leftover_touch_menu) {
+                            return;
+                        }
                         // One pane has no other pane, so the item is not offered.
                         if self.config.layout.pane_orientation != PaneOrientation::SinglePane
                             && ui.button(i18n.move_tab_other_pane()).clicked()
@@ -3810,6 +4017,8 @@ impl AiCommanderApp {
 
             // 3. Navigation, Breadcrumbs & Filter Bar
             let modal_open = self.modal_open();
+            // Read before `tab` borrows this window. A later press only needs the bool.
+            let finger = self.live_finger(ui.ctx());
             let tab = self.window_mgr.windows[win_idx].panes[pane_idx].active_tab_mut();
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -4008,9 +4217,14 @@ impl AiCommanderApp {
             ui.spacing_mut().item_spacing.y = 0.0;
             let reveal_key = (window_id, pane_idx, tab_id);
             let pending_row = self.scroll_reveal.remove(&reveal_key);
+            // A mouse drag selects. The wheel, the trackpad and the scroll bar
+            // still scroll. A touch that moves before the long-press scrolls by
+            // shifting this offset, because drag-to-scroll would also scroll a
+            // mouse drag.
             let mut list_scroll = egui::ScrollArea::vertical()
                 .id_salt(pane_scroll_salt(window_id, pane_idx))
-                .auto_shrink([false, false]);
+                .auto_shrink([false, false])
+                .drag_to_scroll(false);
             if let Some(row) = pending_row {
                 list_scroll = aim_list_at_row(
                     &mut self.scroll_reveal,
@@ -4024,6 +4238,24 @@ impl AiCommanderApp {
                         total: entries_snapshot.len(),
                     },
                 );
+            }
+            if let Some(offset) = self.list_drag.as_ref().and_then(|drag| {
+                self.pane_list_view
+                    .get(&(window_id, pane_idx))
+                    .and_then(|view| {
+                        rubber_band_autoscroll(
+                            drag,
+                            view,
+                            ui.ctx(),
+                            window_id,
+                            pane_idx,
+                            entries_snapshot.len(),
+                            row_h,
+                        )
+                    })
+            }) {
+                list_scroll = list_scroll.vertical_scroll_offset(offset);
+                ui.ctx().request_repaint();
             }
             let mut row_clicked = false;
             let list_shown =
@@ -4049,8 +4281,31 @@ impl AiCommanderApp {
                                 marked: is_marked,
                                 focused: is_active_pane,
                             };
-                            let resp =
+                            let row_out =
                                 crate::explorer_ui::file_row(ui, columns, row_h, &row, &i18n);
+                            let resp = row_out.response;
+
+                            // The name is reserved for a later OS file drag. This
+                            // drag only selects. The rest of the row starts a band.
+                            // Movement, not egui's 0.8s drag timeout, decides that.
+                            if !modal_open {
+                                note_list_press(
+                                    &mut self.list_press,
+                                    self.list_drag_cancelled,
+                                    finger,
+                                    ui,
+                                    ListPlace {
+                                        window_id,
+                                        pane_idx,
+                                        tab_id,
+                                    },
+                                    tab,
+                                    PressTarget {
+                                        rect: resp.rect,
+                                        row: Some((idx, row_out.name_hit)),
+                                    },
+                                );
+                            }
 
                             if resp.clicked() {
                                 let mods = ui.input(|i| i.modifiers);
@@ -4085,242 +4340,368 @@ impl AiCommanderApp {
                             // A row already in the selection keeps the whole set.
                             // Any other row becomes the only selection, and every
                             // action below reads that same set.
-                            resp.context_menu(|ui| {
-                                tab.prepare_context_row(idx);
-                                ui.strong(format!(
-                                    "{} {}",
-                                    entry.category.icon_glyph(),
-                                    entry.name
-                                ));
-                                ui.separator();
-
-                                if ui.button(i18n.fn_preview()).clicked() {
-                                    deferred_actions
-                                        .push(DeferredPaneAction::OpenPreview(entry.clone()));
-                                    ui.close_menu();
-                                }
-
-                                if !entry.is_dir
-                                    && matches!(
-                                        entry.category,
-                                        FileCategory::Text
-                                            | FileCategory::Code
-                                            | FileCategory::Document
-                                    )
-                                    && ui.button(i18n.fn_f4_edit()).clicked()
-                                {
-                                    deferred_actions
-                                        .push(DeferredPaneAction::OpenPreviewEdit(entry.clone()));
-                                    ui.close_menu();
-                                }
-
-                                // Image Quick Edit Menu directly inside the Right-Click Context Menu!
-                                if entry.category == FileCategory::Image {
-                                    if let Some(edit_res) =
-                                        render_image_context_menu(ui, &entry.path, &i18n, is_ko)
-                                    {
-                                        match edit_res {
-                                            Ok(out_path) => {
-                                                deferred_actions.push(
-                                                    DeferredPaneAction::StatusMessage(format!(
-                                                        "✅ Image edited: {}",
-                                                        out_path.display()
-                                                    )),
-                                                );
-                                                deferred_actions
-                                                    .push(DeferredPaneAction::RefreshAll);
-                                            }
-                                            Err(err) => {
-                                                deferred_actions.push(
-                                                    DeferredPaneAction::StatusMessage(format!(
-                                                        "❌ Image edit error: {}",
-                                                        err
-                                                    )),
-                                                );
-                                            }
-                                        }
+                            // A drag does not open this menu. A still touch does, once egui's
+                            // long-touch fires. That wait is 2s while a finger is down,
+                            // and the menu's `prepare_context_row` selects an unselected row.
+                            // A touch left behind by focus loss is not that finger. After
+                            // the abandoned-touch limit the click duration is finite, and
+                            // the next held frame is a long-touch. That frame is closed
+                            // here. A secondary click still opens this menu.
+                            let menu_blocked = self.list_drag_cancelled
+                                || list_drag_is(&self.list_drag, window_id, pane_idx);
+                            if !menu_blocked {
+                                resp.context_menu(|ui| {
+                                    if Self::dismiss_leftover_long_touch(
+                                        ui,
+                                        &resp,
+                                        block_leftover_touch_menu,
+                                    ) {
+                                        return;
                                     }
-                                }
-
-                                ui.separator();
-                                let menu_targets = tab.actionable_paths();
-                                if !menu_targets.is_empty() && ui.button(i18n.menu_copy()).clicked()
-                                {
-                                    deferred_actions.push(DeferredPaneAction::CopyToClipboard {
-                                        sources: menu_targets.clone(),
-                                    });
-                                    ui.close_menu();
-                                }
-                                if !menu_targets.is_empty() && ui.button(i18n.menu_cut()).clicked()
-                                {
-                                    deferred_actions.push(DeferredPaneAction::CutToClipboard {
-                                        sources: menu_targets.clone(),
-                                    });
-                                    ui.close_menu();
-                                }
-                                if ui.button(i18n.menu_paste()).clicked() {
-                                    deferred_actions.push(DeferredPaneAction::PasteInto {
-                                        dest: current_dir_clone.clone(),
-                                    });
-                                    ui.close_menu();
-                                }
-                                let offer_side_copy = self.config.layout.pane_orientation
-                                    != PaneOrientation::SinglePane;
-                                if offer_side_copy
-                                    && !menu_targets.is_empty()
-                                    && ui.button(i18n.menu_copy_to_other_tab()).clicked()
-                                {
-                                    deferred_actions.push(DeferredPaneAction::CopyToOpposite {
-                                        win: win_idx,
-                                        pane: pane_idx,
-                                        sources: menu_targets.clone(),
-                                    });
-                                    ui.close_menu();
-                                }
-                                if offer_side_copy
-                                    && !menu_targets.is_empty()
-                                    && ui.button(i18n.menu_move_to_other_tab()).clicked()
-                                {
-                                    deferred_actions.push(DeferredPaneAction::MoveToOpposite {
-                                        win: win_idx,
-                                        pane: pane_idx,
-                                        sources: menu_targets.clone(),
-                                    });
-                                    ui.close_menu();
-                                }
-                                // Rename edits one name. It is offered only when that
-                                // one file is the whole selection.
-                                if menu_targets.len() == 1 && ui.button(i18n.dlg_rename()).clicked()
-                                {
-                                    deferred_actions.push(DeferredPaneAction::StartRename(
-                                        menu_targets[0].clone(),
-                                        menu_targets[0]
-                                            .file_name()
-                                            .map(|name| name.to_string_lossy().into_owned())
-                                            .unwrap_or_else(|| entry.name.clone()),
+                                    tab.prepare_context_row(idx);
+                                    ui.strong(format!(
+                                        "{} {}",
+                                        entry.category.icon_glyph(),
+                                        entry.name
                                     ));
-                                    ui.close_menu();
-                                }
-                                if !menu_targets.is_empty()
-                                    && ui
-                                        .button(
-                                            egui::RichText::new(i18n.fn_f8_delete())
-                                                .color(crate::ui_kit::Palette::of(ui).danger),
-                                        )
-                                        .clicked()
-                                {
-                                    // `..` is not a file. Its menu still offers the selection, and
-                                    // even one file is a selection delete: a refresh that
-                                    // drops that file must not delete the stored path.
-                                    let clicked_is_target = entry.category
-                                        != FileCategory::ParentDir
-                                        && menu_targets.iter().any(|path| path == &entry.path);
-                                    deferred_actions.push(DeferredPaneAction::ConfirmDelete {
-                                        targets: menu_targets.clone(),
-                                        window_id,
-                                        pane: pane_idx,
-                                        tab_id,
-                                        source: if clicked_is_target && menu_targets.len() == 1 {
-                                            DeleteOrigin::ContextRow
-                                        } else {
-                                            DeleteOrigin::Selection
-                                        },
-                                    });
-                                    ui.close_menu();
-                                }
+                                    ui.separator();
 
-                                ui.separator();
-                                let tty_dir = if entry.is_dir {
-                                    entry.path.clone()
-                                } else {
-                                    current_dir_clone.clone()
-                                };
-                                if ui.button(i18n.tty_new_in_current_dir()).clicked() {
-                                    deferred_actions
-                                        .push(DeferredPaneAction::OpenTtyInDir(tty_dir));
-                                    ui.close_menu();
-                                }
-
-                                if entry.category != FileCategory::ParentDir {
-                                    let packed = tab.actionable_paths();
-                                    if !packed.is_empty() && ui.button(i18n.menu_zip()).clicked() {
-                                        // One file keeps its own name. Several files are the
-                                        // selection, so the archive is not named after the row
-                                        // that happened to be clicked. An existing file is kept.
-                                        let stem = if packed.len() == 1 {
-                                            packed[0]
-                                                .file_name()
-                                                .map(|name| name.to_string_lossy().into_owned())
-                                                .unwrap_or_else(|| "selection".to_string())
-                                        } else {
-                                            "selection".to_string()
-                                        };
-                                        let zip_out = unused_zip_path(&current_dir_clone, &stem);
+                                    if ui.button(i18n.fn_preview()).clicked() {
                                         deferred_actions
-                                            .push(DeferredPaneAction::PackZip(zip_out, packed));
+                                            .push(DeferredPaneAction::OpenPreview(entry.clone()));
                                         ui.close_menu();
                                     }
-                                    let sole = tab.actionable_paths();
-                                    let this_only = sole.len() == 1 && sole[0] == entry.path;
-                                    if this_only
-                                        && entry.extension.eq_ignore_ascii_case("zip")
-                                        && ui.button(i18n.menu_unzip()).clicked()
+
+                                    if !entry.is_dir
+                                        && matches!(
+                                            entry.category,
+                                            FileCategory::Text
+                                                | FileCategory::Code
+                                                | FileCategory::Document
+                                        )
+                                        && ui.button(i18n.fn_f4_edit()).clicked()
                                     {
-                                        let stem = entry
-                                            .path
-                                            .file_stem()
-                                            .and_then(|s| s.to_str())
-                                            .unwrap_or("extracted");
-                                        let dest = current_dir_clone.join(stem);
-                                        deferred_actions.push(DeferredPaneAction::UnpackZip(
-                                            entry.path.clone(),
-                                            dest,
+                                        deferred_actions.push(DeferredPaneAction::OpenPreviewEdit(
+                                            entry.clone(),
                                         ));
                                         ui.close_menu();
                                     }
-                                    if !entry.is_dir {
-                                        if ui.button(i18n.tool_checksums()).clicked() {
-                                            deferred_actions.push(
-                                                DeferredPaneAction::ShowChecksums(
-                                                    tab.actionable_paths(),
-                                                ),
-                                            );
+
+                                    // Image Quick Edit Menu directly inside the Right-Click Context Menu!
+                                    if entry.category == FileCategory::Image {
+                                        if let Some(edit_res) =
+                                            render_image_context_menu(ui, &entry.path, &i18n, is_ko)
+                                        {
+                                            match edit_res {
+                                                Ok(out_path) => {
+                                                    deferred_actions.push(
+                                                        DeferredPaneAction::StatusMessage(format!(
+                                                            "✅ Image edited: {}",
+                                                            out_path.display()
+                                                        )),
+                                                    );
+                                                    deferred_actions
+                                                        .push(DeferredPaneAction::RefreshAll);
+                                                }
+                                                Err(err) => {
+                                                    deferred_actions.push(
+                                                        DeferredPaneAction::StatusMessage(format!(
+                                                            "❌ Image edit error: {}",
+                                                            err
+                                                        )),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    ui.separator();
+                                    let menu_targets = tab.actionable_paths();
+                                    if !menu_targets.is_empty()
+                                        && ui.button(i18n.menu_copy()).clicked()
+                                    {
+                                        deferred_actions.push(
+                                            DeferredPaneAction::CopyToClipboard {
+                                                sources: menu_targets.clone(),
+                                            },
+                                        );
+                                        ui.close_menu();
+                                    }
+                                    if !menu_targets.is_empty()
+                                        && ui.button(i18n.menu_cut()).clicked()
+                                    {
+                                        deferred_actions.push(DeferredPaneAction::CutToClipboard {
+                                            sources: menu_targets.clone(),
+                                        });
+                                        ui.close_menu();
+                                    }
+                                    if ui.button(i18n.menu_paste()).clicked() {
+                                        deferred_actions.push(DeferredPaneAction::PasteInto {
+                                            dest: current_dir_clone.clone(),
+                                        });
+                                        ui.close_menu();
+                                    }
+                                    let offer_side_copy = self.config.layout.pane_orientation
+                                        != PaneOrientation::SinglePane;
+                                    if offer_side_copy
+                                        && !menu_targets.is_empty()
+                                        && ui.button(i18n.menu_copy_to_other_tab()).clicked()
+                                    {
+                                        deferred_actions.push(DeferredPaneAction::CopyToOpposite {
+                                            win: win_idx,
+                                            pane: pane_idx,
+                                            sources: menu_targets.clone(),
+                                        });
+                                        ui.close_menu();
+                                    }
+                                    if offer_side_copy
+                                        && !menu_targets.is_empty()
+                                        && ui.button(i18n.menu_move_to_other_tab()).clicked()
+                                    {
+                                        deferred_actions.push(DeferredPaneAction::MoveToOpposite {
+                                            win: win_idx,
+                                            pane: pane_idx,
+                                            sources: menu_targets.clone(),
+                                        });
+                                        ui.close_menu();
+                                    }
+                                    // Rename edits one name. It is offered only when that
+                                    // one file is the whole selection.
+                                    if menu_targets.len() == 1
+                                        && ui.button(i18n.dlg_rename()).clicked()
+                                    {
+                                        deferred_actions.push(DeferredPaneAction::StartRename(
+                                            menu_targets[0].clone(),
+                                            menu_targets[0]
+                                                .file_name()
+                                                .map(|name| name.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| entry.name.clone()),
+                                        ));
+                                        ui.close_menu();
+                                    }
+                                    if !menu_targets.is_empty()
+                                        && ui
+                                            .button(
+                                                egui::RichText::new(i18n.fn_f8_delete())
+                                                    .color(crate::ui_kit::Palette::of(ui).danger),
+                                            )
+                                            .clicked()
+                                    {
+                                        // `..` is not a file. Its menu still offers the selection, and
+                                        // even one file is a selection delete: a refresh that
+                                        // drops that file must not delete the stored path.
+                                        let clicked_is_target = entry.category
+                                            != FileCategory::ParentDir
+                                            && menu_targets.iter().any(|path| path == &entry.path);
+                                        deferred_actions.push(DeferredPaneAction::ConfirmDelete {
+                                            targets: menu_targets.clone(),
+                                            window_id,
+                                            pane: pane_idx,
+                                            tab_id,
+                                            source: if clicked_is_target && menu_targets.len() == 1
+                                            {
+                                                DeleteOrigin::ContextRow
+                                            } else {
+                                                DeleteOrigin::Selection
+                                            },
+                                        });
+                                        ui.close_menu();
+                                    }
+
+                                    ui.separator();
+                                    let tty_dir = if entry.is_dir {
+                                        entry.path.clone()
+                                    } else {
+                                        current_dir_clone.clone()
+                                    };
+                                    if ui.button(i18n.tty_new_in_current_dir()).clicked() {
+                                        deferred_actions
+                                            .push(DeferredPaneAction::OpenTtyInDir(tty_dir));
+                                        ui.close_menu();
+                                    }
+
+                                    if entry.category != FileCategory::ParentDir {
+                                        let packed = tab.actionable_paths();
+                                        if !packed.is_empty()
+                                            && ui.button(i18n.menu_zip()).clicked()
+                                        {
+                                            // One file keeps its own name. Several files are the
+                                            // selection, so the archive is not named after the row
+                                            // that happened to be clicked. An existing file is kept.
+                                            let stem = if packed.len() == 1 {
+                                                packed[0]
+                                                    .file_name()
+                                                    .map(|name| name.to_string_lossy().into_owned())
+                                                    .unwrap_or_else(|| "selection".to_string())
+                                            } else {
+                                                "selection".to_string()
+                                            };
+                                            let zip_out =
+                                                unused_zip_path(&current_dir_clone, &stem);
+                                            deferred_actions
+                                                .push(DeferredPaneAction::PackZip(zip_out, packed));
                                             ui.close_menu();
                                         }
-                                        if this_only && ui.button(i18n.tool_split()).clicked() {
-                                            deferred_actions.push(DeferredPaneAction::SplitFile(
+                                        let sole = tab.actionable_paths();
+                                        let this_only = sole.len() == 1 && sole[0] == entry.path;
+                                        if this_only
+                                            && entry.extension.eq_ignore_ascii_case("zip")
+                                            && ui.button(i18n.menu_unzip()).clicked()
+                                        {
+                                            let stem = entry
+                                                .path
+                                                .file_stem()
+                                                .and_then(|s| s.to_str())
+                                                .unwrap_or("extracted");
+                                            let dest = current_dir_clone.join(stem);
+                                            deferred_actions.push(DeferredPaneAction::UnpackZip(
                                                 entry.path.clone(),
+                                                dest,
                                             ));
                                             ui.close_menu();
                                         }
-                                        if this_only
-                                            && entry.name.ends_with(".001")
-                                            && ui.button(i18n.menu_combine()).clicked()
-                                        {
-                                            deferred_actions.push(
-                                                DeferredPaneAction::CombineParts(
-                                                    entry.path.clone(),
-                                                ),
-                                            );
-                                            ui.close_menu();
+                                        if !entry.is_dir {
+                                            if ui.button(i18n.tool_checksums()).clicked() {
+                                                deferred_actions.push(
+                                                    DeferredPaneAction::ShowChecksums(
+                                                        tab.actionable_paths(),
+                                                    ),
+                                                );
+                                                ui.close_menu();
+                                            }
+                                            if this_only && ui.button(i18n.tool_split()).clicked() {
+                                                deferred_actions.push(
+                                                    DeferredPaneAction::SplitFile(
+                                                        entry.path.clone(),
+                                                    ),
+                                                );
+                                                ui.close_menu();
+                                            }
+                                            if this_only
+                                                && entry.name.ends_with(".001")
+                                                && ui.button(i18n.menu_combine()).clicked()
+                                            {
+                                                deferred_actions.push(
+                                                    DeferredPaneAction::CombineParts(
+                                                        entry.path.clone(),
+                                                    ),
+                                                );
+                                                ui.close_menu();
+                                            }
                                         }
                                     }
-                                }
-                            });
+                                });
+                            }
                         });
                     }
                 });
-            self.pane_list_view.insert(
-                (window_id, pane_idx),
-                PaneListView {
-                    scroll_id: list_shown.id,
-                    viewport_h: list_shown.inner_rect.height(),
-                    row_h,
-                },
+            let view = PaneListView {
+                scroll_id: list_shown.id,
+                viewport: list_shown.inner_rect,
+                viewport_h: list_shown.inner_rect.height(),
+                row_h,
+            };
+            self.pane_list_view.insert((window_id, pane_idx), view);
+            // The gap under the last row is not a row. A drag there is a band.
+            let content_bottom = list_shown.inner_rect.top()
+                + (entries_snapshot.len() as f32 * row_h - list_shown.state.offset.y).max(0.0);
+            let empty = egui::Rect::from_min_max(
+                egui::pos2(
+                    list_shown.inner_rect.left(),
+                    content_bottom.min(list_shown.inner_rect.bottom()),
+                ),
+                list_shown.inner_rect.right_bottom(),
             );
+            if empty.height() > 1.0 && !modal_open {
+                let _empty_resp = ui.interact(
+                    empty,
+                    ui.id().with((window_id, pane_idx, "list-empty")),
+                    egui::Sense::click_and_drag(),
+                );
+                note_list_press(
+                    &mut self.list_press,
+                    self.list_drag_cancelled,
+                    finger,
+                    ui,
+                    ListPlace {
+                        window_id,
+                        pane_idx,
+                        tab_id,
+                    },
+                    tab,
+                    PressTarget {
+                        rect: empty,
+                        row: None,
+                    },
+                );
+            }
+            let place = ListPlace {
+                window_id,
+                pane_idx,
+                tab_id,
+            };
+            let language = self.config.language;
+            let effect = {
+                let mut gesture = ListGesture {
+                    press: &mut self.list_press,
+                    drag: &mut self.list_drag,
+                    cancelled: &mut self.list_drag_cancelled,
+                    status: &mut self.status_text,
+                    language,
+                };
+                advance_list_gesture(&mut gesture, tab, ui, &view, place)
+            };
+            match effect {
+                GestureEffect::None => {}
+                GestureEffect::Activate => {
+                    activate_this_pane = true;
+                }
+                GestureEffect::Row { click } => {
+                    activate_this_pane = true;
+                    if click {
+                        row_clicked = true;
+                    }
+                    if self.preview.open && self.preview.opener == Some(window_id) {
+                        if let Some(entry) = tab.selected_entry().cloned() {
+                            self.preview.load_entry(ctx, &entry, false);
+                        }
+                    }
+                }
+            }
+            if let Some(band) = paint_list_rubber_band(
+                &mut self.list_drag,
+                tab,
+                &view,
+                list_shown.state.offset.y,
+                ui,
+                ListPlace {
+                    window_id,
+                    pane_idx,
+                    tab_id,
+                },
+            ) {
+                let accent = crate::ui_kit::Palette::of(ui).accent;
+                ui.painter()
+                    .rect_filled(band, 1.0_f32, accent.linear_multiply(0.18));
+                ui.painter()
+                    .rect_stroke(band, 1.0_f32, egui::Stroke::new(1.0_f32, accent));
+            }
             // A plain click on the list background clears the selection.
-            // A click that hit a row is consumed above.
-            if !row_clicked && !modal_open {
+            // A click that hit a row is consumed above. A rubber band or a name
+            // drag on this list is not that click, even on the frame the button comes up.
+            let dragging_this_list = match &self.list_drag {
+                Some(ListDrag::Row {
+                    window_id: drag_window,
+                    pane_idx: drag_pane,
+                })
+                | Some(ListDrag::RubberBand {
+                    window_id: drag_window,
+                    pane_idx: drag_pane,
+                    ..
+                }) => *drag_window == window_id && *drag_pane == pane_idx,
+                None => false,
+            };
+            if !row_clicked && !modal_open && !dragging_this_list && !self.list_drag_cancelled {
                 let (clicked, shift, primary, pos) = ui.input(|i| {
                     (
                         i.pointer.primary_clicked(),
@@ -5095,6 +5476,36 @@ impl AiCommanderApp {
         egui::ViewportId::from_hash_of(format!("commander_secondary_win_{}", window_id))
     }
 
+    fn forget_viewport_touches(&mut self, viewport: egui::ViewportId) {
+        self.live_touch_ids.remove(&viewport);
+        self.abandoned_touch_ids.remove(&viewport);
+        self.abandoned_since.remove(&viewport);
+        self.pointer_touch_ids.remove(&viewport);
+    }
+
+    /// Secondary viewports that are about to disappear: every closed child,
+    /// and the first still-open child (it becomes the root viewport).
+    fn forget_leaving_secondary_touches(&mut self) {
+        let mut handed = false;
+        let leaving: Vec<usize> = self
+            .window_mgr
+            .windows
+            .iter()
+            .skip(1)
+            .filter(|win| {
+                let leave = !win.open || !handed;
+                if win.open {
+                    handed = true;
+                }
+                leave
+            })
+            .map(|win| win.window_id)
+            .collect();
+        for window_id in leaving {
+            self.forget_viewport_touches(Self::secondary_viewport(window_id));
+        }
+    }
+
     /// This frame's close for `id`, from the root pass's viewport map.
     /// `input_for` is the previous pass, so a close that arrived now is not in it.
     /// While a child is embedded, `viewport()` is the root, not that child.
@@ -5147,6 +5558,9 @@ impl AiCommanderApp {
         self.close_children_requested_this_frame(ctx);
         self.before_closing_root();
         self.end_searches_in_window(0);
+        // The next open window leaves its secondary viewport, and closed
+        // children are dropped. Forget those ids before the vec changes.
+        self.forget_leaving_secondary_touches();
         if let Closed::RootHandedOver { new_root } = self.window_mgr.close_window(0) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             let (outer, inner) = ctx.input_for(Self::secondary_viewport(new_root), |i| {
@@ -5227,7 +5641,12 @@ impl AiCommanderApp {
             let window_id = self.window_mgr.windows[win_idx].window_id;
             let focus = self.focus_window == Some(window_id);
             let is_ko = self.config.language == Language::Korean;
+            // The root already wrote its own delay. This viewport's begin_pass
+            // copies whatever is current, so the child gets its own value here.
+            self.sync_touch_menu_delay_for(ctx, vp_id);
             ctx.show_viewport_immediate(vp_id, builder, |ctx, _class| {
+                // Focus can arrive in this pass, after the copy above.
+                self.sync_touch_menu_delay(ctx);
                 if focus {
                     self.bring_forward(ctx);
                 }
@@ -5281,6 +5700,8 @@ impl AiCommanderApp {
         while idx > 1 {
             idx -= 1;
             if !self.window_mgr.windows[idx].open {
+                let window_id = self.window_mgr.windows[idx].window_id;
+                self.forget_viewport_touches(Self::secondary_viewport(window_id));
                 self.window_mgr.windows.remove(idx);
             }
         }
@@ -5368,6 +5789,347 @@ fn aim_list_at_row(
     };
     let next = reveal_row_offset(state.offset.y, view.viewport_h, aim.row_h, row, aim.total);
     scroll.vertical_scroll_offset(next)
+}
+
+/// Screen point to content space. Y grows down the file list, including rows
+/// that are scrolled above the viewport.
+fn content_point(viewport: egui::Rect, offset_y: f32, screen: egui::Pos2) -> egui::Pos2 {
+    egui::pos2(
+        screen.x - viewport.left(),
+        offset_y + (screen.y - viewport.top()),
+    )
+}
+
+fn screen_point(viewport: egui::Rect, offset_y: f32, content: egui::Pos2) -> egui::Pos2 {
+    egui::pos2(
+        viewport.left() + content.x,
+        viewport.top() + content.y - offset_y,
+    )
+}
+
+fn list_drag_is(drag: &Option<ListDrag>, window_id: usize, pane_idx: usize) -> bool {
+    match drag {
+        Some(ListDrag::Row {
+            window_id: drag_window,
+            pane_idx: drag_pane,
+        })
+        | Some(ListDrag::RubberBand {
+            window_id: drag_window,
+            pane_idx: drag_pane,
+            ..
+        }) => *drag_window == window_id && *drag_pane == pane_idx,
+        None => false,
+    }
+}
+
+fn pointer_pos(ui: &egui::Ui) -> Option<egui::Pos2> {
+    ui.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()))
+}
+
+/// Records the press on this list. A later frame decides click, drag, or touch scroll.
+fn note_list_press(
+    press: &mut Option<ListPress>,
+    cancelled: bool,
+    finger: bool,
+    ui: &egui::Ui,
+    place: ListPlace,
+    tab: &crate::tabs_windows::TabState,
+    target: PressTarget,
+) {
+    if cancelled || press.is_some() || !ui.input(|i| i.pointer.primary_pressed()) {
+        return;
+    }
+    let Some(pos) = pointer_pos(ui) else {
+        return;
+    };
+    if !target.rect.contains(pos) {
+        return;
+    }
+    // A popup (the row menu) sits on another layer. A click there is not a list press.
+    if ui.ctx().layer_id_at(pos) != Some(ui.layer_id()) {
+        return;
+    }
+    let hit = target.row.map(|(index, name)| PressHit {
+        index,
+        on_name: name.contains(pos),
+    });
+    *press = Some(ListPress {
+        place,
+        origin: pos,
+        hit,
+        // The pointer's live touch id is a finger, even if another id was
+        // abandoned. An abandoned id alone is not: the mouse keeps the 6px drag.
+        touch: finger,
+        scrolling: false,
+        last: pos,
+        started: ui.input(|i| i.time),
+        snapshot: tab.snapshot_drag(),
+        epoch: tab.listing_epoch,
+    });
+}
+
+/// Finger moving down (`dy` positive) follows the content, matching egui's
+/// `offset -= pointer_delta`.
+fn scroll_list_by(ctx: &egui::Context, view: &PaneListView, rows: usize, dy: f32) {
+    if dy == 0.0 {
+        return;
+    }
+    let Some(mut state) = egui::scroll_area::State::load(ctx, view.scroll_id) else {
+        return;
+    };
+    let max = (rows as f32 * view.row_h - view.viewport_h).max(0.0_f32);
+    state.offset.y = (state.offset.y - dy).clamp(0.0_f32, max);
+    state.store(ctx, view.scroll_id);
+}
+
+fn advance_list_gesture(
+    gesture: &mut ListGesture<'_>,
+    tab: &mut crate::tabs_windows::TabState,
+    ui: &egui::Ui,
+    view: &PaneListView,
+    place: ListPlace,
+) -> GestureEffect {
+    let Some(press_place) = gesture.press.as_ref().map(|press| press.place) else {
+        return GestureEffect::None;
+    };
+    if press_place != place {
+        return GestureEffect::None;
+    }
+    let epoch = gesture.press.as_ref().map(|press| press.epoch).unwrap_or(0);
+    if epoch != tab.listing_epoch {
+        let scrolling = gesture.press.as_ref().is_some_and(|press| press.scrolling);
+        if list_drag_is(gesture.drag, place.window_id, place.pane_idx) {
+            if let Some(press) = gesture.press.take() {
+                tab.restore_drag(press.snapshot);
+            }
+            *gesture.drag = None;
+            *gesture.cancelled = true;
+            *gesture.status =
+                crate::i18n::I18n::new(gesture.language).drag_cancelled_listing_changed();
+            return GestureEffect::None;
+        }
+        if scrolling {
+            if let Some(press) = gesture.press.as_mut() {
+                press.epoch = tab.listing_epoch;
+            }
+        } else {
+            *gesture.press = None;
+            return GestureEffect::None;
+        }
+    }
+
+    if gesture.press.as_ref().is_some_and(|press| press.scrolling) {
+        if let Some(pos) = pointer_pos(ui) {
+            if let Some(press) = gesture.press.as_mut() {
+                let dy = pos.y - press.last.y;
+                press.last = pos;
+                scroll_list_by(ui.ctx(), view, tab.entries.len(), dy);
+            }
+        }
+        return GestureEffect::None;
+    }
+    if list_drag_is(gesture.drag, place.window_id, place.pane_idx) {
+        return GestureEffect::None;
+    }
+    let Some(pos) = pointer_pos(ui) else {
+        return GestureEffect::None;
+    };
+    let (origin, touch, started, hit) = {
+        let press = gesture.press.as_ref().expect("this list's press");
+        (press.origin, press.touch, press.started, press.hit)
+    };
+    let dist = pos.distance(origin);
+    let (down, released, clicked, time, shift, primary) = ui.input(|i| {
+        (
+            i.pointer.primary_down(),
+            i.pointer.primary_released(),
+            i.pointer.primary_clicked(),
+            i.time,
+            i.modifiers.shift,
+            i.modifiers.command,
+        )
+    });
+    // egui's own click (`clicked`) already ran on the row. This release is the
+    // one that outlasted that click, which the one-second hold reaches: after
+    // 0.8s `primary_clicked` is false. `!clicked` keeps a same-frame Ctrl
+    // click from being applied twice.
+    if !down && released && !clicked && !*gesture.cancelled && dist <= LIST_CLICK_DISTANCE {
+        *gesture.press = None;
+        return match hit {
+            Some(hit) => {
+                tab.click_row(hit.index, shift, primary);
+                GestureEffect::Row { click: true }
+            }
+            None => {
+                if !shift && !primary {
+                    tab.clear_selection();
+                }
+                GestureEffect::Activate
+            }
+        };
+    }
+    if down && dist > LIST_CLICK_DISTANCE {
+        if touch && time - started < TOUCH_HOLD_BEFORE_DRAG {
+            if let Some(press) = gesture.press.as_mut() {
+                press.scrolling = true;
+                press.last = pos;
+            }
+            scroll_list_by(ui.ctx(), view, tab.entries.len(), pos.y - origin.y);
+            ui.ctx().request_repaint();
+            return GestureEffect::None;
+        }
+        return match hit {
+            Some(hit) if hit.on_name => {
+                tab.begin_row_drag(hit.index, shift, primary);
+                *gesture.drag = Some(ListDrag::Row {
+                    window_id: place.window_id,
+                    pane_idx: place.pane_idx,
+                });
+                GestureEffect::Row { click: false }
+            }
+            _ => {
+                *gesture.drag = Some(ListDrag::RubberBand {
+                    window_id: place.window_id,
+                    pane_idx: place.pane_idx,
+                    tab_id: place.tab_id,
+                    press_screen: origin,
+                    origin: None,
+                    base: tab.marked_paths.clone(),
+                });
+                GestureEffect::Activate
+            }
+        };
+    }
+    GestureEffect::None
+}
+
+/// The offset to apply before this list is drawn, when the pointer is held
+/// in the top or bottom edge during a rubber band. `None` when this drag is
+/// not that band, or when the offset would not change.
+fn rubber_band_autoscroll(
+    drag: &ListDrag,
+    view: &PaneListView,
+    ctx: &egui::Context,
+    window_id: usize,
+    pane_idx: usize,
+    rows: usize,
+    row_h: f32,
+) -> Option<f32> {
+    let ListDrag::RubberBand {
+        window_id: drag_window,
+        pane_idx: drag_pane,
+        ..
+    } = drag
+    else {
+        return None;
+    };
+    if *drag_window != window_id || *drag_pane != pane_idx || view.viewport.height() <= 1.0 {
+        return None;
+    }
+    let pointer = ctx.input(|i| i.pointer.latest_pos())?;
+    if !ctx.input(|i| i.pointer.primary_down()) {
+        return None;
+    }
+    let state = egui::scroll_area::State::load(ctx, view.scroll_id)?;
+    let dt = ctx.input(|i| i.stable_dt).min(0.1);
+    let next = crate::selection::marquee_scroll_offset(crate::selection::MarqueeScroll {
+        offset: state.offset.y,
+        viewport_top: view.viewport.top(),
+        viewport_h: view.viewport.height(),
+        content_h: rows as f32 * row_h,
+        pointer_y: pointer.y,
+        edge: LIST_DRAG_EDGE,
+        speed: LIST_DRAG_SPEED,
+        dt,
+    });
+    ((next - state.offset.y).abs() > 0.1).then_some(next)
+}
+
+/// Applies the rubber band for this pane and returns the rectangle to paint,
+/// clipped to the viewport. A name drag and a band on another pane do nothing.
+fn paint_list_rubber_band(
+    drag: &mut Option<ListDrag>,
+    tab: &mut crate::tabs_windows::TabState,
+    view: &PaneListView,
+    offset_y: f32,
+    ui: &egui::Ui,
+    place: ListPlace,
+) -> Option<egui::Rect> {
+    let viewport = view.viewport;
+    let row_h = view.row_h;
+    let ListPlace {
+        window_id,
+        pane_idx,
+        tab_id,
+    } = place;
+    let tab_went_away = matches!(
+        drag,
+        Some(ListDrag::RubberBand {
+            window_id: drag_window,
+            pane_idx: drag_pane,
+            tab_id: drag_tab,
+            ..
+        }) if *drag_window == window_id && *drag_pane == pane_idx && *drag_tab != tab_id
+    );
+    if tab_went_away {
+        *drag = None;
+        return None;
+    }
+    let (origin, base) = match drag {
+        Some(ListDrag::RubberBand {
+            window_id: drag_window,
+            pane_idx: drag_pane,
+            press_screen,
+            origin,
+            base,
+            ..
+        }) if *drag_window == window_id && *drag_pane == pane_idx => {
+            let origin =
+                *origin.get_or_insert_with(|| content_point(viewport, offset_y, *press_screen));
+            (origin, base.clone())
+        }
+        _ => return None,
+    };
+    let (pointer, shift, primary, down) = ui.input(|i| {
+        (
+            i.pointer.latest_pos(),
+            i.modifiers.shift,
+            i.modifiers.command,
+            i.pointer.primary_down(),
+        )
+    });
+    if !down {
+        return None;
+    }
+    let pointer = pointer?;
+    let current = content_point(viewport, offset_y, pointer);
+    let band = crate::selection::BandRect::between(origin.x, origin.y, current.x, current.y);
+    let hit =
+        crate::selection::rows_touched_by_band(tab.entries.len(), row_h, viewport.width(), band);
+    let selectable: Vec<usize> = hit
+        .into_iter()
+        .filter(|&index| {
+            tab.entries
+                .get(index)
+                .is_some_and(|entry| entry.category != FileCategory::ParentDir)
+        })
+        .collect();
+    let focus = crate::selection::focus_nearest_row(&selectable, current.y, row_h);
+    tab.apply_marquee(
+        &selectable,
+        &base,
+        crate::selection::Marquee::from_mods(crate::selection::Mods { shift, primary }),
+        focus,
+    );
+    // The rows were painted before this update. One more frame shows the
+    // selection while the pointer is held still.
+    ui.ctx().request_repaint();
+    let painted = egui::Rect::from_two_pos(
+        screen_point(viewport, offset_y, origin),
+        screen_point(viewport, offset_y, current),
+    )
+    .intersect(viewport);
+    (painted.width() >= 1.0 || painted.height() >= 1.0).then_some(painted)
 }
 
 /// The preview pane belongs to the explorer (one pane). Beside the AI panel it shows
@@ -5495,8 +6257,270 @@ impl AiCommanderApp {
         }
     }
 
+    /// egui turns a still touch into a secondary click when the hold exceeds
+    /// `max_click_duration` (default 0.8s). A finger waits 2s for that menu and
+    /// uses 0.8s only to choose scroll or drag, so the long-touch is delayed
+    /// while a touch is down.
+    ///
+    /// The delay is per window. [`Options`](egui::Options) is one value for the
+    /// whole context, and each viewport copies it at the start of its own pass.
+    /// Call this for the viewport that is about to run, and again for the root
+    /// after the children, so the next root pass does not keep a child's value.
+    ///
+    /// Losing focus does not deliver `TouchPhase::End` or `Cancel` (Windows
+    /// leaves the touch up and drops a bare `POINTER_FLAG_CANCELED`). egui
+    /// keeps that touch, so `any_touches` stays true. The app remembers the
+    /// ids itself. On the frame focus is lost, and on `Cancel`, the primary
+    /// button is released. Later frames leave the pointer alone, so a mouse
+    /// press after the window returns is a real press. While an abandoned id
+    /// remains, the click duration cannot long-touch.
+    ///
+    /// The abandoned id is dropped when that same id starts again and the
+    /// primary button is pressed on that frame, or when [`ABANDONED_TOUCH_LIMIT`]
+    /// passes with no `End`. egui-winit's `on_touch` presses the button only
+    /// when `pointer_touch_id` is empty or is this touch's id, and a focus loss
+    /// does not clear `pointer_touch_id`. A `Start` with any other id adds
+    /// `Event::Touch` and does not press, so it must not lift the mark or
+    /// bring back the 2s menu. That other id stays out of the live set while
+    /// an abandoned id remains.
+    ///
+    /// A press is a finger when the id the pointer follows is in the live set
+    /// and the primary button is down. Another abandoned id on the same
+    /// viewport does not turn that finger into a mouse. The infinite click
+    /// lasts only until the limit, so a toolbar or dialog button can time out
+    /// once `End` has failed to arrive. The finite value would make the next
+    /// held frame a long-touch, since `any_touches` stays true.
+    /// [`Self::leftover_touch_blocks_menu`] closes only that long-touch frame.
+    /// A secondary click still opens the row and tab menus.
+    ///
+    /// The saved duration is one value. A viewport writes it back when it no
+    /// longer needs the infinite click, and clears it only when no other
+    /// viewport still has an abandoned touch. The first `Start` in a frame is
+    /// the pointer id. If that id ends in the same frame, the next `Start`
+    /// that is still down becomes the pointer. An id that ends in the frame
+    /// is not written back.
+    ///
+    /// `PointerState::down` is private, so the press is dropped by replacing
+    /// `input.pointer`. That also clears the pointer position. The next move
+    /// brings the position back. This replacement runs only on the focus-loss
+    /// frame and on `Cancel`.
+    ///
+    /// A pen is not a separate event. winit's `Touch` and egui's `Event::Touch`
+    /// carry a device id, a touch id, a phase, a position and a force, and no
+    /// tool kind. A pen the platform delivers as a touch takes this same path.
+    /// A pen the platform delivers as a mouse does not. The value is read at
+    /// the start of the next pass.
+    fn sync_touch_menu_delay(&mut self, ctx: &egui::Context) {
+        self.sync_touch_menu_delay_for(ctx, ctx.viewport_id());
+    }
+
+    /// The pointer's touch id is still live and the primary button is down.
+    fn live_finger(&self, ctx: &egui::Context) -> bool {
+        let viewport = ctx.viewport_id();
+        let followed = self.pointer_touch_ids.get(&viewport).copied();
+        let live = followed.is_some_and(|id| {
+            self.live_touch_ids
+                .get(&viewport)
+                .is_some_and(|ids| ids.contains(&id))
+        });
+        live && ctx.input(|input| input.pointer.primary_down())
+    }
+
+    /// `any_touches` is still true, and the id the pointer follows is not a
+    /// live finger. Callers still register `context_menu`: that registration
+    /// opens on a long-touch and on a real secondary click. Only the
+    /// long-touch frame is closed, so a right-click keeps working.
+    fn leftover_touch_blocks_menu(&self, ctx: &egui::Context) -> bool {
+        ctx.input(|input| input.any_touches()) && !self.live_finger(ctx)
+    }
+
+    /// Close the menu a leftover long-touch just opened. A secondary click
+    /// in the same frame is a real right-click and stays open.
+    fn dismiss_leftover_long_touch(
+        ui: &mut egui::Ui,
+        response: &egui::Response,
+        blocked: bool,
+    ) -> bool {
+        let right_click = response.clicked_by(egui::PointerButton::Secondary);
+        if blocked && response.long_touched() && !right_click {
+            ui.close_menu();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Another viewport still uses the infinite click, so the saved duration
+    /// has to stay for when that viewport expires.
+    fn another_viewport_needs_infinite_click(&self, viewport: egui::ViewportId) -> bool {
+        self.abandoned_touch_ids
+            .iter()
+            .any(|(id, ids)| *id != viewport && !ids.is_empty())
+    }
+
+    fn remember_click_duration(&mut self, current: f64) {
+        if self.saved_click_duration.is_none()
+            && current.is_finite()
+            && current != TOUCH_STILL_BEFORE_MENU
+        {
+            self.saved_click_duration = Some(current);
+        }
+    }
+
+    fn sync_touch_menu_delay_for(&mut self, ctx: &egui::Context, viewport: egui::ViewportId) {
+        let (active, touching, primary_down, primary_pressed, time, touches) =
+            ctx.input_for(viewport, |input| {
+                let blurred = input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::WindowFocused(false)));
+                let active = input.focused && input.viewport().focused != Some(false) && !blurred;
+                let touches = input
+                    .events
+                    .iter()
+                    .filter_map(|event| match event {
+                        egui::Event::Touch { id, phase, .. } => Some((*id, *phase)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                (
+                    active,
+                    input.any_touches(),
+                    input.pointer.primary_down(),
+                    input.pointer.primary_pressed(),
+                    input.time,
+                    touches,
+                )
+            });
+        let mut live = self.live_touch_ids.remove(&viewport).unwrap_or_default();
+        let mut abandoned = self
+            .abandoned_touch_ids
+            .remove(&viewport)
+            .unwrap_or_default();
+        // Ids that were already down. A `Start` on this frame is not one of
+        // them, so a new press is not treated as the focus-loss frame.
+        let carried = live.clone();
+        let mut cancelled = false;
+        // The pointer id is the first `Start` that is still down at the end
+        // of the frame. A later `Start` does not replace one that is still
+        // down. If that id ends here, the next `Start` that does not end
+        // takes its place: egui-winit follows the next `Start` when
+        // `pointer_touch_id` is empty. An id that ends here is not written
+        // back below.
+        let mut followed = None;
+        for (id, phase) in touches {
+            match phase {
+                egui::TouchPhase::Start => {
+                    let can_follow = followed.is_none();
+                    let same_id_pressed = abandoned.contains(&id) && primary_pressed && active;
+                    if same_id_pressed {
+                        abandoned.remove(&id);
+                        live.insert(id);
+                        if can_follow {
+                            followed = Some(id);
+                        }
+                    } else if abandoned.is_empty() {
+                        live.insert(id);
+                        if can_follow && primary_pressed && active {
+                            followed = Some(id);
+                        }
+                    }
+                }
+                egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                    cancelled |= phase == egui::TouchPhase::Cancel;
+                    live.remove(&id);
+                    abandoned.remove(&id);
+                    if followed == Some(id) {
+                        followed = None;
+                    }
+                    if self.pointer_touch_ids.get(&viewport) == Some(&id) {
+                        self.pointer_touch_ids.remove(&viewport);
+                    }
+                }
+                egui::TouchPhase::Move => {}
+            }
+        }
+        let mut release = cancelled && primary_down;
+        if !touching {
+            live.clear();
+            abandoned.clear();
+            followed = None;
+            self.pointer_touch_ids.remove(&viewport);
+        } else if !active {
+            let mut lost = false;
+            for id in carried {
+                if live.remove(&id) {
+                    abandoned.insert(id);
+                    lost = true;
+                }
+            }
+            if lost && primary_down {
+                release = true;
+            }
+        }
+        let mut expired = false;
+        if abandoned.is_empty() {
+            self.abandoned_since.remove(&viewport);
+        } else {
+            let since = *self.abandoned_since.entry(viewport).or_insert(time);
+            if time - since >= ABANDONED_TOUCH_LIMIT {
+                abandoned.clear();
+                self.abandoned_since.remove(&viewport);
+                expired = true;
+            }
+        }
+        if self
+            .pointer_touch_ids
+            .get(&viewport)
+            .is_some_and(|id| !live.contains(id))
+        {
+            self.pointer_touch_ids.remove(&viewport);
+        }
+        if let Some(id) = followed {
+            self.pointer_touch_ids.insert(viewport, id);
+        }
+        let finger = active
+            && primary_down
+            && self
+                .pointer_touch_ids
+                .get(&viewport)
+                .is_some_and(|id| live.contains(id));
+        if !live.is_empty() {
+            self.live_touch_ids.insert(viewport, live);
+        }
+        let phantom = !abandoned.is_empty();
+        if phantom {
+            self.abandoned_touch_ids.insert(viewport, abandoned);
+        }
+        // The button, not the whole pointer, is what has to come up. `down`
+        // has no setter, so this is the whole pointer — and only on this frame.
+        if release {
+            ctx.input_mut_for(viewport, |input| {
+                input.pointer = Default::default();
+            });
+        }
+        ctx.options_mut(|options| {
+            let current = options.input_options.max_click_duration;
+            if finger {
+                self.remember_click_duration(current);
+                options.input_options.max_click_duration = TOUCH_STILL_BEFORE_MENU;
+            } else if phantom {
+                self.remember_click_duration(current);
+                options.input_options.max_click_duration = CLICK_WITHOUT_LONG_TOUCH;
+            } else if let Some(saved) = self.saved_click_duration {
+                options.input_options.max_click_duration = saved;
+                if !self.another_viewport_needs_infinite_click(viewport) {
+                    self.saved_click_duration = None;
+                }
+            } else if expired {
+                options.input_options.max_click_duration = TOUCH_HOLD_BEFORE_DRAG;
+            }
+        });
+    }
+
     /// One frame of the app; [`eframe::App::update`] without the frame handle.
     fn frame(&mut self, ctx: &egui::Context) {
+        self.sync_touch_menu_delay(ctx);
         // The built-in light or dark theme follows the system's setting, if chosen.
         let system_change = crate::theme::system_theme_change(&self.config, ctx.system_theme());
         if let Some(theme) = system_change.clone() {
@@ -5536,6 +6560,10 @@ impl AiCommanderApp {
             self.needle3.set_open_windows(&open);
             self.needle3.postpone_screen = true;
         }
+        // The panes restore a drag only while they are drawn, which is after
+        // this. F5, F6, F8 and the toolbar would otherwise act on the band and
+        // the highlight would return to the pre-drag selection too late.
+        self.settle_changed_listing();
         self.handle_keyboard_shortcuts(ctx, 0);
         // While a dialog is open, nothing behind it takes clicks, Tab or Enter.
         let inert = self.modal_open();
@@ -5728,6 +6756,9 @@ impl AiCommanderApp {
 
         // Secondary Multi-Window Viewports
         self.render_secondary_windows(ctx);
+        // A child pass copies this value for itself. Put the root's back, so
+        // the next root pass does not keep the child's delay.
+        self.sync_touch_menu_delay(ctx);
         // A child closed in that pass is gone now. If it opened Quick Look, close that too.
         self.close_quick_look_if_opener_gone();
         // A result that arrived while that child was closing — by the window
@@ -5741,6 +6772,13 @@ impl AiCommanderApp {
             ctx,
             ThemeEngine::to_color32(self.config.theme.border),
         );
+        // The panes saw the drag, including on the frame the button comes up,
+        // so a background click does not wipe the band. Drop it after that.
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            self.list_drag = None;
+            self.list_press = None;
+            self.list_drag_cancelled = false;
+        }
     }
 }
 
@@ -14753,6 +15791,3440 @@ mod range_selection_tests {
         press_clipboard(&mut app, &ctx, egui::Key::V);
         press_clipboard(&mut app, &ctx, egui::Key::X);
         unchanged(&app);
+    }
+}
+
+/// A drag on the file list selects rows and does not scroll.
+///
+/// The list is long enough to scroll. The drag starts away from the top and
+/// bottom edges, so the rubber band itself is not what would move the offset.
+/// Re-enabling drag-to-scroll moves that offset. Removing the band leaves the
+/// old selection in place.
+#[cfg(test)]
+mod drag_selection_tests {
+    use super::{pane_scroll_salt, AiCommanderApp};
+    use crate::config::AppConfig;
+    use crate::explorer_ui::Columns;
+    use eframe::egui;
+
+    const SCREEN: egui::Vec2 = egui::vec2(1200.0, 800.0);
+    /// Ten rows of 30px. `0011.txt` is then 60px below the top of the viewport,
+    /// outside the 28px auto-scroll edge.
+    const OFFSET: f32 = 300.0;
+
+    fn sample(
+        orientation: crate::config::PaneOrientation,
+        count: usize,
+    ) -> (tempfile::TempDir, AiCommanderApp) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("files");
+        std::fs::create_dir(&dir).unwrap();
+        for i in 0..count {
+            std::fs::write(dir.join(format!("{i:04}.txt")), b"x").unwrap();
+        }
+        let mut cfg = AppConfig::default();
+        cfg.theme.row_height = 30.0;
+        cfg.layout.pane_orientation = orientation;
+        cfg.layout.show_nav_sidebar = false;
+        cfg.layout.show_preview_pane = false;
+        cfg.layout.show_function_key_bar = false;
+        let app = AiCommanderApp::with_config(dir, cfg);
+        (tmp, app)
+    }
+
+    fn files() -> (tempfile::TempDir, AiCommanderApp) {
+        sample(crate::config::PaneOrientation::SinglePane, 40)
+    }
+
+    fn input(events: Vec<egui::Event>, modifiers: egui::Modifiers, time: f64) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            time: Some(time),
+            predicted_dt: 1.0 / 60.0,
+            modifiers,
+            events,
+            ..Default::default()
+        }
+    }
+
+    fn frame(app: &mut AiCommanderApp, ctx: &egui::Context, modifiers: egui::Modifiers) {
+        let time = ctx.input(|i| i.time) + 1.0 / 60.0;
+        let _ = ctx.run(input(Vec::new(), modifiers, time), |ctx| app.frame(ctx));
+    }
+
+    fn warm(app: &mut AiCommanderApp, ctx: &egui::Context) {
+        for _ in 0..4 {
+            frame(app, ctx, egui::Modifiers::NONE);
+        }
+    }
+
+    struct ListView {
+        id: egui::Id,
+        offset: f32,
+    }
+
+    fn list_view(app: &AiCommanderApp, ctx: &egui::Context) -> ListView {
+        let window_id = app.window_mgr.windows[0].window_id;
+        let mut ready = Vec::new();
+        for children in 2..7 {
+            let mut id = egui::Id::new((egui::ViewportId::ROOT, "central_panel"));
+            for _ in 0..children {
+                id = id.with(egui::Id::new("child"));
+            }
+            id = id.with(egui::Id::new(pane_scroll_salt(window_id, 0)));
+            let Some(state) = egui::scroll_area::State::load(ctx, id) else {
+                continue;
+            };
+            let Some(height) = ctx.viewport(|state| {
+                state
+                    .prev_pass
+                    .widgets
+                    .get(id.with(1usize))
+                    .map(|widget| widget.rect.height())
+            }) else {
+                continue;
+            };
+            if height > 1.0 {
+                ready.push(ListView {
+                    id,
+                    offset: state.offset.y,
+                });
+            }
+        }
+        assert_eq!(ready.len(), 1, "expected one file list");
+        ready.remove(0)
+    }
+
+    fn scroll_to(app: &mut AiCommanderApp, ctx: &egui::Context, offset: f32) -> ListView {
+        warm(app, ctx);
+        let view = list_view(app, ctx);
+        let mut state = egui::scroll_area::State::load(ctx, view.id).unwrap();
+        state.offset.y = offset;
+        state.store(ctx, view.id);
+        frame(app, ctx, egui::Modifiers::NONE);
+        let view = list_view(app, ctx);
+        assert!(
+            (view.offset - offset).abs() < 1.0,
+            "scroll did not stay at {offset}, it is {}",
+            view.offset
+        );
+        view
+    }
+
+    fn names(app: &AiCommanderApp) -> Vec<String> {
+        app.window_mgr.windows[0].panes[0]
+            .active_tab()
+            .entries
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect()
+    }
+
+    fn marked(app: &AiCommanderApp) -> Vec<String> {
+        let tab = app.window_mgr.windows[0].panes[0].active_tab();
+        tab.entries
+            .iter()
+            .filter(|entry| tab.marked_paths.contains(&entry.path))
+            .map(|entry| entry.name.clone())
+            .collect()
+    }
+
+    fn cursor(app: &AiCommanderApp) -> String {
+        app.window_mgr.windows[0].panes[0]
+            .active_tab()
+            .selected_entry()
+            .map(|entry| entry.name.clone())
+            .unwrap_or_default()
+    }
+
+    fn row_rect(app: &mut AiCommanderApp, ctx: &egui::Context, name: &str) -> egui::Rect {
+        ctx.enable_accesskit();
+        let time = ctx.input(|i| i.time) + 1.0 / 60.0;
+        let update = ctx
+            .run(input(Vec::new(), egui::Modifiers::NONE, time), |ctx| {
+                app.frame(ctx)
+            })
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let mut rects = Vec::new();
+        for (_, node) in &update.nodes {
+            if node.role() != egui::accesskit::Role::Button || node.name() != Some(name) {
+                continue;
+            }
+            let Some(bounds) = node.bounds() else {
+                continue;
+            };
+            rects.push(egui::Rect::from_min_max(
+                egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+                egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+            ));
+        }
+        assert_eq!(rects.len(), 1, "{name} bounds: {rects:?}");
+        rects.remove(0)
+    }
+
+    fn columns() -> Columns {
+        Columns {
+            kind: true,
+            size: true,
+            date: true,
+        }
+    }
+
+    /// Press, move in eight steps, and release. One more frame drops the drag.
+    fn drag(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        from: egui::Pos2,
+        to: egui::Pos2,
+        modifiers: egui::Modifiers,
+    ) {
+        let mut time = ctx.input(|i| i.time);
+        let mut step = |events: Vec<egui::Event>, dt: f64| {
+            time += dt;
+            let _ = ctx.run(input(events, modifiers, time), |ctx| app.frame(ctx));
+        };
+        step(vec![egui::Event::PointerMoved(from)], 0.5);
+        step(
+            vec![egui::Event::PointerButton {
+                pos: from,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            }],
+            0.05,
+        );
+        for i in 1..=8 {
+            let t = i as f32 / 8.0;
+            let pos = egui::pos2(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+            step(vec![egui::Event::PointerMoved(pos)], 0.05);
+        }
+        step(
+            vec![egui::Event::PointerButton {
+                pos: to,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }],
+            0.05,
+        );
+        step(Vec::new(), 0.05);
+    }
+
+    fn date_center(row: egui::Rect) -> egui::Pos2 {
+        columns().layout(row).date.expect("date column").center()
+    }
+
+    fn name_point(row: egui::Rect) -> egui::Pos2 {
+        let name = columns().layout(row).name;
+        egui::pos2(name.left() + 8.0, row.center().y)
+    }
+
+    fn primary() -> egui::Modifiers {
+        egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..egui::Modifiers::NONE
+        }
+    }
+
+    fn shift() -> egui::Modifiers {
+        egui::Modifiers::SHIFT
+    }
+
+    /// Dragging across the date column selects those rows and leaves the offset.
+    #[test]
+    fn a_drag_outside_the_name_selects_the_rows_and_does_not_scroll() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        let before = scroll_to(&mut app, &ctx, OFFSET);
+        let drag_rect = before.id.with("area");
+        let scrolls_by_drag =
+            ctx.viewport(|state| state.prev_pass.widgets.get(drag_rect).is_some());
+        assert!(
+            !scrolls_by_drag,
+            "the file list still has egui's drag-to-scroll rect"
+        );
+        assert_eq!(
+            names(&app)[12..=15],
+            [
+                "0011.txt".to_string(),
+                "0012.txt".to_string(),
+                "0013.txt".to_string(),
+                "0014.txt".to_string()
+            ]
+        );
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let to = date_center(row_rect(&mut app, &ctx, "0014.txt"));
+        drag(&mut app, &ctx, from, to, egui::Modifiers::NONE);
+        assert_eq!(
+            marked(&app),
+            ["0011.txt", "0012.txt", "0013.txt", "0014.txt"]
+        );
+        assert_eq!(cursor(&app), "0014.txt");
+        let after = list_view(&app, &ctx);
+        assert!(
+            (after.offset - before.offset).abs() < 1.0,
+            "drag scrolled from {} to {}",
+            before.offset,
+            after.offset
+        );
+    }
+
+    /// The wheel still scrolls after drag-to-scroll is turned off.
+    #[test]
+    fn the_wheel_still_scrolls_the_file_list() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        let before = scroll_to(&mut app, &ctx, OFFSET);
+        let over = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let time = ctx.input(|i| i.time) + 0.05;
+        let _ = ctx.run(
+            input(
+                vec![
+                    egui::Event::PointerMoved(over),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -6.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                egui::Modifiers::NONE,
+                time,
+            ),
+            |ctx| app.frame(ctx),
+        );
+        let after = list_view(&app, &ctx);
+        assert!(
+            (after.offset - (before.offset + 6.0)).abs() < 1.0,
+            "wheel moved the offset from {} to {}",
+            before.offset,
+            after.offset
+        );
+    }
+
+    /// Ctrl toggles the rows under the band against the selection it started with.
+    #[test]
+    fn ctrl_drag_toggles_the_rows_under_the_band() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        let before = scroll_to(&mut app, &ctx, OFFSET);
+        {
+            let tab = app.window_mgr.windows[0].panes[0].active_tab_mut();
+            let keep = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "0009.txt")
+                .unwrap();
+            let flip = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "0012.txt")
+                .unwrap();
+            tab.click_row(keep, false, false);
+            tab.click_row(flip, false, true);
+        }
+        let from = date_center(row_rect(&mut app, &ctx, "0012.txt"));
+        let to = date_center(row_rect(&mut app, &ctx, "0014.txt"));
+        drag(&mut app, &ctx, from, to, primary());
+        assert_eq!(marked(&app), ["0009.txt", "0013.txt", "0014.txt"]);
+        assert_eq!(cursor(&app), "0014.txt");
+        let after = list_view(&app, &ctx);
+        assert!((after.offset - before.offset).abs() < 1.0);
+    }
+
+    /// Shift adds the rows under the band and keeps what was already selected.
+    #[test]
+    fn shift_drag_adds_the_rows_under_the_band() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        scroll_to(&mut app, &ctx, OFFSET);
+        {
+            let tab = app.window_mgr.windows[0].panes[0].active_tab_mut();
+            let keep = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "0009.txt")
+                .unwrap();
+            tab.click_row(keep, false, false);
+        }
+        let from = date_center(row_rect(&mut app, &ctx, "0012.txt"));
+        let to = date_center(row_rect(&mut app, &ctx, "0013.txt"));
+        drag(&mut app, &ctx, from, to, shift());
+        assert_eq!(marked(&app), ["0009.txt", "0012.txt", "0013.txt"]);
+        assert_eq!(cursor(&app), "0013.txt");
+    }
+
+    /// A drag that starts on the icon keeps a selection that already contains
+    /// that file, moves the focus, and does not scroll.
+    #[test]
+    fn a_drag_on_the_name_keeps_the_selection_and_does_not_scroll() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        let before = scroll_to(&mut app, &ctx, OFFSET);
+        {
+            let tab = app.window_mgr.windows[0].panes[0].active_tab_mut();
+            let first = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "0011.txt")
+                .unwrap();
+            let focus = tab
+                .entries
+                .iter()
+                .position(|entry| entry.name == "0009.txt")
+                .unwrap();
+            tab.click_row(first, false, false);
+            tab.click_row(focus, false, true);
+        }
+        assert_eq!(cursor(&app), "0009.txt");
+        let row = row_rect(&mut app, &ctx, "0011.txt");
+        let from = name_point(row);
+        let to = egui::pos2(from.x, from.y + 36.0);
+        drag(&mut app, &ctx, from, to, egui::Modifiers::NONE);
+        assert_eq!(marked(&app), ["0009.txt", "0011.txt"]);
+        assert_eq!(cursor(&app), "0011.txt");
+        let after = list_view(&app, &ctx);
+        assert!(
+            (after.offset - before.offset).abs() < 1.0,
+            "name drag scrolled from {} to {}",
+            before.offset,
+            after.offset
+        );
+    }
+
+    /// Holding the pointer on the bottom edge scrolls while it is not moving.
+    /// A stationary pointer would not move the offset through drag-to-scroll.
+    #[test]
+    fn holding_the_pointer_on_the_bottom_edge_scrolls_the_list() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let window_id = app.window_mgr.windows[0].window_id;
+        let bottom = app
+            .pane_list_view
+            .get(&(window_id, 0))
+            .expect("list viewport")
+            .viewport
+            .bottom();
+        let edge = egui::pos2(from.x, bottom - 2.0);
+        let mut time = ctx.input(|i| i.time);
+        let modifiers = egui::Modifiers::NONE;
+        let mut deliver = |app: &mut AiCommanderApp, events: Vec<egui::Event>, dt: f64| {
+            time += dt;
+            let _ = ctx.run(input(events, modifiers, time), |ctx| app.frame(ctx));
+        };
+        deliver(&mut app, vec![egui::Event::PointerMoved(from)], 0.5);
+        deliver(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: from,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            }],
+            0.05,
+        );
+        deliver(&mut app, vec![egui::Event::PointerMoved(edge)], 0.05);
+        let arrived = list_view(&app, &ctx).offset;
+        for _ in 0..12 {
+            deliver(&mut app, vec![egui::Event::PointerMoved(edge)], 1.0 / 60.0);
+        }
+        let held = list_view(&app, &ctx).offset;
+        assert!(
+            held > arrived + 40.0,
+            "holding the edge did not scroll: arrived {arrived}, held {held}"
+        );
+        deliver(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: edge,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }],
+            0.05,
+        );
+    }
+
+    /// A point on the row, outside the file name, in that pane's list.
+    fn pane_row_point(
+        app: &AiCommanderApp,
+        ctx: &egui::Context,
+        pane: usize,
+        name: &str,
+    ) -> egui::Pos2 {
+        let window_id = app.window_mgr.windows[0].window_id;
+        let view = app
+            .pane_list_view
+            .get(&(window_id, pane))
+            .unwrap_or_else(|| panic!("pane {pane} has no file list"));
+        let offset = egui::scroll_area::State::load(ctx, view.scroll_id)
+            .unwrap_or_else(|| panic!("pane {pane} has no scroll state"))
+            .offset
+            .y;
+        let index = entry_index(app, pane, name) as f32;
+        egui::pos2(
+            view.viewport.right() - 12.0,
+            view.viewport.top() + (index * view.row_h - offset) + view.row_h * 0.5,
+        )
+    }
+
+    fn marked_pane(app: &AiCommanderApp, pane: usize) -> Vec<String> {
+        let tab = app.window_mgr.windows[0].panes[pane].active_tab();
+        tab.entries
+            .iter()
+            .filter(|entry| tab.marked_paths.contains(&entry.path))
+            .map(|entry| entry.name.clone())
+            .collect()
+    }
+
+    fn entry_index(app: &AiCommanderApp, pane: usize, name: &str) -> usize {
+        app.window_mgr.windows[0].panes[pane]
+            .active_tab()
+            .entries
+            .iter()
+            .position(|entry| entry.name == name)
+            .unwrap_or_else(|| panic!("{name} is not in pane {pane}"))
+    }
+
+    fn click_once(app: &mut AiCommanderApp, ctx: &egui::Context, at: egui::Pos2) {
+        let time = ctx.input(|i| i.time) + 0.5;
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = ctx.run(
+            input(
+                vec![egui::Event::PointerMoved(at), button(true), button(false)],
+                egui::Modifiers::NONE,
+                time,
+            ),
+            |ctx| app.frame(ctx),
+        );
+    }
+
+    fn touch_at(phase: egui::TouchPhase, pos: egui::Pos2) -> egui::Event {
+        touch_id(phase, pos, 0)
+    }
+
+    fn touch_id(phase: egui::TouchPhase, pos: egui::Pos2, id: u64) -> egui::Event {
+        egui::Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(id),
+            phase,
+            pos,
+            force: None,
+        }
+    }
+
+    fn primary_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// Press, then move. The button stays down. `touch` sends [`egui::Event::Touch`]
+    /// on the press and on every move. `hold` is how long the press sits still
+    /// before the first move.
+    fn press_toward(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        from: egui::Pos2,
+        to: egui::Pos2,
+        touch: bool,
+        hold: f64,
+    ) -> f64 {
+        let mut time = ctx.input(|i| i.time);
+        let mut deliver = |events: Vec<egui::Event>, dt: f64| {
+            time += dt;
+            let _ = ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
+                app.frame(ctx)
+            });
+        };
+        let mut approach = vec![egui::Event::PointerMoved(from)];
+        if touch {
+            approach.push(touch_at(egui::TouchPhase::Start, from));
+        }
+        deliver(approach, 0.5);
+        let mut press = vec![primary_button(from, true)];
+        if touch {
+            press.insert(0, touch_at(egui::TouchPhase::Start, from));
+        }
+        deliver(press, 0.05);
+        let mut waited = 0.0;
+        while waited < hold {
+            let step = (hold - waited).min(0.5);
+            waited += step;
+            let mut still = vec![egui::Event::PointerMoved(from)];
+            if touch {
+                still.push(touch_at(egui::TouchPhase::Move, from));
+            }
+            deliver(still, step);
+        }
+        for i in 1..=8 {
+            let t = i as f32 / 8.0;
+            let pos = egui::pos2(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+            let mut moved = vec![egui::Event::PointerMoved(pos)];
+            if touch {
+                moved.push(touch_at(egui::TouchPhase::Move, pos));
+            }
+            deliver(moved, 0.05);
+        }
+        time
+    }
+
+    fn release_at(app: &mut AiCommanderApp, ctx: &egui::Context, at: egui::Pos2, touch: bool) {
+        let time = ctx.input(|i| i.time) + 0.05;
+        let mut events = vec![primary_button(at, false)];
+        if touch {
+            events.push(touch_at(egui::TouchPhase::End, at));
+        }
+        let _ = ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
+            app.frame(ctx)
+        });
+        frame(app, ctx, egui::Modifiers::NONE);
+    }
+
+    /// `between(0, 42, 100, 15)` is the frame case: 0014.txt up to 0011.txt.
+    #[test]
+    fn a_drag_upward_selects_those_rows_and_focuses_the_top() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        let before = scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0014.txt"));
+        let to = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        drag(&mut app, &ctx, from, to, egui::Modifiers::NONE);
+        assert_eq!(
+            marked(&app),
+            ["0011.txt", "0012.txt", "0013.txt", "0014.txt"]
+        );
+        assert_eq!(cursor(&app), "0011.txt");
+        let after = list_view(&app, &ctx);
+        assert!(
+            (after.offset - before.offset).abs() < 1.0,
+            "upward drag scrolled from {} to {}",
+            before.offset,
+            after.offset
+        );
+    }
+
+    /// Starting a drag on the pane that is not active makes it the active pane.
+    #[test]
+    fn a_drag_on_the_left_or_right_pane_activates_that_pane() {
+        let (_tmp, mut app) = sample(crate::config::PaneOrientation::HorizontalDual, 40);
+        let ctx = egui::Context::default();
+        // The right pane opens on the home folder. Point it at the same files.
+        let dir = app.window_mgr.windows[0].panes[0]
+            .active_tab()
+            .current_dir
+            .clone();
+        let show_hidden = app.config.layout.show_hidden_files;
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(dir, show_hidden);
+        warm(&mut app, &ctx);
+        assert_eq!(app.window_mgr.windows[0].active_pane, 0);
+        let right_from = pane_row_point(&app, &ctx, 1, "0001.txt");
+        let right_to = pane_row_point(&app, &ctx, 1, "0003.txt");
+        let left_from = pane_row_point(&app, &ctx, 0, "0001.txt");
+        let left_to = pane_row_point(&app, &ctx, 0, "0003.txt");
+        assert!(left_from.x < right_from.x);
+        drag(&mut app, &ctx, right_from, right_to, egui::Modifiers::NONE);
+        assert_eq!(app.window_mgr.windows[0].active_pane, 1);
+        assert_eq!(marked_pane(&app, 1), ["0001.txt", "0002.txt", "0003.txt"]);
+        assert_eq!(marked_pane(&app, 0), Vec::<String>::new());
+        drag(&mut app, &ctx, left_from, left_to, egui::Modifiers::NONE);
+        assert_eq!(app.window_mgr.windows[0].active_pane, 0);
+        assert_eq!(marked_pane(&app, 0), ["0001.txt", "0002.txt", "0003.txt"]);
+    }
+
+    /// One frame, no movement. The background clears. A name leaves that file only.
+    #[test]
+    fn a_still_click_in_one_frame_clears_the_background_and_selects_the_name() {
+        let (_tmp, mut app) = sample(crate::config::PaneOrientation::SinglePane, 3);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let first = entry_index(&app, 0, "0000.txt");
+        let second = entry_index(&app, 0, "0001.txt");
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(first, false, false);
+        assert_eq!(marked(&app), ["0000.txt"]);
+        let last = row_rect(&mut app, &ctx, "0002.txt");
+        let empty = egui::pos2(last.center().x, last.bottom() + 24.0);
+        click_once(&mut app, &ctx, empty);
+        assert_eq!(marked(&app), Vec::<String>::new());
+        {
+            let tab = app.window_mgr.windows[0].panes[0].active_tab_mut();
+            tab.click_row(first, false, false);
+            tab.click_row(second, false, true);
+        }
+        assert_eq!(marked(&app), ["0000.txt", "0001.txt"]);
+        let name = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        click_once(&mut app, &ctx, name);
+        assert_eq!(marked(&app), ["0001.txt"]);
+        assert_eq!(cursor(&app), "0001.txt");
+    }
+
+    /// Held past egui's 0.8s click timeout, without leaving the click distance.
+    /// The name is a click, so the other selected file is dropped.
+    #[test]
+    fn a_mouse_held_still_for_a_second_is_still_a_click() {
+        let (_tmp, mut app) = sample(crate::config::PaneOrientation::SinglePane, 3);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let first = entry_index(&app, 0, "0000.txt");
+        let second = entry_index(&app, 0, "0001.txt");
+        {
+            let tab = app.window_mgr.windows[0].panes[0].active_tab_mut();
+            tab.click_row(first, false, false);
+            tab.click_row(second, false, true);
+        }
+        let name = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        let mut time = ctx.input(|i| i.time);
+        let mut deliver = |events: Vec<egui::Event>, dt: f64| {
+            time += dt;
+            let _ = ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
+                app.frame(ctx)
+            });
+        };
+        deliver(vec![egui::Event::PointerMoved(name)], 0.5);
+        deliver(vec![primary_button(name, true)], 0.05);
+        let mut waited = 0.0;
+        while waited < 1.0 {
+            waited += 0.25;
+            deliver(vec![egui::Event::PointerMoved(name)], 0.25);
+        }
+        deliver(vec![primary_button(name, false)], 0.05);
+        frame(&mut app, &ctx, egui::Modifiers::NONE);
+        assert_eq!(marked(&app), ["0001.txt"]);
+        assert_eq!(cursor(&app), "0001.txt");
+    }
+
+    /// The mouse does not wait out the touch hold. The first move is the drag.
+    #[test]
+    fn a_mouse_drag_starts_on_the_first_move() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        let before = scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let to = egui::pos2(from.x, from.y + 40.0);
+        press_toward(&mut app, &ctx, from, to, false, 0.0);
+        assert_eq!(marked(&app), ["0011.txt", "0012.txt"]);
+        assert_eq!(cursor(&app), "0012.txt");
+        let after = list_view(&app, &ctx);
+        assert!(
+            (after.offset - before.offset).abs() < 1.0,
+            "mouse drag scrolled from {} to {}",
+            before.offset,
+            after.offset
+        );
+    }
+
+    /// A touch that moves at once scrolls. A touch held past the 0.8s hold, then
+    /// moved, is a drag and the list does not scroll.
+    #[test]
+    fn a_touch_that_moves_at_once_scrolls_and_after_the_hold_drags() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        let before = scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let to = egui::pos2(from.x, from.y + 40.0);
+        press_toward(&mut app, &ctx, from, to, true, 0.0);
+        let scrolled = list_view(&app, &ctx);
+        assert!(
+            (scrolled.offset - (before.offset - 40.0)).abs() < 1.0,
+            "immediate touch moved the offset from {} to {}",
+            before.offset,
+            scrolled.offset
+        );
+        assert_eq!(marked(&app), Vec::<String>::new());
+        release_at(&mut app, &ctx, to, true);
+        assert_eq!(marked(&app), Vec::<String>::new());
+
+        let again = scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let to = egui::pos2(from.x, from.y + 40.0);
+        press_toward(&mut app, &ctx, from, to, true, 1.0);
+        let held = list_view(&app, &ctx);
+        assert!(
+            (held.offset - again.offset).abs() < 1.0,
+            "a 1s touch scrolled from {} to {}",
+            again.offset,
+            held.offset
+        );
+        assert_eq!(marked(&app), ["0011.txt", "0012.txt"]);
+        assert_eq!(cursor(&app), "0012.txt");
+    }
+
+    /// A touch held for the 2s menu wait, then moved, is a drag.
+    #[test]
+    fn a_touch_held_for_two_seconds_then_moved_selects() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        let before = scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0014.txt"));
+        let to = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        press_toward(&mut app, &ctx, from, to, true, 2.0);
+        assert_eq!(
+            marked(&app),
+            ["0011.txt", "0012.txt", "0013.txt", "0014.txt"]
+        );
+        assert_eq!(cursor(&app), "0011.txt");
+        let after = list_view(&app, &ctx);
+        assert!(
+            (after.offset - before.offset).abs() < 1.0,
+            "held touch scrolled from {} to {}",
+            before.offset,
+            after.offset
+        );
+    }
+
+    /// The same paths in the same order do not cancel the drag.
+    #[test]
+    fn a_refresh_with_the_same_listing_keeps_the_drag() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let middle = date_center(row_rect(&mut app, &ctx, "0012.txt"));
+        press_toward(&mut app, &ctx, from, middle, false, 0.0);
+        assert_eq!(marked(&app), ["0011.txt", "0012.txt"]);
+        let show_hidden = app.config.layout.show_hidden_files;
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(show_hidden);
+        let end = date_center(row_rect(&mut app, &ctx, "0014.txt"));
+        let time = ctx.input(|i| i.time) + 0.05;
+        let _ = ctx.run(
+            input(
+                vec![egui::Event::PointerMoved(end)],
+                egui::Modifiers::NONE,
+                time,
+            ),
+            |ctx| app.frame(ctx),
+        );
+        release_at(&mut app, &ctx, end, false);
+        assert_eq!(
+            marked(&app),
+            ["0011.txt", "0012.txt", "0013.txt", "0014.txt"]
+        );
+        assert_ne!(
+            app.status_text,
+            "폴더 목록이 바뀌어 드래그 선택을 취소했습니다"
+        );
+    }
+
+    /// Size and modified time are not part of the listing epoch. The drag goes on.
+    #[test]
+    fn a_refresh_that_changes_only_size_and_mtime_keeps_the_drag() {
+        let (tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let middle = date_center(row_rect(&mut app, &ctx, "0012.txt"));
+        press_toward(&mut app, &ctx, from, middle, false, 0.0);
+        assert_eq!(marked(&app), ["0011.txt", "0012.txt"]);
+        let path = tmp.path().join("files").join("0011.txt");
+        std::fs::write(&path, b"much-longer-than-x").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+            )
+            .unwrap();
+        let show_hidden = app.config.layout.show_hidden_files;
+        let epoch = app.window_mgr.windows[0].panes[0]
+            .active_tab()
+            .listing_epoch;
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(show_hidden);
+        assert_eq!(
+            app.window_mgr.windows[0].panes[0]
+                .active_tab()
+                .listing_epoch,
+            epoch
+        );
+        let end = date_center(row_rect(&mut app, &ctx, "0014.txt"));
+        let time = ctx.input(|i| i.time) + 0.05;
+        let _ = ctx.run(
+            input(
+                vec![egui::Event::PointerMoved(end)],
+                egui::Modifiers::NONE,
+                time,
+            ),
+            |ctx| app.frame(ctx),
+        );
+        release_at(&mut app, &ctx, end, false);
+        assert_eq!(
+            marked(&app),
+            ["0011.txt", "0012.txt", "0013.txt", "0014.txt"]
+        );
+        assert_eq!(cursor(&app), "0014.txt");
+        assert_ne!(
+            app.status_text,
+            "폴더 목록이 바뀌어 드래그 선택을 취소했습니다"
+        );
+    }
+
+    /// A new file during the drag restores the selection from before the press.
+    #[test]
+    fn a_refresh_that_changes_the_list_cancels_the_drag() {
+        let (tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        scroll_to(&mut app, &ctx, OFFSET);
+        let keep = entry_index(&app, 0, "0009.txt");
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(keep, false, false);
+        assert_eq!(marked(&app), ["0009.txt"]);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let to = date_center(row_rect(&mut app, &ctx, "0013.txt"));
+        press_toward(&mut app, &ctx, from, to, false, 0.0);
+        assert_eq!(marked(&app), ["0011.txt", "0012.txt", "0013.txt"]);
+        std::fs::write(tmp.path().join("files").join("0099.txt"), b"x").unwrap();
+        let show_hidden = app.config.layout.show_hidden_files;
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(show_hidden);
+        let time = ctx.input(|i| i.time) + 0.05;
+        let _ = ctx.run(
+            input(
+                vec![egui::Event::PointerMoved(to)],
+                egui::Modifiers::NONE,
+                time,
+            ),
+            |ctx| app.frame(ctx),
+        );
+        assert_eq!(
+            app.status_text,
+            "폴더 목록이 바뀌어 드래그 선택을 취소했습니다"
+        );
+        assert_eq!(marked(&app), ["0009.txt"]);
+        release_at(&mut app, &ctx, to, false);
+        assert_eq!(marked(&app), ["0009.txt"]);
+        assert_eq!(cursor(&app), "0009.txt");
+        assert_eq!(
+            app.status_text,
+            "폴더 목록이 바뀌어 드래그 선택을 취소했습니다"
+        );
+    }
+
+    /// The secondary button does not open the row menu while the band is down.
+    #[test]
+    fn a_right_click_during_a_drag_does_not_open_the_menu() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let to = date_center(row_rect(&mut app, &ctx, "0014.txt"));
+        press_toward(&mut app, &ctx, from, to, false, 0.0);
+        assert_eq!(
+            marked(&app),
+            ["0011.txt", "0012.txt", "0013.txt", "0014.txt"]
+        );
+        ctx.enable_accesskit();
+        let time = ctx.input(|i| i.time) + 0.05;
+        let secondary = |pressed| egui::Event::PointerButton {
+            pos: to,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let update = ctx
+            .run(
+                input(
+                    vec![
+                        egui::Event::PointerMoved(to),
+                        secondary(true),
+                        secondary(false),
+                    ],
+                    egui::Modifiers::NONE,
+                    time,
+                ),
+                |ctx| app.frame(ctx),
+            )
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let delete = crate::i18n::I18n::new(app.config.language).fn_f8_delete();
+        let opened = update
+            .nodes
+            .iter()
+            .any(|(_, node)| node.name() == Some(delete));
+        assert!(!opened, "the row menu opened during the drag");
+        assert_eq!(
+            marked(&app),
+            ["0011.txt", "0012.txt", "0013.txt", "0014.txt"]
+        );
+    }
+
+    #[test]
+    fn the_cancel_notice_is_written_in_every_language() {
+        use crate::config::Language::{
+            ChineseSimplified, English, German, Japanese, Korean, Spanish,
+        };
+        let texts = [
+            (Korean, "폴더 목록이 바뀌어 드래그 선택을 취소했습니다"),
+            (
+                English,
+                "The folder listing changed, so the drag selection was canceled",
+            ),
+            (
+                Japanese,
+                "フォルダーの一覧が変わったため、ドラッグ選択を取り消しました",
+            ),
+            (ChineseSimplified, "文件夹列表已变化，拖动选择已取消"),
+            (
+                Spanish,
+                "La lista de la carpeta cambió y se canceló la selección por arrastre",
+            ),
+            (
+                German,
+                "Der Ordnerinhalt hat sich geändert, die Zieh-Auswahl wurde abgebrochen",
+            ),
+        ];
+        for (language, text) in texts {
+            assert_eq!(
+                crate::i18n::I18n::new(language).drag_cancelled_listing_changed(),
+                text
+            );
+        }
+    }
+
+    fn deliver(app: &mut AiCommanderApp, ctx: &egui::Context, events: Vec<egui::Event>, time: f64) {
+        let _ = ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
+            app.frame(ctx)
+        });
+    }
+
+    fn deliver_focused(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        time: f64,
+        focused: bool,
+    ) {
+        let _ = ctx.run(input_focused(events, time, focused), |ctx| app.frame(ctx));
+    }
+
+    fn key_down(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// Ctrl+F6 on the frame the listing changed moves the pre-press file, not the band.
+    /// F6 is the clipboard cut, so the move this test locks is Ctrl+F6.
+    /// F8 on that same kind of frame asks about the pre-press file only.
+    #[test]
+    fn an_f6_on_the_changed_frame_keeps_the_dragged_files() {
+        let (tmp, mut app) = sample(crate::config::PaneOrientation::HorizontalDual, 40);
+        let src = tmp.path().join("files");
+        let dest = tmp.path().join("other");
+        std::fs::create_dir(&dest).unwrap();
+        let show_hidden = app.config.layout.show_hidden_files;
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(dest.clone(), show_hidden);
+        assert_eq!(
+            app.window_mgr.windows[0].panes[1].active_tab().current_dir,
+            dest
+        );
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let keep = entry_index(&app, 0, "0009.txt");
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(keep, false, false);
+        let from = pane_row_point(&app, &ctx, 0, "0011.txt");
+        let to = pane_row_point(&app, &ctx, 0, "0013.txt");
+        press_toward(&mut app, &ctx, from, to, false, 0.0);
+        assert_eq!(marked_pane(&app, 0), ["0011.txt", "0012.txt", "0013.txt"]);
+        std::fs::write(src.join("0099.txt"), b"x").unwrap();
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(show_hidden);
+        let time = ctx.input(|i| i.time) + 0.05;
+        let ctrl = egui::Modifiers {
+            alt: false,
+            ctrl: true,
+            shift: false,
+            mac_cmd: false,
+            command: false,
+        };
+        let mut move_key = key_down(egui::Key::F6);
+        if let egui::Event::Key { modifiers, .. } = &mut move_key {
+            *modifiers = ctrl;
+        }
+        let _ = ctx.run(
+            input(vec![egui::Event::PointerMoved(to), move_key], ctrl, time),
+            |ctx| app.frame(ctx),
+        );
+        assert!(src.join("0011.txt").is_file());
+        assert!(src.join("0012.txt").is_file());
+        assert!(src.join("0013.txt").is_file());
+        assert!(!dest.join("0011.txt").exists());
+        assert!(!dest.join("0012.txt").exists());
+        assert!(!dest.join("0013.txt").exists());
+        assert!(dest.join("0009.txt").is_file());
+        assert!(!src.join("0009.txt").exists());
+        assert_eq!(
+            app.status_text,
+            format!("Moved 1 item(s) to {}", dest.display())
+        );
+        assert!(matches!(app.modal, super::ModalDialog::None));
+
+        let (tmp, mut app) = sample(crate::config::PaneOrientation::HorizontalDual, 40);
+        let src = tmp.path().join("files");
+        let show_hidden = app.config.layout.show_hidden_files;
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let keep = entry_index(&app, 0, "0009.txt");
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(keep, false, false);
+        let from = pane_row_point(&app, &ctx, 0, "0011.txt");
+        let to = pane_row_point(&app, &ctx, 0, "0013.txt");
+        press_toward(&mut app, &ctx, from, to, false, 0.0);
+        std::fs::write(src.join("0099.txt"), b"x").unwrap();
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(show_hidden);
+        let time = ctx.input(|i| i.time) + 0.05;
+        deliver(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(to), key_down(egui::Key::F8)],
+            time,
+        );
+        let targets = match &app.modal {
+            super::ModalDialog::ConfirmDelete { targets, .. } => targets.clone(),
+            other => panic!("F8 did not open a delete dialog: {other:?}"),
+        };
+        assert_eq!(targets, vec![src.join("0009.txt")]);
+        assert!(src.join("0011.txt").is_file());
+        assert!(src.join("0012.txt").is_file());
+        assert!(src.join("0013.txt").is_file());
+        assert_eq!(marked_pane(&app, 0), ["0009.txt"]);
+        assert_eq!(
+            app.status_text,
+            "폴더 목록이 바뀌어 드래그 선택을 취소했습니다"
+        );
+    }
+
+    /// Moving on after the cancel does not paint a new band or apply it on release.
+    #[test]
+    fn a_move_after_the_cancel_does_not_build_another_band() {
+        let (tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        scroll_to(&mut app, &ctx, OFFSET);
+        let keep = entry_index(&app, 0, "0009.txt");
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(keep, false, false);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let to = date_center(row_rect(&mut app, &ctx, "0013.txt"));
+        let further = date_center(row_rect(&mut app, &ctx, "0014.txt"));
+        press_toward(&mut app, &ctx, from, to, false, 0.0);
+        assert_eq!(marked(&app), ["0011.txt", "0012.txt", "0013.txt"]);
+        std::fs::write(tmp.path().join("files").join("0099.txt"), b"x").unwrap();
+        let show_hidden = app.config.layout.show_hidden_files;
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(show_hidden);
+        let time = ctx.input(|i| i.time) + 0.05;
+        deliver(&mut app, &ctx, vec![egui::Event::PointerMoved(to)], time);
+        assert_eq!(marked(&app), ["0009.txt"]);
+        assert_eq!(
+            app.status_text,
+            "폴더 목록이 바뀌어 드래그 선택을 취소했습니다"
+        );
+        let time = ctx.input(|i| i.time) + 0.05;
+        deliver(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(further)],
+            time,
+        );
+        assert_eq!(marked(&app), ["0009.txt"]);
+        assert_eq!(cursor(&app), "0009.txt");
+        release_at(&mut app, &ctx, further, false);
+        assert_eq!(marked(&app), ["0009.txt"]);
+        assert_eq!(cursor(&app), "0009.txt");
+        assert_eq!(
+            app.status_text,
+            "폴더 목록이 바뀌어 드래그 선택을 취소했습니다"
+        );
+    }
+
+    /// The file that was marked before the press, and is gone at restore, leaves
+    /// the set. The cursor moves to a file that is still marked.
+    #[test]
+    fn a_vanished_pre_press_file_drops_out_and_the_cursor_moves() {
+        let (tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        scroll_to(&mut app, &ctx, OFFSET);
+        let kept = entry_index(&app, 0, "0008.txt");
+        let gone = entry_index(&app, 0, "0009.txt");
+        {
+            let tab = app.window_mgr.windows[0].panes[0].active_tab_mut();
+            tab.click_row(kept, false, false);
+            tab.click_row(gone, false, true);
+        }
+        assert_eq!(marked(&app), ["0008.txt", "0009.txt"]);
+        assert_eq!(cursor(&app), "0009.txt");
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let to = date_center(row_rect(&mut app, &ctx, "0013.txt"));
+        press_toward(&mut app, &ctx, from, to, false, 0.0);
+        std::fs::remove_file(tmp.path().join("files").join("0009.txt")).unwrap();
+        let show_hidden = app.config.layout.show_hidden_files;
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(show_hidden);
+        let time = ctx.input(|i| i.time) + 0.05;
+        deliver(&mut app, &ctx, vec![egui::Event::PointerMoved(to)], time);
+        assert_eq!(marked(&app), ["0008.txt"]);
+        assert_eq!(
+            app.window_mgr.windows[0].panes[0]
+                .active_tab()
+                .marked_paths
+                .len(),
+            1
+        );
+        assert_eq!(cursor(&app), "0008.txt");
+    }
+
+    fn press_then_shift(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        from: egui::Pos2,
+        dy: f32,
+        touch: bool,
+        elapsed: f64,
+    ) {
+        let time = ctx.input(|i| i.time);
+        let mut press = vec![egui::Event::PointerMoved(from), primary_button(from, true)];
+        if touch {
+            press.insert(0, touch_at(egui::TouchPhase::Start, from));
+        }
+        deliver(app, ctx, press, time + 0.05);
+        let moved = egui::pos2(from.x, from.y + dy);
+        let mut events = vec![egui::Event::PointerMoved(moved)];
+        if touch {
+            events.push(touch_at(egui::TouchPhase::Move, moved));
+        }
+        deliver(app, ctx, events, time + 0.05 + elapsed);
+    }
+
+    /// Six pixels is still inside the click distance. The selection stays.
+    #[test]
+    fn a_mouse_move_of_six_pixels_is_not_a_drag_yet() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        scroll_to(&mut app, &ctx, OFFSET);
+        let keep = entry_index(&app, 0, "0009.txt");
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(keep, false, false);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        press_then_shift(&mut app, &ctx, from, 6.0, false, 0.05);
+        assert_eq!(marked(&app), ["0009.txt"]);
+        assert_eq!(cursor(&app), "0009.txt");
+    }
+
+    /// The next fraction of a pixel starts the band. The row under the pointer is selected.
+    #[test]
+    fn a_mouse_move_just_past_six_pixels_starts_the_drag() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        let before = scroll_to(&mut app, &ctx, OFFSET);
+        let keep = entry_index(&app, 0, "0009.txt");
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(keep, false, false);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        press_then_shift(&mut app, &ctx, from, 6.1, false, 0.05);
+        assert_eq!(marked(&app), ["0011.txt"]);
+        assert_eq!(cursor(&app), "0011.txt");
+        let after = list_view(&app, &ctx);
+        assert!((after.offset - before.offset).abs() < 1.0);
+    }
+
+    /// 0.79s after the touch press is still a scroll.
+    #[test]
+    fn a_touch_move_just_before_the_hold_scrolls() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        let before = scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        press_then_shift(&mut app, &ctx, from, 40.0, true, 0.79);
+        let scrolled = list_view(&app, &ctx);
+        assert!((scrolled.offset - (before.offset - 40.0)).abs() < 1.0);
+        assert_eq!(marked(&app), Vec::<String>::new());
+    }
+
+    /// 0.81s after the touch press the same move is a drag.
+    #[test]
+    fn a_touch_move_just_after_the_hold_starts_the_drag() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        let before = scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        press_then_shift(&mut app, &ctx, from, 40.0, true, 0.81);
+        assert_eq!(marked(&app), ["0011.txt", "0012.txt"]);
+        assert_eq!(cursor(&app), "0012.txt");
+        let after = list_view(&app, &ctx);
+        assert!((after.offset - before.offset).abs() < 1.0);
+    }
+
+    /// A press that has not crossed 6px is forgotten when the listing changes.
+    /// No notice, and the later move does not select.
+    #[test]
+    fn a_press_that_is_not_a_drag_yet_is_dropped_without_a_notice() {
+        let (tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        scroll_to(&mut app, &ctx, OFFSET);
+        let keep = entry_index(&app, 0, "0009.txt");
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(keep, false, false);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let to = date_center(row_rect(&mut app, &ctx, "0014.txt"));
+        let time = ctx.input(|i| i.time);
+        deliver(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(from), primary_button(from, true)],
+            time + 0.05,
+        );
+        assert_eq!(marked(&app), ["0009.txt"]);
+        std::fs::write(tmp.path().join("files").join("0099.txt"), b"x").unwrap();
+        let show_hidden = app.config.layout.show_hidden_files;
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(show_hidden);
+        deliver(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(to)],
+            time + 0.2,
+        );
+        assert_eq!(marked(&app), ["0009.txt"]);
+        assert_eq!(cursor(&app), "0009.txt");
+        assert_ne!(
+            app.status_text,
+            "폴더 목록이 바뀌어 드래그 선택을 취소했습니다"
+        );
+    }
+
+    /// A touch that is already scrolling updates its epoch and keeps scrolling.
+    #[test]
+    fn a_touch_scroll_keeps_going_when_the_listing_changes() {
+        let (tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        let before = scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let to = egui::pos2(from.x, from.y + 40.0);
+        press_toward(&mut app, &ctx, from, to, true, 0.0);
+        let scrolled = list_view(&app, &ctx);
+        assert!((scrolled.offset - (before.offset - 40.0)).abs() < 1.0);
+        assert_eq!(marked(&app), Vec::<String>::new());
+        std::fs::write(tmp.path().join("files").join("0099.txt"), b"x").unwrap();
+        let show_hidden = app.config.layout.show_hidden_files;
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(show_hidden);
+        let next = egui::pos2(to.x, to.y + 40.0);
+        let time = ctx.input(|i| i.time) + 0.05;
+        deliver(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(next),
+                touch_at(egui::TouchPhase::Move, next),
+            ],
+            time,
+        );
+        let again = list_view(&app, &ctx);
+        assert!((again.offset - (before.offset - 80.0)).abs() < 1.0);
+        assert_eq!(marked(&app), Vec::<String>::new());
+        assert_ne!(
+            app.status_text,
+            "폴더 목록이 바뀌어 드래그 선택을 취소했습니다"
+        );
+    }
+
+    /// A same-frame Ctrl click toggles once. The long-release path must not run too.
+    #[test]
+    fn a_ctrl_click_in_one_frame_selects_that_file_once() {
+        let (_tmp, mut app) = sample(crate::config::PaneOrientation::SinglePane, 3);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let name = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        let time = ctx.input(|i| i.time) + 0.5;
+        let button = |pressed| egui::Event::PointerButton {
+            pos: name,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: primary(),
+        };
+        let _ = ctx.run(
+            input(
+                vec![egui::Event::PointerMoved(name), button(true), button(false)],
+                primary(),
+                time,
+            ),
+            |ctx| app.frame(ctx),
+        );
+        assert_eq!(marked(&app), ["0001.txt"]);
+        assert_eq!(cursor(&app), "0001.txt");
+    }
+
+    /// Escape does not cancel the band. A later move still extends it.
+    #[test]
+    fn escape_leaves_the_band_in_place() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let mid = date_center(row_rect(&mut app, &ctx, "0012.txt"));
+        let end = date_center(row_rect(&mut app, &ctx, "0014.txt"));
+        press_toward(&mut app, &ctx, from, mid, false, 0.0);
+        assert_eq!(marked(&app), ["0011.txt", "0012.txt"]);
+        let time = ctx.input(|i| i.time) + 0.05;
+        deliver(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(mid), key_down(egui::Key::Escape)],
+            time,
+        );
+        assert_eq!(marked(&app), ["0011.txt", "0012.txt"]);
+        let time = ctx.input(|i| i.time) + 0.05;
+        deliver(&mut app, &ctx, vec![egui::Event::PointerMoved(end)], time);
+        assert_eq!(
+            marked(&app),
+            ["0011.txt", "0012.txt", "0013.txt", "0014.txt"]
+        );
+        assert_eq!(cursor(&app), "0014.txt");
+        assert_ne!(
+            app.status_text,
+            "폴더 목록이 바뀌어 드래그 선택을 취소했습니다"
+        );
+    }
+
+    fn menu_names(app: &AiCommanderApp, update: &egui::accesskit::TreeUpdate) -> (bool, bool) {
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let delete = i18n.fn_f8_delete();
+        let rename = i18n.dlg_rename();
+        let mut has_delete = false;
+        let mut has_rename = false;
+        for (_, node) in &update.nodes {
+            has_delete |= node.name() == Some(delete);
+            has_rename |= node.name() == Some(rename);
+        }
+        (has_delete, has_rename)
+    }
+
+    /// A still touch selects an unselected file and opens its menu after 2s.
+    /// The next frame, with the finger still down, keeps that menu and that file.
+    #[test]
+    fn a_still_touch_opens_the_menu_after_two_seconds_and_keeps_it() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let at = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        ctx.enable_accesskit();
+        let mut time = ctx.input(|i| i.time);
+        let mut step = |app: &mut AiCommanderApp, events: Vec<egui::Event>, dt: f64| {
+            time += dt;
+            let update = ctx
+                .run(input(events, egui::Modifiers::NONE, time), |ctx| {
+                    app.frame(ctx)
+                })
+                .platform_output
+                .accesskit_update
+                .expect("AccessKit is on");
+            let (delete, rename) = menu_names(app, &update);
+            (delete, rename, marked(app), cursor(app))
+        };
+        let still = vec![
+            touch_at(egui::TouchPhase::Move, at),
+            egui::Event::PointerMoved(at),
+        ];
+        step(
+            &mut app,
+            vec![
+                touch_at(egui::TouchPhase::Start, at),
+                egui::Event::PointerMoved(at),
+                primary_button(at, true),
+            ],
+            0.05,
+        );
+        let early = step(&mut app, still.clone(), 1.9);
+        assert!(!early.0 && !early.1, "menu opened before 2s: {early:?}");
+        assert_eq!(early.2, Vec::<String>::new());
+        let opened = step(&mut app, still.clone(), 0.2);
+        assert!(opened.0, "delete is missing after 2s: {opened:?}");
+        assert!(opened.1, "rename is missing after 2s: {opened:?}");
+        assert_eq!(opened.2, ["0001.txt"]);
+        assert_eq!(opened.3, "0001.txt");
+        let next = step(&mut app, still, 0.05);
+        assert!(next.0 && next.1, "menu closed on the next frame: {next:?}");
+        assert_eq!(next.2, ["0001.txt"]);
+        assert_eq!(next.3, "0001.txt");
+    }
+
+    /// A still touch on a file that is already selected keeps the whole set.
+    #[test]
+    fn a_still_touch_on_a_selected_file_keeps_the_set() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let first = entry_index(&app, 0, "0000.txt");
+        let second = entry_index(&app, 0, "0001.txt");
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(first, false, false);
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(second, false, true);
+        assert_eq!(marked(&app), ["0000.txt", "0001.txt"]);
+        let at = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        ctx.enable_accesskit();
+        let mut time = ctx.input(|i| i.time);
+        let press = vec![
+            touch_at(egui::TouchPhase::Start, at),
+            egui::Event::PointerMoved(at),
+            primary_button(at, true),
+        ];
+        time += 0.05;
+        let _ = ctx.run(input(press, egui::Modifiers::NONE, time), |ctx| {
+            app.frame(ctx)
+        });
+        time += 2.1;
+        let update = ctx
+            .run(
+                input(
+                    vec![
+                        touch_at(egui::TouchPhase::Move, at),
+                        egui::Event::PointerMoved(at),
+                    ],
+                    egui::Modifiers::NONE,
+                    time,
+                ),
+                |ctx| app.frame(ctx),
+            )
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let (delete, rename) = menu_names(&app, &update);
+        assert!(delete, "the set's menu has no delete");
+        assert!(!rename, "rename is for one file");
+        assert_eq!(marked(&app), ["0000.txt", "0001.txt"]);
+        assert_eq!(cursor(&app), "0001.txt");
+    }
+
+    /// Once the touch drag has started, waiting past 2s does not open the menu.
+    #[test]
+    fn a_touch_drag_does_not_open_the_menu_after_two_seconds() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        press_then_shift(&mut app, &ctx, from, 40.0, true, 0.81);
+        assert_eq!(marked(&app), ["0011.txt", "0012.txt"]);
+        ctx.enable_accesskit();
+        let at = egui::pos2(from.x, from.y + 40.0);
+        let time = ctx.input(|i| i.time) + 1.5;
+        let update = ctx
+            .run(
+                input(
+                    vec![
+                        egui::Event::PointerMoved(at),
+                        touch_at(egui::TouchPhase::Move, at),
+                    ],
+                    egui::Modifiers::NONE,
+                    time,
+                ),
+                |ctx| app.frame(ctx),
+            )
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let (delete, rename) = menu_names(&app, &update);
+        assert!(!delete && !rename, "menu opened after the drag");
+        assert_eq!(marked(&app), ["0011.txt", "0012.txt"]);
+        assert_eq!(cursor(&app), "0012.txt");
+    }
+
+    fn click_duration(ctx: &egui::Context) -> f64 {
+        ctx.options(|options| options.input_options.max_click_duration)
+    }
+
+    /// `focused` is both [`egui::RawInput::focused`] and the viewport flag.
+    /// A blur also sends [`egui::Event::WindowFocused`].
+    fn input_focused(events: Vec<egui::Event>, time: f64, focused: bool) -> egui::RawInput {
+        let mut raw = input(events, egui::Modifiers::NONE, time);
+        raw.focused = focused;
+        raw.viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .focused = Some(focused);
+        if !focused {
+            raw.events.push(egui::Event::WindowFocused(false));
+        }
+        raw
+    }
+
+    /// Focus loss does not deliver touch-up. The click duration returns to the
+    /// value from before the finger, and the stuck press does not open a menu.
+    #[test]
+    fn losing_focus_during_a_touch_restores_the_saved_click_duration() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.55);
+        warm(&mut app, &ctx);
+        assert_eq!(click_duration(&ctx), 0.55);
+        let at = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        ctx.enable_accesskit();
+        let mut time = ctx.input(|i| i.time);
+        let mut step =
+            |app: &mut AiCommanderApp, events: Vec<egui::Event>, dt: f64, focused: bool| {
+                time += dt;
+                let update = ctx
+                    .run(input_focused(events, time, focused), |ctx| app.frame(ctx))
+                    .platform_output
+                    .accesskit_update
+                    .expect("AccessKit is on");
+                let (delete, _) = menu_names(app, &update);
+                delete
+            };
+        let still = vec![
+            touch_at(egui::TouchPhase::Move, at),
+            egui::Event::PointerMoved(at),
+        ];
+        step(
+            &mut app,
+            vec![
+                touch_at(egui::TouchPhase::Start, at),
+                egui::Event::PointerMoved(at),
+                primary_button(at, true),
+            ],
+            0.05,
+            true,
+        );
+        let early = step(&mut app, still, 1.0, true);
+        assert!(!early, "menu opened at 1s");
+        assert_eq!(click_duration(&ctx), super::TOUCH_STILL_BEFORE_MENU);
+        assert!(ctx.input(|i| i.pointer.primary_down()));
+        // No touch-up. Windows does not send Cancelled for a focus loss.
+        let blurred = step(&mut app, Vec::new(), 0.2, false);
+        assert!(!blurred, "menu opened when focus left");
+        assert_eq!(
+            click_duration(&ctx),
+            super::CLICK_WITHOUT_LONG_TOUCH,
+            "focus loss left the 2s click duration in place"
+        );
+        assert!(
+            !ctx.input(|i| i.pointer.any_down()),
+            "the primary button stayed down after focus loss"
+        );
+        assert!(ctx.input(|i| i.any_touches()));
+        assert_eq!(marked(&app), Vec::<String>::new());
+        let later = step(&mut app, Vec::new(), 3.0, true);
+        assert!(!later, "the leftover touch opened the menu");
+        assert_eq!(
+            click_duration(&ctx),
+            0.55,
+            "the abandoned touch kept the infinite click past the limit"
+        );
+        assert!(
+            app.abandoned_touch_ids
+                .get(&egui::ViewportId::ROOT)
+                .is_none_or(|ids| ids.is_empty()),
+            "the abandoned touch was still marked after the limit"
+        );
+        assert_eq!(marked(&app), Vec::<String>::new());
+        // The saved 0.55 is already back. Ending the touch keeps it.
+        let ended = step(
+            &mut app,
+            vec![touch_at(egui::TouchPhase::End, at)],
+            0.05,
+            true,
+        );
+        assert!(!ended, "ending the abandoned touch opened the menu");
+        assert_eq!(
+            click_duration(&ctx),
+            0.55,
+            "ending the abandoned touch did not restore the saved click duration"
+        );
+        assert!(!ctx.input(|i| i.any_touches()));
+    }
+
+    /// Focus has returned and the abandoned touch never ended. A mouse drag
+    /// selects. It does not get its press deleted, and it does not scroll.
+    #[test]
+    fn a_mouse_drag_after_focus_returns_selects_and_does_not_scroll() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let before = list_view(&app, &ctx);
+        let mut time = ctx.input(|i| i.time);
+        let mut step =
+            |app: &mut AiCommanderApp, events: Vec<egui::Event>, dt: f64, focused: bool| {
+                time += dt;
+                deliver_focused(app, &ctx, events, time, focused);
+            };
+        step(
+            &mut app,
+            vec![
+                touch_at(egui::TouchPhase::Start, from),
+                egui::Event::PointerMoved(from),
+                primary_button(from, true),
+            ],
+            0.05,
+            true,
+        );
+        step(&mut app, Vec::new(), 0.2, false);
+        assert!(
+            !ctx.input(|i| i.pointer.any_down()),
+            "the primary button stayed down after focus loss"
+        );
+        assert!(ctx.input(|i| i.any_touches()), "the abandoned touch ended");
+        step(&mut app, Vec::new(), 0.05, true);
+        let to = egui::pos2(from.x, from.y + 40.0);
+        step(
+            &mut app,
+            vec![egui::Event::PointerMoved(from), primary_button(from, true)],
+            0.05,
+            true,
+        );
+        step(&mut app, vec![egui::Event::PointerMoved(to)], 0.05, true);
+        assert_eq!(
+            marked(&app),
+            ["0011.txt", "0012.txt"],
+            "the mouse drag after focus returned did not select"
+        );
+        let after = list_view(&app, &ctx);
+        assert!(
+            (after.offset - before.offset).abs() < 1.0,
+            "the mouse drag after focus returned scrolled: {} -> {}",
+            before.offset,
+            after.offset
+        );
+    }
+
+    /// The same touch id, pressed again, is a finger: 2s, then the menu.
+    #[test]
+    fn the_same_touch_id_pressed_again_opens_the_menu_at_two_seconds() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.55);
+        warm(&mut app, &ctx);
+        let at = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        ctx.enable_accesskit();
+        let mut time = ctx.input(|i| i.time);
+        let mut step =
+            |app: &mut AiCommanderApp, events: Vec<egui::Event>, dt: f64, focused: bool| {
+                time += dt;
+                let update = ctx
+                    .run(input_focused(events, time, focused), |ctx| app.frame(ctx))
+                    .platform_output
+                    .accesskit_update
+                    .expect("AccessKit is on");
+                let (delete, _) = menu_names(app, &update);
+                delete
+            };
+        step(
+            &mut app,
+            vec![
+                touch_at(egui::TouchPhase::Start, at),
+                egui::Event::PointerMoved(at),
+                primary_button(at, true),
+            ],
+            0.05,
+            true,
+        );
+        step(&mut app, Vec::new(), 0.2, false);
+        assert_eq!(click_duration(&ctx), super::CLICK_WITHOUT_LONG_TOUCH);
+        let again = step(
+            &mut app,
+            vec![
+                touch_id(egui::TouchPhase::Start, at, 0),
+                egui::Event::PointerMoved(at),
+                primary_button(at, true),
+            ],
+            0.05,
+            true,
+        );
+        assert!(!again, "the menu opened on the same-id press");
+        assert_eq!(
+            click_duration(&ctx),
+            super::TOUCH_STILL_BEFORE_MENU,
+            "pressing the same touch id did not restore the 2s click"
+        );
+        let early = step(
+            &mut app,
+            vec![
+                touch_at(egui::TouchPhase::Move, at),
+                egui::Event::PointerMoved(at),
+            ],
+            1.9,
+            true,
+        );
+        assert!(!early, "the same touch id opened the menu before 2s");
+        assert_eq!(marked(&app), Vec::<String>::new());
+        let opened = step(
+            &mut app,
+            vec![
+                touch_at(egui::TouchPhase::Move, at),
+                egui::Event::PointerMoved(at),
+            ],
+            0.4,
+            true,
+        );
+        assert!(opened, "the same touch id had no menu at 2.3s");
+        assert_eq!(marked(&app), ["0001.txt"]);
+        assert_eq!(cursor(&app), "0001.txt");
+    }
+
+    /// A different touch id does not press the button and does not lift the
+    /// abandoned touch. The mouse stays a mouse: an 0.8s click, a 6px drag,
+    /// and no menu on a long hold.
+    #[test]
+    fn a_different_touch_id_leaves_the_mouse_on_a_click_and_a_drag() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        scroll_to(&mut app, &ctx, OFFSET);
+        let date = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let name = name_point(row_rect(&mut app, &ctx, "0013.txt"));
+        let before = list_view(&app, &ctx);
+        ctx.enable_accesskit();
+        let mut time = ctx.input(|i| i.time);
+        let mut step =
+            |app: &mut AiCommanderApp, events: Vec<egui::Event>, dt: f64, focused: bool| {
+                time += dt;
+                let update = ctx
+                    .run(input_focused(events, time, focused), |ctx| app.frame(ctx))
+                    .platform_output
+                    .accesskit_update
+                    .expect("AccessKit is on");
+                let (delete, _) = menu_names(app, &update);
+                delete
+            };
+        step(
+            &mut app,
+            vec![
+                touch_at(egui::TouchPhase::Start, date),
+                egui::Event::PointerMoved(date),
+                primary_button(date, true),
+            ],
+            0.05,
+            true,
+        );
+        step(&mut app, Vec::new(), 0.2, false);
+        let foreign = step(
+            &mut app,
+            vec![touch_id(egui::TouchPhase::Start, date, 7)],
+            0.05,
+            true,
+        );
+        assert!(!foreign, "a different touch id opened the menu");
+        assert!(ctx.input(|i| i.any_touches()));
+        assert!(
+            !ctx.input(|i| i.pointer.primary_down()),
+            "a different touch id pressed the primary button"
+        );
+        assert_eq!(
+            click_duration(&ctx),
+            super::CLICK_WITHOUT_LONG_TOUCH,
+            "a different touch id restored the 2s click"
+        );
+        let dragged = egui::pos2(date.x, date.y + 6.1);
+        step(
+            &mut app,
+            vec![egui::Event::PointerMoved(date), primary_button(date, true)],
+            0.05,
+            true,
+        );
+        let drag_menu = step(
+            &mut app,
+            vec![egui::Event::PointerMoved(dragged)],
+            0.05,
+            true,
+        );
+        assert!(!drag_menu, "the 6px mouse drag opened the menu");
+        assert_eq!(
+            marked(&app),
+            ["0011.txt"],
+            "the 6px mouse drag after a different touch id did not select"
+        );
+        let after = list_view(&app, &ctx);
+        assert!(
+            (after.offset - before.offset).abs() < 1.0,
+            "the 6px mouse drag scrolled: {} -> {}",
+            before.offset,
+            after.offset
+        );
+        step(&mut app, vec![primary_button(dragged, false)], 0.05, true);
+        step(
+            &mut app,
+            vec![egui::Event::PointerMoved(name), primary_button(name, true)],
+            0.05,
+            true,
+        );
+        let click_menu = step(&mut app, vec![egui::Event::PointerMoved(name)], 0.8, true);
+        assert!(!click_menu, "the 0.8s mouse hold opened the menu");
+        step(&mut app, vec![primary_button(name, false)], 0.05, true);
+        step(&mut app, Vec::new(), 0.05, true);
+        assert_eq!(
+            marked(&app),
+            ["0013.txt"],
+            "the 0.8s mouse hold was not a click"
+        );
+        assert_eq!(cursor(&app), "0013.txt");
+        step(
+            &mut app,
+            vec![egui::Event::PointerMoved(name), primary_button(name, true)],
+            0.05,
+            true,
+        );
+        let held = step(&mut app, vec![egui::Event::PointerMoved(name)], 2.2, true);
+        assert!(
+            !held,
+            "the mouse held for 2.2s opened the menu after a different touch id"
+        );
+        assert_eq!(marked(&app), ["0013.txt"]);
+        assert_ne!(click_duration(&ctx), super::TOUCH_STILL_BEFORE_MENU);
+    }
+
+    /// Past the abandoned-touch limit the infinite click is gone. A press that
+    /// started while the mark was up and lasted 3.5s is not a click.
+    #[test]
+    fn an_abandoned_touch_stops_the_infinite_click_after_two_seconds() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.55);
+        warm(&mut app, &ctx);
+        let at = egui::pos2(4.0, 4.0);
+        let mut time = ctx.input(|i| i.time);
+        let mut step =
+            |app: &mut AiCommanderApp, events: Vec<egui::Event>, dt: f64, focused: bool| {
+                time += dt;
+                deliver_focused(app, &ctx, events, time, focused);
+            };
+        step(
+            &mut app,
+            vec![
+                touch_at(egui::TouchPhase::Start, at),
+                egui::Event::PointerMoved(at),
+                primary_button(at, true),
+            ],
+            0.05,
+            true,
+        );
+        step(&mut app, Vec::new(), 0.2, false);
+        step(
+            &mut app,
+            vec![egui::Event::PointerMoved(at), primary_button(at, true)],
+            0.05,
+            true,
+        );
+        // 0.95 + 1.05 + 1.5 = 3.5s from this press to the release.
+        step(&mut app, vec![egui::Event::PointerMoved(at)], 0.95, true);
+        assert_eq!(
+            click_duration(&ctx),
+            super::CLICK_WITHOUT_LONG_TOUCH,
+            "the infinite click ended before the limit"
+        );
+        step(&mut app, vec![egui::Event::PointerMoved(at)], 1.05, true);
+        assert_eq!(
+            click_duration(&ctx),
+            0.55,
+            "the abandoned touch kept the infinite click past the limit"
+        );
+        assert!(
+            app.abandoned_touch_ids
+                .get(&egui::ViewportId::ROOT)
+                .is_none_or(|ids| ids.is_empty()),
+            "the abandoned touch was still marked after the limit"
+        );
+        step(&mut app, vec![primary_button(at, false)], 1.5, true);
+        assert!(
+            !ctx.input(|input| input.pointer.primary_clicked()),
+            "a 3.5s press was still a click"
+        );
+    }
+
+    /// One finger is abandoned. The finger the pointer follows is still live,
+    /// so it scrolls before 0.8s and opens the menu at 2s.
+    #[test]
+    fn a_live_finger_beside_an_abandoned_id_keeps_the_touch_rules() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        let before = scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let mut time = ctx.input(|i| i.time);
+        let mut step =
+            |app: &mut AiCommanderApp, events: Vec<egui::Event>, dt: f64, focused: bool| {
+                time += dt;
+                deliver_focused(app, &ctx, events, time, focused);
+            };
+        step(
+            &mut app,
+            vec![
+                touch_id(egui::TouchPhase::Start, from, 0),
+                egui::Event::PointerMoved(from),
+                primary_button(from, true),
+            ],
+            0.05,
+            true,
+        );
+        step(
+            &mut app,
+            vec![touch_id(egui::TouchPhase::Start, from, 1)],
+            0.05,
+            true,
+        );
+        step(&mut app, Vec::new(), 0.2, false);
+        step(
+            &mut app,
+            vec![
+                touch_id(egui::TouchPhase::Start, from, 0),
+                egui::Event::PointerMoved(from),
+                primary_button(from, true),
+            ],
+            0.05,
+            true,
+        );
+        assert_eq!(click_duration(&ctx), super::TOUCH_STILL_BEFORE_MENU);
+        assert!(
+            app.live_touch_ids
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|ids| ids.contains(&egui::TouchId(0))),
+            "the pointer's touch id was not live"
+        );
+        assert!(
+            app.abandoned_touch_ids
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|ids| ids.contains(&egui::TouchId(1))),
+            "the other touch id was not abandoned"
+        );
+        let to = egui::pos2(from.x, from.y + 40.0);
+        step(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(to),
+                touch_id(egui::TouchPhase::Move, to, 0),
+            ],
+            0.79,
+            true,
+        );
+        let scrolled = list_view(&app, &ctx);
+        assert!(
+            (scrolled.offset - (before.offset - 40.0)).abs() < 1.0,
+            "the live finger did not scroll: {} -> {}",
+            before.offset,
+            scrolled.offset
+        );
+        assert_eq!(marked(&app), Vec::<String>::new());
+
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.55);
+        warm(&mut app, &ctx);
+        let at = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        ctx.enable_accesskit();
+        let mut time = ctx.input(|i| i.time);
+        let mut step =
+            |app: &mut AiCommanderApp, events: Vec<egui::Event>, dt: f64, focused: bool| {
+                time += dt;
+                let update = ctx
+                    .run(input_focused(events, time, focused), |ctx| app.frame(ctx))
+                    .platform_output
+                    .accesskit_update
+                    .expect("AccessKit is on");
+                let (delete, _) = menu_names(app, &update);
+                delete
+            };
+        step(
+            &mut app,
+            vec![
+                touch_id(egui::TouchPhase::Start, at, 0),
+                egui::Event::PointerMoved(at),
+                primary_button(at, true),
+            ],
+            0.05,
+            true,
+        );
+        step(
+            &mut app,
+            vec![touch_id(egui::TouchPhase::Start, at, 1)],
+            0.05,
+            true,
+        );
+        step(&mut app, Vec::new(), 0.2, false);
+        let pressed = step(
+            &mut app,
+            vec![
+                touch_id(egui::TouchPhase::Start, at, 0),
+                egui::Event::PointerMoved(at),
+                primary_button(at, true),
+            ],
+            0.05,
+            true,
+        );
+        assert!(!pressed, "the live finger opened the menu on press");
+        assert_eq!(click_duration(&ctx), super::TOUCH_STILL_BEFORE_MENU);
+        let early = step(
+            &mut app,
+            vec![
+                touch_id(egui::TouchPhase::Move, at, 0),
+                egui::Event::PointerMoved(at),
+            ],
+            1.9,
+            true,
+        );
+        assert!(!early, "the live finger opened the menu before 2s");
+        let opened = step(
+            &mut app,
+            vec![
+                touch_id(egui::TouchPhase::Move, at, 0),
+                egui::Event::PointerMoved(at),
+            ],
+            0.4,
+            true,
+        );
+        assert!(opened, "the live finger had no menu at 2s");
+        assert_eq!(marked(&app), ["0001.txt"]);
+    }
+
+    /// Closing a secondary window, and handing the root to one, drops that
+    /// window's secondary viewport from both touch maps.
+    #[test]
+    fn closing_a_window_forgets_its_secondary_touch_ids() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        let plant = |app: &mut AiCommanderApp, viewport: egui::ViewportId| {
+            app.live_touch_ids.insert(
+                viewport,
+                std::collections::BTreeSet::from([egui::TouchId(4)]),
+            );
+            app.abandoned_touch_ids.insert(
+                viewport,
+                std::collections::BTreeSet::from([egui::TouchId(9)]),
+            );
+        };
+        app.open_window(0, None);
+        let closed_id = app.window_mgr.windows[1].window_id;
+        let closed_vp = AiCommanderApp::secondary_viewport(closed_id);
+        plant(&mut app, closed_vp);
+        app.window_mgr.close_window(1);
+        frame(&mut app, &ctx, egui::Modifiers::NONE);
+        assert_eq!(app.window_mgr.windows.len(), 1);
+        assert!(
+            !app.live_touch_ids.contains_key(&closed_vp),
+            "closing a secondary window left its live touch ids"
+        );
+        assert!(
+            !app.abandoned_touch_ids.contains_key(&closed_vp),
+            "closing a secondary window left its abandoned touch ids"
+        );
+
+        app.open_window(0, None);
+        app.open_window(0, None);
+        let new_root = app.window_mgr.windows[1].window_id;
+        let stays = app.window_mgr.windows[2].window_id;
+        let new_root_vp = AiCommanderApp::secondary_viewport(new_root);
+        let stays_vp = AiCommanderApp::secondary_viewport(stays);
+        plant(&mut app, new_root_vp);
+        plant(&mut app, stays_vp);
+        app.close_root(&ctx);
+        assert_eq!(app.window_mgr.windows[0].window_id, new_root);
+        assert!(
+            !app.live_touch_ids.contains_key(&new_root_vp),
+            "handing over the root left the new root's live touch ids"
+        );
+        assert!(
+            !app.abandoned_touch_ids.contains_key(&new_root_vp),
+            "handing over the root left the new root's abandoned touch ids"
+        );
+        assert!(
+            app.live_touch_ids.contains_key(&stays_vp),
+            "the window that stayed secondary lost its live touch ids"
+        );
+        assert!(
+            app.abandoned_touch_ids.contains_key(&stays_vp),
+            "the window that stayed secondary lost its abandoned touch ids"
+        );
+    }
+
+    /// winit's touch cancel sends `PointerGone` and does not release the button.
+    #[test]
+    fn a_touch_cancel_releases_the_primary_button_and_restores_the_click_duration() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.55);
+        warm(&mut app, &ctx);
+        let at = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        let mut time = ctx.input(|i| i.time);
+        time += 0.05;
+        let _ = ctx.run(
+            input_focused(
+                vec![
+                    touch_at(egui::TouchPhase::Start, at),
+                    egui::Event::PointerMoved(at),
+                    primary_button(at, true),
+                ],
+                time,
+                true,
+            ),
+            |ctx| app.frame(ctx),
+        );
+        time += 0.4;
+        let _ = ctx.run(
+            input_focused(
+                vec![
+                    touch_at(egui::TouchPhase::Move, at),
+                    egui::Event::PointerMoved(at),
+                ],
+                time,
+                true,
+            ),
+            |ctx| app.frame(ctx),
+        );
+        assert_eq!(click_duration(&ctx), super::TOUCH_STILL_BEFORE_MENU);
+        assert!(ctx.input(|i| i.pointer.primary_down()));
+        time += 0.05;
+        let _ = ctx.run(
+            input_focused(
+                vec![
+                    touch_at(egui::TouchPhase::Cancel, at),
+                    egui::Event::PointerGone,
+                ],
+                time,
+                true,
+            ),
+            |ctx| app.frame(ctx),
+        );
+        assert!(
+            !ctx.input(|i| i.pointer.any_down()),
+            "cancel left the primary button down"
+        );
+        assert_eq!(click_duration(&ctx), 0.55);
+        assert!(!ctx.input(|i| i.any_touches()));
+    }
+
+    /// The frame after the abandoned-touch limit used to open the row menu.
+    /// egui's `any_touches` stays true, the click duration is finite again, and
+    /// a held primary button is a long-touch. The selection must stay put.
+    #[test]
+    fn a_mouse_held_past_the_abandoned_limit_does_not_open_the_menu() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        warm(&mut app, &ctx);
+        let name = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        ctx.enable_accesskit();
+        let mut time = ctx.input(|i| i.time);
+        let mut step =
+            |app: &mut AiCommanderApp, events: Vec<egui::Event>, dt: f64, focused: bool| {
+                time += dt;
+                let update = ctx
+                    .run(input_focused(events, time, focused), |ctx| app.frame(ctx))
+                    .platform_output
+                    .accesskit_update
+                    .expect("AccessKit is on");
+                let (delete, _) = menu_names(app, &update);
+                delete
+            };
+        step(
+            &mut app,
+            vec![
+                touch_at(egui::TouchPhase::Start, name),
+                egui::Event::PointerMoved(name),
+                primary_button(name, true),
+            ],
+            0.05,
+            true,
+        );
+        step(&mut app, Vec::new(), 0.2, false);
+        step(
+            &mut app,
+            vec![egui::Event::PointerMoved(name), primary_button(name, true)],
+            0.05,
+            true,
+        );
+        assert_eq!(marked(&app), Vec::<String>::new());
+        // 0.05 after the blur, plus 2.05, is past the 2s limit. This frame's
+        // pass still has the previous duration. The next frame is finite.
+        let cap = step(&mut app, vec![egui::Event::PointerMoved(name)], 2.05, true);
+        assert!(!cap, "the abandoned-touch limit frame opened the menu");
+        assert_eq!(marked(&app), Vec::<String>::new());
+        let next = step(&mut app, vec![egui::Event::PointerMoved(name)], 0.05, true);
+        assert!(
+            !next,
+            "the frame after the abandoned-touch limit opened the menu"
+        );
+        assert_eq!(
+            marked(&app),
+            Vec::<String>::new(),
+            "the frame after the abandoned-touch limit changed the selection"
+        );
+    }
+
+    /// Two starts in one frame: the pointer follows the first id. Ending the
+    /// later id keeps the 2s menu. When that first id also ends in the frame,
+    /// the next start that is still down becomes the pointer, so its move
+    /// before 0.8s scrolls.
+    #[test]
+    fn the_first_touch_id_in_a_frame_keeps_the_menu_wait() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.55);
+        warm(&mut app, &ctx);
+        let at = egui::pos2(4.0, 4.0);
+        let mut time = ctx.input(|i| i.time);
+        let mut step = |app: &mut AiCommanderApp, events: Vec<egui::Event>, dt: f64| {
+            time += dt;
+            deliver_focused(app, &ctx, events, time, true);
+        };
+        step(
+            &mut app,
+            vec![
+                touch_id(egui::TouchPhase::Start, at, 0),
+                touch_id(egui::TouchPhase::Start, at, 1),
+                egui::Event::PointerMoved(at),
+                primary_button(at, true),
+            ],
+            0.05,
+        );
+        assert_eq!(
+            app.pointer_touch_ids.get(&egui::ViewportId::ROOT).copied(),
+            Some(egui::TouchId(0)),
+            "the later touch id in the frame became the pointer"
+        );
+        assert_eq!(click_duration(&ctx), super::TOUCH_STILL_BEFORE_MENU);
+        step(&mut app, vec![touch_id(egui::TouchPhase::End, at, 1)], 0.05);
+        assert_eq!(
+            app.pointer_touch_ids.get(&egui::ViewportId::ROOT).copied(),
+            Some(egui::TouchId(0)),
+            "ending the later touch id dropped the pointer"
+        );
+        assert_eq!(
+            click_duration(&ctx),
+            super::TOUCH_STILL_BEFORE_MENU,
+            "ending the later touch id shortened the menu wait"
+        );
+        step(
+            &mut app,
+            vec![
+                touch_id(egui::TouchPhase::End, at, 0),
+                primary_button(at, false),
+                egui::Event::PointerGone,
+            ],
+            0.05,
+        );
+        let before = scroll_to(&mut app, &ctx, OFFSET);
+        let from = date_center(row_rect(&mut app, &ctx, "0011.txt"));
+        let mut later = ctx.input(|i| i.time);
+        later += 0.05;
+        deliver_focused(
+            &mut app,
+            &ctx,
+            vec![
+                touch_id(egui::TouchPhase::Start, from, 5),
+                touch_id(egui::TouchPhase::End, from, 5),
+                touch_id(egui::TouchPhase::Start, from, 6),
+                egui::Event::PointerMoved(from),
+                primary_button(from, true),
+            ],
+            later,
+            true,
+        );
+        assert_eq!(
+            app.pointer_touch_ids.get(&egui::ViewportId::ROOT).copied(),
+            Some(egui::TouchId(6)),
+            "the next touch id was not the pointer"
+        );
+        assert_eq!(
+            click_duration(&ctx),
+            super::TOUCH_STILL_BEFORE_MENU,
+            "the next touch id shortened the menu wait"
+        );
+        let moved = egui::pos2(from.x, from.y + 40.0);
+        later += 0.5;
+        deliver_focused(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(moved),
+                touch_id(egui::TouchPhase::Move, moved, 6),
+            ],
+            later,
+            true,
+        );
+        let scrolled = list_view(&app, &ctx);
+        assert!(
+            (scrolled.offset - (before.offset - 40.0)).abs() < 1.0,
+            "the move before 0.8s did not scroll: {} -> {}",
+            before.offset,
+            scrolled.offset
+        );
+        assert_eq!(
+            marked(&app),
+            Vec::<String>::new(),
+            "the move before 0.8s changed the selection"
+        );
+    }
+
+    fn secondary_click(pos: egui::Pos2) -> Vec<egui::Event> {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    fn top_named(app: &mut AiCommanderApp, ctx: &egui::Context, name: &str) -> egui::Pos2 {
+        ctx.enable_accesskit();
+        let time = ctx.input(|i| i.time) + 1.0 / 60.0;
+        let update = ctx
+            .run(input(Vec::new(), egui::Modifiers::NONE, time), |ctx| {
+                app.frame(ctx)
+            })
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let mut best: Option<egui::Pos2> = None;
+        for (_, node) in &update.nodes {
+            if node.name() != Some(name) {
+                continue;
+            }
+            let Some(bounds) = node.bounds() else {
+                continue;
+            };
+            let point = egui::pos2(
+                ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                ((bounds.y0 + bounds.y1) / 2.0) as f32,
+            );
+            best = Some(match best {
+                Some(prev) if prev.y <= point.y => prev,
+                _ => point,
+            });
+        }
+        best.unwrap_or_else(|| panic!("no node named {name}"))
+    }
+
+    /// After the abandoned-touch limit, egui still has the touch. A right-click
+    /// opens the row menu and the tab menu. The held primary button stays closed.
+    #[test]
+    fn a_right_click_after_the_abandoned_limit_opens_the_row_and_tab_menus() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        warm(&mut app, &ctx);
+        let row = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        let tab = top_named(&mut app, &ctx, "files");
+        ctx.enable_accesskit();
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        // One pane does not offer a move to the other pane. Detach is still
+        // on the tab menu, so it shows that the menu opened.
+        let tab_menu = i18n.menu_detach_tab();
+        let mut time = ctx.input(|i| i.time);
+        let mut step =
+            |app: &mut AiCommanderApp, events: Vec<egui::Event>, dt: f64, focused: bool| {
+                time += dt;
+                let update = ctx
+                    .run(input_focused(events, time, focused), |ctx| app.frame(ctx))
+                    .platform_output
+                    .accesskit_update
+                    .expect("AccessKit is on");
+                let (delete, _) = menu_names(app, &update);
+                let tab_open = update
+                    .nodes
+                    .iter()
+                    .any(|(_, node)| node.name() == Some(tab_menu));
+                (delete, tab_open)
+            };
+        step(
+            &mut app,
+            vec![
+                touch_at(egui::TouchPhase::Start, row),
+                egui::Event::PointerMoved(row),
+                primary_button(row, true),
+            ],
+            0.05,
+            true,
+        );
+        step(&mut app, Vec::new(), 0.2, false);
+        step(&mut app, Vec::new(), 2.3, true);
+        assert!(
+            ctx.input(|input| input.any_touches()),
+            "the leftover touch was cleared before the right-click"
+        );
+        assert!(!ctx.input(|input| input.pointer.primary_down()));
+        let (row_open, _) = step(&mut app, secondary_click(row), 0.05, true);
+        let (_, tab_open) = step(&mut app, secondary_click(tab), 0.05, true);
+        assert!(
+            ctx.input(|input| input.any_touches()),
+            "the right-click cleared the leftover touch"
+        );
+        assert!(
+            row_open && tab_open,
+            "right-click after the abandoned-touch limit left the menus closed: row {row_open}, tab {tab_open}"
+        );
+    }
+
+    /// A `Start` the app does not follow stays in egui. A right-click still
+    /// opens the row menu.
+    #[test]
+    fn a_different_touch_id_still_opens_the_menu_on_right_click() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        warm(&mut app, &ctx);
+        let row = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        ctx.enable_accesskit();
+        let mut time = ctx.input(|i| i.time);
+        let mut step =
+            |app: &mut AiCommanderApp, events: Vec<egui::Event>, dt: f64, focused: bool| {
+                time += dt;
+                let update = ctx
+                    .run(input_focused(events, time, focused), |ctx| app.frame(ctx))
+                    .platform_output
+                    .accesskit_update
+                    .expect("AccessKit is on");
+                let (delete, _) = menu_names(app, &update);
+                delete
+            };
+        step(
+            &mut app,
+            vec![
+                touch_at(egui::TouchPhase::Start, row),
+                egui::Event::PointerMoved(row),
+                primary_button(row, true),
+            ],
+            0.05,
+            true,
+        );
+        step(&mut app, Vec::new(), 0.2, false);
+        step(
+            &mut app,
+            vec![touch_id(egui::TouchPhase::Start, row, 7)],
+            0.05,
+            true,
+        );
+        assert_ne!(
+            app.pointer_touch_ids.get(&egui::ViewportId::ROOT).copied(),
+            Some(egui::TouchId(7)),
+            "the app followed the other touch id"
+        );
+        assert!(ctx.input(|input| input.any_touches()));
+        assert!(!ctx.input(|input| input.pointer.primary_down()));
+        let row_open = step(&mut app, secondary_click(row), 0.05, true);
+        assert!(
+            ctx.input(|input| input.any_touches()),
+            "the right-click cleared the other touch id"
+        );
+        assert!(row_open, "a different touch id kept the row menu closed");
+    }
+
+    struct ChildFeed {
+        events: Vec<egui::Event>,
+        time: f64,
+        focused: bool,
+        frames: u32,
+        has_delete: bool,
+        primary_clicked: bool,
+    }
+
+    fn child_row_point(app: &AiCommanderApp, ctx: &egui::Context, name: &str) -> egui::Pos2 {
+        let window = &app.window_mgr.windows[1];
+        let view = app
+            .pane_list_view
+            .get(&(window.window_id, 0))
+            .expect("the secondary window has no file list");
+        let offset = egui::scroll_area::State::load(ctx, view.scroll_id)
+            .map(|state| state.offset.y)
+            .unwrap_or(0.0);
+        let index = window.panes[0]
+            .active_tab()
+            .entries
+            .iter()
+            .position(|entry| entry.name == name)
+            .unwrap_or_else(|| panic!("{name} is not in the secondary window"))
+            as f32;
+        egui::pos2(
+            view.viewport.left() + 80.0,
+            view.viewport.top() + (index * view.row_h - offset) + view.row_h * 0.5,
+        )
+    }
+
+    fn marked_window(app: &AiCommanderApp, index: usize) -> Vec<String> {
+        let tab = app.window_mgr.windows[index].panes[0].active_tab();
+        tab.entries
+            .iter()
+            .filter(|entry| tab.marked_paths.contains(&entry.path))
+            .map(|entry| entry.name.clone())
+            .collect()
+    }
+
+    /// The secondary viewport is a real pass, not an embedded one. Its still
+    /// touch waits 2s. A mouse there stays at 0.8s while the root has a finger.
+    #[test]
+    fn a_secondary_viewport_has_its_own_click_duration() {
+        let result = std::thread::spawn(|| {
+            let _guard = secondary_viewport_test_lock();
+            secondary_viewport_click_duration();
+        })
+        .join();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn secondary_viewport_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    struct ChildProbe {
+        events: Vec<egui::Event>,
+        time: f64,
+        focused: bool,
+        has_delete: bool,
+        has_tab_menu: bool,
+        any_touches: bool,
+        tab_at: Option<egui::Pos2>,
+        /// `max_click_duration` after the pre-pass sync, which this pass copies.
+        pass_duration: f64,
+        click_duration: f64,
+    }
+
+    fn install_child_probe(
+        probe: &std::sync::Arc<std::sync::Mutex<ChildProbe>>,
+        delete: String,
+        tab_menu: String,
+    ) {
+        use std::sync::Arc;
+        let probe = Arc::clone(probe);
+        egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+            let (events, time, focused) = {
+                let slot = probe.lock().expect("child probe");
+                (slot.events.clone(), slot.time, slot.focused)
+            };
+            let mut raw = egui::RawInput {
+                viewport_id: viewport.ids.this,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+                time: Some(time),
+                predicted_dt: 1.0 / 60.0,
+                focused,
+                events,
+                ..Default::default()
+            };
+            raw.viewports.entry(viewport.ids.this).or_default().focused = Some(focused);
+            ctx.enable_accesskit();
+            let pass_duration = ctx.options(|options| options.input_options.max_click_duration);
+            let mut click_duration = 0.0;
+            let mut any_touches = false;
+            let output = ctx.run(raw, |ctx| {
+                (viewport.viewport_ui_cb)(ctx);
+                any_touches = ctx.input(|input| input.any_touches());
+                click_duration = ctx.options(|options| options.input_options.max_click_duration);
+            });
+            let (has_delete, has_tab_menu, tab_at) = output
+                .platform_output
+                .accesskit_update
+                .map(|update| {
+                    let mut has_delete = false;
+                    let mut has_tab_menu = false;
+                    let mut tab_at: Option<egui::Pos2> = None;
+                    for (_, node) in &update.nodes {
+                        has_delete |= node.name() == Some(delete.as_str());
+                        has_tab_menu |= node.name() == Some(tab_menu.as_str());
+                        if node.name() != Some("files") {
+                            continue;
+                        }
+                        let Some(bounds) = node.bounds() else {
+                            continue;
+                        };
+                        let point = egui::pos2(
+                            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+                        );
+                        tab_at = Some(match tab_at {
+                            Some(prev) if prev.y <= point.y => prev,
+                            _ => point,
+                        });
+                    }
+                    (has_delete, has_tab_menu, tab_at)
+                })
+                .unwrap_or((false, false, None));
+            let mut slot = probe.lock().expect("child probe");
+            slot.has_delete = has_delete;
+            slot.has_tab_menu = has_tab_menu;
+            slot.any_touches = any_touches;
+            if tab_at.is_some() {
+                slot.tab_at = tab_at;
+            }
+            slot.pass_duration = pass_duration;
+            slot.click_duration = click_duration;
+        });
+    }
+
+    fn root_step(app: &mut AiCommanderApp, ctx: &egui::Context, time: f64, focused: bool) {
+        let _ = ctx.run(input_focused(Vec::new(), time, focused), |ctx| {
+            app.frame(ctx)
+        });
+    }
+
+    /// The secondary window's sync runs before its pass, so the finite click
+    /// duration is already in force on the limit frame. One more held frame
+    /// must not open the menu or change the selection either.
+    #[test]
+    fn a_secondary_mouse_held_past_the_abandoned_limit_does_not_open_the_menu() {
+        let result = std::thread::spawn(|| {
+            let _guard = secondary_viewport_test_lock();
+            secondary_mouse_held_past_the_limit();
+        })
+        .join();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn secondary_mouse_held_past_the_limit() {
+        use std::sync::{Arc, Mutex};
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        app.open_window(0, None);
+        let probe = Arc::new(Mutex::new(ChildProbe {
+            events: Vec::new(),
+            time: 0.0,
+            focused: true,
+            has_delete: false,
+            has_tab_menu: false,
+            any_touches: false,
+            tab_at: None,
+            pass_duration: 0.0,
+            click_duration: 0.0,
+        }));
+        let delete = crate::i18n::I18n::new(app.config.language)
+            .fn_f8_delete()
+            .to_string();
+        ctx.set_embed_viewports(false);
+        struct RestoreEmbed(egui::Context);
+        impl Drop for RestoreEmbed {
+            fn drop(&mut self) {
+                self.0.set_embed_viewports(true);
+            }
+        }
+        let _restore = RestoreEmbed(ctx.clone());
+        install_child_probe(&probe, delete, String::new());
+        let mut root_time = 1.0;
+        for _ in 0..4 {
+            {
+                let mut slot = probe.lock().expect("child probe");
+                slot.time = root_time;
+                slot.events.clear();
+                slot.focused = true;
+            }
+            root_time += 0.05;
+            root_step(&mut app, &ctx, root_time, true);
+        }
+        let at = child_row_point(&app, &ctx, "0001.txt");
+        let child_time = root_time;
+        {
+            let mut slot = probe.lock().expect("child probe");
+            slot.time = child_time;
+            slot.focused = true;
+            slot.events = vec![
+                touch_at(egui::TouchPhase::Start, at),
+                egui::Event::PointerMoved(at),
+                primary_button(at, true),
+            ];
+        }
+        root_time += 0.05;
+        root_step(&mut app, &ctx, root_time, true);
+        {
+            let mut slot = probe.lock().expect("child probe");
+            slot.time = child_time + 0.2;
+            slot.focused = false;
+            slot.events.clear();
+        }
+        root_time += 0.05;
+        root_step(&mut app, &ctx, root_time, true);
+        {
+            let mut slot = probe.lock().expect("child probe");
+            slot.time = child_time + 0.25;
+            slot.focused = true;
+            slot.events = vec![egui::Event::PointerMoved(at), primary_button(at, true)];
+        }
+        root_time += 0.05;
+        root_step(&mut app, &ctx, root_time, true);
+        assert_eq!(marked_window(&app, 1), Vec::<String>::new());
+        {
+            let mut slot = probe.lock().expect("child probe");
+            slot.time = child_time + 2.30;
+            slot.focused = true;
+            slot.events = vec![egui::Event::PointerMoved(at)];
+        }
+        root_time += 0.05;
+        root_step(&mut app, &ctx, root_time, true);
+        // The time has crossed the limit, but this pass still copied the
+        // previous input's duration. The inner sync makes the next pass finite.
+        assert!(
+            !probe.lock().expect("child probe").has_delete,
+            "the secondary window opened the menu before the finite pass"
+        );
+        assert_eq!(marked_window(&app, 1), Vec::<String>::new());
+        {
+            let mut slot = probe.lock().expect("child probe");
+            slot.time = child_time + 2.35;
+            slot.events = vec![egui::Event::PointerMoved(at)];
+        }
+        root_time += 0.05;
+        root_step(&mut app, &ctx, root_time, true);
+        // Pre-sync runs before this pass, so the cap frame is already finite.
+        assert!(
+            !probe.lock().expect("child probe").has_delete,
+            "the secondary limit frame opened the menu"
+        );
+        assert_eq!(
+            marked_window(&app, 1),
+            Vec::<String>::new(),
+            "the secondary limit frame changed the selection"
+        );
+        {
+            let mut slot = probe.lock().expect("child probe");
+            slot.time = child_time + 2.40;
+            slot.events = vec![egui::Event::PointerMoved(at)];
+        }
+        root_time += 0.05;
+        root_step(&mut app, &ctx, root_time, true);
+        assert!(
+            !probe.lock().expect("child probe").has_delete,
+            "the frame after the secondary abandoned-touch limit opened the menu"
+        );
+        assert_eq!(
+            marked_window(&app, 1),
+            Vec::<String>::new(),
+            "the frame after the secondary abandoned-touch limit changed the selection"
+        );
+    }
+
+    /// The secondary window keeps the touch egui never ended. After the limit,
+    /// a right-click opens the row menu and the tab menu.
+    #[test]
+    fn a_secondary_right_click_after_the_abandoned_limit_opens_the_menus() {
+        let result = std::thread::spawn(|| {
+            let _guard = secondary_viewport_test_lock();
+            secondary_right_click_after_the_limit();
+        })
+        .join();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn secondary_right_click_after_the_limit() {
+        use std::sync::{Arc, Mutex};
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        app.open_window(0, None);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let probe = Arc::new(Mutex::new(ChildProbe {
+            events: Vec::new(),
+            time: 0.0,
+            focused: true,
+            has_delete: false,
+            has_tab_menu: false,
+            any_touches: false,
+            tab_at: None,
+            pass_duration: 0.0,
+            click_duration: 0.0,
+        }));
+        ctx.set_embed_viewports(false);
+        struct RestoreEmbed(egui::Context);
+        impl Drop for RestoreEmbed {
+            fn drop(&mut self) {
+                self.0.set_embed_viewports(true);
+            }
+        }
+        let _restore = RestoreEmbed(ctx.clone());
+        install_child_probe(
+            &probe,
+            i18n.fn_f8_delete().to_string(),
+            i18n.menu_detach_tab().to_string(),
+        );
+        let mut root_time = 1.0;
+        for _ in 0..4 {
+            {
+                let mut slot = probe.lock().expect("child probe");
+                slot.time = root_time;
+                slot.events.clear();
+                slot.focused = true;
+            }
+            root_time += 0.05;
+            root_step(&mut app, &ctx, root_time, true);
+        }
+        let row = child_row_point(&app, &ctx, "0001.txt");
+        let tab = probe
+            .lock()
+            .expect("child probe")
+            .tab_at
+            .expect("the secondary window has no tab named files");
+        let child_time = root_time;
+        {
+            let mut slot = probe.lock().expect("child probe");
+            slot.time = child_time;
+            slot.focused = true;
+            slot.events = vec![
+                touch_at(egui::TouchPhase::Start, row),
+                egui::Event::PointerMoved(row),
+                primary_button(row, true),
+            ];
+        }
+        root_time += 0.05;
+        root_step(&mut app, &ctx, root_time, true);
+        {
+            let mut slot = probe.lock().expect("child probe");
+            slot.time = child_time + 0.2;
+            slot.focused = false;
+            slot.events.clear();
+        }
+        root_time += 0.05;
+        root_step(&mut app, &ctx, root_time, true);
+        {
+            let mut slot = probe.lock().expect("child probe");
+            slot.time = child_time + 2.40;
+            slot.focused = true;
+            slot.events = secondary_click(row);
+        }
+        root_time += 0.05;
+        root_step(&mut app, &ctx, root_time, true);
+        let row_open = {
+            let slot = probe.lock().expect("child probe");
+            assert!(
+                slot.any_touches,
+                "the secondary right-click cleared the leftover touch"
+            );
+            slot.has_delete
+        };
+        {
+            let mut slot = probe.lock().expect("child probe");
+            slot.time = child_time + 2.50;
+            slot.events = secondary_click(tab);
+        }
+        root_time += 0.05;
+        root_step(&mut app, &ctx, root_time, true);
+        let tab_open = {
+            let slot = probe.lock().expect("child probe");
+            assert!(slot.any_touches);
+            slot.has_tab_menu
+        };
+        assert!(
+            row_open && tab_open,
+            "right-click after the secondary abandoned-touch limit left the menus closed: row {row_open}, tab {tab_open}"
+        );
+    }
+
+    /// A `Start` the secondary window does not follow stays in egui. A
+    /// right-click still opens the row menu.
+    #[test]
+    fn a_secondary_different_touch_id_still_opens_the_menu_on_right_click() {
+        let result = std::thread::spawn(|| {
+            let _guard = secondary_viewport_test_lock();
+            secondary_different_touch_id_opens_on_right_click();
+        })
+        .join();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn secondary_different_touch_id_opens_on_right_click() {
+        use std::sync::{Arc, Mutex};
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        app.open_window(0, None);
+        let window_id = app.window_mgr.windows[1].window_id;
+        let probe = Arc::new(Mutex::new(ChildProbe {
+            events: Vec::new(),
+            time: 0.0,
+            focused: true,
+            has_delete: false,
+            has_tab_menu: false,
+            any_touches: false,
+            tab_at: None,
+            pass_duration: 0.0,
+            click_duration: 0.0,
+        }));
+        let delete = crate::i18n::I18n::new(app.config.language)
+            .fn_f8_delete()
+            .to_string();
+        ctx.set_embed_viewports(false);
+        struct RestoreEmbed(egui::Context);
+        impl Drop for RestoreEmbed {
+            fn drop(&mut self) {
+                self.0.set_embed_viewports(true);
+            }
+        }
+        let _restore = RestoreEmbed(ctx.clone());
+        install_child_probe(&probe, delete, String::new());
+        let mut root_time = 1.0;
+        for _ in 0..4 {
+            {
+                let mut slot = probe.lock().expect("child probe");
+                slot.time = root_time;
+                slot.events.clear();
+                slot.focused = true;
+            }
+            root_time += 0.05;
+            root_step(&mut app, &ctx, root_time, true);
+        }
+        let row = child_row_point(&app, &ctx, "0001.txt");
+        let child_time = root_time;
+        {
+            let mut slot = probe.lock().expect("child probe");
+            slot.time = child_time;
+            slot.focused = true;
+            slot.events = vec![
+                touch_at(egui::TouchPhase::Start, row),
+                egui::Event::PointerMoved(row),
+                primary_button(row, true),
+            ];
+        }
+        root_time += 0.05;
+        root_step(&mut app, &ctx, root_time, true);
+        {
+            let mut slot = probe.lock().expect("child probe");
+            slot.time = child_time + 0.2;
+            slot.focused = false;
+            slot.events.clear();
+        }
+        root_time += 0.05;
+        root_step(&mut app, &ctx, root_time, true);
+        {
+            let mut slot = probe.lock().expect("child probe");
+            slot.time = child_time + 0.4;
+            slot.focused = true;
+            slot.events = vec![touch_id(egui::TouchPhase::Start, row, 7)];
+        }
+        root_time += 0.05;
+        root_step(&mut app, &ctx, root_time, true);
+        let viewport = AiCommanderApp::secondary_viewport(window_id);
+        assert_ne!(
+            app.pointer_touch_ids.get(&viewport).copied(),
+            Some(egui::TouchId(7)),
+            "the secondary window followed the other touch id"
+        );
+        assert!(probe.lock().expect("child probe").any_touches);
+        {
+            let mut slot = probe.lock().expect("child probe");
+            slot.time = child_time + 0.5;
+            slot.events = secondary_click(row);
+        }
+        root_time += 0.05;
+        root_step(&mut app, &ctx, root_time, true);
+        let slot = probe.lock().expect("child probe");
+        assert!(
+            slot.any_touches,
+            "the secondary right-click cleared the other touch id"
+        );
+        assert!(
+            slot.has_delete,
+            "a different touch id kept the secondary row menu closed"
+        );
+    }
+
+    /// The root's closing sync must not drop the saved duration while the
+    /// secondary window still needs the infinite click. Expiring that window
+    /// restores 0.55, including when both windows expire on one frame.
+    #[test]
+    fn a_secondary_window_restores_the_saved_click_duration() {
+        let result = std::thread::spawn(|| {
+            let _guard = secondary_viewport_test_lock();
+            secondary_window_restores_saved_click_duration();
+        })
+        .join();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn secondary_window_restores_saved_click_duration() {
+        use std::sync::{Arc, Mutex};
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.55);
+        app.open_window(0, None);
+        let probe = Arc::new(Mutex::new(ChildProbe {
+            events: Vec::new(),
+            time: 0.0,
+            focused: true,
+            has_delete: false,
+            has_tab_menu: false,
+            any_touches: false,
+            tab_at: None,
+            pass_duration: 0.0,
+            click_duration: 0.0,
+        }));
+        ctx.set_embed_viewports(false);
+        struct RestoreEmbed(egui::Context);
+        impl Drop for RestoreEmbed {
+            fn drop(&mut self) {
+                self.0.set_embed_viewports(true);
+            }
+        }
+        let _restore = RestoreEmbed(ctx.clone());
+        install_child_probe(&probe, String::new(), String::new());
+        let mut root_time = 5.0;
+        for _ in 0..3 {
+            {
+                let mut slot = probe.lock().expect("child probe");
+                slot.time = root_time;
+                slot.events.clear();
+                slot.focused = true;
+            }
+            root_time += 0.05;
+            root_step(&mut app, &ctx, root_time, true);
+        }
+        let at = egui::pos2(4.0, 4.0);
+        let child_time = 10.0;
+        {
+            let mut slot = probe.lock().expect("child probe");
+            slot.time = child_time;
+            slot.focused = true;
+            slot.events = vec![
+                touch_at(egui::TouchPhase::Start, at),
+                egui::Event::PointerMoved(at),
+                primary_button(at, true),
+            ];
+        }
+        root_time += 0.05;
+        root_step(&mut app, &ctx, root_time, true);
+        {
+            let mut slot = probe.lock().expect("child probe");
+            slot.time = child_time + 0.2;
+            slot.focused = false;
+            slot.events.clear();
+        }
+        root_time += 0.05;
+        root_step(&mut app, &ctx, root_time, true);
+        // The blur frame's root sync would take the saved 0.55. Pull the
+        // child's mark back so the next pre-pass sync is the one that expires.
+        let child_vp = AiCommanderApp::secondary_viewport(app.window_mgr.windows[1].window_id);
+        app.abandoned_since.insert(child_vp, 0.0);
+        {
+            let mut slot = probe.lock().expect("child probe");
+            slot.time = child_time + 0.25;
+            slot.focused = false;
+            slot.events.clear();
+        }
+        root_time += 0.05;
+        root_step(&mut app, &ctx, root_time, true);
+        assert_eq!(
+            probe.lock().expect("child probe").pass_duration,
+            0.55,
+            "the secondary window restored 0.8 instead of the saved click duration"
+        );
+
+        // Both windows cross the limit on one frame. The later restore must
+        // still be 0.55, not the 0.8 fallback.
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.55);
+        app.open_window(0, None);
+        ctx.set_embed_viewports(false);
+        let _restore = RestoreEmbed(ctx.clone());
+        let mut root_time = 30.0;
+        for _ in 0..3 {
+            {
+                let mut slot = probe.lock().expect("child probe");
+                slot.time = root_time;
+                slot.events.clear();
+                slot.focused = true;
+            }
+            root_time += 0.05;
+            root_step(&mut app, &ctx, root_time, true);
+        }
+        let root_at = egui::pos2(8.0, 8.0);
+        {
+            let mut slot = probe.lock().expect("child probe");
+            slot.time = 40.0;
+            slot.focused = true;
+            slot.events = vec![
+                touch_at(egui::TouchPhase::Start, at),
+                egui::Event::PointerMoved(at),
+                primary_button(at, true),
+            ];
+        }
+        root_time += 0.05;
+        let _ = ctx.run(
+            input_focused(
+                vec![
+                    touch_at(egui::TouchPhase::Start, root_at),
+                    egui::Event::PointerMoved(root_at),
+                    primary_button(root_at, true),
+                ],
+                root_time,
+                true,
+            ),
+            |ctx| app.frame(ctx),
+        );
+        {
+            let mut slot = probe.lock().expect("child probe");
+            slot.time = 40.2;
+            slot.focused = false;
+            slot.events.clear();
+        }
+        root_time += 0.2;
+        let _ = ctx.run(input_focused(Vec::new(), root_time, false), |ctx| {
+            app.frame(ctx)
+        });
+        // Both marks are already past the limit. The root sync runs first and
+        // must leave the saved 0.55 for the secondary sync in this same frame.
+        app.saved_click_duration = Some(0.55);
+        app.abandoned_since.insert(egui::ViewportId::ROOT, 0.0);
+        let child_vp = AiCommanderApp::secondary_viewport(app.window_mgr.windows[1].window_id);
+        app.abandoned_since.insert(child_vp, 0.0);
+        {
+            let mut slot = probe.lock().expect("child probe");
+            slot.time = 40.25;
+            slot.focused = false;
+            slot.events.clear();
+        }
+        root_time += 0.05;
+        let _ = ctx.run(input_focused(Vec::new(), root_time, false), |ctx| {
+            app.frame(ctx)
+        });
+        assert_eq!(
+            probe.lock().expect("child probe").pass_duration,
+            0.55,
+            "the later viewport overwrote the saved click duration with 0.8"
+        );
+    }
+
+    fn secondary_viewport_click_duration() {
+        use std::sync::{Arc, Mutex};
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        app.open_window(0, None);
+        let feed = Arc::new(Mutex::new(ChildFeed {
+            events: Vec::new(),
+            time: 0.0,
+            focused: true,
+            frames: 0,
+            has_delete: false,
+            primary_clicked: false,
+        }));
+        let renderer_feed = Arc::clone(&feed);
+        let delete = crate::i18n::I18n::new(app.config.language)
+            .fn_f8_delete()
+            .to_string();
+        ctx.set_embed_viewports(false);
+        struct RestoreEmbed(egui::Context);
+        impl Drop for RestoreEmbed {
+            fn drop(&mut self) {
+                self.0.set_embed_viewports(true);
+            }
+        }
+        let _restore = RestoreEmbed(ctx.clone());
+        egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+            let (events, time, focused) = {
+                let slot = renderer_feed.lock().expect("child feed");
+                (slot.events.clone(), slot.time, slot.focused)
+            };
+            let mut input = egui::RawInput {
+                viewport_id: viewport.ids.this,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+                time: Some(time),
+                predicted_dt: 1.0 / 60.0,
+                focused,
+                events,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(viewport.ids.this)
+                .or_default()
+                .focused = Some(focused);
+            ctx.enable_accesskit();
+            let mut primary_clicked = false;
+            let output = ctx.run(input, |ctx| {
+                (viewport.viewport_ui_cb)(ctx);
+                // `run` pops the viewport before it returns, so the child's
+                // click has to be read here, inside its own pass.
+                primary_clicked = ctx.input(|i| i.pointer.primary_clicked());
+            });
+            let has_delete = output
+                .platform_output
+                .accesskit_update
+                .is_some_and(|update| {
+                    update
+                        .nodes
+                        .iter()
+                        .any(|(_, node)| node.name() == Some(delete.as_str()))
+                });
+            let mut slot = renderer_feed.lock().expect("child feed");
+            slot.frames += 1;
+            slot.has_delete = has_delete;
+            slot.primary_clicked = primary_clicked;
+        });
+
+        let mut root_time = 1.0;
+        let root = |app: &mut AiCommanderApp, events: Vec<egui::Event>, time: f64| {
+            let _ = ctx.run(input(events, egui::Modifiers::NONE, time), |ctx| {
+                app.frame(ctx)
+            });
+        };
+        for _ in 0..3 {
+            feed.lock().expect("child feed").time = root_time;
+            root_time += 0.05;
+            root(&mut app, Vec::new(), root_time);
+        }
+        assert!(
+            feed.lock().expect("child feed").frames >= 1,
+            "the secondary viewport never ran"
+        );
+        let at = child_row_point(&app, &ctx, "0001.txt");
+        let press_time = root_time;
+        {
+            let mut slot = feed.lock().expect("child feed");
+            slot.time = press_time;
+            slot.events = vec![
+                touch_at(egui::TouchPhase::Start, at),
+                egui::Event::PointerMoved(at),
+                primary_button(at, true),
+            ];
+        }
+        root_time += 0.05;
+        root(&mut app, Vec::new(), root_time);
+        {
+            let mut slot = feed.lock().expect("child feed");
+            slot.time = press_time + 0.9;
+            slot.events = vec![
+                touch_at(egui::TouchPhase::Move, at),
+                egui::Event::PointerMoved(at),
+            ];
+        }
+        root_time += 0.05;
+        root(&mut app, Vec::new(), root_time);
+        assert!(
+            !feed.lock().expect("child feed").has_delete,
+            "the secondary window opened its menu at 0.9s"
+        );
+        assert_eq!(marked_window(&app, 1), Vec::<String>::new());
+        {
+            let mut slot = feed.lock().expect("child feed");
+            slot.time = press_time + 2.2;
+            slot.events = vec![
+                touch_at(egui::TouchPhase::Move, at),
+                egui::Event::PointerMoved(at),
+            ];
+        }
+        root_time += 0.05;
+        root(&mut app, Vec::new(), root_time);
+        assert!(
+            feed.lock().expect("child feed").has_delete,
+            "the secondary window had no menu after 2s"
+        );
+        assert_eq!(marked_window(&app, 1), ["0001.txt"]);
+
+        // Lift the child finger, then hold the root while the child uses a mouse.
+        {
+            let mut slot = feed.lock().expect("child feed");
+            slot.time = press_time + 2.3;
+            slot.events = vec![
+                touch_at(egui::TouchPhase::End, at),
+                primary_button(at, false),
+                egui::Event::PointerGone,
+            ];
+        }
+        let root_at = egui::pos2(4.0, 4.0);
+        root(
+            &mut app,
+            vec![
+                touch_at(egui::TouchPhase::Start, root_at),
+                egui::Event::PointerMoved(root_at),
+                primary_button(root_at, true),
+            ],
+            {
+                root_time += 0.05;
+                root_time
+            },
+        );
+        let mouse_at = child_row_point(&app, &ctx, "0002.txt");
+        let mouse_time = press_time + 2.4;
+        {
+            let mut slot = feed.lock().expect("child feed");
+            slot.time = mouse_time;
+            slot.events = vec![
+                egui::Event::PointerMoved(mouse_at),
+                primary_button(mouse_at, true),
+            ];
+        }
+        root(
+            &mut app,
+            vec![
+                touch_at(egui::TouchPhase::Move, root_at),
+                egui::Event::PointerMoved(root_at),
+            ],
+            {
+                root_time += 0.05;
+                root_time
+            },
+        );
+        {
+            let mut slot = feed.lock().expect("child feed");
+            slot.time = mouse_time + 0.9;
+            slot.events = vec![
+                egui::Event::PointerMoved(mouse_at),
+                primary_button(mouse_at, false),
+            ];
+        }
+        root(
+            &mut app,
+            vec![
+                touch_at(egui::TouchPhase::Move, root_at),
+                egui::Event::PointerMoved(root_at),
+            ],
+            {
+                root_time += 0.05;
+                root_time
+            },
+        );
+        assert!(
+            !feed.lock().expect("child feed").primary_clicked,
+            "the secondary mouse inherited the root finger's 2s click"
+        );
+        assert_eq!(click_duration(&ctx), super::TOUCH_STILL_BEFORE_MENU);
     }
 }
 
