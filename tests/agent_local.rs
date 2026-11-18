@@ -177,7 +177,7 @@ fn agent(w: &World) -> LargeAiAgent {
 
 fn ask(agent: &mut LargeAiAgent, cfg: &AiConfig, w: &World) {
     let dir = w.tmp.path();
-    agent.request_script_generation(cfg, dir, dir, &[], &[], true);
+    agent.request_script_generation(cfg, dir, Some(dir), &[], &[], true);
     agent.wait(cfg, true, Duration::from_secs(40));
     assert!(!agent.is_busy(), "the request did not finish");
 }
@@ -241,7 +241,7 @@ fn the_local_model_writes_a_plan_that_the_app_runs() {
     fs::create_dir_all(&work).unwrap();
     fs::write(work.join("a.pdf"), "pdf").unwrap();
     agent.runs_dir = Some(w.tmp.path().join("runs"));
-    agent.request_script_generation(&cfg, &work, &work, &[], &[], true);
+    agent.request_script_generation(&cfg, &work, Some(&work), &[], &[], true);
     agent.wait(&cfg, true, Duration::from_secs(40));
     sup.shutdown();
     assert!(agent.pending_review.is_none(), "no script");
@@ -274,7 +274,7 @@ fn a_refused_plan_goes_back_to_the_model_once_with_its_reasons() {
     let work = w.tmp.path().join("work");
     fs::create_dir_all(&work).unwrap();
     fs::write(work.join("a.pdf"), "pdf").unwrap();
-    asker.request_script_generation(&cfg, &work, &work, &[], &[], true);
+    asker.request_script_generation(&cfg, &work, Some(&work), &[], &[], true);
     asker.wait(&cfg, true, Duration::from_secs(40));
     let review = asker.plan_review.clone().expect("the fixed plan");
     assert!(review.can_approve(), "{:?}", review.checked.problems);
@@ -291,7 +291,7 @@ fn a_refused_plan_goes_back_to_the_model_once_with_its_reasons() {
     let mut stubborn = agent(&w);
     fs::create_dir_all(w.tmp.path().join("work")).unwrap();
     let work = w.tmp.path().join("work");
-    stubborn.request_script_generation(&cfg, &work, &work, &[], &[], true);
+    stubborn.request_script_generation(&cfg, &work, Some(&work), &[], &[], true);
     stubborn.wait(&cfg, true, Duration::from_secs(40));
     sup.shutdown();
     assert_eq!(retries(&w).len(), 1);
@@ -315,7 +315,7 @@ fn a_command_written_as_a_path_is_refused_and_rewritten_once() {
     let mut asker = agent(&w);
     let work = w.tmp.path().join("work");
     fs::create_dir_all(work.join("docs")).unwrap();
-    asker.request_script_generation(&cfg, &work, &work, &[], &[], true);
+    asker.request_script_generation(&cfg, &work, Some(&work), &[], &[], true);
     asker.wait(&cfg, true, Duration::from_secs(40));
     let review = asker.pending_review.clone().expect("the rewritten script");
     assert_eq!(review.script_code, good);
@@ -333,7 +333,7 @@ fn a_command_written_as_a_path_is_refused_and_rewritten_once() {
     let mut stubborn = agent(&w);
     let work = w.tmp.path().join("work");
     fs::create_dir_all(work.join("docs")).unwrap();
-    stubborn.request_script_generation(&cfg, &work, &work, &[], &[], true);
+    stubborn.request_script_generation(&cfg, &work, Some(&work), &[], &[], true);
     stubborn.wait(&cfg, true, Duration::from_secs(40));
     sup.shutdown();
     assert_eq!(retries(&w).len(), 1);
@@ -345,7 +345,7 @@ fn a_command_written_as_a_path_is_refused_and_rewritten_once() {
     let mut other = agent(&w);
     let work = w.tmp.path().join("work");
     fs::create_dir_all(&work).unwrap();
-    other.request_script_generation(&cfg, &work, &work, &[], &[], true);
+    other.request_script_generation(&cfg, &work, Some(&work), &[], &[], true);
     other.wait(&cfg, true, Duration::from_secs(40));
     sup.shutdown();
     assert!(retries(&w).is_empty());
@@ -391,7 +391,7 @@ fn a_slow_answer_times_out_and_try_again_asks_the_model_again() {
     // panel says "writing", not "getting ready", while it does.
     agent.local_timeout = Duration::from_secs(10);
     let dir = w.tmp.path();
-    agent.request_script_generation(&cfg, dir, dir, &[], &[], true);
+    agent.request_script_generation(&cfg, dir, Some(dir), &[], &[], true);
     let until = std::time::Instant::now() + Duration::from_millis(1000);
     while agent.is_preparing() && std::time::Instant::now() < until {
         std::thread::sleep(Duration::from_millis(10));
@@ -411,7 +411,7 @@ fn a_model_still_loading_says_so_and_try_again_gets_the_script() {
     let mut agent = agent(&w);
     agent.local_ready_wait = Duration::from_millis(200);
     let dir = w.tmp.path();
-    agent.request_script_generation(&cfg, dir, dir, &[], &[], true);
+    agent.request_script_generation(&cfg, dir, Some(dir), &[], &[], true);
     assert!(agent.is_preparing());
     agent.wait(&cfg, true, Duration::from_secs(40));
     assert!(agent.pending_review.is_none(), "no rule template instead");
@@ -437,7 +437,7 @@ fn the_panel_hands_the_hubs_data_folder_to_the_local_request() {
     let ctx = eframe::egui::Context::default();
     let _ = ctx.run(Default::default(), |ctx| {
         eframe::egui::CentralPanel::default().show(ctx, |ui| {
-            agent.render_panel(ui, &mut cfg, &mut hub, &dir, &dir, &[], &[], &i18n);
+            agent.render_panel(ui, &mut cfg, &mut hub, &dir, Some(&dir), &[], &[], &i18n);
         });
     });
     assert_eq!(agent.runtime_layout, Some(w.layout.clone()));
@@ -510,7 +510,7 @@ fn connection_config(srv: &Server) -> (AiConfig, String) {
 /// Starts a request to the connection of `cfg` and waits until the server has seen it.
 fn ask_until_sent(agent: &mut LargeAiAgent, cfg: &AiConfig, w: &World) {
     let dir = w.tmp.path();
-    agent.request_script_generation(cfg, dir, dir, &[], &[], true);
+    agent.request_script_generation(cfg, dir, Some(dir), &[], &[], true);
     assert!(agent.is_busy(), "{}", message(agent));
     let until = std::time::Instant::now() + Duration::from_secs(20);
     while w.script_requests().is_empty() {

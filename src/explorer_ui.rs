@@ -992,7 +992,7 @@ mod tests {
     fn the_function_key_bar_is_only_for_commander() {
         use PaneOrientation::*;
         assert!(!fkey_bar_shown(true, SinglePane));
-        for panes in [HorizontalDual, VerticalDual, TriplePane] {
+        for panes in [HorizontalDual, VerticalDual] {
             assert!(fkey_bar_shown(true, panes));
             assert!(!fkey_bar_shown(false, panes));
         }

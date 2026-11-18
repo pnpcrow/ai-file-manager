@@ -398,7 +398,7 @@ Those processes share the data folder without the instance lock:
 
 ## 2. What each window owns
 
-`CommanderWindow` (`src/tabs_windows.rs`) is the per-window data: three
+`CommanderWindow` (`src/tabs_windows.rs`) is the per-window data: two
 panes, each with tabs, the active pane, and `open`. `TabState` holds the
 folder, the path text, the entries, `selected_idx`, `marked_paths`, sort,
 filter, and back/forward history.
@@ -634,7 +634,7 @@ or keeps the two in separate lists. The clear at 1259, and the clear when
 the pin breaks, remove `Scan` items only. Copy and move items stay.
 
 Passing the window's live active folder on every later frame is not enough.
-The same window has three panes. Switching the active pane, or another tab
+The same window has two panes. Switching the active pane, or another tab
 in the same pane, makes `active_dir` a different folder. A regenerate that
 followed the new pane would retarget the plan, and apply would move files
 there. If the open pair no longer matches an open window whose active
