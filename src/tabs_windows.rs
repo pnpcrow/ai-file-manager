@@ -33,6 +33,21 @@ pub struct TabState {
     pub last_error: Option<String>,
     /// A link-copy temp this refresh put back or moved aside. The pane shows it once.
     pub link_copy_note: Option<LinkCopyReclaim>,
+    /// Bumps when [`Self::refresh`] replaces the list with different paths or a
+    /// different order. A refresh that reads the same items in the same order
+    /// leaves it alone, so a drag in progress can continue.
+    pub(crate) listing_epoch: u64,
+}
+
+/// Selection at the moment a list press starts, before a drag changes it.
+/// Restored when a refresh changes the listing mid-drag.
+#[derive(Clone)]
+pub(crate) struct DragSnapshot {
+    marked: HashSet<PathBuf>,
+    cursor: Option<PathBuf>,
+    anchor: Option<PathBuf>,
+    shift_end: Option<PathBuf>,
+    shift_additive: bool,
 }
 
 impl TabState {
@@ -60,6 +75,7 @@ impl TabState {
             locked: false,
             last_error: None,
             link_copy_note: None,
+            listing_epoch: 0,
         };
         tab.refresh(show_hidden);
         tab
@@ -92,6 +108,14 @@ impl TabState {
             show_hidden,
         ) {
             Ok(list) => {
+                let changed = list.len() != self.entries.len()
+                    || list
+                        .iter()
+                        .zip(self.entries.iter())
+                        .any(|(next, prev)| next.path != prev.path);
+                if changed {
+                    self.listing_epoch = self.listing_epoch.wrapping_add(1);
+                }
                 self.entries = list;
                 if let Some(path) = cursor {
                     if let Some(index) = self.entries.iter().position(|entry| entry.path == path) {
@@ -219,6 +243,46 @@ impl TabState {
         self.write_back(&selection);
     }
 
+    /// A drag that starts on a file name.
+    ///
+    /// This is the place a later OS drag-and-drop should start. It only
+    /// chooses the selection: a plain drag on a file that is already selected
+    /// keeps that set and moves the focus here, and every other drag is the
+    /// same as a click. Nothing on disk is moved.
+    pub fn begin_row_drag(&mut self, index: usize, shift: bool, primary: bool) {
+        if index >= self.entries.len() {
+            return;
+        }
+        let already = self.entries[index].category != FileCategory::ParentDir
+            && self.marked_paths.contains(&self.entries[index].path);
+        if crate::selection::row_drag_keeps_selection(already, Mods { shift, primary }) {
+            self.selected_idx = index;
+            return;
+        }
+        self.click_row(index, shift, primary);
+    }
+
+    /// Rubber-band update. `base` is the selection from when the drag started,
+    /// by path, so a row that scrolls into view is still judged against that set.
+    pub fn apply_marquee(
+        &mut self,
+        hit: &[usize],
+        base: &HashSet<PathBuf>,
+        mode: crate::selection::Marquee,
+        focus: Option<usize>,
+    ) {
+        let rows = self.row_flags();
+        let mut base_idx = std::collections::BTreeSet::new();
+        for (index, entry) in self.entries.iter().enumerate() {
+            if rows.get(index) == Some(&true) && base.contains(&entry.path) {
+                base_idx.insert(index);
+            }
+        }
+        let mut selection = self.snapshot();
+        selection.apply_marquee(&rows, &base_idx, hit, mode, focus);
+        self.write_back(&selection);
+    }
+
     /// Arrow, Home, End, Page Up, or Page Down landing on `target`.
     pub fn move_selection(&mut self, target: usize, shift: bool, primary: bool) {
         if self.entries.is_empty() || target >= self.entries.len() {
@@ -321,6 +385,51 @@ impl TabState {
         self.write_back(&selection);
     }
 
+    pub(crate) fn snapshot_drag(&self) -> DragSnapshot {
+        DragSnapshot {
+            marked: self.marked_paths.clone(),
+            cursor: self.selected_entry().map(|entry| entry.path.clone()),
+            anchor: self.selection_anchor.clone(),
+            shift_end: self.shift_range_end.clone(),
+            shift_additive: self.shift_range_additive,
+        }
+    }
+
+    /// Puts back the selection from [`Self::snapshot_drag`]. Paths the refresh
+    /// removed are dropped. Everything still listed returns as it was.
+    ///
+    /// The cursor file, when it is still listed, becomes the focus again.
+    /// When that file is gone, the focus moves to a file that is still marked,
+    /// or else to the first file still listed. Leaving `selected_idx` as
+    /// `refresh` stored it would point at a different row.
+    pub(crate) fn restore_drag(&mut self, snap: DragSnapshot) {
+        self.marked_paths = snap
+            .marked
+            .into_iter()
+            .filter(|path| self.lists_file(path))
+            .collect();
+        self.selection_anchor = snap.anchor.filter(|path| self.lists_file(path));
+        self.shift_range_end = snap.shift_end.filter(|path| self.lists_file(path));
+        self.shift_range_additive = snap.shift_additive;
+        let Some(path) = snap.cursor else {
+            return;
+        };
+        if let Some(index) = self.entries.iter().position(|entry| entry.path == path) {
+            self.selected_idx = index;
+            return;
+        }
+        let remaining = self.entries.iter().position(|entry| {
+            entry.category != FileCategory::ParentDir && self.marked_paths.contains(&entry.path)
+        });
+        let listed = self
+            .entries
+            .iter()
+            .position(|entry| entry.category != FileCategory::ParentDir);
+        if let Some(index) = remaining.or(listed) {
+            self.selected_idx = index;
+        }
+    }
+
     pub fn clear_selection(&mut self) {
         let mut selection = self.snapshot();
         selection.clear();
@@ -337,6 +446,12 @@ impl TabState {
             })
             .map(|entry| entry.path.clone())
             .collect()
+    }
+
+    fn lists_file(&self, path: &Path) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.category != FileCategory::ParentDir && entry.path == path)
     }
 
     fn row_flags(&self) -> Vec<bool> {
@@ -923,6 +1038,33 @@ mod tests {
             .iter()
             .position(|entry| entry.name == name)
             .unwrap_or_else(|| panic!("{name} missing"))
+    }
+
+    fn marked_names(tab: &TabState) -> Vec<&str> {
+        tab.entries
+            .iter()
+            .filter(|entry| tab.marked_paths.contains(&entry.path))
+            .map(|entry| entry.name.as_str())
+            .collect()
+    }
+
+    /// A plain drag on a name that is already selected keeps every file.
+    /// A drag on a name that is not selected selects only that file.
+    #[test]
+    fn a_row_drag_selects_without_moving_files() {
+        let (tmp, mut tab) = folder_with(&["a.txt", "b.txt", "c.txt"]);
+        let dir = tmp.path().join("files");
+        tab.click_row(index_of(&tab, "a.txt"), false, false);
+        tab.click_row(index_of(&tab, "c.txt"), false, true);
+        tab.begin_row_drag(index_of(&tab, "a.txt"), false, false);
+        assert_eq!(marked_names(&tab), ["a.txt", "c.txt"]);
+        assert_eq!(tab.selected_entry().unwrap().name, "a.txt");
+        tab.begin_row_drag(index_of(&tab, "b.txt"), false, false);
+        assert_eq!(marked_names(&tab), ["b.txt"]);
+        assert_eq!(tab.selected_entry().unwrap().name, "b.txt");
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"x");
+        assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"x");
+        assert_eq!(std::fs::read(dir.join("c.txt")).unwrap(), b"x");
     }
 
     /// Name order b..=d, then size sort. `d` stays at the same index.

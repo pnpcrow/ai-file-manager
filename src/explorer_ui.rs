@@ -357,17 +357,41 @@ pub fn spoken_entry_name(entry: &FileEntry, i18n: &I18n) -> String {
     entry.name.clone()
 }
 
-/// Paints one file row and returns its click response.
+/// What [`file_row`] painted, including where a drag counts as the file name.
+pub struct FileRowOutput {
+    pub response: egui::Response,
+    /// Icon and the drawn name. A drag that starts here selects the row.
+    /// A drag that starts anywhere else in the row is a rubber band.
+    pub name_hit: Rect,
+}
+
+/// Icon plus the drawn name. `text_width` is the width of the name galley.
+/// The rest of the row (kind, size, date, and the gap after the text) is outside.
+pub fn name_hit_rect(row: Rect, name_column: Rect, text_width: f32) -> Rect {
+    let text_left = name_column.left() + ICON + 10.0;
+    let text_right = (text_left + text_width.max(0.0)).min(name_column.right());
+    let right = text_right.max(name_column.left() + ICON);
+    Rect::from_min_max(
+        Pos2::new(name_column.left(), row.top()),
+        Pos2::new(right, row.bottom()),
+    )
+}
+
+/// Paints one file row and returns its click and drag response.
 pub fn file_row(
     ui: &mut egui::Ui,
     columns: Columns,
     height: f32,
     row: &Row<'_>,
     i18n: &I18n,
-) -> egui::Response {
+) -> FileRowOutput {
     let p = Palette::of(ui);
     let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    // Click and drag: a drag on the name is reserved for a later file drag,
+    // and a drag on the rest of the row starts a rubber band. The scroll area
+    // does not take either drag.
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
     crate::ui_kit::speak_as(
         &response,
         egui::WidgetType::SelectableLabel,
@@ -377,7 +401,10 @@ pub fn file_row(
         Some(row.marked),
     );
     if !ui.is_rect_visible(rect) {
-        return response;
+        return FileRowOutput {
+            response,
+            name_hit: Rect::NOTHING,
+        };
     }
     let painter = ui.painter();
     let fill = if row.marked && row.focused {
@@ -424,6 +451,7 @@ pub fn file_row(
     job.append(ext, 0.0, egui::TextFormat::simple(body.clone(), p.text_3));
     job.wrap = egui::text::TextWrapping::truncate_at_width(name_rect.width());
     let galley = ui.fonts(|f| f.layout_job(job));
+    let name_hit = name_hit_rect(rect, rects.name, galley.size().x);
     painter.galley(
         Pos2::new(name_rect.left(), rect.center().y - galley.size().y / 2.0),
         galley,
@@ -460,7 +488,7 @@ pub fn file_row(
             p.text_2,
         );
     }
-    response
+    FileRowOutput { response, name_hit }
 }
 
 /// The path bar: the folders of `path` as clickable segments in an input-like box.
@@ -833,6 +861,26 @@ mod tests {
             modified: None,
             modified_str: String::new(),
         }
+    }
+
+    /// The name hit is the icon and 40px of text. The date column is outside it,
+    /// and so is the point just past the text. Those are where a rubber band starts.
+    #[test]
+    fn the_name_hit_stops_at_the_text_and_leaves_the_date_column() {
+        let row = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 30.0));
+        let columns = Columns {
+            kind: true,
+            size: true,
+            date: true,
+        };
+        let rects = columns.layout(row);
+        let hit = name_hit_rect(row, rects.name, 40.0);
+        assert_eq!(hit.left(), 10.0);
+        assert_eq!(hit.right(), 76.0);
+        assert!(hit.contains(egui::pos2(14.0, 15.0)));
+        assert!(hit.contains(egui::pos2(50.0, 15.0)));
+        assert!(!hit.contains(egui::pos2(80.0, 15.0)));
+        assert!(!hit.contains(egui::pos2(722.0, 15.0)));
     }
 
     /// The painted controls of the explorer reach a screen reader by name, as
