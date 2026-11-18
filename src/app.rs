@@ -16928,6 +16928,53 @@ mod drag_selection_tests {
         );
     }
 
+    /// F6 on that same frame is a clipboard cut of the restored file, not the band.
+    /// `settle_changed_listing` puts the pre-press selection back before the key.
+    #[test]
+    fn an_f6_cut_on_the_changed_frame_puts_only_the_pre_press_file_on_the_clipboard() {
+        let (tmp, mut app) = sample(crate::config::PaneOrientation::HorizontalDual, 40);
+        let src = tmp.path().join("files");
+        let dest = tmp.path().join("other");
+        std::fs::create_dir(&dest).unwrap();
+        let show_hidden = app.config.layout.show_hidden_files;
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(dest.clone(), show_hidden);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let keep = entry_index(&app, 0, "0009.txt");
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(keep, false, false);
+        let from = pane_row_point(&app, &ctx, 0, "0011.txt");
+        let to = pane_row_point(&app, &ctx, 0, "0013.txt");
+        press_toward(&mut app, &ctx, from, to, false, 0.0);
+        assert_eq!(marked_pane(&app, 0), ["0011.txt", "0012.txt", "0013.txt"]);
+        std::fs::write(src.join("0099.txt"), b"x").unwrap();
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(show_hidden);
+        let time = ctx.input(|i| i.time) + 0.05;
+        deliver(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(to), key_down(egui::Key::F6)],
+            time,
+        );
+        let clip = crate::file_clipboard::files()
+            .unwrap()
+            .expect("F6 put nothing on the clipboard");
+        assert_eq!(clip.op, crate::file_clipboard::ClipboardOp::Cut);
+        assert_eq!(clip.paths, vec![src.join("0009.txt")]);
+        assert!(src.join("0011.txt").is_file());
+        assert!(src.join("0012.txt").is_file());
+        assert!(src.join("0013.txt").is_file());
+        assert!(!dest.join("0011.txt").exists());
+        assert!(!dest.join("0012.txt").exists());
+        assert!(!dest.join("0013.txt").exists());
+        let _ = tmp;
+    }
+
     /// Moving on after the cancel does not paint a new band or apply it on release.
     #[test]
     fn a_move_after_the_cancel_does_not_build_another_band() {
