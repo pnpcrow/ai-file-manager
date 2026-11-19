@@ -380,8 +380,25 @@ enum ConflictSkip {
 /// changed after the analysis. An overwrite also refuses a stamp that has
 /// only a size and a modified time. A chosen skip is not this.
 fn conflict_skip(item: &ConflictItemAnalysis) -> Option<ConflictSkip> {
-    if item.chosen_decision == ConflictDecision::OverwriteWithSource && !stamps_have_identity(item)
-    {
+    if item.chosen_decision == ConflictDecision::OverwriteWithSource {
+        return conflict_blocks_replace(item);
+    }
+    let source_same = item
+        .source_stamp
+        .as_ref()
+        .is_some_and(|stamp| stamp.same_file(&item.source_path));
+    if source_same {
+        None
+    } else {
+        Some(ConflictSkip::Changed)
+    }
+}
+
+/// An overwrite, and “resolve for me”, which may replace the destination.
+/// A missing file id is refused. A source that is gone or is another file is
+/// refused. A destination whose size or modified time changed is refused.
+fn conflict_blocks_replace(item: &ConflictItemAnalysis) -> Option<ConflictSkip> {
+    if !stamps_have_identity(item) {
         return Some(ConflictSkip::Unidentified);
     }
     let source_same = item
@@ -390,9 +407,6 @@ fn conflict_skip(item: &ConflictItemAnalysis) -> Option<ConflictSkip> {
         .is_some_and(|stamp| stamp.same_file(&item.source_path));
     if !source_same {
         return Some(ConflictSkip::Changed);
-    }
-    if item.chosen_decision != ConflictDecision::OverwriteWithSource {
-        return None;
     }
     if item
         .dest_stamp
@@ -445,11 +459,57 @@ fn conflict_result_notice(
     (class, !failed.is_empty(), text)
 }
 
+fn auto_result_notice(
+    i18n: &I18n,
+    counts: &crate::conflict_auto::Counts,
+    resolved: usize,
+    skipped_changed: usize,
+    skipped_unidentified: usize,
+    failed: &[String],
+) -> (NoticeClass, bool, String) {
+    let mut parts = Vec::new();
+    if counts.moved > 0 {
+        parts.push(i18n.conflict_auto_moved_notice(counts.moved));
+    }
+    if counts.skipped_same > 0 {
+        parts.push(i18n.conflict_auto_skipped_same(counts.skipped_same));
+    }
+    if counts.kept_both > 0 {
+        parts.push(i18n.conflict_auto_kept_both(counts.kept_both));
+    }
+    if counts.created_fallback > 0 {
+        parts.push(i18n.conflict_auto_created_fallback(counts.created_fallback));
+    }
+    let skips = conflict_skip_text(i18n, skipped_changed, skipped_unidentified);
+    if !skips.is_empty() {
+        parts.push(skips);
+    }
+    if !failed.is_empty() {
+        parts.push(i18n.status_conflicts_partial(resolved, &failed.join(", ")));
+    }
+    // A pass that only left the destination in place (a copy whose source
+    // lost, for example) still needs a line, or the window looks idle.
+    let text = if parts.is_empty() {
+        i18n.status_conflicts_resolved(resolved)
+    } else {
+        parts.join(" ")
+    };
+    let class = if failed.is_empty() {
+        NoticeClass::Success
+    } else {
+        NoticeClass::Attention
+    };
+    (class, !failed.is_empty(), text)
+}
+
 struct ConflictOutcome {
     resolved: usize,
     skipped_changed: usize,
     skipped_unidentified: usize,
     failures: Vec<(String, crate::fs_engine::CopyReport)>,
+    /// Set by “resolve for me”. A refresh keeps these sentences when it
+    /// rewrites the notice to name a link copy that was left behind.
+    auto_counts: Option<crate::conflict_auto::Counts>,
 }
 
 fn conflict_failure_name(
@@ -615,6 +675,11 @@ pub struct Needle3Engine {
     conflict_cancels: u64,
     /// The Cancel button asked to drop the list. Applied after the window.
     conflict_cancel_requested: bool,
+    /// Each “resolve for me” pass, newest last. Undo pops one.
+    conflict_auto_undo: Vec<crate::conflict_auto::AutoUndo>,
+    /// `.conflicts` from the latest pass that parked a loser. The open button
+    /// uses it. A pass that parked nothing leaves the previous folder.
+    auto_conflicts_dir: Option<PathBuf>,
     #[cfg(test)]
     notice_clock: Option<Instant>,
 }
@@ -675,6 +740,8 @@ impl Default for Needle3Engine {
             conflict_applies: 0,
             conflict_cancels: 0,
             conflict_cancel_requested: false,
+            conflict_auto_undo: Vec::new(),
+            auto_conflicts_dir: None,
             notice_save_error: None,
             notice_save_warned: false,
             notice_ko: true,
@@ -2493,6 +2560,7 @@ impl Needle3Engine {
             skipped_changed,
             skipped_unidentified,
             failures,
+            auto_counts: None,
         });
         let (class, persist, text) = conflict_result_notice(
             i18n,
@@ -2513,6 +2581,114 @@ impl Needle3Engine {
         resolved
     }
 
+    /// Apply the date criterion to every conflict still in the list.
+    ///
+    /// The same file-id and “this changed while the window was open” checks as
+    /// an overwrite run first, because a source win replaces the destination.
+    /// `conflict_applies` and `last_conflict` move the way Apply does, so a
+    /// cut clipboard still clears only after a pass with no failures.
+    pub fn auto_resolve_conflicts(&mut self, i18n: &I18n, criterion: ConflictCriterion) -> usize {
+        let mut resolved = 0usize;
+        let mut skipped_changed = 0usize;
+        let mut skipped_unidentified = 0usize;
+        let mut failed_names = Vec::new();
+        let mut failures = Vec::new();
+        let mut book = crate::conflict_auto::Book::default();
+        let items = std::mem::take(&mut self.pending_conflicts);
+        let use_created = criterion == ConflictCriterion::Created;
+        for item in items {
+            match conflict_blocks_replace(&item) {
+                Some(ConflictSkip::Changed) => {
+                    skipped_changed += 1;
+                    continue;
+                }
+                Some(ConflictSkip::Unidentified) => {
+                    skipped_unidentified += 1;
+                    continue;
+                }
+                None => {}
+            }
+            match crate::conflict_auto::apply_one(
+                &item.source_path,
+                &item.dest_path,
+                item.is_move_op,
+                use_created,
+                &mut book,
+            ) {
+                Ok(()) => resolved += 1,
+                Err(err) => {
+                    failures.push((item.file_name.clone(), err.clone()));
+                    failed_names.push(conflict_failure_name(i18n, item.file_name, &err, &[]));
+                }
+            }
+        }
+        if book.undo.has_work() {
+            self.conflict_auto_undo.push(book.undo);
+        }
+        if book.conflicts_dir.is_some() {
+            self.auto_conflicts_dir = book.conflicts_dir;
+        }
+        let (class, persist, text) = auto_result_notice(
+            i18n,
+            &book.counts,
+            resolved,
+            skipped_changed,
+            skipped_unidentified,
+            &failed_names,
+        );
+        self.last_conflict = Some(ConflictOutcome {
+            resolved,
+            skipped_changed,
+            skipped_unidentified,
+            failures,
+            auto_counts: Some(book.counts),
+        });
+        self.conflict_applies = self.conflict_applies.saturating_add(1);
+        self.post_notice(Post {
+            kind: NoticeKind::ConflictResolved,
+            class,
+            persist,
+            text,
+            dedup: Dedup::WhileSameText,
+            suppress: false,
+        });
+        resolved
+    }
+
+    /// Put back the newest “resolve for me” pass. A file that changed, or a
+    /// name that now belongs to a different file, is left in place.
+    pub fn undo_last_conflict_auto(&mut self, i18n: &I18n) -> usize {
+        let Some(bundle) = self.conflict_auto_undo.pop() else {
+            return 0;
+        };
+        let outcome = crate::conflict_auto::undo_pass(bundle);
+        let restored = outcome.restored;
+        let skipped = outcome.skipped_names.len();
+        if let Some(retry) = outcome.retry {
+            self.conflict_auto_undo.push(retry);
+        }
+        let mut text = i18n.conflict_undo_done(restored);
+        if skipped > 0 {
+            text.push(' ');
+            text.push_str(&i18n.status_conflicts_changed(skipped));
+            text.push(' ');
+            text.push_str(&outcome.skipped_names.join(", "));
+        }
+        self.post_notice(Post {
+            kind: NoticeKind::ConflictResolved,
+            class: if skipped == 0 {
+                NoticeClass::Success
+            } else {
+                NoticeClass::Attention
+            },
+            persist: skipped > 0,
+            text,
+            dedup: Dedup::None,
+            suppress: false,
+        });
+        restored
+    }
+
     /// After a refresh, name a kept link copy by the path that is still there.
     pub fn settle_conflict_link_notice(&mut self, i18n: &I18n, reports: &[LinkCopyReclaim]) {
         let Some(outcome) = self.last_conflict.take() else {
@@ -2523,13 +2699,24 @@ impl Needle3Engine {
             .iter()
             .map(|(name, err)| conflict_failure_name(i18n, name.clone(), err, reports))
             .collect::<Vec<_>>();
-        let (_, _, text) = conflict_result_notice(
-            i18n,
-            outcome.resolved,
-            outcome.skipped_changed,
-            outcome.skipped_unidentified,
-            &failed,
-        );
+        let (_, _, text) = if let Some(counts) = &outcome.auto_counts {
+            auto_result_notice(
+                i18n,
+                counts,
+                outcome.resolved,
+                outcome.skipped_changed,
+                outcome.skipped_unidentified,
+                &failed,
+            )
+        } else {
+            conflict_result_notice(
+                i18n,
+                outcome.resolved,
+                outcome.skipped_changed,
+                outcome.skipped_unidentified,
+                &failed,
+            )
+        };
         let _ = self
             .notice_queue
             .rewrite_kind(NoticeKind::ConflictResolved, text);
@@ -2858,7 +3045,12 @@ impl Needle3Engine {
                         }
                     }
                     2 => {
-                        if self.render_conflict_tab(ui, entries, i18n) {
+                        if self.render_conflict_tab(
+                            ui,
+                            entries,
+                            i18n,
+                            ai_cfg.conflict_auto_criterion,
+                        ) {
                             disk_changed = true;
                         }
                     }
@@ -3669,14 +3861,46 @@ impl Needle3Engine {
         changed
     }
 
+    /// Undo, and the button that opens the `.conflicts` folder from the last pass.
+    fn render_conflict_followups(&mut self, ui: &mut egui::Ui, i18n: &I18n) -> bool {
+        let mut changed = false;
+        let can_undo = !self.conflict_auto_undo.is_empty();
+        let open_dir = self.auto_conflicts_dir.clone().filter(|dir| dir.is_dir());
+        if !can_undo && open_dir.is_none() {
+            return false;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if can_undo && ui.button(i18n.conflict_undo_last()).clicked() {
+                let _ = self.undo_last_conflict_auto(i18n);
+                changed = true;
+            }
+            if let Some(dir) = open_dir {
+                if ui.button(i18n.conflict_open_conflicts_folder()).clicked() {
+                    if let Err(err) = crate::preview::open_with_system_default(&dir) {
+                        self.post_notice(Post {
+                            kind: NoticeKind::ConflictResolved,
+                            class: NoticeClass::Attention,
+                            persist: false,
+                            text: err,
+                            dedup: Dedup::WhileSameText,
+                            suppress: false,
+                        });
+                    }
+                }
+            }
+        });
+        changed
+    }
+
     fn render_conflict_tab(
         &mut self,
         ui: &mut egui::Ui,
         entries: &[FileEntry],
         i18n: &I18n,
+        criterion: ConflictCriterion,
     ) -> bool {
         let is_ko = i18n.is_ko();
-        let mut changed = false;
+        let mut changed = self.render_conflict_followups(ui, i18n);
 
         // Built-in Conflict Resolution Templates Bar
         let conflict_templates = builtin_conflict_templates();
@@ -3728,7 +3952,7 @@ impl Needle3Engine {
 
         if self.pending_conflicts.is_empty() {
             ui.label(i18n.pick(["현재 대기 중인 파일 충돌이 없습니다. 붙여넣기나 옆 탭으로 복사(Ctrl+F5)·이동(Ctrl+F6) 중 동일한 이름의 파일이 발견되면 SHA-256 해시, 이미지 지각 해시(aHash), 텍스트 단어 유사도(Jaccard), 수정 시각을 규칙으로 비교해 이곳에 처리 방법을 추천합니다. 위 버튼으로 현재 폴더 내 중복/복사본 충돌도 즉시 검사할 수 있습니다.", "No pending file conflicts. When a filename collision occurs during paste or a copy (Ctrl+F5) or move (Ctrl+F6) to the other tab, the app compares SHA-256, image average hash, text word overlap (Jaccard), and timestamps with fixed rules and recommends a resolution here. You can also click the button above to scan the current folder for duplicates.", "処理待ちの衝突はありません。貼り付けや隣のタブへのコピー (Ctrl+F5)・移動 (Ctrl+F6) で同じ名前のファイルが見つかると、SHA-256、画像の平均ハッシュ、テキストの単語の重なり (Jaccard)、更新日時を決まったルールで比べ、ここで対処方法をおすすめします。上のボタンで現在のフォルダーの重複もすぐに検査できます。", "当前没有待处理的文件冲突。粘贴，或复制到旁边的标签页 (Ctrl+F5)、移动 (Ctrl+F6) 时若发现同名文件，应用会按固定规则比较 SHA-256、图像平均哈希、文本词语重合度 (Jaccard) 和修改时间，并在此推荐处理方式。也可以点击上方按钮立即检查当前文件夹中的重复文件。", "No hay conflictos pendientes. Si al pegar, o al copiar (Ctrl+F5) o mover (Ctrl+F6) a la otra pestaña, aparece un archivo con el mismo nombre, la aplicación compara SHA-256, el hash medio de la imagen, las palabras en común del texto (Jaccard) y las fechas con reglas fijas, y aquí recomienda qué hacer. También puedes usar el botón de arriba para buscar duplicados en la carpeta actual.", "Keine offenen Dateikonflikte. Stößt Einfügen oder Kopieren (Strg+F5) oder Verschieben (Strg+F6) in den anderen Tab auf eine gleichnamige Datei, vergleicht die App SHA-256, den mittleren Bild-Hash, gemeinsame Wörter im Text (Jaccard) und Zeitstempel nach festen Regeln und empfiehlt hier eine Lösung. Mit der Schaltfläche oben kannst du den aktuellen Ordner auch gleich nach Duplikaten durchsuchen."]));
-            return false;
+            return changed;
         }
 
         ui.horizontal_wrapped(|ui| {
@@ -3753,6 +3977,14 @@ impl Needle3Engine {
                 }
             }
 
+            if ui
+                .button(i18n.conflict_auto_resolve_button())
+                .on_hover_text(i18n.conflict_auto_resolve_hint())
+                .clicked()
+            {
+                let _ = self.auto_resolve_conflicts(i18n, criterion);
+                changed = true;
+            }
             if crate::ui_kit::primary_button(
                 ui,
                 true,
@@ -3780,6 +4012,7 @@ impl Needle3Engine {
                 self.conflict_cancel_requested = true;
             }
         });
+        crate::ui_kit::hint(ui, i18n.conflict_auto_resolve_hint());
 
         ui.separator();
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -9528,6 +9761,177 @@ mod tests {
             !line.contains("바뀌어서"),
             "an edit of the same file was skipped: {line}"
         );
+    }
+
+    fn set_mtime(path: &Path, secs: u64) {
+        use std::time::{Duration, UNIX_EPOCH};
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(secs)))
+            .unwrap();
+    }
+
+    fn auto_ko(items: Vec<ConflictItemAnalysis>, criterion: ConflictCriterion) -> Needle3Engine {
+        let mut engine = Needle3Engine::with_pending_conflicts(items);
+        let i18n = I18n::new(crate::config::Language::Korean);
+        let _ = engine.auto_resolve_conflicts(&i18n, criterion);
+        engine
+    }
+
+    /// The list is cleared, the apply counter moves, and a zero count is omitted.
+    #[test]
+    fn resolve_for_me_reports_only_the_counts_that_happened() {
+        let tmp = tempfile::tempdir().unwrap();
+        let win_src = tmp.path().join("win-src.txt");
+        let win_dst = tmp.path().join("win-dst.txt");
+        let same_src = tmp.path().join("same-src.txt");
+        let same_dst = tmp.path().join("same-dst.txt");
+        fs::write(&win_src, b"newer").unwrap();
+        fs::write(&win_dst, b"older").unwrap();
+        fs::write(&same_src, b"same").unwrap();
+        fs::write(&same_dst, b"same").unwrap();
+        set_mtime(&win_src, 1_800_000_000);
+        set_mtime(&win_dst, 1_700_000_000);
+        set_mtime(&same_src, 1_700_000_100);
+        set_mtime(&same_dst, 1_700_000_100);
+        let engine = auto_ko(
+            vec![
+                conflict_item(&win_src, &win_dst, true, ConflictDecision::Skip),
+                conflict_item(&same_src, &same_dst, true, ConflictDecision::Skip),
+            ],
+            ConflictCriterion::Modified,
+        );
+        assert!(engine.pending_conflicts.is_empty());
+        assert_eq!(engine.conflict_applies(), 1);
+        assert_eq!(engine.last_conflict_failures(), 0);
+        assert_eq!(engine.conflict_cancels(), 0);
+        assert!(!win_src.exists());
+        assert_eq!(fs::read(&win_dst).unwrap(), b"newer");
+        assert_eq!(fs::read(&same_src).unwrap(), b"same");
+        assert_eq!(fs::read(&same_dst).unwrap(), b"same");
+        let i18n = I18n::new(crate::config::Language::Korean);
+        let line = engine.status_line().unwrap_or("");
+        assert!(line.contains(&i18n.conflict_auto_moved_notice(1)), "{line}");
+        assert!(line.contains(&i18n.conflict_auto_skipped_same(1)), "{line}");
+        assert!(!line.contains("둘 다 남겼어요"), "{line}");
+        assert!(!line.contains("대신했어요"), "{line}");
+        assert!(engine
+            .auto_conflicts_dir
+            .as_ref()
+            .is_some_and(|dir| dir.is_dir()));
+    }
+
+    /// A source that was replaced while the window was open is not moved.
+    #[test]
+    fn resolve_for_me_refuses_a_source_that_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.txt");
+        let dst = tmp.path().join("b.txt");
+        fs::write(&src, b"source").unwrap();
+        fs::write(&dst, b"dest-longer").unwrap();
+        set_mtime(&src, 1_800_000_000);
+        set_mtime(&dst, 1_700_000_000);
+        let item = conflict_item(&src, &dst, true, ConflictDecision::Skip);
+        replace_file(&src, b"other");
+        let engine = auto_ko(vec![item], ConflictCriterion::Modified);
+        assert_eq!(fs::read(&src).unwrap(), b"other");
+        assert_eq!(fs::read(&dst).unwrap(), b"dest-longer");
+        assert!(!tmp.path().join(".conflicts").exists());
+        let i18n = I18n::new(crate::config::Language::Korean);
+        let line = engine.status_line().unwrap_or("");
+        assert!(line.contains(&i18n.status_conflicts_changed(1)), "{line}");
+        assert_eq!(engine.conflict_applies(), 1);
+        assert_eq!(engine.last_conflict_failures(), 0);
+    }
+
+    /// No file id: size and modified time are not enough to replace a file.
+    #[test]
+    fn resolve_for_me_refuses_a_pair_without_a_file_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.txt");
+        let dst = tmp.path().join("b.txt");
+        fs::write(&src, b"source").unwrap();
+        fs::write(&dst, b"dest-longer").unwrap();
+        set_mtime(&src, 1_800_000_000);
+        set_mtime(&dst, 1_700_000_000);
+        let mut item = conflict_item(&src, &dst, false, ConflictDecision::Skip);
+        item.source_stamp = item.source_stamp.take().map(EntryStamp::without_identity);
+        item.dest_stamp = item.dest_stamp.take().map(EntryStamp::without_identity);
+        let engine = auto_ko(vec![item], ConflictCriterion::Modified);
+        assert_eq!(fs::read(&src).unwrap(), b"source");
+        assert_eq!(fs::read(&dst).unwrap(), b"dest-longer");
+        let i18n = I18n::new(crate::config::Language::Korean);
+        let line = engine.status_line().unwrap_or("");
+        assert!(
+            line.contains(&i18n.status_conflicts_unidentified(1)),
+            "{line}"
+        );
+        assert_eq!(engine.last_conflict_failures(), 0);
+    }
+
+    /// The destination is parked, the place fails, and the parked file comes back.
+    #[test]
+    fn resolve_for_me_restores_the_destination_when_the_place_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.txt");
+        let dst = tmp.path().join("b.txt");
+        fs::write(&src, b"source").unwrap();
+        fs::write(&dst, b"dest-bytes").unwrap();
+        set_mtime(&src, 1_800_000_000);
+        set_mtime(&dst, 1_700_000_000);
+        let item = conflict_item(&src, &dst, true, ConflictDecision::Skip);
+        let _fail = crate::conflict_auto::FailNextPlace::arm();
+        let engine = auto_ko(vec![item], ConflictCriterion::Modified);
+        assert_eq!(fs::read(&src).unwrap(), b"source");
+        assert_eq!(fs::read(&dst).unwrap(), b"dest-bytes");
+        assert!(!tmp.path().join(".conflicts").exists());
+        assert_eq!(engine.last_conflict_failures(), 1);
+        assert_eq!(engine.conflict_applies(), 1);
+        assert!(engine.pending_conflicts.is_empty());
+        assert!(engine.conflict_auto_undo.is_empty());
+    }
+
+    /// Undo puts both files back and the notice uses the undo phrase.
+    #[test]
+    fn undo_of_resolve_for_me_puts_the_files_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.txt");
+        let dst = tmp.path().join("b.txt");
+        fs::write(&src, b"source").unwrap();
+        fs::write(&dst, b"dest-bytes").unwrap();
+        set_mtime(&src, 1_800_000_000);
+        set_mtime(&dst, 1_700_000_000);
+        let item = conflict_item(&src, &dst, true, ConflictDecision::Skip);
+        let mut engine = auto_ko(vec![item], ConflictCriterion::Modified);
+        let i18n = I18n::new(crate::config::Language::Korean);
+        assert_eq!(engine.undo_last_conflict_auto(&i18n), 2);
+        assert_eq!(fs::read(&src).unwrap(), b"source");
+        assert_eq!(fs::read(&dst).unwrap(), b"dest-bytes");
+        assert!(!tmp.path().join(".conflicts").exists());
+        let line = engine.queued_notice_texts().join("\n");
+        assert!(line.contains(&i18n.conflict_undo_done(2)), "{line}");
+    }
+
+    /// Created time was unreadable, so the notice says modified time was used.
+    #[test]
+    fn resolve_for_me_says_when_created_time_fell_back_to_modified() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.txt");
+        let dst = tmp.path().join("b.txt");
+        fs::write(&src, b"source").unwrap();
+        fs::write(&dst, b"dest-bytes").unwrap();
+        set_mtime(&src, 1_800_000_000);
+        set_mtime(&dst, 1_700_000_000);
+        let item = conflict_item(&src, &dst, true, ConflictDecision::Skip);
+        let _hidden = crate::conflict_resolve::HideCreationTime::both();
+        let engine = auto_ko(vec![item], ConflictCriterion::Created);
+        let i18n = I18n::new(crate::config::Language::Korean);
+        let line = engine.status_line().unwrap_or("");
+        assert!(
+            line.contains(&i18n.conflict_auto_created_fallback(1)),
+            "{line}"
+        );
+        assert!(line.contains(&i18n.conflict_auto_moved_notice(1)), "{line}");
+        assert_eq!(fs::read(&dst).unwrap(), b"source");
     }
 
     impl Read for Script {

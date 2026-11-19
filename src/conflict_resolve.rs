@@ -425,6 +425,41 @@ fn size_check_forced_bad() -> bool {
     FORCE_SIZE_MISMATCH.with(std::cell::Cell::get)
 }
 
+/// Pretend a path has no creation time, so [`decide`] falls back to modified time.
+///
+/// Bit 0 is the source and bit 1 is the destination. Dropping the guard clears it.
+#[cfg(test)]
+pub struct HideCreationTime {
+    _private: (),
+}
+
+#[cfg(test)]
+impl HideCreationTime {
+    pub fn source() -> Self {
+        Self::bits(1)
+    }
+
+    pub fn dest() -> Self {
+        Self::bits(2)
+    }
+
+    pub fn both() -> Self {
+        Self::bits(3)
+    }
+
+    fn bits(bits: u8) -> Self {
+        MISSING_CREATED.with(|slot| slot.set(bits));
+        Self { _private: () }
+    }
+}
+
+#[cfg(test)]
+impl Drop for HideCreationTime {
+    fn drop(&mut self) {
+        MISSING_CREATED.with(|slot| slot.set(0));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

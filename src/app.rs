@@ -15590,6 +15590,113 @@ mod range_selection_tests {
         assert!(crate::file_clipboard::files().unwrap().is_none());
     }
 
+    fn set_mtime(path: &std::path::Path, secs: u64) {
+        use std::time::{Duration, UNIX_EPOCH};
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_times(
+            std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(secs)),
+        )
+        .unwrap();
+    }
+
+    /// The conflict-window button clears the list, parks the loser, and ends the cut.
+    #[test]
+    fn resolve_for_me_clears_the_list_the_cut_and_names_the_move() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::fs::write(left.join("clash.txt"), b"new-bytes").unwrap();
+        std::fs::write(right.join("clash.txt"), b"old-bytes").unwrap();
+        set_mtime(&left.join("clash.txt"), 1_800_000_000);
+        set_mtime(&right.join("clash.txt"), 1_700_000_000);
+        let mut app = panes_at(&left, &right);
+        let ctx = egui::Context::default();
+        cut_everything_into_the_other_pane(&mut app, &ctx);
+        let shown = all_names(&tree(&mut app, &ctx));
+        assert!(shown.contains("알아서 하기"), "{shown}");
+        assert!(shown.contains(".conflicts 폴더로 옮깁니다"), "{shown}");
+        click_named(
+            &mut app,
+            &ctx,
+            "알아서 하기",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert!(app.needle3.pending_conflicts.is_empty());
+        assert_eq!(
+            std::fs::read(right.join("clash.txt")).unwrap(),
+            b"new-bytes"
+        );
+        assert!(!left.join("clash.txt").exists());
+        let parked = std::fs::read_dir(right.join(".conflicts"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(std::fs::read(&parked).unwrap(), b"old-bytes");
+        let i18n = crate::i18n::I18n::new(crate::config::Language::Korean);
+        let notices = app.needle3.queued_notice_texts().join("\n");
+        assert!(
+            notices.contains(&i18n.conflict_auto_moved_notice(1)),
+            "{notices}"
+        );
+        assert!(crate::file_clipboard::files().unwrap().is_none());
+        let shown = all_names(&tree(&mut app, &ctx));
+        assert!(shown.contains(".conflicts 폴더 열기"), "{shown}");
+        assert!(shown.contains("이전 충돌 정리 취소"), "{shown}");
+        click_named(
+            &mut app,
+            &ctx,
+            "이전 충돌 정리 취소",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(std::fs::read(left.join("clash.txt")).unwrap(), b"new-bytes");
+        assert_eq!(
+            std::fs::read(right.join("clash.txt")).unwrap(),
+            b"old-bytes"
+        );
+        assert!(!right.join(".conflicts").exists());
+        let notices = app.needle3.queued_notice_texts().join("\n");
+        assert!(notices.contains(&i18n.conflict_undo_done(2)), "{notices}");
+    }
+
+    /// A place that fails puts the destination back and leaves the cut on the clipboard.
+    #[test]
+    fn a_failed_resolve_for_me_keeps_the_cut() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::fs::write(left.join("clash.txt"), b"new-bytes").unwrap();
+        std::fs::write(right.join("clash.txt"), b"old-bytes").unwrap();
+        set_mtime(&left.join("clash.txt"), 1_800_000_000);
+        set_mtime(&right.join("clash.txt"), 1_700_000_000);
+        let mut app = panes_at(&left, &right);
+        let ctx = egui::Context::default();
+        cut_everything_into_the_other_pane(&mut app, &ctx);
+        let _fail = crate::conflict_auto::FailNextPlace::arm();
+        click_named(
+            &mut app,
+            &ctx,
+            "알아서 하기",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert!(app.needle3.pending_conflicts.is_empty());
+        assert_eq!(
+            std::fs::read(right.join("clash.txt")).unwrap(),
+            b"old-bytes"
+        );
+        assert_eq!(std::fs::read(left.join("clash.txt")).unwrap(), b"new-bytes");
+        assert!(!right.join(".conflicts").exists());
+        assert!(crate::file_clipboard::files().unwrap().is_some());
+    }
+
     /// Puts write permission back so the temp directory can be removed.
     #[cfg(unix)]
     struct RestoreWrite {
