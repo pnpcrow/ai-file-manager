@@ -15697,6 +15697,111 @@ mod range_selection_tests {
         assert!(crate::file_clipboard::files().unwrap().is_some());
     }
 
+    /// One failure in the list keeps the cut. The item that did land stays moved.
+    #[test]
+    fn a_partial_resolve_for_me_keeps_the_cut() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(left.join(name), b"new-bytes").unwrap();
+            std::fs::write(right.join(name), b"old-bytes").unwrap();
+            set_mtime(&left.join(name), 1_800_000_000);
+            set_mtime(&right.join(name), 1_700_000_000);
+        }
+        let mut app = panes_at(&left, &right);
+        let ctx = egui::Context::default();
+        cut_everything_into_the_other_pane(&mut app, &ctx);
+        assert_eq!(app.needle3.pending_conflicts.len(), 2);
+        let _fail = crate::conflict_auto::FailNextPlace::arm();
+        click_named(
+            &mut app,
+            &ctx,
+            "알아서 하기",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert!(app.needle3.pending_conflicts.is_empty());
+        let a_moved = !left.join("a.txt").exists();
+        let b_moved = !left.join("b.txt").exists();
+        assert!(
+            a_moved != b_moved,
+            "one place should fail and the other should land"
+        );
+        assert!(crate::file_clipboard::files().unwrap().is_some());
+    }
+
+    /// The same bytes are not a failure. The cut ends and the source file stays.
+    #[test]
+    fn a_same_content_resolve_for_me_clears_the_cut_and_leaves_the_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::fs::write(left.join("same.txt"), b"same-bytes").unwrap();
+        std::fs::write(right.join("same.txt"), b"same-bytes").unwrap();
+        set_mtime(&left.join("same.txt"), 1_700_000_000);
+        set_mtime(&right.join("same.txt"), 1_700_000_000);
+        let mut app = panes_at(&left, &right);
+        let ctx = egui::Context::default();
+        cut_everything_into_the_other_pane(&mut app, &ctx);
+        click_named(
+            &mut app,
+            &ctx,
+            "알아서 하기",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert!(app.needle3.pending_conflicts.is_empty());
+        assert_eq!(std::fs::read(left.join("same.txt")).unwrap(), b"same-bytes");
+        assert_eq!(
+            std::fs::read(right.join("same.txt")).unwrap(),
+            b"same-bytes"
+        );
+        assert!(!right.join(".conflicts").exists());
+        let i18n = crate::i18n::I18n::new(crate::config::Language::Korean);
+        let notices = app.needle3.queued_notice_texts().join("\n");
+        assert!(
+            notices.contains(&i18n.conflict_auto_skipped_same(1)),
+            "{notices}"
+        );
+        assert!(crate::file_clipboard::files().unwrap().is_none());
+    }
+
+    /// Choosing the created-date radio writes it, and a later load still has it.
+    #[test]
+    fn choosing_the_created_date_criterion_is_saved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::fs::write(left.join("clash.txt"), b"new-bytes").unwrap();
+        std::fs::write(right.join("clash.txt"), b"old-bytes").unwrap();
+        let mut app = panes_at(&left, &right);
+        let ctx = egui::Context::default();
+        cut_everything_into_the_other_pane(&mut app, &ctx);
+        click_named(
+            &mut app,
+            &ctx,
+            "만든 날짜가 최신인 쪽",
+            egui::accesskit::Role::RadioButton,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(
+            app.config.ai.conflict_auto_criterion,
+            crate::config::ConflictCriterion::Created
+        );
+        let loaded = crate::config::AppConfig::load();
+        assert_eq!(
+            loaded.ai.conflict_auto_criterion,
+            crate::config::ConflictCriterion::Created
+        );
+    }
+
     /// Puts write permission back so the temp directory can be removed.
     #[cfg(unix)]
     struct RestoreWrite {

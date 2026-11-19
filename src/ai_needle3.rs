@@ -394,9 +394,10 @@ fn conflict_skip(item: &ConflictItemAnalysis) -> Option<ConflictSkip> {
     }
 }
 
-/// An overwrite, and “resolve for me”, which may replace the destination.
-/// A missing file id is refused. A source that is gone or is another file is
-/// refused. A destination whose size or modified time changed is refused.
+/// An overwrite, and “resolve for me” for a file, which may replace the
+/// destination. A missing file id is refused. A source that is gone or is
+/// another file is refused. A destination whose size or modified time changed
+/// is refused.
 fn conflict_blocks_replace(item: &ConflictItemAnalysis) -> Option<ConflictSkip> {
     if !stamps_have_identity(item) {
         return Some(ConflictSkip::Unidentified);
@@ -413,6 +414,50 @@ fn conflict_blocks_replace(item: &ConflictItemAnalysis) -> Option<ConflictSkip> 
         .as_ref()
         .is_some_and(|stamp| stamp.unchanged(&item.dest_path))
     {
+        None
+    } else {
+        Some(ConflictSkip::Changed)
+    }
+}
+
+/// Writes the criterion the radios just selected. The in-memory value is
+/// already updated; this stores it with the rest of the settings file.
+fn save_conflict_criterion(criterion: ConflictCriterion) {
+    let mut stored = crate::config::AppConfig::load();
+    stored.ai.conflict_auto_criterion = criterion;
+    let _ = stored.save();
+}
+
+/// “Resolve for me” for one list item.
+///
+/// A folder is only checked as that folder: the same directory must still be
+/// there. A file inside can change after the window opens, and the folder's
+/// modified time moves with it. That is not a refusal. The merge judges each
+/// file by the dates it has when the merge reaches it, and the loser is moved
+/// aside rather than deleted. A file pair still uses [`conflict_blocks_replace`].
+fn conflict_blocks_auto(item: &ConflictItemAnalysis) -> Option<ConflictSkip> {
+    if !stamps_have_identity(item) {
+        return Some(ConflictSkip::Unidentified);
+    }
+    let source_same = item
+        .source_stamp
+        .as_ref()
+        .is_some_and(|stamp| stamp.same_file(&item.source_path));
+    if !source_same {
+        return Some(ConflictSkip::Changed);
+    }
+    let both_dirs = std::fs::symlink_metadata(&item.source_path)
+        .is_ok_and(|meta| crate::conflict_resolve::metadata_is_real_dir(&meta))
+        && std::fs::symlink_metadata(&item.dest_path)
+            .is_ok_and(|meta| crate::conflict_resolve::metadata_is_real_dir(&meta));
+    if !both_dirs {
+        return conflict_blocks_replace(item);
+    }
+    let dest_same = item
+        .dest_stamp
+        .as_ref()
+        .is_some_and(|stamp| stamp.same_file(&item.dest_path));
+    if dest_same {
         None
     } else {
         Some(ConflictSkip::Changed)
@@ -2585,8 +2630,11 @@ impl Needle3Engine {
     ///
     /// The same file-id and “this changed while the window was open” checks as
     /// an overwrite run first, because a source win replaces the destination.
-    /// `conflict_applies` and `last_conflict` move the way Apply does, so a
-    /// cut clipboard still clears only after a pass with no failures.
+    /// A folder is the exception: only the folder's identity is required.
+    /// Files inside are judged when the merge reaches them, so an edit in the
+    /// folder after the window opened is not a refusal. `conflict_applies`
+    /// and `last_conflict` move the way Apply does, so a cut clipboard still
+    /// clears only after a pass with no failures.
     pub fn auto_resolve_conflicts(&mut self, i18n: &I18n, criterion: ConflictCriterion) -> usize {
         let mut resolved = 0usize;
         let mut skipped_changed = 0usize;
@@ -2597,7 +2645,7 @@ impl Needle3Engine {
         let items = std::mem::take(&mut self.pending_conflicts);
         let use_created = criterion == ConflictCriterion::Created;
         for item in items {
-            match conflict_blocks_replace(&item) {
+            match conflict_blocks_auto(&item) {
                 Some(ConflictSkip::Changed) => {
                     skipped_changed += 1;
                     continue;
@@ -2973,18 +3021,32 @@ impl Needle3Engine {
                     // Which date “resolve for me” compares. Not an always-apply switch.
                     ui.add_space(4.0);
                     ui.label(i18n.setting_conflict_criterion_label());
+                    let mut criterion_changed = false;
                     ui.horizontal_wrapped(|ui| {
-                        ui.radio_value(
-                            &mut ai_cfg.conflict_auto_criterion,
-                            ConflictCriterion::Modified,
-                            i18n.setting_conflict_criterion_modified(),
-                        );
-                        ui.radio_value(
-                            &mut ai_cfg.conflict_auto_criterion,
-                            ConflictCriterion::Created,
-                            i18n.setting_conflict_criterion_created(),
-                        );
+                        if ui
+                            .radio_value(
+                                &mut ai_cfg.conflict_auto_criterion,
+                                ConflictCriterion::Modified,
+                                i18n.setting_conflict_criterion_modified(),
+                            )
+                            .changed()
+                        {
+                            criterion_changed = true;
+                        }
+                        if ui
+                            .radio_value(
+                                &mut ai_cfg.conflict_auto_criterion,
+                                ConflictCriterion::Created,
+                                i18n.setting_conflict_criterion_created(),
+                            )
+                            .changed()
+                        {
+                            criterion_changed = true;
+                        }
                     });
+                    if criterion_changed {
+                        save_conflict_criterion(ai_cfg.conflict_auto_criterion);
+                    }
                     crate::ui_kit::hint(ui, i18n.setting_conflict_criterion_help());
                 });
                 ui.add_space(6.0);
@@ -9909,6 +9971,39 @@ mod tests {
         assert!(!tmp.path().join(".conflicts").exists());
         let line = engine.queued_notice_texts().join("\n");
         assert!(line.contains(&i18n.conflict_undo_done(2)), "{line}");
+    }
+
+    /// The folder stamp is only the folder. A file inside can change after the
+    /// window opens; the merge still runs and uses the dates at that moment.
+    #[test]
+    fn a_folder_edited_inside_after_the_window_opened_is_merged_by_the_new_dates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src").join("box");
+        let dst = tmp.path().join("dst").join("box");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("a.txt"), b"source").unwrap();
+        fs::write(dst.join("a.txt"), b"dest").unwrap();
+        set_mtime(&src.join("a.txt"), 1_800_000_000);
+        set_mtime(&dst.join("a.txt"), 1_700_000_000);
+        let item = conflict_item(&src, &dst, true, ConflictDecision::Skip);
+        fs::write(dst.join("a.txt"), b"edited-later").unwrap();
+        set_mtime(&dst.join("a.txt"), 1_900_000_000);
+        let engine = auto_ko(vec![item], ConflictCriterion::Modified);
+        let line = engine.status_line().unwrap_or("");
+        assert!(
+            !line.contains("바뀌어서"),
+            "an interior edit refused the merge: {line}"
+        );
+        assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"edited-later");
+        assert!(!src.join("a.txt").exists());
+        let parked = fs::read_dir(dst.join(".conflicts"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(fs::read(&parked).unwrap(), b"source");
     }
 
     /// Created time was unreadable, so the notice says modified time was used.

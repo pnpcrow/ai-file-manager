@@ -229,19 +229,43 @@ fn judge(
 
 fn require_file(path: &Path) -> io::Result<fs::Metadata> {
     let meta = fs::symlink_metadata(path)?;
-    if meta.is_dir() && !meta.file_type().is_symlink() {
+    if metadata_is_real_dir(&meta) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("a folder is not a file conflict: {}", path.display()),
         ));
     }
-    if !meta.is_file() {
+    if metadata_is_link(&meta) || !meta.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("not a regular file: {}", path.display()),
         ));
     }
     Ok(meta)
+}
+
+/// A symlink, or on Windows any reparse point (a junction, a mount, a link).
+///
+/// `symlink_metadata` does not follow it, so a junction still has
+/// `FILE_ATTRIBUTE_REPARSE_POINT` here. Callers must not `read_dir` it.
+pub(crate) fn metadata_is_link(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// A directory that is not a link or a reparse point. Safe to merge.
+pub(crate) fn metadata_is_real_dir(meta: &fs::Metadata) -> bool {
+    meta.is_dir() && !metadata_is_link(meta)
 }
 
 fn stem_and_extension(file_name: &OsStr) -> (&OsStr, Option<&OsStr>) {
@@ -288,7 +312,7 @@ fn ensure_conflicts_dir(dir: &Path) -> Result<(), String> {
     match fs::create_dir(dir) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => match fs::symlink_metadata(dir) {
-            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => Ok(()),
+            Ok(meta) if metadata_is_real_dir(&meta) => Ok(()),
             Ok(_) => Err(format!("{} exists and is not a folder", dir.display())),
             Err(err) => Err(format!("could not open {}: {err}", dir.display())),
         },
@@ -300,7 +324,7 @@ fn relocate_file(src: &Path, dst: &Path) -> io::Result<()> {
     // `same_volume` says no when it cannot tell. Copying then is safe.
     // A rename that still crosses a mount (a folder mounted inside a drive)
     // falls through to the copy path; the failed rename has not moved `src`.
-    if crate::script_runs::same_volume(src, dst) {
+    if !cross_volume(src, dst) {
         match crate::action_plan::rename_new(src, dst) {
             Err(err) if err.kind() == io::ErrorKind::CrossesDevices => copy_verify_delete(src, dst),
             other => other,
@@ -310,9 +334,184 @@ fn relocate_file(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
+fn cross_volume(src: &Path, dst: &Path) -> bool {
+    #[cfg(test)]
+    if FORCE_CROSS_VOLUME.with(std::cell::Cell::get) {
+        return true;
+    }
+    !crate::script_runs::same_volume(src, dst)
+}
+
+/// Move or copy `src` to `dst` without replacing a name that is already there.
+///
+/// A file on the same volume is `rename_new` (no overwrite). Another volume,
+/// and every copy, is an exclusive create, a length check, then (for a move)
+/// deletion of the original. A symlink or a Windows reparse point is created
+/// again as a link and is not followed, including when the target is missing.
+/// If the link cannot be created, `src` stays and this returns the error.
+/// A real directory is renamed whole on the same volume, or copied file by
+/// file with the same length check. A failed copy removes only the partial
+/// destination and leaves `src`.
+pub(crate) fn transfer_no_replace(src: &Path, dst: &Path, is_move: bool) -> io::Result<()> {
+    if path_occupied(dst) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists", dst.display()),
+        ));
+    }
+    let meta = fs::symlink_metadata(src)?;
+    if metadata_is_link(&meta) {
+        return transfer_link(src, dst, is_move);
+    }
+    if metadata_is_real_dir(&meta) {
+        return transfer_directory(src, dst, is_move);
+    }
+    if is_move {
+        relocate_file(src, dst)
+    } else {
+        copy_verified(src, dst)
+    }
+}
+
+fn transfer_link(src: &Path, dst: &Path, is_move: bool) -> io::Result<()> {
+    recreate_link(src, dst)?;
+    if !is_move {
+        return Ok(());
+    }
+    if let Err(err) = remove_link(src) {
+        let _ = remove_link(dst);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn recreate_link(src: &Path, dst: &Path) -> io::Result<()> {
+    let target = fs::read_link(src)?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&target, dst)
+    }
+    #[cfg(windows)]
+    {
+        let meta = fs::symlink_metadata(src)?;
+        if meta.is_dir() {
+            std::os::windows::fs::symlink_dir(&target, dst)
+        } else {
+            std::os::windows::fs::symlink_file(&target, dst)
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, dst);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this system cannot create a link",
+        ))
+    }
+}
+
+fn remove_link(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    if meta.is_dir() {
+        return fs::remove_dir(path);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+    }
+    fs::remove_file(path)
+}
+
+fn transfer_directory(src: &Path, dst: &Path, is_move: bool) -> io::Result<()> {
+    if is_move && !cross_volume(src, dst) {
+        match crate::action_plan::rename_new(src, dst) {
+            Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {}
+            other => return other,
+        }
+    }
+    copy_tree_exclusive(src, dst)?;
+    if !is_move {
+        return Ok(());
+    }
+    let mut deleted = false;
+    match remove_tree(src, &mut deleted) {
+        Ok(()) => Ok(()),
+        Err(err) if !deleted => {
+            let mut rolled = false;
+            let _ = remove_tree(dst, &mut rolled);
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn copy_tree_exclusive(src: &Path, dst: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    if metadata_is_link(&meta) {
+        return recreate_link(src, dst);
+    }
+    if metadata_is_real_dir(&meta) {
+        fs::create_dir(dst)?;
+        if let Err(err) = copy_children(src, dst) {
+            let mut deleted = false;
+            let _ = remove_tree(dst, &mut deleted);
+            return Err(err);
+        }
+        return Ok(());
+    }
+    copy_verified(src, dst)
+}
+
+fn copy_children(src: &Path, dst: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        copy_tree_exclusive(&entry.path(), &dst.join(entry.file_name()))?;
+    }
+    Ok(())
+}
+
+/// Removes `path` without following a link or a reparse point.
+///
+/// `deleted` becomes true once any name has been removed, so a caller that
+/// fails part-way does not also delete the copy it already verified.
+pub(crate) fn remove_tree(path: &Path, deleted: &mut bool) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if metadata_is_link(&meta) {
+        remove_link(path)?;
+        *deleted = true;
+        return Ok(());
+    }
+    if metadata_is_real_dir(&meta) {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(path)? {
+            names.push(entry?.path());
+        }
+        for child in names {
+            remove_tree(&child, deleted)?;
+        }
+        fs::remove_dir(path)?;
+        *deleted = true;
+        return Ok(());
+    }
+    fs::remove_file(path)?;
+    *deleted = true;
+    Ok(())
+}
+
 /// `fs_engine::move_path` renames over an existing file and does not check
 /// the copied length, so a conflict move does not use it.
 fn copy_verify_delete(src: &Path, dst: &Path) -> io::Result<()> {
+    copy_verified(src, dst)?;
+    match fs::remove_file(src) {
+        Ok(()) => Ok(()),
+        // Already gone: the checked copy is the file now.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => rollback_copy(dst, err),
+    }
+}
+
+fn copy_verified(src: &Path, dst: &Path) -> io::Result<()> {
     let src_len = fs::symlink_metadata(src)?.len();
     let copied = copy_exclusive(src, dst)?;
     let dst_len = match fs::symlink_metadata(dst) {
@@ -327,12 +526,7 @@ fn copy_verify_delete(src: &Path, dst: &Path) -> io::Result<()> {
             )),
         );
     }
-    match fs::remove_file(src) {
-        Ok(()) => Ok(()),
-        // Already gone: the checked copy is the file now.
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => rollback_copy(dst, err),
-    }
+    Ok(())
 }
 
 fn copy_exclusive(src: &Path, dst: &Path) -> io::Result<u64> {
@@ -357,6 +551,10 @@ fn lengths_match(src_len: u64, copied: u64, dst_len: u64) -> bool {
     if size_check_forced_bad() {
         return false;
     }
+    #[cfg(test)]
+    if length_check_deferred_fail() {
+        return false;
+    }
     copied == src_len && dst_len == src_len
 }
 
@@ -370,6 +568,10 @@ fn rollback_copy(dst: &Path, err: io::Error) -> io::Result<()> {
     }
 }
 
+/// Compare on the caller's thread. A fixed buffer, and stop at the first
+/// differing byte, so a large pair does not have to be read to the end.
+/// Moving this off the UI thread would thread the conflict window's state
+/// through a worker; that stays out of this pass.
 fn same_bytes(left: &Path, right: &Path) -> io::Result<bool> {
     let mut a = File::open(left)?;
     let mut b = File::open(right)?;
@@ -396,7 +598,11 @@ fn read_chunk(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     while filled < buf.len() {
         match file.read(&mut buf[filled..]) {
             Ok(0) => break,
-            Ok(n) => filled += n,
+            Ok(n) => {
+                filled += n;
+                #[cfg(test)]
+                BYTES_COMPARED.with(|slot| slot.set(slot.get().saturating_add(n as u64)));
+            }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err),
         }
@@ -409,6 +615,12 @@ thread_local! {
     /// Bit 0: pretend the source has no creation time. Bit 1: the destination.
     static MISSING_CREATED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     static FORCE_SIZE_MISMATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Pretend the two paths are on different volumes, so the copy path runs.
+    static FORCE_CROSS_VOLUME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Successful length checks still to allow before one forced failure.
+    /// `u32::MAX` means do not force a failure.
+    static LENGTH_SKIPS: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+    static BYTES_COMPARED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -423,6 +635,74 @@ fn created_forced_missing(side: Side) -> bool {
 #[cfg(test)]
 fn size_check_forced_bad() -> bool {
     FORCE_SIZE_MISMATCH.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn length_check_deferred_fail() -> bool {
+    LENGTH_SKIPS.with(|slot| {
+        let left = slot.get();
+        if left == u32::MAX {
+            false
+        } else if left == 0 {
+            slot.set(u32::MAX);
+            true
+        } else {
+            slot.set(left - 1);
+            false
+        }
+    })
+}
+
+/// The next transfers use the other-volume copy, even on one disk.
+#[cfg(test)]
+pub struct ForceCrossVolume {
+    _private: (),
+}
+
+#[cfg(test)]
+impl ForceCrossVolume {
+    pub fn arm() -> Self {
+        FORCE_CROSS_VOLUME.with(|slot| slot.set(true));
+        Self { _private: () }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForceCrossVolume {
+    fn drop(&mut self) {
+        FORCE_CROSS_VOLUME.with(|slot| slot.set(false));
+    }
+}
+
+/// Let `successes` length checks pass, then fail the next one.
+#[cfg(test)]
+pub struct FailCopyLengthAfter {
+    _private: (),
+}
+
+#[cfg(test)]
+impl FailCopyLengthAfter {
+    pub fn successes(n: u32) -> Self {
+        LENGTH_SKIPS.with(|slot| slot.set(n));
+        Self { _private: () }
+    }
+}
+
+#[cfg(test)]
+impl Drop for FailCopyLengthAfter {
+    fn drop(&mut self) {
+        LENGTH_SKIPS.with(|slot| slot.set(u32::MAX));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn reset_bytes_compared() {
+    BYTES_COMPARED.with(|slot| slot.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn bytes_compared() -> u64 {
+    BYTES_COMPARED.with(std::cell::Cell::get)
 }
 
 /// Pretend a path has no creation time, so [`decide`] falls back to modified time.
@@ -911,6 +1191,29 @@ mod tests {
                 "the failed copy was left in .conflicts"
             );
         }
+    }
+
+    #[test]
+    fn a_difference_stops_before_the_rest_of_the_file_is_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source.txt");
+        let dest = tmp.path().join("dest.txt");
+        let mut body = vec![7u8; 200_000];
+        body[10] = 1;
+        fs::write(&source, &body).unwrap();
+        body[10] = 2;
+        fs::write(&dest, &body).unwrap();
+        let when = at_secs(1_700_000_000);
+        set_mtime(&source, when);
+        set_mtime(&dest, when);
+        reset_bytes_compared();
+        let outcome = decide(&source, &dest, false).unwrap();
+        assert!(matches!(outcome, AutoOutcome::KeepBoth { .. }));
+        let read = bytes_compared();
+        assert!(
+            read < 200_000,
+            "compared {read} bytes instead of stopping at the first difference"
+        );
     }
 
     #[test]
