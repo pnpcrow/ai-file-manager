@@ -551,17 +551,19 @@ fn remove_copy(path: &Path) -> Result<(), ()> {
     crate::conflict_resolve::remove_tree(path, &mut deleted).map_err(|_| ())
 }
 
-/// A regular file written by the failed second step is in the way. It is not
-/// the parked original. Removing it lets that original take its name back.
+/// Put the parked file back when `original` is free.
+///
+/// A partial file this call created with `create_new` is removed by that
+/// copy before this runs. A name that is already taken — including a file
+/// that appeared from outside, which is `AlreadyExists` — is not deleted
+/// and not overwritten. The parked file stays in `.conflicts` and the
+/// error is the one [`abandon_place`] already reports.
 fn restore_over_partial(parked: &Path, original: &Path) -> Result<(), CopyReport> {
-    if let Ok(meta) = fs::symlink_metadata(original) {
-        if !meta.is_file() || is_link_like(&meta) {
-            return Err(CopyReport::from(format!(
-                "{} is in the way",
-                original.display()
-            )));
-        }
-        fs::remove_file(original).map_err(io_report)?;
+    if fs::symlink_metadata(original).is_ok() {
+        return Err(CopyReport::from(format!(
+            "{} is in the way",
+            original.display()
+        )));
     }
     transfer_no_replace(parked, original, true).map_err(|err| {
         CopyReport::from(format!(
@@ -718,8 +720,12 @@ fn io_report(err: io::Error) -> CopyReport {
     CopyReport::from(err.to_string())
 }
 
-/// The next source-win place fails once, after the loser is parked. A partial
-/// file is left at the destination so the restore has to remove it.
+/// The next source-win place fails once, after the loser is parked.
+///
+/// The failure creates its partial with `create_new` and removes that file
+/// only while the path still names it, so the parked loser can return.
+/// [`FailNextPlace::arm_with_outside_file`] writes a different file first.
+/// That file is not this call's, and the place must leave it alone.
 #[cfg(test)]
 pub struct FailNextPlace {
     _private: (),
@@ -728,6 +734,7 @@ pub struct FailNextPlace {
 #[cfg(test)]
 thread_local! {
     static FAIL_PLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PLANT_OUTSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -736,12 +743,19 @@ impl FailNextPlace {
         FAIL_PLACE.with(|slot| slot.set(true));
         Self { _private: () }
     }
+
+    /// Plant a file this call did not create, then fail the place.
+    pub fn arm_with_outside_file() -> Self {
+        PLANT_OUTSIDE.with(|slot| slot.set(true));
+        Self::arm()
+    }
 }
 
 #[cfg(test)]
 impl Drop for FailNextPlace {
     fn drop(&mut self) {
         FAIL_PLACE.with(|slot| slot.set(false));
+        PLANT_OUTSIDE.with(|slot| slot.set(false));
     }
 }
 
@@ -753,7 +767,14 @@ fn fail_place_now(dest: &Path) -> bool {
                 return false;
             }
             slot.set(false);
-            let _ = fs::write(dest, b"partial");
+            if PLANT_OUTSIDE.with(std::cell::Cell::get) {
+                PLANT_OUTSIDE.with(|slot| slot.set(false));
+                // Not `create_new`: this is someone else's file.
+                let _ = fs::write(dest, b"from-outside");
+            }
+            // Our own partial, if the name was free, is created and removed
+            // here. `AlreadyExists` does not delete the file above.
+            let _ = crate::conflict_resolve::discard_new_file(dest);
             true
         })
     }
@@ -1142,6 +1163,42 @@ mod tests {
             !dest.parent().unwrap().join(CONFLICTS_DIR_NAME).exists(),
             "the empty .conflicts folder was left behind"
         );
+    }
+
+    /// A file that appears on the old name from outside is not this call's
+    /// partial. It stays, and the winning file is not moved away.
+    #[test]
+    fn an_outside_file_at_the_original_name_is_kept_and_the_winner_stays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (source, dest) = pair(tmp.path(), b"newer", 1_800_000_000, b"older", 1_700_000_000);
+        let _fail = FailNextPlace::arm_with_outside_file();
+        let mut book = Book::default();
+        let err = apply_one(&source, &dest, true, false, &mut book).unwrap_err();
+        assert!(err.contains("in the way"), "{err}");
+        assert_eq!(fs::read(&source).unwrap(), b"newer");
+        assert_eq!(fs::read(&dest).unwrap(), b"from-outside");
+        assert_eq!(conflicts_body(dest.parent().unwrap()), b"older");
+        assert!(book.undo.has_work());
+    }
+
+    /// The copy is `create_new`, then the length check fails. That partial
+    /// is this call's file, so it is removed and the parked loser returns.
+    #[test]
+    fn a_partial_file_this_call_created_is_removed_after_the_copy_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (source, dest) = pair(tmp.path(), b"newer", 1_800_000_000, b"older", 1_700_000_000);
+        let _cross = crate::conflict_resolve::ForceCrossVolume::arm();
+        let _len = crate::conflict_resolve::FailCopyLengthAfter::successes(1);
+        let mut book = Book::default();
+        let err = apply_one(&source, &dest, true, false, &mut book).unwrap_err();
+        assert!(err.to_string().contains("size"), "{err}");
+        assert_eq!(fs::read(&source).unwrap(), b"newer");
+        assert_eq!(fs::read(&dest).unwrap(), b"older");
+        assert!(
+            !dest.parent().unwrap().join(CONFLICTS_DIR_NAME).exists(),
+            "the partial copy was left behind"
+        );
+        assert!(!book.undo.has_work());
     }
 
     #[test]

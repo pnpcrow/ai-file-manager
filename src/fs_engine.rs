@@ -4555,6 +4555,38 @@ impl EntryStamp {
         })
     }
 
+    /// Identity of a file this process already has open. The id comes from
+    /// that handle, not from looking the path up again.
+    #[cfg(unix)]
+    pub(crate) fn from_open_file(file: &fs::File) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata().ok()?;
+        Some(Self {
+            key: Some(EntryKey::DevIno(meta.dev(), meta.ino())),
+            size: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+
+    /// Identity of a file this process already has open. The id comes from
+    /// that handle, not from looking the path up again.
+    #[cfg(windows)]
+    pub(crate) fn from_open_file(file: &fs::File) -> Option<Self> {
+        let key = file_id_key(file)?;
+        let meta = file.metadata().ok();
+        Some(Self {
+            key: Some(key),
+            size: meta.as_ref().map(|meta| meta.len()).unwrap_or(0),
+            modified: meta.as_ref().and_then(|meta| meta.modified().ok()),
+        })
+    }
+
+    /// No handle identity on this platform. Callers then leave the name alone.
+    #[cfg(not(any(unix, windows)))]
+    pub(crate) fn from_open_file(_file: &fs::File) -> Option<Self> {
+        None
+    }
+
     /// A device and inode, or a Windows file id. Size and modified time are
     /// not this. An overwrite needs it.
     pub(crate) fn has_identity(&self) -> bool {

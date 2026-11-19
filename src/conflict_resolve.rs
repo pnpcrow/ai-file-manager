@@ -369,7 +369,7 @@ pub(crate) fn transfer_no_replace(src: &Path, dst: &Path, is_move: bool) -> io::
     if is_move {
         relocate_file(src, dst)
     } else {
-        copy_verified(src, dst)
+        copy_verified(src, dst).map(|_| ())
     }
 }
 
@@ -378,8 +378,9 @@ fn transfer_link(src: &Path, dst: &Path, is_move: bool) -> io::Result<()> {
     if !is_move {
         return Ok(());
     }
+    let created = crate::fs_engine::EntryStamp::capture(dst);
     if let Err(err) = remove_link(src) {
-        let _ = remove_link(dst);
+        remove_created_link(dst, created.as_ref());
         return Err(err);
     }
     Ok(())
@@ -431,6 +432,7 @@ fn transfer_directory(src: &Path, dst: &Path, is_move: bool) -> io::Result<()> {
         }
     }
     copy_tree_exclusive(src, dst)?;
+    let created = crate::fs_engine::EntryStamp::capture(dst);
     if !is_move {
         return Ok(());
     }
@@ -438,8 +440,7 @@ fn transfer_directory(src: &Path, dst: &Path, is_move: bool) -> io::Result<()> {
     match remove_tree(src, &mut deleted) {
         Ok(()) => Ok(()),
         Err(err) if !deleted => {
-            let mut rolled = false;
-            let _ = remove_tree(dst, &mut rolled);
+            remove_created_tree(dst, created.as_ref());
             Err(err)
         }
         Err(err) => Err(err),
@@ -453,14 +454,14 @@ fn copy_tree_exclusive(src: &Path, dst: &Path) -> io::Result<()> {
     }
     if metadata_is_real_dir(&meta) {
         fs::create_dir(dst)?;
+        let created = crate::fs_engine::EntryStamp::capture(dst);
         if let Err(err) = copy_children(src, dst) {
-            let mut deleted = false;
-            let _ = remove_tree(dst, &mut deleted);
+            remove_created_tree(dst, created.as_ref());
             return Err(err);
         }
         return Ok(());
     }
-    copy_verified(src, dst)
+    copy_verified(src, dst).map(|_| ())
 }
 
 fn copy_children(src: &Path, dst: &Path) -> io::Result<()> {
@@ -502,48 +503,112 @@ pub(crate) fn remove_tree(path: &Path, deleted: &mut bool) -> io::Result<()> {
 /// `fs_engine::move_path` renames over an existing file and does not check
 /// the copied length, so a conflict move does not use it.
 fn copy_verify_delete(src: &Path, dst: &Path) -> io::Result<()> {
-    copy_verified(src, dst)?;
+    let created = copy_verified(src, dst)?;
     match fs::remove_file(src) {
         Ok(()) => Ok(()),
         // Already gone: the checked copy is the file now.
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => rollback_copy(dst, err),
+        Err(err) => {
+            // The copy is ours only while the path still names it. A file
+            // that took the name after the check stays.
+            let _ = remove_created_file(dst, created.as_ref());
+            Err(err)
+        }
     }
 }
 
-fn copy_verified(src: &Path, dst: &Path) -> io::Result<()> {
+fn copy_verified(src: &Path, dst: &Path) -> io::Result<Option<crate::fs_engine::EntryStamp>> {
     let src_len = fs::symlink_metadata(src)?.len();
-    let copied = copy_exclusive(src, dst)?;
+    let (copied, created) = copy_exclusive(src, dst)?;
     let dst_len = match fs::symlink_metadata(dst) {
         Ok(meta) => meta.len(),
-        Err(err) => return rollback_copy(dst, err),
+        Err(err) => return Err(drop_partial(dst, created.as_ref(), err)),
     };
     if !lengths_match(src_len, copied, dst_len) {
-        return rollback_copy(
+        return Err(drop_partial(
             dst,
+            created.as_ref(),
             io::Error::other(format!(
                 "copied size does not match the original (original {src_len} bytes, wrote {copied}, copy is {dst_len})"
             )),
-        );
+        ));
     }
-    Ok(())
+    Ok(created)
 }
 
-fn copy_exclusive(src: &Path, dst: &Path) -> io::Result<u64> {
+fn copy_exclusive(
+    src: &Path,
+    dst: &Path,
+) -> io::Result<(u64, Option<crate::fs_engine::EntryStamp>)> {
     let mut input = File::open(src)?;
     // `create_new` fails without replacing a name that appeared after the
-    // free-path check. Only a file this call created is removed below.
-    let mut output = OpenOptions::new().write(true).create_new(true).open(dst)?;
+    // free-path check. The remove below runs only for the file this open
+    // created, and only while the path still names that file.
+    let output = OpenOptions::new().write(true).create_new(true).open(dst)?;
+    let created = crate::fs_engine::EntryStamp::from_open_file(&output);
     let copied = (|| {
+        let mut output = output;
         let n = io::copy(&mut input, &mut output)?;
         output.sync_all()?;
         Ok(n)
     })();
-    if copied.is_err() {
-        drop(output);
-        let _ = fs::remove_file(dst);
+    match copied {
+        Ok(n) => Ok((n, created)),
+        Err(err) => Err(drop_partial(dst, created.as_ref(), err)),
     }
-    copied
+}
+
+/// Removes `path` when it is still the file `create_new` opened.
+/// A different file, or a file whose id was not read, stays.
+fn remove_created_file(
+    path: &Path,
+    created: Option<&crate::fs_engine::EntryStamp>,
+) -> io::Result<()> {
+    let Some(created) = created else {
+        return Ok(());
+    };
+    if !created.has_identity() || !created.same_file(path) {
+        return Ok(());
+    }
+    fs::remove_file(path)
+}
+
+fn drop_partial(
+    dst: &Path,
+    created: Option<&crate::fs_engine::EntryStamp>,
+    err: io::Error,
+) -> io::Error {
+    match remove_created_file(dst, created) {
+        Ok(()) => err,
+        Err(cleanup) => io::Error::other(format!(
+            "{err}; also could not remove the incomplete copy {}: {cleanup}",
+            dst.display()
+        )),
+    }
+}
+
+/// `create_new`, then remove that file only if the path still names it.
+/// `AlreadyExists` leaves the existing file untouched.
+#[cfg(test)]
+pub(crate) fn discard_new_file(path: &Path) -> io::Result<()> {
+    let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let created = crate::fs_engine::EntryStamp::from_open_file(&file);
+    let removed = remove_created_file(path, created.as_ref());
+    drop(file);
+    removed
+}
+
+fn remove_created_tree(path: &Path, created: Option<&crate::fs_engine::EntryStamp>) {
+    if created.is_some_and(|stamp| stamp.has_identity() && stamp.same_file(path)) {
+        let mut deleted = false;
+        let _ = remove_tree(path, &mut deleted);
+    }
+}
+
+fn remove_created_link(path: &Path, created: Option<&crate::fs_engine::EntryStamp>) {
+    if created.is_some_and(|stamp| stamp.has_identity() && stamp.same_file(path)) {
+        let _ = remove_link(path);
+    }
 }
 
 fn lengths_match(src_len: u64, copied: u64, dst_len: u64) -> bool {
@@ -556,16 +621,6 @@ fn lengths_match(src_len: u64, copied: u64, dst_len: u64) -> bool {
         return false;
     }
     copied == src_len && dst_len == src_len
-}
-
-fn rollback_copy(dst: &Path, err: io::Error) -> io::Result<()> {
-    match fs::remove_file(dst) {
-        Ok(()) => Err(err),
-        Err(cleanup) => Err(io::Error::other(format!(
-            "{err}; also could not remove the incomplete copy {}: {cleanup}",
-            dst.display()
-        ))),
-    }
 }
 
 /// Compare on the caller's thread. A fixed buffer, and stop at the first
