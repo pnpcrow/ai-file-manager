@@ -1134,6 +1134,176 @@ impl I18n {
         ])
     }
 
+    /// Conflict-window button that keeps the file winning by the chosen date.
+    pub fn conflict_auto_resolve_button(&self) -> &'static str {
+        self.pick([
+            "알아서 하기",
+            "Resolve for me",
+            "おまかせ",
+            "交给我处理",
+            "Resolver por mí",
+            "Für mich entscheiden",
+        ])
+    }
+
+    /// What the button does: the loser is moved into `.conflicts`, not deleted.
+    pub fn conflict_auto_resolve_hint(&self) -> &'static str {
+        self.pick([
+            "설정한 기준으로 이기는 파일을 남기고, 진 파일은 지우지 않고 .conflicts 폴더로 옮깁니다.",
+            "Keeps the file that wins by the criterion you set, and moves the other into the .conflicts folder instead of deleting it.",
+            "設定した基準で残すファイルを決め、外れたファイルは削除せず .conflicts フォルダーへ移します。",
+            "按您设定的标准保留胜出的文件。落选的文件不会删除，而是移到 .conflicts 文件夹。",
+            "Conserva el archivo que gana según el criterio elegido y mueve el otro a la carpeta .conflicts, sin borrarlo.",
+            "Behält die Datei, die nach dem gewählten Kriterium gewinnt, und verschiebt die andere in den Ordner .conflicts, statt sie zu löschen.",
+        ])
+    }
+
+    /// How many losing files were moved into `.conflicts`.
+    pub fn conflict_auto_moved_notice(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("{n}개를 .conflicts로 옮겼어요"),
+            Language::English => format!("Moved {n} file(s) into .conflicts"),
+            Language::Japanese => format!("{n}件を .conflicts へ移しました"),
+            Language::ChineseSimplified => format!("已将 {n} 个移到 .conflicts"),
+            Language::Spanish => format!("Se movieron {n} archivo(s) a .conflicts"),
+            Language::German => format!("{n} Datei(en) nach .conflicts verschoben"),
+        }
+    }
+
+    /// How many conflicts were skipped because the two files have the same contents.
+    pub fn conflict_auto_skipped_same(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("내용이 같아서 {n}개는 건너뛰었어요"),
+            Language::English => format!("Skipped {n} because the contents are the same"),
+            Language::Japanese => format!("内容が同じなので {n}件は飛ばしました"),
+            Language::ChineseSimplified => format!("内容相同，已跳过 {n} 个"),
+            Language::Spanish => format!("Se omitieron {n} porque el contenido es el mismo"),
+            Language::German => format!("{n} übersprungen, weil der Inhalt gleich ist"),
+        }
+    }
+
+    /// How many pairs were both kept: same date, different contents.
+    pub fn conflict_auto_kept_both(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("날짜는 같은데 내용이 달라 {n}개는 둘 다 남겼어요"),
+            Language::English => {
+                format!("Kept both for {n}: the dates match, but the contents differ")
+            }
+            Language::Japanese => {
+                format!("日付は同じで内容が違うため、{n}件は両方残しました")
+            }
+            Language::ChineseSimplified => format!("日期相同但内容不同，{n} 个都保留了"),
+            Language::Spanish => {
+                format!("Se conservaron ambos en {n}: la fecha coincide, pero el contenido no")
+            }
+            Language::German => {
+                format!("Bei {n} beide behalten: das Datum ist gleich, der Inhalt nicht")
+            }
+        }
+    }
+
+    /// How many files were compared by modified time because the created time was unreadable.
+    pub fn conflict_auto_created_fallback(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("만든 날짜를 읽지 못해 {n}개는 수정 날짜로 대신했어요"),
+            Language::English => {
+                format!("Used the modified date for {n} because the created date could not be read")
+            }
+            Language::Japanese => format!("作成日を読めなかった {n}件は更新日で比べました"),
+            Language::ChineseSimplified => format!("有 {n} 个读不到创建日期，已改用修改日期"),
+            Language::Spanish => {
+                format!("En {n} no se pudo leer la fecha de creación y se usó la de modificación")
+            }
+            Language::German => format!(
+                "Bei {n} ließ sich das Erstelldatum nicht lesen, daher wurde das Änderungsdatum verwendet"
+            ),
+        }
+    }
+
+    /// Opens the `.conflicts` folder the losing files were moved into.
+    pub fn conflict_open_conflicts_folder(&self) -> &'static str {
+        self.pick([
+            ".conflicts 폴더 열기",
+            "Open .conflicts folder",
+            ".conflicts フォルダーを開く",
+            "打开 .conflicts 文件夹",
+            "Abrir carpeta .conflicts",
+            "Ordner .conflicts öffnen",
+        ])
+    }
+
+    /// Undoes the last “resolve for me” pass.
+    pub fn conflict_undo_last(&self) -> &'static str {
+        self.pick([
+            "이전 충돌 정리 취소",
+            "Undo last conflict cleanup",
+            "直前の競合整理を取り消す",
+            "撤销上次冲突整理",
+            "Deshacer la última limpieza de conflictos",
+            "Letzte Konfliktbereinigung rückgängig machen",
+        ])
+    }
+
+    /// How many files the undo put back.
+    pub fn conflict_undo_done(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("{n}개를 원래 자리로 되돌렸어요"),
+            Language::English => format!("Put {n} file(s) back"),
+            Language::Japanese => format!("{n}件を元の場所に戻しました"),
+            Language::ChineseSimplified => format!("已将 {n} 个放回原处"),
+            Language::Spanish => format!("Se devolvieron {n} archivo(s) a su sitio"),
+            Language::German => format!("{n} Datei(en) zurück an den ursprünglichen Ort gelegt"),
+        }
+    }
+
+    /// Settings label for [`crate::config::ConflictCriterion`].
+    pub fn setting_conflict_criterion_label(&self) -> &'static str {
+        self.pick([
+            "알아서 하기 기준",
+            "Criterion for Resolve for me",
+            "おまかせの基準",
+            "“交给我处理”的标准",
+            "Criterio de Resolver por mí",
+            "Kriterium für „Für mich entscheiden“",
+        ])
+    }
+
+    /// [`crate::config::ConflictCriterion::Modified`].
+    pub fn setting_conflict_criterion_modified(&self) -> &'static str {
+        self.pick([
+            "수정 날짜가 최신인 쪽",
+            "The one with the newer modified date",
+            "更新日が新しいほう",
+            "修改日期较新的一方",
+            "La fecha de modificación más reciente",
+            "Das neuere Änderungsdatum",
+        ])
+    }
+
+    /// [`crate::config::ConflictCriterion::Created`].
+    pub fn setting_conflict_criterion_created(&self) -> &'static str {
+        self.pick([
+            "만든 날짜가 최신인 쪽",
+            "The one with the newer created date",
+            "作成日が新しいほう",
+            "创建日期较新的一方",
+            "La fecha de creación más reciente",
+            "Das neuere Erstelldatum",
+        ])
+    }
+
+    /// Created dates can change on copy and some file systems cannot read them.
+    pub fn setting_conflict_criterion_help(&self) -> &'static str {
+        self.pick([
+            "만든 날짜는 복사하면 바뀔 수 있고, 일부 파일 시스템에서는 읽지 못할 수 있어요.",
+            "A created date can change when a file is copied, and some file systems cannot read it.",
+            "作成日はコピーすると変わることがあり、一部のファイルシステムでは読めないことがあります。",
+            "创建日期在复制后可能改变，而且有些文件系统读不到。",
+            "La fecha de creación puede cambiar al copiar, y algunos sistemas de archivos no pueden leerla.",
+            "Das Erstelldatum kann sich beim Kopieren ändern, und manche Dateisysteme können es nicht lesen.",
+        ])
+    }
+
     pub fn needle3_local_features(&self) -> &'static str {
         self.pick([
             "로컬 AI 기능 설치",
@@ -3750,6 +3920,71 @@ mod u2_tests {
                 into_itself[index],
                 "{lang:?}"
             );
+        }
+    }
+
+    /// Every “resolve for me” phrase is filled in for all six languages, and
+    /// the counted notices include the count.
+    #[test]
+    fn conflict_auto_phrases_are_filled_in_every_language() {
+        let mut buttons = Vec::new();
+        for lang in ALL {
+            let i = I18n::new(lang);
+            let statics = [
+                i.conflict_auto_resolve_button(),
+                i.conflict_auto_resolve_hint(),
+                i.conflict_open_conflicts_folder(),
+                i.conflict_undo_last(),
+                i.setting_conflict_criterion_label(),
+                i.setting_conflict_criterion_modified(),
+                i.setting_conflict_criterion_created(),
+                i.setting_conflict_criterion_help(),
+            ];
+            for text in statics {
+                assert!(!text.trim().is_empty(), "{lang:?}");
+            }
+            assert!(
+                i.conflict_auto_resolve_hint().contains(".conflicts"),
+                "{lang:?}"
+            );
+            assert!(
+                i.conflict_open_conflicts_folder().contains(".conflicts"),
+                "{lang:?}"
+            );
+            for (text, needle) in [
+                (i.conflict_auto_moved_notice(3), ".conflicts"),
+                (i.conflict_auto_skipped_same(3), "3"),
+                (i.conflict_auto_kept_both(3), "3"),
+                (i.conflict_auto_created_fallback(3), "3"),
+                (i.conflict_undo_done(3), "3"),
+            ] {
+                assert!(!text.trim().is_empty(), "{lang:?}: {text}");
+                assert!(text.contains('3'), "{lang:?}: {text}");
+                assert!(text.contains(needle), "{lang:?}: {text}");
+            }
+            buttons.push(i.conflict_auto_resolve_button());
+        }
+        let ko = I18n::new(Language::Korean);
+        assert_eq!(ko.conflict_auto_resolve_button(), "알아서 하기");
+        assert_eq!(ko.conflict_undo_last(), "이전 충돌 정리 취소");
+        assert_eq!(
+            ko.setting_conflict_criterion_modified(),
+            "수정 날짜가 최신인 쪽"
+        );
+        assert_eq!(
+            ko.setting_conflict_criterion_created(),
+            "만든 날짜가 최신인 쪽"
+        );
+        assert!(ko.setting_conflict_criterion_help().contains("복사"));
+        assert!(ko.setting_conflict_criterion_help().contains("파일 시스템"));
+        assert_eq!(
+            ko.conflict_auto_moved_notice(4),
+            "4개를 .conflicts로 옮겼어요"
+        );
+        for (i, a) in buttons.iter().enumerate() {
+            for b in &buttons[i + 1..] {
+                assert_ne!(a, b);
+            }
         }
     }
 }
