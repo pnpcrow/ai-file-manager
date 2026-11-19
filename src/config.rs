@@ -1634,6 +1634,20 @@ fn serialize_exposed<S: serde::Serializer>(
     }
 }
 
+/// Which date “resolve for me” compares when two files conflict.
+///
+/// [`Self::Modified`] is the default. A created date can change when a file is
+/// copied, and some file systems do not report one. A settings file with no
+/// `conflict_auto_criterion` field loads as [`Self::Modified`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ConflictCriterion {
+    /// The file with the newer modified time.
+    #[default]
+    Modified,
+    /// The file with the newer created time.
+    Created,
+}
+
 /// AI settings. Missing fields take their defaults, so the rest of `config.json` stays
 /// loadable when fields are added; removed fields (`needle3_mode`, `needle3_weights_path`)
 /// are ignored. Deserialized through [`AiConfigWire`] so the old `needle3_*` names and the
@@ -1644,6 +1658,8 @@ pub struct AiConfig {
     pub local_ai_enabled: bool,
     pub local_ai_confidence_threshold: f32,
     pub local_ai_auto_conflict_check: bool,
+    /// See [`ConflictCriterion`]. Missing in files saved before it existed.
+    pub conflict_auto_criterion: ConflictCriterion,
 
     pub large_ai_enabled: bool,
     /// The script connection (`routes.script`) seen as the old single-provider fields, so
@@ -1751,6 +1767,8 @@ struct AiConfigWire {
     needle3_confidence_threshold: Option<f32>,
     local_ai_auto_conflict_check: Option<bool>,
     needle3_auto_conflict_check: Option<bool>,
+    /// Absent in files saved before the criterion existed.
+    conflict_auto_criterion: Option<ConflictCriterion>,
 
     large_ai_enabled: bool,
     large_ai_provider: LargeAiProviderType,
@@ -1785,6 +1803,7 @@ impl Default for AiConfigWire {
             needle3_confidence_threshold: None,
             local_ai_auto_conflict_check: None,
             needle3_auto_conflict_check: None,
+            conflict_auto_criterion: None,
             large_ai_enabled: d.large_ai_enabled,
             large_ai_provider: d.large_ai_provider,
             endpoint_url: d.endpoint_url,
@@ -1822,6 +1841,9 @@ impl From<AiConfigWire> for AiConfig {
                 .local_ai_auto_conflict_check
                 .or(w.needle3_auto_conflict_check)
                 .unwrap_or(d.local_ai_auto_conflict_check),
+            conflict_auto_criterion: w
+                .conflict_auto_criterion
+                .unwrap_or(d.conflict_auto_criterion),
             large_ai_enabled: w.large_ai_enabled,
             large_ai_provider: w.large_ai_provider,
             endpoint_url: w.endpoint_url,
@@ -1854,6 +1876,7 @@ impl Default for AiConfig {
             local_ai_enabled: true,
             local_ai_confidence_threshold: 0.65,
             local_ai_auto_conflict_check: true,
+            conflict_auto_criterion: ConflictCriterion::Modified,
             large_ai_enabled: true,
             large_ai_provider: LargeAiProviderType::BuiltInSmartSynthesizer,
             endpoint_url: OLD_DEFAULT_ENDPOINT.to_string(),
@@ -3870,5 +3893,87 @@ mod tests {
         assert_eq!(cfg.save_blocked_for.as_deref(), Some(path.as_path()));
         assert!(cfg.save_to(&path).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"{ broken");
+    }
+
+    /// The conflict-date criterion defaults to modified time, including in a
+    /// settings file that never had the field, and a saved choice is read back.
+    #[test]
+    fn conflict_criterion_defaults_when_missing_and_roundtrips() {
+        assert_eq!(
+            AiConfig::default().conflict_auto_criterion,
+            ConflictCriterion::Modified
+        );
+        assert_eq!(ConflictCriterion::default(), ConflictCriterion::Modified);
+
+        let bare: AiConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(bare.conflict_auto_criterion, ConflictCriterion::Modified);
+        assert!(bare.local_ai_auto_conflict_check);
+
+        let old = r#"{"local_ai_enabled":false,"local_ai_auto_conflict_check":false,"local_ai_confidence_threshold":0.4}"#;
+        let loaded: AiConfig = serde_json::from_str(old).unwrap();
+        assert!(!loaded.local_ai_enabled);
+        assert!(!loaded.local_ai_auto_conflict_check);
+        assert!((loaded.local_ai_confidence_threshold - 0.4).abs() < f32::EPSILON);
+        assert_eq!(loaded.conflict_auto_criterion, ConflictCriterion::Modified);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "language": "Japanese",
+                "ai": {
+                    "config_version": 1,
+                    "local_ai_auto_conflict_check": false
+                }
+            }"#,
+        )
+        .unwrap();
+        let old_file = AppConfig::load_from(&path);
+        assert_eq!(old_file.language, Language::Japanese);
+        assert!(!old_file.ai.local_ai_auto_conflict_check);
+        assert_eq!(
+            old_file.ai.conflict_auto_criterion,
+            ConflictCriterion::Modified
+        );
+        let again = tmp.path().join("again.json");
+        old_file.save_to(&again).unwrap();
+        let kept = AppConfig::load_from(&again);
+        assert_eq!(kept.language, Language::Japanese);
+        assert!(!kept.ai.local_ai_auto_conflict_check);
+        assert_eq!(kept.ai.conflict_auto_criterion, ConflictCriterion::Modified);
+        let saved_old = std::fs::read_to_string(&again).unwrap();
+        assert!(
+            saved_old.contains("\"conflict_auto_criterion\": \"Modified\""),
+            "{saved_old}"
+        );
+
+        for criterion in [ConflictCriterion::Created, ConflictCriterion::Modified] {
+            let cfg = AppConfig {
+                language: Language::English,
+                ai: AiConfig {
+                    local_ai_auto_conflict_check: false,
+                    conflict_auto_criterion: criterion,
+                    ..AiConfig::default()
+                },
+                ..AppConfig::default()
+            };
+            let saved = serde_json::to_string(&cfg).unwrap();
+            assert!(
+                saved.contains(&format!("\"conflict_auto_criterion\":\"{criterion:?}\"")),
+                "{saved}"
+            );
+            let back: AppConfig = serde_json::from_str(&saved).unwrap();
+            assert_eq!(back.language, Language::English);
+            assert!(!back.ai.local_ai_auto_conflict_check);
+            assert_eq!(back.ai.conflict_auto_criterion, criterion);
+
+            let file = tmp.path().join(format!("{criterion:?}.json"));
+            cfg.save_to(&file).unwrap();
+            let from_disk = AppConfig::load_from(&file);
+            assert_eq!(from_disk.language, Language::English);
+            assert!(!from_disk.ai.local_ai_auto_conflict_check);
+            assert_eq!(from_disk.ai.conflict_auto_criterion, criterion);
+        }
     }
 }

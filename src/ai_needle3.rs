@@ -4,7 +4,7 @@ use crate::ai_runtime::{
     BuiltInOrganizeTemplate, ModelInstallerHub,
 };
 use crate::classify::{self, FileFacts, Guess, Progress, Route, Source};
-use crate::config::{AiConfig, FeatureRoute, NoticeHide};
+use crate::config::{AiConfig, ConflictCriterion, FeatureRoute, NoticeHide};
 use crate::fs_engine::{
     compute_checksums, copy_path_recursive, format_bytes, kept_link_copy, lost_link_copy,
     move_path, settled_kept_path, EntryStamp, FileCategory, FileEntry, LinkCopyReclaim,
@@ -2783,6 +2783,22 @@ impl Needle3Engine {
                         &mut ai_cfg.local_ai_auto_conflict_check,
                         i18n.needle3_auto_conflict_check(),
                     );
+                    // Which date “resolve for me” compares. Not an always-apply switch.
+                    ui.add_space(4.0);
+                    ui.label(i18n.setting_conflict_criterion_label());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.radio_value(
+                            &mut ai_cfg.conflict_auto_criterion,
+                            ConflictCriterion::Modified,
+                            i18n.setting_conflict_criterion_modified(),
+                        );
+                        ui.radio_value(
+                            &mut ai_cfg.conflict_auto_criterion,
+                            ConflictCriterion::Created,
+                            i18n.setting_conflict_criterion_created(),
+                        );
+                    });
+                    crate::ui_kit::hint(ui, i18n.setting_conflict_criterion_help());
                 });
                 ui.add_space(6.0);
 
