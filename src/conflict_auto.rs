@@ -441,6 +441,13 @@ fn undo_placed(placed: &Placed) -> Result<usize, ()> {
                     Ok(1)
                 }
                 None => {
+                    // A copy occupies the name the parked file must take back.
+                    // `remove_copy` does not look at parents. Deleting through
+                    // a symlink or a reparse point, then skipping the restore
+                    // in `move_onto_free`, would leave that name empty.
+                    if parent_has_link(&placed.path) {
+                        return Err(());
+                    }
                     remove_copy(&placed.path)?;
                     Ok(1)
                 }
@@ -457,6 +464,9 @@ fn undo_placed(placed: &Placed) -> Result<usize, ()> {
             match restore_to {
                 Some(origin) => move_onto_free(&placed.path, origin)?,
                 None => {
+                    if parent_has_link(&placed.path) {
+                        return Err(());
+                    }
                     let mut deleted = false;
                     crate::conflict_resolve::remove_tree(&placed.path, &mut deleted)
                         .map_err(|_| ())?;
@@ -891,6 +901,16 @@ mod tests {
     #[test]
     fn created_time_source_wins_on_copy_and_on_cut() {
         let tmp = tempfile::tempdir().unwrap();
+        // Wine often cannot report a creation time, or replaces it when the
+        // modified time is written, so birth order cannot be told from mtime.
+        // The test stays enabled: a real Windows volume keeps the creation
+        // time, and these checks run there.
+        if !crate::conflict_resolve::volume_keeps_creation_time(tmp.path()) {
+            eprintln!(
+                "skipped: this volume does not keep a creation time apart from the modified time"
+            );
+            return;
+        }
         let (older, younger) = born_pair(tmp.path(), "older.txt", "younger.txt");
         // The later birth is the source, and its modified time is the earlier one.
         let source = tmp.path().join("src").join("note.txt");
@@ -922,6 +942,16 @@ mod tests {
     #[test]
     fn created_time_dest_wins_on_copy_and_on_cut() {
         let tmp = tempfile::tempdir().unwrap();
+        // Wine often cannot report a creation time, or replaces it when the
+        // modified time is written, so birth order cannot be told from mtime.
+        // The test stays enabled: a real Windows volume keeps the creation
+        // time, and these checks run there.
+        if !crate::conflict_resolve::volume_keeps_creation_time(tmp.path()) {
+            eprintln!(
+                "skipped: this volume does not keep a creation time apart from the modified time"
+            );
+            return;
+        }
         let (older, younger) = born_pair(tmp.path(), "older.txt", "younger.txt");
         let source = tmp.path().join("src").join("note.txt");
         let dest = tmp.path().join("dst").join("note.txt");
@@ -1439,6 +1469,32 @@ mod tests {
         assert!(!elsewhere.join("note.txt").exists());
         assert_eq!(fs::read(&dest).unwrap(), b"newer");
         assert_eq!(conflicts_body(dest.parent().unwrap()), b"older");
+    }
+
+    /// A copy's undo deletes the winner, then puts the parked file back on
+    /// that name. If the destination parent is now a symlink, both steps
+    /// must skip. Deleting the winner first would leave the name empty.
+    #[cfg(unix)]
+    #[test]
+    fn undo_of_a_copy_keeps_the_winner_when_its_parent_is_a_symlink() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let (source, dest) = pair(tmp.path(), b"newer", 1_800_000_000, b"older", 1_700_000_000);
+        let book = run(&source, &dest, false, false);
+        let parent = dest.parent().unwrap();
+        let held = tmp.path().join("held");
+        fs::rename(parent, &held).unwrap();
+        symlink(&held, parent).unwrap();
+        let outcome = undo_pass(book.undo);
+        assert!(
+            !outcome.skipped_names.is_empty(),
+            "{:?}",
+            outcome.skipped_names
+        );
+        assert!(outcome.retry.is_some());
+        assert_eq!(fs::read(held.join("note.txt")).unwrap(), b"newer");
+        assert_eq!(conflicts_body(&held), b"older");
+        assert_eq!(fs::read(&source).unwrap(), b"newer");
     }
 
     #[cfg(unix)]

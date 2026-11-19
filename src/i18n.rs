@@ -1146,15 +1146,17 @@ impl I18n {
         ])
     }
 
-    /// What the button does: the loser is moved into `.conflicts`, not deleted.
+    /// What the button does. It covers every item still waiting, and it does
+    /// not look at the choice on each row. The loser is moved into
+    /// `.conflicts`, not deleted.
     pub fn conflict_auto_resolve_hint(&self) -> &'static str {
         self.pick([
-            "설정한 기준으로 이기는 파일을 남기고, 진 파일은 지우지 않고 .conflicts 폴더로 옮깁니다.",
-            "Keeps the file that wins by the criterion you set, and moves the other into the .conflicts folder instead of deleting it.",
-            "設定した基準で残すファイルを決め、外れたファイルは削除せず .conflicts フォルダーへ移します。",
-            "按您设定的标准保留胜出的文件。落选的文件不会删除，而是移到 .conflicts 文件夹。",
-            "Conserva el archivo que gana según el criterio elegido y mueve el otro a la carpeta .conflicts, sin borrarlo.",
-            "Behält die Datei, die nach dem gewählten Kriterium gewinnt, und verschiebt die andere in den Ordner .conflicts, statt sie zu löschen.",
+            "행별 선택과 관계없이 남은 항목 전부에 적용합니다. 설정한 기준으로 이기는 파일을 남기고, 진 파일은 지우지 않고 .conflicts 폴더로 옮깁니다.",
+            "Applies to every remaining item, regardless of the choice on each row. Keeps the file that wins by the criterion you set, and moves the other into the .conflicts folder instead of deleting it.",
+            "行ごとの選択にかかわらず、残っている項目すべてに適用します。設定した基準で残すファイルを決め、外れたファイルは削除せず .conflicts フォルダーへ移します。",
+            "不论各行如何选择，都会应用到剩余的全部项目。按您设定的标准保留胜出的文件。落选的文件不会删除，而是移到 .conflicts 文件夹。",
+            "Se aplica a todos los elementos que quedan, sin tener en cuenta la elección de cada fila. Conserva el archivo que gana según el criterio elegido y mueve el otro a la carpeta .conflicts, sin borrarlo.",
+            "Gilt für alle verbleibenden Einträge, unabhängig von der Auswahl in jeder Zeile. Behält die Datei, die nach dem gewählten Kriterium gewinnt, und verschiebt die andere in den Ordner .conflicts, statt sie zu löschen.",
         ])
     }
 
@@ -3928,7 +3930,7 @@ mod u2_tests {
     #[test]
     fn conflict_auto_phrases_are_filled_in_every_language() {
         let mut buttons = Vec::new();
-        for lang in ALL {
+        for (index, lang) in ALL.into_iter().enumerate() {
             let i = I18n::new(lang);
             let statics = [
                 i.conflict_auto_resolve_button(),
@@ -3946,6 +3948,27 @@ mod u2_tests {
             assert!(
                 i.conflict_auto_resolve_hint().contains(".conflicts"),
                 "{lang:?}"
+            );
+            let scope = [
+                "남은 항목",
+                "remaining",
+                "残っている",
+                "剩余",
+                "quedan",
+                "verbleibenden",
+            ][index];
+            let rows = [
+                "행별",
+                "each row",
+                "行ごと",
+                "各行",
+                "cada fila",
+                "jeder Zeile",
+            ][index];
+            let hint = i.conflict_auto_resolve_hint();
+            assert!(
+                hint.contains(scope) && hint.contains(rows),
+                "{lang:?} {hint}"
             );
             assert!(
                 i.conflict_open_conflicts_folder().contains(".conflicts"),

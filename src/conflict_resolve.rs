@@ -740,6 +740,48 @@ impl Drop for HideCreationTime {
     }
 }
 
+/// Whether `dir` keeps a creation time that does not follow the modified time.
+///
+/// Wine often cannot report a creation time, or returns one that changes
+/// when the modified time is written. A real Windows volume keeps it. Callers
+/// skip the comparison in that case and still run on a volume that has one.
+#[cfg(test)]
+pub(crate) fn volume_keeps_creation_time(dir: &Path) -> bool {
+    let probe = dir.join("creation-time-probe");
+    if fs::write(&probe, b"probe").is_err() {
+        return true;
+    }
+    let born = fs::metadata(&probe)
+        .ok()
+        .and_then(|meta| meta.created().ok());
+    let Some(born) = born else {
+        let _ = fs::remove_file(&probe);
+        return false;
+    };
+    let shifted = UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000);
+    let opened = OpenOptions::new().write(true).open(&probe);
+    let Ok(file) = opened else {
+        let _ = fs::remove_file(&probe);
+        return true;
+    };
+    if file
+        .set_times(fs::FileTimes::new().set_modified(shifted))
+        .is_err()
+    {
+        let _ = fs::remove_file(&probe);
+        return true;
+    }
+    drop(file);
+    let after = fs::metadata(&probe)
+        .ok()
+        .and_then(|meta| meta.created().ok());
+    let _ = fs::remove_file(&probe);
+    after.is_some_and(|after| {
+        whole_seconds(after) == whole_seconds(born)
+            && whole_seconds(after) != whole_seconds(shifted)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -835,6 +877,16 @@ mod tests {
     #[test]
     fn creation_time_newer_file_wins_even_when_it_was_modified_earlier() {
         let tmp = tempfile::tempdir().unwrap();
+        // Wine often cannot report a creation time, or replaces it when the
+        // modified time is written, so birth order cannot be told from mtime.
+        // The test stays enabled: a real Windows volume keeps the creation
+        // time, and the comparison runs there.
+        if !volume_keeps_creation_time(tmp.path()) {
+            eprintln!(
+                "skipped: this volume does not keep a creation time apart from the modified time"
+            );
+            return;
+        }
         let older = tmp.path().join("older.txt");
         let newer = tmp.path().join("newer.txt");
         fs::write(&older, b"born-first").unwrap();
@@ -887,15 +939,27 @@ mod tests {
         let further = SystemTime::now() + Duration::from_secs(60 * 60 * 24 * 366 * 4);
         set_mtime(&source, ahead);
         set_mtime(&dest, further);
-        let _missing = MissingCreated::source();
-        assert_eq!(
-            decide(&source, &dest, true).unwrap(),
-            AutoOutcome::Winner {
-                winner: AutoWinner::Source,
-                used_modified_fallback: true,
-            }
-        );
-        drop(_missing);
+        // The next comparison needs the destination's real creation time,
+        // which is about now, against the source's modified time two years
+        // ahead. Wine often cannot report a creation time, or replaces it
+        // when the modified time is written, so both sides would fall back
+        // and the destination would win. The test stays enabled: a real
+        // Windows volume keeps that creation time, and the comparison runs
+        // there. The checks below use the missing-time hook and do not.
+        if volume_keeps_creation_time(tmp.path()) {
+            let _missing = MissingCreated::source();
+            assert_eq!(
+                decide(&source, &dest, true).unwrap(),
+                AutoOutcome::Winner {
+                    winner: AutoWinner::Source,
+                    used_modified_fallback: true,
+                }
+            );
+        } else {
+            eprintln!(
+                "skipped: this volume does not keep a creation time apart from the modified time"
+            );
+        }
         // Modified time was requested, so a missing creation time is not a
         // substitute and the later modified time wins.
         let _missing = MissingCreated::source();
@@ -1221,7 +1285,11 @@ mod tests {
         let inside = UNIX_EPOCH + Duration::new(5, 900_000_000);
         assert_eq!(whole_seconds(inside), 5);
         assert_eq!(whole_seconds(UNIX_EPOCH + Duration::from_secs(6)), 6);
-        let just_before = UNIX_EPOCH - Duration::new(1, 1);
+        // One microsecond, not one nanosecond. Windows stores `SystemTime`
+        // as a FILETIME of 100 ns, and wine drops a 1 ns gap, so the stamp
+        // lands on the previous whole second. A microsecond is ten of those
+        // ticks and still a fraction of a second, so the floor stays −2.
+        let just_before = UNIX_EPOCH - Duration::new(1, 1_000);
         assert_eq!(whole_seconds(just_before), -2);
         assert_eq!(whole_seconds(UNIX_EPOCH - Duration::from_secs(1)), -1);
         assert_eq!(whole_seconds(UNIX_EPOCH), 0);
