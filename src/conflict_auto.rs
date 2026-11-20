@@ -1201,6 +1201,31 @@ mod tests {
         assert!(!book.undo.has_work());
     }
 
+    /// The length check fails after another inode has taken the partial's name.
+    /// That file stays. The loser stays in `.conflicts`. The winner stays put.
+    #[test]
+    fn a_swapped_partial_stays_when_the_length_check_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (source, dest) = pair(tmp.path(), b"newer", 1_800_000_000, b"older", 1_700_000_000);
+        let _cross = crate::conflict_resolve::ForceCrossVolume::arm();
+        let _len = crate::conflict_resolve::FailCopyLengthAfter::successes(1);
+        let _swap = crate::conflict_resolve::SwapBeforeLengthFail::arm(swap_partial_for_outside);
+        let mut book = Book::default();
+        let err = apply_one(&source, &dest, true, false, &mut book).unwrap_err();
+        assert!(err.contains("in the way"), "{err}");
+        assert_eq!(fs::read(&source).unwrap(), b"newer");
+        assert_eq!(fs::read(&dest).unwrap(), b"from-outside");
+        assert_eq!(conflicts_body(dest.parent().unwrap()), b"older");
+    }
+
+    fn swap_partial_for_outside(path: &Path) {
+        // Rename keeps the original inode, so the new file cannot reuse it
+        // and look like the partial `create_new` opened.
+        let aside = path.with_file_name("partial-swapped-aside");
+        fs::rename(path, &aside).unwrap();
+        fs::write(path, b"from-outside").unwrap();
+    }
+
     #[test]
     fn undo_restores_a_cut_and_removes_the_conflicts_folder_it_created() {
         let tmp = tempfile::tempdir().unwrap();

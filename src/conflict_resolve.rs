@@ -509,76 +509,102 @@ fn copy_verify_delete(src: &Path, dst: &Path) -> io::Result<()> {
         // Already gone: the checked copy is the file now.
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => {
-            // The copy is ours only while the path still names it. A file
-            // that took the name after the check stays.
-            let _ = remove_created_file(dst, created.as_ref());
+            // The copy is ours only while the path still names the handle.
+            // A file that took the name stays. The handle is dropped after
+            // the unlink attempt, so its inode cannot be reused first.
+            let cleanup = remove_created_file(dst, &created);
+            drop(created);
+            cleanup?;
             Err(err)
         }
     }
 }
 
-fn copy_verified(src: &Path, dst: &Path) -> io::Result<Option<crate::fs_engine::EntryStamp>> {
+fn copy_verified(src: &Path, dst: &Path) -> io::Result<File> {
     let src_len = fs::symlink_metadata(src)?.len();
-    let (copied, created) = copy_exclusive(src, dst)?;
+    let created = copy_exclusive(src, dst)?;
     let dst_len = match fs::symlink_metadata(dst) {
         Ok(meta) => meta.len(),
-        Err(err) => return Err(drop_partial(dst, created.as_ref(), err)),
+        Err(err) => return Err(drop_partial(dst, created.file, err)),
     };
-    if !lengths_match(src_len, copied, dst_len) {
+    let copied = created.bytes;
+    if !lengths_match(src_len, copied, dst_len, dst) {
         return Err(drop_partial(
             dst,
-            created.as_ref(),
+            created.file,
             io::Error::other(format!(
                 "copied size does not match the original (original {src_len} bytes, wrote {copied}, copy is {dst_len})"
             )),
         ));
     }
-    Ok(created)
+    Ok(created.file)
 }
 
-fn copy_exclusive(
-    src: &Path,
-    dst: &Path,
-) -> io::Result<(u64, Option<crate::fs_engine::EntryStamp>)> {
+struct FreshCopy {
+    file: File,
+    bytes: u64,
+}
+
+fn copy_exclusive(src: &Path, dst: &Path) -> io::Result<FreshCopy> {
     let mut input = File::open(src)?;
     // `create_new` fails without replacing a name that appeared after the
-    // free-path check. The remove below runs only for the file this open
-    // created, and only while the path still names that file.
-    let output = OpenOptions::new().write(true).create_new(true).open(dst)?;
-    let created = crate::fs_engine::EntryStamp::from_open_file(&output);
-    let copied = (|| {
-        let mut output = output;
-        let n = io::copy(&mut input, &mut output)?;
+    // free-path check. `output` stays open until the partial is removed, so
+    // that inode cannot be reused by a file that takes the name.
+    let mut output = open_created(dst)?;
+    let copied = io::copy(&mut input, &mut output).and_then(|n| {
         output.sync_all()?;
         Ok(n)
-    })();
+    });
     match copied {
-        Ok(n) => Ok((n, created)),
-        Err(err) => Err(drop_partial(dst, created.as_ref(), err)),
+        Ok(bytes) => Ok(FreshCopy {
+            file: output,
+            bytes,
+        }),
+        Err(err) => Err(drop_partial(dst, output, err)),
     }
 }
 
-/// Removes `path` when it is still the file `create_new` opened.
-/// A different file, or a file whose id was not read, stays.
-fn remove_created_file(
-    path: &Path,
-    created: Option<&crate::fs_engine::EntryStamp>,
-) -> io::Result<()> {
-    let Some(created) = created else {
+/// Opens `dst` with `create_new`. On Windows the handle includes `DELETE`,
+/// so a later failure can mark this handle and does not open the path again.
+fn open_created(dst: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Foundation::GENERIC_WRITE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        options.access_mode(GENERIC_WRITE | DELETE);
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    }
+    options.open(dst)
+}
+
+/// Removes `path` when it is still the file `held` opened.
+///
+/// `has_identity` and the `same_file` re-check both have to pass. A volume
+/// that cannot give a file id (FAT, for example) leaves the partial in
+/// place. The loser is already in `.conflicts`, so that leftover is not a
+/// lost file. `held` stays open until this returns.
+fn remove_created_file(path: &Path, held: &File) -> io::Result<()> {
+    let created = crate::fs_engine::EntryStamp::from_open_file(held);
+    // `has_identity`. A volume with no file id leaves the partial. The
+    // `same_file` re-check is inside the delete, on the same parent fd as
+    // `unlinkat` (Unix) or before the handle is marked (Windows).
+    let Some(created) = created.filter(|stamp| stamp.has_identity()) else {
         return Ok(());
     };
-    if !created.has_identity() || !created.same_file(path) {
-        return Ok(());
-    }
-    fs::remove_file(path)
+    delete_owned_name(path, held, &created)
 }
 
-fn drop_partial(
-    dst: &Path,
-    created: Option<&crate::fs_engine::EntryStamp>,
-    err: io::Error,
-) -> io::Error {
-    match remove_created_file(dst, created) {
+fn drop_partial(dst: &Path, held: File, err: io::Error) -> io::Error {
+    let cleanup = remove_created_file(dst, &held);
+    // Close only after the unlink. The inode cannot be reused while `held`
+    // is open, including across the gap before `unlinkat`.
+    drop(held);
+    match cleanup {
         Ok(()) => err,
         Err(cleanup) => io::Error::other(format!(
             "{err}; also could not remove the incomplete copy {}: {cleanup}",
@@ -591,9 +617,8 @@ fn drop_partial(
 /// `AlreadyExists` leaves the existing file untouched.
 #[cfg(test)]
 pub(crate) fn discard_new_file(path: &Path) -> io::Result<()> {
-    let file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    let created = crate::fs_engine::EntryStamp::from_open_file(&file);
-    let removed = remove_created_file(path, created.as_ref());
+    let file = open_created(path)?;
+    let removed = remove_created_file(path, &file);
     drop(file);
     removed
 }
@@ -611,15 +636,182 @@ fn remove_created_link(path: &Path, created: Option<&crate::fs_engine::EntryStam
     }
 }
 
-fn lengths_match(src_len: u64, copied: u64, dst_len: u64) -> bool {
-    #[cfg(test)]
-    if size_check_forced_bad() {
+/// Delete only after `same_file` passes.
+///
+/// Unix keeps one parent fd open for `fstatat` and the `unlinkat` that
+/// follows. The name can still change between those two calls. POSIX has no
+/// inode-conditional unlink. `held` stays open across both, so the old inode
+/// cannot be reused.
+/// Windows marks `held` with `SetFileInformationByHandle`. The path is not
+/// opened again and is not what gets deleted.
+fn delete_owned_name(
+    path: &Path,
+    held: &File,
+    created: &crate::fs_engine::EntryStamp,
+) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let _ = created;
+        unlink_if_same_file(path, held)
+    }
+    #[cfg(windows)]
+    {
+        // `same_file`: the name still has the id from the open handle.
+        if !created.same_file(path) {
+            return Ok(());
+        }
+        mark_held_deleted(held)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, held, created);
+        Ok(())
+    }
+}
+
+/// `same_file` via `fstatat`, then `unlinkat`, both on `dir`.
+#[cfg(unix)]
+fn unlink_if_same_file(path: &Path, held: &File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = held.metadata() else {
+        return Ok(());
+    };
+    let Some(dir) = open_parent(path) else {
+        return Ok(());
+    };
+    let Some(name) = name_cstr(path) else {
+        return Ok(());
+    };
+    if !fstatat_is_file(dir.0, &name, meta.dev(), meta.ino()) {
+        return Ok(());
+    }
+    unlinkat_fd(dir.0, &name)
+}
+
+#[cfg(unix)]
+fn fstatat_is_file(dirfd: libc::c_int, name: &std::ffi::CStr, dev: u64, ino: u64) -> bool {
+    let Some(info) = fstatat_name(dirfd, name) else {
+        return false;
+    };
+    if !mode_is_file(info.st_mode) {
         return false;
     }
-    #[cfg(test)]
-    if length_check_deferred_fail() {
-        return false;
+    #[allow(clippy::unnecessary_cast)]
+    let now_dev = info.st_dev as u64;
+    #[allow(clippy::unnecessary_cast)]
+    let now_ino = info.st_ino as u64;
+    now_dev == dev && now_ino == ino
+}
+
+#[cfg(unix)]
+fn unlinkat_fd(dirfd: libc::c_int, name: &std::ffi::CStr) -> io::Result<()> {
+    // SAFETY: `dirfd` is the open parent and `name` is one component.
+    // `unlinkat` removes that name only. A symlink is the link, not its target.
+    let rc = unsafe { libc::unlinkat(dirfd, name.as_ptr(), 0) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
+}
+
+#[cfg(unix)]
+struct ParentFd(libc::c_int);
+
+#[cfg(unix)]
+impl Drop for ParentFd {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was opened by `open_parent` and is not used again.
+        unsafe { libc::close(self.0) };
+    }
+}
+
+#[cfg(unix)]
+fn open_parent(path: &Path) -> Option<ParentFd> {
+    use std::os::unix::ffi::OsStrExt;
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent_c = std::ffi::CString::new(parent.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `parent_c` is NUL-terminated and lives across the call.
+    // `AT_FDCWD` is the starting directory. `O_NOFOLLOW` refuses a symlink
+    // at the parent name. `O_DIRECTORY` refuses a file. The fd is closed
+    // when `ParentFd` drops.
+    let fd = unsafe {
+        libc::openat(
+            libc::AT_FDCWD,
+            parent_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    (fd >= 0).then_some(ParentFd(fd))
+}
+
+#[cfg(unix)]
+fn name_cstr(path: &Path) -> Option<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = path.file_name()?;
+    std::ffi::CString::new(name.as_bytes()).ok()
+}
+
+#[cfg(unix)]
+fn fstatat_name(dirfd: libc::c_int, name: &std::ffi::CStr) -> Option<libc::stat> {
+    // SAFETY: `libc::stat` is a plain C struct. `fstatat` writes it before
+    // any field is read. A failed call leaves it unread.
+    let mut info: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dirfd` is the open parent and `name` is one component.
+    // `AT_SYMLINK_NOFOLLOW` stats that name, not a link target.
+    let rc = unsafe { libc::fstatat(dirfd, name.as_ptr(), &mut info, libc::AT_SYMLINK_NOFOLLOW) };
+    (rc == 0).then_some(info)
+}
+
+#[cfg(unix)]
+fn mode_is_file(mode: libc::mode_t) -> bool {
+    (mode & libc::S_IFMT) == libc::S_IFREG
+}
+
+#[cfg(windows)]
+fn mark_held_deleted(held: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+    };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    // SAFETY: `held` is the `create_new` handle opened with DELETE access.
+    // `info` is a FILE_DISPOSITION_INFO and the size is that struct's size.
+    // The class marks this handle's file for deletion when its last handle
+    // closes. It does not look up a path.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            held.as_raw_handle(),
+            FileDispositionInfo,
+            &info as *const FILE_DISPOSITION_INFO as *const core::ffi::c_void,
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn lengths_match(src_len: u64, copied: u64, dst_len: u64, dst: &Path) -> bool {
+    #[cfg(test)]
+    {
+        if size_check_forced_bad() {
+            return false;
+        }
+        if length_check_deferred_fail() {
+            if let Some(hook) = SWAP_BEFORE_LENGTH_FAIL.with(|slot| slot.take()) {
+                hook(dst);
+            }
+            return false;
+        }
+    }
+    #[cfg(not(test))]
+    let _ = dst;
     copied == src_len && dst_len == src_len
 }
 
@@ -676,6 +868,9 @@ thread_local! {
     /// `u32::MAX` means do not force a failure.
     static LENGTH_SKIPS: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
     static BYTES_COMPARED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Runs once, just before a forced length-check failure.
+    static SWAP_BEFORE_LENGTH_FAIL: std::cell::Cell<Option<fn(&Path)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -747,6 +942,27 @@ impl FailCopyLengthAfter {
 impl Drop for FailCopyLengthAfter {
     fn drop(&mut self) {
         LENGTH_SKIPS.with(|slot| slot.set(u32::MAX));
+    }
+}
+
+/// Replace the partial once, immediately before the next forced length failure.
+#[cfg(test)]
+pub struct SwapBeforeLengthFail {
+    _private: (),
+}
+
+#[cfg(test)]
+impl SwapBeforeLengthFail {
+    pub fn arm(hook: fn(&Path)) -> Self {
+        SWAP_BEFORE_LENGTH_FAIL.with(|slot| slot.set(Some(hook)));
+        Self { _private: () }
+    }
+}
+
+#[cfg(test)]
+impl Drop for SwapBeforeLengthFail {
+    fn drop(&mut self) {
+        SWAP_BEFORE_LENGTH_FAIL.with(|slot| slot.set(None));
     }
 }
 
