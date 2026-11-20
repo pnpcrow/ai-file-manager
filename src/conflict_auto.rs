@@ -1,0 +1,1744 @@
+//! One “resolve for me” pass, and putting that pass back.
+//!
+//! The conflict window calls [`apply_one`] for each name still waiting.
+//! Folders are merged the way Explorer merges them: a file that is not
+//! already in the destination is copied or moved, and a file that is there
+//! is handed to [`crate::conflict_resolve::decide`]. The loser is moved into
+//! that file's own folder `.conflicts`, never deleted.
+//!
+//! A directory named `.conflicts` (any ASCII case) is not opened for that
+//! decision, whether it is the conflict item itself or a child of a merge.
+//! If the destination has no such directory, the whole tree is copied or
+//! moved as one item. If it already has one, the incoming tree is kept under
+//! the same `name_1` suffix as Keep both, and the files inside neither tree
+//! are compared. Children with that name are applied after the other names
+//! in the same folder, so a loser parked into `.conflicts` this pass is not
+//! inside the snapshot of a tree this pass also moved. A symlink, and on
+//! Windows any reparse point, is not passed to `decide` and is not followed:
+//! the link itself is created again at the new path. A dangling link is
+//! still only a link. If the link cannot be created, the source stays and
+//! the pair fails.
+//!
+//! A cut whose source file loses moves that source into the destination
+//! folder's `.conflicts`. A copy whose source loses does nothing. When the
+//! source wins, the destination file is parked first and the copy or move
+//! runs second. If the second step fails, the parked file is renamed back
+//! onto its old name before the error is returned.
+//!
+//! Same-second identical files are left where they are, including on a cut:
+//! the source file is not removed. After a cut merge, a source folder that
+//! has nothing left in it is removed. A folder that still has a skipped file
+//! stays.
+
+use crate::conflict_resolve::{
+    decide, metadata_is_link, metadata_is_real_dir, move_into_conflicts, transfer_no_replace,
+    AutoOutcome, AutoWinner, CONFLICTS_DIR_NAME,
+};
+use crate::fs_engine::{destination_is_inside_source, CopyReport, EntryStamp, COPIED_INTO_ITSELF};
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// How many file pairs took each automatic outcome. A file that was simply
+/// copied or moved, because the destination did not have that name, is not
+/// counted here.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Counts {
+    pub moved: usize,
+    pub skipped_same: usize,
+    pub kept_both: usize,
+    pub created_fallback: usize,
+}
+
+/// What one pass changed, so a later undo can put it back.
+#[derive(Debug, Default)]
+pub(crate) struct AutoUndo {
+    placed: Vec<Placed>,
+    parked: Vec<Parked>,
+    /// `.conflicts` directories this pass created. An empty one is removed
+    /// on undo. A directory that was already there is not in this list.
+    created_conflicts_dirs: Vec<PathBuf>,
+}
+
+#[derive(Debug)]
+struct Placed {
+    path: PathBuf,
+    stamp: Option<EntryStamp>,
+    kind: PlacedKind,
+}
+
+#[derive(Debug)]
+enum PlacedKind {
+    /// A file or a link. `restore_to` is the cut's old path. A copy has none
+    /// and undo deletes the file when it is still the one that was written.
+    File { restore_to: Option<PathBuf> },
+    /// A directory copied or moved as one tree.
+    Tree {
+        restore_to: Option<PathBuf>,
+        nodes: Vec<(PathBuf, EntryStamp)>,
+        file_count: usize,
+    },
+}
+
+#[derive(Debug)]
+struct Parked {
+    path: PathBuf,
+    original: PathBuf,
+    stamp: Option<EntryStamp>,
+}
+
+/// Counts, the undo record, and the first `.conflicts` folder this pass used.
+#[derive(Debug, Default)]
+pub(crate) struct Book {
+    pub counts: Counts,
+    pub undo: AutoUndo,
+    /// The first destination folder, in the order pairs were applied, whose
+    /// `.conflicts` received a loser.
+    pub conflicts_dir: Option<PathBuf>,
+}
+
+/// Result of undoing one pass.
+#[derive(Debug)]
+pub(crate) struct UndoOutcome {
+    pub restored: usize,
+    pub skipped_names: Vec<String>,
+    pub retry: Option<AutoUndo>,
+}
+
+impl AutoUndo {
+    pub(crate) fn has_work(&self) -> bool {
+        !self.placed.is_empty() || !self.parked.is_empty()
+    }
+}
+
+/// Apply one conflict. Folders are merged. Files are decided by modified time,
+/// or by creation time when `use_created` is set.
+pub(crate) fn apply_one(
+    source: &Path,
+    dest: &Path,
+    is_move: bool,
+    use_created: bool,
+    book: &mut Book,
+) -> Result<(), CopyReport> {
+    if destination_is_inside_source(source, dest) {
+        return Err(CopyReport::from(COPIED_INTO_ITSELF));
+    }
+    let src_meta = symlink_meta(source)?;
+    let dst_meta = symlink_meta(dest)?;
+    // The item itself may be named `.conflicts`. That is the same opaque
+    // tree as a child of that name: never open it and judge the files inside.
+    let name = source.file_name().unwrap_or_default();
+    if is_conflicts_dir_name(name) && is_real_dir(&src_meta) {
+        return transfer_opaque(source, dest, is_move, book);
+    }
+    if is_real_dir(&src_meta) && is_real_dir(&dst_meta) {
+        return merge_dirs(source, dest, is_move, use_created, book);
+    }
+    // A folder against a file cannot share a name, and a link or a Windows
+    // reparse point must not be followed. Keep the incoming item beside the
+    // one that is already there.
+    if is_real_dir(&src_meta)
+        || is_real_dir(&dst_meta)
+        || is_link_like(&src_meta)
+        || is_link_like(&dst_meta)
+    {
+        return keep_both(source, dest, is_move, book);
+    }
+    resolve_files(source, dest, is_move, use_created, book)
+}
+
+pub(crate) fn undo_pass(bundle: AutoUndo) -> UndoOutcome {
+    let mut restored = 0usize;
+    let mut skipped_names = Vec::new();
+    let mut skipped_placed = Vec::new();
+    let mut skipped_parked = Vec::new();
+    for placed in bundle.placed {
+        match undo_placed(&placed) {
+            Ok(n) => restored += n,
+            Err(()) => {
+                skipped_names.push(file_name(&placed.path));
+                skipped_placed.push(placed);
+            }
+        }
+    }
+    for parked in bundle.parked {
+        match undo_parked(&parked) {
+            Ok(()) => restored += 1,
+            Err(()) => {
+                skipped_names.push(file_name(&parked.path));
+                skipped_parked.push(parked);
+            }
+        }
+    }
+    let mut kept_dirs = Vec::new();
+    for dir in bundle.created_conflicts_dirs {
+        if !remove_if_empty_dir(&dir) && dir_exists(&dir) {
+            kept_dirs.push(dir);
+        }
+    }
+    let retry = if skipped_placed.is_empty() && skipped_parked.is_empty() {
+        None
+    } else {
+        Some(AutoUndo {
+            placed: skipped_placed,
+            parked: skipped_parked,
+            created_conflicts_dirs: kept_dirs,
+        })
+    };
+    UndoOutcome {
+        restored,
+        skipped_names,
+        retry,
+    }
+}
+
+fn merge_dirs(
+    source: &Path,
+    dest: &Path,
+    is_move: bool,
+    use_created: bool,
+    book: &mut Book,
+) -> Result<(), CopyReport> {
+    for child in read_children(source)? {
+        let name = child.file_name().unwrap_or_default();
+        let dest_child = dest.join(name);
+        let meta = symlink_meta(&child)?;
+        if is_conflicts_dir_name(name) && is_real_dir(&meta) {
+            transfer_opaque(&child, &dest_child, is_move, book)?;
+            continue;
+        }
+        match fs::symlink_metadata(&dest_child) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                transfer_new(&child, &dest_child, is_move, book)?;
+            }
+            Err(err) => return Err(io_report(err)),
+            Ok(dst_meta) => {
+                if is_real_dir(&meta) && is_real_dir(&dst_meta) {
+                    merge_dirs(&child, &dest_child, is_move, use_created, book)?;
+                } else if is_real_dir(&meta)
+                    || is_real_dir(&dst_meta)
+                    || is_link_like(&meta)
+                    || is_link_like(&dst_meta)
+                {
+                    keep_both(&child, &dest_child, is_move, book)?;
+                } else {
+                    resolve_files(&child, &dest_child, is_move, use_created, book)?;
+                }
+            }
+        }
+    }
+    if is_move {
+        remove_if_empty_dir(source);
+    }
+    Ok(())
+}
+
+/// `.conflicts` is one item. Its contents are not passed to `decide`.
+fn transfer_opaque(
+    source: &Path,
+    dest: &Path,
+    is_move: bool,
+    book: &mut Book,
+) -> Result<(), CopyReport> {
+    if fs::symlink_metadata(dest).is_err() {
+        transfer_new(source, dest, is_move, book)
+    } else {
+        keep_both(source, dest, is_move, book)
+    }
+}
+
+fn resolve_files(
+    source: &Path,
+    dest: &Path,
+    is_move: bool,
+    use_created: bool,
+    book: &mut Book,
+) -> Result<(), CopyReport> {
+    let outcome =
+        decide(source, dest, use_created).map_err(|err| CopyReport::from(err.to_string()))?;
+    if fallback_of(outcome) {
+        book.counts.created_fallback += 1;
+    }
+    match outcome {
+        AutoOutcome::Winner {
+            winner: AutoWinner::Source,
+            ..
+        } => source_wins(source, dest, is_move, book),
+        AutoOutcome::Winner {
+            winner: AutoWinner::Dest,
+            ..
+        } => dest_wins(source, dest, is_move, book),
+        AutoOutcome::SameSkip { .. } => {
+            book.counts.skipped_same += 1;
+            Ok(())
+        }
+        AutoOutcome::KeepBoth { .. } => keep_both(source, dest, is_move, book),
+    }
+}
+
+fn source_wins(
+    source: &Path,
+    dest: &Path,
+    is_move: bool,
+    book: &mut Book,
+) -> Result<(), CopyReport> {
+    let parent = parent_of(dest)?;
+    let parked = park_loser(dest, &parent, book)?;
+    if fail_place_now(dest) {
+        return abandon_place(
+            book,
+            &parent,
+            &parked,
+            dest,
+            CopyReport::from("could not put the winning file in place"),
+        );
+    }
+    let placed = place(source, dest, is_move);
+    if let Err(err) = placed {
+        return abandon_place(book, &parent, &parked, dest, err);
+    }
+    remember_placed(book, dest, is_move.then(|| source.to_path_buf()));
+    remember_conflicts(book, &parent);
+    book.counts.moved += 1;
+    Ok(())
+}
+
+fn dest_wins(source: &Path, dest: &Path, is_move: bool, book: &mut Book) -> Result<(), CopyReport> {
+    if !is_move {
+        return Ok(());
+    }
+    let parent = parent_of(dest)?;
+    park_loser(source, &parent, book)?;
+    remember_conflicts(book, &parent);
+    book.counts.moved += 1;
+    Ok(())
+}
+
+fn keep_both(source: &Path, dest: &Path, is_move: bool, book: &mut Book) -> Result<(), CopyReport> {
+    let unique = unique_name(dest)?;
+    transfer_new(source, &unique, is_move, book)?;
+    book.counts.kept_both += 1;
+    Ok(())
+}
+
+fn transfer_new(
+    source: &Path,
+    dest: &Path,
+    is_move: bool,
+    book: &mut Book,
+) -> Result<(), CopyReport> {
+    place(source, dest, is_move)?;
+    remember_placed(book, dest, is_move.then(|| source.to_path_buf()));
+    Ok(())
+}
+
+/// The destination file is already in `.conflicts`. Put it back, or leave it
+/// there when the old name cannot be taken. The place error is what the
+/// caller reports when the restore works.
+fn abandon_place(
+    book: &mut Book,
+    parent: &Path,
+    parked: &Path,
+    original: &Path,
+    err: CopyReport,
+) -> Result<(), CopyReport> {
+    match restore_over_partial(parked, original) {
+        Ok(()) => {
+            forget_park(book, parked);
+            Err(err)
+        }
+        Err(restore) => {
+            remember_conflicts(book, parent);
+            book.counts.moved += 1;
+            Err(CopyReport::from(format!("{err}; {restore}")))
+        }
+    }
+}
+
+fn park_loser(loser: &Path, dest_dir: &Path, book: &mut Book) -> Result<PathBuf, CopyReport> {
+    let conflicts = dest_dir.join(CONFLICTS_DIR_NAME);
+    let created = fs::symlink_metadata(&conflicts).is_err();
+    let parked = move_into_conflicts(loser, dest_dir).map_err(CopyReport::from)?;
+    if created {
+        book.undo.created_conflicts_dirs.push(conflicts);
+    }
+    book.undo.parked.push(Parked {
+        path: parked.clone(),
+        original: loser.to_path_buf(),
+        stamp: EntryStamp::capture(&parked),
+    });
+    Ok(parked)
+}
+
+fn forget_park(book: &mut Book, parked: &Path) {
+    if book
+        .undo
+        .parked
+        .last()
+        .is_some_and(|item| item.path == parked)
+    {
+        book.undo.parked.pop();
+    } else {
+        book.undo.parked.retain(|item| item.path != parked);
+    }
+    if let Some(dir) = parked.parent() {
+        if book
+            .undo
+            .created_conflicts_dirs
+            .iter()
+            .any(|made| made == dir)
+            && remove_if_empty_dir(dir)
+        {
+            book.undo.created_conflicts_dirs.retain(|made| made != dir);
+        }
+    }
+}
+
+fn remember_conflicts(book: &mut Book, parent: &Path) {
+    if book.conflicts_dir.is_none() {
+        book.conflicts_dir = Some(parent.join(CONFLICTS_DIR_NAME));
+    }
+}
+
+fn remember_placed(book: &mut Book, path: &Path, restore_to: Option<PathBuf>) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if is_real_dir(&meta) {
+        let nodes = snapshot_tree(path);
+        let file_count = nodes
+            .iter()
+            .filter(|(node, _)| fs::symlink_metadata(node).is_ok_and(|meta| !is_real_dir(&meta)))
+            .count();
+        book.undo.placed.push(Placed {
+            path: path.to_path_buf(),
+            stamp: EntryStamp::capture(path),
+            kind: PlacedKind::Tree {
+                restore_to,
+                nodes,
+                file_count,
+            },
+        });
+    } else {
+        book.undo.placed.push(Placed {
+            path: path.to_path_buf(),
+            stamp: EntryStamp::capture(path),
+            kind: PlacedKind::File { restore_to },
+        });
+    }
+}
+
+fn undo_placed(placed: &Placed) -> Result<usize, ()> {
+    match &placed.kind {
+        PlacedKind::File { restore_to } => {
+            if !unchanged(placed.stamp.as_ref(), &placed.path) {
+                return Err(());
+            }
+            match restore_to {
+                Some(origin) => {
+                    move_onto_free(&placed.path, origin)?;
+                    Ok(1)
+                }
+                None => {
+                    // A copy occupies the name the parked file must take back.
+                    // `remove_copy` does not look at parents. Deleting through
+                    // a symlink or a reparse point, then skipping the restore
+                    // in `move_onto_free`, would leave that name empty.
+                    if parent_has_link(&placed.path) {
+                        return Err(());
+                    }
+                    remove_copy(&placed.path)?;
+                    Ok(1)
+                }
+            }
+        }
+        PlacedKind::Tree {
+            restore_to,
+            nodes,
+            file_count,
+        } => {
+            if !tree_intact(placed.stamp.as_ref(), &placed.path, nodes) {
+                return Err(());
+            }
+            match restore_to {
+                Some(origin) => move_onto_free(&placed.path, origin)?,
+                None => {
+                    if parent_has_link(&placed.path) {
+                        return Err(());
+                    }
+                    let mut deleted = false;
+                    crate::conflict_resolve::remove_tree(&placed.path, &mut deleted)
+                        .map_err(|_| ())?;
+                }
+            }
+            Ok((*file_count).max(1))
+        }
+    }
+}
+
+fn undo_parked(parked: &Parked) -> Result<(), ()> {
+    if !unchanged(parked.stamp.as_ref(), &parked.path) {
+        return Err(());
+    }
+    move_onto_free(&parked.path, &parked.original)
+}
+
+fn unchanged(stamp: Option<&EntryStamp>, path: &Path) -> bool {
+    stamp.is_some_and(|stamp| stamp.unchanged(path))
+}
+
+fn tree_intact(
+    root_stamp: Option<&EntryStamp>,
+    root: &Path,
+    nodes: &[(PathBuf, EntryStamp)],
+) -> bool {
+    if !unchanged(root_stamp, root) {
+        return false;
+    }
+    let now = snapshot_tree(root);
+    if now.len() != nodes.len() {
+        return false;
+    }
+    nodes.iter().all(|(path, stamp)| stamp.unchanged(path))
+}
+
+fn move_onto_free(src: &Path, dst: &Path) -> Result<(), ()> {
+    if fs::symlink_metadata(dst).is_ok() {
+        return Err(());
+    }
+    // `create_dir_all` follows a symlink or a junction that replaced a parent
+    // after the pass. A link anywhere on the way is a skip, not a write
+    // through that link.
+    if parent_has_link(dst) {
+        return Err(());
+    }
+    if let Some(parent) = dst.parent() {
+        if !parent.as_os_str().is_empty() && fs::symlink_metadata(parent).is_err() {
+            fs::create_dir_all(parent).map_err(|_| ())?;
+        }
+    }
+    transfer_no_replace(src, dst, true).map_err(|_| ())
+}
+
+fn parent_has_link(dst: &Path) -> bool {
+    let Some(parent) = dst.parent() else {
+        return false;
+    };
+    let mut acc = PathBuf::new();
+    for comp in parent.components() {
+        match comp {
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                acc.push(comp);
+                continue;
+            }
+            std::path::Component::CurDir => continue,
+            _ => acc.push(comp),
+        }
+        if fs::symlink_metadata(&acc).is_ok_and(|meta| is_link_like(&meta)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn remove_copy(path: &Path) -> Result<(), ()> {
+    let meta = fs::symlink_metadata(path).map_err(|_| ())?;
+    if is_real_dir(&meta) {
+        return Err(());
+    }
+    let mut deleted = false;
+    crate::conflict_resolve::remove_tree(path, &mut deleted).map_err(|_| ())
+}
+
+/// Put the parked file back when `original` is free.
+///
+/// A partial file this call created with `create_new` is removed by that
+/// copy before this runs. A name that is already taken — including a file
+/// that appeared from outside, which is `AlreadyExists` — is not deleted
+/// and not overwritten. The parked file stays in `.conflicts` and the
+/// error is the one [`abandon_place`] already reports.
+fn restore_over_partial(parked: &Path, original: &Path) -> Result<(), CopyReport> {
+    if fs::symlink_metadata(original).is_ok() {
+        return Err(CopyReport::from(format!(
+            "{} is in the way",
+            original.display()
+        )));
+    }
+    transfer_no_replace(parked, original, true).map_err(|err| {
+        CopyReport::from(format!(
+            "could not restore {} to {}: {err}",
+            parked.display(),
+            original.display()
+        ))
+    })
+}
+
+fn place(source: &Path, dest: &Path, is_move: bool) -> Result<(), CopyReport> {
+    transfer_no_replace(source, dest, is_move).map_err(|err| CopyReport::from(err.to_string()))
+}
+
+/// `stem_N.ext`, the same shape as `ensure_unique_destination`. Occupancy is
+/// the directory entry itself, so a dangling link still counts as taken.
+fn unique_name(dest: &Path) -> Result<PathBuf, CopyReport> {
+    if fs::symlink_metadata(dest).is_err() {
+        return Ok(dest.to_path_buf());
+    }
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    // `OsStr`, not `to_str`: a name that is not UTF-8 must keep its bytes.
+    let stem = dest
+        .file_stem()
+        .unwrap_or_else(|| std::ffi::OsStr::new("file"));
+    let ext = dest.extension();
+    for i in 1..10_000 {
+        let mut name = OsString::from(stem);
+        name.push("_");
+        name.push(i.to_string());
+        if let Some(ext) = ext {
+            name.push(".");
+            name.push(ext);
+        }
+        let candidate = parent.join(&name);
+        if fs::symlink_metadata(&candidate).is_err() {
+            return Ok(candidate);
+        }
+    }
+    Err(CopyReport::from(format!(
+        "No free name beside {}",
+        dest.display()
+    )))
+}
+
+fn snapshot_tree(root: &Path) -> Vec<(PathBuf, EntryStamp)> {
+    let mut nodes = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if let Some(stamp) = EntryStamp::capture(&path) {
+                nodes.push((path.clone(), stamp));
+            }
+            if is_real_dir(&meta) {
+                stack.push(path);
+            }
+        }
+    }
+    nodes.sort_by(|left, right| left.0.cmp(&right.0));
+    nodes
+}
+
+fn read_children(dir: &Path) -> Result<Vec<PathBuf>, CopyReport> {
+    let mut children = Vec::new();
+    for entry in fs::read_dir(dir).map_err(io_report)? {
+        children.push(entry.map_err(io_report)?.path());
+    }
+    // `.conflicts` last. Parking a loser creates that folder; doing it before
+    // this pass moves a source `.conflicts` keeps the parked file out of the
+    // moved tree's undo snapshot, so one undo can put both back.
+    children.sort_by(|left, right| {
+        let left_name = left.file_name().unwrap_or_default();
+        let right_name = right.file_name().unwrap_or_default();
+        is_conflicts_dir_name(left_name)
+            .cmp(&is_conflicts_dir_name(right_name))
+            .then_with(|| left.cmp(right))
+    });
+    Ok(children)
+}
+
+fn parent_of(path: &Path) -> Result<PathBuf, CopyReport> {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .ok_or_else(|| CopyReport::from(format!("no folder for {}", path.display())))
+}
+
+fn symlink_meta(path: &Path) -> Result<fs::Metadata, CopyReport> {
+    fs::symlink_metadata(path).map_err(io_report)
+}
+
+fn is_real_dir(meta: &fs::Metadata) -> bool {
+    metadata_is_real_dir(meta)
+}
+
+fn is_link_like(meta: &fs::Metadata) -> bool {
+    metadata_is_link(meta)
+}
+
+fn is_conflicts_dir_name(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy()
+        .eq_ignore_ascii_case(CONFLICTS_DIR_NAME)
+}
+
+fn fallback_of(outcome: AutoOutcome) -> bool {
+    match outcome {
+        AutoOutcome::Winner {
+            used_modified_fallback,
+            ..
+        }
+        | AutoOutcome::SameSkip {
+            used_modified_fallback,
+        }
+        | AutoOutcome::KeepBoth {
+            used_modified_fallback,
+        } => used_modified_fallback,
+    }
+}
+
+fn remove_if_empty_dir(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !is_real_dir(&meta) {
+        return false;
+    }
+    let Ok(mut read) = fs::read_dir(path) else {
+        return false;
+    };
+    if read.next().is_some() {
+        return false;
+    }
+    fs::remove_dir(path).is_ok()
+}
+
+fn dir_exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| is_real_dir(&meta))
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn io_report(err: io::Error) -> CopyReport {
+    CopyReport::from(err.to_string())
+}
+
+/// The next source-win place fails once, after the loser is parked.
+///
+/// The failure creates its partial with `create_new` and removes that file
+/// only while the path still names it, so the parked loser can return.
+/// [`FailNextPlace::arm_with_outside_file`] writes a different file first.
+/// That file is not this call's, and the place must leave it alone.
+#[cfg(test)]
+pub struct FailNextPlace {
+    _private: (),
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_PLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PLANT_OUTSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+impl FailNextPlace {
+    pub fn arm() -> Self {
+        FAIL_PLACE.with(|slot| slot.set(true));
+        Self { _private: () }
+    }
+
+    /// Plant a file this call did not create, then fail the place.
+    pub fn arm_with_outside_file() -> Self {
+        PLANT_OUTSIDE.with(|slot| slot.set(true));
+        Self::arm()
+    }
+}
+
+#[cfg(test)]
+impl Drop for FailNextPlace {
+    fn drop(&mut self) {
+        FAIL_PLACE.with(|slot| slot.set(false));
+        PLANT_OUTSIDE.with(|slot| slot.set(false));
+    }
+}
+
+fn fail_place_now(dest: &Path) -> bool {
+    #[cfg(test)]
+    {
+        FAIL_PLACE.with(|slot| {
+            if !slot.get() {
+                return false;
+            }
+            slot.set(false);
+            if PLANT_OUTSIDE.with(std::cell::Cell::get) {
+                PLANT_OUTSIDE.with(|slot| slot.set(false));
+                // Not `create_new`: this is someone else's file.
+                let _ = fs::write(dest, b"from-outside");
+            }
+            // Our own partial, if the name was free, is created and removed
+            // here. `AlreadyExists` does not delete the file above.
+            let _ = crate::conflict_resolve::discard_new_file(dest);
+            true
+        })
+    }
+    #[cfg(not(test))]
+    {
+        let _ = dest;
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::OpenOptions;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn set_mtime(path: &Path, secs: u64) {
+        let file = OpenOptions::new().write(true).open(path).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(secs)))
+            .unwrap();
+    }
+
+    fn write_at(path: &Path, body: &[u8], secs: u64) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, body).unwrap();
+        set_mtime(path, secs);
+    }
+
+    fn pair(
+        dir: &Path,
+        source_body: &[u8],
+        source_secs: u64,
+        dest_body: &[u8],
+        dest_secs: u64,
+    ) -> (PathBuf, PathBuf) {
+        let source = dir.join("src").join("note.txt");
+        let dest = dir.join("dst").join("note.txt");
+        write_at(&source, source_body, source_secs);
+        write_at(&dest, dest_body, dest_secs);
+        (source, dest)
+    }
+
+    fn run(source: &Path, dest: &Path, is_move: bool, use_created: bool) -> Book {
+        let mut book = Book::default();
+        apply_one(source, dest, is_move, use_created, &mut book).unwrap();
+        book
+    }
+
+    fn conflicts_body(dir: &Path) -> Vec<u8> {
+        let conflicts = dir.join(CONFLICTS_DIR_NAME);
+        let mut files: Vec<_> = fs::read_dir(&conflicts)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        files.sort();
+        fs::read(&files[0]).unwrap()
+    }
+
+    #[test]
+    fn modified_source_wins_on_copy_and_on_cut() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (source, dest) = pair(tmp.path(), b"newer", 1_800_000_000, b"older", 1_700_000_000);
+        let book = run(&source, &dest, false, false);
+        assert_eq!(book.counts.moved, 1);
+        assert_eq!(fs::read(&source).unwrap(), b"newer");
+        assert_eq!(fs::read(&dest).unwrap(), b"newer");
+        assert_eq!(conflicts_body(dest.parent().unwrap()), b"older");
+        assert_eq!(
+            book.conflicts_dir.as_deref(),
+            Some(dest.parent().unwrap().join(CONFLICTS_DIR_NAME).as_path())
+        );
+
+        let (source, dest) = pair(
+            &tmp.path().join("cut"),
+            b"newer",
+            1_800_000_000,
+            b"older",
+            1_700_000_000,
+        );
+        let book = run(&source, &dest, true, false);
+        assert_eq!(book.counts.moved, 1);
+        assert!(!source.exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"newer");
+        assert_eq!(conflicts_body(dest.parent().unwrap()), b"older");
+    }
+
+    #[test]
+    fn modified_dest_wins_on_copy_does_nothing_and_on_cut_parks_the_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (source, dest) = pair(tmp.path(), b"older", 1_700_000_000, b"newer", 1_800_000_000);
+        let book = run(&source, &dest, false, false);
+        assert_eq!(book.counts, Counts::default());
+        assert!(book.conflicts_dir.is_none());
+        assert_eq!(fs::read(&source).unwrap(), b"older");
+        assert_eq!(fs::read(&dest).unwrap(), b"newer");
+        assert!(!dest.parent().unwrap().join(CONFLICTS_DIR_NAME).exists());
+
+        let (source, dest) = pair(
+            &tmp.path().join("cut"),
+            b"older",
+            1_700_000_000,
+            b"newer",
+            1_800_000_000,
+        );
+        let book = run(&source, &dest, true, false);
+        assert_eq!(book.counts.moved, 1);
+        assert!(!source.exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"newer");
+        assert_eq!(conflicts_body(dest.parent().unwrap()), b"older");
+    }
+
+    fn born_pair(dir: &Path, older_name: &str, younger_name: &str) -> (PathBuf, PathBuf) {
+        let older = dir.join(older_name);
+        let younger = dir.join(younger_name);
+        fs::create_dir_all(dir).unwrap();
+        fs::write(&older, b"born-first").unwrap();
+        let born = fs::metadata(&older)
+            .unwrap()
+            .created()
+            .expect("this volume keeps a creation time");
+        let born_secs = born.duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            fs::write(&younger, b"born-later").unwrap();
+            let later = fs::metadata(&younger).unwrap().created().unwrap();
+            if later.duration_since(UNIX_EPOCH).unwrap().as_secs() > born_secs {
+                break;
+            }
+            fs::remove_file(&younger).unwrap();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "creation times stayed in the same second"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // Modified time says the opposite of the birth order.
+        set_mtime(&older, 1_900_000_000);
+        set_mtime(&younger, 1_600_000_000);
+        (older, younger)
+    }
+
+    #[test]
+    fn created_time_source_wins_on_copy_and_on_cut() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Wine often cannot report a creation time, or replaces it when the
+        // modified time is written, so birth order cannot be told from mtime.
+        // The test stays enabled: a real Windows volume keeps the creation
+        // time, and these checks run there.
+        if !crate::conflict_resolve::volume_keeps_creation_time(tmp.path()) {
+            eprintln!(
+                "skipped: this volume does not keep a creation time apart from the modified time"
+            );
+            return;
+        }
+        let (older, younger) = born_pair(tmp.path(), "older.txt", "younger.txt");
+        // The later birth is the source, and its modified time is the earlier one.
+        let source = tmp.path().join("src").join("note.txt");
+        let dest = tmp.path().join("dst").join("note.txt");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::rename(&younger, &source).unwrap();
+        fs::rename(&older, &dest).unwrap();
+        let book = run(&source, &dest, false, true);
+        assert_eq!(book.counts.created_fallback, 0);
+        assert_eq!(book.counts.moved, 1);
+        assert_eq!(fs::read(&dest).unwrap(), b"born-later");
+        assert_eq!(conflicts_body(dest.parent().unwrap()), b"born-first");
+
+        let (older, younger) = born_pair(&tmp.path().join("cut"), "older.txt", "younger.txt");
+        let source = tmp.path().join("cut").join("src").join("note.txt");
+        let dest = tmp.path().join("cut").join("dst").join("note.txt");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::rename(&younger, &source).unwrap();
+        fs::rename(&older, &dest).unwrap();
+        let book = run(&source, &dest, true, true);
+        assert_eq!(book.counts.moved, 1);
+        assert!(!source.exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"born-later");
+        assert_eq!(conflicts_body(dest.parent().unwrap()), b"born-first");
+    }
+
+    #[test]
+    fn created_time_dest_wins_on_copy_and_on_cut() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Wine often cannot report a creation time, or replaces it when the
+        // modified time is written, so birth order cannot be told from mtime.
+        // The test stays enabled: a real Windows volume keeps the creation
+        // time, and these checks run there.
+        if !crate::conflict_resolve::volume_keeps_creation_time(tmp.path()) {
+            eprintln!(
+                "skipped: this volume does not keep a creation time apart from the modified time"
+            );
+            return;
+        }
+        let (older, younger) = born_pair(tmp.path(), "older.txt", "younger.txt");
+        let source = tmp.path().join("src").join("note.txt");
+        let dest = tmp.path().join("dst").join("note.txt");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::rename(&older, &source).unwrap();
+        fs::rename(&younger, &dest).unwrap();
+        let book = run(&source, &dest, false, true);
+        assert_eq!(book.counts, Counts::default());
+        assert_eq!(fs::read(&source).unwrap(), b"born-first");
+        assert_eq!(fs::read(&dest).unwrap(), b"born-later");
+        assert!(!dest.parent().unwrap().join(CONFLICTS_DIR_NAME).exists());
+
+        let (older, younger) = born_pair(&tmp.path().join("cut"), "older.txt", "younger.txt");
+        let source = tmp.path().join("cut").join("src").join("note.txt");
+        let dest = tmp.path().join("cut").join("dst").join("note.txt");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::rename(&older, &source).unwrap();
+        fs::rename(&younger, &dest).unwrap();
+        let book = run(&source, &dest, true, true);
+        assert_eq!(book.counts.moved, 1);
+        assert_eq!(book.counts.created_fallback, 0);
+        assert!(!source.exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"born-later");
+        assert_eq!(conflicts_body(dest.parent().unwrap()), b"born-first");
+    }
+
+    #[test]
+    fn a_missing_creation_time_is_counted_as_a_modified_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (source, dest) = pair(tmp.path(), b"newer", 1_800_000_000, b"older", 1_700_000_000);
+        let _hidden = crate::conflict_resolve::HideCreationTime::both();
+        let book = run(&source, &dest, true, true);
+        assert_eq!(book.counts.created_fallback, 1);
+        assert_eq!(book.counts.moved, 1);
+        assert_eq!(fs::read(&dest).unwrap(), b"newer");
+        assert_eq!(conflicts_body(dest.parent().unwrap()), b"older");
+    }
+
+    #[test]
+    fn the_same_second_and_the_same_bytes_skip_even_on_a_cut() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (source, dest) = pair(tmp.path(), b"same", 1_700_000_100, b"same", 1_700_000_100);
+        let book = run(&source, &dest, true, false);
+        assert_eq!(
+            book.counts,
+            Counts {
+                skipped_same: 1,
+                ..Counts::default()
+            }
+        );
+        assert!(!book.undo.has_work());
+        assert_eq!(fs::read(&source).unwrap(), b"same");
+        assert_eq!(fs::read(&dest).unwrap(), b"same");
+        assert!(!dest.parent().unwrap().join(CONFLICTS_DIR_NAME).exists());
+    }
+
+    #[test]
+    fn the_same_second_and_different_bytes_keeps_both_with_the_suffix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (source, dest) = pair(tmp.path(), b"source", 1_700_000_100, b"dest", 1_700_000_100);
+        let book = run(&source, &dest, true, false);
+        assert_eq!(book.counts.kept_both, 1);
+        assert_eq!(book.counts.moved, 0);
+        assert_eq!(fs::read(&dest).unwrap(), b"dest");
+        assert_eq!(
+            fs::read(dest.with_file_name("note_1.txt")).unwrap(),
+            b"source"
+        );
+        assert!(!source.exists());
+        assert!(!dest.parent().unwrap().join(CONFLICTS_DIR_NAME).exists());
+    }
+
+    #[test]
+    fn a_folder_merge_decides_each_file_and_removes_an_empty_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("src").join("box");
+        let dest = tmp.path().join("dst").join("box");
+        write_at(&source.join("a.txt"), b"new-a", 1_800_000_000);
+        write_at(&dest.join("a.txt"), b"old-a", 1_700_000_000);
+        write_at(&source.join("only.txt"), b"only", 1_700_000_000);
+        write_at(&source.join("sub").join("c.txt"), b"old-c", 1_700_000_000);
+        write_at(&dest.join("sub").join("c.txt"), b"new-c", 1_800_000_000);
+        write_at(&dest.join("stay.txt"), b"stay", 1_700_000_000);
+        let book = run(&source, &dest, true, false);
+        assert_eq!(book.counts.moved, 2);
+        assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"new-a");
+        assert_eq!(conflicts_body(&dest), b"old-a");
+        assert_eq!(fs::read(dest.join("only.txt")).unwrap(), b"only");
+        assert_eq!(fs::read(dest.join("sub").join("c.txt")).unwrap(), b"new-c");
+        assert_eq!(conflicts_body(&dest.join("sub")), b"old-c");
+        assert_eq!(fs::read(dest.join("stay.txt")).unwrap(), b"stay");
+        assert!(
+            !source.exists(),
+            "the emptied source folder was left behind"
+        );
+        assert_eq!(
+            book.conflicts_dir.as_deref(),
+            Some(dest.join(CONFLICTS_DIR_NAME).as_path())
+        );
+    }
+
+    #[test]
+    fn a_conflicts_directory_is_not_opened_for_another_decision() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("src").join("box");
+        let dest = tmp.path().join("dst").join("box");
+        // The source loser is newer. Merging inside `.conflicts` would replace
+        // the destination file. It must stay, and the incoming directory is
+        // kept beside it.
+        write_at(
+            &source.join(CONFLICTS_DIR_NAME).join("a.txt"),
+            b"newer-secret",
+            1_800_000_000,
+        );
+        write_at(
+            &dest.join(CONFLICTS_DIR_NAME).join("a.txt"),
+            b"older-secret",
+            1_700_000_000,
+        );
+        write_at(&source.join("plain.txt"), b"plain", 1_700_000_000);
+        let book = run(&source, &dest, true, false);
+        assert_eq!(
+            fs::read(dest.join(CONFLICTS_DIR_NAME).join("a.txt")).unwrap(),
+            b"older-secret"
+        );
+        let kept = dest.join(".conflicts_1").join("a.txt");
+        assert_eq!(fs::read(&kept).unwrap(), b"newer-secret");
+        assert_eq!(fs::read(dest.join("plain.txt")).unwrap(), b"plain");
+        assert_eq!(book.counts.kept_both, 1);
+        assert_eq!(book.counts.moved, 0);
+        assert!(!source.exists());
+    }
+
+    #[test]
+    fn a_file_and_a_folder_of_the_same_name_are_both_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("src").join("box");
+        let dest = tmp.path().join("dst").join("box");
+        fs::create_dir_all(&dest).unwrap();
+        write_at(&source, b"a-file", 1_800_000_000);
+        let book = run(&source, &dest, true, false);
+        assert_eq!(book.counts.kept_both, 1);
+        assert!(dest.is_dir());
+        assert_eq!(fs::read(dest.with_file_name("box_1")).unwrap(), b"a-file");
+        assert!(!source.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_is_kept_beside_the_file_and_its_target_stays() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("src").join("note.txt");
+        let dest = tmp.path().join("dst").join("note.txt");
+        let target = tmp.path().join("dst").join("other.txt");
+        write_at(&source, b"incoming", 1_800_000_000);
+        write_at(&target, b"target-bytes", 1_600_000_000);
+        symlink("other.txt", &dest).unwrap();
+        let book = run(&source, &dest, true, false);
+        assert_eq!(book.counts.kept_both, 1);
+        assert_eq!(fs::read_link(&dest).unwrap(), Path::new("other.txt"));
+        assert_eq!(fs::read(&target).unwrap(), b"target-bytes");
+        assert_eq!(
+            fs::read(dest.with_file_name("note_1.txt")).unwrap(),
+            b"incoming"
+        );
+        assert!(!source.exists());
+    }
+
+    #[test]
+    fn a_failed_second_step_puts_the_destination_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (source, dest) = pair(tmp.path(), b"newer", 1_800_000_000, b"older", 1_700_000_000);
+        let _fail = FailNextPlace::arm();
+        let mut book = Book::default();
+        let err = apply_one(&source, &dest, true, false, &mut book).unwrap_err();
+        assert!(
+            err.contains("could not put the winning file in place"),
+            "{err}"
+        );
+        assert_eq!(book.counts.moved, 0);
+        assert!(!book.undo.has_work());
+        assert_eq!(fs::read(&source).unwrap(), b"newer");
+        assert_eq!(fs::read(&dest).unwrap(), b"older");
+        assert!(
+            !dest.parent().unwrap().join(CONFLICTS_DIR_NAME).exists(),
+            "the empty .conflicts folder was left behind"
+        );
+    }
+
+    /// A file that appears on the old name from outside is not this call's
+    /// partial. It stays, and the winning file is not moved away.
+    #[test]
+    fn an_outside_file_at_the_original_name_is_kept_and_the_winner_stays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (source, dest) = pair(tmp.path(), b"newer", 1_800_000_000, b"older", 1_700_000_000);
+        let _fail = FailNextPlace::arm_with_outside_file();
+        let mut book = Book::default();
+        let err = apply_one(&source, &dest, true, false, &mut book).unwrap_err();
+        assert!(err.contains("in the way"), "{err}");
+        assert_eq!(fs::read(&source).unwrap(), b"newer");
+        assert_eq!(fs::read(&dest).unwrap(), b"from-outside");
+        assert_eq!(conflicts_body(dest.parent().unwrap()), b"older");
+        assert!(book.undo.has_work());
+    }
+
+    /// The copy is `create_new`, then the length check fails. That partial
+    /// is this call's file, so it is removed and the parked loser returns.
+    #[test]
+    fn a_partial_file_this_call_created_is_removed_after_the_copy_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (source, dest) = pair(tmp.path(), b"newer", 1_800_000_000, b"older", 1_700_000_000);
+        let _cross = crate::conflict_resolve::ForceCrossVolume::arm();
+        let _len = crate::conflict_resolve::FailCopyLengthAfter::successes(1);
+        let mut book = Book::default();
+        let err = apply_one(&source, &dest, true, false, &mut book).unwrap_err();
+        assert!(err.to_string().contains("size"), "{err}");
+        assert_eq!(fs::read(&source).unwrap(), b"newer");
+        assert_eq!(fs::read(&dest).unwrap(), b"older");
+        assert!(
+            !dest.parent().unwrap().join(CONFLICTS_DIR_NAME).exists(),
+            "the partial copy was left behind"
+        );
+        assert!(!book.undo.has_work());
+    }
+
+    /// The length check fails after another inode has taken the partial's name.
+    /// That file stays. The loser stays in `.conflicts`. The winner stays put.
+    #[test]
+    fn a_swapped_partial_stays_when_the_length_check_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (source, dest) = pair(tmp.path(), b"newer", 1_800_000_000, b"older", 1_700_000_000);
+        let _cross = crate::conflict_resolve::ForceCrossVolume::arm();
+        let _len = crate::conflict_resolve::FailCopyLengthAfter::successes(1);
+        let _swap = crate::conflict_resolve::SwapBeforeLengthFail::arm(swap_partial_for_outside);
+        let mut book = Book::default();
+        let err = apply_one(&source, &dest, true, false, &mut book).unwrap_err();
+        assert!(err.contains("in the way"), "{err}");
+        assert_eq!(fs::read(&source).unwrap(), b"newer");
+        assert_eq!(fs::read(&dest).unwrap(), b"from-outside");
+        assert_eq!(conflicts_body(dest.parent().unwrap()), b"older");
+    }
+
+    fn swap_partial_for_outside(path: &Path) {
+        // Rename keeps the original inode, so the new file cannot reuse it
+        // and look like the partial `create_new` opened.
+        let aside = path.with_file_name("partial-swapped-aside");
+        fs::rename(path, &aside).unwrap();
+        fs::write(path, b"from-outside").unwrap();
+    }
+
+    #[test]
+    fn undo_restores_a_cut_and_removes_the_conflicts_folder_it_created() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (source, dest) = pair(tmp.path(), b"newer", 1_800_000_000, b"older", 1_700_000_000);
+        let book = run(&source, &dest, true, false);
+        let outcome = undo_pass(book.undo);
+        assert_eq!(outcome.restored, 2);
+        assert!(outcome.skipped_names.is_empty());
+        assert!(outcome.retry.is_none());
+        assert_eq!(fs::read(&source).unwrap(), b"newer");
+        assert_eq!(fs::read(&dest).unwrap(), b"older");
+        assert!(!dest.parent().unwrap().join(CONFLICTS_DIR_NAME).exists());
+    }
+
+    #[test]
+    fn undo_of_a_copy_removes_the_copy_and_restores_the_parked_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (source, dest) = pair(tmp.path(), b"newer", 1_800_000_000, b"older", 1_700_000_000);
+        let book = run(&source, &dest, false, false);
+        let outcome = undo_pass(book.undo);
+        assert_eq!(outcome.restored, 2);
+        assert_eq!(fs::read(&source).unwrap(), b"newer");
+        assert_eq!(fs::read(&dest).unwrap(), b"older");
+        assert!(!dest.parent().unwrap().join(CONFLICTS_DIR_NAME).exists());
+    }
+
+    #[test]
+    fn undo_skips_a_changed_copy_and_a_changed_parked_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (source, dest) = pair(tmp.path(), b"newer", 1_800_000_000, b"older", 1_700_000_000);
+        let copied = run(&source, &dest, false, false);
+        fs::write(&dest, b"user-edited-the-copy").unwrap();
+        let outcome = undo_pass(copied.undo);
+        assert_eq!(outcome.restored, 0);
+        assert_eq!(
+            outcome.skipped_names.len(),
+            2,
+            "{:?}",
+            outcome.skipped_names
+        );
+        assert_eq!(fs::read(&dest).unwrap(), b"user-edited-the-copy");
+        assert_eq!(conflicts_body(dest.parent().unwrap()), b"older");
+        assert!(dest.parent().unwrap().join(CONFLICTS_DIR_NAME).is_dir());
+
+        let (source, dest) = pair(
+            &tmp.path().join("park"),
+            b"newer",
+            1_800_000_000,
+            b"older",
+            1_700_000_000,
+        );
+        let parked = run(&source, &dest, true, false);
+        let conflicts = dest.parent().unwrap().join(CONFLICTS_DIR_NAME);
+        let parked_file = fs::read_dir(&conflicts)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::write(&parked_file, b"user-edited-the-loser").unwrap();
+        let outcome = undo_pass(parked.undo);
+        // The winning file can go back. The edited loser stays in `.conflicts`.
+        assert_eq!(outcome.restored, 1);
+        assert_eq!(outcome.skipped_names.len(), 1);
+        assert_eq!(fs::read(&source).unwrap(), b"newer");
+        assert!(!dest.exists(), "the edited loser was written over the name");
+        assert_eq!(fs::read(&parked_file).unwrap(), b"user-edited-the-loser");
+        assert!(outcome.retry.is_some());
+    }
+
+    #[test]
+    fn undo_does_not_overwrite_a_file_that_appeared_at_the_old_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (source, dest) = pair(tmp.path(), b"newer", 1_800_000_000, b"older", 1_700_000_000);
+        let book = run(&source, &dest, true, false);
+        write_at(&source, b"someone-else", 1_800_000_050);
+        let outcome = undo_pass(book.undo);
+        assert!(outcome.restored < 2);
+        assert!(!outcome.skipped_names.is_empty());
+        assert_eq!(fs::read(&source).unwrap(), b"someone-else");
+        assert_eq!(conflicts_body(dest.parent().unwrap()), b"older");
+    }
+
+    #[test]
+    fn undo_leaves_a_conflicts_folder_that_was_already_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (source, dest) = pair(tmp.path(), b"newer", 1_800_000_000, b"older", 1_700_000_000);
+        let conflicts = dest.parent().unwrap().join(CONFLICTS_DIR_NAME);
+        fs::create_dir(&conflicts).unwrap();
+        fs::write(conflicts.join("keeper.txt"), b"keep-me").unwrap();
+        let book = run(&source, &dest, true, false);
+        let outcome = undo_pass(book.undo);
+        assert_eq!(outcome.restored, 2);
+        assert_eq!(fs::read(&source).unwrap(), b"newer");
+        assert_eq!(fs::read(&dest).unwrap(), b"older");
+        assert_eq!(fs::read(conflicts.join("keeper.txt")).unwrap(), b"keep-me");
+        assert!(conflicts.is_dir());
+    }
+
+    #[test]
+    fn a_conflicts_folder_that_is_the_item_is_not_merged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("src").join(".conflicts");
+        let dest = tmp.path().join("dst").join(".conflicts");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(source.join("secret.txt"), b"incoming").unwrap();
+        fs::write(dest.join("secret.txt"), b"stay").unwrap();
+        let book = run(&source, &dest, true, false);
+        assert_eq!(book.counts.kept_both, 1);
+        assert_eq!(book.counts.moved, 0);
+        assert_eq!(fs::read(dest.join("secret.txt")).unwrap(), b"stay");
+        assert_eq!(
+            fs::read(dest.with_file_name(".conflicts_1").join("secret.txt")).unwrap(),
+            b"incoming"
+        );
+        assert!(!source.exists());
+    }
+
+    #[test]
+    fn conflicts_moved_in_the_same_pass_undo_together() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("src").join("box");
+        let dest = tmp.path().join("dst").join("box");
+        write_at(&source.join("a.txt"), b"new-a", 1_800_000_000);
+        write_at(
+            &source.join(CONFLICTS_DIR_NAME).join("old.txt"),
+            b"kept-aside",
+            1_500_000_000,
+        );
+        write_at(&dest.join("a.txt"), b"old-a", 1_700_000_000);
+        let book = run(&source, &dest, true, false);
+        assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"new-a");
+        assert_eq!(
+            fs::read(dest.join(".conflicts_1").join("old.txt")).unwrap(),
+            b"kept-aside"
+        );
+        let outcome = undo_pass(book.undo);
+        assert!(
+            outcome.skipped_names.is_empty(),
+            "{:?}",
+            outcome.skipped_names
+        );
+        assert_eq!(fs::read(source.join("a.txt")).unwrap(), b"new-a");
+        assert_eq!(
+            fs::read(source.join(CONFLICTS_DIR_NAME).join("old.txt")).unwrap(),
+            b"kept-aside"
+        );
+        assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"old-a");
+        assert!(!dest.join(".conflicts_1").exists());
+        assert!(!dest.join(CONFLICTS_DIR_NAME).exists());
+    }
+
+    #[test]
+    fn a_cross_volume_place_checks_length_and_does_not_replace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src.txt");
+        let dst = tmp.path().join("dst.txt");
+        fs::write(&src, b"new-bytes").unwrap();
+        fs::write(&dst, b"keep-bytes").unwrap();
+        let _cross = crate::conflict_resolve::ForceCrossVolume::arm();
+        let err = transfer_no_replace(&src, &dst, true).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&src).unwrap(), b"new-bytes");
+        assert_eq!(fs::read(&dst).unwrap(), b"keep-bytes");
+
+        let (source, dest) = pair(
+            &tmp.path().join("win"),
+            b"newer",
+            1_800_000_000,
+            b"older",
+            1_700_000_000,
+        );
+        let _len = crate::conflict_resolve::FailCopyLengthAfter::successes(1);
+        let mut book = Book::default();
+        let err = apply_one(&source, &dest, true, false, &mut book).unwrap_err();
+        assert!(err.to_string().contains("size"), "{err}");
+        assert_eq!(fs::read(&source).unwrap(), b"newer");
+        assert_eq!(fs::read(&dest).unwrap(), b"older");
+        assert!(
+            !dest.parent().unwrap().join(CONFLICTS_DIR_NAME).exists(),
+            "the parked file was not put back"
+        );
+        assert!(!book.undo.has_work());
+    }
+
+    #[test]
+    fn a_cross_volume_merge_that_fails_midway_undoes_the_part_that_landed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("src").join("box");
+        let dest = tmp.path().join("dst").join("box");
+        write_at(&source.join("a.txt"), b"first", 1_600_000_000);
+        write_at(&source.join("b.txt"), b"second", 1_600_000_000);
+        fs::create_dir_all(&dest).unwrap();
+        let book = {
+            let _cross = crate::conflict_resolve::ForceCrossVolume::arm();
+            let _len = crate::conflict_resolve::FailCopyLengthAfter::successes(1);
+            let mut book = Book::default();
+            let err = apply_one(&source, &dest, true, false, &mut book).unwrap_err();
+            assert!(err.to_string().contains("size"), "{err}");
+            assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"first");
+            assert!(!source.join("a.txt").exists());
+            assert_eq!(fs::read(source.join("b.txt")).unwrap(), b"second");
+            assert!(!dest.join("b.txt").exists());
+            book
+        };
+        let outcome = undo_pass(book.undo);
+        assert!(
+            outcome.skipped_names.is_empty(),
+            "{:?}",
+            outcome.skipped_names
+        );
+        assert_eq!(fs::read(source.join("a.txt")).unwrap(), b"first");
+        assert!(!dest.join("a.txt").exists());
+        assert_eq!(fs::read(source.join("b.txt")).unwrap(), b"second");
+    }
+
+    #[test]
+    fn a_cross_volume_undo_that_fails_its_length_check_keeps_the_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (source, dest) = pair(tmp.path(), b"newer", 1_800_000_000, b"older", 1_700_000_000);
+        let book = run(&source, &dest, true, false);
+        assert!(!source.exists());
+        let outcome = {
+            let _cross = crate::conflict_resolve::ForceCrossVolume::arm();
+            let _len = crate::conflict_resolve::FailCopyLengthAfter::successes(0);
+            undo_pass(book.undo)
+        };
+        assert!(!outcome.skipped_names.is_empty());
+        assert_eq!(fs::read(&dest).unwrap(), b"newer");
+        assert!(!source.exists());
+        assert_eq!(conflicts_body(dest.parent().unwrap()), b"older");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_is_cut_and_copied_as_a_link_even_when_it_is_dangling() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("src").join("note.txt");
+        let dest = tmp.path().join("dst").join("note.txt");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        symlink("missing-target", &source).unwrap();
+        fs::write(&dest, b"real").unwrap();
+        let mut book = Book::default();
+        apply_one(&source, &dest, true, false, &mut book).unwrap();
+        assert!(fs::symlink_metadata(&source).is_err());
+        let kept = dest.with_file_name("note_1.txt");
+        assert_eq!(fs::read_link(&kept).unwrap(), Path::new("missing-target"));
+        assert_eq!(fs::read(&dest).unwrap(), b"real");
+        assert_eq!(book.counts.kept_both, 1);
+
+        let source = tmp.path().join("copy").join("note.txt");
+        let dest = tmp.path().join("copy-dst").join("note.txt");
+        let target = tmp.path().join("copy").join("other.txt");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&target, b"secret").unwrap();
+        symlink("other.txt", &source).unwrap();
+        fs::write(&dest, b"real").unwrap();
+        let mut book = Book::default();
+        apply_one(&source, &dest, false, false, &mut book).unwrap();
+        let kept = dest.with_file_name("note_1.txt");
+        assert!(fs::symlink_metadata(&kept)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_link(&kept).unwrap(), Path::new("other.txt"));
+        assert_eq!(fs::read(&target).unwrap(), b"secret");
+        assert!(fs::symlink_metadata(&source)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_that_cannot_be_created_leaves_the_source() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("src").join("note.txt");
+        let dest = tmp.path().join("dst").join("note.txt");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        symlink("missing-target", &source).unwrap();
+        fs::write(&dest, b"real").unwrap();
+        let mut mode = fs::metadata(dest.parent().unwrap()).unwrap().permissions();
+        mode.set_mode(0o555);
+        fs::set_permissions(dest.parent().unwrap(), mode).unwrap();
+        let mut book = Book::default();
+        let err = apply_one(&source, &dest, true, false, &mut book);
+        let mut mode = fs::metadata(dest.parent().unwrap()).unwrap().permissions();
+        mode.set_mode(0o755);
+        fs::set_permissions(dest.parent().unwrap(), mode).unwrap();
+        assert!(err.is_err());
+        assert!(fs::symlink_metadata(&source)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_link(&source).unwrap(), Path::new("missing-target"));
+        assert_eq!(fs::read(&dest).unwrap(), b"real");
+        assert!(!book.undo.has_work());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_skips_a_parent_that_became_a_symlink() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("src").join("sub").join("note.txt");
+        let dest = tmp.path().join("dst").join("note.txt");
+        write_at(&source, b"newer", 1_800_000_000);
+        write_at(&dest, b"older", 1_700_000_000);
+        let book = run(&source, &dest, true, false);
+        let parent = source.parent().unwrap();
+        fs::remove_dir(parent).unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        symlink(&elsewhere, parent).unwrap();
+        let outcome = undo_pass(book.undo);
+        assert!(!outcome.skipped_names.is_empty());
+        assert!(!elsewhere.join("note.txt").exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"newer");
+        assert_eq!(conflicts_body(dest.parent().unwrap()), b"older");
+    }
+
+    /// A copy's undo deletes the winner, then puts the parked file back on
+    /// that name. If the destination parent is now a symlink, both steps
+    /// must skip. Deleting the winner first would leave the name empty.
+    #[cfg(unix)]
+    #[test]
+    fn undo_of_a_copy_keeps_the_winner_when_its_parent_is_a_symlink() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let (source, dest) = pair(tmp.path(), b"newer", 1_800_000_000, b"older", 1_700_000_000);
+        let book = run(&source, &dest, false, false);
+        let parent = dest.parent().unwrap();
+        let held = tmp.path().join("held");
+        fs::rename(parent, &held).unwrap();
+        symlink(&held, parent).unwrap();
+        let outcome = undo_pass(book.undo);
+        assert!(
+            !outcome.skipped_names.is_empty(),
+            "{:?}",
+            outcome.skipped_names
+        );
+        assert!(outcome.retry.is_some());
+        assert_eq!(fs::read(held.join("note.txt")).unwrap(), b"newer");
+        assert_eq!(conflicts_body(&held), b"older");
+        assert_eq!(fs::read(&source).unwrap(), b"newer");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_name_keeps_its_bytes_when_both_stay() {
+        use std::os::unix::ffi::OsStringExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let name = OsString::from_vec(b"caf\xff.txt".to_vec());
+        let source = tmp.path().join("src").join(&name);
+        let dest = tmp.path().join("dst").join(&name);
+        write_at(&source, b"newer", 1_700_000_000);
+        write_at(&dest, b"older-different", 1_700_000_000);
+        let book = run(&source, &dest, true, false);
+        assert_eq!(book.counts.kept_both, 1);
+        let mut kept_name = OsString::from_vec(b"caf\xff".to_vec());
+        kept_name.push("_1.txt");
+        let kept = dest.parent().unwrap().join(kept_name);
+        assert_eq!(fs::read(&kept).unwrap(), b"newer");
+        assert_eq!(fs::read(&dest).unwrap(), b"older-different");
+        assert!(!kept.ends_with("file_1"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_is_kept_beside_and_its_target_is_not_entered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("secret.txt"), b"do-not-merge").unwrap();
+        let source = tmp.path().join("src").join("box");
+        let dest = tmp.path().join("dst").join("box");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("secret.txt"), b"incoming").unwrap();
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        // Wine returns error 50 for the mount-point ioctl and does not keep a
+        // directory symlink either. The assertions below run when a link was
+        // actually created, which is a normal Windows volume.
+        let linked = match create_junction(&dest, &target) {
+            Ok(()) => true,
+            Err(err) if err.raw_os_error() == Some(50) => {
+                let _ = fs::remove_dir(&dest);
+                std::os::windows::fs::symlink_dir(&target, &dest).is_ok()
+                    && fs::symlink_metadata(&dest).is_ok()
+            }
+            Err(err) => panic!("junction: {err}"),
+        };
+        if !linked {
+            eprintln!("skipped: this environment cannot create a junction");
+            return;
+        }
+        let meta = fs::symlink_metadata(&dest).unwrap();
+        assert!(
+            crate::conflict_resolve::metadata_is_link(&meta),
+            "the junction was not a reparse point"
+        );
+        let book = run(&source, &dest, true, false);
+        assert_eq!(book.counts.kept_both, 1);
+        assert_eq!(
+            fs::read(target.join("secret.txt")).unwrap(),
+            b"do-not-merge"
+        );
+        assert!(!target.join("secret_1.txt").exists());
+        let kept = dest.with_file_name("box_1");
+        assert_eq!(fs::read(kept.join("secret.txt")).unwrap(), b"incoming");
+    }
+
+    /// A directory with a mount-point reparse tag. `mklink /J` under wine
+    /// reports success and does not create the name, so the test writes the
+    /// reparse point itself. No new dependency: the ioctl code is a number.
+    #[cfg(windows)]
+    fn create_junction(link: &Path, target: &Path) -> io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+
+        fs::create_dir(link)?;
+        let absolute = fs::canonicalize(target)?;
+        let text = absolute.to_string_lossy();
+        let bare = text.strip_prefix(r"\\?\").unwrap_or(text.as_ref());
+        let substitute: Vec<u16> = format!(r"\??\{bare}").encode_utf16().collect();
+        let print: Vec<u16> = bare.encode_utf16().collect();
+        let mut path_buf = substitute.clone();
+        path_buf.push(0);
+        let print_offset = u16::try_from(path_buf.len() * 2).unwrap();
+        path_buf.extend_from_slice(&print);
+        path_buf.push(0);
+        let sub_len = u16::try_from(substitute.len() * 2).unwrap();
+        let print_len = u16::try_from(print.len() * 2).unwrap();
+        let path_bytes = u16::try_from(path_buf.len() * 2).unwrap();
+        let data_len = 8u16 + path_bytes;
+        let mut buf = Vec::with_capacity(8 + path_buf.len() * 2);
+        buf.extend_from_slice(&0xA000_0003u32.to_le_bytes());
+        buf.extend_from_slice(&data_len.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&sub_len.to_le_bytes());
+        buf.extend_from_slice(&print_offset.to_le_bytes());
+        buf.extend_from_slice(&print_len.to_le_bytes());
+        for unit in &path_buf {
+            buf.extend_from_slice(&unit.to_le_bytes());
+        }
+
+        let mut link_w: Vec<u16> = link.as_os_str().encode_wide().collect();
+        link_w.push(0);
+        let handle = unsafe {
+            CreateFileW(
+                link_w.as_ptr(),
+                GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let mut returned = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                589988,
+                buf.as_ptr().cast(),
+                u32::try_from(buf.len()).unwrap(),
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        unsafe { CloseHandle(handle) };
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_conflicts_name_matches_without_regard_to_case() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("src").join(".Conflicts");
+        let dest = tmp.path().join("dst").join(".conflicts");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(source.join("secret.txt"), b"incoming").unwrap();
+        fs::write(dest.join("secret.txt"), b"stay").unwrap();
+        let book = run(&source, &dest, true, false);
+        assert_eq!(book.counts.kept_both, 1);
+        assert_eq!(fs::read(dest.join("secret.txt")).unwrap(), b"stay");
+        let kept = fs::read_dir(dest.parent().unwrap())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .find(|path| path != &dest && path.is_dir())
+            .expect("the incoming tree beside .conflicts");
+        assert_eq!(fs::read(kept.join("secret.txt")).unwrap(), b"incoming");
+    }
+}

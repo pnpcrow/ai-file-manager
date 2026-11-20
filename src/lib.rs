@@ -8,6 +8,8 @@ pub mod ai_window;
 pub mod app;
 pub mod classify;
 pub mod config;
+pub mod conflict_auto;
+pub mod conflict_resolve;
 pub mod explorer_ui;
 pub mod file_clipboard;
 pub mod fonts;
