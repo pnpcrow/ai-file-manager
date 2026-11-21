@@ -1386,16 +1386,55 @@ impl I18n {
 
     pub fn dlg_delete_question(&self, n: usize) -> String {
         match self.lang {
-            Language::Korean => format!("항목 {n}개를 영구 삭제할까요? 되돌릴 수 없습니다."),
-            Language::English => format!("Delete {n} item(s) permanently? This cannot be undone."),
-            Language::Japanese => format!("{n} 件を完全に削除しますか? 元に戻せません。"),
-            Language::ChineseSimplified => format!("要永久删除 {n} 项吗? 此操作无法撤销。"),
-            Language::Spanish => {
-                format!("¿Eliminar {n} elemento(s) para siempre? No se puede deshacer.")
-            }
-            Language::German => {
-                format!("{n} Element(e) endgültig löschen? Das lässt sich nicht rückgängig machen.")
-            }
+            Language::Korean => format!("항목 {n}개를 영구적으로 삭제하시겠습니까?"),
+            Language::English => format!("Permanently delete {n} item(s)?"),
+            Language::Japanese => format!("{n} 件を完全に削除しますか?"),
+            Language::ChineseSimplified => format!("要永久删除 {n} 项吗?"),
+            Language::Spanish => format!("¿Eliminar {n} elemento(s) de forma permanente?"),
+            Language::German => format!("{n} Element(e) endgültig löschen?"),
+        }
+    }
+
+    /// The volume has no trash. `to_trash` items will still go to the trash
+    /// if the user confirms; `permanent` items will be removed for good.
+    pub fn dlg_no_bin_question(&self, permanent: usize, to_trash: usize) -> String {
+        match self.lang {
+            Language::Korean if to_trash == 0 => format!(
+                "휴지통으로 보낼 수 없습니다. 항목 {permanent}개를 영구적으로 삭제하시겠습니까?"
+            ),
+            Language::Korean => format!(
+                "휴지통으로 보낼 수 없는 항목 {permanent}개는 영구적으로 삭제됩니다. 나머지 {to_trash}개는 휴지통으로 보냅니다. 계속하시겠습니까?"
+            ),
+            Language::English if to_trash == 0 => format!(
+                "These items cannot go to the trash. Permanently delete {permanent} item(s)?"
+            ),
+            Language::English => format!(
+                "{permanent} item(s) cannot go to the trash and will be permanently deleted. The other {to_trash} will go to the trash. Continue?"
+            ),
+            Language::Japanese if to_trash == 0 => format!(
+                "ごみ箱に移動できません。{permanent} 件を完全に削除しますか?"
+            ),
+            Language::Japanese => format!(
+                "ごみ箱に移動できない {permanent} 件は完全に削除されます。残りの {to_trash} 件はごみ箱へ移動します。続けますか?"
+            ),
+            Language::ChineseSimplified if to_trash == 0 => format!(
+                "无法移动到回收站。要永久删除 {permanent} 项吗?"
+            ),
+            Language::ChineseSimplified => format!(
+                "有 {permanent} 项无法移动到回收站，将被永久删除。其余 {to_trash} 项会移动到回收站。要继续吗?"
+            ),
+            Language::Spanish if to_trash == 0 => format!(
+                "No se pueden enviar a la papelera. ¿Eliminar {permanent} elemento(s) de forma permanente?"
+            ),
+            Language::Spanish => format!(
+                "{permanent} elemento(s) no pueden ir a la papelera y se eliminarán de forma permanente. Los otros {to_trash} irán a la papelera. ¿Continuar?"
+            ),
+            Language::German if to_trash == 0 => format!(
+                "Diese Elemente können nicht in den Papierkorb. {permanent} Element(e) endgültig löschen?"
+            ),
+            Language::German => format!(
+                "{permanent} Element(e) können nicht in den Papierkorb und werden endgültig gelöscht. Die anderen {to_trash} kommen in den Papierkorb. Fortfahren?"
+            ),
         }
     }
 
@@ -1542,6 +1581,99 @@ impl I18n {
             Language::German => {
                 format!("{deleted} Element(e) gelöscht, {failed} konnten nicht gelöscht werden")
             }
+        }
+    }
+
+    pub fn status_trashed(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("항목 {n}개를 휴지통으로 보냈습니다"),
+            Language::English => format!("Moved {n} item(s) to the trash"),
+            Language::Japanese => format!("{n} 件をごみ箱に移動しました"),
+            Language::ChineseSimplified => format!("已将 {n} 项移动到回收站"),
+            Language::Spanish => format!("{n} elemento(s) enviados a la papelera"),
+            Language::German => format!("{n} Element(e) in den Papierkorb verschoben"),
+        }
+    }
+
+    pub fn status_trash_failed(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("항목 {n}개를 휴지통으로 보내지 못했습니다"),
+            Language::English => format!("Could not move {n} item(s) to the trash"),
+            Language::Japanese => format!("{n} 件をごみ箱に移動できませんでした"),
+            Language::ChineseSimplified => format!("未能将 {n} 项移动到回收站"),
+            Language::Spanish => format!("No se pudieron enviar {n} elemento(s) a la papelera"),
+            Language::German => {
+                format!("{n} Element(e) konnten nicht in den Papierkorb verschoben werden")
+            }
+        }
+    }
+
+    pub fn status_trash_partial(&self, trashed: usize, failed: usize) -> String {
+        match self.lang {
+            Language::Korean => {
+                format!("항목 {trashed}개를 휴지통으로 보냈고, {failed}개는 보내지 못했습니다")
+            }
+            Language::English => {
+                format!("Moved {trashed} item(s) to the trash, could not move {failed}")
+            }
+            Language::Japanese => {
+                format!("{trashed} 件をごみ箱に移動し、{failed} 件は移動できませんでした")
+            }
+            Language::ChineseSimplified => {
+                format!("已将 {trashed} 项移动到回收站，未能移动 {failed} 项")
+            }
+            Language::Spanish => format!(
+                "{trashed} elemento(s) enviados a la papelera, {failed} no se pudieron enviar"
+            ),
+            Language::German => format!(
+                "{trashed} Element(e) in den Papierkorb verschoben, {failed} nicht verschoben"
+            ),
+        }
+    }
+
+    pub fn status_restored(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("항목 {n}개를 원래 자리로 되돌렸습니다"),
+            Language::English => format!("Restored {n} item(s)"),
+            Language::Japanese => format!("{n} 件を元の場所に戻しました"),
+            Language::ChineseSimplified => format!("已将 {n} 项还原到原位置"),
+            Language::Spanish => format!("{n} elemento(s) restaurados"),
+            Language::German => format!("{n} Element(e) wiederhergestellt"),
+        }
+    }
+
+    pub fn status_nothing_to_undo(&self) -> &'static str {
+        self.pick([
+            "되돌릴 휴지통 항목이 없습니다",
+            "Nothing in the trash to undo",
+            "元に戻すごみ箱の項目がありません",
+            "没有可撤销的回收站项目",
+            "No hay nada en la papelera para deshacer",
+            "Nichts im Papierkorb zum Rückgängigmachen",
+        ])
+    }
+
+    /// Undo found the original name taken and opened the conflict list.
+    pub fn status_restore_blocked(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => format!(
+                "원래 자리에 같은 이름이 {n}개 있어 덮어쓰지 않았습니다. 충돌 목록에서 고르세요."
+            ),
+            Language::English => format!(
+                "{n} item(s) already had that name, so nothing was overwritten. Choose in the conflict list."
+            ),
+            Language::Japanese => format!(
+                "元の場所に同じ名前が {n} 件あるため、上書きしませんでした。衝突一覧で選んでください。"
+            ),
+            Language::ChineseSimplified => format!(
+                "原位置已有 {n} 个同名项，因此没有覆盖。请在冲突列表中选择。"
+            ),
+            Language::Spanish => format!(
+                "{n} elemento(s) ya tenían ese nombre, así que no se sobrescribió nada. Elíjalos en la lista de conflictos."
+            ),
+            Language::German => format!(
+                "{n} Element(e) hatten den Namen schon, daher wurde nichts überschrieben. In der Konfliktliste wählen."
+            ),
         }
     }
 

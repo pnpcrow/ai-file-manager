@@ -63,10 +63,15 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 # GetDiskFreeSpaceExW for free disk space; Job objects, process lookups and resuming
 # a suspended start (ToolHelp) for llama-server. Named pipes with a per-user access
 # list and AllowSetForegroundWindow for handing a second launch to the running app.
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 # Shell clipboard (CF_HDROP and Preferred DropEffect). 0.58 is already in the
 # lock via accesskit; only these features are compiled.
 windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# FreeDesktop trash (home trash and per-volume trash). Linux only: Windows uses
+# SHFileOperationW, and macOS moves into the Finder trash folders without a crate.
+trash = "5"
 
 
 [build-dependencies]
