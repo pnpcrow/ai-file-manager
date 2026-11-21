@@ -600,6 +600,7 @@ pub struct Needle3Engine {
     pub organize_strategy: OrganizeStrategy,
     pub organize_proposals: Vec<OrganizeProposal>,
     pub organize_undo_stack: Vec<Vec<(PathBuf, PathBuf)>>,
+    organize_undo_seq: Vec<u64>,
     /// One line about the last AI classification (why rules were used, …).
     pub organize_note: Option<String>,
     /// The note is about a local model that is missing or damaged.
@@ -621,6 +622,9 @@ pub struct Needle3Engine {
     pub rename_custom_replace: String,
     pub rename_proposals: Vec<RenameProposal>,
     pub rename_undo_stack: Vec<Vec<(PathBuf, PathBuf)>>,
+    rename_undo_seq: Vec<u64>,
+    /// Failures from the last organize or rename undo. Ctrl+Z reads this.
+    pub last_undo_failures: usize,
     /// Stacked steps for the preview, length 0..=[`MAX_RENAME_STEPS`].
     ///
     /// Empty means the bar (mode, prefix, find, replace) is the single step.
@@ -739,6 +743,7 @@ impl Default for Needle3Engine {
             organize_strategy: OrganizeStrategy::TemplateRules,
             organize_proposals: Vec::new(),
             organize_undo_stack: Vec::new(),
+            organize_undo_seq: Vec::new(),
             organize_note: None,
             organize_install_hint: false,
             organize_consent_revoked: false,
@@ -753,6 +758,8 @@ impl Default for Needle3Engine {
             rename_custom_replace: String::new(),
             rename_proposals: Vec::new(),
             rename_undo_stack: Vec::new(),
+            rename_undo_seq: Vec::new(),
+            last_undo_failures: 0,
             rename_steps: Vec::new(),
             rename_step_edit: None,
             rename_apply_armed: false,
@@ -1575,6 +1582,7 @@ impl Needle3Engine {
         }
 
         if !moved_pairs.is_empty() {
+            self.organize_undo_seq.push(crate::fs_engine::next_undo_seq());
             self.organize_undo_stack.push(moved_pairs);
         }
         self.organize_proposals.clear();
@@ -1613,8 +1621,10 @@ impl Needle3Engine {
 
     pub fn undo_last_organize(&mut self, is_ko: bool) -> usize {
         let Some(pairs) = self.organize_undo_stack.pop() else {
+            self.organize_undo_seq.pop();
             return 0;
         };
+        self.organize_undo_seq.pop();
         let mut restored = 0;
         let mut failed_names = Vec::new();
         for (current_loc, orig_loc) in pairs {
@@ -1624,6 +1634,7 @@ impl Needle3Engine {
                 failed_names.push(file_name_of(&orig_loc));
             }
         }
+        self.last_undo_failures = failed_names.len();
         let (class, persist, text) = if failed_names.is_empty() {
             (
                 NoticeClass::Success,
@@ -2223,6 +2234,7 @@ impl Needle3Engine {
                 .iter()
                 .map(|(from, to)| (to.clone(), from.clone()))
                 .collect();
+            self.rename_undo_seq.push(crate::fs_engine::next_undo_seq());
             self.rename_undo_stack.push(undo_pairs);
         }
         if batch.failed.is_empty() {
@@ -2260,8 +2272,10 @@ impl Needle3Engine {
         // The names on disk are about to move; a pending confirm would write the old plan.
         self.rename_apply_armed = false;
         let Some(pairs) = self.rename_undo_stack.pop() else {
+            self.rename_undo_seq.pop();
             return 0;
         };
+        self.rename_undo_seq.pop();
         // Same free-path batch as Apply, so undoing a chain cannot replace a peer.
         let batch = commit_rename_batch(&pairs);
         // Back at the earlier path, and still counted as applied this session.
@@ -2269,8 +2283,10 @@ impl Needle3Engine {
             self.note_session_rename(cur, orig);
         }
         if !batch.failed.is_empty() {
+            self.rename_undo_seq.push(crate::fs_engine::next_undo_seq());
             self.rename_undo_stack.push(batch.failed.clone());
         }
+        self.last_undo_failures = batch.failed.len();
         let restored = batch.renamed.len();
         let failed = !batch.failed.is_empty();
         self.post_notice(Post {
@@ -2300,6 +2316,14 @@ impl Needle3Engine {
         });
         self.rename_orphan_visit = None;
         restored
+    }
+
+    pub fn latest_organize_seq(&self) -> Option<u64> {
+        self.organize_undo_seq.last().copied()
+    }
+
+    pub fn latest_rename_seq(&self) -> Option<u64> {
+        self.rename_undo_seq.last().copied()
     }
 
     /// The Apply button. Arms confirmation and does not rename.

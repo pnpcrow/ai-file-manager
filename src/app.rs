@@ -207,16 +207,67 @@ fn delete_card_missing(stored: &Path, reach: &DeleteTargets) -> bool {
 struct TrashCounts {
     trashed: usize,
     failed: usize,
+    untracked: usize,
 }
 
 fn trash_status(i18n: &I18n, counts: TrashCounts) -> String {
-    if counts.failed == 0 {
+    let mut text = if counts.failed == 0 && counts.trashed > 0 {
         i18n.status_trashed(counts.trashed)
-    } else if counts.trashed == 0 {
+    } else if counts.trashed == 0 && counts.failed > 0 {
         i18n.status_trash_failed(counts.failed)
-    } else {
+    } else if counts.trashed > 0 {
         i18n.status_trash_partial(counts.trashed, counts.failed)
+    } else {
+        String::new()
+    };
+    if counts.untracked > 0 {
+        let note = i18n.status_trash_untracked(counts.untracked);
+        if text.is_empty() {
+            text = note;
+        } else {
+            text.push(' ');
+            text.push_str(&note);
+        }
     }
+    text
+}
+
+/// The same file after a canonical parent and, on Windows, case folding.
+fn same_user_path(left: &Path, right: &Path) -> bool {
+    fn norm(path: &Path) -> PathBuf {
+        let Some(name) = path.file_name() else {
+            return dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        };
+        let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) else {
+            return path.to_path_buf();
+        };
+        dunce::canonicalize(parent)
+            .unwrap_or_else(|_| parent.to_path_buf())
+            .join(name)
+    }
+    let left = norm(left);
+    let right = norm(right);
+    #[cfg(windows)]
+    {
+        left.to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
+/// One Ctrl+Z step. `Unrecorded` is a batch that reached the trash with no
+/// record, so it must be consumed before an older batch.
+struct TrashUndoBatch {
+    seq: u64,
+    kind: TrashUndoKind,
+}
+
+enum TrashUndoKind {
+    Recorded(Vec<crate::trash::Trashed>),
+    Unrecorded(usize),
 }
 
 fn attempted_sentence(deleted: usize, failed: usize) -> DeleteSentence {
@@ -258,6 +309,12 @@ pub enum ModalDialog {
         window_id: usize,
         pane: usize,
         tab_id: u64,
+    },
+    /// Restoring from the trash found the original name taken.
+    TrashRestore {
+        pending: Vec<crate::trash::Trashed>,
+        /// The place has no trash, so Replace asks before a permanent delete.
+        ask_permanent: bool,
     },
     ChecksumsView {
         items: Vec<FileChecksumInfo>,
@@ -432,12 +489,8 @@ pub struct AiCommanderApp {
     /// The other-pane move key passed. Tests read this.
     #[cfg(test)]
     key_asked_move: bool,
-    /// Trash moves, newest last. Ctrl+Z (Command+Z on macOS) restores one batch.
-    trash_undo: Vec<Vec<crate::trash::Trashed>>,
-    /// Items the conflict list is still deciding after an undo.
-    trash_held: Vec<crate::trash::Trashed>,
-    trash_seen_applies: u64,
-    trash_seen_cancels: u64,
+    /// Trash moves, newest last. Ctrl+Z restores the newest file operation.
+    trash_undo: Vec<TrashUndoBatch>,
     /// The open delete dialog warns that these paths have no trash.
     no_bin_delete: bool,
     /// Paths that go to the trash if that warning is confirmed.
@@ -749,9 +802,6 @@ impl AiCommanderApp {
             #[cfg(test)]
             key_asked_move: false,
             trash_undo: Vec::new(),
-            trash_held: Vec::new(),
-            trash_seen_applies: 0,
-            trash_seen_cancels: 0,
             no_bin_delete: false,
             pending_trash: Vec::new(),
         }
@@ -1509,7 +1559,6 @@ impl AiCommanderApp {
     }
 
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context, win_idx: usize) {
-        self.settle_trash_held();
         self.handle_keyboard_shortcuts_inner(ctx, win_idx);
     }
 
@@ -1604,43 +1653,45 @@ impl AiCommanderApp {
         self.status_text = trash_status(&i18n, counts);
     }
 
-    /// Moves `paths` into the trash and remembers the batch for Ctrl+Z.
+    /// Moves `paths` into the trash in one batch and remembers it for Ctrl+Z.
+    /// An untracked batch is remembered too, so Ctrl+Z does not undo an older one.
     fn commit_trash(&mut self, paths: &[PathBuf]) -> TrashCounts {
-        let mut recorded = Vec::new();
-        let mut originals = Vec::new();
-        let mut trashed = 0usize;
-        let mut failed = 0usize;
-        for path in paths {
-            match crate::trash::trash_path(path) {
-                Ok(crate::trash::TrashMove::Recorded(item)) => {
-                    originals.push(item.original.clone());
-                    recorded.push(item);
-                    trashed += 1;
-                }
-                Ok(crate::trash::TrashMove::Untracked) => {
-                    originals.push(path.clone());
-                    trashed += 1;
-                }
-                Err(crate::trash::TrashError::Gone) => {}
-                Err(
-                    crate::trash::TrashError::NoBin
-                    | crate::trash::TrashError::Conflict
-                    | crate::trash::TrashError::Failed(_),
-                ) => failed += 1,
-            }
+        let batch = crate::trash::trash_many(paths);
+        // A path that left the folder, including an untracked move, clears a cut.
+        let removed: Vec<_> = batch
+            .recorded
+            .iter()
+            .map(|item| item.original.clone())
+            .chain(batch.untracked.iter().cloned())
+            .collect();
+        let trashed = batch.recorded.len();
+        let failed = batch.failed.len();
+        let untracked = batch.untracked.len();
+        if !batch.recorded.is_empty() {
+            self.trash_undo.push(TrashUndoBatch {
+                seq: crate::fs_engine::next_undo_seq(),
+                kind: TrashUndoKind::Recorded(batch.recorded),
+            });
+        } else if untracked > 0 {
+            self.trash_undo.push(TrashUndoBatch {
+                seq: crate::fs_engine::next_undo_seq(),
+                kind: TrashUndoKind::Unrecorded(untracked),
+            });
         }
-        if !recorded.is_empty() {
-            self.trash_undo.push(recorded);
-        }
-        if !originals.is_empty() {
-            self.clear_cut_if_trashed(&originals);
+        if !removed.is_empty() {
+            self.clear_cut_if_removed(&removed);
             self.window_mgr
                 .refresh_all_windows(self.config.layout.show_hidden_files);
         }
-        TrashCounts { trashed, failed }
+        TrashCounts {
+            trashed,
+            failed,
+            untracked,
+        }
     }
 
-    fn clear_cut_if_trashed(&self, originals: &[PathBuf]) {
+    /// Any cut path that was trashed or deleted clears the whole cut.
+    fn clear_cut_if_removed(&self, removed: &[PathBuf]) {
         let Ok(Some(files)) = file_clipboard::files() else {
             return;
         };
@@ -1650,89 +1701,182 @@ impl AiCommanderApp {
         if files
             .paths
             .iter()
-            .all(|path| originals.iter().any(|got| got == path))
+            .any(|path| removed.iter().any(|got| same_user_path(got, path)))
         {
             let _ = file_clipboard::clear_if_cut_is(&files.paths);
         }
     }
 
-    /// Put the newest trash batch back. A name that is taken again opens the
-    /// conflict list instead of replacing that file.
-    fn undo_trash(&mut self) {
-        self.settle_trash_held();
-        let i18n = I18n::new(self.config.language);
-        if !self.needle3.pending_conflicts.is_empty() {
-            return;
-        }
-        let Some(batch) = self.trash_undo.pop() else {
-            self.status_text = i18n.status_nothing_to_undo().to_string();
+    /// Ctrl+Z undoes the newest of trash, rename, and organize.
+    fn undo_latest_file_op(&mut self) {
+        let trash = self.trash_undo.last().map(|batch| batch.seq);
+        let organize = self.needle3.latest_organize_seq();
+        let rename = self.needle3.latest_rename_seq();
+        let newest = [trash, organize, rename].into_iter().flatten().max();
+        let Some(newest) = newest else {
+            self.status_text = I18n::new(self.config.language)
+                .status_nothing_to_undo()
+                .to_string();
             return;
         };
+        if trash == Some(newest) {
+            self.undo_trash();
+            return;
+        }
         let is_ko = self.config.language == Language::Korean;
-        let mut restored = 0usize;
-        let mut retry = Vec::new();
-        let mut conflicts = Vec::new();
-        let mut held = Vec::new();
-        for item in batch.into_iter().rev() {
-            match crate::trash::restore(&item) {
-                Ok(()) => restored += 1,
-                Err(crate::trash::TrashError::Conflict) => {
-                    conflicts.push(Needle3Engine::analyze_conflict(
-                        &item.stored,
-                        &item.original,
-                        true,
-                        is_ko,
-                    ));
-                    held.push(item);
-                }
-                Err(crate::trash::TrashError::Gone) => {}
-                Err(_) => retry.push(item),
-            }
-        }
-        if !retry.is_empty() {
-            self.trash_undo.push(retry);
-        }
-        if !conflicts.is_empty() {
-            self.needle3.pending_conflicts = conflicts;
-            self.needle3.open_modal = true;
-            self.needle3.active_tab = 2;
-            self.trash_held = held;
-            self.trash_seen_applies = self.needle3.conflict_applies();
-            self.trash_seen_cancels = self.needle3.conflict_cancels();
-        }
-        if !self.needle3.pending_conflicts.is_empty() && restored == 0 {
-            self.status_text = i18n.status_restore_blocked(self.trash_held.len());
+        let i18n = I18n::new(self.config.language);
+        let restored = if organize == Some(newest) {
+            self.needle3.undo_last_organize(is_ko)
         } else {
-            self.status_text = i18n.status_restored(restored);
-        }
+            self.needle3.undo_last_rename(is_ko)
+        };
+        let failed = self.needle3.last_undo_failures;
+        self.status_text = if failed == 0 {
+            i18n.status_restored(restored)
+        } else if restored == 0 {
+            i18n.status_restore_failed(failed)
+        } else {
+            format!(
+                "{} {}",
+                i18n.status_restored(restored),
+                i18n.status_restore_failed(failed)
+            )
+        };
         if restored > 0 {
             self.window_mgr
                 .refresh_all_windows(self.config.layout.show_hidden_files);
         }
     }
 
-    /// A cancelled conflict list puts those trash items back on the undo stack.
-    /// A finished list keeps only the copies that are still in the trash.
-    fn settle_trash_held(&mut self) {
-        if self.trash_held.is_empty() {
+    /// Put the newest trash batch back. A taken name asks replace, skip, or
+    /// cancel. Replace sends the file that is there to the trash first.
+    fn undo_trash(&mut self) {
+        let i18n = I18n::new(self.config.language);
+        let Some(batch) = self.trash_undo.pop() else {
+            self.status_text = i18n.status_nothing_to_undo().to_string();
             return;
-        }
-        if self.needle3.conflict_cancels() != self.trash_seen_cancels {
-            let held = std::mem::take(&mut self.trash_held);
-            self.trash_undo.push(held);
-            return;
-        }
-        if self.needle3.conflict_applies() != self.trash_seen_applies
-            && self.needle3.pending_conflicts.is_empty()
-        {
-            let held = std::mem::take(&mut self.trash_held);
-            let still: Vec<_> = held
-                .into_iter()
-                .filter(|item| path_present(&item.stored))
-                .collect();
-            if !still.is_empty() {
-                self.trash_undo.push(still);
+        };
+        let items = match batch.kind {
+            TrashUndoKind::Unrecorded(n) => {
+                self.status_text = i18n.status_trash_untracked(n);
+                return;
             }
+            TrashUndoKind::Recorded(items) => items,
+        };
+        let mut restored_paths = Vec::new();
+        let mut retry = Vec::new();
+        let mut conflicts = Vec::new();
+        let mut failed = 0usize;
+        for item in items.into_iter().rev() {
+            match crate::trash::restore(&item) {
+                Ok(()) => restored_paths.push(item.original.clone()),
+                Err(crate::trash::TrashError::Conflict) => conflicts.push(item),
+                Err(crate::trash::TrashError::Gone) => {}
+                Err(_) => {
+                    failed += 1;
+                    retry.push(item);
+                }
+            }
+        }
+        if !retry.is_empty() {
+            self.trash_undo.push(TrashUndoBatch {
+                seq: crate::fs_engine::next_undo_seq(),
+                kind: TrashUndoKind::Recorded(retry),
+            });
+        }
+        let restored = restored_paths.len();
+        if !conflicts.is_empty() {
+            self.modal = ModalDialog::TrashRestore {
+                pending: conflicts.clone(),
+                ask_permanent: false,
+            };
+            self.status_text = i18n.status_restore_blocked(conflicts.len());
+        } else if failed == 0 {
+            self.status_text = i18n.status_restored(restored);
+        } else if restored == 0 {
+            self.status_text = i18n.status_restore_failed(failed);
+        } else {
+            self.status_text = format!(
+                "{} {}",
+                i18n.status_restored(restored),
+                i18n.status_restore_failed(failed)
+            );
+        }
+        if restored > 0 {
+            self.window_mgr
+                .refresh_all_windows(self.config.layout.show_hidden_files);
+            self.select_restored(&restored_paths);
+        }
+    }
+
+    /// After a refresh, the restored names are the selection, like Explorer.
+    fn select_restored(&mut self, paths: &[PathBuf]) {
+        for win in &mut self.window_mgr.windows {
+            for pane in &mut win.panes {
+                let tab = pane.active_tab_mut();
+                let hits: Vec<usize> = tab
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| paths.iter().any(|path| same_user_path(path, &entry.path)))
+                    .map(|(index, _)| index)
+                    .collect();
+                if hits.is_empty() {
+                    continue;
+                }
+                tab.selected_idx = hits[0];
+                tab.select_only(hits[0]);
+                for index in hits.iter().skip(1) {
+                    if let Some(entry) = tab.entries.get(*index) {
+                        tab.marked_paths.insert(entry.path.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Replace sends the file that is there to the trash, then restores.
+    /// A volume with no trash does not delete until the caller has confirmed.
+    fn restore_over(&mut self, item: &crate::trash::Trashed, permanent: bool) -> RestoreOver {
+        if path_present(&item.original) {
+            if !permanent && !crate::trash::has_bin(&item.original) {
+                return RestoreOver::NeedPermanent;
+            }
+            if permanent {
+                let removed = delete_path(&item.original).ok() == Some(true);
+                if !removed && path_present(&item.original) {
+                    return RestoreOver::Failed;
+                }
+                if removed {
+                    self.clear_cut_if_removed(std::slice::from_ref(&item.original));
+                }
+            } else {
+                let batch = crate::trash::trash_many(std::slice::from_ref(&item.original));
+                let left = batch.recorded.is_empty() && batch.untracked.is_empty();
+                if !batch.recorded.is_empty() {
+                    self.trash_undo.push(TrashUndoBatch {
+                        seq: crate::fs_engine::next_undo_seq(),
+                        kind: TrashUndoKind::Recorded(batch.recorded),
+                    });
+                } else if !batch.untracked.is_empty() {
+                    self.trash_undo.push(TrashUndoBatch {
+                        seq: crate::fs_engine::next_undo_seq(),
+                        kind: TrashUndoKind::Unrecorded(batch.untracked.len()),
+                    });
+                }
+                if left && path_present(&item.original) {
+                    return RestoreOver::Failed;
+                }
+            }
+        }
+        match crate::trash::restore(item) {
+            Ok(()) => {
+                self.window_mgr
+                    .refresh_all_windows(self.config.layout.show_hidden_files);
+                self.select_restored(std::slice::from_ref(&item.original));
+                RestoreOver::Done
+            }
+            Err(_) => RestoreOver::Failed,
         }
     }
 
@@ -1954,18 +2098,34 @@ impl AiCommanderApp {
         let mut asked_move = false;
         let mut pane_right_after_keys: Option<usize> = None;
         let mut trigger_mkdir = false;
-        let mut trigger_permanent = false;
-        let mut trigger_trash = false;
-        let mut trigger_undo = false;
         let mut trigger_new_tab = false;
         let mut trigger_new_win = false;
         let mut trigger_toggle_preview = false;
         let mut trigger_open_preview = false;
         let mut trigger_edit_preview = false;
 
-        // One Space for the whole frame. Embedded windows share this input, so a
-        // later window must not toggle Quick Look open again with the same press.
-        let space = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space));
+        // One Space, Delete, F8, or Ctrl+Z for the whole frame. Embedded windows
+        // share this input, so a later window must not act on the same press.
+        let targets_ready = self.window_mgr.windows.get(win_idx).is_some_and(|win| {
+            !win.active_pane().active_tab().actionable_paths().is_empty()
+        });
+        let (space, trigger_trash, trigger_permanent, trigger_undo) = ctx.input_mut(|i| {
+            let space = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+            // `consume_key` ignores an extra Shift, so Shift+Delete is checked
+            // first. Alt stays out. A window with nothing to delete does not
+            // take the key, so another window in the same frame still can.
+            let allow = !i.modifiers.alt && targets_ready;
+            let permanent = allow
+                && (i.consume_key(egui::Modifiers::SHIFT, egui::Key::Delete)
+                    || i.consume_key(egui::Modifiers::SHIFT, egui::Key::F8));
+            let trash = allow
+                && (i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
+                    || i.consume_key(egui::Modifiers::NONE, egui::Key::F8));
+            let undo = !i.modifiers.shift
+                && !i.modifiers.alt
+                && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z);
+            (space, trash, permanent, undo)
+        });
         let page = self.rows_for_page(ctx, win_idx);
         ctx.input(|i| {
             if space {
@@ -1993,23 +2153,6 @@ impl AiCommanderApp {
             }
             if i.key_pressed(egui::Key::F7) {
                 trigger_mkdir = true;
-            }
-            // F8 and Delete move to the trash with no dialog. Shift+F8 and
-            // Shift+Delete ask, then delete for good. Ctrl and Alt stay off.
-            let bare = !i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.command;
-            if bare && (i.key_pressed(egui::Key::F8) || i.key_pressed(egui::Key::Delete)) {
-                if i.modifiers.shift {
-                    trigger_permanent = true;
-                } else {
-                    trigger_trash = true;
-                }
-            }
-            if i.modifiers.command
-                && !i.modifiers.shift
-                && !i.modifiers.alt
-                && i.key_pressed(egui::Key::Z)
-            {
-                trigger_undo = true;
             }
             if i.modifiers.ctrl && i.key_pressed(egui::Key::T) {
                 trigger_new_tab = true;
@@ -2163,7 +2306,7 @@ impl AiCommanderApp {
             self.trash_active_selection(win_idx);
         }
         if trigger_undo {
-            self.undo_trash();
+            self.undo_latest_file_op();
         }
         if trigger_new_tab {
             let dir = self.active_dir(win_idx);
@@ -5179,6 +5322,7 @@ impl AiCommanderApp {
                         None,
                         false,
                         i18n.common_cancel(),
+                        false,
                     )
                 });
                 let entered = ctx.input(|i| i.key_pressed(egui::Key::Enter));
@@ -5218,7 +5362,15 @@ impl AiCommanderApp {
                             .desired_width(f32::INFINITY),
                     );
                     ui.add_space(10.0);
-                    dialog_buttons(ui, i18n.dlg_save(), true, None, false, i18n.common_cancel())
+                    dialog_buttons(
+                        ui,
+                        i18n.dlg_save(),
+                        true,
+                        None,
+                        false,
+                        i18n.common_cancel(),
+                        false,
+                    )
                 });
                 match shown.inner.flatten() {
                     Some(DialogChoice::Confirm) => {
@@ -5266,6 +5418,7 @@ impl AiCommanderApp {
                         None,
                         false,
                         i18n.common_cancel(),
+                        false,
                     )
                 });
                 let entered = ctx.input(|i| i.key_pressed(egui::Key::Enter));
@@ -5372,7 +5525,12 @@ impl AiCommanderApp {
                         true,
                         Some("file_delete"),
                         offer_delete,
-                        i18n.common_cancel(),
+                        if offer_delete {
+                            i18n.dlg_delete_no()
+                        } else {
+                            i18n.common_cancel()
+                        },
+                        offer_delete,
                     )
                 });
                 match shown.inner.flatten() {
@@ -5402,13 +5560,20 @@ impl AiCommanderApp {
                             DeleteTargets::Paths(paths) => {
                                 let mut deleted = 0;
                                 let mut failed = 0;
+                                let mut removed = Vec::new();
                                 for path in &paths {
                                     match delete_path(path) {
-                                        Ok(true) => deleted += 1,
+                                        Ok(true) => {
+                                            deleted += 1;
+                                            removed.push(path.clone());
+                                        }
                                         // Already missing: not deleted, and not a failure.
                                         Ok(false) => {}
                                         Err(_) => failed += 1,
                                     }
+                                }
+                                if !removed.is_empty() {
+                                    self.clear_cut_if_removed(&removed);
                                 }
                                 self.status_text =
                                     delete_sentence(&i18n, attempted_sentence(deleted, failed));
@@ -5422,7 +5587,7 @@ impl AiCommanderApp {
                                 self.delete_targets(&extra, source, window_id, pane, tab_id)
                             {
                                 let counts = self.commit_trash(&more);
-                                if counts.trashed > 0 || counts.failed > 0 {
+                                if counts.trashed > 0 || counts.failed > 0 || counts.untracked > 0 {
                                     let note = trash_status(&i18n, counts);
                                     if self.status_text.is_empty() {
                                         self.status_text = note;
@@ -5441,6 +5606,116 @@ impl AiCommanderApp {
                 }
                 if shown.dismissed {
                     close_modal = true;
+                }
+            }
+            ModalDialog::TrashRestore { .. } => {
+                let taken = std::mem::replace(&mut self.modal, ModalDialog::None);
+                let ModalDialog::TrashRestore {
+                    mut pending,
+                    mut ask_permanent,
+                } = taken
+                else {
+                    self.modal = taken;
+                    return;
+                };
+                // `return` above is only the unreachable else. The dialog body follows.
+                if pending.is_empty() {
+                    close_modal = true;
+                } else {
+                    let name = original_leaf(&pending[0].original);
+                    let question = if ask_permanent {
+                        i18n.trash_replace_no_bin(&name)
+                    } else {
+                        i18n.trash_replace_question(&name)
+                    };
+                    let shown = crate::ui_kit::modal(ctx, "trash_restore", 460.0, |ui| {
+                        crate::ui_kit::title(ui, i18n.dlg_delete(), None);
+                        crate::ui_kit::hint(ui, question);
+                        ui.add_space(10.0);
+                        if ask_permanent {
+                            return dialog_buttons(
+                                ui,
+                                i18n.dlg_delete_button(),
+                                true,
+                                Some("trash_restore"),
+                                true,
+                                i18n.dlg_delete_no(),
+                                true,
+                            )
+                            .map(|choice| match choice {
+                                DialogChoice::Confirm => RestoreChoice::Replace,
+                                DialogChoice::Cancel => RestoreChoice::Back,
+                            });
+                        }
+                        let mut choice = None;
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let cancel = ui.add(
+                                egui::Button::new(i18n.common_cancel())
+                                    .rounding(7.0)
+                                    .min_size(egui::vec2(0.0, 26.0)),
+                            );
+                            if cancel.clicked() {
+                                choice = Some(RestoreChoice::Cancel);
+                            }
+                            let skip = ui.add(
+                                egui::Button::new(i18n.trash_skip())
+                                    .rounding(7.0)
+                                    .min_size(egui::vec2(0.0, 26.0)),
+                            );
+                            if skip.clicked() {
+                                choice = Some(RestoreChoice::Skip);
+                            }
+                            let replace = ui.add(
+                                egui::Button::new(i18n.trash_replace())
+                                    .rounding(7.0)
+                                    .min_size(egui::vec2(0.0, 26.0)),
+                            );
+                            crate::ui_kit::focus_by_default(&replace, "trash_restore");
+                            if replace.clicked() {
+                                choice = Some(RestoreChoice::Replace);
+                            }
+                        });
+                        choice
+                    });
+                    let picked = if shown.dismissed {
+                        Some(RestoreChoice::Cancel)
+                    } else {
+                        shown.inner.flatten()
+                    };
+                    match picked {
+                        Some(RestoreChoice::Replace) => {
+                            let item = pending.remove(0);
+                            match self.restore_over(&item, ask_permanent) {
+                                RestoreOver::Done => {
+                                    ask_permanent = false;
+                                    self.status_text = i18n.status_restored(1);
+                                }
+                                RestoreOver::NeedPermanent => {
+                                    pending.insert(0, item);
+                                    ask_permanent = true;
+                                }
+                                RestoreOver::Failed => {
+                                    pending.insert(0, item);
+                                    self.status_text = i18n.status_restore_failed(1);
+                                }
+                            }
+                        }
+                        Some(RestoreChoice::Skip) => {
+                            pending.remove(0);
+                            ask_permanent = false;
+                        }
+                        Some(RestoreChoice::Back) => ask_permanent = false,
+                        Some(RestoreChoice::Cancel) => pending.clear(),
+                        None => {}
+                    }
+                    if pending.is_empty() {
+                        close_modal = true;
+                    } else {
+                        self.modal = ModalDialog::TrashRestore {
+                            pending,
+                            ask_permanent,
+                        };
+                    }
                 }
             }
             ModalDialog::OpenSourceNotices => {
@@ -6432,15 +6707,38 @@ enum DialogChoice {
     Cancel,
 }
 
+/// One step of a trash restore that found the original name taken.
+enum RestoreOver {
+    Done,
+    /// The place has no trash. Ask before deleting the file that is there.
+    NeedPermanent,
+    Failed,
+}
+
+enum RestoreChoice {
+    Replace,
+    Skip,
+    Cancel,
+    /// Leave the permanent-delete question and return to replace / skip / cancel.
+    Back,
+}
+
+/// The name the user knows. The stored trash path is never shown.
+fn original_leaf(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
 /// The right-aligned button row of a file dialog: the main action, off unless
 /// `enabled`, and Cancel at the right end. `danger_in` names a modal whose Cancel
 /// holds the focus when it opens. `danger` paints the main action red; a delete
 /// that will remove nothing passes the focus id and `danger: false`, so that
 /// button is only Close.
 ///
-/// Cancel is made first, so it is also the first Tab stop: Enter or Space right away
-/// cancels. The other button answers a click, Enter or Space once Tab has moved to
-/// it, and a screen reader's press, which reads its label as the button's name.
+/// Cancel is made first, so it is the first Tab stop. `focus_confirm` puts the
+/// keyboard on the main button when the dialog opens, so Enter confirms.
+/// A delete dialog uses that. Other dialogs still open on Cancel.
 fn dialog_buttons(
     ui: &mut egui::Ui,
     confirm: &str,
@@ -6448,42 +6746,63 @@ fn dialog_buttons(
     danger_in: Option<&str>,
     danger: bool,
     cancel: &str,
+    focus_confirm: bool,
 ) -> Option<DialogChoice> {
     let p = crate::ui_kit::Palette::of(ui);
     let mut choice = None;
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let cancel = ui.add(
-            egui::Button::new(cancel)
-                .rounding(7.0)
-                .min_size(egui::vec2(0.0, 26.0)),
-        );
+        // The confirm button is created first when it should take Enter, so it
+        // is the first Tab stop. Creating it second leaves focus on Cancel.
+        let make_cancel = |ui: &mut egui::Ui| {
+            ui.add(
+                egui::Button::new(cancel)
+                    .rounding(7.0)
+                    .min_size(egui::vec2(0.0, 26.0)),
+            )
+        };
+        let make_main = |ui: &mut egui::Ui| {
+            if danger {
+                ui.add_enabled(
+                    enabled,
+                    egui::Button::new(egui::RichText::new(confirm).color(egui::Color32::WHITE))
+                        .fill(p.danger)
+                        .rounding(7.0)
+                        .min_size(egui::vec2(0.0, 26.0)),
+                )
+            } else if danger_in.is_some() {
+                ui.add_enabled(
+                    enabled,
+                    egui::Button::new(confirm)
+                        .rounding(7.0)
+                        .min_size(egui::vec2(0.0, 26.0)),
+                )
+            } else {
+                crate::ui_kit::primary_button(ui, enabled, confirm)
+            }
+        };
+        if focus_confirm {
+            let main = make_main(ui);
+            if let Some(modal_id) = danger_in {
+                crate::ui_kit::focus_by_default(&main, modal_id);
+            }
+            if main.clicked() {
+                choice = Some(DialogChoice::Confirm);
+            }
+            let cancel = make_cancel(ui);
+            if cancel.clicked() {
+                choice = Some(DialogChoice::Cancel);
+            }
+            return;
+        }
+        let cancel = make_cancel(ui);
         if let Some(modal_id) = danger_in {
             crate::ui_kit::focus_by_default(&cancel, modal_id);
         }
         if cancel.clicked() {
             choice = Some(DialogChoice::Cancel);
         }
-        let confirmed = if danger {
-            let main = ui.add_enabled(
-                enabled,
-                egui::Button::new(egui::RichText::new(confirm).color(egui::Color32::WHITE))
-                    .fill(p.danger)
-                    .rounding(7.0)
-                    .min_size(egui::vec2(0.0, 26.0)),
-            );
-            main.clicked()
-        } else if danger_in.is_some() {
-            ui.add_enabled(
-                enabled,
-                egui::Button::new(confirm)
-                    .rounding(7.0)
-                    .min_size(egui::vec2(0.0, 26.0)),
-            )
-            .clicked()
-        } else {
-            crate::ui_kit::primary_button(ui, enabled, confirm).clicked()
-        };
-        if confirmed {
+        let main = make_main(ui);
+        if main.clicked() {
             choice = Some(DialogChoice::Confirm);
         }
     });
@@ -8105,14 +8424,17 @@ mod modal_focus_tests {
         }
     }
 
-    /// Commander panes fill the window: no preview pane there.
-    /// Enter never confirms a delete (only the red button does: Enter answers the
-    /// focused Cancel); Escape closes the dialog.
+    /// The delete dialog opens on 예, so Enter deletes. Escape still closes it.
     #[test]
-    fn enter_does_not_delete_and_escape_closes_the_delete_dialog() {
+    fn enter_confirms_the_delete_dialog_and_escape_closes_it() {
         let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
         app.ai_settings.open = false;
         let file = tmp.path().join("files").join("a.txt");
+        app.window_mgr.windows[0]
+            .active_pane_mut()
+            .active_tab_mut()
+            .marked_paths
+            .insert(file.clone());
         let win = &app.window_mgr.windows[0];
         let pane = win.active_pane.min(1);
         let window_id = win.window_id;
@@ -8127,11 +8449,6 @@ mod modal_focus_tests {
         app.modal = delete();
         let ctx = egui::Context::default();
         run(&mut app, &ctx, &[]);
-        run(&mut app, &ctx, &[egui::Key::Enter]);
-        run(&mut app, &ctx, &[]);
-        assert!(file.exists());
-        app.modal = delete();
-        run(&mut app, &ctx, &[]);
         assert!(matches!(
             app.modal,
             super::ModalDialog::ConfirmDelete { .. }
@@ -8139,14 +8456,17 @@ mod modal_focus_tests {
         run(&mut app, &ctx, &[egui::Key::Escape]);
         assert!(matches!(app.modal, super::ModalDialog::None));
         assert!(file.exists());
+        app.modal = delete();
+        run(&mut app, &ctx, &[]);
+        run(&mut app, &ctx, &[egui::Key::Enter]);
+        run(&mut app, &ctx, &[]);
+        assert!(!file.exists(), "Enter on a new delete dialog did not delete");
     }
 
-    /// A delete can be confirmed from the keyboard (#28): Tab from Cancel reaches the
-    /// red button, which tells a screen reader its label, and Enter or Space on it
-    /// deletes.
+    /// 예 is focused when the delete dialog opens. Enter or Space on it deletes.
     #[test]
     fn tab_then_enter_or_space_deletes() {
-        use egui::Key::{Enter, Space, Tab};
+        use egui::Key::{Enter, Space};
         for press in [Enter, Space] {
             let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
             app.ai_settings.open = false;
@@ -8161,7 +8481,6 @@ mod modal_focus_tests {
             let ctx = egui::Context::default();
             run(&mut app, &ctx, &[]);
             run(&mut app, &ctx, &[]);
-            run(&mut app, &ctx, &[Tab]);
             let delete = crate::i18n::I18n::new(app.config.language)
                 .dlg_delete_button()
                 .to_string();
@@ -8195,12 +8514,11 @@ mod modal_focus_tests {
         let ctx = egui::Context::default();
         run(&mut app, &ctx, &[]);
         run(&mut app, &ctx, &[]);
-        // Tab from Cancel goes to the red button; only its place is used.
-        run(&mut app, &ctx, &[egui::Key::Tab]);
         let id = ctx.memory(|m| m.focused()).unwrap();
-        let at = ctx.read_response(id).unwrap().rect.center();
         ctx.memory_mut(|m| m.surrender_focus(id));
         run(&mut app, &ctx, &[]);
+        let id = ctx.memory(|m| m.focused()).unwrap();
+        let at = ctx.read_response(id).unwrap().rect.center();
         let button = |pressed| egui::Event::PointerButton {
             pos: at,
             button: egui::PointerButton::Primary,
@@ -8239,39 +8557,42 @@ mod modal_focus_tests {
         ctx.viewport(|vp| vp.prev_pass.widgets.info(id).and_then(|i| i.label.clone()))
     }
 
-    /// The delete dialog opens with Cancel focused, so Enter or Space right away
-    /// cancels.
+    /// The delete dialog opens with 예 focused. Tab reaches 아니요 and comes back.
+    /// Enter or Space on 예 deletes.
     #[test]
-    fn the_delete_dialog_opens_with_cancel_focused() {
+    fn the_delete_dialog_opens_with_yes_focused() {
         use egui::Key::{Enter, Space, Tab};
         for press in [Enter, Space] {
             let (tmp, mut app) = app_in(DockPosition::Hidden, PaneOrientation::SinglePane, false);
             app.ai_settings.open = false;
             let file = tmp.path().join("files").join("a.txt");
+            app.window_mgr.windows[0]
+                .active_pane_mut()
+                .active_tab_mut()
+                .marked_paths
+                .insert(file.clone());
             let dialog = super::selection_delete_dialog(&app, vec![file.clone()]);
             app.modal = dialog;
             let ctx = egui::Context::default();
             run(&mut app, &ctx, &[]);
             run(&mut app, &ctx, &[]);
-            let cancel = crate::i18n::I18n::new(app.config.language)
-                .common_cancel()
+            let yes = crate::i18n::I18n::new(app.config.language)
+                .dlg_delete_button()
                 .to_string();
-            assert_eq!(focused_label(&ctx), Some(cancel.clone()));
-            // Tab past the red button and back keeps Cancel the default.
+            assert_eq!(focused_label(&ctx), Some(yes.clone()));
             run(&mut app, &ctx, &[Tab]);
-            assert_ne!(focused_label(&ctx), Some(cancel.clone()));
+            assert_ne!(focused_label(&ctx), Some(yes.clone()));
             run(&mut app, &ctx, &[Tab]);
             run(&mut app, &ctx, &[]);
-            assert_eq!(focused_label(&ctx), Some(cancel.clone()));
-            // When the modal's own anchor holds the focus, Cancel takes it back.
+            assert_eq!(focused_label(&ctx), Some(yes.clone()));
             let anchor = crate::ui_kit::modal_focus_anchor("file_delete");
             ctx.memory_mut(|m| m.request_focus(anchor));
             run(&mut app, &ctx, &[]);
-            assert_eq!(focused_label(&ctx), Some(cancel));
+            assert_eq!(focused_label(&ctx), Some(yes));
             run(&mut app, &ctx, &[press]);
             run(&mut app, &ctx, &[]);
             assert!(matches!(app.modal, super::ModalDialog::None), "{press:?}");
-            assert!(file.exists());
+            assert!(!file.exists(), "{press:?} on 예 left the file");
         }
     }
 
@@ -13147,14 +13468,24 @@ mod range_selection_tests {
     fn confirm_delete(app: &mut AiCommanderApp, ctx: &egui::Context) {
         run(app, ctx);
         run(app, ctx);
-        press(app, ctx, Some(egui::Key::Tab), egui::Modifiers::NONE, false);
-        press(
-            app,
-            ctx,
-            Some(egui::Key::Enter),
-            egui::Modifiers::NONE,
-            false,
-        );
+        let yes = crate::i18n::I18n::new(app.config.language).dlg_delete_button();
+        let update = tree(app, ctx);
+        let mut places = centers(&update, yes, egui::accesskit::Role::Button);
+        if let Some(at) = places.pop() {
+            // 예 is the default on a real delete. Click it even if focus moved.
+            click_at(app, ctx, at, egui::Modifiers::NONE);
+        } else {
+            // A dialog that removes nothing focuses the other button. One Tab
+            // reaches Close, and Enter confirms that nothing was deleted.
+            press(app, ctx, Some(egui::Key::Tab), egui::Modifiers::NONE, false);
+            press(
+                app,
+                ctx,
+                Some(egui::Key::Enter),
+                egui::Modifiers::NONE,
+                false,
+            );
+        }
         run(app, ctx);
     }
 
@@ -13164,9 +13495,9 @@ mod range_selection_tests {
         ctx.viewport(|vp| vp.prev_pass.widgets.info(id).and_then(|i| i.label.clone()))
     }
 
-    /// The delete dialog's confirm button. Cancel is focused when the dialog
-    /// opens, and one Tab lands on the other button. That button's name is
-    /// not the window chrome's Close, which can share the same word.
+    /// The delete dialog's confirm button. 예 is focused when the dialog will
+    /// delete. A dialog that removes nothing focuses the other button, and one
+    /// Tab lands on Close. That button's name is not the window chrome's Close.
     ///
     /// Widget labels are kept only while interactive widgets are shown, which
     /// is how the delete-button focus test reads them.
@@ -14869,11 +15200,16 @@ mod range_selection_tests {
         assert!(matches!(app.modal, ModalDialog::ConfirmDelete { .. }));
         let i18n = crate::i18n::I18n::new(app.config.language);
         let asked = shown_text(&mut app, &ctx);
+        let permanent = i18n.dlg_delete_question(1);
+        assert!(
+            asked.iter().any(|text| text == &permanent),
+            "the question is not the permanent-delete one: {asked:?}"
+        );
         assert!(
             asked
                 .iter()
-                .any(|text| text.contains("영구적으로 삭제하시겠습니까")),
-            "the question is not the permanent-delete one: {asked:?}"
+                .all(|text| !text.contains("휴지통으로 보낼 수 없습니다")),
+            "the no-trash sentence was shown for Shift+Delete: {asked:?}"
         );
         confirm_delete(&mut app, &ctx);
         assert!(!file.exists());
@@ -15029,15 +15365,16 @@ mod range_selection_tests {
         );
     }
 
-    /// The original name is taken again. Undo opens the conflict list and
-    /// leaves both copies where they are.
+    /// The original name is taken again. Undo asks with that name, and does not
+    /// open the conflict list or show the stored trash path.
     #[test]
-    fn undo_opens_the_conflict_list_when_the_name_is_taken() {
+    fn undo_asks_replace_skip_or_cancel_when_the_name_is_taken() {
         let (tmp, mut app) = sample(PaneOrientation::SinglePane);
         let ctx = egui::Context::default();
         warm(&mut app, &ctx);
         mark_names(&mut app, 0, 0, &["a.txt"]);
         let file = tmp.path().join("files").join("a.txt");
+        let original = std::fs::read(&file).unwrap();
         press(
             &mut app,
             &ctx,
@@ -15049,14 +15386,144 @@ mod range_selection_tests {
         undo(&mut app, &ctx);
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
         assert!(
-            !app.needle3.pending_conflicts.is_empty(),
-            "a taken name did not open the conflict list"
+            app.needle3.pending_conflicts.is_empty(),
+            "a trash restore opened the conflict list"
         );
-        assert!(app.needle3.open_modal);
+        assert!(matches!(app.modal, ModalDialog::TrashRestore { .. }));
+        let asked = shown_text(&mut app, &ctx);
+        assert!(
+            asked.iter().any(|text| text.contains("a.txt")),
+            "the question did not use the original name: {asked:?}"
+        );
+        assert!(
+            asked.iter().all(|text| !text.contains("$R")),
+            "the stored trash name was shown: {asked:?}"
+        );
+        click_named(
+            &mut app,
+            &ctx,
+            "바꾸기",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        assert!(matches!(app.modal, ModalDialog::None));
+        let Some(super::TrashUndoBatch {
+            kind: super::TrashUndoKind::Recorded(items),
+            ..
+        }) = app.trash_undo.last()
+        else {
+            panic!("replace did not keep a trash undo for the file that was there");
+        };
         assert_eq!(
-            app.status_text,
-            crate::i18n::I18n::new(app.config.language).status_restore_blocked(1)
+            std::fs::read(&items[0].stored).unwrap(),
+            b"new",
+            "replace deleted the file that was there instead of trashing it"
         );
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+    }
+
+    /// An untracked trash move is not a success, and Ctrl+Z does not undo an
+    /// older batch while that move is the newest one.
+    #[test]
+    fn an_untracked_trash_is_not_a_success_and_blocks_older_undo() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt"]);
+        let older = tmp.path().join("files").join("a.txt");
+        let bytes = std::fs::read(&older).unwrap();
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        assert!(!older.exists());
+        let _guard = crate::trash::override_untracked();
+        mark_names(&mut app, 0, 0, &["b.txt"]);
+        let newer = tmp.path().join("files").join("b.txt");
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        drop(_guard);
+        assert!(!newer.exists());
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        assert_eq!(app.status_text, i18n.status_trash_untracked(1));
+        assert!(!app.status_text.contains("보냈습니다"));
+        undo(&mut app, &ctx);
+        assert!(!older.exists(), "Ctrl+Z undid an older batch");
+        assert_eq!(app.status_text, i18n.status_trash_untracked(1));
+        undo(&mut app, &ctx);
+        assert_eq!(std::fs::read(&older).unwrap(), bytes);
+    }
+
+    /// One Delete or Ctrl+Z in a frame acts once when two windows both have files.
+    #[test]
+    fn one_key_acts_once_when_two_windows_have_files() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let other = tmp.path().join("more");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("z.txt"), b"z").unwrap();
+        app.open_window(0, Some(other.clone()));
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt"]);
+        let files = tmp.path().join("files");
+        let second = other.join("z.txt");
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        let names = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"];
+        let missing: Vec<_> = names
+            .into_iter()
+            .filter(|name| !files.join(name).exists())
+            .collect();
+        assert_eq!(
+            missing.len(),
+            1,
+            "one Delete should remove one file from the first window"
+        );
+        assert!(second.exists(), "the same Delete also hit the second window");
+        {
+            let win = &mut app.window_mgr.windows[1];
+            win.active_pane = 0;
+            let tab = win.panes[0].active_tab_mut();
+            let index = tab
+                .entries
+                .iter()
+                .position(|entry| entry.path == second)
+                .expect("the second window is not showing z.txt");
+            tab.selected_idx = index;
+            tab.select_only(index);
+        }
+        app.trash_active_selection(1);
+        assert!(!second.exists());
+        undo(&mut app, &ctx);
+        assert!(second.exists(), "Ctrl+Z restored the older window too");
+        assert!(
+            !files.join(missing[0]).exists(),
+            "Ctrl+Z restored more than the newest batch"
+        );
+        mark_names(&mut app, 0, 0, &["b.txt"]);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::F8),
+            egui::Modifiers::NONE,
+            false,
+        );
+        assert!(!files.join("b.txt").exists(), "F8 did not stay in the first window");
+        assert!(second.exists(), "F8 in that frame also hit the second window");
     }
 
     /// A cut file is still trashed by Delete, and the cut clipboard is cleared.

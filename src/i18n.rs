@@ -1353,18 +1353,78 @@ impl I18n {
     }
 
     pub fn dlg_delete(&self) -> &'static str {
-        self.pick(["삭제", "Delete", "削除", "删除", "Eliminar", "Löschen"])
+        self.pick([
+            "파일 삭제",
+            "Delete File",
+            "ファイルの削除",
+            "删除文件",
+            "Eliminar archivo",
+            "Datei löschen",
+        ])
     }
 
+    /// The confirm button on the delete dialog. Enter on a new dialog presses it.
     pub fn dlg_delete_button(&self) -> &'static str {
-        self.pick([
-            "영구 삭제",
-            "Delete permanently",
-            "完全に削除",
-            "永久删除",
-            "Eliminar para siempre",
-            "Endgültig löschen",
-        ])
+        self.pick(["예", "Yes", "はい", "是", "Sí", "Ja"])
+    }
+
+    /// The other button on the delete dialog.
+    pub fn dlg_delete_no(&self) -> &'static str {
+        self.pick(["아니요", "No", "いいえ", "否", "No", "Nein"])
+    }
+
+    pub fn trash_replace(&self) -> &'static str {
+        self.pick(["바꾸기", "Replace", "置き換え", "替换", "Reemplazar", "Ersetzen"])
+    }
+
+    pub fn trash_skip(&self) -> &'static str {
+        self.pick(["건너뛰기", "Skip", "スキップ", "跳过", "Omitir", "Überspringen"])
+    }
+
+    pub fn trash_replace_question(&self, name: &str) -> String {
+        match self.lang {
+            Language::Korean => format!(
+                "{name}이(가) 이미 있습니다. 그 자리의 파일을 휴지통으로 보낸 뒤 복원하시겠습니까?"
+            ),
+            Language::English => format!(
+                "{name} is already there. Move that file to the trash, then restore?"
+            ),
+            Language::Japanese => format!(
+                "{name} は既にあります。そのファイルをごみ箱に移してから元に戻しますか?"
+            ),
+            Language::ChineseSimplified => {
+                format!("{name} 已经存在。要将那个文件移到回收站后再还原吗?")
+            }
+            Language::Spanish => format!(
+                "{name} ya está ahí. ¿Enviar ese archivo a la papelera y restaurar?"
+            ),
+            Language::German => format!(
+                "{name} ist schon da. Diese Datei in den Papierkorb verschieben und dann wiederherstellen?"
+            ),
+        }
+    }
+
+    pub fn trash_replace_no_bin(&self, name: &str) -> String {
+        match self.lang {
+            Language::Korean => format!(
+                "휴지통이 없습니다. {name}을(를) 영구적으로 삭제한 뒤 복원하시겠습니까?"
+            ),
+            Language::English => format!(
+                "There is no trash. Permanently delete {name}, then restore?"
+            ),
+            Language::Japanese => format!(
+                "ごみ箱がありません。{name} を完全に削除してから元に戻しますか?"
+            ),
+            Language::ChineseSimplified => {
+                format!("没有回收站。要永久删除 {name} 后再还原吗?")
+            }
+            Language::Spanish => format!(
+                "No hay papelera. ¿Eliminar {name} de forma permanente y restaurar?"
+            ),
+            Language::German => format!(
+                "Es gibt keinen Papierkorb. {name} endgültig löschen und dann wiederherstellen?"
+            ),
+        }
     }
 
     pub fn dlg_create(&self) -> &'static str {
@@ -1586,6 +1646,29 @@ impl I18n {
         }
     }
 
+    pub fn status_trash_untracked(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => {
+                format!("항목 {n}개는 휴지통에 갔지만 기록을 찾지 못해 되돌릴 수 없습니다")
+            }
+            Language::English => format!(
+                "{n} item(s) went to the trash, but there is no record to undo"
+            ),
+            Language::Japanese => format!(
+                "{n} 件はごみ箱に移りましたが、記録が見つからず元に戻せません"
+            ),
+            Language::ChineseSimplified => {
+                format!("{n} 项已进入回收站，但找不到记录，无法撤销")
+            }
+            Language::Spanish => format!(
+                "{n} elemento(s) fueron a la papelera, pero no hay un registro para deshacer"
+            ),
+            Language::German => format!(
+                "{n} Element(e) sind im Papierkorb, aber ohne Eintrag nicht rückgängig zu machen"
+            ),
+        }
+    }
+
     pub fn status_trashed(&self, n: usize) -> String {
         match self.lang {
             Language::Korean => format!("항목 {n}개를 휴지통으로 보냈습니다"),
@@ -1633,6 +1716,17 @@ impl I18n {
         }
     }
 
+    pub fn status_restore_failed(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => format!("항목 {n}개를 되돌리지 못했습니다"),
+            Language::English => format!("Could not restore {n} item(s)"),
+            Language::Japanese => format!("{n} 件を元に戻せませんでした"),
+            Language::ChineseSimplified => format!("未能还原 {n} 项"),
+            Language::Spanish => format!("No se pudieron restaurar {n} elemento(s)"),
+            Language::German => format!("{n} Element(e) konnten nicht wiederhergestellt werden"),
+        }
+    }
+
     pub fn status_restored(&self, n: usize) -> String {
         match self.lang {
             Language::Korean => format!("항목 {n}개를 원래 자리로 되돌렸습니다"),
@@ -1655,26 +1749,26 @@ impl I18n {
         ])
     }
 
-    /// Undo found the original name taken and opened the conflict list.
+    /// Undo found the original name taken and is asking replace, skip, or cancel.
     pub fn status_restore_blocked(&self, n: usize) -> String {
         match self.lang {
             Language::Korean => format!(
-                "원래 자리에 같은 이름이 {n}개 있어 덮어쓰지 않았습니다. 충돌 목록에서 고르세요."
+                "원래 자리에 같은 이름이 {n}개 있습니다. 바꾸기, 건너뛰기, 취소를 고르세요."
             ),
             Language::English => format!(
-                "{n} item(s) already had that name, so nothing was overwritten. Choose in the conflict list."
+                "{n} item(s) already had that name. Choose Replace, Skip, or Cancel."
             ),
             Language::Japanese => format!(
-                "元の場所に同じ名前が {n} 件あるため、上書きしませんでした。衝突一覧で選んでください。"
+                "元の場所に同じ名前が {n} 件あります。置き換え、スキップ、キャンセルから選んでください。"
             ),
             Language::ChineseSimplified => format!(
-                "原位置已有 {n} 个同名项，因此没有覆盖。请在冲突列表中选择。"
+                "原位置已有 {n} 个同名项。请选择替换、跳过或取消。"
             ),
             Language::Spanish => format!(
-                "{n} elemento(s) ya tenían ese nombre, así que no se sobrescribió nada. Elíjalos en la lista de conflictos."
+                "{n} elemento(s) ya tenían ese nombre. Elija Reemplazar, Omitir o Cancelar."
             ),
             Language::German => format!(
-                "{n} Element(e) hatten den Namen schon, daher wurde nichts überschrieben. In der Konfliktliste wählen."
+                "{n} Element(e) hatten den Namen schon. Ersetzen, Überspringen oder Abbrechen wählen."
             ),
         }
     }

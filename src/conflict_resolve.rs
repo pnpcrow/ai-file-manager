@@ -570,61 +570,24 @@ fn source_still_ours(stamp: Option<&crate::fs_engine::EntryStamp>, src: &Path) -
 
 /// Remove `src` only when the directory entry is still `held`.
 ///
-/// Unix compares `fstatat` with the open handle on one parent fd, then
-/// `unlinkat` on that fd. A file that took the name is left, and this
-/// returns an error so the move does not look finished. POSIX still has no
-/// inode-conditional unlink, so a replacement in the gap after `fstatat`
-/// can be removed. `held` stays open across that gap, and the old inode
-/// cannot be reused.
-/// Windows checks the id, then `remove_file`. It has no parent fd, so a
-/// different file can take the name after the check. The handle stays open
-/// until the caller drops it.
+/// Both platforms go through [`crate::fs_engine::unlink_matching`]. Unix is
+/// two `fstatat` calls and `unlinkat` on one parent fd. Windows opens a
+/// `DELETE` handle and marks that handle. `held` stays open so the old id
+/// cannot be reused first. A missing id is not deleted.
 fn unlink_original(src: &Path, held: &File) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        unlink_original_unix(src, held)
-    }
-    #[cfg(windows)]
-    {
-        let Some(stamp) = crate::fs_engine::EntryStamp::from_open_file(held) else {
-            return Err(original_changed());
-        };
-        if !stamp.has_identity() || !stamp.same_file(src) {
-            return Err(original_changed());
+    let Some(stamp) = crate::fs_engine::EntryStamp::from_open_file(held)
+        .filter(|stamp| stamp.has_identity())
+    else {
+        return Err(original_changed());
+    };
+    match crate::fs_engine::unlink_matching(src, &stamp, crate::fs_engine::UnlinkKind::File) {
+        Ok(true) => Ok(()),
+        Ok(false) if !crate::fs_engine::path_present(src) => {
+            Err(io::Error::new(io::ErrorKind::NotFound, "original is gone"))
         }
-        fs::remove_file(src)
+        Ok(false) => Err(original_changed()),
+        Err(err) => Err(err),
     }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (src, held);
-        Err(original_changed())
-    }
-}
-
-#[cfg(unix)]
-fn unlink_original_unix(path: &Path, held: &File) -> io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = held.metadata().map_err(|_| original_changed())?;
-    let Some(dir) = open_parent(path) else {
-        return Err(original_changed());
-    };
-    let Some(name) = name_cstr(path) else {
-        return Err(original_changed());
-    };
-    let Some(info) = fstatat_name(dir.0, &name) else {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "original is gone"));
-    };
-    if !mode_is_file(info.st_mode) {
-        return Err(original_changed());
-    }
-    #[allow(clippy::unnecessary_cast)]
-    let now_dev = info.st_dev as u64;
-    #[allow(clippy::unnecessary_cast)]
-    let now_ino = info.st_ino as u64;
-    if now_dev != meta.dev() || now_ino != meta.ino() {
-        return Err(original_changed());
-    }
-    unlinkat_fd(dir.0, &name)
 }
 
 fn copy_verified(src: &Path, dst: &Path) -> io::Result<File> {
@@ -779,7 +742,12 @@ fn remove_recorded(path: &Path, created: &CreatedTree) -> bool {
         return true;
     };
     if metadata_is_link(&meta) {
-        return remove_link(path).is_ok();
+        return crate::fs_engine::unlink_matching(
+            path,
+            stamp,
+            crate::fs_engine::UnlinkKind::Symlink,
+        )
+        .unwrap_or(false);
     }
     if metadata_is_real_dir(&meta) {
         // A directory we cannot list is not emptied. The names inside it
@@ -808,10 +776,8 @@ fn remove_recorded(path: &Path, created: &CreatedTree) -> bool {
         }
         return fs::remove_dir(path).is_ok();
     }
-    if !stamp.same_file(path) {
-        return false;
-    }
-    fs::remove_file(path).is_ok()
+    crate::fs_engine::unlink_matching(path, stamp, crate::fs_engine::UnlinkKind::File)
+        .unwrap_or(false)
 }
 
 fn remove_created_link(path: &Path, created: Option<&crate::fs_engine::EntryStamp>) {
@@ -835,8 +801,16 @@ fn delete_owned_name(
 ) -> io::Result<()> {
     #[cfg(unix)]
     {
-        let _ = created;
-        unlink_if_same_file(path, held)
+        let _ = held;
+        match crate::fs_engine::unlink_matching(
+            path,
+            created,
+            crate::fs_engine::UnlinkKind::File,
+        ) {
+            Ok(_) => Ok(()),
+            Err(err) if err.to_string().contains("unlinkat failed") => Err(err),
+            Err(_) => Ok(()),
+        }
     }
     #[cfg(windows)]
     {
@@ -851,108 +825,6 @@ fn delete_owned_name(
         let _ = (path, held, created);
         Ok(())
     }
-}
-
-/// `same_file` via `fstatat`, then `unlinkat`, both on `dir`.
-#[cfg(unix)]
-fn unlink_if_same_file(path: &Path, held: &File) -> io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(meta) = held.metadata() else {
-        return Ok(());
-    };
-    let Some(dir) = open_parent(path) else {
-        return Ok(());
-    };
-    let Some(name) = name_cstr(path) else {
-        return Ok(());
-    };
-    if !fstatat_is_file(dir.0, &name, meta.dev(), meta.ino()) {
-        return Ok(());
-    }
-    unlinkat_fd(dir.0, &name)
-}
-
-#[cfg(unix)]
-fn fstatat_is_file(dirfd: libc::c_int, name: &std::ffi::CStr, dev: u64, ino: u64) -> bool {
-    let Some(info) = fstatat_name(dirfd, name) else {
-        return false;
-    };
-    if !mode_is_file(info.st_mode) {
-        return false;
-    }
-    #[allow(clippy::unnecessary_cast)]
-    let now_dev = info.st_dev as u64;
-    #[allow(clippy::unnecessary_cast)]
-    let now_ino = info.st_ino as u64;
-    now_dev == dev && now_ino == ino
-}
-
-#[cfg(unix)]
-fn unlinkat_fd(dirfd: libc::c_int, name: &std::ffi::CStr) -> io::Result<()> {
-    // SAFETY: `dirfd` is the open parent and `name` is one component.
-    // `unlinkat` removes that name only. A symlink is the link, not its target.
-    let rc = unsafe { libc::unlinkat(dirfd, name.as_ptr(), 0) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[cfg(unix)]
-struct ParentFd(libc::c_int);
-
-#[cfg(unix)]
-impl Drop for ParentFd {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` was opened by `open_parent` and is not used again.
-        unsafe { libc::close(self.0) };
-    }
-}
-
-#[cfg(unix)]
-fn open_parent(path: &Path) -> Option<ParentFd> {
-    use std::os::unix::ffi::OsStrExt;
-    let parent = path
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let parent_c = std::ffi::CString::new(parent.as_os_str().as_bytes()).ok()?;
-    // SAFETY: `parent_c` is NUL-terminated and lives across the call.
-    // `AT_FDCWD` is the starting directory. `O_NOFOLLOW` refuses a symlink
-    // at the parent name. `O_DIRECTORY` refuses a file. The fd is closed
-    // when `ParentFd` drops.
-    let fd = unsafe {
-        libc::openat(
-            libc::AT_FDCWD,
-            parent_c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    (fd >= 0).then_some(ParentFd(fd))
-}
-
-#[cfg(unix)]
-fn name_cstr(path: &Path) -> Option<std::ffi::CString> {
-    use std::os::unix::ffi::OsStrExt;
-    let name = path.file_name()?;
-    std::ffi::CString::new(name.as_bytes()).ok()
-}
-
-#[cfg(unix)]
-fn fstatat_name(dirfd: libc::c_int, name: &std::ffi::CStr) -> Option<libc::stat> {
-    // SAFETY: `libc::stat` is a plain C struct. `fstatat` writes it before
-    // any field is read. A failed call leaves it unread.
-    let mut info: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `dirfd` is the open parent and `name` is one component.
-    // `AT_SYMLINK_NOFOLLOW` stats that name, not a link target.
-    let rc = unsafe { libc::fstatat(dirfd, name.as_ptr(), &mut info, libc::AT_SYMLINK_NOFOLLOW) };
-    (rc == 0).then_some(info)
-}
-
-#[cfg(unix)]
-fn mode_is_file(mode: libc::mode_t) -> bool {
-    (mode & libc::S_IFMT) == libc::S_IFREG
 }
 
 #[cfg(windows)]

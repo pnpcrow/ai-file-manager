@@ -1148,7 +1148,25 @@ fn replace_copied_file(tmp: &Path, dst: &Path) -> Result<(), String> {
     if path_present(dst) || !stamp.same_file(tmp) {
         return Err(replace_kept_error(dst, tmp, "the destination changed"));
     }
-    rename_over(tmp, dst).map_err(|err| replace_kept_error(dst, tmp, err))
+    // `rename_new` does not replace a name that came back. The temp stays.
+    rename_without_replace(tmp, dst).map_err(|err| replace_kept_error(dst, tmp, err))
+}
+
+/// The last replace step. A name that is there again is not overwritten.
+fn rename_without_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if REPLACE_RENAMES_LEFT.with(|slot| {
+        let left = slot.get();
+        if left == 0 {
+            false
+        } else {
+            slot.set(left - 1);
+            true
+        }
+    }) {
+        return Err(std::io::Error::other("rename"));
+    }
+    crate::action_plan::rename_new(from, to)
 }
 
 /// Deletes `path` when it is still `stamp`. `false` leaves the name alone,
@@ -2087,7 +2105,8 @@ fn delete_stale_ours_lock(lock: &Path) -> bool {
         return false;
     }
     let Some(stamp) = EntryStamp::capture(lock).filter(|stamp| stamp.has_identity()) else {
-        return delete_stale_lock_without_id(lock);
+        // No id: do not delete. The name stays taken, and this copy uses another slot.
+        return false;
     };
     #[cfg(test)]
     if let Some(hook) = STALE_LOCK_SWAP.with(|slot| slot.take()) {
@@ -2099,20 +2118,10 @@ fn delete_stale_ours_lock(lock: &Path) -> bool {
     remove_named_file(lock, &stamp)
 }
 
-/// No file id, including a Windows id of all zeros. The body and the age
-/// are read again after the test hook. A file that took the name and does
-/// not still read as our old lock is left. A gap remains between that
-/// second read and `remove_file`: without an id there is nothing to compare
-/// the directory entry against.
-fn delete_stale_lock_without_id(lock: &Path) -> bool {
-    #[cfg(test)]
-    if let Some(hook) = STALE_LOCK_SWAP.with(|slot| slot.take()) {
-        hook(lock);
-    }
-    if !stale_ours_file_copy_lock(lock) {
-        return false;
-    }
-    fs::remove_file(lock).is_ok()
+/// A monotonic order for trash, rename, and organize undo batches.
+pub(crate) fn next_undo_seq() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 fn stale_ours_file_copy_lock(lock: &Path) -> bool {
@@ -3523,6 +3532,15 @@ thread_local! {
 /// including macOS: POSIX has no inode-conditional unlink.
 #[cfg(unix)]
 fn remove_confirmed_name(path: &Path, stamp: &EntryStamp) -> std::io::Result<bool> {
+    remove_confirmed_name_kind(path, stamp, UnlinkKind::File)
+}
+
+#[cfg(unix)]
+fn remove_confirmed_name_kind(
+    path: &Path,
+    stamp: &EntryStamp,
+    kind: UnlinkKind,
+) -> std::io::Result<bool> {
     use std::os::unix::ffi::OsStrExt;
     let Some(name) = path.file_name() else {
         return Ok(false);
@@ -3555,7 +3573,7 @@ fn remove_confirmed_name(path: &Path, stamp: &EntryStamp) -> std::io::Result<boo
     if dirfd < 0 {
         return Err(parent_open_failure(std::io::Error::last_os_error()));
     }
-    let deleted = unlink_name_if_ours(dirfd, &name_c, stamp, path);
+    let deleted = unlink_name_if_ours(dirfd, &name_c, stamp, path, kind);
     // SAFETY: `dirfd` was opened above and is not used again.
     unsafe { libc::close(dirfd) };
     deleted
@@ -3567,18 +3585,73 @@ fn mode_is_file(mode: libc::mode_t) -> bool {
     (mode & libc::S_IFMT) == libc::S_IFREG
 }
 
+#[cfg(unix)]
+fn mode_matches(mode: libc::mode_t, kind: UnlinkKind) -> bool {
+    match kind {
+        UnlinkKind::File => mode_is_file(mode),
+        UnlinkKind::Symlink => (mode & libc::S_IFMT) == libc::S_IFLNK,
+    }
+}
+
+/// What [`unlink_matching`] may remove. A symlink is the link, not its target.
+#[derive(Clone, Copy)]
+pub(crate) enum UnlinkKind {
+    /// A regular file. A symlink at the name is left.
+    File,
+    /// The symlink itself. `unlinkat` does not follow it.
+    Symlink,
+}
+
+/// Removes `path` when it is still `stamp`.
+///
+/// Unix opens the parent once and runs `fstatat` twice, then `unlinkat`, all
+/// on that fd. The hook between the two stats is the gap a test fills. A
+/// file that lands there is left. POSIX still has no inode-conditional
+/// unlink after the second stat.
+/// Windows opens `path` with `DELETE` and `FILE_FLAG_OPEN_REPARSE_POINT`,
+/// checks the handle's id, and marks that handle. The path is not what
+/// `remove_file` deletes.
+pub(crate) fn unlink_matching(
+    path: &Path,
+    stamp: &EntryStamp,
+    kind: UnlinkKind,
+) -> std::io::Result<bool> {
+    if !stamp.has_identity() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        remove_confirmed_name_kind(path, stamp, kind)
+    }
+    #[cfg(windows)]
+    {
+        let _ = kind;
+        delete_handle_if_stamp(path, stamp)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, kind);
+        Ok(false)
+    }
+}
+
 /// `true` when `name` in `dirfd` is still the regular file `stamp` names.
 /// `AT_SYMLINK_NOFOLLOW` stats the name. A symlink is not a regular file,
 /// even when it points at `stamp`.
 #[cfg(unix)]
-fn name_is_our_file(dirfd: libc::c_int, name: &std::ffi::CStr, stamp: &EntryStamp) -> bool {
+fn name_is_our_file(
+    dirfd: libc::c_int,
+    name: &std::ffi::CStr,
+    stamp: &EntryStamp,
+    kind: UnlinkKind,
+) -> bool {
     // SAFETY: `libc::stat` is a plain C struct. `fstatat` writes it before
     // any field is read. A failed call leaves it unread.
     let mut info: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `dirfd` is the open parent and `name` is one component.
     // `AT_SYMLINK_NOFOLLOW` stats that name, not a link target.
     let rc = unsafe { libc::fstatat(dirfd, name.as_ptr(), &mut info, libc::AT_SYMLINK_NOFOLLOW) };
-    if rc != 0 || !mode_is_file(info.st_mode) {
+    if rc != 0 || !mode_matches(info.st_mode, kind) {
         return false;
     }
     // `dev_t` is `u64` on Linux and `i32` on macOS. `as u64` matches
@@ -3597,8 +3670,9 @@ fn unlink_name_if_ours(
     name: &std::ffi::CString,
     stamp: &EntryStamp,
     path: &Path,
+    kind: UnlinkKind,
 ) -> std::io::Result<bool> {
-    if !name_is_our_file(dirfd, name, stamp) {
+    if !name_is_our_file(dirfd, name, stamp, kind) {
         return Ok(false);
     }
     // The hook is the gap between the two stats. The second stat is what
@@ -3609,7 +3683,7 @@ fn unlink_name_if_ours(
     }
     #[cfg(not(test))]
     let _ = path;
-    if !name_is_our_file(dirfd, name, stamp) {
+    if !name_is_our_file(dirfd, name, stamp, kind) {
         return Ok(false);
     }
     #[cfg(test)]
@@ -3661,19 +3735,56 @@ fn unlinkat_failure(err: std::io::Error) -> std::io::Error {
 /// remaining gap is a platform limit.
 #[cfg(not(unix))]
 fn remove_confirmed_name(path: &Path, stamp: &EntryStamp) -> bool {
+    unlink_matching(path, stamp, UnlinkKind::File).unwrap_or(false)
+}
+
+/// Opens `path` with DELETE and marks that handle when it is still `stamp`.
+/// A symlink is opened as the link (`FILE_FLAG_OPEN_REPARSE_POINT`).
+#[cfg(windows)]
+fn delete_handle_if_stamp(path: &Path, stamp: &EntryStamp) -> std::io::Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
     if !stamp.same_file(path) {
-        return false;
+        return Ok(false);
+    }
+    let mut options = fs::OpenOptions::new();
+    options.access_mode(DELETE);
+    options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+    let file = options.open(path)?;
+    let Some(opened) = EntryStamp::from_open_file(&file) else {
+        return Ok(false);
+    };
+    if !stamp.same_key(&opened) {
+        return Ok(false);
     }
     #[cfg(test)]
     if let Some(hook) = CONFIRM_REMOVE_SWAP.with(|slot| slot.take()) {
         hook(path);
     }
-    if !stamp.same_file(path) {
-        return false;
+    if !stamp.same_file(path) || !stamp.same_key(&opened) {
+        return Ok(false);
     }
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => fs::remove_file(path).is_ok(),
-        _ => false,
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    // SAFETY: `file` was opened with DELETE access and still names `stamp`.
+    // The class marks this handle. It does not look the path up again.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            &info as *const FILE_DISPOSITION_INFO as *const core::ffi::c_void,
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(true)
     }
 }
 
@@ -7276,7 +7387,11 @@ mod listed_entry_tests {
         age_mtime(&lock);
         STALE_LOCK_SWAP.with(|slot| slot.set(Some(swap_stale_lock)));
         copy_path_recursive(&src, &dst).unwrap();
-        assert_eq!(fs::read(&lock).unwrap(), b"not-ours");
+        assert_eq!(
+            fs::read(&lock).unwrap(),
+            link_lock_body().as_bytes(),
+            "a lock with no file id was deleted"
+        );
         assert_eq!(fs::read(&dst).unwrap(), b"original-bytes");
     }
 

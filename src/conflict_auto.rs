@@ -571,20 +571,20 @@ fn restore_over_partial(parked: &Path, original: &Path) -> Result<(), CopyReport
             original.display()
         )));
     }
-    #[cfg(test)]
-    if let Some(hook) = BEFORE_RESTORE_TRANSFER.with(|slot| slot.take()) {
-        hook(original);
-    }
-    // The hook, or another process, can create `original` after the check
-    // above. `AlreadyExists` from the transfer must not become a delete of
-    // that file. Seeing it here returns the same "in the way" error and
-    // does not call the transfer.
+    // The second free check. A name that appears after this is the
+    // transfer's `AlreadyExists`, which must not delete that file.
     if parent_has_link(original) || name_is_taken(original) {
         return Err(CopyReport::from(format!(
             "{} is in the way",
             original.display()
         )));
     }
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_RESTORE_TRANSFER.with(|slot| slot.take()) {
+        hook(original);
+    }
+    // The hook sits after both free checks. `transfer_no_replace` must still
+    // refuse `AlreadyExists` without deleting or overwriting that name.
     transfer_no_replace(parked, original, true).map_err(|err| {
         CopyReport::from(format!(
             "could not restore {} to {}: {err}",
@@ -1231,12 +1231,16 @@ mod tests {
         fs::write(&parked, b"winner").unwrap();
         BEFORE_RESTORE_TRANSFER.with(|slot| slot.set(Some(plant_restore_blocker)));
         let err = restore_over_partial(&parked, &original).unwrap_err();
-        assert!(err.contains("in the way"), "{err}");
+        assert!(
+            err.contains("already exists") || err.contains("in the way"),
+            "{err}"
+        );
         assert_eq!(fs::read(&original).unwrap(), b"from-outside");
         assert_eq!(fs::read(&parked).unwrap(), b"winner");
     }
 
-    /// The same gap with file ids hidden. The outside file is still not deleted.
+    /// The same gap with file ids hidden. The hook runs after the second
+    /// free check, so `transfer_no_replace` is what refuses the outside file.
     #[test]
     fn a_restore_with_no_file_id_does_not_delete_an_outside_file() {
         let _clear = ClearRestoreHook;
@@ -1247,9 +1251,23 @@ mod tests {
         fs::write(&parked, b"winner").unwrap();
         BEFORE_RESTORE_TRANSFER.with(|slot| slot.set(Some(plant_restore_blocker)));
         let err = restore_over_partial(&parked, &original).unwrap_err();
-        assert!(err.contains("in the way"), "{err}");
+        assert!(err.contains("already exists"), "{err}");
         assert_eq!(fs::read(&original).unwrap(), b"from-outside");
         assert_eq!(fs::read(&parked).unwrap(), b"winner");
+    }
+
+    /// `AlreadyExists` is not turned into a delete or an overwrite.
+    #[test]
+    fn transfer_no_replace_leaves_an_existing_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src.txt");
+        let dst = tmp.path().join("dst.txt");
+        fs::write(&src, b"new").unwrap();
+        fs::write(&dst, b"keep").unwrap();
+        let err = crate::conflict_resolve::transfer_no_replace(&src, &dst, true).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&dst).unwrap(), b"keep");
+        assert_eq!(fs::read(&src).unwrap(), b"new");
     }
 
     #[cfg(unix)]
