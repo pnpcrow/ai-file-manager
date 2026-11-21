@@ -1795,8 +1795,12 @@ impl AiCommanderApp {
             self.status_text = i18n.status_restored_some_gone(restored, gone);
         } else if failed == 0 {
             self.status_text = i18n.status_restored(restored);
+        } else if restored == 0 && gone > 0 {
+            self.status_text = i18n.status_restore_failed_some_gone(failed, gone);
         } else if restored == 0 {
             self.status_text = i18n.status_restore_failed(failed);
+        } else if gone > 0 {
+            self.status_text = i18n.status_restored_failed_some_gone(restored, failed, gone);
         } else {
             self.status_text = format!(
                 "{} {}",
@@ -15645,6 +15649,125 @@ mod range_selection_tests {
             .filter(|name| files.join(name).exists())
             .count();
         assert_eq!(back, 1);
+    }
+
+    /// A Windows `$I` record is not trashinfo text. Undo moves `$R` back.
+    #[test]
+    fn undo_of_a_recycle_info_record_puts_the_file_back() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let original = tmp.path().join("files").join("from-recycle.txt");
+        let stored = tmp.path().join("$RABC.txt");
+        let info = tmp.path().join("$IABC.txt");
+        std::fs::write(&stored, b"body").unwrap();
+        std::fs::write(&info, [0xff, 0xfe, 0x00, 0x01]).unwrap();
+        app.trash_undo.push(super::TrashUndoBatch {
+            seq: crate::fs_engine::next_undo_seq(),
+            kind: super::TrashUndoKind::Recorded(vec![crate::trash::Trashed {
+                original: original.clone(),
+                stored,
+                info: Some(info.clone()),
+                record: crate::trash::TrashRecord::RecycleInfo,
+            }]),
+        });
+        undo(&mut app, &ctx);
+        assert_eq!(std::fs::read(&original).unwrap(), b"body");
+        assert!(!info.exists());
+    }
+
+    /// A failed restore and an already-gone copy are both named.
+    #[test]
+    fn undo_names_failed_and_gone_together() {
+        use crate::config::Language;
+        use crate::i18n::I18n;
+        let failed_gone = [
+            (
+                Language::Korean,
+                "항목 1개를 되돌리지 못했고, 1개는 이미 없었습니다",
+            ),
+            (
+                Language::English,
+                "Could not restore 1 item(s), 1 were already gone",
+            ),
+            (
+                Language::Japanese,
+                "1 件を元に戻せませんでした。1 件はすでにありませんでした",
+            ),
+            (Language::ChineseSimplified, "未能还原 1 项，1 项已经不存在"),
+            (
+                Language::Spanish,
+                "1 no se pudieron restaurar, 1 ya no estaban",
+            ),
+            (
+                Language::German,
+                "1 Element(e) konnten nicht wiederhergestellt werden, 1 waren schon weg",
+            ),
+        ];
+        for (language, line) in failed_gone {
+            assert_eq!(
+                I18n::new(language).status_restore_failed_some_gone(1, 1),
+                line
+            );
+        }
+        let all_three = [
+            (
+                Language::Korean,
+                "항목 1개를 원래 자리로 되돌렸고, 1개는 되돌리지 못했으며, 1개는 이미 없었습니다",
+            ),
+            (
+                Language::English,
+                "Restored 1 item(s), could not restore 1, 1 were already gone",
+            ),
+            (
+                Language::Japanese,
+                "1 件を元の場所に戻し、1 件は戻せませんでした。1 件はすでにありませんでした",
+            ),
+            (
+                Language::ChineseSimplified,
+                "已将 1 项还原到原位置，未能还原 1 项，1 项已经不存在",
+            ),
+            (
+                Language::Spanish,
+                "1 elemento(s) restaurados, 1 no se pudieron restaurar, 1 ya no estaban",
+            ),
+            (
+                Language::German,
+                "1 Element(e) wiederhergestellt, 1 konnten nicht wiederhergestellt werden, 1 waren schon weg",
+            ),
+        ];
+        for (language, line) in all_three {
+            assert_eq!(
+                I18n::new(language).status_restored_failed_some_gone(1, 1, 1),
+                line
+            );
+        }
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt", "b.txt"]);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        let Some(super::TrashUndoBatch {
+            kind: super::TrashUndoKind::Recorded(items),
+            ..
+        }) = app.trash_undo.last_mut()
+        else {
+            panic!("the trash was not recorded");
+        };
+        std::fs::remove_file(&items[0].stored).unwrap();
+        let bad = tmp.path().join("not-trashinfo");
+        std::fs::write(&bad, [0xff, 0xfe]).unwrap();
+        items[1].record = crate::trash::TrashRecord::TrashInfo;
+        items[1].info = Some(bad);
+        undo(&mut app, &ctx);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        assert_eq!(app.status_text, i18n.status_restore_failed_some_gone(1, 1));
     }
 
     #[test]

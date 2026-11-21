@@ -23,6 +23,17 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// What `info` contains. A Windows `$I` file is not a FreeDesktop `.trashinfo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrashRecord {
+    /// No sidecar. Undo moves `stored` back to `original`.
+    Plain,
+    /// FreeDesktop `.trashinfo`. Undo reads `Path` and it must match `original`.
+    TrashInfo,
+    /// Windows `$I`. Undo moves `$R` (`stored`) back to `original`.
+    RecycleInfo,
+}
+
 /// One file or folder that went to the trash. Undo moves `stored` back to
 /// `original` and removes `info` when that sidecar exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +41,7 @@ pub struct Trashed {
     pub original: PathBuf,
     pub stored: PathBuf,
     pub info: Option<PathBuf>,
+    pub record: TrashRecord,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,14 +89,26 @@ pub fn trash_path(path: &Path) -> Result<TrashMove, TrashError> {
 ///
 /// A `.trashinfo` file is read before the move. `..` and a parent that is a
 /// link are refused, and the copy stays. A relative `Path` is resolved from
-/// the volume that holds the trash directory.
+/// the directory that contains `.Trash` or `.Trash-$uid`, and it must match
+/// `original`. A Windows `$I` record is not read as trashinfo.
 pub fn restore(item: &Trashed) -> Result<(), TrashError> {
     if !crate::fs_engine::path_present(&item.stored) {
         return Err(TrashError::Gone);
     }
-    let destination = match &item.info {
-        Some(info) => destination_from_trashinfo(info)?,
-        None => item.original.clone(),
+    let destination = match item.record {
+        TrashRecord::TrashInfo => {
+            let info = item.info.as_deref().ok_or_else(|| {
+                TrashError::Failed("the trash record has no trashinfo".to_string())
+            })?;
+            let destination = destination_from_trashinfo(info)?;
+            if destination != item.original {
+                return Err(TrashError::Failed(
+                    "the trashinfo path does not match the recorded name".to_string(),
+                ));
+            }
+            destination
+        }
+        TrashRecord::RecycleInfo | TrashRecord::Plain => item.original.clone(),
     };
     if crate::fs_engine::path_present(&destination) {
         return Err(TrashError::Conflict);
@@ -110,12 +134,16 @@ pub fn restore(item: &Trashed) -> Result<(), TrashError> {
     Ok(())
 }
 
-/// The restore path named by `info`. Relative paths are from the volume root.
+/// The restore path named by a FreeDesktop `.trashinfo` file.
+///
+/// The first line must be `[Trash Info]`. A volume trash refuses an absolute
+/// `Path`. A relative `Path` is from the directory that contains `.Trash` or
+/// `.Trash-$uid`, or from the directory that contains the home `Trash`.
 fn destination_from_trashinfo(info: &Path) -> Result<PathBuf, TrashError> {
     let text = fs::read_to_string(info)
         .map_err(|err| TrashError::Failed(format!("could not read {}: {err}", info.display())))?;
     let encoded = trashinfo_path_value(&text)
-        .ok_or_else(|| TrashError::Failed(format!("{} has no Path", info.display())))?;
+        .ok_or_else(|| TrashError::Failed(format!("{} is not a trashinfo file", info.display())))?;
     let decoded = percent_decode_path(encoded)
         .ok_or_else(|| TrashError::Failed(format!("{} has a bad Path", info.display())))?;
     if path_escapes(&decoded) {
@@ -124,21 +152,67 @@ fn destination_from_trashinfo(info: &Path) -> Result<PathBuf, TrashError> {
             info.display()
         )));
     }
-    if decoded.is_absolute() {
-        return Ok(decoded);
-    }
-    let top = volume_root_of_info(info).ok_or_else(|| {
+    let anchor = trash_anchor_of_info(info).ok_or_else(|| {
         TrashError::Failed(format!(
-            "the trashinfo path for {} has no volume",
+            "the trashinfo path for {} has no folder",
             info.display()
         ))
     })?;
-    Ok(top.join(decoded))
+    if decoded.is_absolute() {
+        if anchor.absolute_ok {
+            return Ok(decoded);
+        }
+        return Err(TrashError::Failed(format!(
+            "the trashinfo path for {} is absolute",
+            info.display()
+        )));
+    }
+    let root = anchor.root.canonicalize().unwrap_or(anchor.root);
+    Ok(root.join(decoded))
+}
+
+/// Where a relative `Path` starts, and whether an absolute `Path` is allowed.
+struct TrashAnchor {
+    root: PathBuf,
+    /// Home trash on this device uses an absolute path. A volume trash does not.
+    absolute_ok: bool,
+}
+
+/// `$top/.Trash/$uid` and `$top/.Trash-$uid` are relative to `$top`.
+/// The home `Trash` directory is relative to its parent. An absolute path is
+/// only accepted for that home directory.
+fn trash_anchor_of_info(info: &Path) -> Option<TrashAnchor> {
+    let trash = info.parent()?.parent()?;
+    let parent = trash.parent()?;
+    if parent.file_name() == Some(OsStr::new(".Trash")) {
+        return Some(TrashAnchor {
+            root: parent.parent()?.to_path_buf(),
+            absolute_ok: false,
+        });
+    }
+    let name = trash.file_name()?;
+    if name.to_string_lossy().starts_with(".Trash-") {
+        return Some(TrashAnchor {
+            root: parent.to_path_buf(),
+            absolute_ok: false,
+        });
+    }
+    if name == OsStr::new("Trash") {
+        return Some(TrashAnchor {
+            root: parent.to_path_buf(),
+            absolute_ok: true,
+        });
+    }
+    None
 }
 
 fn trashinfo_path_value(text: &str) -> Option<&str> {
-    text.lines()
-        .find_map(|line| line.trim_end_matches('\r').strip_prefix("Path="))
+    let mut lines = text.lines();
+    let header = lines.next()?.trim_end_matches('\r');
+    if header != "[Trash Info]" {
+        return None;
+    }
+    lines.find_map(|line| line.trim_end_matches('\r').strip_prefix("Path="))
 }
 
 fn path_escapes(path: &Path) -> bool {
@@ -172,17 +246,6 @@ fn percent_decode_path(text: &str) -> Option<PathBuf> {
     {
         Some(PathBuf::from(String::from_utf8(out).ok()?))
     }
-}
-
-/// `.Trash/$uid` and `.Trash-$uid` sit on the volume root.
-fn volume_root_of_info(info: &Path) -> Option<PathBuf> {
-    let trash = info.parent()?.parent()?;
-    let parent = trash.parent()?;
-    if parent.file_name() == Some(OsStr::new(".Trash")) {
-        return parent.parent().map(Path::to_path_buf);
-    }
-    let name = trash.file_name()?.to_string_lossy();
-    name.starts_with(".Trash-").then(|| parent.to_path_buf())
 }
 
 /// `DRIVE_*` from `GetDriveTypeW`. A fixed disk has a recycle bin. A
@@ -276,6 +339,7 @@ fn move_into_dir(path: &Path, dir: &Path) -> Result<Trashed, TrashError> {
         original: path.to_path_buf(),
         stored,
         info: None,
+        record: TrashRecord::Plain,
     })
 }
 
@@ -640,7 +704,23 @@ fn place_on_volume(path: &Path) -> Result<Trashed, TrashError> {
     let Some(dir) = volume_trash_dir(&top) else {
         return Err(TrashError::NoBin);
     };
-    place_in_trash_dir(path, &dir, Some(&top))
+    // Relative `Path` values start where `.Trash` or `.Trash-$uid` lives,
+    // which is `$top`, not the `$uid` directory inside `.Trash`.
+    let Some(anchor) = trash_dir_anchor(&dir) else {
+        return Err(TrashError::NoBin);
+    };
+    place_in_trash_dir(path, &dir, Some(&anchor))
+}
+
+/// Parent of `.Trash` for `$top/.Trash/$uid`, otherwise the parent of the
+/// trash directory (`.Trash-$uid` or the home `Trash`).
+#[cfg(target_os = "linux")]
+fn trash_dir_anchor(trash_dir: &Path) -> Option<PathBuf> {
+    let parent = trash_dir.parent()?;
+    if parent.file_name() == Some(OsStr::new(".Trash")) {
+        return parent.parent().map(Path::to_path_buf);
+    }
+    Some(parent.to_path_buf())
 }
 
 /// `files/` and `info/` are real directories this process owns.
@@ -670,7 +750,8 @@ fn create_owned_dir(path: &Path, src: &Path) -> Result<(), TrashError> {
 }
 
 /// The `Path` key. Home trash keeps the absolute path. A volume trash stores
-/// the path relative to that volume, with no `..` component.
+/// the path relative to `$top` (the directory that contains `.Trash` or
+/// `.Trash-$uid`), with no `..` component.
 #[cfg(target_os = "linux")]
 fn trashinfo_original(src: &Path, volume_top: Option<&Path>) -> Result<PathBuf, TrashError> {
     let absolute = canonical_original(src);
@@ -690,21 +771,104 @@ fn trashinfo_original(src: &Path, volume_top: Option<&Path>) -> Result<PathBuf, 
     Ok(relative.to_path_buf())
 }
 
-/// `rename` replaces an existing file. This refuses that destination.
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static INJECT_RENAME_ERR: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+    static BEFORE_PLACE_RENAME: std::cell::Cell<Option<fn(&Path)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) struct PlaceHookGuard;
+
+#[cfg(all(test, target_os = "linux"))]
+impl Drop for PlaceHookGuard {
+    fn drop(&mut self) {
+        INJECT_RENAME_ERR.with(|slot| slot.set(0));
+        BEFORE_PLACE_RENAME.with(|slot| slot.set(None));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn inject_rename_error(code: i32) -> PlaceHookGuard {
+    INJECT_RENAME_ERR.with(|slot| slot.set(code));
+    PlaceHookGuard
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn before_place_rename(hook: fn(&Path)) -> PlaceHookGuard {
+    BEFORE_PLACE_RENAME.with(|slot| slot.set(Some(hook)));
+    PlaceHookGuard
+}
+
+/// A filesystem that does not implement `renameat2` reports one of these.
+/// That is not a reason to fall back to a rename that replaces a file.
 #[cfg(target_os = "linux")]
-fn rename_noreplace(src: &Path, dest: &Path) -> io::Result<()> {
+fn rename_unsupported(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(code) if code == libc::EINVAL || code == libc::ENOSYS || code == libc::EOPNOTSUPP
+    )
+}
+
+/// Open `path` only when it is a real directory. A symlink is refused.
+#[cfg(target_os = "linux")]
+fn open_dir_nofollow(path: &Path) -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+    // SAFETY: `name` is NUL-terminated and lives across the call.
+    // `O_NOFOLLOW` refuses a symlink. `O_DIRECTORY` refuses a file.
+    let fd = unsafe {
+        libc::open(
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        // SAFETY: `fd` is open and not owned by anyone else.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn fd_is_our_dir(fd: &std::os::fd::OwnedFd) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the struct is written by `fstat` before any field is read.
+    let mut info: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is open. The call only reads attributes into `info`.
+    let rc = unsafe { libc::fstat(fd.as_raw_fd(), &mut info) };
+    rc == 0 && (info.st_mode & libc::S_IFMT) == libc::S_IFDIR && info.st_uid == current_uid()
+}
+
+/// Move `src` into `dir` under `name`. `rename` would replace an existing
+/// file. This refuses that destination, and the directory fd keeps a later
+/// change of the `files/` path from redirecting the move.
+#[cfg(target_os = "linux")]
+fn rename_noreplace_into(src: &Path, dir: &std::os::fd::OwnedFd, name: &OsStr) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(test)]
+    {
+        let code = INJECT_RENAME_ERR.with(|slot| slot.replace(0));
+        if code != 0 {
+            return Err(io::Error::from_raw_os_error(code));
+        }
+    }
     let from = std::ffi::CString::new(src.as_os_str().as_bytes())
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-    let to = std::ffi::CString::new(dest.as_os_str().as_bytes())
+    let to = std::ffi::CString::new(name.as_bytes())
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
     // SAFETY: both strings are NUL-terminated and live across the call.
-    // `RENAME_NOREPLACE` leaves an existing `files/` name untouched.
+    // `dir` is a directory fd. `RENAME_NOREPLACE` leaves an existing name.
     let rc = unsafe {
         libc::renameat2(
             libc::AT_FDCWD,
             from.as_ptr(),
-            libc::AT_FDCWD,
+            dir.as_raw_fd(),
             to.as_ptr(),
             libc::RENAME_NOREPLACE,
         )
@@ -714,6 +878,11 @@ fn rename_noreplace(src: &Path, dest: &Path) -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn sync_dir(path: &Path) -> io::Result<()> {
+    fs::File::open(path)?.sync_all()
 }
 
 #[cfg(target_os = "linux")]
@@ -779,18 +948,39 @@ fn place_in_trash_dir(
             let _ = fs::remove_file(&info_path);
             return Err(map_place_err(err, src));
         }
+        if let Err(err) = sync_dir(&trash_dir.join("info")) {
+            drop(created);
+            let _ = fs::remove_file(&info_path);
+            return Err(map_place_err(err, src));
+        }
         drop(created);
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_PLACE_RENAME.with(|slot| slot.take()) {
+            hook(trash_dir);
+        }
         if !trash_place_ready(trash_dir) {
             let _ = fs::remove_file(&info_path);
             return Err(TrashError::NoBin);
         }
-        match rename_noreplace(src, &file_path) {
+        let files_fd = match open_dir_nofollow(&trash_dir.join("files")) {
+            Ok(fd) if fd_is_our_dir(&fd) => fd,
+            _ => {
+                let _ = fs::remove_file(&info_path);
+                return Err(TrashError::NoBin);
+            }
+        };
+        match rename_noreplace_into(src, &files_fd, in_trash.as_os_str()) {
             Ok(()) => {
                 return Ok(Trashed {
                     original,
                     stored: file_path,
                     info: Some(info_path),
+                    record: TrashRecord::TrashInfo,
                 });
+            }
+            Err(err) if rename_unsupported(&err) => {
+                let _ = fs::remove_file(&info_path);
+                return Err(TrashError::NoBin);
             }
             Err(err) if destination_taken(&err) => {
                 let _ = fs::remove_file(&info_path);
@@ -1053,6 +1243,7 @@ fn macos_trash_item(path: &Path) -> Result<TrashMove, TrashError> {
                 original: path.to_path_buf(),
                 stored,
                 info: None,
+                record: TrashRecord::Plain,
             }))
         }
         MacTrashOutcome::Untracked => Ok(TrashMove::Untracked),
@@ -1291,6 +1482,7 @@ fn newest_recycle_item(
         original: original.to_path_buf(),
         stored,
         info: Some(info),
+        record: TrashRecord::RecycleInfo,
     })
 }
 
@@ -1912,6 +2104,7 @@ mod tests {
             original: via.join("note.txt"),
             stored: stored.clone(),
             info: None,
+            record: TrashRecord::Plain,
         };
         let err = restore(&item).unwrap_err();
         assert!(
@@ -2078,7 +2271,14 @@ mod tests {
         std::os::unix::fs::symlink(vol.join("docs"), vol.join("linked")).unwrap();
         let via_link = text.replace("Path=docs/note.txt", "Path=linked/note.txt");
         fs::write(&info, via_link).unwrap();
-        let err = restore(&item).unwrap_err();
+        let via = vol.join("linked").join("note.txt");
+        let linked = Trashed {
+            original: via.clone(),
+            stored: item.stored.clone(),
+            info: item.info.clone(),
+            record: TrashRecord::TrashInfo,
+        };
+        let err = restore(&linked).unwrap_err();
         assert!(
             matches!(err, TrashError::Failed(ref text) if text.contains("link")),
             "{err:?}"
@@ -2113,6 +2313,199 @@ mod tests {
             classify_macos_trash(true, false, false, false),
             MacTrashOutcome::Untracked
         );
+    }
+
+    #[test]
+    fn a_recycle_info_record_restores_the_original_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let original = tmp.path().join("note.txt");
+        let stored = tmp.path().join("$RABC.txt");
+        let info = tmp.path().join("$IABC.txt");
+        fs::write(&stored, b"body").unwrap();
+        fs::write(&info, [0xff, 0xfe, 0x00, 0x01]).unwrap();
+        let item = Trashed {
+            original: original.clone(),
+            stored: stored.clone(),
+            info: Some(info.clone()),
+            record: TrashRecord::RecycleInfo,
+        };
+        restore(&item).unwrap();
+        assert_eq!(fs::read(&original).unwrap(), b"body");
+        assert!(!stored.exists());
+        assert!(!info.exists());
+        fs::remove_file(&original).unwrap();
+        fs::write(&stored, b"body").unwrap();
+        fs::write(&info, [0xff, 0xfe, 0x00, 0x01]).unwrap();
+        let as_text = Trashed {
+            original,
+            stored: stored.clone(),
+            info: Some(info),
+            record: TrashRecord::TrashInfo,
+        };
+        assert!(restore(&as_text).is_err());
+        assert_eq!(fs::read(&stored).unwrap(), b"body");
+        assert!(!as_text.original.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dot_trash_uid_path_is_relative_to_the_parent_of_dot_trash() {
+        let uid = current_uid();
+        let tmp = tempfile::tempdir().unwrap();
+        let vol = tmp.path().join("vol");
+        let trash = vol.join(".Trash").join(uid.to_string());
+        fs::create_dir_all(vol.join("docs")).unwrap();
+        let file = vol.join("docs").join("note.txt");
+        fs::write(&file, b"body").unwrap();
+        let item = place_in_trash_dir(&file, &trash, Some(&vol)).unwrap();
+        let info = fs::read_to_string(item.info.as_ref().unwrap()).unwrap();
+        assert!(info.starts_with("[Trash Info]\n"), "{info}");
+        assert!(info.contains("Path=docs/note.txt"), "{info}");
+        assert!(!info.contains("Path=.Trash"), "{info}");
+        restore(&item).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"body");
+        assert!(!vol.join(".Trash").join("docs").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_home_trash_relative_path_restores_and_a_mismatch_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let share = tmp.path().join("share");
+        let trash = share.join("Trash");
+        fs::create_dir_all(trash.join("files")).unwrap();
+        fs::create_dir_all(trash.join("info")).unwrap();
+        fs::create_dir_all(share.join("docs")).unwrap();
+        let file = share.join("docs").join("note.txt");
+        let stored = trash.join("files").join("note.txt");
+        let info = trash.join("info").join("note.txt.trashinfo");
+        fs::write(&stored, b"body").unwrap();
+        fs::write(
+            &info,
+            "[Trash Info]\nPath=docs/note.txt\nDeletionDate=2026-11-21T00:00:00\n",
+        )
+        .unwrap();
+        let item = Trashed {
+            original: file.clone(),
+            stored: stored.clone(),
+            info: Some(info.clone()),
+            record: TrashRecord::TrashInfo,
+        };
+        restore(&item).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"body");
+        fs::write(&stored, b"body").unwrap();
+        fs::write(
+            &info,
+            "[Trash Info]\nPath=docs/other.txt\nDeletionDate=2026-11-21T00:00:00\n",
+        )
+        .unwrap();
+        let other = Trashed {
+            original: file.clone(),
+            stored: stored.clone(),
+            info: Some(info.clone()),
+            record: TrashRecord::TrashInfo,
+        };
+        assert!(restore(&other).is_err());
+        assert_eq!(fs::read(&stored).unwrap(), b"body");
+        assert!(!share.join("docs").join("other.txt").exists());
+        let custom = tmp.path().join("custom");
+        fs::create_dir_all(custom.join("files")).unwrap();
+        fs::create_dir_all(custom.join("info")).unwrap();
+        let custom_info = custom.join("info").join("note.txt.trashinfo");
+        fs::write(
+            &custom_info,
+            "[Trash Info]\nPath=docs/note.txt\nDeletionDate=2026-11-21T00:00:00\n",
+        )
+        .unwrap();
+        let unknown = Trashed {
+            original: file,
+            stored,
+            info: Some(custom_info),
+            record: TrashRecord::TrashInfo,
+        };
+        let err = restore(&unknown).unwrap_err();
+        assert!(
+            matches!(err, TrashError::Failed(ref text) if text.contains("no folder")),
+            "{err:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_volume_trashinfo_refuses_an_absolute_path_and_a_missing_header() {
+        let uid = current_uid();
+        let tmp = tempfile::tempdir().unwrap();
+        let vol = tmp.path().join("vol");
+        let trash = vol.join(format!(".Trash-{uid}"));
+        fs::create_dir_all(vol.join("docs")).unwrap();
+        let file = vol.join("docs").join("note.txt");
+        fs::write(&file, b"body").unwrap();
+        let item = place_in_trash_dir(&file, &trash, Some(&vol)).unwrap();
+        let info = item.info.clone().unwrap();
+        let text = fs::read_to_string(&info).unwrap();
+        let absolute = text.replace("Path=docs/note.txt", &format!("Path={}", file.display()));
+        fs::write(&info, &absolute).unwrap();
+        assert!(restore(&item).is_err());
+        assert_eq!(fs::read(&item.stored).unwrap(), b"body");
+        let bare = text.replacen("[Trash Info]\n", "", 1);
+        fs::write(&info, bare).unwrap();
+        assert!(restore(&item).is_err());
+        assert_eq!(fs::read(&item.stored).unwrap(), b"body");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn swap_info_for_a_link(trash: &Path) {
+        let info = trash.join("info");
+        fs::rename(&info, trash.join("info-held")).unwrap();
+        let elsewhere = trash.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &info).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_recheck_refuses_a_link_that_appears_after_the_info_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let trash = tmp.path().join("trash");
+        fs::create_dir_all(trash.join("files")).unwrap();
+        fs::create_dir_all(trash.join("info")).unwrap();
+        let file = tmp.path().join("note.txt");
+        fs::write(&file, b"keep").unwrap();
+        let _hook = before_place_rename(swap_info_for_a_link);
+        let err = place_in_trash_dir(&file, &trash, None).unwrap_err();
+        assert!(matches!(err, TrashError::NoBin), "{err:?}");
+        assert_eq!(fs::read(&file).unwrap(), b"keep");
+        assert!(
+            !trash.join("files").join("note.txt").exists(),
+            "the recheck still moved the file"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unsupported_rename_is_no_bin_and_does_not_replace() {
+        assert!(rename_unsupported(&io::Error::from_raw_os_error(
+            libc::EINVAL
+        )));
+        assert!(rename_unsupported(&io::Error::from_raw_os_error(
+            libc::ENOSYS
+        )));
+        assert!(rename_unsupported(&io::Error::from_raw_os_error(
+            libc::EOPNOTSUPP
+        )));
+        let tmp = tempfile::tempdir().unwrap();
+        let trash = tmp.path().join("trash");
+        fs::create_dir_all(trash.join("files")).unwrap();
+        fs::create_dir_all(trash.join("info")).unwrap();
+        let kept = trash.join("files").join("note.txt");
+        fs::write(&kept, b"already").unwrap();
+        let file = tmp.path().join("note.txt");
+        fs::write(&file, b"new").unwrap();
+        let _inject = inject_rename_error(libc::EINVAL);
+        let err = place_in_trash_dir(&file, &trash, None).unwrap_err();
+        assert!(matches!(err, TrashError::NoBin), "{err:?}");
+        assert_eq!(fs::read(&kept).unwrap(), b"already");
+        assert_eq!(fs::read(&file).unwrap(), b"new");
     }
 
     #[cfg(target_os = "linux")]

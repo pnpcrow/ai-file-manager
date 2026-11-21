@@ -570,16 +570,18 @@ fn is_original_changed(err: &io::Error) -> bool {
 /// Another file at `src` is not. Size and modified time are not an id.
 fn source_still_ours(stamp: Option<&crate::fs_engine::EntryStamp>, src: &Path) -> bool {
     let still = stamp.is_some_and(|stamp| stamp.has_identity() && stamp.same_file(src));
-    if !still {
-        return false;
-    }
     // A Windows name can stay the same file while it is delete-pending.
     // That name is already going away, so it is not a file we may remove.
     #[cfg(windows)]
-    if name_is_delete_pending(src) {
-        return false;
-    }
-    true
+    let pending = name_is_delete_pending(src);
+    #[cfg(not(windows))]
+    let pending = false;
+    copied_source_is_still_ours(still, pending)
+}
+
+/// `same_file` alone is not enough when the name is already delete-pending.
+fn copied_source_is_still_ours(same_file: bool, delete_pending: bool) -> bool {
+    same_file && !delete_pending
 }
 
 /// The directory entry is marked delete-pending. `same_file` can still match.
@@ -1779,6 +1781,13 @@ mod tests {
     /// Moving the name aside is a vanish both platforms can see.
     fn move_source_aside(path: &Path) {
         fs::rename(path, path.with_file_name("source-aside")).unwrap();
+    }
+
+    #[test]
+    fn a_delete_pending_source_is_not_still_ours() {
+        assert!(!super::copied_source_is_still_ours(true, true));
+        assert!(super::copied_source_is_still_ours(true, false));
+        assert!(!super::copied_source_is_still_ours(false, false));
     }
 
     #[test]

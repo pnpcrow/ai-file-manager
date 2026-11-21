@@ -1776,6 +1776,59 @@ impl I18n {
         }
     }
 
+    /// Nothing came back. Some copies failed and some were already gone.
+    pub fn status_restore_failed_some_gone(&self, failed: usize, gone: usize) -> String {
+        match self.lang {
+            Language::Korean => {
+                format!("항목 {failed}개를 되돌리지 못했고, {gone}개는 이미 없었습니다")
+            }
+            Language::English => {
+                format!("Could not restore {failed} item(s), {gone} were already gone")
+            }
+            Language::Japanese => {
+                format!("{failed} 件を元に戻せませんでした。{gone} 件はすでにありませんでした")
+            }
+            Language::ChineseSimplified => {
+                format!("未能还原 {failed} 项，{gone} 项已经不存在")
+            }
+            Language::Spanish => {
+                format!("{failed} no se pudieron restaurar, {gone} ya no estaban")
+            }
+            Language::German => format!(
+                "{failed} Element(e) konnten nicht wiederhergestellt werden, {gone} waren schon weg"
+            ),
+        }
+    }
+
+    /// Some copies came back, some failed, and some were already gone.
+    pub fn status_restored_failed_some_gone(
+        &self,
+        restored: usize,
+        failed: usize,
+        gone: usize,
+    ) -> String {
+        match self.lang {
+            Language::Korean => format!(
+                "항목 {restored}개를 원래 자리로 되돌렸고, {failed}개는 되돌리지 못했으며, {gone}개는 이미 없었습니다"
+            ),
+            Language::English => format!(
+                "Restored {restored} item(s), could not restore {failed}, {gone} were already gone"
+            ),
+            Language::Japanese => format!(
+                "{restored} 件を元の場所に戻し、{failed} 件は戻せませんでした。{gone} 件はすでにありませんでした"
+            ),
+            Language::ChineseSimplified => format!(
+                "已将 {restored} 项还原到原位置，未能还原 {failed} 项，{gone} 项已经不存在"
+            ),
+            Language::Spanish => format!(
+                "{restored} elemento(s) restaurados, {failed} no se pudieron restaurar, {gone} ya no estaban"
+            ),
+            Language::German => format!(
+                "{restored} Element(e) wiederhergestellt, {failed} konnten nicht wiederhergestellt werden, {gone} waren schon weg"
+            ),
+        }
+    }
+
     /// Every item in the batch was already gone. This is not a restore count.
     pub fn status_restore_already_gone(&self) -> &'static str {
         self.pick([
