@@ -569,7 +569,47 @@ fn is_original_changed(err: &io::Error) -> bool {
 /// `stamp` came from the handle that was copied. Missing is not this file.
 /// Another file at `src` is not. Size and modified time are not an id.
 fn source_still_ours(stamp: Option<&crate::fs_engine::EntryStamp>, src: &Path) -> bool {
-    stamp.is_some_and(|stamp| stamp.has_identity() && stamp.same_file(src))
+    let still = stamp.is_some_and(|stamp| stamp.has_identity() && stamp.same_file(src));
+    if !still {
+        return false;
+    }
+    // A Windows name can stay the same file while it is delete-pending.
+    // That name is already going away, so it is not a file we may remove.
+    #[cfg(windows)]
+    if name_is_delete_pending(src) {
+        return false;
+    }
+    true
+}
+
+/// The directory entry is marked delete-pending. `same_file` can still match.
+#[cfg(windows)]
+fn name_is_delete_pending(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileStandardInfo, GetFileInformationByHandleEx, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_STANDARD_INFO,
+    };
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .open(path)
+    else {
+        return false;
+    };
+    // SAFETY: the struct is written by the call before any field is read.
+    let mut info: FILE_STANDARD_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` is open. The call only reads standard info into `info`.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileStandardInfo,
+            &mut info as *mut FILE_STANDARD_INFO as *mut core::ffi::c_void,
+            std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    };
+    ok != 0 && info.DeletePending != 0
 }
 
 /// Remove `src` only when the directory entry is still `held`.
@@ -1730,13 +1770,17 @@ mod tests {
         assert_eq!(fs::read(&dst).unwrap(), b"original");
     }
 
-    fn remove_source_before_delete(path: &Path) {
-        fs::remove_file(path).unwrap();
-    }
-
     /// The source name is gone before the open-handle check. That check
     /// refuses the move. Skipping it would treat the missing name as a
     /// successful delete.
+    ///
+    /// On Windows, `remove_file` while this handle is open can leave the name
+    /// delete-pending. `same_file` stays true, so that is not a vanished name.
+    /// Moving the name aside is a vanish both platforms can see.
+    fn move_source_aside(path: &Path) {
+        fs::rename(path, path.with_file_name("source-aside")).unwrap();
+    }
+
     #[test]
     fn the_open_handle_check_refuses_a_source_that_vanished() {
         let _clear = ClearSourceHook;
@@ -1745,11 +1789,15 @@ mod tests {
         let dst = tmp.path().join("b.txt");
         fs::write(&src, b"original").unwrap();
         let _cross = ForceCrossVolume::arm();
-        BEFORE_SOURCE_DELETE.with(|slot| slot.set(Some(remove_source_before_delete)));
+        BEFORE_SOURCE_DELETE.with(|slot| slot.set(Some(move_source_aside)));
         let err = transfer_no_replace(&src, &dst, true).unwrap_err();
         assert!(err.to_string().contains("the original changed"), "{err}");
         assert!(!src.exists());
         assert_eq!(fs::read(&dst).unwrap(), b"original");
+        assert_eq!(
+            fs::read(tmp.path().join("source-aside")).unwrap(),
+            b"original"
+        );
     }
 
     struct ClearUnlinkHook;

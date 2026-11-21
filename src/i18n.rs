@@ -1752,6 +1752,30 @@ impl I18n {
         }
     }
 
+    /// Some copies came back and some were already gone. Both counts are named.
+    pub fn status_restored_some_gone(&self, restored: usize, gone: usize) -> String {
+        match self.lang {
+            Language::Korean => {
+                format!("항목 {restored}개를 원래 자리로 되돌렸고, {gone}개는 이미 없었습니다")
+            }
+            Language::English => {
+                format!("Restored {restored} item(s), {gone} were already gone")
+            }
+            Language::Japanese => {
+                format!("{restored} 件を元の場所に戻し、{gone} 件はすでにありませんでした")
+            }
+            Language::ChineseSimplified => {
+                format!("已将 {restored} 项还原到原位置，{gone} 项已经不存在")
+            }
+            Language::Spanish => {
+                format!("{restored} elemento(s) restaurados, {gone} ya no estaban")
+            }
+            Language::German => {
+                format!("{restored} Element(e) wiederhergestellt, {gone} waren schon weg")
+            }
+        }
+    }
+
     /// Every item in the batch was already gone. This is not a restore count.
     pub fn status_restore_already_gone(&self) -> &'static str {
         self.pick([

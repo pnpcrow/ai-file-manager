@@ -1791,6 +1791,8 @@ impl AiCommanderApp {
             self.status_text = i18n.status_restore_blocked(conflicts.len());
         } else if failed == 0 && restored == 0 && gone > 0 {
             self.status_text = i18n.status_restore_already_gone().to_string();
+        } else if failed == 0 && restored > 0 && gone > 0 {
+            self.status_text = i18n.status_restored_some_gone(restored, gone);
         } else if failed == 0 {
             self.status_text = i18n.status_restored(restored);
         } else if restored == 0 {
@@ -6833,6 +6835,103 @@ fn dialog_buttons(
         }
     });
     choice
+}
+
+#[cfg(test)]
+mod close_button_tests {
+    use super::{dialog_buttons, DialogChoice};
+
+    const SCREEN: egui::Vec2 = egui::vec2(800.0, 400.0);
+
+    fn button_center(update: &egui::accesskit::TreeUpdate, name: &str) -> egui::Pos2 {
+        update
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                if node.role() != egui::accesskit::Role::Button || node.name() != Some(name) {
+                    return None;
+                }
+                let bounds = node.bounds()?;
+                Some(egui::pos2(
+                    ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                    ((bounds.y0 + bounds.y1) / 2.0) as f32,
+                ))
+            })
+            .unwrap_or_else(|| panic!("no button named {name}"))
+    }
+
+    fn press_button(
+        confirm: &str,
+        danger_in: Option<&str>,
+        danger: bool,
+        focus_confirm: bool,
+    ) -> Option<DialogChoice> {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            predicted_dt: 1.0 / 60.0,
+            ..Default::default()
+        };
+        let laid_out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = dialog_buttons(ui, confirm, true, danger_in, danger, "취소", focus_confirm);
+            });
+        });
+        let at = button_center(
+            laid_out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("AccessKit is on"),
+            confirm,
+        );
+        let mut time = ctx.input(|input| input.time);
+        let mut seen = None;
+        for (step, pressed) in [None, Some(true), Some(false)].into_iter().enumerate() {
+            time += if step == 0 { 0.5 } else { 0.05 };
+            let mut events = vec![egui::Event::PointerMoved(at)];
+            if let Some(pressed) = pressed {
+                events.push(egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+                time: Some(time),
+                predicted_dt: 1.0 / 60.0,
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if let Some(choice) =
+                        dialog_buttons(ui, confirm, true, danger_in, danger, "취소", focus_confirm)
+                    {
+                        seen = Some(choice);
+                    }
+                });
+            });
+        }
+        seen
+    }
+
+    /// The delete dialog's Close button is the main button. Its return value
+    /// is Cancel. A dialog that is offering an action still returns Confirm.
+    #[test]
+    fn the_close_button_returns_cancel() {
+        assert_eq!(
+            press_button("닫기", Some("file_delete"), false, false),
+            Some(DialogChoice::Cancel)
+        );
+        assert_eq!(
+            press_button("예", None, false, true),
+            Some(DialogChoice::Confirm)
+        );
+    }
 }
 
 /// The AI panel shows only while an AI task has it open and the AI agent is on.
@@ -15484,6 +15583,68 @@ mod range_selection_tests {
         assert_eq!(app.status_text, i18n.status_restore_already_gone());
         assert_ne!(app.status_text, i18n.status_restored(0));
         assert!(!file.exists());
+    }
+
+    /// One copy comes back and one is already gone. The status names both counts.
+    #[test]
+    fn undo_names_restored_and_gone_together() {
+        use crate::config::Language;
+        use crate::i18n::I18n;
+        let lines = [
+            (
+                Language::Korean,
+                "항목 1개를 원래 자리로 되돌렸고, 1개는 이미 없었습니다",
+            ),
+            (Language::English, "Restored 1 item(s), 1 were already gone"),
+            (
+                Language::Japanese,
+                "1 件を元の場所に戻し、1 件はすでにありませんでした",
+            ),
+            (
+                Language::ChineseSimplified,
+                "已将 1 项还原到原位置，1 项已经不存在",
+            ),
+            (
+                Language::Spanish,
+                "1 elemento(s) restaurados, 1 ya no estaban",
+            ),
+            (
+                Language::German,
+                "1 Element(e) wiederhergestellt, 1 waren schon weg",
+            ),
+        ];
+        for (language, line) in lines {
+            assert_eq!(I18n::new(language).status_restored_some_gone(1, 1), line);
+        }
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt", "b.txt"]);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        let Some(super::TrashUndoBatch {
+            kind: super::TrashUndoKind::Recorded(items),
+            ..
+        }) = app.trash_undo.last_mut()
+        else {
+            panic!("the trash was not recorded");
+        };
+        assert_eq!(items.len(), 2, "both files should be one trash batch");
+        std::fs::remove_file(&items[0].stored).unwrap();
+        undo(&mut app, &ctx);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        assert_eq!(app.status_text, i18n.status_restored_some_gone(1, 1));
+        let files = tmp.path().join("files");
+        let back = ["a.txt", "b.txt"]
+            .into_iter()
+            .filter(|name| files.join(name).exists())
+            .count();
+        assert_eq!(back, 1);
     }
 
     #[test]

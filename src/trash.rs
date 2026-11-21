@@ -1,8 +1,9 @@
 //! Move a file into the system trash, and put it back on undo.
 //!
 //! Windows calls `SHFileOperationW` with `FO_DELETE` and `FOF_ALLOWUNDO`, then
-//! finds the new `$I` / `$R` pair and moves `$R` back. A shell failure, or a
-//! file that vanishes without a new `$I`, is a failure. Linux writes the
+//! finds the new `$I` / `$R` pair and moves `$R` back. A path with no new
+//! `$I` is a failure, including when the shell reports an error after moving
+//! some of the other paths. Linux writes the
 //! FreeDesktop trash directly: the home trash for the home filesystem, and
 //! that volume's own trash otherwise. It does not copy another volume into
 //! the home trash. macOS asks `NSFileManager` `trashItemAtURL` and restores
@@ -73,32 +74,115 @@ pub fn trash_path(path: &Path) -> Result<TrashMove, TrashError> {
 
 /// Put `item` back. An occupied original name is [`TrashError::Conflict`]
 /// and the trash copy stays put, so the caller can open the conflict list.
+///
+/// A `.trashinfo` file is read before the move. `..` and a parent that is a
+/// link are refused, and the copy stays. A relative `Path` is resolved from
+/// the volume that holds the trash directory.
 pub fn restore(item: &Trashed) -> Result<(), TrashError> {
     if !crate::fs_engine::path_present(&item.stored) {
         return Err(TrashError::Gone);
     }
-    if crate::fs_engine::path_present(&item.original) {
+    let destination = match &item.info {
+        Some(info) => destination_from_trashinfo(info)?,
+        None => item.original.clone(),
+    };
+    if crate::fs_engine::path_present(&destination) {
         return Err(TrashError::Conflict);
     }
-    if parent_is_link(&item.original) {
+    if parent_is_link(&destination) {
         return Err(TrashError::Failed(format!(
             "the folder for {} is a link",
-            item.original.display()
+            destination.display()
         )));
     }
-    if let Some(parent) = item.original.parent() {
+    if let Some(parent) = destination.parent() {
         if !parent.as_os_str().is_empty() && !crate::fs_engine::path_present(parent) {
             return Err(TrashError::Failed(format!(
                 "the folder for {} is gone",
-                item.original.display()
+                destination.display()
             )));
         }
     }
-    put_back(&item.stored, &item.original)?;
+    put_back(&item.stored, &destination)?;
     if let Some(info) = &item.info {
         let _ = fs::remove_file(info);
     }
     Ok(())
+}
+
+/// The restore path named by `info`. Relative paths are from the volume root.
+fn destination_from_trashinfo(info: &Path) -> Result<PathBuf, TrashError> {
+    let text = fs::read_to_string(info)
+        .map_err(|err| TrashError::Failed(format!("could not read {}: {err}", info.display())))?;
+    let encoded = trashinfo_path_value(&text)
+        .ok_or_else(|| TrashError::Failed(format!("{} has no Path", info.display())))?;
+    let decoded = percent_decode_path(encoded)
+        .ok_or_else(|| TrashError::Failed(format!("{} has a bad Path", info.display())))?;
+    if path_escapes(&decoded) {
+        return Err(TrashError::Failed(format!(
+            "the trashinfo path for {} leaves its folder",
+            info.display()
+        )));
+    }
+    if decoded.is_absolute() {
+        return Ok(decoded);
+    }
+    let top = volume_root_of_info(info).ok_or_else(|| {
+        TrashError::Failed(format!(
+            "the trashinfo path for {} has no volume",
+            info.display()
+        ))
+    })?;
+    Ok(top.join(decoded))
+}
+
+fn trashinfo_path_value(text: &str) -> Option<&str> {
+    text.lines()
+        .find_map(|line| line.trim_end_matches('\r').strip_prefix("Path="))
+}
+
+fn path_escapes(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+}
+
+fn percent_decode_path(text: &str) -> Option<PathBuf> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return None;
+            }
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(&out)))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(PathBuf::from(String::from_utf8(out).ok()?))
+    }
+}
+
+/// `.Trash/$uid` and `.Trash-$uid` sit on the volume root.
+fn volume_root_of_info(info: &Path) -> Option<PathBuf> {
+    let trash = info.parent()?.parent()?;
+    let parent = trash.parent()?;
+    if parent.file_name() == Some(OsStr::new(".Trash")) {
+        return parent.parent().map(Path::to_path_buf);
+    }
+    let name = trash.file_name()?.to_string_lossy();
+    name.starts_with(".Trash-").then(|| parent.to_path_buf())
 }
 
 /// `DRIVE_*` from `GetDriveTypeW`. A fixed disk has a recycle bin. A
@@ -293,22 +377,51 @@ pub(crate) fn linux_trash_available(
     same_fs_as_home || sticky_admin_with_user || alt_writable
 }
 
-/// What a Windows shell delete may be called. A failed call, or a file that
-/// left with no new `$I`, is a failure. That path does not use the sentence
-/// that says the file went to the trash.
+/// What a Windows shell delete may be called. No new `$I` is a failure.
+/// That path does not use the sentence that says the file went to the trash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellTrashClass {
     Recorded,
     Failed,
 }
 
-/// `shell_ok` is `SHFileOperationW` returning 0 with nothing aborted.
-/// `new_info` is a new `$I` whose header names the file. Both are required.
+/// `new_info` is a new `$I` whose header names the file. The shell can
+/// return a failure after moving some of the paths; those `$I` files are
+/// still records. A call that leaves no `$I` is a failure either way.
 pub fn classify_shell_trash(shell_ok: bool, new_info: bool) -> ShellTrashClass {
-    if shell_ok && new_info {
+    if new_info {
         ShellTrashClass::Recorded
     } else {
+        // A shell success without a new `$I` is still a failure.
+        let _ = shell_ok;
         ShellTrashClass::Failed
+    }
+}
+
+/// Finder `trashItemAtURL`. A returned location that is still on disk is a
+/// record, including when the call reports an error after the original is
+/// already gone. An error while the original is still there is a failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MacTrashOutcome {
+    Recorded,
+    Untracked,
+    Failed,
+}
+
+pub fn classify_macos_trash(
+    call_ok: bool,
+    original_present: bool,
+    url_returned: bool,
+    stored_present: bool,
+) -> MacTrashOutcome {
+    if stored_present && (call_ok || !original_present) {
+        MacTrashOutcome::Recorded
+    } else if call_ok && url_returned && !stored_present {
+        MacTrashOutcome::Untracked
+    } else if original_present {
+        MacTrashOutcome::Failed
+    } else {
+        MacTrashOutcome::Untracked
     }
 }
 
@@ -434,13 +547,30 @@ fn mount_top(path: &Path, dev: u64) -> Option<PathBuf> {
     Some(cur)
 }
 
+/// A real directory owned by `uid`. A symlink is not a directory here:
+/// `symlink_metadata` does not follow it.
+#[cfg(target_os = "linux")]
+fn metadata_is_our_dir(meta: &fs::Metadata, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.is_dir() && !crate::conflict_resolve::metadata_is_link(meta) && meta.uid() == uid
+}
+
+#[cfg(target_os = "linux")]
+fn current_uid() -> u32 {
+    // SAFETY: `getuid` takes no pointer and only returns the process user id.
+    unsafe { libc::getuid() }
+}
+
+/// The directory is not a link and this process owns it.
+#[cfg(target_os = "linux")]
+fn owned_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| metadata_is_our_dir(&meta, current_uid()))
+}
+
 #[cfg(target_os = "linux")]
 fn dir_writable(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !meta.is_dir() || crate::conflict_resolve::metadata_is_link(&meta) {
+    if !owned_real_dir(path) {
         return false;
     }
     let Ok(text) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
@@ -510,23 +640,113 @@ fn place_on_volume(path: &Path) -> Result<Trashed, TrashError> {
     let Some(dir) = volume_trash_dir(&top) else {
         return Err(TrashError::NoBin);
     };
-    place_in_trash_dir(path, &dir)
+    place_in_trash_dir(path, &dir, Some(&top))
 }
 
-/// Move `src` into an existing FreeDesktop trash directory. A permission
-/// failure leaves `src` in place and is [`TrashError::NoBin`].
+/// `files/` and `info/` are real directories this process owns.
 #[cfg(target_os = "linux")]
-fn place_in_trash_dir(src: &Path, trash_dir: &Path) -> Result<Trashed, TrashError> {
-    let files = trash_dir.join("files");
-    let info = trash_dir.join("info");
-    fs::create_dir_all(&files).map_err(|err| map_place_err(err, src))?;
-    fs::create_dir_all(&info).map_err(|err| map_place_err(err, src))?;
+fn trash_place_ready(trash_dir: &Path) -> bool {
+    owned_real_dir(trash_dir)
+        && owned_real_dir(&trash_dir.join("files"))
+        && owned_real_dir(&trash_dir.join("info"))
+}
+
+/// Create `path` only when nothing is there. An existing file, link, or
+/// directory owned by someone else stays untouched.
+#[cfg(target_os = "linux")]
+fn create_owned_dir(path: &Path, src: &Path) -> Result<(), TrashError> {
+    if owned_real_dir(path) {
+        return Ok(());
+    }
+    if fs::symlink_metadata(path).is_ok() {
+        return Err(TrashError::NoBin);
+    }
+    fs::create_dir_all(path).map_err(|err| map_place_err(err, src))?;
+    if owned_real_dir(path) {
+        Ok(())
+    } else {
+        Err(TrashError::NoBin)
+    }
+}
+
+/// The `Path` key. Home trash keeps the absolute path. A volume trash stores
+/// the path relative to that volume, with no `..` component.
+#[cfg(target_os = "linux")]
+fn trashinfo_original(src: &Path, volume_top: Option<&Path>) -> Result<PathBuf, TrashError> {
+    let absolute = canonical_original(src);
+    let Some(top) = volume_top else {
+        return Ok(absolute);
+    };
+    let top = top.canonicalize().unwrap_or_else(|_| top.to_path_buf());
+    let relative = absolute.strip_prefix(&top).map_err(|_| {
+        TrashError::Failed(format!("could not move {} to the trash", src.display()))
+    })?;
+    if relative.as_os_str().is_empty() || path_escapes(relative) {
+        return Err(TrashError::Failed(format!(
+            "could not move {} to the trash",
+            src.display()
+        )));
+    }
+    Ok(relative.to_path_buf())
+}
+
+/// `rename` replaces an existing file. This refuses that destination.
+#[cfg(target_os = "linux")]
+fn rename_noreplace(src: &Path, dest: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let from = std::ffi::CString::new(src.as_os_str().as_bytes())
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+    let to = std::ffi::CString::new(dest.as_os_str().as_bytes())
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+    // SAFETY: both strings are NUL-terminated and live across the call.
+    // `RENAME_NOREPLACE` leaves an existing `files/` name untouched.
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn destination_taken(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::AlreadyExists
+        || matches!(
+            err.raw_os_error(),
+            Some(code) if code == libc::EEXIST || code == libc::ENOTEMPTY
+        )
+}
+
+/// Move `src` into a FreeDesktop trash directory. `volume_top` is set when
+/// the directory is that volume's own trash, so the `Path` key is relative.
+/// A permission failure leaves `src` in place and is [`TrashError::NoBin`].
+#[cfg(target_os = "linux")]
+fn place_in_trash_dir(
+    src: &Path,
+    trash_dir: &Path,
+    volume_top: Option<&Path>,
+) -> Result<Trashed, TrashError> {
+    create_owned_dir(trash_dir, src)?;
+    create_owned_dir(&trash_dir.join("files"), src)?;
+    create_owned_dir(&trash_dir.join("info"), src)?;
+    if !trash_place_ready(trash_dir) {
+        return Err(TrashError::NoBin);
+    }
     let Some(filename) = src.file_name() else {
         return Err(TrashError::Failed(format!(
             "could not move {} to the trash",
             src.display()
         )));
     };
+    let recorded = trashinfo_original(src, volume_top)?;
     let original = canonical_original(src);
     for n in 1..10_000 {
         let in_trash = if n == 1 {
@@ -538,24 +758,33 @@ fn place_in_trash_dir(src: &Path, trash_dir: &Path) -> Result<Trashed, TrashErro
         };
         let mut info_name = in_trash.clone().into_os_string();
         info_name.push(".trashinfo");
-        let info_path = info.join(&info_name);
-        let file_path = files.join(&in_trash);
+        let info_path = trash_dir.join("info").join(&info_name);
+        let file_path = trash_dir.join("files").join(&in_trash);
         let mut created = match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&info_path)
         {
             Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) if destination_taken(&err) => continue,
             Err(err) => return Err(map_place_err(err, src)),
         };
-        if let Err(err) = writeln_trashinfo(&mut created, src) {
+        if let Err(err) = writeln_trashinfo(&mut created, &recorded) {
+            drop(created);
+            let _ = fs::remove_file(&info_path);
+            return Err(map_place_err(err, src));
+        }
+        if let Err(err) = created.sync_all() {
             drop(created);
             let _ = fs::remove_file(&info_path);
             return Err(map_place_err(err, src));
         }
         drop(created);
-        match fs::rename(src, &file_path) {
+        if !trash_place_ready(trash_dir) {
+            let _ = fs::remove_file(&info_path);
+            return Err(TrashError::NoBin);
+        }
+        match rename_noreplace(src, &file_path) {
             Ok(()) => {
                 return Ok(Trashed {
                     original,
@@ -563,7 +792,7 @@ fn place_in_trash_dir(src: &Path, trash_dir: &Path) -> Result<Trashed, TrashErro
                     info: Some(info_path),
                 });
             }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            Err(err) if destination_taken(&err) => {
                 let _ = fs::remove_file(&info_path);
                 continue;
             }
@@ -580,11 +809,11 @@ fn place_in_trash_dir(src: &Path, trash_dir: &Path) -> Result<Trashed, TrashErro
 }
 
 #[cfg(target_os = "linux")]
-fn writeln_trashinfo(file: &mut fs::File, src: &Path) -> io::Result<()> {
+fn writeln_trashinfo(file: &mut fs::File, original: &Path) -> io::Result<()> {
     use std::io::Write;
     let when = jiff::Zoned::now().strftime("%Y-%m-%dT%H:%M:%S").to_string();
     writeln!(file, "[Trash Info]")?;
-    writeln!(file, "Path={}", percent_encode_path(src))?;
+    writeln!(file, "Path={}", percent_encode_path(original))?;
     writeln!(file, "DeletionDate={when}")?;
     Ok(())
 }
@@ -641,7 +870,7 @@ fn linux_trash_many(paths: &[PathBuf]) -> TrashBatch {
         // the directory it belongs in and does not call that crate.
         let placed = if same_fs_as_home(path) {
             match home_trash_dir() {
-                Some(dir) => place_in_trash_dir(path, &dir),
+                Some(dir) => place_in_trash_dir(path, &dir, None),
                 None => Err(TrashError::NoBin),
             }
         } else {
@@ -801,29 +1030,37 @@ fn macos_trash_item(path: &Path) -> Result<TrashMove, TrashError> {
         NSURL::fileURLWithFileSystemRepresentation_isDirectory_relativeToURL(pointer, is_dir, None)
     };
     let mut resulting: Option<Retained<NSURL>> = None;
-    if let Err(err) = manager.trashItemAtURL_resultingItemURL_error(&url, Some(&mut resulting)) {
-        return Err(TrashError::Failed(err.localizedDescription().to_string()));
+    let call = manager.trashItemAtURL_resultingItemURL_error(&url, Some(&mut resulting));
+    let stored = resulting.as_ref().and_then(|url| {
+        // SAFETY: the representation lives as long as `url`, and is copied below.
+        let bytes = unsafe { CStr::from_ptr(url.fileSystemRepresentation().as_ptr()) };
+        let stored = PathBuf::from(OsStr::from_bytes(bytes.to_bytes()));
+        crate::fs_engine::path_present(&stored).then_some(stored)
+    });
+    match classify_macos_trash(
+        call.is_ok(),
+        crate::fs_engine::path_present(path),
+        resulting.is_some(),
+        stored.is_some(),
+    ) {
+        MacTrashOutcome::Recorded => {
+            let Some(stored) = stored else {
+                return Err(TrashError::Failed(
+                    "trashItemAtURL did not return a location".to_string(),
+                ));
+            };
+            Ok(TrashMove::Recorded(Trashed {
+                original: path.to_path_buf(),
+                stored,
+                info: None,
+            }))
+        }
+        MacTrashOutcome::Untracked => Ok(TrashMove::Untracked),
+        MacTrashOutcome::Failed => Err(TrashError::Failed(match call {
+            Err(err) => err.localizedDescription().to_string(),
+            Ok(()) => "trashItemAtURL did not return a location".to_string(),
+        })),
     }
-    let Some(stored) = resulting.as_ref() else {
-        return if crate::fs_engine::path_present(path) {
-            Err(TrashError::Failed(
-                "trashItemAtURL did not return a location".to_string(),
-            ))
-        } else {
-            Ok(TrashMove::Untracked)
-        };
-    };
-    // SAFETY: the representation lives as long as `stored`, and is copied below.
-    let stored_bytes = unsafe { CStr::from_ptr(stored.fileSystemRepresentation().as_ptr()) };
-    let stored = PathBuf::from(OsStr::from_bytes(stored_bytes.to_bytes()));
-    if !crate::fs_engine::path_present(&stored) {
-        return Ok(TrashMove::Untracked);
-    }
-    Ok(TrashMove::Recorded(Trashed {
-        original: path.to_path_buf(),
-        stored,
-        info: None,
-    }))
 }
 
 #[cfg(target_os = "macos")]
@@ -909,17 +1146,8 @@ fn windows_trash_many(paths: &[PathBuf]) -> TrashBatch {
         }
     };
     let shell_ok = shell_delete_allow_undo(&todo);
-    if !shell_ok {
-        for path in todo {
-            batch.failed.push((
-                path,
-                TrashError::Failed(
-                    "the shell did not move the file to the recycle bin".to_string(),
-                ),
-            ));
-        }
-        return batch;
-    }
+    // The shell can return an error after moving some of the paths. List `$I`
+    // either way: a new record is still a record, and a missing one is a failure.
     // The shell call can create a SID folder. List again afterwards.
     let after_dirs = sid_dirs_of(&todo);
     let after = match list_recycle_info(&after_dirs) {
@@ -937,7 +1165,7 @@ fn windows_trash_many(paths: &[PathBuf]) -> TrashBatch {
     for path in &todo {
         let wanted = canonical_original(path);
         let found = newest_recycle_item(&after, &before, &wanted);
-        match classify_shell_trash(true, found.is_some()) {
+        match classify_shell_trash(shell_ok, found.is_some()) {
             ShellTrashClass::Recorded => {
                 if let Some(item) = found {
                     batch.recorded.push(item);
@@ -1529,7 +1757,11 @@ mod tests {
     #[test]
     fn a_shell_failure_or_a_missing_record_is_not_a_trash_success() {
         assert_eq!(classify_shell_trash(true, true), ShellTrashClass::Recorded);
-        assert_eq!(classify_shell_trash(false, true), ShellTrashClass::Failed);
+        assert_eq!(
+            classify_shell_trash(false, true),
+            ShellTrashClass::Recorded,
+            "a new $I after a shell error is still a record"
+        );
         assert_eq!(classify_shell_trash(true, false), ShellTrashClass::Failed);
         assert_eq!(classify_shell_trash(false, false), ShellTrashClass::Failed);
     }
@@ -1700,7 +1932,7 @@ mod tests {
         fs::create_dir(&trash).unwrap();
         let file = tmp.path().join("note.txt");
         fs::write(&file, b"hi").unwrap();
-        let item = place_in_trash_dir(&file, &trash).unwrap();
+        let item = place_in_trash_dir(&file, &trash, None).unwrap();
         assert!(!file.exists());
         assert!(item.stored.starts_with(&trash));
         assert_eq!(fs::read(&item.stored).unwrap(), b"hi");
@@ -1717,9 +1949,170 @@ mod tests {
         fs::write(&file, b"stay").unwrap();
         let blocker = tmp.path().join("not-a-dir");
         fs::write(&blocker, b"x").unwrap();
-        let err = place_in_trash_dir(&file, &blocker).unwrap_err();
-        assert!(matches!(err, TrashError::Failed(_)), "{err:?}");
+        let err = place_in_trash_dir(&file, &blocker, None).unwrap_err();
+        assert!(matches!(err, TrashError::NoBin), "{err:?}");
         assert_eq!(fs::read(&file).unwrap(), b"stay");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_existing_files_copy_is_not_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let trash = tmp.path().join("trash");
+        fs::create_dir_all(trash.join("files")).unwrap();
+        fs::create_dir_all(trash.join("info")).unwrap();
+        let kept = trash.join("files").join("note.txt");
+        fs::write(&kept, b"already").unwrap();
+        let file = tmp.path().join("note.txt");
+        fs::write(&file, b"new").unwrap();
+        let item = place_in_trash_dir(&file, &trash, None).unwrap();
+        assert_eq!(fs::read(&kept).unwrap(), b"already");
+        assert_eq!(fs::read(&item.stored).unwrap(), b"new");
+        assert_eq!(
+            item.stored.file_name().and_then(|name| name.to_str()),
+            Some("note.txt.2")
+        );
+        assert!(!trash.join("info").join("note.txt.trashinfo").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_non_empty_files_directory_gets_the_next_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let trash = tmp.path().join("trash");
+        let occupied = trash.join("files").join("note.txt");
+        fs::create_dir_all(&occupied).unwrap();
+        fs::create_dir_all(trash.join("info")).unwrap();
+        fs::write(occupied.join("child"), b"child").unwrap();
+        let file = tmp.path().join("note.txt");
+        fs::write(&file, b"new").unwrap();
+        let item = place_in_trash_dir(&file, &trash, None).unwrap();
+        assert_eq!(fs::read(occupied.join("child")).unwrap(), b"child");
+        assert_eq!(
+            item.stored.file_name().and_then(|name| name.to_str()),
+            Some("note.txt.2")
+        );
+        assert_eq!(fs::read(&item.stored).unwrap(), b"new");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_trash_directory_is_used_only_when_we_own_it() {
+        let uid = current_uid();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("trash");
+        fs::create_dir(&dir).unwrap();
+        let meta = fs::symlink_metadata(&dir).unwrap();
+        assert!(metadata_is_our_dir(&meta, uid));
+        assert!(!metadata_is_our_dir(&meta, uid.wrapping_add(1)));
+        let file = tmp.path().join("note.txt");
+        fs::write(&file, b"keep").unwrap();
+        assert!(!metadata_is_our_dir(
+            &fs::symlink_metadata(&file).unwrap(),
+            uid
+        ));
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(!metadata_is_our_dir(
+            &fs::symlink_metadata(&link).unwrap(),
+            uid
+        ));
+        assert!(dir_writable(&dir));
+        assert!(!dir_writable(&link));
+        assert!(!dir_writable(&file));
+        let err = place_in_trash_dir(&file, &link, None).unwrap_err();
+        assert!(matches!(err, TrashError::NoBin), "{err:?}");
+        assert_eq!(fs::read(&file).unwrap(), b"keep");
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join("files")).unwrap();
+        fs::create_dir(dir.join("info")).unwrap();
+        let err = place_in_trash_dir(&file, &dir, None).unwrap_err();
+        assert!(matches!(err, TrashError::NoBin), "{err:?}");
+        assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none());
+        assert_eq!(fs::read(&file).unwrap(), b"keep");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_volume_trashinfo_path_is_relative_and_restores_there() {
+        let uid = current_uid();
+        let tmp = tempfile::tempdir().unwrap();
+        let vol = tmp.path().join("vol");
+        let trash = vol.join(format!(".Trash-{uid}"));
+        fs::create_dir_all(vol.join("docs")).unwrap();
+        let file = vol.join("docs").join("note.txt");
+        fs::write(&file, b"body").unwrap();
+        let item = place_in_trash_dir(&file, &trash, Some(&vol)).unwrap();
+        let info = fs::read_to_string(item.info.as_ref().unwrap()).unwrap();
+        assert!(info.contains("Path=docs/note.txt"), "{info}");
+        assert!(!info.contains("Path=/"), "{info}");
+        restore(&item).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"body");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn trashinfo_dotdot_and_a_parent_link_are_refused() {
+        let uid = current_uid();
+        let tmp = tempfile::tempdir().unwrap();
+        let vol = tmp.path().join("vol");
+        let trash = vol.join(format!(".Trash-{uid}"));
+        fs::create_dir_all(vol.join("docs")).unwrap();
+        let file = vol.join("docs").join("note.txt");
+        fs::write(&file, b"body").unwrap();
+        let item = place_in_trash_dir(&file, &trash, Some(&vol)).unwrap();
+        let info = item.info.clone().unwrap();
+        let text = fs::read_to_string(&info).unwrap();
+        let escaped = text.replace("Path=docs/note.txt", "Path=../escaped");
+        fs::write(&info, &escaped).unwrap();
+        let err = restore(&item).unwrap_err();
+        assert!(matches!(err, TrashError::Failed(_)), "{err:?}");
+        assert_eq!(fs::read(&item.stored).unwrap(), b"body");
+        assert!(!vol.join("escaped").exists());
+        let encoded = text.replace("Path=docs/note.txt", "Path=%2E%2E/escaped");
+        fs::write(&info, &encoded).unwrap();
+        let err = restore(&item).unwrap_err();
+        assert!(matches!(err, TrashError::Failed(_)), "{err:?}");
+        assert_eq!(fs::read(&item.stored).unwrap(), b"body");
+        std::os::unix::fs::symlink(vol.join("docs"), vol.join("linked")).unwrap();
+        let via_link = text.replace("Path=docs/note.txt", "Path=linked/note.txt");
+        fs::write(&info, via_link).unwrap();
+        let err = restore(&item).unwrap_err();
+        assert!(
+            matches!(err, TrashError::Failed(ref text) if text.contains("link")),
+            "{err:?}"
+        );
+        assert_eq!(fs::read(&item.stored).unwrap(), b"body");
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_finder_error_after_the_move_is_still_a_record() {
+        assert_eq!(
+            classify_macos_trash(false, false, true, true),
+            MacTrashOutcome::Recorded
+        );
+        assert_eq!(
+            classify_macos_trash(false, true, true, true),
+            MacTrashOutcome::Failed
+        );
+        assert_eq!(
+            classify_macos_trash(false, false, false, false),
+            MacTrashOutcome::Untracked
+        );
+        assert_eq!(
+            classify_macos_trash(true, false, true, true),
+            MacTrashOutcome::Recorded
+        );
+        assert_eq!(
+            classify_macos_trash(true, true, false, false),
+            MacTrashOutcome::Failed
+        );
+        assert_eq!(
+            classify_macos_trash(true, false, false, false),
+            MacTrashOutcome::Untracked
+        );
     }
 
     #[cfg(target_os = "linux")]
