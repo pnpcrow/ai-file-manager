@@ -776,6 +776,9 @@ thread_local! {
     static INJECT_RENAME_ERR: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
     static BEFORE_PLACE_RENAME: std::cell::Cell<Option<fn(&Path)>> =
         const { std::cell::Cell::new(None) };
+    static AFTER_PLACE_READY: std::cell::Cell<Option<fn(&Path)>> =
+        const { std::cell::Cell::new(None) };
+    static FORCE_FOREIGN_DIR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -786,6 +789,8 @@ impl Drop for PlaceHookGuard {
     fn drop(&mut self) {
         INJECT_RENAME_ERR.with(|slot| slot.set(0));
         BEFORE_PLACE_RENAME.with(|slot| slot.set(None));
+        AFTER_PLACE_READY.with(|slot| slot.set(None));
+        FORCE_FOREIGN_DIR.with(|slot| slot.set(false));
     }
 }
 
@@ -799,6 +804,25 @@ pub(crate) fn inject_rename_error(code: i32) -> PlaceHookGuard {
 pub(crate) fn before_place_rename(hook: fn(&Path)) -> PlaceHookGuard {
     BEFORE_PLACE_RENAME.with(|slot| slot.set(Some(hook)));
     PlaceHookGuard
+}
+
+/// Runs after the pre-rename directory check and before `files/` is opened.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn after_place_ready(hook: fn(&Path)) -> PlaceHookGuard {
+    AFTER_PLACE_READY.with(|slot| slot.set(Some(hook)));
+    PlaceHookGuard
+}
+
+/// Later `fd_is_our_dir` calls refuse the directory, as if another user owned it.
+/// The flag stays until the place-hook guard drops.
+#[cfg(all(test, target_os = "linux"))]
+fn mark_dir_foreign() {
+    FORCE_FOREIGN_DIR.with(|slot| slot.set(true));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn mark_files_foreign(_: &Path) {
+    mark_dir_foreign();
 }
 
 /// A filesystem that does not implement `renameat2` reports one of these.
@@ -837,6 +861,10 @@ fn open_dir_nofollow(path: &Path) -> io::Result<std::os::fd::OwnedFd> {
 #[cfg(target_os = "linux")]
 fn fd_is_our_dir(fd: &std::os::fd::OwnedFd) -> bool {
     use std::os::fd::AsRawFd;
+    #[cfg(test)]
+    if FORCE_FOREIGN_DIR.with(|slot| slot.get()) {
+        return false;
+    }
     // SAFETY: the struct is written by `fstat` before any field is read.
     let mut info: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `fd` is open. The call only reads attributes into `info`.
@@ -880,9 +908,19 @@ fn rename_noreplace_into(src: &Path, dir: &std::os::fd::OwnedFd, name: &OsStr) -
     }
 }
 
+/// Flush the directory entry. `open` would follow a symlink and sync whatever
+/// directory it names. This opens with `O_NOFOLLOW` and `O_DIRECTORY`, then
+/// checks the fd is a directory this user owns.
 #[cfg(target_os = "linux")]
 fn sync_dir(path: &Path) -> io::Result<()> {
-    fs::File::open(path)?.sync_all()
+    let fd = open_dir_nofollow(path)?;
+    if !fd_is_our_dir(&fd) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the trash info directory is not ours",
+        ));
+    }
+    fs::File::from(fd).sync_all()
 }
 
 #[cfg(target_os = "linux")]
@@ -961,6 +999,10 @@ fn place_in_trash_dir(
         if !trash_place_ready(trash_dir) {
             let _ = fs::remove_file(&info_path);
             return Err(TrashError::NoBin);
+        }
+        #[cfg(test)]
+        if let Some(hook) = AFTER_PLACE_READY.with(|slot| slot.take()) {
+            hook(trash_dir);
         }
         let files_fd = match open_dir_nofollow(&trash_dir.join("files")) {
             Ok(fd) if fd_is_our_dir(&fd) => fd,
@@ -2506,6 +2548,95 @@ mod tests {
         assert!(matches!(err, TrashError::NoBin), "{err:?}");
         assert_eq!(fs::read(&kept).unwrap(), b"already");
         assert_eq!(fs::read(&file).unwrap(), b"new");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn swap_files_for_a_link(trash: &Path) {
+        let files = trash.join("files");
+        fs::rename(&files, trash.join("files-held")).unwrap();
+        let elsewhere = trash.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &files).unwrap();
+    }
+
+    /// `trash_place_ready` has already returned. Replacing `files/` with a
+    /// symlink must not rename the source into the link target.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_files_link_after_the_recheck_is_not_renamed_into() {
+        let tmp = tempfile::tempdir().unwrap();
+        let trash = tmp.path().join("trash");
+        fs::create_dir_all(trash.join("files")).unwrap();
+        fs::create_dir_all(trash.join("info")).unwrap();
+        let file = tmp.path().join("note.txt");
+        fs::write(&file, b"keep").unwrap();
+        let _hook = after_place_ready(swap_files_for_a_link);
+        let err = place_in_trash_dir(&file, &trash, None).unwrap_err();
+        assert!(matches!(err, TrashError::NoBin), "{err:?}");
+        assert_eq!(fs::read(&file).unwrap(), b"keep");
+        assert!(
+            !trash.join("elsewhere").join("note.txt").exists(),
+            "the rename followed files/"
+        );
+        assert!(!trash.join("files-held").join("note.txt").exists());
+
+        // `O_NOFOLLOW` already refuses the symlink, so fstat never sees it.
+        // This second move is what `fd_is_our_dir` has to stop: `files/` is a
+        // real directory and the fd is reported as another user's. The flag
+        // is set after `sync_dir`, which has its own owner check.
+        fs::remove_file(trash.join("files")).unwrap();
+        fs::rename(trash.join("files-held"), trash.join("files")).unwrap();
+        let _foreign = after_place_ready(mark_files_foreign);
+        let err = place_in_trash_dir(&file, &trash, None).unwrap_err();
+        assert!(matches!(err, TrashError::NoBin), "{err:?}");
+        assert_eq!(fs::read(&file).unwrap(), b"keep");
+        assert!(!trash.join("files").join("note.txt").exists());
+    }
+
+    /// `sync_dir` must not follow `info/` onto another directory.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sync_dir_does_not_follow_an_info_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("marker"), b"foreign").unwrap();
+        let info = tmp.path().join("info");
+        std::os::unix::fs::symlink(&elsewhere, &info).unwrap();
+        assert!(sync_dir(&info).is_err(), "sync_dir followed the info link");
+        assert_eq!(fs::read(elsewhere.join("marker")).unwrap(), b"foreign");
+        mark_dir_foreign();
+        assert!(
+            sync_dir(&elsewhere).is_err(),
+            "sync_dir flushed a directory it does not own"
+        );
+        FORCE_FOREIGN_DIR.with(|slot| slot.set(false));
+        assert!(sync_dir(&elsewhere).is_ok());
+    }
+
+    /// The record kind is chosen inside `newest_recycle_item`, not by the test.
+    #[cfg(windows)]
+    #[test]
+    fn newest_recycle_item_marks_the_record_recycle_info() {
+        let tmp = tempfile::tempdir().unwrap();
+        let original = tmp.path().join("from.txt");
+        fs::write(&original, b"body").unwrap();
+        let bin = tmp.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let info = bin.join("$IABC.txt");
+        let stored = bin.join("$RABC.txt");
+        fs::write(&stored, b"body").unwrap();
+        fs::write(&info, recycle_v2(&original.to_string_lossy(), 11)).unwrap();
+        let found = newest_recycle_item(
+            &[info.clone()],
+            &std::collections::HashSet::new(),
+            &original,
+        )
+        .expect("a parsed $I is a recycle record");
+        assert_eq!(found.record, TrashRecord::RecycleInfo);
+        assert_eq!(found.stored, stored);
+        assert_eq!(found.info.as_deref(), Some(info.as_path()));
+        assert_eq!(found.original, original);
     }
 
     #[cfg(target_os = "linux")]

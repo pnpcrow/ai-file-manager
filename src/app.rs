@@ -208,6 +208,9 @@ struct TrashCounts {
     trashed: usize,
     failed: usize,
     untracked: usize,
+    /// Still on disk because this volume's trash could not take them.
+    /// The caller asks, then deletes them for good only on confirm.
+    no_bin: Vec<PathBuf>,
 }
 
 fn trash_status(i18n: &I18n, counts: TrashCounts) -> String {
@@ -1647,11 +1650,31 @@ impl AiCommanderApp {
             return;
         }
         let counts = self.commit_trash(&trashable);
+        if !counts.no_bin.is_empty() {
+            // `renameat2` can refuse the filesystem after `has_bin` said yes.
+            // That `NoBin` uses the same confirm-then-delete dialog. Cancel
+            // leaves the file. Paths already in the trash stay there.
+            self.no_bin_delete = true;
+            self.pending_trash.clear();
+            self.modal = ModalDialog::ConfirmDelete {
+                targets: counts.no_bin.clone(),
+                source,
+                window_id,
+                pane,
+                tab_id,
+            };
+            if counts.trashed > 0 || counts.failed > 0 || counts.untracked > 0 {
+                self.status_text = trash_status(&i18n, counts);
+            }
+            return;
+        }
         self.status_text = trash_status(&i18n, counts);
     }
 
     /// Moves `paths` into the trash in one batch and remembers it for Ctrl+Z.
     /// An untracked batch is remembered too, so Ctrl+Z does not undo an older one.
+    /// `NoBin` is not a failure count: the file is still there, and the caller
+    /// opens the permanent-delete question.
     fn commit_trash(&mut self, paths: &[PathBuf]) -> TrashCounts {
         let batch = crate::trash::trash_many(paths);
         // A path that left the folder, including an untracked move, clears a cut.
@@ -1662,7 +1685,15 @@ impl AiCommanderApp {
             .chain(batch.untracked.iter().cloned())
             .collect();
         let trashed = batch.recorded.len();
-        let failed = batch.failed.len();
+        let mut no_bin = Vec::new();
+        let mut failed = 0usize;
+        for (path, err) in batch.failed {
+            if matches!(err, crate::trash::TrashError::NoBin) && path_present(&path) {
+                no_bin.push(path);
+            } else {
+                failed += 1;
+            }
+        }
         let untracked = batch.untracked.len();
         if !batch.recorded.is_empty() {
             self.trash_undo.push(TrashUndoBatch {
@@ -1684,6 +1715,7 @@ impl AiCommanderApp {
             trashed,
             failed,
             untracked,
+            no_bin,
         }
     }
 
@@ -5597,11 +5629,13 @@ impl AiCommanderApp {
                                 }
                             }
                         }
+                        let mut still_no_bin = Vec::new();
                         if !extra.is_empty() {
                             if let DeleteTargets::Paths(more) =
                                 self.delete_targets(&extra, source, window_id, pane, tab_id)
                             {
                                 let counts = self.commit_trash(&more);
+                                still_no_bin = counts.no_bin.clone();
                                 if counts.trashed > 0 || counts.failed > 0 || counts.untracked > 0 {
                                     let note = trash_status(&i18n, counts);
                                     if self.status_text.is_empty() {
@@ -5613,8 +5647,20 @@ impl AiCommanderApp {
                                 }
                             }
                         }
-                        self.no_bin_delete = false;
-                        close_modal = true;
+                        if still_no_bin.is_empty() {
+                            self.no_bin_delete = false;
+                            close_modal = true;
+                        } else {
+                            self.no_bin_delete = true;
+                            self.pending_trash.clear();
+                            self.modal = ModalDialog::ConfirmDelete {
+                                targets: still_no_bin,
+                                source,
+                                window_id,
+                                pane,
+                                tab_id,
+                            };
+                        }
                     }
                     Some(DialogChoice::Cancel) => {
                         // Close on a dialog that is not asking. The waiting
@@ -15350,6 +15396,90 @@ mod range_selection_tests {
         assert!(!file.exists(), "confirm left a file that has no trash");
         undo(&mut app, &ctx);
         assert!(!file.exists(), "undo restored a permanent delete");
+    }
+
+    /// `renameat2` reports `EINVAL` after the volume looked usable. Cancel
+    /// deletes nothing. Confirm deletes the file for good.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unsupported_rename_asks_before_a_permanent_delete() {
+        struct RestoreEnv {
+            previous: Option<std::ffi::OsString>,
+        }
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                // SAFETY: this test is the only one that reads `XDG_DATA_HOME`,
+                // and the previous value is restored before other tests continue
+                // on this thread. The var is process-global; home-trash tests
+                // do not run beside this one.
+                unsafe {
+                    match self.previous.take() {
+                        Some(value) => std::env::set_var("XDG_DATA_HOME", value),
+                        None => std::env::remove_var("XDG_DATA_HOME"),
+                    }
+                }
+            }
+        }
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let data = tmp.path().join("xdg");
+        let restore = RestoreEnv {
+            previous: std::env::var_os("XDG_DATA_HOME"),
+        };
+        // SAFETY: see `RestoreEnv`. The directory is empty and owned by this user.
+        unsafe { std::env::set_var("XDG_DATA_HOME", &data) };
+        let _system = crate::trash::use_system_trash();
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt"]);
+        let file = tmp.path().join("files").join("a.txt");
+        let bytes = std::fs::read(&file).unwrap();
+        {
+            let _inject = crate::trash::inject_rename_error(libc::EINVAL);
+            press(
+                &mut app,
+                &ctx,
+                Some(egui::Key::Delete),
+                egui::Modifiers::NONE,
+                false,
+            );
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let asked = shown_text(&mut app, &ctx);
+        let question = i18n.dlg_no_bin_question(1, 0);
+        assert!(
+            asked.iter().any(|text| text == &question),
+            "an unsupported rename did not ask: {asked:?}"
+        );
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Escape),
+            egui::Modifiers::NONE,
+            false,
+        );
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            bytes,
+            "Cancel deleted the file"
+        );
+        assert!(matches!(app.modal, ModalDialog::None));
+        ctx.memory_mut(|mem| mem.stop_text_input());
+        {
+            let _inject = crate::trash::inject_rename_error(libc::EINVAL);
+            press(
+                &mut app,
+                &ctx,
+                Some(egui::Key::Delete),
+                egui::Modifiers::NONE,
+                false,
+            );
+        }
+        confirm_delete(&mut app, &ctx);
+        assert!(!file.exists(), "confirm left the file");
+        undo(&mut app, &ctx);
+        assert!(!file.exists(), "undo restored a permanent delete");
+        drop(restore);
     }
 
     /// One file can go to the trash and one cannot. Nothing moves until the
