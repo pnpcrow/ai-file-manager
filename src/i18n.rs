@@ -374,14 +374,16 @@ impl I18n {
         }
     }
 
+    /// F8 and the Delete menu send the selection to the trash. Shift+F8 is
+    /// the permanent-delete confirmation, which uses [`Self::dlg_delete`].
     pub fn fn_f8_delete(&self) -> &'static str {
         match self.lang {
-            Language::Korean => "F8 삭제",
-            Language::English => "F8 Delete",
-            Language::Japanese => "F8 削除",
-            Language::ChineseSimplified => "F8 删除",
-            Language::Spanish => "F8 Eliminar",
-            Language::German => "F8 Löschen",
+            Language::Korean => "F8 휴지통",
+            Language::English => "F8 Trash",
+            Language::Japanese => "F8 ごみ箱",
+            Language::ChineseSimplified => "F8 回收站",
+            Language::Spanish => "F8 Papelera",
+            Language::German => "F8 Papierkorb",
         }
     }
 

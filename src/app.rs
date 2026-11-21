@@ -1994,14 +1994,10 @@ impl AiCommanderApp {
             if i.key_pressed(egui::Key::F7) {
                 trigger_mkdir = true;
             }
-            // F8 keeps the Commander confirmation, then deletes for good.
-            // Delete moves to the trash with no dialog. Shift+Delete asks,
-            // then deletes for good. Ctrl and Alt stay off these chords.
+            // F8 and Delete move to the trash with no dialog. Shift+F8 and
+            // Shift+Delete ask, then delete for good. Ctrl and Alt stay off.
             let bare = !i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.command;
-            if i.key_pressed(egui::Key::F8) && !i.modifiers.alt {
-                trigger_permanent = true;
-            }
-            if i.key_pressed(egui::Key::Delete) && bare {
+            if bare && (i.key_pressed(egui::Key::F8) || i.key_pressed(egui::Key::Delete)) {
                 if i.modifiers.shift {
                     trigger_permanent = true;
                 } else {
@@ -3527,10 +3523,7 @@ impl AiCommanderApp {
                     .add_sized([btn_w, 24.0], egui::Button::new(i18n.fn_f8_delete()))
                     .clicked()
                 {
-                    if let Some(win) = self.window_mgr.windows.get(win_idx) {
-                        let targets = win.active_pane().active_tab().actionable_paths();
-                        self.ask_selection_delete(win_idx, targets);
-                    }
+                    self.trash_active_selection(win_idx);
                 }
             });
         }
@@ -7732,14 +7725,27 @@ mod shortcut_guard_tests {
         assert!(crate::file_clipboard::files().unwrap().is_none());
     }
 
-    /// Without a dialog F8 asks to delete the selected file: the frames above reach
-    /// the handler.
+    /// F8 sends the selected file to the trash. The frames above reach the handler.
     #[test]
     fn f8_asks_to_delete_the_selected_file() {
         let (_tmp, file, mut app) = app_with_a_selected_file();
         press(&mut app, &[egui::Key::F8]);
+        assert!(matches!(app.modal, ModalDialog::None));
+        assert!(!file.exists(), "F8 left the file in place");
+        assert_eq!(
+            app.status_text,
+            crate::i18n::I18n::new(app.config.language).status_trashed(1)
+        );
+    }
+
+    /// Shift+F8 asks, then deletes for good.
+    #[test]
+    fn shift_f8_asks_before_a_permanent_delete() {
+        let (_tmp, file, mut app) = app_with_a_selected_file();
+        press_mods(&mut app, egui::Key::F8, egui::Modifiers::SHIFT);
+        assert!(file.exists(), "Shift+F8 removed the file before confirm");
         assert!(
-            matches!(&app.modal, ModalDialog::ConfirmDelete { targets, .. } if *targets == vec![file])
+            matches!(&app.modal, ModalDialog::ConfirmDelete { targets, .. } if *targets == vec![file.clone()])
         );
     }
 
@@ -7818,9 +7824,8 @@ mod shortcut_guard_tests {
         assert!(matches!(app.modal, ModalDialog::None));
         app.needle3.runtime.dialog = None;
         press(&mut app, &[egui::Key::F8]);
-        assert!(
-            matches!(&app.modal, ModalDialog::ConfirmDelete { targets, .. } if *targets == vec![file])
-        );
+        assert!(matches!(app.modal, ModalDialog::None));
+        assert!(!file.exists(), "F8 left the file in place after the dialog closed");
     }
 }
 
@@ -8585,11 +8590,22 @@ mod dialog_handoff_tests {
         keys: &[egui::Key],
         focused: bool,
     ) -> Vec<ViewportCommand> {
+        frame_mods(app, ctx, keys, focused, egui::Modifiers::NONE)
+    }
+
+    fn frame_mods(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        keys: &[egui::Key],
+        focused: bool,
+        modifiers: egui::Modifiers,
+    ) -> Vec<ViewportCommand> {
         let mut input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(1600.0, 1000.0),
             )),
+            modifiers,
             events: keys
                 .iter()
                 .map(|&key| egui::Event::Key {
@@ -8597,7 +8613,7 @@ mod dialog_handoff_tests {
                     physical_key: None,
                     pressed: true,
                     repeat: false,
-                    modifiers: egui::Modifiers::NONE,
+                    modifiers,
                 })
                 .collect(),
             ..Default::default()
@@ -8618,14 +8634,20 @@ mod dialog_handoff_tests {
         app.window_mgr.windows[1].window_id
     }
 
-    /// F8 in the second window: the main window, which draws the dialog, is
-    /// restored and focused on the next frame.
+    /// Shift+F8 in the second window opens the permanent-delete dialog. The main
+    /// window, which draws the dialog, is restored and focused on the next frame.
     #[test]
     fn a_dialog_opened_in_a_second_window_brings_the_main_window_forward() {
         let (_tmp, file, mut app) = app_with_a_second_window();
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, &[], false);
-        frame(&mut app, &ctx, &[egui::Key::F8], false);
+        frame_mods(
+            &mut app,
+            &ctx,
+            &[egui::Key::F8],
+            false,
+            egui::Modifiers::SHIFT,
+        );
         assert!(
             matches!(&app.modal, ModalDialog::ConfirmDelete { targets, .. } if *targets == vec![file])
         );
@@ -8659,7 +8681,13 @@ mod dialog_handoff_tests {
             tab.selected_idx = 1;
             tab.select_only(1);
         }
-        frame(&mut app, &ctx, &[egui::Key::F8], true);
+        frame_mods(
+            &mut app,
+            &ctx,
+            &[egui::Key::F8],
+            true,
+            egui::Modifiers::SHIFT,
+        );
         assert!(matches!(app.modal, ModalDialog::ConfirmDelete { .. }));
         assert!(app.dialog_handoff.is_none());
     }
@@ -8672,7 +8700,13 @@ mod dialog_handoff_tests {
         let notice = egui::Id::new(("dialog_handoff_notice", second_id(&app)));
         frame(&mut app, &ctx, &[], false);
         assert!(ctx.memory(|m| m.area_rect(notice)).is_none());
-        frame(&mut app, &ctx, &[egui::Key::F8], false);
+        frame_mods(
+            &mut app,
+            &ctx,
+            &[egui::Key::F8],
+            false,
+            egui::Modifiers::SHIFT,
+        );
         frame(&mut app, &ctx, &[], false);
         assert!(ctx.memory(|m| m.area_rect(notice)).is_some());
         assert_eq!(
@@ -8687,7 +8721,13 @@ mod dialog_handoff_tests {
         let (_tmp, file, mut app) = app_with_a_second_window();
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, &[], false);
-        frame(&mut app, &ctx, &[egui::Key::F8], false);
+        frame_mods(
+            &mut app,
+            &ctx,
+            &[egui::Key::F8],
+            false,
+            egui::Modifiers::SHIFT,
+        );
         frame(&mut app, &ctx, &[], false);
         frame(&mut app, &ctx, &[], true);
         assert!(app.dialog_handoff.as_ref().unwrap().main_focused);
@@ -8715,7 +8755,13 @@ mod dialog_handoff_tests {
         let (_tmp, file, mut app) = app_with_a_second_window();
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, &[], false);
-        frame(&mut app, &ctx, &[egui::Key::F8], false);
+        frame_mods(
+            &mut app,
+            &ctx,
+            &[egui::Key::F8],
+            false,
+            egui::Modifiers::SHIFT,
+        );
         frame(&mut app, &ctx, &[], false);
         // Before the timeout the dialog waits.
         frame(&mut app, &ctx, &[], false);
@@ -8742,7 +8788,13 @@ mod dialog_handoff_tests {
         let (_tmp, _file, mut app) = app_with_a_second_window();
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, &[], false);
-        frame(&mut app, &ctx, &[egui::Key::F8], false);
+        frame_mods(
+            &mut app,
+            &ctx,
+            &[egui::Key::F8],
+            false,
+            egui::Modifiers::SHIFT,
+        );
         frame(&mut app, &ctx, &[], true);
         let h = app.dialog_handoff.as_mut().unwrap();
         h.since -= HANDOFF_FOCUS_TIMEOUT * 2;
@@ -14831,6 +14883,59 @@ mod range_selection_tests {
         assert_eq!(app.status_text, i18n.status_nothing_to_undo());
     }
 
+    /// F8 matches Delete: the file goes to the trash, and Shift+F8 asks first.
+    #[test]
+    fn f8_sends_the_file_to_the_trash_and_shift_f8_asks() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt"]);
+        let file = tmp.path().join("files").join("a.txt");
+        let bytes = std::fs::read(&file).unwrap();
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::F8),
+            egui::Modifiers::NONE,
+            false,
+        );
+        assert!(matches!(app.modal, ModalDialog::None));
+        assert!(!file.exists(), "F8 left the file in place");
+        undo(&mut app, &ctx);
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        mark_names(&mut app, 0, 0, &["a.txt"]);
+        press(&mut app, &ctx, Some(egui::Key::F8), shift(), false);
+        assert!(file.exists(), "Shift+F8 removed the file before confirm");
+        assert!(matches!(app.modal, ModalDialog::ConfirmDelete { .. }));
+        let asked = shown_text(&mut app, &ctx);
+        assert!(
+            asked.iter().any(|text| text.contains("영구적으로 삭제하시겠습니까")),
+            "Shift+F8 did not ask to delete permanently: {asked:?}"
+        );
+    }
+
+    /// The bottom F8 button uses the same trash move as the key.
+    #[test]
+    fn the_f8_button_sends_the_selection_to_the_trash() {
+        let (tmp, mut app) = sample(PaneOrientation::HorizontalDual);
+        app.config.layout.show_function_key_bar = true;
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["b.txt"]);
+        let label = crate::i18n::I18n::new(app.config.language).fn_f8_delete();
+        assert!(label.contains("휴지통"), "{label}");
+        click_named(
+            &mut app,
+            &ctx,
+            label,
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert!(!tmp.path().join("files").join("b.txt").exists());
+        assert!(tmp.path().join("files").join("a.txt").exists());
+        assert!(matches!(app.modal, ModalDialog::None));
+    }
+
     /// A volume with no trash asks, and Cancel leaves the file. Confirm then
     /// deletes it for good.
     #[test]
@@ -17600,7 +17705,7 @@ mod drag_selection_tests {
 
     /// Ctrl+F6 on the frame the listing changed moves the pre-press file, not the band.
     /// F6 is the clipboard cut, so the move this test locks is Ctrl+F6.
-    /// F8 on that same kind of frame asks about the pre-press file only.
+    /// F8 on that same kind of frame sends only the pre-press file to the trash.
     #[test]
     fn an_f6_on_the_changed_frame_keeps_the_dragged_files() {
         let (tmp, mut app) = sample(crate::config::PaneOrientation::HorizontalDual, 40);
@@ -17682,18 +17787,17 @@ mod drag_selection_tests {
             vec![egui::Event::PointerMoved(to), key_down(egui::Key::F8)],
             time,
         );
-        let targets = match &app.modal {
-            super::ModalDialog::ConfirmDelete { targets, .. } => targets.clone(),
-            other => panic!("F8 did not open a delete dialog: {other:?}"),
-        };
-        assert_eq!(targets, vec![src.join("0009.txt")]);
+        assert!(matches!(app.modal, super::ModalDialog::None));
+        assert!(
+            !src.join("0009.txt").exists(),
+            "F8 did not trash the file that was marked before the drag"
+        );
         assert!(src.join("0011.txt").is_file());
         assert!(src.join("0012.txt").is_file());
         assert!(src.join("0013.txt").is_file());
-        assert_eq!(marked_pane(&app, 0), ["0009.txt"]);
         assert_eq!(
             app.status_text,
-            "폴더 목록이 바뀌어 드래그 선택을 취소했습니다"
+            crate::i18n::I18n::new(app.config.language).status_trashed(1)
         );
     }
 
