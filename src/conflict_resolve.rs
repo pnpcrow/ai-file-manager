@@ -431,8 +431,8 @@ fn transfer_directory(src: &Path, dst: &Path, is_move: bool) -> io::Result<()> {
             other => return other,
         }
     }
-    copy_tree_exclusive(src, dst)?;
-    let created = crate::fs_engine::EntryStamp::capture(dst);
+    let mut created = CreatedTree::default();
+    copy_tree_exclusive(src, dst, &mut created)?;
     if !is_move {
         return Ok(());
     }
@@ -440,34 +440,39 @@ fn transfer_directory(src: &Path, dst: &Path, is_move: bool) -> io::Result<()> {
     match remove_tree(src, &mut deleted) {
         Ok(()) => Ok(()),
         Err(err) if !deleted => {
-            remove_created_tree(dst, created.as_ref());
+            remove_created_tree(dst, &created);
             Err(err)
         }
         Err(err) => Err(err),
     }
 }
 
-fn copy_tree_exclusive(src: &Path, dst: &Path) -> io::Result<()> {
+fn copy_tree_exclusive(src: &Path, dst: &Path, created: &mut CreatedTree) -> io::Result<()> {
     let meta = fs::symlink_metadata(src)?;
     if metadata_is_link(&meta) {
-        return recreate_link(src, dst);
+        recreate_link(src, dst)?;
+        created.record(dst, crate::fs_engine::EntryStamp::capture(dst));
+        return Ok(());
     }
     if metadata_is_real_dir(&meta) {
         fs::create_dir(dst)?;
-        let created = crate::fs_engine::EntryStamp::capture(dst);
-        if let Err(err) = copy_children(src, dst) {
-            remove_created_tree(dst, created.as_ref());
+        created.record(dst, crate::fs_engine::EntryStamp::capture(dst));
+        if let Err(err) = copy_children(src, dst, created) {
+            remove_created_tree(dst, created);
             return Err(err);
         }
         return Ok(());
     }
-    copy_verified(src, dst).map(|_| ())
+    let file = copy_verified(src, dst)?;
+    created.record(dst, crate::fs_engine::EntryStamp::from_open_file(&file));
+    drop(file);
+    Ok(())
 }
 
-fn copy_children(src: &Path, dst: &Path) -> io::Result<()> {
+fn copy_children(src: &Path, dst: &Path, created: &mut CreatedTree) -> io::Result<()> {
     for entry in fs::read_dir(src)? {
         let entry = entry?;
-        copy_tree_exclusive(&entry.path(), &dst.join(entry.file_name()))?;
+        copy_tree_exclusive(&entry.path(), &dst.join(entry.file_name()), created)?;
     }
     Ok(())
 }
@@ -502,27 +507,134 @@ pub(crate) fn remove_tree(path: &Path, deleted: &mut bool) -> io::Result<()> {
 
 /// `fs_engine::move_path` renames over an existing file and does not check
 /// the copied length, so a conflict move does not use it.
+///
+/// The source stays open for the whole call. Its id is read from that
+/// handle and checked again immediately before the name is removed. A
+/// different file at `src`, or a volume that cannot give a file id, is not
+/// deleted. The checked copy stays in that case: it is the bytes the handle
+/// still has, and removing it would drop them when the replacement has
+/// already unlinked the old inode.
 fn copy_verify_delete(src: &Path, dst: &Path) -> io::Result<()> {
-    let created = copy_verified(src, dst)?;
-    match fs::remove_file(src) {
+    let mut input = File::open(src)?;
+    let source_stamp = crate::fs_engine::EntryStamp::from_open_file(&input);
+    let created = copy_verified_from(&mut input, dst)?;
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_SOURCE_DELETE.with(|slot| slot.take()) {
+        hook(src);
+    }
+    if !source_still_ours(source_stamp.as_ref(), src) {
+        drop(created);
+        drop(input);
+        return Err(original_changed());
+    }
+    match unlink_original(src, &input) {
         Ok(()) => Ok(()),
         // Already gone: the checked copy is the file now.
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        // The name changed between the check above and `unlinkat`. The
+        // source handle is still open, so the old inode was not reused.
+        // Leave the copy: it holds those bytes.
+        Err(err) if is_original_changed(&err) => {
+            drop(created);
+            drop(input);
+            Err(err)
+        }
         Err(err) => {
             // The copy is ours only while the path still names the handle.
             // A file that took the name stays. The handle is dropped after
             // the unlink attempt, so its inode cannot be reused first.
             let cleanup = remove_created_file(dst, &created);
             drop(created);
+            drop(input);
             cleanup?;
             Err(err)
         }
     }
 }
 
+const ORIGINAL_CHANGED: &str = "the original changed and was not removed";
+
+fn original_changed() -> io::Error {
+    io::Error::other(ORIGINAL_CHANGED)
+}
+
+fn is_original_changed(err: &io::Error) -> bool {
+    err.to_string().contains(ORIGINAL_CHANGED)
+}
+
+/// `stamp` came from the handle that was copied. Missing is not this file.
+/// Another file at `src` is not. Size and modified time are not an id.
+fn source_still_ours(stamp: Option<&crate::fs_engine::EntryStamp>, src: &Path) -> bool {
+    stamp.is_some_and(|stamp| stamp.has_identity() && stamp.same_file(src))
+}
+
+/// Remove `src` only when the directory entry is still `held`.
+///
+/// Unix compares `fstatat` with the open handle on one parent fd, then
+/// `unlinkat` on that fd. A file that took the name is left, and this
+/// returns an error so the move does not look finished. POSIX still has no
+/// inode-conditional unlink, so a replacement in the gap after `fstatat`
+/// can be removed. `held` stays open across that gap, and the old inode
+/// cannot be reused.
+/// Windows checks the id, then `remove_file`. It has no parent fd, so a
+/// different file can take the name after the check. The handle stays open
+/// until the caller drops it.
+fn unlink_original(src: &Path, held: &File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        unlink_original_unix(src, held)
+    }
+    #[cfg(windows)]
+    {
+        let Some(stamp) = crate::fs_engine::EntryStamp::from_open_file(held) else {
+            return Err(original_changed());
+        };
+        if !stamp.has_identity() || !stamp.same_file(src) {
+            return Err(original_changed());
+        }
+        fs::remove_file(src)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (src, held);
+        Err(original_changed())
+    }
+}
+
+#[cfg(unix)]
+fn unlink_original_unix(path: &Path, held: &File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = held.metadata().map_err(|_| original_changed())?;
+    let Some(dir) = open_parent(path) else {
+        return Err(original_changed());
+    };
+    let Some(name) = name_cstr(path) else {
+        return Err(original_changed());
+    };
+    let Some(info) = fstatat_name(dir.0, &name) else {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "original is gone"));
+    };
+    if !mode_is_file(info.st_mode) {
+        return Err(original_changed());
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let now_dev = info.st_dev as u64;
+    #[allow(clippy::unnecessary_cast)]
+    let now_ino = info.st_ino as u64;
+    if now_dev != meta.dev() || now_ino != meta.ino() {
+        return Err(original_changed());
+    }
+    unlinkat_fd(dir.0, &name)
+}
+
 fn copy_verified(src: &Path, dst: &Path) -> io::Result<File> {
-    let src_len = fs::symlink_metadata(src)?.len();
-    let created = copy_exclusive(src, dst)?;
+    let mut input = File::open(src)?;
+    copy_verified_from(&mut input, dst)
+}
+
+fn copy_verified_from(input: &mut File, dst: &Path) -> io::Result<File> {
+    let src_len = input.metadata()?.len();
+    let created = copy_exclusive_from(input, dst)?;
     let dst_len = match fs::symlink_metadata(dst) {
         Ok(meta) => meta.len(),
         Err(err) => return Err(drop_partial(dst, created.file, err)),
@@ -545,13 +657,12 @@ struct FreshCopy {
     bytes: u64,
 }
 
-fn copy_exclusive(src: &Path, dst: &Path) -> io::Result<FreshCopy> {
-    let mut input = File::open(src)?;
+fn copy_exclusive_from(input: &mut File, dst: &Path) -> io::Result<FreshCopy> {
     // `create_new` fails without replacing a name that appeared after the
     // free-path check. `output` stays open until the partial is removed, so
     // that inode cannot be reused by a file that takes the name.
     let mut output = open_created(dst)?;
-    let copied = io::copy(&mut input, &mut output).and_then(|n| {
+    let copied = io::copy(input, &mut output).and_then(|n| {
         output.sync_all()?;
         Ok(n)
     });
@@ -623,11 +734,84 @@ pub(crate) fn discard_new_file(path: &Path) -> io::Result<()> {
     removed
 }
 
-fn remove_created_tree(path: &Path, created: Option<&crate::fs_engine::EntryStamp>) {
-    if created.is_some_and(|stamp| stamp.has_identity() && stamp.same_file(path)) {
-        let mut deleted = false;
-        let _ = remove_tree(path, &mut deleted);
+/// Names this copy created, with the id taken at creation.
+///
+/// A directory rollback deletes a recorded name only while that id is still
+/// on the path. A name that is not here, or whose id changed, stays. So does
+/// every directory that still contains one: removing the directory would
+/// drop that name with it. A volume that cannot give a file id is not
+/// recorded, and the same refusal applies.
+#[derive(Default)]
+struct CreatedTree {
+    nodes: Vec<(PathBuf, crate::fs_engine::EntryStamp)>,
+}
+
+impl CreatedTree {
+    fn record(&mut self, path: &Path, stamp: Option<crate::fs_engine::EntryStamp>) {
+        if let Some(stamp) = stamp.filter(|stamp| stamp.has_identity()) {
+            self.nodes.push((path.to_path_buf(), stamp));
+        }
     }
+
+    fn stamp_of(&self, path: &Path) -> Option<&crate::fs_engine::EntryStamp> {
+        self.nodes
+            .iter()
+            .rev()
+            .find(|(saved, _)| saved == path)
+            .map(|(_, stamp)| stamp)
+    }
+}
+
+fn remove_created_tree(path: &Path, created: &CreatedTree) {
+    let _ = remove_recorded(path, created);
+}
+
+/// `true` when `path` is gone. An unrecorded name, or one whose id changed,
+/// is left in place and this returns `false` so the caller keeps the folder.
+fn remove_recorded(path: &Path, created: &CreatedTree) -> bool {
+    let Some(stamp) = created.stamp_of(path) else {
+        return false;
+    };
+    if !stamp.has_identity() || !stamp.same_file(path) {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return true;
+    };
+    if metadata_is_link(&meta) {
+        return remove_link(path).is_ok();
+    }
+    if metadata_is_real_dir(&meta) {
+        // A directory we cannot list is not emptied. The names inside it
+        // might not be ours.
+        let mut children = Vec::new();
+        match fs::read_dir(path) {
+            Ok(read) => {
+                for entry in read.flatten() {
+                    children.push(entry.path());
+                }
+            }
+            Err(_) => return false,
+        }
+        for child in children {
+            let _ = remove_recorded(&child, created);
+        }
+        // `remove_dir` fails when a name appeared after the walk. That
+        // failure leaves the folder, which is what an outside file needs.
+        // Checking first avoids depending on the error text.
+        let still_has_child = fs::read_dir(path)
+            .ok()
+            .and_then(|mut read| read.next())
+            .is_some();
+        if still_has_child || !stamp.same_file(path) {
+            return false;
+        }
+        return fs::remove_dir(path).is_ok();
+    }
+    if !stamp.same_file(path) {
+        return false;
+    }
+    fs::remove_file(path).is_ok()
 }
 
 fn remove_created_link(path: &Path, created: Option<&crate::fs_engine::EntryStamp>) {
@@ -870,6 +1054,10 @@ thread_local! {
     static BYTES_COMPARED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Runs once, just before a forced length-check failure.
     static SWAP_BEFORE_LENGTH_FAIL: std::cell::Cell<Option<fn(&Path)>> =
+        const { std::cell::Cell::new(None) };
+    /// Runs once, after the copy has been checked and before the source name
+    /// is removed. A test uses it to put another file on the source path.
+    static BEFORE_SOURCE_DELETE: std::cell::Cell<Option<fn(&Path)>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -1526,6 +1714,138 @@ mod tests {
                 "the failed copy was left in .conflicts"
             );
         }
+    }
+
+    fn plant_outside_sibling(path: &Path) {
+        let dir = path.parent().unwrap();
+        fs::write(dir.join("from-outside.txt"), b"keep").unwrap();
+    }
+
+    /// The length check fails after another file has appeared in the folder
+    /// this copy created. That file is not in the creation record, so the
+    /// rollback leaves it and leaves the folder that holds it.
+    #[test]
+    fn a_folder_rollback_keeps_a_file_that_appeared_from_outside() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("a.txt"), b"aaa").unwrap();
+        let dst = tmp.path().join("dst");
+        let _cross = ForceCrossVolume::arm();
+        let _len = FailCopyLengthAfter::successes(0);
+        let _swap = SwapBeforeLengthFail::arm(plant_outside_sibling);
+        let err = transfer_no_replace(&src, &dst, true).unwrap_err();
+        assert!(
+            err.to_string().contains("size") || err.to_string().contains("match"),
+            "{err}"
+        );
+        assert_eq!(fs::read(dst.join("from-outside.txt")).unwrap(), b"keep");
+        assert!(
+            dst.is_dir(),
+            "the folder that holds the outside file was removed"
+        );
+        assert_eq!(fs::read(src.join("a.txt")).unwrap(), b"aaa");
+    }
+
+    fn replace_copied_child(path: &Path) {
+        let aside = path.with_file_name("partial-aside");
+        fs::rename(path, &aside).unwrap();
+        fs::write(path, b"foreign").unwrap();
+    }
+
+    /// The copied name was replaced before the rollback. The new file stays,
+    /// and so does the folder, because deleting the folder would delete it.
+    #[test]
+    fn a_folder_rollback_keeps_a_file_whose_id_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("a.txt"), b"aaa").unwrap();
+        let dst = tmp.path().join("dst");
+        let _cross = ForceCrossVolume::arm();
+        let _len = FailCopyLengthAfter::successes(0);
+        let _swap = SwapBeforeLengthFail::arm(replace_copied_child);
+        let err = transfer_no_replace(&src, &dst, true).unwrap_err();
+        assert!(
+            err.to_string().contains("size") || err.to_string().contains("match"),
+            "{err}"
+        );
+        assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"foreign");
+        assert_eq!(fs::read(dst.join("partial-aside")).unwrap(), b"aaa");
+        assert!(dst.is_dir());
+        assert_eq!(fs::read(src.join("a.txt")).unwrap(), b"aaa");
+    }
+
+    /// No file id, including a Windows id of all zeros. The rollback cannot
+    /// prove the names are the ones it created, so it deletes none of them.
+    #[test]
+    fn a_folder_rollback_without_file_ids_deletes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("a.txt"), b"aaa").unwrap();
+        let dst = tmp.path().join("dst");
+        let _ids = crate::fs_engine::HideFileIds::arm();
+        let _cross = ForceCrossVolume::arm();
+        let _len = FailCopyLengthAfter::successes(0);
+        let err = transfer_no_replace(&src, &dst, true).unwrap_err();
+        assert!(
+            err.to_string().contains("size") || err.to_string().contains("match"),
+            "{err}"
+        );
+        assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"aaa");
+        assert!(dst.is_dir());
+        assert_eq!(fs::read(src.join("a.txt")).unwrap(), b"aaa");
+    }
+
+    struct ClearSourceHook;
+    impl Drop for ClearSourceHook {
+        fn drop(&mut self) {
+            BEFORE_SOURCE_DELETE.with(|slot| slot.set(None));
+        }
+    }
+
+    fn replace_source_before_delete(path: &Path) {
+        let aside = path.with_file_name("source-aside");
+        fs::rename(path, &aside).unwrap();
+        fs::write(path, b"from-outside").unwrap();
+    }
+
+    /// The copy checked out, then another file took the source name. That
+    /// file is not removed. The copy of the original bytes stays.
+    #[test]
+    fn a_changed_source_is_not_deleted_after_a_checked_copy() {
+        let _clear = ClearSourceHook;
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.txt");
+        let dst = tmp.path().join("b.txt");
+        fs::write(&src, b"original").unwrap();
+        let _cross = ForceCrossVolume::arm();
+        BEFORE_SOURCE_DELETE.with(|slot| slot.set(Some(replace_source_before_delete)));
+        let err = transfer_no_replace(&src, &dst, true).unwrap_err();
+        assert!(err.to_string().contains("the original changed"), "{err}");
+        assert_eq!(fs::read(&src).unwrap(), b"from-outside");
+        assert_eq!(fs::read(&dst).unwrap(), b"original");
+        assert_eq!(
+            fs::read(tmp.path().join("source-aside")).unwrap(),
+            b"original"
+        );
+    }
+
+    /// A volume that cannot give a file id is the same refusal as a changed
+    /// source. The source name is not deleted.
+    #[test]
+    fn a_source_without_a_file_id_is_not_deleted_after_a_checked_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.txt");
+        let dst = tmp.path().join("b.txt");
+        fs::write(&src, b"original").unwrap();
+        let _ids = crate::fs_engine::HideFileIds::arm();
+        let _cross = ForceCrossVolume::arm();
+        let err = transfer_no_replace(&src, &dst, true).unwrap_err();
+        assert!(err.to_string().contains("the original changed"), "{err}");
+        assert_eq!(fs::read(&src).unwrap(), b"original");
+        assert_eq!(fs::read(&dst).unwrap(), b"original");
     }
 
     #[test]

@@ -556,10 +556,30 @@ fn remove_copy(path: &Path) -> Result<(), ()> {
 /// A partial file this call created with `create_new` is removed by that
 /// copy before this runs. A name that is already taken — including a file
 /// that appeared from outside, which is `AlreadyExists` — is not deleted
-/// and not overwritten. The parked file stays in `.conflicts` and the
-/// error is the one [`abandon_place`] already reports.
+/// and not overwritten. A parent that is a symlink, a junction, or another
+/// reparse point is the same refusal: the restore does not follow it. The
+/// parked file stays in `.conflicts` and the error is the one
+/// [`abandon_place`] already reports.
 fn restore_over_partial(parked: &Path, original: &Path) -> Result<(), CopyReport> {
-    if fs::symlink_metadata(original).is_ok() {
+    // A symlink, junction, or other reparse point anywhere above `original`
+    // is not a place to write. `symlink_metadata` follows those parents, so
+    // the occupied check below would look inside the link target and a later
+    // create would too. Refuse before either of those.
+    if parent_has_link(original) || name_is_taken(original) {
+        return Err(CopyReport::from(format!(
+            "{} is in the way",
+            original.display()
+        )));
+    }
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_RESTORE_TRANSFER.with(|slot| slot.take()) {
+        hook(original);
+    }
+    // The hook, or another process, can create `original` after the check
+    // above. `AlreadyExists` from the transfer must not become a delete of
+    // that file. Seeing it here returns the same "in the way" error and
+    // does not call the transfer.
+    if parent_has_link(original) || name_is_taken(original) {
         return Err(CopyReport::from(format!(
             "{} is in the way",
             original.display()
@@ -572,6 +592,10 @@ fn restore_over_partial(parked: &Path, original: &Path) -> Result<(), CopyReport
             original.display()
         ))
     })
+}
+
+fn name_is_taken(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
 }
 
 fn place(source: &Path, dest: &Path, is_move: bool) -> Result<(), CopyReport> {
@@ -735,6 +759,10 @@ pub struct FailNextPlace {
 thread_local! {
     static FAIL_PLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PLANT_OUTSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Runs once, after the free-name check and before the parked file is
+    /// moved back. A test uses it to put another file on that name.
+    static BEFORE_RESTORE_TRANSFER: std::cell::Cell<Option<fn(&Path)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -1179,6 +1207,76 @@ mod tests {
         assert_eq!(fs::read(&dest).unwrap(), b"from-outside");
         assert_eq!(conflicts_body(dest.parent().unwrap()), b"older");
         assert!(book.undo.has_work());
+    }
+
+    struct ClearRestoreHook;
+    impl Drop for ClearRestoreHook {
+        fn drop(&mut self) {
+            BEFORE_RESTORE_TRANSFER.with(|slot| slot.set(None));
+        }
+    }
+
+    fn plant_restore_blocker(path: &Path) {
+        fs::write(path, b"from-outside").unwrap();
+    }
+
+    /// A file appears on the old name after the free check and before the
+    /// move back. `AlreadyExists` must not delete it.
+    #[test]
+    fn an_outside_file_planted_before_restore_is_not_deleted() {
+        let _clear = ClearRestoreHook;
+        let tmp = tempfile::tempdir().unwrap();
+        let parked = tmp.path().join("parked.txt");
+        let original = tmp.path().join("note.txt");
+        fs::write(&parked, b"winner").unwrap();
+        BEFORE_RESTORE_TRANSFER.with(|slot| slot.set(Some(plant_restore_blocker)));
+        let err = restore_over_partial(&parked, &original).unwrap_err();
+        assert!(err.contains("in the way"), "{err}");
+        assert_eq!(fs::read(&original).unwrap(), b"from-outside");
+        assert_eq!(fs::read(&parked).unwrap(), b"winner");
+    }
+
+    /// The same gap with file ids hidden. The outside file is still not deleted.
+    #[test]
+    fn a_restore_with_no_file_id_does_not_delete_an_outside_file() {
+        let _clear = ClearRestoreHook;
+        let _ids = crate::fs_engine::HideFileIds::arm();
+        let tmp = tempfile::tempdir().unwrap();
+        let parked = tmp.path().join("parked.txt");
+        let original = tmp.path().join("note.txt");
+        fs::write(&parked, b"winner").unwrap();
+        BEFORE_RESTORE_TRANSFER.with(|slot| slot.set(Some(plant_restore_blocker)));
+        let err = restore_over_partial(&parked, &original).unwrap_err();
+        assert!(err.contains("in the way"), "{err}");
+        assert_eq!(fs::read(&original).unwrap(), b"from-outside");
+        assert_eq!(fs::read(&parked).unwrap(), b"winner");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_does_not_write_through_a_parent_symlink() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let parked = tmp.path().join("parked.txt");
+        fs::write(&parked, b"winner").unwrap();
+        let link = tmp.path().join("link");
+        symlink(&real, &link).unwrap();
+        let original = link.join("note.txt");
+        let err = restore_over_partial(&parked, &original).unwrap_err();
+        assert!(err.contains("in the way"), "{err}");
+        assert!(
+            !real.join("note.txt").exists(),
+            "the restore followed the parent symlink"
+        );
+        assert_eq!(fs::read(&parked).unwrap(), b"winner");
+
+        fs::write(real.join("note.txt"), b"keep").unwrap();
+        let err = restore_over_partial(&parked, &original).unwrap_err();
+        assert!(err.contains("in the way"), "{err}");
+        assert_eq!(fs::read(real.join("note.txt")).unwrap(), b"keep");
+        assert_eq!(fs::read(&parked).unwrap(), b"winner");
     }
 
     /// The copy is `create_new`, then the length check fails. That partial
