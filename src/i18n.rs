@@ -1660,6 +1660,33 @@ impl I18n {
         }
     }
 
+    /// Confirm was for a file id that is no longer at the path, or the volume
+    /// gave no id. The path was not deleted.
+    pub fn status_delete_not_same(&self, n: usize) -> String {
+        match self.lang {
+            Language::Korean => {
+                format!("항목 {n}개는 같은 파일로 확인되지 않아 지우지 않았습니다")
+            }
+            Language::English => {
+                format!("Left {n} item(s) because they were not confirmed as the same file")
+            }
+            Language::Japanese => {
+                format!("{n} 件は同じファイルと確認できなかったため削除しませんでした")
+            }
+            Language::ChineseSimplified => {
+                format!("{n} 项未能确认为同一文件，未删除")
+            }
+            Language::Spanish => {
+                format!(
+                    "{n} elemento(s) no se confirmaron como el mismo archivo y no se eliminaron"
+                )
+            }
+            Language::German => format!(
+                "{n} Element(e) wurden nicht als dieselbe Datei bestätigt und nicht gelöscht"
+            ),
+        }
+    }
+
     pub fn status_trash_untracked(&self, n: usize) -> String {
         match self.lang {
             Language::Korean => {

@@ -208,8 +208,9 @@ struct TrashCounts {
     trashed: usize,
     failed: usize,
     untracked: usize,
-    /// Still on disk because this volume's trash could not take them.
+    /// Still on disk because `renameat2` is not implemented here.
     /// The caller asks, then deletes them for good only on confirm.
+    /// A refused trash is `failed`, not this list.
     no_bin: Vec<PathBuf>,
 }
 
@@ -274,6 +275,12 @@ struct TrashUndoBatch {
 enum TrashUndoKind {
     Recorded(Vec<crate::trash::Trashed>),
     Unrecorded(usize),
+}
+
+/// Yes may delete `path` only when `stamp` still names that file and the
+/// volume gave an id. Size and modified time are not enough.
+fn confirmed_stamp_matches(stamp: Option<&crate::fs_engine::EntryStamp>, path: &Path) -> bool {
+    stamp.is_some_and(|stamp| stamp.has_identity() && stamp.same_file(path))
 }
 
 fn attempted_sentence(deleted: usize, failed: usize) -> DeleteSentence {
@@ -501,6 +508,10 @@ pub struct AiCommanderApp {
     no_bin_delete: bool,
     /// Paths that go to the trash if that warning is confirmed.
     pending_trash: Vec<PathBuf>,
+    /// File id of each confirm-delete target, taken when the dialog opened.
+    /// Yes deletes a path only when this id is still that file. A volume that
+    /// gives no id, and a path with no stamp, are not deleted.
+    confirm_ids: Vec<(PathBuf, Option<crate::fs_engine::EntryStamp>)>,
 }
 
 #[cfg(test)]
@@ -810,6 +821,7 @@ impl AiCommanderApp {
             trash_undo: Vec::new(),
             no_bin_delete: false,
             pending_trash: Vec::new(),
+            confirm_ids: Vec::new(),
         }
     }
 
@@ -1582,13 +1594,43 @@ impl AiCommanderApp {
         let tab_id = win.panes[pane].active_tab().id;
         self.no_bin_delete = false;
         self.pending_trash.clear();
+        self.open_confirm_delete(targets, DeleteOrigin::Selection, window_id, pane, tab_id);
+    }
+
+    /// Opens the permanent-delete question and records each target's file id.
+    /// Yes later deletes a path only when that id is still the file.
+    fn open_confirm_delete(
+        &mut self,
+        targets: Vec<PathBuf>,
+        source: DeleteOrigin,
+        window_id: usize,
+        pane: usize,
+        tab_id: u64,
+    ) {
+        self.confirm_ids = targets
+            .iter()
+            .map(|path| (path.clone(), crate::fs_engine::EntryStamp::capture(path)))
+            .collect();
         self.modal = ModalDialog::ConfirmDelete {
             targets,
-            source: DeleteOrigin::Selection,
+            source,
             window_id,
             pane,
             tab_id,
         };
+    }
+
+    /// The file at `path` is still the one recorded when the dialog opened.
+    /// No recorded id, or a volume that gives none, is not that file.
+    fn confirmed_still_same(&self, path: &Path) -> bool {
+        confirmed_stamp_matches(self.stamp_for(path), path)
+    }
+
+    fn stamp_for(&self, path: &Path) -> Option<&crate::fs_engine::EntryStamp> {
+        self.confirm_ids
+            .iter()
+            .find(|(saved, _)| same_user_path(saved, path))
+            .and_then(|(_, stamp)| stamp.as_ref())
     }
 
     /// Delete and the Delete menu. A volume with a trash gets the files with
@@ -1640,29 +1682,17 @@ impl AiCommanderApp {
         if !no_bin.is_empty() {
             self.no_bin_delete = true;
             self.pending_trash = trashable;
-            self.modal = ModalDialog::ConfirmDelete {
-                targets: no_bin,
-                source,
-                window_id,
-                pane,
-                tab_id,
-            };
+            self.open_confirm_delete(no_bin, source, window_id, pane, tab_id);
             return;
         }
         let counts = self.commit_trash(&trashable);
         if !counts.no_bin.is_empty() {
-            // `renameat2` can refuse the filesystem after `has_bin` said yes.
-            // That `NoBin` uses the same confirm-then-delete dialog. Cancel
-            // leaves the file. Paths already in the trash stay there.
+            // `renameat2` is missing after `has_bin` said yes. Only that
+            // `Unsupported` opens this dialog. A refused trash is a failure
+            // and leaves the file. Cancel leaves this file too.
             self.no_bin_delete = true;
             self.pending_trash.clear();
-            self.modal = ModalDialog::ConfirmDelete {
-                targets: counts.no_bin.clone(),
-                source,
-                window_id,
-                pane,
-                tab_id,
-            };
+            self.open_confirm_delete(counts.no_bin.clone(), source, window_id, pane, tab_id);
             if counts.trashed > 0 || counts.failed > 0 || counts.untracked > 0 {
                 self.status_text = trash_status(&i18n, counts);
             }
@@ -1673,8 +1703,10 @@ impl AiCommanderApp {
 
     /// Moves `paths` into the trash in one batch and remembers it for Ctrl+Z.
     /// An untracked batch is remembered too, so Ctrl+Z does not undo an older one.
-    /// `NoBin` is not a failure count: the file is still there, and the caller
-    /// opens the permanent-delete question.
+    /// [`TrashError::Unsupported`] is not a failure count: the file is still
+    /// there, and the caller opens the permanent-delete question. Every other
+    /// error, including [`TrashError::Refused`] and [`TrashError::NoBin`],
+    /// counts as a failure and leaves the file.
     fn commit_trash(&mut self, paths: &[PathBuf]) -> TrashCounts {
         let batch = crate::trash::trash_many(paths);
         // A path that left the folder, including an untracked move, clears a cut.
@@ -1688,7 +1720,7 @@ impl AiCommanderApp {
         let mut no_bin = Vec::new();
         let mut failed = 0usize;
         for (path, err) in batch.failed {
-            if matches!(err, crate::trash::TrashError::NoBin) && path_present(&path) {
+            if matches!(err, crate::trash::TrashError::Unsupported) && path_present(&path) {
                 no_bin.push(path);
             } else {
                 failed += 1;
@@ -5502,6 +5534,16 @@ impl AiCommanderApp {
                 let window_id = *window_id;
                 let pane = *pane;
                 let tab_id = *tab_id;
+                // A dialog built without `open_confirm_delete` records ids on
+                // the first frame, before the button is read. A later frame
+                // does not record them again, so a swapped file is not the
+                // one Yes deletes.
+                if self.confirm_ids.is_empty() {
+                    self.confirm_ids = targets
+                        .iter()
+                        .map(|path| (path.clone(), crate::fs_engine::EntryStamp::capture(path)))
+                        .collect();
+                }
                 // Drawn from the same reach confirm uses below, including a
                 // closed window (`open == false`), which is zero paths.
                 let reach = self.delete_targets(&targets, source, window_id, pane, tab_id);
@@ -5607,8 +5649,18 @@ impl AiCommanderApp {
                             DeleteTargets::Paths(paths) => {
                                 let mut deleted = 0;
                                 let mut failed = 0;
+                                let mut skipped = 0;
                                 let mut removed = Vec::new();
                                 for path in &paths {
+                                    // The id was taken when the dialog opened.
+                                    // A different file at this path, or a volume
+                                    // that gives no id, stays.
+                                    if !self.confirmed_still_same(path) {
+                                        if path_present(path) {
+                                            skipped += 1;
+                                        }
+                                        continue;
+                                    }
                                     match delete_path(path) {
                                         Ok(true) => {
                                             deleted += 1;
@@ -5624,6 +5676,15 @@ impl AiCommanderApp {
                                 }
                                 self.status_text =
                                     delete_sentence(&i18n, attempted_sentence(deleted, failed));
+                                if skipped > 0 {
+                                    let note = i18n.status_delete_not_same(skipped);
+                                    if deleted == 0 && failed == 0 {
+                                        self.status_text = note;
+                                    } else {
+                                        self.status_text.push(' ');
+                                        self.status_text.push_str(&note);
+                                    }
+                                }
                                 if deleted > 0 {
                                     self.window_mgr.refresh_all_windows(show_hidden);
                                 }
@@ -5653,13 +5714,7 @@ impl AiCommanderApp {
                         } else {
                             self.no_bin_delete = true;
                             self.pending_trash.clear();
-                            self.modal = ModalDialog::ConfirmDelete {
-                                targets: still_no_bin,
-                                source,
-                                window_id,
-                                pane,
-                                tab_id,
-                            };
+                            self.open_confirm_delete(still_no_bin, source, window_id, pane, tab_id);
                         }
                     }
                     Some(DialogChoice::Cancel) => {
@@ -6097,6 +6152,7 @@ impl AiCommanderApp {
             if matches!(self.modal, ModalDialog::ConfirmDelete { .. }) {
                 self.no_bin_delete = false;
                 self.pending_trash.clear();
+                self.confirm_ids.clear();
             }
             self.modal = ModalDialog::None;
         }
@@ -15408,10 +15464,9 @@ mod range_selection_tests {
         }
         impl Drop for RestoreEnv {
             fn drop(&mut self) {
-                // SAFETY: this test is the only one that reads `XDG_DATA_HOME`,
-                // and the previous value is restored before other tests continue
-                // on this thread. The var is process-global; home-trash tests
-                // do not run beside this one.
+                // SAFETY: `hold_xdg` keeps the other test that writes
+                // `XDG_DATA_HOME` off this thread. The previous value is
+                // restored before the lock drops.
                 unsafe {
                     match self.previous.take() {
                         Some(value) => std::env::set_var("XDG_DATA_HOME", value),
@@ -15420,6 +15475,7 @@ mod range_selection_tests {
                 }
             }
         }
+        let _xdg = hold_xdg();
         let (tmp, mut app) = sample(PaneOrientation::SinglePane);
         let data = tmp.path().join("xdg");
         let restore = RestoreEnv {
@@ -15476,9 +15532,223 @@ mod range_selection_tests {
             );
         }
         confirm_delete(&mut app, &ctx);
-        assert!(!file.exists(), "confirm left the file");
+        assert!(
+            !file.exists(),
+            "confirm left the file status={} modal={:?} ids={}",
+            app.status_text,
+            app.modal,
+            app.confirm_ids.len()
+        );
         undo(&mut app, &ctx);
         assert!(!file.exists(), "undo restored a permanent delete");
+        drop(restore);
+    }
+
+    /// Yes deletes only the file whose id was recorded when the dialog opened.
+    #[test]
+    fn a_stamp_without_an_id_does_not_authorize_a_delete() {
+        let (tmp, _app) = sample(PaneOrientation::SinglePane);
+        let file = tmp.path().join("files").join("a.txt");
+        let stamp = crate::fs_engine::EntryStamp::capture(&file).unwrap();
+        assert!(super::confirmed_stamp_matches(Some(&stamp), &file));
+        assert!(!super::confirmed_stamp_matches(
+            Some(&stamp.clone().without_identity()),
+            &file
+        ));
+        assert!(!super::confirmed_stamp_matches(None, &file));
+        let aside = tmp.path().join("files").join("a-aside.txt");
+        std::fs::rename(&file, &aside).unwrap();
+        std::fs::write(&file, b"swapped").unwrap();
+        assert!(!super::confirmed_stamp_matches(Some(&stamp), &file));
+    }
+
+    /// The no-bin question is already open. Replacing the file, then Yes,
+    /// leaves the new file. A volume that gives no id is not deleted either.
+    #[test]
+    fn a_yes_after_the_file_is_replaced_does_not_delete_the_new_one() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let file = tmp.path().join("files").join("a.txt");
+        let _no_bin = crate::trash::override_no_bin_under(file.clone());
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt"]);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        let aside = file.with_file_name("a-aside.txt");
+        std::fs::rename(&file, &aside).unwrap();
+        std::fs::write(&file, b"swapped").unwrap();
+        confirm_delete(&mut app, &ctx);
+        assert_eq!(std::fs::read(&file).unwrap(), b"swapped");
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        assert_eq!(app.status_text, i18n.status_delete_not_same(1));
+    }
+
+    #[test]
+    fn a_yes_without_a_file_id_does_not_delete() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let file = tmp.path().join("files").join("a.txt");
+        let bytes = std::fs::read(&file).unwrap();
+        let _no_bin = crate::trash::override_no_bin_under(file.clone());
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt"]);
+        let _hide = crate::fs_engine::HideFileIds::arm();
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        confirm_delete(&mut app, &ctx);
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        assert_eq!(app.status_text, i18n.status_delete_not_same(1));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn swap_info_for_a_link(trash: &std::path::Path) {
+        let info = trash.join("info");
+        std::fs::rename(&info, trash.join("info-held")).unwrap();
+        let elsewhere = trash.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &info).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn swap_files_for_a_link(trash: &std::path::Path) {
+        let files = trash.join("files");
+        std::fs::rename(&files, trash.join("files-held")).unwrap();
+        let elsewhere = trash.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &files).unwrap();
+    }
+
+    /// `XDG_DATA_HOME` is process-global. The two tests that set it take this.
+    #[cfg(target_os = "linux")]
+    fn hold_xdg() -> std::sync::MutexGuard<'static, ()> {
+        static XDG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        XDG.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn press_delete(app: &mut AiCommanderApp, ctx: &egui::Context) {
+        ctx.memory_mut(|mem| mem.stop_text_input());
+        press(
+            app,
+            ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_trash_refused(app: &AiCommanderApp, file: &std::path::Path, bytes: &[u8]) {
+        assert!(
+            matches!(app.modal, ModalDialog::None),
+            "a refused trash opened a delete dialog: {:?}",
+            app.modal
+        );
+        assert_eq!(std::fs::read(file).unwrap(), bytes);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        assert_eq!(app.status_text, i18n.status_trash_failed(1));
+    }
+
+    /// A link, another user's directory, a failed readiness check, a failed
+    /// owner check, and a permission error leave the file and do not ask to
+    /// delete it for good.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_trash_does_not_ask_to_delete() {
+        struct RestoreEnv {
+            previous: Option<std::ffi::OsString>,
+        }
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                // SAFETY: `hold_xdg` keeps the other test that writes
+                // `XDG_DATA_HOME` off this thread. The previous value is
+                // restored before the lock drops.
+                unsafe {
+                    match self.previous.take() {
+                        Some(value) => std::env::set_var("XDG_DATA_HOME", value),
+                        None => std::env::remove_var("XDG_DATA_HOME"),
+                    }
+                }
+            }
+        }
+        struct WritableAgain(std::path::PathBuf);
+        impl Drop for WritableAgain {
+            fn drop(&mut self) {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _xdg = hold_xdg();
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let restore = RestoreEnv {
+            previous: std::env::var_os("XDG_DATA_HOME"),
+        };
+        let _system = crate::trash::use_system_trash();
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt"]);
+        let file = tmp.path().join("files").join("a.txt");
+        let bytes = std::fs::read(&file).unwrap();
+        let xdg = |name: &str| {
+            let data = tmp.path().join(name);
+            std::fs::create_dir_all(&data).unwrap();
+            // SAFETY: see `RestoreEnv`. Each directory is empty and owned here.
+            unsafe { std::env::set_var("XDG_DATA_HOME", &data) };
+            data
+        };
+
+        let data = xdg("xdg-link");
+        let elsewhere = data.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, data.join("Trash")).unwrap();
+        press_delete(&mut app, &ctx);
+        assert_trash_refused(&app, &file, &bytes);
+
+        let _data = xdg("xdg-ready");
+        {
+            let _hook = crate::trash::before_place_rename(swap_info_for_a_link);
+            press_delete(&mut app, &ctx);
+        }
+        assert_trash_refused(&app, &file, &bytes);
+
+        let _data = xdg("xdg-files");
+        {
+            let _hook = crate::trash::after_place_ready(swap_files_for_a_link);
+            press_delete(&mut app, &ctx);
+        }
+        assert_trash_refused(&app, &file, &bytes);
+
+        let _data = xdg("xdg-fd");
+        {
+            let _hook = crate::trash::after_place_ready(crate::trash::mark_files_foreign);
+            press_delete(&mut app, &ctx);
+        }
+        assert_trash_refused(&app, &file, &bytes);
+
+        let _data = xdg("xdg-owner");
+        {
+            let _foreign = crate::trash::force_foreign_dir();
+            press_delete(&mut app, &ctx);
+        }
+        assert_trash_refused(&app, &file, &bytes);
+
+        let data = xdg("xdg-perm");
+        let _mode = WritableAgain(data.clone());
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o555)).unwrap();
+        press_delete(&mut app, &ctx);
+        assert_trash_refused(&app, &file, &bytes);
         drop(restore);
     }
 

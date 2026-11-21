@@ -9,7 +9,11 @@
 //! the home trash. macOS asks `NSFileManager` `trashItemAtURL` and restores
 //! from the `resultingItemURL` that call returns. A volume with no trash
 //! returns [`TrashError::NoBin`] and leaves the file where it was, so the
-//! caller can ask before a permanent delete.
+//! caller can ask before a permanent delete. A trash directory that is not
+//! safe to use is [`TrashError::Refused`]: the file stays and that is a
+//! failure, not a permanent-delete question. `renameat2` missing on the
+//! filesystem is [`TrashError::Unsupported`], which is the only place
+//! failure that asks.
 //!
 //! Tests do not touch the real trash. They move into a directory unless a
 //! test asks for the system trash.
@@ -49,7 +53,17 @@ pub enum TrashError {
     /// Already not on disk. Nothing was moved.
     Gone,
     /// This volume has no trash. The file is still at the original path.
+    /// The app may ask, then delete it for good. A trash that exists but is
+    /// not safe to use is [`Self::Refused`], not this.
     NoBin,
+    /// `renameat2` is not implemented on this filesystem. The file is still
+    /// at the original path. This is the only place failure that asks before
+    /// a permanent delete.
+    Unsupported,
+    /// The trash directory is not safe to use (a link, another user's
+    /// directory, a permission error, or a check that failed). The file stays.
+    /// This is a failure. It must not be offered as a permanent delete.
+    Refused,
     /// The original name is taken. Nothing was moved.
     Conflict,
     Failed(String),
@@ -739,13 +753,13 @@ fn create_owned_dir(path: &Path, src: &Path) -> Result<(), TrashError> {
         return Ok(());
     }
     if fs::symlink_metadata(path).is_ok() {
-        return Err(TrashError::NoBin);
+        return Err(TrashError::Refused);
     }
     fs::create_dir_all(path).map_err(|err| map_place_err(err, src))?;
     if owned_real_dir(path) {
         Ok(())
     } else {
-        Err(TrashError::NoBin)
+        Err(TrashError::Refused)
     }
 }
 
@@ -820,8 +834,16 @@ fn mark_dir_foreign() {
     FORCE_FOREIGN_DIR.with(|slot| slot.set(true));
 }
 
+/// `sync_dir` and the `files/` fd check both see another user's directory
+/// until the guard drops.
 #[cfg(all(test, target_os = "linux"))]
-fn mark_files_foreign(_: &Path) {
+pub(crate) fn force_foreign_dir() -> PlaceHookGuard {
+    mark_dir_foreign();
+    PlaceHookGuard
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn mark_files_foreign(_: &Path) {
     mark_dir_foreign();
 }
 
@@ -934,7 +956,9 @@ fn destination_taken(err: &io::Error) -> bool {
 
 /// Move `src` into a FreeDesktop trash directory. `volume_top` is set when
 /// the directory is that volume's own trash, so the `Path` key is relative.
-/// A permission failure leaves `src` in place and is [`TrashError::NoBin`].
+/// A link, another user's directory, or a permission failure leaves `src`
+/// in place and is [`TrashError::Refused`]. `renameat2` missing is
+/// [`TrashError::Unsupported`].
 #[cfg(target_os = "linux")]
 fn place_in_trash_dir(
     src: &Path,
@@ -945,7 +969,7 @@ fn place_in_trash_dir(
     create_owned_dir(&trash_dir.join("files"), src)?;
     create_owned_dir(&trash_dir.join("info"), src)?;
     if !trash_place_ready(trash_dir) {
-        return Err(TrashError::NoBin);
+        return Err(TrashError::Refused);
     }
     let Some(filename) = src.file_name() else {
         return Err(TrashError::Failed(format!(
@@ -998,7 +1022,7 @@ fn place_in_trash_dir(
         }
         if !trash_place_ready(trash_dir) {
             let _ = fs::remove_file(&info_path);
-            return Err(TrashError::NoBin);
+            return Err(TrashError::Refused);
         }
         #[cfg(test)]
         if let Some(hook) = AFTER_PLACE_READY.with(|slot| slot.take()) {
@@ -1008,7 +1032,7 @@ fn place_in_trash_dir(
             Ok(fd) if fd_is_our_dir(&fd) => fd,
             _ => {
                 let _ = fs::remove_file(&info_path);
-                return Err(TrashError::NoBin);
+                return Err(TrashError::Refused);
             }
         };
         match rename_noreplace_into(src, &files_fd, in_trash.as_os_str()) {
@@ -1022,7 +1046,7 @@ fn place_in_trash_dir(
             }
             Err(err) if rename_unsupported(&err) => {
                 let _ = fs::remove_file(&info_path);
-                return Err(TrashError::NoBin);
+                return Err(TrashError::Unsupported);
             }
             Err(err) if destination_taken(&err) => {
                 let _ = fs::remove_file(&info_path);
@@ -1068,7 +1092,7 @@ fn percent_encode_path(path: &Path) -> String {
 #[cfg(target_os = "linux")]
 fn map_place_err(err: io::Error, src: &Path) -> TrashError {
     if crate::fs_engine::path_present(src) && err.kind() == io::ErrorKind::PermissionDenied {
-        return TrashError::NoBin;
+        return TrashError::Refused;
     }
     TrashError::Failed(format!(
         "could not move {} to the trash: {err}",
@@ -2185,7 +2209,7 @@ mod tests {
         let blocker = tmp.path().join("not-a-dir");
         fs::write(&blocker, b"x").unwrap();
         let err = place_in_trash_dir(&file, &blocker, None).unwrap_err();
-        assert!(matches!(err, TrashError::NoBin), "{err:?}");
+        assert!(matches!(err, TrashError::Refused), "{err:?}");
         assert_eq!(fs::read(&file).unwrap(), b"stay");
     }
 
@@ -2256,14 +2280,14 @@ mod tests {
         assert!(!dir_writable(&link));
         assert!(!dir_writable(&file));
         let err = place_in_trash_dir(&file, &link, None).unwrap_err();
-        assert!(matches!(err, TrashError::NoBin), "{err:?}");
+        assert!(matches!(err, TrashError::Refused), "{err:?}");
         assert_eq!(fs::read(&file).unwrap(), b"keep");
         let elsewhere = tmp.path().join("elsewhere");
         fs::create_dir(&elsewhere).unwrap();
         std::os::unix::fs::symlink(&elsewhere, dir.join("files")).unwrap();
         fs::create_dir(dir.join("info")).unwrap();
         let err = place_in_trash_dir(&file, &dir, None).unwrap_err();
-        assert!(matches!(err, TrashError::NoBin), "{err:?}");
+        assert!(matches!(err, TrashError::Refused), "{err:?}");
         assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none());
         assert_eq!(fs::read(&file).unwrap(), b"keep");
     }
@@ -2515,7 +2539,7 @@ mod tests {
         fs::write(&file, b"keep").unwrap();
         let _hook = before_place_rename(swap_info_for_a_link);
         let err = place_in_trash_dir(&file, &trash, None).unwrap_err();
-        assert!(matches!(err, TrashError::NoBin), "{err:?}");
+        assert!(matches!(err, TrashError::Refused), "{err:?}");
         assert_eq!(fs::read(&file).unwrap(), b"keep");
         assert!(
             !trash.join("files").join("note.txt").exists(),
@@ -2545,7 +2569,7 @@ mod tests {
         fs::write(&file, b"new").unwrap();
         let _inject = inject_rename_error(libc::EINVAL);
         let err = place_in_trash_dir(&file, &trash, None).unwrap_err();
-        assert!(matches!(err, TrashError::NoBin), "{err:?}");
+        assert!(matches!(err, TrashError::Unsupported), "{err:?}");
         assert_eq!(fs::read(&kept).unwrap(), b"already");
         assert_eq!(fs::read(&file).unwrap(), b"new");
     }
@@ -2572,7 +2596,7 @@ mod tests {
         fs::write(&file, b"keep").unwrap();
         let _hook = after_place_ready(swap_files_for_a_link);
         let err = place_in_trash_dir(&file, &trash, None).unwrap_err();
-        assert!(matches!(err, TrashError::NoBin), "{err:?}");
+        assert!(matches!(err, TrashError::Refused), "{err:?}");
         assert_eq!(fs::read(&file).unwrap(), b"keep");
         assert!(
             !trash.join("elsewhere").join("note.txt").exists(),
@@ -2588,7 +2612,7 @@ mod tests {
         fs::rename(trash.join("files-held"), trash.join("files")).unwrap();
         let _foreign = after_place_ready(mark_files_foreign);
         let err = place_in_trash_dir(&file, &trash, None).unwrap_err();
-        assert!(matches!(err, TrashError::NoBin), "{err:?}");
+        assert!(matches!(err, TrashError::Refused), "{err:?}");
         assert_eq!(fs::read(&file).unwrap(), b"keep");
         assert!(!trash.join("files").join("note.txt").exists());
     }
@@ -2641,12 +2665,12 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn permission_denied_while_the_file_remains_is_no_bin() {
+    fn permission_denied_while_the_file_remains_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("note.txt");
         fs::write(&file, b"stay").unwrap();
         let err = map_place_err(io::Error::from(io::ErrorKind::PermissionDenied), &file);
-        assert_eq!(err, TrashError::NoBin);
+        assert_eq!(err, TrashError::Refused);
         assert_eq!(fs::read(&file).unwrap(), b"stay");
     }
 }
