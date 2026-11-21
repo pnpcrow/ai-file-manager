@@ -3590,6 +3590,7 @@ fn mode_matches(mode: libc::mode_t, kind: UnlinkKind) -> bool {
     match kind {
         UnlinkKind::File => mode_is_file(mode),
         UnlinkKind::Symlink => (mode & libc::S_IFMT) == libc::S_IFLNK,
+        UnlinkKind::Directory => (mode & libc::S_IFMT) == libc::S_IFDIR,
     }
 }
 
@@ -3600,6 +3601,8 @@ pub(crate) enum UnlinkKind {
     File,
     /// The symlink itself. `unlinkat` does not follow it.
     Symlink,
+    /// A real directory. A symlink at the name is left.
+    Directory,
 }
 
 /// Removes `path` when it is still `stamp`.
@@ -3625,14 +3628,89 @@ pub(crate) fn unlink_matching(
     }
     #[cfg(windows)]
     {
-        let _ = kind;
-        delete_handle_if_stamp(path, stamp)
+        delete_handle_if_stamp(path, stamp, kind)
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = (path, kind);
         Ok(false)
     }
+}
+
+#[cfg(unix)]
+struct CloseFd(libc::c_int);
+#[cfg(unix)]
+impl Drop for CloseFd {
+    fn drop(&mut self) {
+        // SAFETY: the fd was opened in this function and is not used again.
+        unsafe { libc::close(self.0) };
+    }
+}
+
+#[cfg(unix)]
+fn unlink_flags(kind: UnlinkKind) -> libc::c_int {
+    match kind {
+        UnlinkKind::Directory => libc::AT_REMOVEDIR,
+        UnlinkKind::File | UnlinkKind::Symlink => 0,
+    }
+}
+
+/// Opens a directory when `kind` is [`UnlinkKind::Directory`]. Other kinds
+/// do not need a second fd. The caller closes the fd.
+#[cfg(unix)]
+fn open_directory_fd(
+    dirfd: libc::c_int,
+    name: &std::ffi::CStr,
+    kind: UnlinkKind,
+) -> std::io::Result<Option<libc::c_int>> {
+    if !matches!(kind, UnlinkKind::Directory) {
+        return Ok(None);
+    }
+    // SAFETY: `dirfd` is the open parent and `name` is one component.
+    // `O_DIRECTORY` refuses a file. `O_NOFOLLOW` refuses a symlink.
+    let fd = unsafe {
+        libc::openat(
+            dirfd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(Some(fd))
+}
+
+#[cfg(unix)]
+fn fd_is_stamp(fd: libc::c_int, stamp: &EntryStamp) -> bool {
+    // SAFETY: `libc::stat` is a plain C struct. `fstat` writes it before
+    // any field is read. A failed call leaves it unread.
+    let mut info: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is the directory opened above.
+    let rc = unsafe { libc::fstat(fd, &mut info) };
+    if rc != 0 {
+        return false;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let dev = info.st_dev as u64;
+    #[allow(clippy::unnecessary_cast)]
+    let ino = info.st_ino as u64;
+    stamp.same_dev_ino(dev, ino)
+}
+
+/// The name still has the inode of the fd this process is holding.
+#[cfg(unix)]
+fn name_is_open_fd(dirfd: libc::c_int, name: &std::ffi::CStr, fd: libc::c_int) -> bool {
+    // SAFETY: `libc::stat` is a plain C struct. Both calls write it before
+    // any field is read.
+    let mut named: libc::stat = unsafe { std::mem::zeroed() };
+    let mut held: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dirfd` is the open parent and `name` is one component.
+    // `AT_SYMLINK_NOFOLLOW` stats that name. `fd` is the directory we opened.
+    let named_rc =
+        unsafe { libc::fstatat(dirfd, name.as_ptr(), &mut named, libc::AT_SYMLINK_NOFOLLOW) };
+    let held_rc = unsafe { libc::fstat(fd, &mut held) };
+    named_rc == 0 && held_rc == 0 && named.st_dev == held.st_dev && named.st_ino == held.st_ino
 }
 
 /// `true` when `name` in `dirfd` is still the regular file `stamp` names.
@@ -3675,6 +3753,19 @@ fn unlink_name_if_ours(
     if !name_is_our_file(dirfd, name, stamp, kind) {
         return Ok(false);
     }
+    // A directory is removed only while this fd still names it. The name can
+    // be replaced by another empty directory after `same_file`; that one is
+    // a different inode and is left.
+    let held = match open_directory_fd(dirfd, name, kind) {
+        Ok(fd) => fd,
+        Err(_) => return Ok(false),
+    };
+    let held_fd = held.map(CloseFd);
+    if let Some(fd) = held_fd.as_ref().map(|guard| guard.0) {
+        if !fd_is_stamp(fd, stamp) {
+            return Ok(false);
+        }
+    }
     // The hook is the gap between the two stats. The second stat is what
     // refuses the file the hook just put here.
     #[cfg(test)]
@@ -3686,19 +3777,26 @@ fn unlink_name_if_ours(
     if !name_is_our_file(dirfd, name, stamp, kind) {
         return Ok(false);
     }
+    if let Some(fd) = held_fd.as_ref().map(|guard| guard.0) {
+        if !name_is_open_fd(dirfd, name, fd) {
+            return Ok(false);
+        }
+    }
     #[cfg(test)]
     let forced = UNLINKAT_FAILS.with(|slot| slot.replace(false));
+    let flags = unlink_flags(kind);
     // SAFETY: `dirfd` is the open parent and `name` is one component.
     // `unlinkat` removes that name only. A symlink is the link, not its target.
+    // A directory uses `AT_REMOVEDIR` and only after the open fd still matches.
     // A failure is returned to the caller and logged. It is not ignored.
     #[cfg(test)]
     let rc = if forced {
         -1
     } else {
-        unsafe { libc::unlinkat(dirfd, name.as_ptr(), 0) }
+        unsafe { libc::unlinkat(dirfd, name.as_ptr(), flags) }
     };
     #[cfg(not(test))]
-    let rc = unsafe { libc::unlinkat(dirfd, name.as_ptr(), 0) };
+    let rc = unsafe { libc::unlinkat(dirfd, name.as_ptr(), flags) };
     if rc == 0 {
         return Ok(true);
     }
@@ -3741,7 +3839,11 @@ fn remove_confirmed_name(path: &Path, stamp: &EntryStamp) -> bool {
 /// Opens `path` with DELETE and marks that handle when it is still `stamp`.
 /// A symlink is opened as the link (`FILE_FLAG_OPEN_REPARSE_POINT`).
 #[cfg(windows)]
-fn delete_handle_if_stamp(path: &Path, stamp: &EntryStamp) -> std::io::Result<bool> {
+fn delete_handle_if_stamp(
+    path: &Path,
+    stamp: &EntryStamp,
+    kind: UnlinkKind,
+) -> std::io::Result<bool> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -3757,6 +3859,9 @@ fn delete_handle_if_stamp(path: &Path, stamp: &EntryStamp) -> std::io::Result<bo
     options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
     options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
     let file = options.open(path)?;
+    if !handle_matches_kind(&file, kind) {
+        return Ok(false);
+    }
     let Some(opened) = EntryStamp::from_open_file(&file) else {
         return Ok(false);
     };
@@ -3785,6 +3890,31 @@ fn delete_handle_if_stamp(path: &Path, stamp: &EntryStamp) -> std::io::Result<bo
         Err(std::io::Error::last_os_error())
     } else {
         Ok(true)
+    }
+}
+
+/// File, symlink, or directory, from the handle. A reparse point is not a
+/// regular file. This is the Windows side of [`mode_matches`].
+#[cfg(windows)]
+fn handle_matches_kind(file: &fs::File, kind: UnlinkKind) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+    // SAFETY: the struct is written by the call before any field is read.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` is open. The call only reads attributes into `info`.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return false;
+    }
+    let reparse = info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    let directory = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+    match kind {
+        UnlinkKind::File => !reparse && !directory,
+        UnlinkKind::Symlink => reparse,
+        UnlinkKind::Directory => directory && !reparse,
     }
 }
 
@@ -9682,6 +9812,34 @@ mod listed_entry_tests {
             body.as_bytes()
         );
         assert_eq!(fs::read(&lock).unwrap(), b"planted-user");
+    }
+
+    /// The directory this rollback opened was replaced by another empty
+    /// directory before the name was removed. The new directory stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_empty_directory_is_not_removed() {
+        struct ClearSwap;
+        impl Drop for ClearSwap {
+            fn drop(&mut self) {
+                UNLINK_NAME_SWAP.with(|slot| slot.set(None));
+            }
+        }
+        let _clear = ClearSwap;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("box");
+        fs::create_dir(&dir).unwrap();
+        let stamp = EntryStamp::capture(&dir).unwrap();
+        fn swap(path: &Path) {
+            let aside = path.with_file_name("box-aside");
+            fs::rename(path, &aside).unwrap();
+            fs::create_dir(path).unwrap();
+        }
+        UNLINK_NAME_SWAP.with(|slot| slot.set(Some(swap)));
+        let removed = unlink_matching(&dir, &stamp, UnlinkKind::Directory).unwrap();
+        assert!(!removed);
+        assert!(dir.is_dir(), "the replacement directory was removed");
+        assert!(tmp.path().join("box-aside").is_dir());
     }
 
     /// A symlink whose own identity was stamped is not a regular file.

@@ -54,10 +54,11 @@ jiff = "0.2"
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# Finder's "open documents" Apple Event (see src/open_documents.rs). Both crates are
-# already in the lock file through eframe's dependencies; no new crates.
+# Finder's "open documents" Apple Event (see src/open_documents.rs) and
+# NSFileManager trashItemAtURL. Both crates are already in the lock file
+# through eframe's dependencies; no new crates.
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSAppleEventDescriptor", "NSAppleEventManager", "NSNotification", "NSString", "NSURL"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSAppleEventDescriptor", "NSAppleEventManager", "NSError", "NSFileManager", "NSNotification", "NSString", "NSURL"] }
 
 [target.'cfg(windows)'.dependencies]
 # GetDiskFreeSpaceExW for free disk space; Job objects, process lookups and resuming
@@ -67,12 +68,6 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Globali
 # Shell clipboard (CF_HDROP and Preferred DropEffect). 0.58 is already in the
 # lock via accesskit; only these features are compiled.
 windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-# FreeDesktop trash (home trash and per-volume trash). Linux only: Windows uses
-# SHFileOperationW, and macOS moves into the Finder trash folders without a crate.
-trash = "5"
-
 
 [build-dependencies]
 winresource = "0.1"

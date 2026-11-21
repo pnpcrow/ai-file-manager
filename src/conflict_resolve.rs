@@ -527,6 +527,10 @@ fn copy_verify_delete(src: &Path, dst: &Path) -> io::Result<()> {
         drop(input);
         return Err(original_changed());
     }
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_UNLINK.with(|slot| slot.take()) {
+        hook(src);
+    }
     match unlink_original(src, &input) {
         Ok(()) => Ok(()),
         // Already gone: the checked copy is the file now.
@@ -575,8 +579,8 @@ fn source_still_ours(stamp: Option<&crate::fs_engine::EntryStamp>, src: &Path) -
 /// `DELETE` handle and marks that handle. `held` stays open so the old id
 /// cannot be reused first. A missing id is not deleted.
 fn unlink_original(src: &Path, held: &File) -> io::Result<()> {
-    let Some(stamp) = crate::fs_engine::EntryStamp::from_open_file(held)
-        .filter(|stamp| stamp.has_identity())
+    let Some(stamp) =
+        crate::fs_engine::EntryStamp::from_open_file(held).filter(|stamp| stamp.has_identity())
     else {
         return Err(original_changed());
     };
@@ -774,7 +778,14 @@ fn remove_recorded(path: &Path, created: &CreatedTree) -> bool {
         if still_has_child || !stamp.same_file(path) {
             return false;
         }
-        return fs::remove_dir(path).is_ok();
+        // The last name is removed only while the open directory fd is still
+        // this id. An empty directory that takes the name in the gap stays.
+        return crate::fs_engine::unlink_matching(
+            path,
+            stamp,
+            crate::fs_engine::UnlinkKind::Directory,
+        )
+        .unwrap_or(false);
     }
     crate::fs_engine::unlink_matching(path, stamp, crate::fs_engine::UnlinkKind::File)
         .unwrap_or(false)
@@ -802,14 +813,10 @@ fn delete_owned_name(
     #[cfg(unix)]
     {
         let _ = held;
-        match crate::fs_engine::unlink_matching(
-            path,
-            created,
-            crate::fs_engine::UnlinkKind::File,
-        ) {
-            Ok(_) => Ok(()),
-            Err(err) if err.to_string().contains("unlinkat failed") => Err(err),
-            Err(_) => Ok(()),
+        match crate::fs_engine::unlink_matching(path, created, crate::fs_engine::UnlinkKind::File) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(io::Error::other("the name is not the file we created")),
+            Err(err) => Err(err),
         }
     }
     #[cfg(windows)]
@@ -930,6 +937,9 @@ thread_local! {
     /// Runs once, after the copy has been checked and before the source name
     /// is removed. A test uses it to put another file on the source path.
     static BEFORE_SOURCE_DELETE: std::cell::Cell<Option<fn(&Path)>> =
+        const { std::cell::Cell::new(None) };
+    /// Runs once after the open-handle check and before `unlink_original`.
+    static BEFORE_UNLINK: std::cell::Cell<Option<fn(&Path)>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -1717,6 +1727,52 @@ mod tests {
         let err = transfer_no_replace(&src, &dst, true).unwrap_err();
         assert!(err.to_string().contains("the original changed"), "{err}");
         assert_eq!(fs::read(&src).unwrap(), b"original");
+        assert_eq!(fs::read(&dst).unwrap(), b"original");
+    }
+
+    fn remove_source_before_delete(path: &Path) {
+        fs::remove_file(path).unwrap();
+    }
+
+    /// The source name is gone before the open-handle check. That check
+    /// refuses the move. Skipping it would treat the missing name as a
+    /// successful delete.
+    #[test]
+    fn the_open_handle_check_refuses_a_source_that_vanished() {
+        let _clear = ClearSourceHook;
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.txt");
+        let dst = tmp.path().join("b.txt");
+        fs::write(&src, b"original").unwrap();
+        let _cross = ForceCrossVolume::arm();
+        BEFORE_SOURCE_DELETE.with(|slot| slot.set(Some(remove_source_before_delete)));
+        let err = transfer_no_replace(&src, &dst, true).unwrap_err();
+        assert!(err.to_string().contains("the original changed"), "{err}");
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"original");
+    }
+
+    struct ClearUnlinkHook;
+    impl Drop for ClearUnlinkHook {
+        fn drop(&mut self) {
+            BEFORE_UNLINK.with(|slot| slot.set(None));
+        }
+    }
+
+    /// The name still matched the open handle, then another file took it.
+    /// `unlink_original` is the check that leaves that file.
+    #[test]
+    fn the_unlink_leaves_a_file_that_takes_the_name_after_the_check() {
+        let _clear = ClearUnlinkHook;
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.txt");
+        let dst = tmp.path().join("b.txt");
+        fs::write(&src, b"original").unwrap();
+        let _cross = ForceCrossVolume::arm();
+        BEFORE_UNLINK.with(|slot| slot.set(Some(replace_source_before_delete)));
+        let err = transfer_no_replace(&src, &dst, true).unwrap_err();
+        assert!(err.to_string().contains("the original changed"), "{err}");
+        assert_eq!(fs::read(&src).unwrap(), b"from-outside");
         assert_eq!(fs::read(&dst).unwrap(), b"original");
     }
 

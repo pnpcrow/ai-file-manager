@@ -1374,11 +1374,25 @@ impl I18n {
     }
 
     pub fn trash_replace(&self) -> &'static str {
-        self.pick(["바꾸기", "Replace", "置き換え", "替换", "Reemplazar", "Ersetzen"])
+        self.pick([
+            "바꾸기",
+            "Replace",
+            "置き換え",
+            "替换",
+            "Reemplazar",
+            "Ersetzen",
+        ])
     }
 
     pub fn trash_skip(&self) -> &'static str {
-        self.pick(["건너뛰기", "Skip", "スキップ", "跳过", "Omitir", "Überspringen"])
+        self.pick([
+            "건너뛰기",
+            "Skip",
+            "スキップ",
+            "跳过",
+            "Omitir",
+            "Überspringen",
+        ])
     }
 
     pub fn trash_replace_question(&self, name: &str) -> String {
@@ -1406,21 +1420,21 @@ impl I18n {
 
     pub fn trash_replace_no_bin(&self, name: &str) -> String {
         match self.lang {
-            Language::Korean => format!(
-                "휴지통이 없습니다. {name}을(를) 영구적으로 삭제한 뒤 복원하시겠습니까?"
-            ),
-            Language::English => format!(
-                "There is no trash. Permanently delete {name}, then restore?"
-            ),
-            Language::Japanese => format!(
-                "ごみ箱がありません。{name} を完全に削除してから元に戻しますか?"
-            ),
+            Language::Korean => {
+                format!("휴지통이 없습니다. {name}을(를) 영구적으로 삭제한 뒤 복원하시겠습니까?")
+            }
+            Language::English => {
+                format!("There is no trash. Permanently delete {name}, then restore?")
+            }
+            Language::Japanese => {
+                format!("ごみ箱がありません。{name} を完全に削除してから元に戻しますか?")
+            }
             Language::ChineseSimplified => {
                 format!("没有回收站。要永久删除 {name} 后再还原吗?")
             }
-            Language::Spanish => format!(
-                "No hay papelera. ¿Eliminar {name} de forma permanente y restaurar?"
-            ),
+            Language::Spanish => {
+                format!("No hay papelera. ¿Eliminar {name} de forma permanente y restaurar?")
+            }
             Language::German => format!(
                 "Es gibt keinen Papierkorb. {name} endgültig löschen und dann wiederherstellen?"
             ),
@@ -1651,12 +1665,12 @@ impl I18n {
             Language::Korean => {
                 format!("항목 {n}개는 휴지통에 갔지만 기록을 찾지 못해 되돌릴 수 없습니다")
             }
-            Language::English => format!(
-                "{n} item(s) went to the trash, but there is no record to undo"
-            ),
-            Language::Japanese => format!(
-                "{n} 件はごみ箱に移りましたが、記録が見つからず元に戻せません"
-            ),
+            Language::English => {
+                format!("{n} item(s) went to the trash, but there is no record to undo")
+            }
+            Language::Japanese => {
+                format!("{n} 件はごみ箱に移りましたが、記録が見つからず元に戻せません")
+            }
             Language::ChineseSimplified => {
                 format!("{n} 项已进入回收站，但找不到记录，无法撤销")
             }
@@ -1738,14 +1752,26 @@ impl I18n {
         }
     }
 
+    /// Every item in the batch was already gone. This is not a restore count.
+    pub fn status_restore_already_gone(&self) -> &'static str {
+        self.pick([
+            "이미 없어서 되돌리지 않았습니다",
+            "Nothing was restored because they are already gone",
+            "すでにないため、元に戻しませんでした",
+            "已经不存在，因此未还原",
+            "No se restauró nada porque ya no estaban",
+            "Nichts wiederhergestellt, weil sie schon weg waren",
+        ])
+    }
+
     pub fn status_nothing_to_undo(&self) -> &'static str {
         self.pick([
-            "되돌릴 휴지통 항목이 없습니다",
-            "Nothing in the trash to undo",
-            "元に戻すごみ箱の項目がありません",
-            "没有可撤销的回收站项目",
-            "No hay nada en la papelera para deshacer",
-            "Nichts im Papierkorb zum Rückgängigmachen",
+            "되돌릴 휴지통 항목, 이름 바꾸기, 정리가 없습니다",
+            "Nothing to undo in the trash, renames, or organize",
+            "元に戻すごみ箱の項目、名前の変更、整理がありません",
+            "没有可撤销的回收站项目、重命名或整理",
+            "No hay nada que deshacer en la papelera, los cambios de nombre o la organización",
+            "Nichts zum Rückgängigmachen im Papierkorb, bei Umbenennungen oder beim Aufräumen",
         ])
     }
 

@@ -238,7 +238,10 @@ fn same_user_path(left: &Path, right: &Path) -> bool {
         let Some(name) = path.file_name() else {
             return dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         };
-        let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) else {
+        let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        else {
             return path.to_path_buf();
         };
         dunce::canonicalize(parent)
@@ -1598,13 +1601,7 @@ impl AiCommanderApp {
         let pane = win.active_pane.min(1);
         let window_id = win.window_id;
         let tab_id = win.panes[pane].active_tab().id;
-        self.trash_from_origin(
-            targets,
-            DeleteOrigin::Selection,
-            window_id,
-            pane,
-            tab_id,
-        );
+        self.trash_from_origin(targets, DeleteOrigin::Selection, window_id, pane, tab_id);
     }
 
     fn trash_from_origin(
@@ -1767,11 +1764,12 @@ impl AiCommanderApp {
         let mut retry = Vec::new();
         let mut conflicts = Vec::new();
         let mut failed = 0usize;
+        let mut gone = 0usize;
         for item in items.into_iter().rev() {
             match crate::trash::restore(&item) {
                 Ok(()) => restored_paths.push(item.original.clone()),
                 Err(crate::trash::TrashError::Conflict) => conflicts.push(item),
-                Err(crate::trash::TrashError::Gone) => {}
+                Err(crate::trash::TrashError::Gone) => gone += 1,
                 Err(_) => {
                     failed += 1;
                     retry.push(item);
@@ -1791,6 +1789,8 @@ impl AiCommanderApp {
                 ask_permanent: false,
             };
             self.status_text = i18n.status_restore_blocked(conflicts.len());
+        } else if failed == 0 && restored == 0 && gone > 0 {
+            self.status_text = i18n.status_restore_already_gone().to_string();
         } else if failed == 0 {
             self.status_text = i18n.status_restored(restored);
         } else if restored == 0 {
@@ -1853,6 +1853,9 @@ impl AiCommanderApp {
             } else {
                 let batch = crate::trash::trash_many(std::slice::from_ref(&item.original));
                 let left = batch.recorded.is_empty() && batch.untracked.is_empty();
+                if !batch.failed.is_empty() {
+                    return RestoreOver::Failed;
+                }
                 if !batch.recorded.is_empty() {
                     self.trash_undo.push(TrashUndoBatch {
                         seq: crate::fs_engine::next_undo_seq(),
@@ -2106,9 +2109,11 @@ impl AiCommanderApp {
 
         // One Space, Delete, F8, or Ctrl+Z for the whole frame. Embedded windows
         // share this input, so a later window must not act on the same press.
-        let targets_ready = self.window_mgr.windows.get(win_idx).is_some_and(|win| {
-            !win.active_pane().active_tab().actionable_paths().is_empty()
-        });
+        let targets_ready = self
+            .window_mgr
+            .windows
+            .get(win_idx)
+            .is_some_and(|win| !win.active_pane().active_tab().actionable_paths().is_empty());
         let (space, trigger_trash, trigger_permanent, trigger_undo) = ctx.input_mut(|i| {
             let space = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
             // `consume_key` ignores an extra Shift, so Shift+Delete is checked
@@ -5463,6 +5468,7 @@ impl AiCommanderApp {
                 // closed window (`open == false`), which is zero paths.
                 let reach = self.delete_targets(&targets, source, window_id, pane, tab_id);
                 let sentence = delete_question(&reach);
+                let asking = matches!(&sentence, DeleteSentence::Ask(_));
                 let question = if self.no_bin_delete {
                     if let DeleteSentence::Ask(n) = sentence {
                         i18n.dlg_no_bin_question(n, self.pending_trash.len())
@@ -5473,6 +5479,7 @@ impl AiCommanderApp {
                     delete_sentence(&i18n, sentence)
                 };
                 let offer_delete = delete_is_offered(&reach);
+                let closed_status = (!asking).then(|| question.clone());
                 // The card marks the path confirm will use, so `a.txt/` is not
                 // "already gone" when the listed `a.txt` is still there.
                 let missing_flags: Vec<bool> = targets
@@ -5537,11 +5544,13 @@ impl AiCommanderApp {
                     Some(DialogChoice::Confirm) => {
                         // `reach` was chosen before the dialog drew, on this same
                         // frame, so the status names the reason the question named.
-                        // Paths that can still go to the trash wait until this
-                        // yes, and a closed window drops them with the rest.
-                        let extra = if self.no_bin_delete {
+                        // The files waiting in the trash move only when this
+                        // frame is still asking. A yes left over after those
+                        // files vanished does not move them.
+                        let extra = if self.no_bin_delete && asking {
                             std::mem::take(&mut self.pending_trash)
                         } else {
+                            self.pending_trash.clear();
                             Vec::new()
                         };
                         match reach {
@@ -5601,7 +5610,17 @@ impl AiCommanderApp {
                         self.no_bin_delete = false;
                         close_modal = true;
                     }
-                    Some(DialogChoice::Cancel) => close_modal = true,
+                    Some(DialogChoice::Cancel) => {
+                        // Close on a dialog that is not asking. The waiting
+                        // trash move is dropped. The status is the reason
+                        // nothing was deleted.
+                        if let Some(status) = closed_status {
+                            self.status_text = status;
+                        }
+                        self.pending_trash.clear();
+                        self.no_bin_delete = false;
+                        close_modal = true;
+                    }
                     _ => {}
                 }
                 if shown.dismissed {
@@ -6803,7 +6822,14 @@ fn dialog_buttons(
         }
         let main = make_main(ui);
         if main.clicked() {
-            choice = Some(DialogChoice::Confirm);
+            // The delete dialog's Close button is this one: it is not
+            // offering a delete, so Enter must not confirm one.
+            let close_only = danger_in.is_some() && !danger;
+            choice = Some(if close_only {
+                DialogChoice::Cancel
+            } else {
+                DialogChoice::Confirm
+            });
         }
     });
     choice
@@ -8144,7 +8170,10 @@ mod shortcut_guard_tests {
         app.needle3.runtime.dialog = None;
         press(&mut app, &[egui::Key::F8]);
         assert!(matches!(app.modal, ModalDialog::None));
-        assert!(!file.exists(), "F8 left the file in place after the dialog closed");
+        assert!(
+            !file.exists(),
+            "F8 left the file in place after the dialog closed"
+        );
     }
 }
 
@@ -8460,7 +8489,10 @@ mod modal_focus_tests {
         run(&mut app, &ctx, &[]);
         run(&mut app, &ctx, &[egui::Key::Enter]);
         run(&mut app, &ctx, &[]);
-        assert!(!file.exists(), "Enter on a new delete dialog did not delete");
+        assert!(
+            !file.exists(),
+            "Enter on a new delete dialog did not delete"
+        );
     }
 
     /// 예 is focused when the delete dialog opens. Enter or Space on it deletes.
@@ -12767,13 +12799,7 @@ mod range_selection_tests {
         press(&mut app, &ctx, Some(egui::Key::ArrowDown), shift(), false);
         assert_eq!(cursor(&app, 0, 0), "c.txt");
         assert_eq!(marked(&app, 0, 0), ["a.txt", "b.txt", "c.txt"]);
-        press(
-            &mut app,
-            &ctx,
-            Some(egui::Key::Delete),
-            shift(),
-            false,
-        );
+        press(&mut app, &ctx, Some(egui::Key::Delete), shift(), false);
         match &app.modal {
             ModalDialog::ConfirmDelete { targets, .. } => {
                 let got: Vec<_> = targets
@@ -13088,13 +13114,7 @@ mod range_selection_tests {
                 .collect();
             assert_eq!(got, ["b.txt", "e.txt"]);
         }
-        press(
-            &mut app,
-            &ctx,
-            Some(egui::Key::Delete),
-            shift(),
-            false,
-        );
+        press(&mut app, &ctx, Some(egui::Key::Delete), shift(), false);
         match &app.modal {
             ModalDialog::ConfirmDelete { targets, .. } => {
                 let got: Vec<_> = targets
@@ -13168,13 +13188,7 @@ mod range_selection_tests {
         );
         assert_eq!(cursor(&app, 0, 0), "b.txt");
         assert_eq!(marked(&app, 0, 0), ["b.txt"]);
-        press(
-            &mut app,
-            &ctx,
-            Some(egui::Key::Delete),
-            shift(),
-            false,
-        );
+        press(&mut app, &ctx, Some(egui::Key::Delete), shift(), false);
         match &app.modal {
             ModalDialog::ConfirmDelete { targets, .. } => {
                 let got: Vec<_> = targets
@@ -13368,13 +13382,7 @@ mod range_selection_tests {
             tab(&app, 0, 0).actionable_paths().is_empty(),
             "the cursor on b.txt is not a selection"
         );
-        press(
-            &mut app,
-            &ctx,
-            Some(egui::Key::Delete),
-            shift(),
-            false,
-        );
+        press(&mut app, &ctx, Some(egui::Key::Delete), shift(), false);
         assert!(
             matches!(app.modal, ModalDialog::None),
             "delete used the unselected cursor: {:?}",
@@ -13419,13 +13427,7 @@ mod range_selection_tests {
             "the recreated a.txt was selected"
         );
         assert_eq!(marked(&app, 0, 0), ["b.txt"]);
-        press(
-            &mut app,
-            &ctx,
-            Some(egui::Key::Delete),
-            shift(),
-            false,
-        );
+        press(&mut app, &ctx, Some(egui::Key::Delete), shift(), false);
         match &app.modal {
             ModalDialog::ConfirmDelete { targets, .. } => {
                 let got: Vec<_> = targets
@@ -13476,7 +13478,7 @@ mod range_selection_tests {
             click_at(app, ctx, at, egui::Modifiers::NONE);
         } else {
             // A dialog that removes nothing focuses the other button. One Tab
-            // reaches Close, and Enter confirms that nothing was deleted.
+            // reaches Close, and Enter cancels. It does not move a file.
             press(app, ctx, Some(egui::Key::Tab), egui::Modifiers::NONE, false);
             press(
                 app,
@@ -13529,13 +13531,7 @@ mod range_selection_tests {
                 tab.marked_paths.insert(path);
             }
         }
-        press(
-            &mut app,
-            &ctx,
-            Some(egui::Key::Delete),
-            shift(),
-            false,
-        );
+        press(&mut app, &ctx, Some(egui::Key::Delete), shift(), false);
         match &app.modal {
             ModalDialog::ConfirmDelete { targets, .. } => {
                 let got: Vec<_> = targets
@@ -13589,13 +13585,7 @@ mod range_selection_tests {
                 .clone();
             tab.marked_paths.insert(path);
         }
-        press(
-            &mut app,
-            &ctx,
-            Some(egui::Key::Delete),
-            shift(),
-            false,
-        );
+        press(&mut app, &ctx, Some(egui::Key::Delete), shift(), false);
         let file = tmp.path().join("files").join("a.txt");
         confirm_delete(&mut app, &ctx);
         assert!(!file.exists(), "a marked file survived confirm");
@@ -13616,13 +13606,7 @@ mod range_selection_tests {
         let ctx = egui::Context::default();
         warm(&mut app, &ctx);
         mark_names(&mut app, 0, 0, &["a.txt", "b.txt"]);
-        press(
-            &mut app,
-            &ctx,
-            Some(egui::Key::Delete),
-            shift(),
-            false,
-        );
+        press(&mut app, &ctx, Some(egui::Key::Delete), shift(), false);
         let gone = tmp.path().join("files").join("a.txt");
         let kept = tmp.path().join("files").join("b.txt");
         std::fs::remove_file(&gone).unwrap();
@@ -13649,13 +13633,7 @@ mod range_selection_tests {
 
     fn open_marked_delete(app: &mut AiCommanderApp, ctx: &egui::Context, names: &[&str]) {
         mark_names(app, 0, 0, names);
-        press(
-            app,
-            ctx,
-            Some(egui::Key::Delete),
-            shift(),
-            false,
-        );
+        press(app, ctx, Some(egui::Key::Delete), shift(), false);
         assert!(
             matches!(app.modal, ModalDialog::ConfirmDelete { .. }),
             "delete dialog did not open"
@@ -14417,13 +14395,7 @@ mod range_selection_tests {
         app.window_mgr.windows[0].active_pane = 0;
         app.last_active = 0;
         let opening = app.window_mgr.windows[0].panes[0].active_tab().id;
-        press(
-            &mut app,
-            &ctx,
-            Some(egui::Key::Delete),
-            shift(),
-            false,
-        );
+        press(&mut app, &ctx, Some(egui::Key::Delete), shift(), false);
         match &app.modal {
             ModalDialog::ConfirmDelete {
                 targets,
@@ -14567,13 +14539,7 @@ mod range_selection_tests {
         let ctx = egui::Context::default();
         warm(&mut app, &ctx);
         mark_names(&mut app, 0, 0, &["a.txt", "b.txt"]);
-        press(
-            &mut app,
-            &ctx,
-            Some(egui::Key::Delete),
-            shift(),
-            false,
-        );
+        press(&mut app, &ctx, Some(egui::Key::Delete), shift(), false);
         let gone_a = tmp.path().join("files").join("a.txt");
         let gone_b = tmp.path().join("files").join("b.txt");
         std::fs::remove_file(&gone_a).unwrap();
@@ -14612,13 +14578,7 @@ mod range_selection_tests {
         let ctx = egui::Context::default();
         warm(&mut app, &ctx);
         mark_names(&mut app, 0, 0, &["a.txt", "b.txt"]);
-        press(
-            &mut app,
-            &ctx,
-            Some(egui::Key::Delete),
-            shift(),
-            false,
-        );
+        press(&mut app, &ctx, Some(egui::Key::Delete), shift(), false);
         let gone = tmp.path().join("files").join("a.txt");
         let kept = tmp.path().join("files").join("b.txt");
         std::fs::remove_file(&gone).unwrap();
@@ -14656,13 +14616,7 @@ mod range_selection_tests {
         let ctx = egui::Context::default();
         warm(&mut app, &ctx);
         tab_mut(&mut app, 0, 0).select_all_files();
-        press(
-            &mut app,
-            &ctx,
-            Some(egui::Key::Delete),
-            shift(),
-            false,
-        );
+        press(&mut app, &ctx, Some(egui::Key::Delete), shift(), false);
         let targets = match &app.modal {
             ModalDialog::ConfirmDelete { targets, .. } => targets.clone(),
             other => panic!("delete dialog did not open: {other:?}"),
@@ -14744,13 +14698,7 @@ mod range_selection_tests {
         let ctx = egui::Context::default();
         warm(&mut app, &ctx);
         mark_names(&mut app, 0, 0, &["a.txt", "b.txt"]);
-        press(
-            &mut app,
-            &ctx,
-            Some(egui::Key::Delete),
-            shift(),
-            false,
-        );
+        press(&mut app, &ctx, Some(egui::Key::Delete), shift(), false);
         let files = tmp.path().join("files");
         std::fs::remove_file(files.join("a.txt")).unwrap();
         std::fs::remove_file(files.join("b.txt")).unwrap();
@@ -14795,13 +14743,7 @@ mod range_selection_tests {
         app.window_mgr.refresh_all_windows(true);
         warm(&mut app, &ctx);
         mark_names(&mut app, 0, 0, &[".secret"]);
-        press(
-            &mut app,
-            &ctx,
-            Some(egui::Key::Delete),
-            shift(),
-            false,
-        );
+        press(&mut app, &ctx, Some(egui::Key::Delete), shift(), false);
         match &app.modal {
             ModalDialog::ConfirmDelete { targets, .. } => {
                 assert_eq!(targets.len(), 1);
@@ -14853,13 +14795,7 @@ mod range_selection_tests {
         app.window_mgr.refresh_all_windows(true);
         warm(&mut app, &ctx);
         mark_names(&mut app, 0, 0, &[".secret"]);
-        press(
-            &mut app,
-            &ctx,
-            Some(egui::Key::Delete),
-            shift(),
-            false,
-        );
+        press(&mut app, &ctx, Some(egui::Key::Delete), shift(), false);
         app.config.layout.show_hidden_files = false;
         app.window_mgr.refresh_all_windows(false);
         assert!(secret.exists());
@@ -14914,13 +14850,7 @@ mod range_selection_tests {
         let ctx = egui::Context::default();
         warm(&mut app, &ctx);
         mark_names(&mut app, 0, 0, &["a.txt", "b.txt"]);
-        press(
-            &mut app,
-            &ctx,
-            Some(egui::Key::Delete),
-            shift(),
-            false,
-        );
+        press(&mut app, &ctx, Some(egui::Key::Delete), shift(), false);
         let files = tmp.path().join("files");
         std::fs::remove_file(files.join("a.txt")).unwrap();
         std::fs::remove_file(files.join("b.txt")).unwrap();
@@ -15018,13 +14948,7 @@ mod range_selection_tests {
         let ctx = egui::Context::default();
         warm(&mut app, &ctx);
         mark_names(&mut app, 0, 0, &["a.txt", "b.txt"]);
-        press(
-            &mut app,
-            &ctx,
-            Some(egui::Key::Delete),
-            shift(),
-            false,
-        );
+        press(&mut app, &ctx, Some(egui::Key::Delete), shift(), false);
         let files = tmp.path().join("files");
         let Some(_readonly) = crate::test_perm::readonly_dir_or_skip(
             &files,
@@ -15064,13 +14988,7 @@ mod range_selection_tests {
         let ctx = egui::Context::default();
         warm(&mut app, &ctx);
         mark_names(&mut app, 0, 0, &["a.txt", "locked"]);
-        press(
-            &mut app,
-            &ctx,
-            Some(egui::Key::Delete),
-            shift(),
-            false,
-        );
+        press(&mut app, &ctx, Some(egui::Key::Delete), shift(), false);
         let Some(_readonly) = crate::test_perm::readonly_dir_or_skip(
             &locked,
             "a_delete_that_fails_for_some_files_reports_both_counts",
@@ -15196,7 +15114,10 @@ mod range_selection_tests {
         mark_names(&mut app, 0, 0, &["a.txt"]);
         let file = tmp.path().join("files").join("a.txt");
         press(&mut app, &ctx, Some(egui::Key::Delete), shift(), false);
-        assert!(file.exists(), "Shift+Delete removed the file before confirm");
+        assert!(
+            file.exists(),
+            "Shift+Delete removed the file before confirm"
+        );
         assert!(matches!(app.modal, ModalDialog::ConfirmDelete { .. }));
         let i18n = crate::i18n::I18n::new(app.config.language);
         let asked = shown_text(&mut app, &ctx);
@@ -15216,7 +15137,11 @@ mod range_selection_tests {
         assert_eq!(app.status_text, i18n.status_deleted(1));
         undo(&mut app, &ctx);
         assert!(!file.exists(), "undo restored a permanent delete");
-        assert_eq!(app.status_text, i18n.status_nothing_to_undo());
+        assert_eq!(
+            app.status_text,
+            i18n.status_nothing_to_undo(),
+            "empty Ctrl+Z should name the trash, rename, and organize"
+        );
     }
 
     /// F8 matches Delete: the file goes to the trash, and Shift+F8 asks first.
@@ -15245,7 +15170,9 @@ mod range_selection_tests {
         assert!(matches!(app.modal, ModalDialog::ConfirmDelete { .. }));
         let asked = shown_text(&mut app, &ctx);
         assert!(
-            asked.iter().any(|text| text.contains("영구적으로 삭제하시겠습니까")),
+            asked
+                .iter()
+                .any(|text| text.contains("영구적으로 삭제하시겠습니까")),
             "Shift+F8 did not ask to delete permanently: {asked:?}"
         );
     }
@@ -15299,7 +15226,13 @@ mod range_selection_tests {
             asked.iter().any(|text| text == &question),
             "the no-trash question was not shown: {asked:?}"
         );
-        press(&mut app, &ctx, Some(egui::Key::Escape), egui::Modifiers::NONE, false);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Escape),
+            egui::Modifiers::NONE,
+            false,
+        );
         assert!(file.exists(), "Cancel deleted the file");
         assert!(matches!(app.modal, ModalDialog::None));
         ctx.memory_mut(|mem| mem.stop_text_input());
@@ -15344,7 +15277,13 @@ mod range_selection_tests {
             asked.iter().any(|text| text == &question),
             "the mixed question was not shown: {asked:?}"
         );
-        press(&mut app, &ctx, Some(egui::Key::Escape), egui::Modifiers::NONE, false);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Escape),
+            egui::Modifiers::NONE,
+            false,
+        );
         assert!(kept.exists() && permanent.exists(), "Cancel moved a file");
         ctx.memory_mut(|mem| mem.stop_text_input());
         press(
@@ -15356,13 +15295,70 @@ mod range_selection_tests {
         );
         confirm_delete(&mut app, &ctx);
         assert!(!kept.exists(), "the file with a trash was not moved");
-        assert!(!permanent.exists(), "the file without a trash was not deleted");
+        assert!(
+            !permanent.exists(),
+            "the file without a trash was not deleted"
+        );
         undo(&mut app, &ctx);
         assert!(kept.exists(), "undo did not restore the trashed file");
         assert!(
             !permanent.exists(),
             "undo restored a file that was permanently deleted"
         );
+    }
+
+    /// The no-bin file is deleted outside the app. Yes stays focused because
+    /// the row is still listed, but it must not move the file that has a trash.
+    #[test]
+    fn a_yes_after_the_no_bin_file_vanishes_does_not_trash_the_other() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let files = tmp.path().join("files");
+        let kept = files.join("a.txt");
+        let permanent = files.join("b.txt");
+        let bytes = std::fs::read(&kept).unwrap();
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let _guard = crate::trash::override_no_bin_under(permanent.clone());
+        mark_names(&mut app, 0, 0, &["a.txt", "b.txt"]);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        std::fs::remove_file(&permanent).unwrap();
+        confirm_delete(&mut app, &ctx);
+        assert_eq!(std::fs::read(&kept).unwrap(), bytes);
+        assert!(!permanent.exists());
+        drop(_guard);
+    }
+
+    /// After a refresh the dialog is Close, not Yes. Close must not move the
+    /// file that was waiting for a trash.
+    #[test]
+    fn a_close_after_the_no_bin_file_leaves_the_list_does_not_trash_the_other() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let files = tmp.path().join("files");
+        let kept = files.join("a.txt");
+        let permanent = files.join("b.txt");
+        let bytes = std::fs::read(&kept).unwrap();
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let _guard = crate::trash::override_no_bin_under(permanent.clone());
+        mark_names(&mut app, 0, 0, &["a.txt", "b.txt"]);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        std::fs::remove_file(&permanent).unwrap();
+        tab_mut(&mut app, 0, 0).refresh(false);
+        confirm_delete(&mut app, &ctx);
+        assert_eq!(std::fs::read(&kept).unwrap(), bytes);
+        drop(_guard);
     }
 
     /// The original name is taken again. Undo asks with that name, and does not
@@ -15421,6 +15417,108 @@ mod range_selection_tests {
             "replace deleted the file that was there instead of trashing it"
         );
         assert_eq!(std::fs::read(&file).unwrap(), original);
+    }
+
+    /// Replace trashes the file that is there. When that trash fails and the
+    /// name is already empty, the trash copy is not restored over it.
+    #[test]
+    fn a_failed_replace_does_not_restore_when_the_name_is_already_empty() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt"]);
+        let file = tmp.path().join("files").join("a.txt");
+        let original = std::fs::read(&file).unwrap();
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        std::fs::write(&file, b"new").unwrap();
+        undo(&mut app, &ctx);
+        assert!(matches!(app.modal, ModalDialog::TrashRestore { .. }));
+        let _fail = crate::trash::override_fail_gone();
+        click_named(
+            &mut app,
+            &ctx,
+            "바꾸기",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        drop(_fail);
+        assert!(!file.exists(), "the failed trash left the occupant");
+        assert_ne!(
+            std::fs::read(&file).unwrap_or_default(),
+            original,
+            "restore continued after the trash of the occupant failed"
+        );
+    }
+
+    /// Every stored copy is already gone. Undo does not say zero items were restored.
+    #[test]
+    fn undo_of_a_missing_trash_copy_is_not_a_success() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt"]);
+        let file = tmp.path().join("files").join("a.txt");
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        let Some(super::TrashUndoBatch {
+            kind: super::TrashUndoKind::Recorded(items),
+            ..
+        }) = app.trash_undo.last_mut()
+        else {
+            panic!("the trash was not recorded");
+        };
+        std::fs::remove_file(&items[0].stored).unwrap();
+        undo(&mut app, &ctx);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        assert_eq!(app.status_text, i18n.status_restore_already_gone());
+        assert_ne!(app.status_text, i18n.status_restored(0));
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn an_empty_undo_names_trash_rename_and_organize_in_every_language() {
+        use crate::config::Language;
+        use crate::i18n::I18n;
+        let lines = [
+            (
+                Language::Korean,
+                "되돌릴 휴지통 항목, 이름 바꾸기, 정리가 없습니다",
+            ),
+            (
+                Language::English,
+                "Nothing to undo in the trash, renames, or organize",
+            ),
+            (
+                Language::Japanese,
+                "元に戻すごみ箱の項目、名前の変更、整理がありません",
+            ),
+            (
+                Language::ChineseSimplified,
+                "没有可撤销的回收站项目、重命名或整理",
+            ),
+            (
+                Language::Spanish,
+                "No hay nada que deshacer en la papelera, los cambios de nombre o la organización",
+            ),
+            (
+                Language::German,
+                "Nichts zum Rückgängigmachen im Papierkorb, bei Umbenennungen oder beim Aufräumen",
+            ),
+        ];
+        for (lang, text) in lines {
+            assert_eq!(I18n::new(lang).status_nothing_to_undo(), text);
+        }
     }
 
     /// An untracked trash move is not a success, and Ctrl+Z does not undo an
@@ -15493,7 +15591,10 @@ mod range_selection_tests {
             1,
             "one Delete should remove one file from the first window"
         );
-        assert!(second.exists(), "the same Delete also hit the second window");
+        assert!(
+            second.exists(),
+            "the same Delete also hit the second window"
+        );
         {
             let win = &mut app.window_mgr.windows[1];
             win.active_pane = 0;
@@ -15522,8 +15623,14 @@ mod range_selection_tests {
             egui::Modifiers::NONE,
             false,
         );
-        assert!(!files.join("b.txt").exists(), "F8 did not stay in the first window");
-        assert!(second.exists(), "F8 in that frame also hit the second window");
+        assert!(
+            !files.join("b.txt").exists(),
+            "F8 did not stay in the first window"
+        );
+        assert!(
+            second.exists(),
+            "F8 in that frame also hit the second window"
+        );
     }
 
     /// A cut file is still trashed by Delete, and the cut clipboard is cleared.
@@ -15533,7 +15640,13 @@ mod range_selection_tests {
         let ctx = egui::Context::default();
         warm(&mut app, &ctx);
         mark_names(&mut app, 0, 0, &["a.txt"]);
-        press(&mut app, &ctx, Some(egui::Key::F6), egui::Modifiers::NONE, false);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::F6),
+            egui::Modifiers::NONE,
+            false,
+        );
         let clip = crate::file_clipboard::files().unwrap().unwrap();
         assert_eq!(clip.op, crate::file_clipboard::ClipboardOp::Cut);
         press(
@@ -15583,8 +15696,7 @@ mod range_selection_tests {
             .active_tab()
             .current_dir
             .clone();
-        app.window_mgr
-            .create_tab_in_window(0, 0, &other, false);
+        app.window_mgr.create_tab_in_window(0, 0, &other, false);
         app.window_mgr.windows[0].panes[0].active_tab = 0;
         assert_eq!(
             app.window_mgr.windows[0].panes[0].active_tab().current_dir,
