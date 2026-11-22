@@ -4295,7 +4295,7 @@ impl AiCommanderApp {
         let borderless = self.config.layout.borderless_buttons;
         // egui still reports the touch that focus loss never ended. Once the
         // click duration is finite again, a held primary button is a long-touch
-        // for one frame. That frame is closed inside the menu. A secondary
+        // for one frame. That frame does not register a menu. A secondary
         // click still opens it, and a finger the pointer follows may open it.
         let block_leftover_touch_menu = self.leftover_touch_blocks_menu(ctx);
 
@@ -4851,15 +4851,32 @@ impl AiCommanderApp {
                             // miss the row. A secondary click still opens this menu.
                             let menu_blocked = self.list_drag_cancelled
                                 || list_drag_is(&self.list_drag, window_id, pane_idx);
-                            if !menu_blocked
-                                && !Self::leftover_long_touch_without_click(
+                            let secondary_on_row = Self::secondary_click_this_frame(ui, &resp);
+                            // A secondary click on another row is that row's click.
+                            // Registering this menu would let this row take it.
+                            let secondary_click = ui.input(|input| {
+                                input
+                                    .pointer
+                                    .button_clicked(egui::PointerButton::Secondary)
+                            });
+                            let click_on_another_row = secondary_click && !secondary_on_row;
+                            if !(menu_blocked
+                                || Self::leftover_long_touch_without_click(
                                     ui,
                                     &resp,
                                     block_leftover_touch_menu,
                                 )
+                                || click_on_another_row)
                             {
-                                // 버려진 긴 터치 프레임은 바깥 가드가 메뉴 등록을 막는다.
+                                // The guard above keeps the leftover long-touch frame
+                                // from registering a menu.
                                 resp.context_menu(|ui| {
+                                    if secondary_on_row {
+                                        // The right-click opened this menu while the
+                                        // primary press was still a list gesture.
+                                        // That press must not become a drag or a click.
+                                        self.list_press = None;
+                                    }
                                     tab.prepare_context_row(idx);
                                     // One menu for the selection. A folder in that set
                                     // drops file verbs, including when the pointer is on a file.
@@ -7191,7 +7208,7 @@ impl AiCommanderApp {
     /// lasts only until the limit, so a toolbar or dialog button can time out
     /// once `End` has failed to arrive. The finite value would make the next
     /// held frame a long-touch, since `any_touches` stays true.
-    /// [`Self::leftover_touch_blocks_menu`] closes only that long-touch frame.
+    /// That frame does not register a menu.
     /// A secondary click still opens the row and tab menus.
     ///
     /// The saved duration is one value. A viewport writes it back when it no
@@ -7249,7 +7266,22 @@ impl AiCommanderApp {
         blocked && response.long_touched() && !Self::secondary_click_this_frame(ui, response)
     }
 
+    /// A secondary click on this row. A click on another row does not count.
+    ///
+    /// `clicked_by` misses a secondary release that did not set
+    /// [`egui::Response::clicked`] on this widget. `button_clicked` covers
+    /// that release only while the pointer is inside this row.
     fn secondary_click_this_frame(ui: &egui::Ui, response: &egui::Response) -> bool {
+        let pointer_here = ui.input(|input| {
+            input
+                .pointer
+                .interact_pos()
+                .or_else(|| input.pointer.latest_pos())
+                .is_some_and(|pos| response.rect.contains(pos))
+        });
+        if !pointer_here {
+            return false;
+        }
         response.clicked_by(egui::PointerButton::Secondary)
             || ui.input(|input| input.pointer.button_clicked(egui::PointerButton::Secondary))
     }
@@ -21213,6 +21245,223 @@ mod drag_selection_tests {
             "the row menu closed on the frame after the right-click"
         );
         assert_eq!(marked(&app), vec!["0001.txt".to_string()]);
+    }
+
+    /// Hold past the abandoned-touch limit with the primary button still down,
+    /// then right-click `name`. The menu is open and that row is selected.
+    fn open_row_menu_after_abandoned_hold(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        name: egui::Pos2,
+    ) -> f64 {
+        ctx.enable_accesskit();
+        let mut time = ctx.input(|i| i.time);
+        let mut step =
+            |app: &mut AiCommanderApp, events: Vec<egui::Event>, dt: f64, focused: bool| {
+                time += dt;
+                let update = ctx
+                    .run(input_focused(events, time, focused), |ctx| app.frame(ctx))
+                    .platform_output
+                    .accesskit_update
+                    .expect("AccessKit is on");
+                let (delete, _) = menu_names(app, &update);
+                delete
+            };
+        step(
+            app,
+            vec![
+                touch_at(egui::TouchPhase::Start, name),
+                egui::Event::PointerMoved(name),
+                primary_button(name, true),
+            ],
+            0.05,
+            true,
+        );
+        step(app, Vec::new(), 0.2, false);
+        step(
+            app,
+            vec![egui::Event::PointerMoved(name), primary_button(name, true)],
+            0.05,
+            true,
+        );
+        let cap = step(app, vec![egui::Event::PointerMoved(name)], 2.05, true);
+        assert!(!cap, "the abandoned-touch limit frame opened the menu");
+        let next = step(app, vec![egui::Event::PointerMoved(name)], 0.05, true);
+        assert!(
+            !next,
+            "the frame after the abandoned-touch limit opened the menu"
+        );
+        let opened = step(app, secondary_click(name), 0.05, true);
+        assert!(
+            opened,
+            "right-click while primary is held left the row menu closed"
+        );
+        time
+    }
+
+    /// The menu is open and the primary button is still down. Moving past the
+    /// click distance does not start a drag, and the menu stays.
+    #[test]
+    fn a_move_after_the_abandoned_menu_does_not_start_a_drag() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        warm(&mut app, &ctx);
+        let first = entry_index(&app, 0, "0000.txt");
+        let second = entry_index(&app, 0, "0001.txt");
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(first, false, false);
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(second, false, true);
+        let name = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        let mut time = open_row_menu_after_abandoned_hold(&mut app, &ctx, name);
+        assert_eq!(marked(&app), ["0000.txt", "0001.txt"]);
+        let moved = egui::pos2(name.x + 8.0, name.y + 8.0);
+        time += 0.05;
+        let update = ctx
+            .run(
+                input_focused(vec![egui::Event::PointerMoved(moved)], time, true),
+                |ctx| app.frame(ctx),
+            )
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let (delete, _) = menu_names(&app, &update);
+        assert!(delete, "the move past 6px closed the row menu");
+        assert!(
+            app.list_drag.is_none(),
+            "the move past 6px started a list drag"
+        );
+        assert_eq!(marked(&app), ["0000.txt", "0001.txt"]);
+        // The drag blocks the menu on the next frame. That frame stays open too.
+        time += 0.05;
+        let update = ctx
+            .run(input_focused(Vec::new(), time, true), |ctx| app.frame(ctx))
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let (delete, _) = menu_names(&app, &update);
+        assert!(delete, "the frame after the move closed the row menu");
+        assert!(app.list_drag.is_none(), "the next frame kept a list drag");
+    }
+
+    /// Releasing inside the click distance does not reduce the selection the
+    /// right-click kept.
+    ///
+    /// The frame after the right-click still reports `primary_clicked`: the
+    /// secondary press reset egui's click timer, so that release never reaches
+    /// `click_row`. The release that does is the one past the click duration,
+    /// still without leaving the 6px. A new press starts that duration, and
+    /// the primary button comes up on the same frame it runs out, so the
+    /// long-touch does not land first.
+    #[test]
+    fn a_release_after_the_abandoned_menu_keeps_the_selection() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        warm(&mut app, &ctx);
+        let first = entry_index(&app, 0, "0000.txt");
+        let second = entry_index(&app, 0, "0001.txt");
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(first, false, false);
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(second, false, true);
+        let name = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        let mut time = open_row_menu_after_abandoned_hold(&mut app, &ctx, name);
+        assert_eq!(marked(&app), ["0000.txt", "0001.txt"]);
+        time += 0.05;
+        let _ = ctx.run(
+            input_focused(
+                vec![egui::Event::PointerButton {
+                    pos: name,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                time,
+                true,
+            ),
+            |ctx| app.frame(ctx),
+        );
+        assert_eq!(
+            marked(&app),
+            ["0000.txt", "0001.txt"],
+            "pressing again reduced the selection"
+        );
+        time += 1.0;
+        let _ = ctx.run(
+            input_focused(vec![primary_button(name, false)], time, true),
+            |ctx| app.frame(ctx),
+        );
+        assert_eq!(
+            marked(&app),
+            ["0000.txt", "0001.txt"],
+            "releasing inside 6px reduced the selection"
+        );
+        assert!(app.list_drag.is_none(), "the release started a list drag");
+    }
+
+    /// A secondary click on the row above does not count as this row's click.
+    /// The press is 1px inside this row. The click is 6px higher, on the row
+    /// above, still inside egui's click distance. egui would still hand the
+    /// click to this row. The pointer is outside this row, so this row does
+    /// not take it.
+    #[test]
+    fn a_secondary_click_on_another_row_does_not_use_this_rows_exception() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        warm(&mut app, &ctx);
+        let row = row_rect(&mut app, &ctx, "0001.txt");
+        let name = egui::pos2(name_point(row).x, row.top() + 1.0);
+        let other = egui::pos2(name.x, name.y - 6.0);
+        ctx.enable_accesskit();
+        let mut time = ctx.input(|i| i.time);
+        let mut step =
+            |app: &mut AiCommanderApp, events: Vec<egui::Event>, dt: f64, focused: bool| {
+                time += dt;
+                let update = ctx
+                    .run(input_focused(events, time, focused), |ctx| app.frame(ctx))
+                    .platform_output
+                    .accesskit_update
+                    .expect("AccessKit is on");
+                menu_names(app, &update).0
+            };
+        step(
+            &mut app,
+            vec![
+                touch_at(egui::TouchPhase::Start, name),
+                egui::Event::PointerMoved(name),
+                primary_button(name, true),
+            ],
+            0.05,
+            true,
+        );
+        step(&mut app, Vec::new(), 0.2, false);
+        step(
+            &mut app,
+            vec![egui::Event::PointerMoved(name), primary_button(name, true)],
+            0.05,
+            true,
+        );
+        let cap = step(&mut app, vec![egui::Event::PointerMoved(name)], 2.05, true);
+        assert!(!cap, "the abandoned-touch limit frame opened the menu");
+        let mut click = secondary_click(other);
+        click.insert(0, touch_at(egui::TouchPhase::Move, other));
+        let opened = step(&mut app, click, 0.05, true);
+        assert!(
+            !opened,
+            "this row opened its menu for a secondary click on the row above"
+        );
+        assert!(
+            marked(&app).is_empty(),
+            "this row took the click that was on the row above: {:?}",
+            marked(&app)
+        );
     }
 
     /// A `Start` the app does not follow stays in egui. A right-click still
