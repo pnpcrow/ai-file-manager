@@ -473,6 +473,14 @@ pub struct AiCommanderApp {
     /// The press that may become `list_drag`, or a touch scroll.
     /// Held until the button comes up so a long still press stays a click.
     list_press: Option<ListPress>,
+    /// egui time of the latest primary press, per viewport. Later presses in
+    /// the same frame sort after earlier ones. Kept after the release, so a
+    /// later frame can tell which button went down first. `PointerGone` does
+    /// not clear it. A secondary window does not share the root's times.
+    primary_press_at: HashMap<egui::ViewportId, f64>,
+    /// egui time of the latest secondary press, per viewport. Same ordering
+    /// as [`Self::primary_press_at`].
+    secondary_press_at: HashMap<egui::ViewportId, f64>,
     /// A refresh changed the list while the button was still down. Releasing
     /// must not apply the band or clear the restored selection.
     list_drag_cancelled: bool,
@@ -814,6 +822,8 @@ impl AiCommanderApp {
             cut_clear_after_apply: None,
             list_drag: None,
             list_press: None,
+            primary_press_at: HashMap::new(),
+            secondary_press_at: HashMap::new(),
             list_drag_cancelled: false,
             saved_click_duration: None,
             live_touch_ids: HashMap::new(),
@@ -4295,7 +4305,7 @@ impl AiCommanderApp {
         let borderless = self.config.layout.borderless_buttons;
         // egui still reports the touch that focus loss never ended. Once the
         // click duration is finite again, a held primary button is a long-touch
-        // for one frame. That frame is closed inside the menu. A secondary
+        // for one frame. That frame does not register a menu. A secondary
         // click still opens it, and a finger the pointer follows may open it.
         let block_leftover_touch_menu = self.leftover_touch_blocks_menu(ctx);
 
@@ -4402,55 +4412,63 @@ impl AiCommanderApp {
                     }
 
                     // Tab Right-Click Context Menu (Move Tab between Panes / Windows!)
-                    // A leftover touch is not a finger. Close only its long-touch
-                    // frame. A secondary click still opens this menu.
-                    resp.context_menu(|ui| {
-                        if Self::dismiss_leftover_long_touch(ui, &resp, block_leftover_touch_menu) {
-                            return;
-                        }
-                        // One pane has no other pane, so the item is not offered.
-                        if self.config.layout.pane_orientation != PaneOrientation::SinglePane
-                            && ui.button(i18n.move_tab_other_pane()).clicked()
-                        {
-                            move_tab_other_pane = Some(t_idx);
-                            ui.close_menu();
-                        }
-                        if total_windows > 1 {
-                            ui.menu_button(i18n.move_tab_to_window(), |ui| {
-                                for (w_i, w_title) in &window_titles {
-                                    if *w_i != win_idx && ui.button(w_title).clicked() {
-                                        move_tab_target_win = Some((t_idx, *w_i));
-                                        ui.close_menu();
+                    // A leftover touch is not a finger. Its long-touch frame does
+                    // not register a menu: the popup would still be the top hit
+                    // on the next frame and would swallow a real right-click.
+                    // A secondary click still opens this menu.
+                    if !Self::leftover_long_touch_without_click(
+                        ui,
+                        &resp,
+                        block_leftover_touch_menu,
+                    ) {
+                        // 버려진 긴 터치 프레임은 바깥 가드가 메뉴 등록을 막는다.
+                        resp.context_menu(|ui| {
+                            // One pane has no other pane, so the item is not offered.
+                            if self.config.layout.pane_orientation != PaneOrientation::SinglePane
+                                && ui.button(i18n.move_tab_other_pane()).clicked()
+                            {
+                                move_tab_other_pane = Some(t_idx);
+                                ui.close_menu();
+                            }
+                            if total_windows > 1 {
+                                ui.menu_button(i18n.move_tab_to_window(), |ui| {
+                                    for (w_i, w_title) in &window_titles {
+                                        if *w_i != win_idx && ui.button(w_title).clicked() {
+                                            move_tab_target_win = Some((t_idx, *w_i));
+                                            ui.close_menu();
+                                        }
                                     }
-                                }
-                            });
-                        }
-                        if ui.button(i18n.menu_detach_tab()).clicked() {
-                            detach_tab_new_win = Some(t_idx);
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.button(i18n.menu_duplicate_tab()).clicked() {
-                            tab_to_duplicate = Some(tab.current_dir.clone());
-                            ui.close_menu();
-                        }
-                        if ui
-                            .button(if tab.locked {
-                                i18n.menu_unlock_tab()
-                            } else {
-                                i18n.menu_lock_tab()
-                            })
-                            .clicked()
-                        {
-                            tab.locked = !tab.locked;
-                            ui.close_menu();
-                        }
-                        if num_tabs > 1 && !tab.locked && ui.button(i18n.menu_close_tab()).clicked()
-                        {
-                            tab_to_close = Some(t_idx);
-                            ui.close_menu();
-                        }
-                    });
+                                });
+                            }
+                            if ui.button(i18n.menu_detach_tab()).clicked() {
+                                detach_tab_new_win = Some(t_idx);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button(i18n.menu_duplicate_tab()).clicked() {
+                                tab_to_duplicate = Some(tab.current_dir.clone());
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button(if tab.locked {
+                                    i18n.menu_unlock_tab()
+                                } else {
+                                    i18n.menu_lock_tab()
+                                })
+                                .clicked()
+                            {
+                                tab.locked = !tab.locked;
+                                ui.close_menu();
+                            }
+                            if num_tabs > 1
+                                && !tab.locked
+                                && ui.button(i18n.menu_close_tab()).clicked()
+                            {
+                                tab_to_close = Some(t_idx);
+                                ui.close_menu();
+                            }
+                        });
+                    }
                 }
 
                 if explorer_action_button(
@@ -4511,6 +4529,9 @@ impl AiCommanderApp {
             let modal_open = self.modal_open();
             // Read before `tab` borrows this window. A later press only needs the bool.
             let finger = self.live_finger(ui.ctx());
+            let viewport = ui.ctx().viewport_id();
+            let primary_press_at = self.primary_press_at.get(&viewport).copied();
+            let secondary_press_at = self.secondary_press_at.get(&viewport).copied();
             let tab = self.window_mgr.windows[win_idx].panes[pane_idx].active_tab_mut();
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -4799,17 +4820,32 @@ impl AiCommanderApp {
                                 );
                             }
 
+                            // Skip only a primary that went down before the secondary
+                            // button. A primary press that starts afterwards is a
+                            // new click, even while secondary stays down.
+                            // `PointerGone` leaves egui's down flag set, so that
+                            // flag alone cannot decide.
+                            let older_primary = Self::primary_went_down_before_secondary(
+                                ui,
+                                primary_press_at,
+                                secondary_press_at,
+                            );
                             if resp.clicked() {
-                                let mods = ui.input(|i| i.modifiers);
-                                tab.click_row(idx, mods.shift, mods.command);
+                                // The release hit this row. Leaving `row_clicked`
+                                // false would clear the selection as a background click.
                                 row_clicked = true;
                                 activate_this_pane = true;
-                                // A click moves this window's selection. The open preview
-                                // follows only the window that opened it.
-                                // `opener` is already cleared on close; `open` stays so a close that
-                                // forgets the id still cannot load a file.
-                                if self.preview.open && self.preview.opener == Some(window_id) {
-                                    self.preview.load_entry(ctx, entry, false);
+                                if !older_primary {
+                                    let mods = ui.input(|i| i.modifiers);
+                                    tab.click_row(idx, mods.shift, mods.command);
+                                    // A click moves this window's selection. The open preview
+                                    // follows only the window that opened it.
+                                    // `opener` is already cleared on close; `open` stays so a close that
+                                    // forgets the id still cannot load a file.
+                                    if self.preview.open && self.preview.opener == Some(window_id)
+                                    {
+                                        self.preview.load_entry(ctx, entry, false);
+                                    }
                                 }
                             }
 
@@ -4837,20 +4873,54 @@ impl AiCommanderApp {
                             // and the menu's `prepare_context_row` selects an unselected row.
                             // A touch left behind by focus loss is not that finger. After
                             // the abandoned-touch limit the click duration is finite, and
-                            // the next held frame is a long-touch. That frame is closed
-                            // here. A secondary click still opens this menu.
+                            // the next held frame is a long-touch. That frame does not
+                            // register a menu: the popup would stay the top hit and the
+                            // next right-click, with the primary button still down, would
+                            // miss the row. A secondary click still opens this menu.
                             let menu_blocked = self.list_drag_cancelled
                                 || list_drag_is(&self.list_drag, window_id, pane_idx);
-                            if !menu_blocked {
+                            let secondary_on_row = Self::secondary_click_this_frame(ui, &resp);
+                            // A secondary click on another row is that row's click.
+                            // Registering this menu would let this row take it.
+                            let secondary_click = ui.input(|input| {
+                                input
+                                    .pointer
+                                    .button_clicked(egui::PointerButton::Secondary)
+                            });
+                            let click_on_another_row = secondary_click && !secondary_on_row;
+                            if !(menu_blocked
+                                || Self::leftover_long_touch_without_click(
+                                    ui,
+                                    &resp,
+                                    block_leftover_touch_menu,
+                                )
+                                || click_on_another_row)
+                            {
+                                // The guard above keeps the leftover long-touch frame
+                                // from registering a menu.
                                 resp.context_menu(|ui| {
-                                    if Self::dismiss_leftover_long_touch(
-                                        ui,
-                                        &resp,
-                                        block_leftover_touch_menu,
-                                    ) {
-                                        return;
+                                    if secondary_on_row {
+                                        // The right-click opened this menu while the
+                                        // primary press was still a list gesture.
+                                        // That press must not become a drag or a click.
+                                        self.list_press = None;
                                     }
                                     tab.prepare_context_row(idx);
+                                    // One menu for the selection. A folder in that set
+                                    // drops file verbs, including when the pointer is on a file.
+                                    let menu_targets = tab.actionable_paths();
+                                    let selection_has_folder =
+                                        crate::explorer_ui::selection_has_folder(
+                                            &tab.entries,
+                                            &menu_targets,
+                                        );
+                                    let clicked_can_edit = !entry.is_dir
+                                        && matches!(
+                                            entry.category,
+                                            FileCategory::Text
+                                                | FileCategory::Code
+                                                | FileCategory::Document
+                                        );
                                     ui.strong(format!(
                                         "{} {}",
                                         entry.category.icon_glyph(),
@@ -4864,14 +4934,11 @@ impl AiCommanderApp {
                                         ui.close_menu();
                                     }
 
-                                    if !entry.is_dir
-                                        && matches!(
-                                            entry.category,
-                                            FileCategory::Text
-                                                | FileCategory::Code
-                                                | FileCategory::Document
-                                        )
-                                        && ui.button(i18n.fn_f4_edit()).clicked()
+                                    if crate::explorer_ui::show_edit_verb(
+                                        clicked_can_edit,
+                                        selection_has_folder,
+                                        menu_targets.len(),
+                                    ) && ui.button(i18n.fn_f4_edit()).clicked()
                                     {
                                         deferred_actions.push(DeferredPaneAction::OpenPreviewEdit(
                                             entry.clone(),
@@ -4880,7 +4947,12 @@ impl AiCommanderApp {
                                     }
 
                                     // Image Quick Edit Menu directly inside the Right-Click Context Menu!
-                                    if entry.category == FileCategory::Image {
+                                    // A folder in the selection makes this a file-only verb, so it
+                                    // stays off whichever selected row was clicked.
+                                    if crate::explorer_ui::show_file_only_verb(
+                                        entry.category == FileCategory::Image,
+                                        selection_has_folder,
+                                    ) {
                                         if let Some(edit_res) =
                                             render_image_context_menu(ui, &entry.path, &i18n, is_ko)
                                         {
@@ -4908,7 +4980,6 @@ impl AiCommanderApp {
                                     }
 
                                     ui.separator();
-                                    let menu_targets = tab.actionable_paths();
                                     if !menu_targets.is_empty()
                                         && ui.button(i18n.menu_copy()).clicked()
                                     {
@@ -5052,7 +5123,10 @@ impl AiCommanderApp {
                                             ));
                                             ui.close_menu();
                                         }
-                                        if !entry.is_dir {
+                                        if crate::explorer_ui::show_file_only_verb(
+                                            !entry.is_dir,
+                                            selection_has_folder,
+                                        ) {
                                             if ui.button(i18n.tool_checksums()).clicked() {
                                                 deferred_actions.push(
                                                     DeferredPaneAction::ShowChecksums(
@@ -5846,6 +5920,11 @@ impl AiCommanderApp {
                                 }
                                 RestoreOver::Changed => {
                                     pending.insert(0, item);
+                                    // The name is a different file. Drop the
+                                    // permanent question and the old id. Stamping
+                                    // the new file would let the next Yes delete it.
+                                    ask_permanent = false;
+                                    occupant = None;
                                     self.status_text = i18n.status_delete_not_same(1);
                                 }
                                 RestoreOver::Failed => {
@@ -6197,6 +6276,8 @@ impl AiCommanderApp {
         self.abandoned_touch_ids.remove(&viewport);
         self.abandoned_since.remove(&viewport);
         self.pointer_touch_ids.remove(&viewport);
+        self.primary_press_at.remove(&viewport);
+        self.secondary_press_at.remove(&viewport);
     }
 
     /// Secondary viewports that are about to disappear: every closed child,
@@ -6363,6 +6444,9 @@ impl AiCommanderApp {
             ctx.show_viewport_immediate(vp_id, builder, |ctx, _class| {
                 // Focus can arrive in this pass, after the copy above.
                 self.sync_touch_menu_delay(ctx);
+                // This viewport's own input. The root pass already stored its
+                // times and must not be the record this window judges with.
+                self.note_pointer_press_times(ctx);
                 if focus {
                     self.bring_forward(ctx);
                 }
@@ -7157,7 +7241,7 @@ impl AiCommanderApp {
     /// lasts only until the limit, so a toolbar or dialog button can time out
     /// once `End` has failed to arrive. The finite value would make the next
     /// held frame a long-touch, since `any_touches` stays true.
-    /// [`Self::leftover_touch_blocks_menu`] closes only that long-touch frame.
+    /// That frame does not register a menu.
     /// A secondary click still opens the row and tab menus.
     ///
     /// The saved duration is one value. A viewport writes it back when it no
@@ -7194,27 +7278,45 @@ impl AiCommanderApp {
     }
 
     /// `any_touches` is still true, and the id the pointer follows is not a
-    /// live finger. Callers still register `context_menu`: that registration
-    /// opens on a long-touch and on a real secondary click. Only the
-    /// long-touch frame is closed, so a right-click keeps working.
+    /// live finger. The long-touch frame of that leftover touch must not
+    /// register `context_menu`. A real secondary click still does.
     fn leftover_touch_blocks_menu(&self, ctx: &egui::Context) -> bool {
         ctx.input(|input| input.any_touches()) && !self.live_finger(ctx)
     }
 
-    /// Close the menu a leftover long-touch just opened. A secondary click
-    /// in the same frame is a real right-click and stays open.
-    fn dismiss_leftover_long_touch(
-        ui: &mut egui::Ui,
+    /// The leftover long-touch frame, with no secondary click on it.
+    ///
+    /// Registering the menu on that frame builds a popup. egui hit-tests the
+    /// widgets from the previous frame, so the popup is still on top when the
+    /// primary button is held and the next frame right-clicks the same row.
+    /// `button_clicked` covers a secondary release that did not set
+    /// [`egui::Response::clicked`] on this widget.
+    fn leftover_long_touch_without_click(
+        ui: &egui::Ui,
         response: &egui::Response,
         blocked: bool,
     ) -> bool {
-        let right_click = response.clicked_by(egui::PointerButton::Secondary);
-        if blocked && response.long_touched() && !right_click {
-            ui.close_menu();
-            true
-        } else {
-            false
+        blocked && response.long_touched() && !Self::secondary_click_this_frame(ui, response)
+    }
+
+    /// A secondary click on this row. A click on another row does not count.
+    ///
+    /// `clicked_by` misses a secondary release that did not set
+    /// [`egui::Response::clicked`] on this widget. `button_clicked` covers
+    /// that release only while the pointer is inside this row.
+    fn secondary_click_this_frame(ui: &egui::Ui, response: &egui::Response) -> bool {
+        let pointer_here = ui.input(|input| {
+            input
+                .pointer
+                .interact_pos()
+                .or_else(|| input.pointer.latest_pos())
+                .is_some_and(|pos| response.rect.contains(pos))
+        });
+        if !pointer_here {
+            return false;
         }
+        response.clicked_by(egui::PointerButton::Secondary)
+            || ui.input(|input| input.pointer.button_clicked(egui::PointerButton::Secondary))
     }
 
     /// Another viewport still uses the infinite click, so the saved duration
@@ -7386,7 +7488,67 @@ impl AiCommanderApp {
     }
 
     /// One frame of the app; [`eframe::App::update`] without the frame handle.
+    /// Remember which button went down first, for this viewport only.
+    /// A later press in this frame sorts after an earlier one. Release and
+    /// `PointerGone` leave the times.
+    fn note_pointer_press_times(&mut self, ctx: &egui::Context) {
+        let viewport = ctx.viewport_id();
+        let mut primary = self.primary_press_at.get(&viewport).copied();
+        let mut secondary = self.secondary_press_at.get(&viewport).copied();
+        ctx.input(|input| {
+            let mut step = 0.0_f64;
+            for event in &input.events {
+                let egui::Event::PointerButton {
+                    button,
+                    pressed: true,
+                    ..
+                } = event
+                else {
+                    continue;
+                };
+                step += 1.0e-6;
+                let at = input.time + step;
+                match button {
+                    egui::PointerButton::Primary => primary = Some(at),
+                    egui::PointerButton::Secondary => secondary = Some(at),
+                    _ => {}
+                }
+            }
+        });
+        if let Some(at) = primary {
+            self.primary_press_at.insert(viewport, at);
+        }
+        if let Some(at) = secondary {
+            self.secondary_press_at.insert(viewport, at);
+        }
+    }
+
+    /// The primary button went down before the secondary button.
+    /// A primary press that starts later is a new list click.
+    ///
+    /// `clicked()` is a primary click, and every primary press is recorded
+    /// from the same events. A secondary press on this frame is already in
+    /// the time comparison, so it is not a separate reason to skip the click.
+    fn primary_went_down_before_secondary(
+        ui: &egui::Ui,
+        primary_press_at: Option<f64>,
+        secondary_press_at: Option<f64>,
+    ) -> bool {
+        let secondary_involved = ui.input(|input| {
+            input.pointer.button_pressed(egui::PointerButton::Secondary)
+                || input.pointer.button_down(egui::PointerButton::Secondary)
+        });
+        if !secondary_involved {
+            return false;
+        }
+        matches!(
+            (primary_press_at, secondary_press_at),
+            (Some(primary), Some(secondary)) if primary < secondary
+        )
+    }
+
     fn frame(&mut self, ctx: &egui::Context) {
+        self.note_pointer_press_times(ctx);
         self.sync_touch_menu_delay(ctx);
         // The built-in light or dark theme follows the system's setting, if chosen.
         let system_change = crate::theme::system_theme_change(&self.config, ctx.system_theme());
@@ -14340,6 +14502,275 @@ mod range_selection_tests {
         assert!(tmp.path().join("files").join("a.txt").is_file());
     }
 
+    fn row_menu_labels(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+    ) -> std::collections::BTreeSet<String> {
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let image = format!("🎨 {}", i18n.image_quick_edit());
+        let wanted = [
+            i18n.fn_preview().to_string(),
+            i18n.fn_f4_edit().to_string(),
+            i18n.menu_copy().to_string(),
+            i18n.menu_cut().to_string(),
+            i18n.menu_paste().to_string(),
+            i18n.menu_copy_to_other_tab().to_string(),
+            i18n.menu_move_to_other_tab().to_string(),
+            i18n.dlg_rename().to_string(),
+            i18n.fn_f8_delete().to_string(),
+            i18n.tty_new_in_current_dir().to_string(),
+            i18n.menu_zip().to_string(),
+            i18n.menu_unzip().to_string(),
+            i18n.menu_combine().to_string(),
+            i18n.tool_checksums().to_string(),
+            i18n.tool_split().to_string(),
+            image,
+        ];
+        let update = tree(app, ctx);
+        update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| {
+                if node.role() != egui::accesskit::Role::Button {
+                    return None;
+                }
+                let name = node.name()?.to_string();
+                wanted.iter().any(|item| item == &name).then_some(name)
+            })
+            .collect()
+    }
+
+    fn mark_only(app: &mut AiCommanderApp, names: &[&str]) {
+        tab_mut(app, 0, 0).marked_paths.clear();
+        mark_names(app, 0, 0, names);
+    }
+
+    fn close_row_menu(app: &mut AiCommanderApp, ctx: &egui::Context) {
+        press(
+            app,
+            ctx,
+            Some(egui::Key::Escape),
+            egui::Modifiers::NONE,
+            false,
+        );
+    }
+
+    /// Files, folders, and a mix each keep their own row menu. A mix is the same
+    /// menu on the file and on the folder: file-only commands stay off.
+    #[test]
+    fn row_menu_items_follow_files_folders_and_a_mix() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let files = tmp.path().join("files");
+        std::fs::create_dir(files.join("sub")).unwrap();
+        std::fs::write(files.join("pic.png"), b"png").unwrap();
+        app.config.layout.show_toolbar = false;
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(false);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let image = format!("🎨 {}", i18n.image_quick_edit());
+        let preview = i18n.fn_preview();
+        let edit = i18n.fn_f4_edit();
+        let copy = i18n.menu_copy();
+        let cut = i18n.menu_cut();
+        let paste = i18n.menu_paste();
+        let rename = i18n.dlg_rename();
+        let delete = i18n.fn_f8_delete();
+        let terminal = i18n.tty_new_in_current_dir();
+        let zip = i18n.menu_zip();
+        let checksums = i18n.tool_checksums();
+        let split = i18n.tool_split();
+
+        let set = |names: &[&str]| -> std::collections::BTreeSet<String> {
+            names.iter().map(|name| (*name).to_string()).collect()
+        };
+        let files_only = set(&[
+            preview, edit, copy, cut, paste, rename, delete, terminal, zip, checksums, split,
+        ]);
+        let image_only = set(&[
+            preview,
+            image.as_str(),
+            copy,
+            cut,
+            paste,
+            rename,
+            delete,
+            terminal,
+            zip,
+            checksums,
+            split,
+        ]);
+        let folders_only = set(&[preview, copy, cut, paste, rename, delete, terminal, zip]);
+        let mixed = set(&[preview, copy, cut, paste, delete, terminal, zip]);
+
+        mark_only(&mut app, &["a.txt"]);
+        right_click_row(&mut app, &ctx, "a.txt");
+        assert_eq!(row_menu_labels(&mut app, &ctx), files_only, "file menu");
+
+        close_row_menu(&mut app, &ctx);
+        mark_only(&mut app, &["pic.png"]);
+        right_click_row(&mut app, &ctx, "pic.png");
+        assert_eq!(row_menu_labels(&mut app, &ctx), image_only, "image menu");
+
+        close_row_menu(&mut app, &ctx);
+        mark_only(&mut app, &["sub"]);
+        right_click_row(&mut app, &ctx, "sub");
+        assert_eq!(row_menu_labels(&mut app, &ctx), folders_only, "folder menu");
+
+        close_row_menu(&mut app, &ctx);
+        mark_only(&mut app, &["a.txt", "sub"]);
+        right_click_row(&mut app, &ctx, "a.txt");
+        let from_file = row_menu_labels(&mut app, &ctx);
+        assert_eq!(from_file, mixed, "mixed menu on the file");
+        close_row_menu(&mut app, &ctx);
+        right_click_row(&mut app, &ctx, "sub");
+        let from_folder = row_menu_labels(&mut app, &ctx);
+        assert_eq!(
+            from_folder, mixed,
+            "mixed menu on the folder differed from the file"
+        );
+        let mut kept = marked(&app, 0, 0);
+        kept.sort();
+        assert_eq!(kept, ["a.txt", "sub"]);
+
+        close_row_menu(&mut app, &ctx);
+        mark_only(&mut app, &["pic.png", "sub"]);
+        right_click_row(&mut app, &ctx, "pic.png");
+        assert_eq!(
+            row_menu_labels(&mut app, &ctx),
+            mixed,
+            "mixed menu on the image"
+        );
+    }
+
+    fn menu_button_count(app: &mut AiCommanderApp, ctx: &egui::Context, name: &str) -> usize {
+        let update = tree(app, ctx);
+        update
+            .nodes
+            .iter()
+            .filter(|(_, node)| {
+                node.role() == egui::accesskit::Role::Button && node.name() == Some(name)
+            })
+            .count()
+    }
+
+    /// Two panes offer the other-tab copy and move once, on a file row and on
+    /// a folder row of the same mixed selection.
+    #[test]
+    fn a_mixed_selection_offers_the_same_other_tab_buttons_on_either_row() {
+        let (tmp, mut app) = sample(PaneOrientation::HorizontalDual);
+        let files = tmp.path().join("files");
+        std::fs::create_dir(files.join("sub")).unwrap();
+        let dest = tmp.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(dest, false);
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(false);
+        app.config.layout.show_toolbar = false;
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let copy = i18n.menu_copy_to_other_tab();
+        let mov = i18n.menu_move_to_other_tab();
+        mark_only(&mut app, &["a.txt", "sub"]);
+        right_click_row(&mut app, &ctx, "a.txt");
+        let file_copy = menu_button_count(&mut app, &ctx, copy);
+        let file_move = menu_button_count(&mut app, &ctx, mov);
+        close_row_menu(&mut app, &ctx);
+        right_click_row(&mut app, &ctx, "sub");
+        let folder_copy = menu_button_count(&mut app, &ctx, copy);
+        let folder_move = menu_button_count(&mut app, &ctx, mov);
+        assert_eq!(
+            (file_copy, file_move),
+            (folder_copy, folder_move),
+            "the other-tab buttons changed with the clicked row"
+        );
+        assert_eq!(
+            (file_copy, file_move),
+            (1, 1),
+            "a mixed selection in two panes did not offer both other-tab buttons"
+        );
+    }
+
+    /// A right-click outside the selection replaces it. Edit and checksums
+    /// follow that one row, even when the old selection was a mix.
+    #[test]
+    fn a_right_click_outside_a_mix_uses_that_row_for_edit_and_checksums() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        std::fs::create_dir(tmp.path().join("files").join("sub")).unwrap();
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(false);
+        app.config.layout.show_toolbar = false;
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let edit = i18n.fn_f4_edit();
+        let checksums = i18n.tool_checksums();
+        mark_only(&mut app, &["a.txt", "sub"]);
+        right_click_row(&mut app, &ctx, "a.txt");
+        let mixed = row_menu_labels(&mut app, &ctx);
+        assert!(
+            !mixed.contains(edit),
+            "the mix still offered edit before the outside click"
+        );
+        assert!(
+            !mixed.contains(checksums),
+            "the mix still offered checksums before the outside click"
+        );
+        close_row_menu(&mut app, &ctx);
+        right_click_row(&mut app, &ctx, "b.txt");
+        assert_eq!(
+            marked(&app, 0, 0),
+            ["b.txt"],
+            "the outside right-click kept the mixed selection"
+        );
+        let alone = row_menu_labels(&mut app, &ctx);
+        assert!(
+            alone.contains(edit),
+            "edit did not come back for the one text file"
+        );
+        assert!(
+            alone.contains(checksums),
+            "checksums did not come back for the one file"
+        );
+    }
+
+    /// Edit leaves the menu after 15 items, and stays at 15. Copy and delete stay.
+    #[test]
+    fn edit_leaves_the_row_menu_after_fifteen_files() {
+        let edit_at = |count: usize| {
+            let (_tmp, mut app) = many(count);
+            app.config.layout.show_toolbar = false;
+            let ctx = egui::Context::default();
+            warm(&mut app, &ctx);
+            let names: Vec<String> = tab(&app, 0, 0)
+                .entries
+                .iter()
+                .filter(|entry| entry.name != "..")
+                .map(|entry| entry.name.clone())
+                .collect();
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            mark_names(&mut app, 0, 0, &refs);
+            right_click_row(&mut app, &ctx, "0000.txt");
+            let labels = row_menu_labels(&mut app, &ctx);
+            let i18n = crate::i18n::I18n::new(app.config.language);
+            (
+                labels.contains(i18n.fn_f4_edit()),
+                labels.contains(i18n.menu_copy()),
+                labels.contains(i18n.fn_f8_delete()),
+                labels.contains(i18n.dlg_rename()),
+            )
+        };
+        assert_eq!(edit_at(15), (true, true, true, false), "15 text files");
+        assert_eq!(edit_at(16), (false, true, true, false), "16 text files");
+    }
+
     /// Ctrl+click on `..` does not toggle or clear the selection, and the focus stays.
     #[test]
     fn ctrl_click_on_the_parent_keeps_the_selection() {
@@ -16055,6 +16486,217 @@ mod range_selection_tests {
         assert_eq!(std::fs::read(&stored).unwrap(), original);
         let i18n = crate::i18n::I18n::new(app.config.language);
         assert_eq!(app.status_text, i18n.status_delete_not_same(1));
+    }
+
+    /// Yes on a replaced name closes the permanent question and forgets the old
+    /// id. A second confirm still does not delete the new folder.
+    #[test]
+    fn a_changed_restore_name_drops_the_permanent_question() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt"]);
+        let file = tmp.path().join("files").join("a.txt");
+        let original = std::fs::read(&file).unwrap();
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        std::fs::write(&file, b"occupant").unwrap();
+        undo(&mut app, &ctx);
+        let stored = trash_copy(&app);
+        let _no_bin = crate::trash::override_no_bin_under(file.clone());
+        click_named(
+            &mut app,
+            &ctx,
+            "바꾸기",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        plant_unseen_folder(&file);
+        click_named(
+            &mut app,
+            &ctx,
+            "예",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        match &app.modal {
+            ModalDialog::TrashRestore {
+                ask_permanent,
+                occupant,
+                ..
+            } => {
+                assert!(
+                    !ask_permanent,
+                    "the permanent question stayed after the name changed"
+                );
+                assert!(
+                    occupant.is_none(),
+                    "the old file id stayed after the name changed"
+                );
+            }
+            other => panic!("the restore question closed: {other:?}"),
+        }
+        assert_eq!(std::fs::read(file.join("keep.txt")).unwrap(), b"folder");
+        assert_eq!(std::fs::read(&stored).unwrap(), original);
+        click_named(
+            &mut app,
+            &ctx,
+            "바꾸기",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(std::fs::read(file.join("keep.txt")).unwrap(), b"folder");
+        assert_eq!(std::fs::read(&stored).unwrap(), original);
+        match &app.modal {
+            ModalDialog::TrashRestore {
+                ask_permanent,
+                occupant,
+                ..
+            } => {
+                assert!(!ask_permanent, "the second confirm asked to delete");
+                assert!(
+                    occupant.is_none(),
+                    "the second confirm recorded the new file"
+                );
+            }
+            other => panic!("the restore question closed: {other:?}"),
+        }
+    }
+
+    fn restore_queue(
+        app: &AiCommanderApp,
+    ) -> (
+        bool,
+        Option<crate::fs_engine::EntryStamp>,
+        Vec<crate::trash::Trashed>,
+    ) {
+        match &app.modal {
+            ModalDialog::TrashRestore {
+                ask_permanent,
+                occupant,
+                pending,
+            } => (*ask_permanent, occupant.clone(), pending.clone()),
+            other => panic!("the restore question is not open: {other:?}"),
+        }
+    }
+
+    /// Two names are waiting. The first name changes, then skip and cancel each
+    /// leave that new file and its trash copy. After skip, replacing the next
+    /// name does not touch the path that changed.
+    #[test]
+    fn a_changed_name_stays_when_the_queue_skips_or_cancels() {
+        fn open_two(tmp: &std::path::Path, app: &mut AiCommanderApp, ctx: &egui::Context) {
+            warm(app, ctx);
+            mark_names(app, 0, 0, &["a.txt", "b.txt"]);
+            press(
+                app,
+                ctx,
+                Some(egui::Key::Delete),
+                egui::Modifiers::NONE,
+                false,
+            );
+            std::fs::write(tmp.join("files").join("a.txt"), b"occ-a").unwrap();
+            std::fs::write(tmp.join("files").join("b.txt"), b"occ-b").unwrap();
+            undo(app, ctx);
+        }
+
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        open_two(tmp.path(), &mut app, &ctx);
+        let (_ask, _occupant, pending) = restore_queue(&app);
+        assert_eq!(pending.len(), 2, "the queue did not hold both names");
+        let first = pending[0].original.clone();
+        let first_copy = pending[0].stored.clone();
+        let first_bytes = std::fs::read(&first_copy).unwrap();
+        let second = pending[1].original.clone();
+        let second_bytes = std::fs::read(&pending[1].stored).unwrap();
+        assert_ne!(first, second);
+        plant_unseen_folder(&first);
+        click_named(
+            &mut app,
+            &ctx,
+            "바꾸기",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        let (ask, occupant, pending) = restore_queue(&app);
+        assert!(!ask, "the changed name kept the permanent question");
+        assert!(occupant.is_none(), "the changed name kept the old id");
+        assert_eq!(pending.len(), 2);
+        assert_eq!(std::fs::read(first.join("keep.txt")).unwrap(), b"folder");
+        assert_eq!(std::fs::read(&first_copy).unwrap(), first_bytes);
+        click_named(
+            &mut app,
+            &ctx,
+            "건너뛰기",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        let (ask, _, pending) = restore_queue(&app);
+        assert!(!ask);
+        assert_eq!(pending.len(), 1, "skip did not move to the next name");
+        assert_eq!(pending[0].original, second);
+        assert_eq!(std::fs::read(first.join("keep.txt")).unwrap(), b"folder");
+        assert_eq!(std::fs::read(&first_copy).unwrap(), first_bytes);
+        click_named(
+            &mut app,
+            &ctx,
+            "바꾸기",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(
+            std::fs::read(&second).unwrap(),
+            second_bytes,
+            "the next replace did not put the second name back"
+        );
+        assert_eq!(
+            std::fs::read(first.join("keep.txt")).unwrap(),
+            b"folder",
+            "the next replace touched the name that had changed"
+        );
+        assert_eq!(std::fs::read(&first_copy).unwrap(), first_bytes);
+
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        open_two(tmp.path(), &mut app, &ctx);
+        let (_, _, pending) = restore_queue(&app);
+        let first = pending[0].original.clone();
+        let first_copy = pending[0].stored.clone();
+        let first_bytes = std::fs::read(&first_copy).unwrap();
+        let second = pending[1].original.clone();
+        let second_occupant = std::fs::read(&second).unwrap();
+        plant_unseen_folder(&first);
+        click_named(
+            &mut app,
+            &ctx,
+            "바꾸기",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        click_named(
+            &mut app,
+            &ctx,
+            "취소",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert!(
+            matches!(app.modal, ModalDialog::None),
+            "cancel left the restore question open"
+        );
+        assert_eq!(std::fs::read(first.join("keep.txt")).unwrap(), b"folder");
+        assert_eq!(std::fs::read(&first_copy).unwrap(), first_bytes);
+        assert_eq!(
+            std::fs::read(&second).unwrap(),
+            second_occupant,
+            "cancel replaced the next name"
+        );
     }
 
     /// Replace would trash whatever is at the name. A folder that appeared
@@ -18612,6 +19254,15 @@ mod drag_selection_tests {
         }
     }
 
+    fn secondary_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
     /// Press, then move. The button stays down. `touch` sends [`egui::Event::Touch`]
     /// on the press and on every move. `hold` is how long the press sits still
     /// before the first move.
@@ -20623,6 +21274,879 @@ mod drag_selection_tests {
         );
     }
 
+    /// After the abandoned-touch limit the primary button is still down on the
+    /// same row. A right-click opens that row's menu and keeps it open. The
+    /// leftover long-touch frame itself stays closed, and the hold does not
+    /// select the row before the click.
+    #[test]
+    fn a_right_click_while_primary_is_held_after_the_abandoned_limit_opens_the_row_menu() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        warm(&mut app, &ctx);
+        let name = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        ctx.enable_accesskit();
+        let mut time = ctx.input(|i| i.time);
+        let mut step =
+            |app: &mut AiCommanderApp, events: Vec<egui::Event>, dt: f64, focused: bool| {
+                time += dt;
+                let update = ctx
+                    .run(input_focused(events, time, focused), |ctx| app.frame(ctx))
+                    .platform_output
+                    .accesskit_update
+                    .expect("AccessKit is on");
+                let (delete, _) = menu_names(app, &update);
+                delete
+            };
+        step(
+            &mut app,
+            vec![
+                touch_at(egui::TouchPhase::Start, name),
+                egui::Event::PointerMoved(name),
+                primary_button(name, true),
+            ],
+            0.05,
+            true,
+        );
+        step(&mut app, Vec::new(), 0.2, false);
+        step(
+            &mut app,
+            vec![egui::Event::PointerMoved(name), primary_button(name, true)],
+            0.05,
+            true,
+        );
+        let cap = step(&mut app, vec![egui::Event::PointerMoved(name)], 2.05, true);
+        assert!(!cap, "the abandoned-touch limit frame opened the menu");
+        let next = step(&mut app, vec![egui::Event::PointerMoved(name)], 0.05, true);
+        assert!(
+            !next,
+            "the frame after the abandoned-touch limit opened the menu"
+        );
+        assert_eq!(marked(&app), Vec::<String>::new());
+        assert!(
+            ctx.input(|input| input.pointer.primary_down()),
+            "the primary button came up before the right-click"
+        );
+        assert!(
+            ctx.input(|input| input.any_touches()),
+            "the leftover touch was cleared before the right-click"
+        );
+        let opened = step(&mut app, secondary_click(name), 0.05, true);
+        assert!(
+            opened,
+            "right-click while primary is held left the row menu closed"
+        );
+        assert_eq!(marked(&app), vec!["0001.txt".to_string()]);
+        assert!(
+            ctx.input(|input| input.pointer.primary_down()),
+            "the right-click released the primary button"
+        );
+        let kept = step(&mut app, vec![egui::Event::PointerMoved(name)], 0.05, true);
+        assert!(
+            kept,
+            "the row menu closed on the frame after the right-click"
+        );
+        assert_eq!(marked(&app), vec!["0001.txt".to_string()]);
+    }
+
+    /// Hold past the abandoned-touch limit with the primary button still down,
+    /// then right-click `name`. The menu is open and that row is selected.
+    fn open_row_menu_after_abandoned_hold(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        name: egui::Pos2,
+    ) -> f64 {
+        ctx.enable_accesskit();
+        let mut time = ctx.input(|i| i.time);
+        let mut step =
+            |app: &mut AiCommanderApp, events: Vec<egui::Event>, dt: f64, focused: bool| {
+                time += dt;
+                let update = ctx
+                    .run(input_focused(events, time, focused), |ctx| app.frame(ctx))
+                    .platform_output
+                    .accesskit_update
+                    .expect("AccessKit is on");
+                let (delete, _) = menu_names(app, &update);
+                delete
+            };
+        step(
+            app,
+            vec![
+                touch_at(egui::TouchPhase::Start, name),
+                egui::Event::PointerMoved(name),
+                primary_button(name, true),
+            ],
+            0.05,
+            true,
+        );
+        step(app, Vec::new(), 0.2, false);
+        step(
+            app,
+            vec![egui::Event::PointerMoved(name), primary_button(name, true)],
+            0.05,
+            true,
+        );
+        let cap = step(app, vec![egui::Event::PointerMoved(name)], 2.05, true);
+        assert!(!cap, "the abandoned-touch limit frame opened the menu");
+        let next = step(app, vec![egui::Event::PointerMoved(name)], 0.05, true);
+        assert!(
+            !next,
+            "the frame after the abandoned-touch limit opened the menu"
+        );
+        let opened = step(app, secondary_click(name), 0.05, true);
+        assert!(
+            opened,
+            "right-click while primary is held left the row menu closed"
+        );
+        time
+    }
+
+    /// The menu is open and the primary button is still down. Moving past the
+    /// click distance does not start a drag, and the menu stays.
+    #[test]
+    fn a_move_after_the_abandoned_menu_does_not_start_a_drag() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        warm(&mut app, &ctx);
+        let first = entry_index(&app, 0, "0000.txt");
+        let second = entry_index(&app, 0, "0001.txt");
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(first, false, false);
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(second, false, true);
+        let name = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        let mut time = open_row_menu_after_abandoned_hold(&mut app, &ctx, name);
+        assert_eq!(marked(&app), ["0000.txt", "0001.txt"]);
+        let moved = egui::pos2(name.x + 8.0, name.y + 8.0);
+        time += 0.05;
+        let update = ctx
+            .run(
+                input_focused(vec![egui::Event::PointerMoved(moved)], time, true),
+                |ctx| app.frame(ctx),
+            )
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let (delete, _) = menu_names(&app, &update);
+        assert!(delete, "the move past 6px closed the row menu");
+        assert!(
+            app.list_drag.is_none(),
+            "the move past 6px started a list drag"
+        );
+        assert_eq!(marked(&app), ["0000.txt", "0001.txt"]);
+        // The drag blocks the menu on the next frame. That frame stays open too.
+        time += 0.05;
+        let update = ctx
+            .run(input_focused(Vec::new(), time, true), |ctx| app.frame(ctx))
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let (delete, _) = menu_names(&app, &update);
+        assert!(delete, "the frame after the move closed the row menu");
+        assert!(app.list_drag.is_none(), "the next frame kept a list drag");
+    }
+
+    /// Releasing inside the click distance does not reduce the selection the
+    /// right-click kept.
+    ///
+    /// The frame after the right-click still reports `primary_clicked`: the
+    /// secondary press reset egui's click timer, so that release never reaches
+    /// `click_row`. The release that does is the one past the click duration,
+    /// still without leaving the 6px. A new press starts that duration, and
+    /// the primary button comes up on the same frame it runs out, so the
+    /// long-touch does not land first.
+    #[test]
+    fn a_release_after_the_abandoned_menu_keeps_the_selection() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        warm(&mut app, &ctx);
+        let first = entry_index(&app, 0, "0000.txt");
+        let second = entry_index(&app, 0, "0001.txt");
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(first, false, false);
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(second, false, true);
+        let name = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        let mut time = open_row_menu_after_abandoned_hold(&mut app, &ctx, name);
+        assert_eq!(marked(&app), ["0000.txt", "0001.txt"]);
+        time += 0.05;
+        let _ = ctx.run(
+            input_focused(
+                vec![egui::Event::PointerButton {
+                    pos: name,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                time,
+                true,
+            ),
+            |ctx| app.frame(ctx),
+        );
+        assert_eq!(
+            marked(&app),
+            ["0000.txt", "0001.txt"],
+            "pressing again reduced the selection"
+        );
+        time += 1.0;
+        let _ = ctx.run(
+            input_focused(vec![primary_button(name, false)], time, true),
+            |ctx| app.frame(ctx),
+        );
+        assert_eq!(
+            marked(&app),
+            ["0000.txt", "0001.txt"],
+            "releasing inside 6px reduced the selection"
+        );
+        assert!(app.list_drag.is_none(), "the release started a list drag");
+    }
+
+    /// Two selected files, primary still down, past the abandoned-touch limit.
+    /// The row menu stays closed. Returns the clock and the point on `0001.txt`.
+    fn two_files_held_past_the_abandoned_limit(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+    ) -> (f64, egui::Pos2) {
+        let first = entry_index(app, 0, "0000.txt");
+        let second = entry_index(app, 0, "0001.txt");
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(first, false, false);
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(second, false, true);
+        let name = name_point(row_rect(app, ctx, "0001.txt"));
+        ctx.enable_accesskit();
+        let mut time = ctx.input(|i| i.time);
+        let mut step =
+            |app: &mut AiCommanderApp, events: Vec<egui::Event>, dt: f64, focused: bool| {
+                time += dt;
+                let update = ctx
+                    .run(input_focused(events, time, focused), |ctx| app.frame(ctx))
+                    .platform_output
+                    .accesskit_update
+                    .expect("AccessKit is on");
+                menu_names(app, &update).0
+            };
+        step(
+            app,
+            vec![
+                touch_at(egui::TouchPhase::Start, name),
+                egui::Event::PointerMoved(name),
+                primary_button(name, true),
+            ],
+            0.05,
+            true,
+        );
+        step(app, Vec::new(), 0.2, false);
+        step(
+            app,
+            vec![egui::Event::PointerMoved(name), primary_button(name, true)],
+            0.05,
+            true,
+        );
+        let cap = step(app, vec![egui::Event::PointerMoved(name)], 2.05, true);
+        assert!(!cap, "the abandoned-touch limit frame opened the menu");
+        let next = step(app, vec![egui::Event::PointerMoved(name)], 0.05, true);
+        assert!(
+            !next,
+            "the frame after the abandoned-touch limit opened the menu"
+        );
+        assert_eq!(marked(app), ["0000.txt", "0001.txt"]);
+        (time, name)
+    }
+
+    /// Press only the secondary button, then release primary on the next frame.
+    /// The two-file selection stays, and the menu stays closed.
+    #[test]
+    fn a_secondary_press_then_primary_release_keeps_both_files() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        warm(&mut app, &ctx);
+        let (mut time, name) = two_files_held_past_the_abandoned_limit(&mut app, &ctx);
+        let mut step = |app: &mut AiCommanderApp, events: Vec<egui::Event>| {
+            time += 0.05;
+            let update = ctx
+                .run(input_focused(events, time, true), |ctx| app.frame(ctx))
+                .platform_output
+                .accesskit_update
+                .expect("AccessKit is on");
+            menu_names(app, &update).0
+        };
+        let pressed = step(&mut app, vec![secondary_button(name, true)]);
+        assert!(!pressed, "pressing secondary opened the row menu");
+        assert_eq!(marked(&app), ["0000.txt", "0001.txt"]);
+        let released = step(&mut app, vec![primary_button(name, false)]);
+        assert!(
+            !released,
+            "releasing primary on the next frame opened the row menu"
+        );
+        assert_eq!(
+            marked(&app),
+            ["0000.txt", "0001.txt"],
+            "releasing primary on the next frame reduced the selection"
+        );
+    }
+
+    /// Secondary press and primary release in one frame. The selection stays
+    /// two files, and the menu stays closed.
+    #[test]
+    fn a_secondary_press_and_primary_release_on_one_frame_keeps_both_files() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        warm(&mut app, &ctx);
+        let (mut time, name) = two_files_held_past_the_abandoned_limit(&mut app, &ctx);
+        time += 0.05;
+        let update = ctx
+            .run(
+                input_focused(
+                    vec![secondary_button(name, true), primary_button(name, false)],
+                    time,
+                    true,
+                ),
+                |ctx| app.frame(ctx),
+            )
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let (delete, _) = menu_names(&app, &update);
+        assert!(
+            !delete,
+            "pressing secondary and releasing primary opened the row menu"
+        );
+        assert_eq!(
+            marked(&app),
+            ["0000.txt", "0001.txt"],
+            "pressing secondary and releasing primary reduced the selection"
+        );
+    }
+
+    /// A right-click and the primary release in one frame. The menu opens and
+    /// the two-file selection stays.
+    #[test]
+    fn a_right_click_then_primary_release_on_one_frame_keeps_both_files() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        warm(&mut app, &ctx);
+        let (mut time, name) = two_files_held_past_the_abandoned_limit(&mut app, &ctx);
+        time += 0.05;
+        let mut events = secondary_click(name);
+        events.push(primary_button(name, false));
+        let update = ctx
+            .run(input_focused(events, time, true), |ctx| app.frame(ctx))
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let (delete, _) = menu_names(&app, &update);
+        assert!(
+            delete,
+            "the right-click and primary release left the row menu closed"
+        );
+        assert_eq!(
+            marked(&app),
+            ["0000.txt", "0001.txt"],
+            "the right-click and primary release reduced the selection"
+        );
+    }
+
+    /// Secondary stays down. A later left click on another row selects that row.
+    #[test]
+    fn a_left_click_while_secondary_is_held_selects_that_row() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        warm(&mut app, &ctx);
+        let other = name_point(row_rect(&mut app, &ctx, "0000.txt"));
+        let (mut time, name) = two_files_held_past_the_abandoned_limit(&mut app, &ctx);
+        time += 0.05;
+        let _ = ctx.run(
+            input_focused(vec![secondary_button(name, true)], time, true),
+            |ctx| app.frame(ctx),
+        );
+        time += 0.05;
+        let update = ctx
+            .run(
+                input_focused(vec![primary_button(name, false)], time, true),
+                |ctx| app.frame(ctx),
+            )
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        assert!(
+            !menu_names(&app, &update).0,
+            "releasing the older primary opened the row menu"
+        );
+        assert_eq!(marked(&app), ["0000.txt", "0001.txt"]);
+        time += 0.05;
+        let update = ctx
+            .run(
+                input_focused(
+                    vec![
+                        egui::Event::PointerMoved(other),
+                        primary_button(other, true),
+                        primary_button(other, false),
+                    ],
+                    time,
+                    true,
+                ),
+                |ctx| app.frame(ctx),
+            )
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        assert!(
+            !menu_names(&app, &update).0,
+            "the left click while secondary was held opened the row menu"
+        );
+        assert_eq!(
+            marked(&app),
+            ["0000.txt"],
+            "the left click while secondary was held left the old selection"
+        );
+    }
+
+    fn mark_two_on(app: &mut AiCommanderApp, window: usize) {
+        let tab = app.window_mgr.windows[window].panes[0].active_tab_mut();
+        let first = tab
+            .entries
+            .iter()
+            .position(|entry| entry.name == "0000.txt")
+            .expect("0000.txt");
+        let second = tab
+            .entries
+            .iter()
+            .position(|entry| entry.name == "0001.txt")
+            .expect("0001.txt");
+        tab.click_row(first, false, false);
+        tab.click_row(second, false, true);
+    }
+
+    /// Secondary press, then the primary that was already down comes up.
+    /// The two-file selection in that window stays.
+    #[test]
+    fn a_secondary_window_keeps_both_files_when_the_older_primary_comes_up() {
+        let result = std::thread::spawn(|| {
+            let _guard = secondary_viewport_test_lock();
+            secondary_window_keeps_both_files();
+        })
+        .join();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn secondary_window_keeps_both_files() {
+        use std::sync::{Arc, Mutex};
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        app.open_window(0, None);
+        let probe = Arc::new(Mutex::new(ChildProbe {
+            events: Vec::new(),
+            time: 0.0,
+            focused: true,
+            has_delete: false,
+            has_tab_menu: false,
+            any_touches: false,
+            tab_at: None,
+            pass_duration: 0.0,
+            click_duration: 0.0,
+        }));
+        let delete = crate::i18n::I18n::new(app.config.language)
+            .fn_f8_delete()
+            .to_string();
+        ctx.set_embed_viewports(false);
+        struct RestoreEmbed(egui::Context);
+        impl Drop for RestoreEmbed {
+            fn drop(&mut self) {
+                self.0.set_embed_viewports(true);
+            }
+        }
+        let _restore = RestoreEmbed(ctx.clone());
+        install_child_probe(&probe, delete, String::new());
+        let mut root_time = 1.0;
+        let mut child_time = 1.0;
+        for _ in 0..4 {
+            child_step(
+                &mut app,
+                &ctx,
+                &probe,
+                &mut root_time,
+                &mut child_time,
+                Vec::new(),
+            );
+        }
+        mark_two_on(&mut app, 1);
+        let at = child_row_point(&app, &ctx, "0001.txt");
+        child_step(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![egui::Event::PointerMoved(at), primary_button(at, true)],
+        );
+        child_step(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![secondary_button(at, true)],
+        );
+        child_step(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![primary_button(at, false)],
+        );
+        assert!(
+            !probe.lock().expect("child probe").has_delete,
+            "releasing the older primary in the secondary window opened the menu"
+        );
+        assert_eq!(
+            marked_window(&app, 1),
+            ["0000.txt", "0001.txt"],
+            "the secondary window shrank the selection when primary came up"
+        );
+    }
+
+    /// A primary-before-secondary record on the root does not block a new
+    /// left click in the secondary window.
+    #[test]
+    fn a_root_press_order_does_not_block_a_secondary_window_click() {
+        let result = std::thread::spawn(|| {
+            let _guard = secondary_viewport_test_lock();
+            root_order_does_not_block_the_child();
+        })
+        .join();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn root_order_does_not_block_the_child() {
+        use std::sync::{Arc, Mutex};
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        app.open_window(0, None);
+        let probe = Arc::new(Mutex::new(ChildProbe {
+            events: Vec::new(),
+            time: 0.0,
+            focused: true,
+            has_delete: false,
+            has_tab_menu: false,
+            any_touches: false,
+            tab_at: None,
+            pass_duration: 0.0,
+            click_duration: 0.0,
+        }));
+        let delete = crate::i18n::I18n::new(app.config.language)
+            .fn_f8_delete()
+            .to_string();
+        ctx.set_embed_viewports(false);
+        struct RestoreEmbed(egui::Context);
+        impl Drop for RestoreEmbed {
+            fn drop(&mut self) {
+                self.0.set_embed_viewports(true);
+            }
+        }
+        let _restore = RestoreEmbed(ctx.clone());
+        install_child_probe(&probe, delete, String::new());
+        let mut root_time = 1.0;
+        let mut child_time = 1.0;
+        for _ in 0..4 {
+            child_step(
+                &mut app,
+                &ctx,
+                &probe,
+                &mut root_time,
+                &mut child_time,
+                Vec::new(),
+            );
+        }
+        let root_at = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        root_step_events(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![
+                egui::Event::PointerMoved(root_at),
+                primary_button(root_at, true),
+            ],
+        );
+        root_step_events(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![secondary_button(root_at, true)],
+        );
+        root_step_events(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![
+                primary_button(root_at, false),
+                secondary_button(root_at, false),
+            ],
+        );
+        let child_at = child_row_point(&app, &ctx, "0000.txt");
+        child_step(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![secondary_button(child_at, true)],
+        );
+        child_step(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![
+                egui::Event::PointerMoved(child_at),
+                primary_button(child_at, true),
+                primary_button(child_at, false),
+            ],
+        );
+        assert_eq!(
+            marked_window(&app, 1),
+            ["0000.txt"],
+            "the root press order blocked the secondary window's left click"
+        );
+    }
+
+    /// A primary-before-secondary record in the secondary window does not
+    /// block the root, and does not move the root's own press times.
+    #[test]
+    fn a_secondary_window_press_order_does_not_block_the_root() {
+        let result = std::thread::spawn(|| {
+            let _guard = secondary_viewport_test_lock();
+            child_order_does_not_block_the_root();
+        })
+        .join();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn child_order_does_not_block_the_root() {
+        use std::sync::{Arc, Mutex};
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        app.open_window(0, None);
+        let probe = Arc::new(Mutex::new(ChildProbe {
+            events: Vec::new(),
+            time: 0.0,
+            focused: true,
+            has_delete: false,
+            has_tab_menu: false,
+            any_touches: false,
+            tab_at: None,
+            pass_duration: 0.0,
+            click_duration: 0.0,
+        }));
+        let delete = crate::i18n::I18n::new(app.config.language)
+            .fn_f8_delete()
+            .to_string();
+        ctx.set_embed_viewports(false);
+        struct RestoreEmbed(egui::Context);
+        impl Drop for RestoreEmbed {
+            fn drop(&mut self) {
+                self.0.set_embed_viewports(true);
+            }
+        }
+        let _restore = RestoreEmbed(ctx.clone());
+        install_child_probe(&probe, delete, String::new());
+        let mut root_time = 1.0;
+        let mut child_time = 1.0;
+        for _ in 0..4 {
+            child_step(
+                &mut app,
+                &ctx,
+                &probe,
+                &mut root_time,
+                &mut child_time,
+                Vec::new(),
+            );
+        }
+        mark_two_on(&mut app, 0);
+        let root_at = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        root_step_events(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![
+                egui::Event::PointerMoved(root_at),
+                primary_button(root_at, true),
+            ],
+        );
+        root_step_events(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![secondary_button(root_at, true)],
+        );
+        let child_at = child_row_point(&app, &ctx, "0000.txt");
+        child_step(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![
+                egui::Event::PointerMoved(child_at),
+                primary_button(child_at, true),
+                primary_button(child_at, false),
+            ],
+        );
+        assert_eq!(
+            marked_window(&app, 1),
+            ["0000.txt"],
+            "the secondary window did not take its own left click"
+        );
+        assert_eq!(marked(&app), ["0000.txt", "0001.txt"]);
+        root_step_events(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![primary_button(root_at, false)],
+        );
+        assert_eq!(
+            marked(&app),
+            ["0000.txt", "0001.txt"],
+            "the secondary window's press moved the root's press times"
+        );
+    }
+
+    fn child_step(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        probe: &std::sync::Mutex<ChildProbe>,
+        root_time: &mut f64,
+        child_time: &mut f64,
+        events: Vec<egui::Event>,
+    ) {
+        *root_time += 0.05;
+        *child_time += 0.05;
+        {
+            let mut slot = probe.lock().expect("child probe");
+            slot.time = *child_time;
+            slot.focused = true;
+            slot.events = events;
+        }
+        let _ = ctx.run(input_focused(Vec::new(), *root_time, true), |ctx| {
+            app.frame(ctx)
+        });
+    }
+
+    fn root_step_events(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        probe: &std::sync::Mutex<ChildProbe>,
+        root_time: &mut f64,
+        child_time: &mut f64,
+        root_events: Vec<egui::Event>,
+    ) {
+        *root_time += 0.05;
+        *child_time += 0.05;
+        {
+            let mut slot = probe.lock().expect("child probe");
+            slot.time = *child_time;
+            slot.focused = true;
+            slot.events.clear();
+        }
+        let _ = ctx.run(input_focused(root_events, *root_time, true), |ctx| {
+            app.frame(ctx)
+        });
+    }
+
+    /// A secondary click on the row above does not count as this row's click.
+    /// The press is 1px inside this row. The click is 6px higher, on the row
+    /// above, still inside egui's click distance. egui would still hand the
+    /// click to this row. The pointer is outside this row, so this row does
+    /// not take it.
+    #[test]
+    fn a_secondary_click_on_another_row_does_not_use_this_rows_exception() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        warm(&mut app, &ctx);
+        let row = row_rect(&mut app, &ctx, "0001.txt");
+        let name = egui::pos2(name_point(row).x, row.top() + 1.0);
+        let other = egui::pos2(name.x, name.y - 6.0);
+        ctx.enable_accesskit();
+        let mut time = ctx.input(|i| i.time);
+        let mut step =
+            |app: &mut AiCommanderApp, events: Vec<egui::Event>, dt: f64, focused: bool| {
+                time += dt;
+                let update = ctx
+                    .run(input_focused(events, time, focused), |ctx| app.frame(ctx))
+                    .platform_output
+                    .accesskit_update
+                    .expect("AccessKit is on");
+                menu_names(app, &update).0
+            };
+        step(
+            &mut app,
+            vec![
+                touch_at(egui::TouchPhase::Start, name),
+                egui::Event::PointerMoved(name),
+                primary_button(name, true),
+            ],
+            0.05,
+            true,
+        );
+        step(&mut app, Vec::new(), 0.2, false);
+        step(
+            &mut app,
+            vec![egui::Event::PointerMoved(name), primary_button(name, true)],
+            0.05,
+            true,
+        );
+        let cap = step(&mut app, vec![egui::Event::PointerMoved(name)], 2.05, true);
+        assert!(!cap, "the abandoned-touch limit frame opened the menu");
+        let mut click = secondary_click(other);
+        click.insert(0, touch_at(egui::TouchPhase::Move, other));
+        let opened = step(&mut app, click, 0.05, true);
+        assert!(
+            !opened,
+            "this row opened its menu for a secondary click on the row above"
+        );
+        assert!(
+            marked(&app).is_empty(),
+            "this row took the click that was on the row above: {:?}",
+            marked(&app)
+        );
+    }
+
     /// A `Start` the app does not follow stays in egui. A right-click still
     /// opens the row menu.
     #[test]
@@ -22057,6 +23581,41 @@ mod single_pane_copy_tests {
             "right-click still offers move to the other tab"
         );
         files_stay(&tmp);
+    }
+
+    /// F6 is cut. One pane does not count it as the other-pane copy or move,
+    /// and the function-key cut button is absent even when that bar is on.
+    /// Two panes still show the button, so an empty tree does not pass.
+    #[test]
+    fn one_pane_does_not_count_cut() {
+        let (tmp, mut app, ctx) = ready(PaneOrientation::SinglePane);
+        let calls = super::copy_or_move_calls();
+        frame(&mut app, &ctx, &[egui::Key::F6]);
+        assert_eq!(
+            super::copy_or_move_calls(),
+            calls,
+            "F6 cut was counted as an other-pane copy or move"
+        );
+        assert!(!app.key_asked_copy, "F6 cut asked to copy");
+        assert!(!app.key_asked_move, "F6 cut asked to move");
+        files_stay(&tmp);
+        app.config.layout.show_function_key_bar = true;
+        let i18n = I18n::new(app.config.language);
+        let update = tree(&mut app, &ctx);
+        assert!(
+            buttons(&update, i18n.fn_f6_cut()).is_empty(),
+            "one pane counted the cut key"
+        );
+
+        let (_dual_tmp, mut dual, dual_ctx) = ready(PaneOrientation::HorizontalDual);
+        dual.config.layout.show_function_key_bar = true;
+        let update = tree(&mut dual, &dual_ctx);
+        let i18n = I18n::new(dual.config.language);
+        assert_eq!(
+            buttons(&update, i18n.fn_f6_cut()).len(),
+            1,
+            "two panes hid the cut key"
+        );
     }
 
     /// The key handler does not enter the other-pane copy while one pane is on screen.
