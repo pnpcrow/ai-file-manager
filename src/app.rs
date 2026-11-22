@@ -4807,17 +4807,34 @@ impl AiCommanderApp {
                                 );
                             }
 
+                            // A secondary press, or a secondary button that is still down,
+                            // is a right-click. `clicked` is still set when that press
+                            // resets egui's click timer and the primary button comes
+                            // up. `click_row` would shrink the selection before the
+                            // menu runs, and the gesture's `primary_clicked` skip
+                            // does not see this path.
+                            let secondary_button = ui.input(|input| {
+                                input
+                                    .pointer
+                                    .button_pressed(egui::PointerButton::Secondary)
+                                    || input.pointer.button_down(egui::PointerButton::Secondary)
+                            });
                             if resp.clicked() {
-                                let mods = ui.input(|i| i.modifiers);
-                                tab.click_row(idx, mods.shift, mods.command);
+                                // The release hit this row. Leaving `row_clicked`
+                                // false would clear the selection as a background click.
                                 row_clicked = true;
                                 activate_this_pane = true;
-                                // A click moves this window's selection. The open preview
-                                // follows only the window that opened it.
-                                // `opener` is already cleared on close; `open` stays so a close that
-                                // forgets the id still cannot load a file.
-                                if self.preview.open && self.preview.opener == Some(window_id) {
-                                    self.preview.load_entry(ctx, entry, false);
+                                if !secondary_button {
+                                    let mods = ui.input(|i| i.modifiers);
+                                    tab.click_row(idx, mods.shift, mods.command);
+                                    // A click moves this window's selection. The open preview
+                                    // follows only the window that opened it.
+                                    // `opener` is already cleared on close; `open` stays so a close that
+                                    // forgets the id still cannot load a file.
+                                    if self.preview.open && self.preview.opener == Some(window_id)
+                                    {
+                                        self.preview.load_entry(ctx, entry, false);
+                                    }
                                 }
                             }
 
@@ -19161,6 +19178,15 @@ mod drag_selection_tests {
         }
     }
 
+    fn secondary_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
     /// Press, then move. The button stays down. `touch` sends [`egui::Event::Touch`]
     /// on the press and on every move. `hold` is how long the press sits still
     /// before the first move.
@@ -21403,6 +21429,157 @@ mod drag_selection_tests {
             "releasing inside 6px reduced the selection"
         );
         assert!(app.list_drag.is_none(), "the release started a list drag");
+    }
+
+    /// Two selected files, primary still down, past the abandoned-touch limit.
+    /// The row menu stays closed. Returns the clock and the point on `0001.txt`.
+    fn two_files_held_past_the_abandoned_limit(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+    ) -> (f64, egui::Pos2) {
+        let first = entry_index(app, 0, "0000.txt");
+        let second = entry_index(app, 0, "0001.txt");
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(first, false, false);
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .click_row(second, false, true);
+        let name = name_point(row_rect(app, ctx, "0001.txt"));
+        ctx.enable_accesskit();
+        let mut time = ctx.input(|i| i.time);
+        let mut step =
+            |app: &mut AiCommanderApp, events: Vec<egui::Event>, dt: f64, focused: bool| {
+                time += dt;
+                let update = ctx
+                    .run(input_focused(events, time, focused), |ctx| app.frame(ctx))
+                    .platform_output
+                    .accesskit_update
+                    .expect("AccessKit is on");
+                menu_names(app, &update).0
+            };
+        step(
+            app,
+            vec![
+                touch_at(egui::TouchPhase::Start, name),
+                egui::Event::PointerMoved(name),
+                primary_button(name, true),
+            ],
+            0.05,
+            true,
+        );
+        step(app, Vec::new(), 0.2, false);
+        step(
+            app,
+            vec![egui::Event::PointerMoved(name), primary_button(name, true)],
+            0.05,
+            true,
+        );
+        let cap = step(app, vec![egui::Event::PointerMoved(name)], 2.05, true);
+        assert!(!cap, "the abandoned-touch limit frame opened the menu");
+        let next = step(app, vec![egui::Event::PointerMoved(name)], 0.05, true);
+        assert!(
+            !next,
+            "the frame after the abandoned-touch limit opened the menu"
+        );
+        assert_eq!(marked(app), ["0000.txt", "0001.txt"]);
+        (time, name)
+    }
+
+    /// Press only the secondary button, then release primary on the next frame.
+    /// The two-file selection stays, and the menu stays closed.
+    #[test]
+    fn a_secondary_press_then_primary_release_keeps_both_files() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        warm(&mut app, &ctx);
+        let (mut time, name) = two_files_held_past_the_abandoned_limit(&mut app, &ctx);
+        let mut step = |app: &mut AiCommanderApp, events: Vec<egui::Event>| {
+            time += 0.05;
+            let update = ctx
+                .run(input_focused(events, time, true), |ctx| app.frame(ctx))
+                .platform_output
+                .accesskit_update
+                .expect("AccessKit is on");
+            menu_names(app, &update).0
+        };
+        let pressed = step(&mut app, vec![secondary_button(name, true)]);
+        assert!(!pressed, "pressing secondary opened the row menu");
+        assert_eq!(marked(&app), ["0000.txt", "0001.txt"]);
+        let released = step(&mut app, vec![primary_button(name, false)]);
+        assert!(
+            !released,
+            "releasing primary on the next frame opened the row menu"
+        );
+        assert_eq!(
+            marked(&app),
+            ["0000.txt", "0001.txt"],
+            "releasing primary on the next frame reduced the selection"
+        );
+    }
+
+    /// Secondary press and primary release in one frame. The selection stays
+    /// two files, and the menu stays closed.
+    #[test]
+    fn a_secondary_press_and_primary_release_on_one_frame_keeps_both_files() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        warm(&mut app, &ctx);
+        let (mut time, name) = two_files_held_past_the_abandoned_limit(&mut app, &ctx);
+        time += 0.05;
+        let update = ctx
+            .run(
+                input_focused(
+                    vec![secondary_button(name, true), primary_button(name, false)],
+                    time,
+                    true,
+                ),
+                |ctx| app.frame(ctx),
+            )
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let (delete, _) = menu_names(&app, &update);
+        assert!(
+            !delete,
+            "pressing secondary and releasing primary opened the row menu"
+        );
+        assert_eq!(
+            marked(&app),
+            ["0000.txt", "0001.txt"],
+            "pressing secondary and releasing primary reduced the selection"
+        );
+    }
+
+    /// A right-click and the primary release in one frame. The menu opens and
+    /// the two-file selection stays.
+    #[test]
+    fn a_right_click_then_primary_release_on_one_frame_keeps_both_files() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        warm(&mut app, &ctx);
+        let (mut time, name) = two_files_held_past_the_abandoned_limit(&mut app, &ctx);
+        time += 0.05;
+        let mut events = secondary_click(name);
+        events.push(primary_button(name, false));
+        let update = ctx
+            .run(input_focused(events, time, true), |ctx| app.frame(ctx))
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        let (delete, _) = menu_names(&app, &update);
+        assert!(
+            delete,
+            "the right-click and primary release left the row menu closed"
+        );
+        assert_eq!(
+            marked(&app),
+            ["0000.txt", "0001.txt"],
+            "the right-click and primary release reduced the selection"
+        );
     }
 
     /// A secondary click on the row above does not count as this row's click.
