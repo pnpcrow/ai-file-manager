@@ -861,11 +861,21 @@ fn file_copy_temp(dst: &Path) -> Result<ClaimedTemp, String> {
         .unwrap_or(std::ffi::OsStr::new("file"))
         .to_string_lossy();
     let pid = std::process::id();
+    let secs = file_copy_secs();
+    // Leftover locks from a volume that cannot give a file id are not
+    // deleted when the copy drops. Seconds in the name keep those leftovers
+    // out of this attempt's slots. A lock that is still ours and already
+    // old is removed here, so a clock that repeats a second can reuse it.
+    sweep_stale_file_copy_locks(parent);
     for n in 0..1000u32 {
         // `aifmv1` is this app's marker, the same token a link-copy name
         // carries. A file that only looks like `aifm-filecopy` is not reclaimed.
-        let path = parent.join(format!(".{base}.aifm-filecopy-aifmv1-{pid}-{n}"));
-        let lock = parent.join(format!(".{base}.aifm-filecopy-aifmv1-{pid}-{n}.lock"));
+        // `{secs}` is the Unix second. Without it, one process keeps using
+        // `0..1000` and abandoned locks fill that range for good.
+        let path = parent.join(format!(".{base}.aifm-filecopy-aifmv1-{pid}-{secs}-{n}"));
+        let lock = parent.join(format!(
+            ".{base}.aifm-filecopy-aifmv1-{pid}-{secs}-{n}.lock"
+        ));
         // `create_new` is the claim. A check then a later create can take a
         // name another copy just made, and would truncate that file.
         match exclusive_write_options().open(&path) {
@@ -1108,14 +1118,68 @@ fn replace_copied_file(tmp: &Path, dst: &Path) -> Result<(), String> {
         return Err(replace_kept_error(dst, tmp, "the temporary copy is gone"));
     }
     drop(opened);
-    fs::remove_file(dst).map_err(|err| {
-        format!(
-            "Failed to replace {} with {}: {err}",
-            dst.display(),
-            tmp.display()
-        )
-    })?;
-    rename_over(tmp, dst).map_err(|err| replace_kept_error(dst, tmp, err))
+    // `rename` already tried to replace `dst` and failed, so this fallback
+    // would delete `dst` and rename again. The delete is not that rename.
+    // The id has to match immediately before the delete, and again if the
+    // name comes back before the second rename. A missing id is not a match:
+    // size and modified time would accept a different file.
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_DEST_IDENTITY.with(|slot| slot.take()) {
+        hook(dst);
+    }
+    let Some(dest_stamp) = EntryStamp::capture(dst).filter(|stamp| stamp.has_identity()) else {
+        return Err(replace_kept_error(dst, tmp, "the destination changed"));
+    };
+    if !dest_stamp.same_file(dst) || !stamp.same_file(tmp) {
+        return Err(replace_kept_error(dst, tmp, "the destination changed"));
+    }
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_DEST_UNLINK.with(|slot| slot.take()) {
+        hook(dst);
+    }
+    if !dest_stamp.same_file(dst) || !stamp.same_file(tmp) {
+        return Err(replace_kept_error(dst, tmp, "the destination changed"));
+    }
+    if !remove_named_file(dst, &dest_stamp) {
+        return Err(replace_kept_error(dst, tmp, "the destination changed"));
+    }
+    // A file created after the delete is not the one this call removed.
+    // Renaming onto it would replace that new file.
+    if path_present(dst) || !stamp.same_file(tmp) {
+        return Err(replace_kept_error(dst, tmp, "the destination changed"));
+    }
+    // `rename_new` does not replace a name that came back. The temp stays.
+    rename_without_replace(tmp, dst).map_err(|err| replace_kept_error(dst, tmp, err))
+}
+
+/// The last replace step. A name that is there again is not overwritten.
+fn rename_without_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if REPLACE_RENAMES_LEFT.with(|slot| {
+        let left = slot.get();
+        if left == 0 {
+            false
+        } else {
+            slot.set(left - 1);
+            true
+        }
+    }) {
+        return Err(std::io::Error::other("rename"));
+    }
+    crate::action_plan::rename_new(from, to)
+}
+
+/// Deletes `path` when it is still `stamp`. `false` leaves the name alone,
+/// including when the parent cannot be opened.
+fn remove_named_file(path: &Path, stamp: &EntryStamp) -> bool {
+    #[cfg(unix)]
+    {
+        remove_confirmed_name(path, stamp).unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        remove_confirmed_name(path, stamp)
+    }
 }
 
 /// Windows `ReplaceFileW`. False when it is not used, including while a test
@@ -1996,6 +2060,105 @@ pub(crate) fn link_copy_leftover_name(intended: &str, n: u32) -> String {
     format!(".{intended}.aifm-linkcopy-aifmv1-1-1-{n}")
 }
 
+/// Seconds in a file-copy temporary name. `None` in tests is the real clock.
+fn file_copy_secs() -> u64 {
+    #[cfg(test)]
+    if let Some(secs) = FILE_COPY_SECS.with(std::cell::Cell::get) {
+        return secs;
+    }
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|age| age.as_secs())
+        .unwrap_or(0)
+}
+
+/// How long a file-copy lock has to sit still before a new copy may remove
+/// it to reuse the name. A live copy refreshes the lock on the open handle,
+/// so this does not apply to one that is still writing. The temporary file
+/// itself is not removed: a failed replace can leave the only remaining
+/// bytes there, and reclaim puts those back.
+const FILE_COPY_LOCK_STALE_AFTER: u64 = 60;
+
+/// Removes file-copy locks directly in `dir` that this computer wrote and
+/// that have not been touched for [`FILE_COPY_LOCK_STALE_AFTER`]. Children
+/// are not visited. A lock whose body is not ours, or whose id changed, stays.
+fn sweep_stale_file_copy_locks(dir: &Path) {
+    let Ok(read) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read.flatten() {
+        let Some(text) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Some(bare) = text.strip_suffix(".lock") else {
+            continue;
+        };
+        if parse_file_copy_name(bare).is_none() {
+            continue;
+        }
+        let _ = delete_stale_ours_lock(&entry.path());
+    }
+}
+
+fn delete_stale_ours_lock(lock: &Path) -> bool {
+    if !stale_ours_file_copy_lock(lock) {
+        return false;
+    }
+    let Some(stamp) = EntryStamp::capture(lock).filter(|stamp| stamp.has_identity()) else {
+        // No id: do not delete. The name stays taken, and this copy uses another slot.
+        return false;
+    };
+    #[cfg(test)]
+    if let Some(hook) = STALE_LOCK_SWAP.with(|slot| slot.take()) {
+        hook(lock);
+    }
+    if !stamp.same_file(lock) || !stale_ours_file_copy_lock(lock) {
+        return false;
+    }
+    remove_named_file(lock, &stamp)
+}
+
+/// A monotonic order for trash, rename, and organize undo batches.
+pub(crate) fn next_undo_seq() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn stale_ours_file_copy_lock(lock: &Path) -> bool {
+    let Some(name) = lock.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some(bare) = name.strip_suffix(".lock") else {
+        return false;
+    };
+    if parse_file_copy_name(bare).is_none() {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(lock) else {
+        return false;
+    };
+    if !meta.is_file() || is_link(&meta) {
+        return false;
+    }
+    if !mtime_is_older_than(&meta, FILE_COPY_LOCK_STALE_AFTER) {
+        return false;
+    }
+    let Some(body) = read_lock_body(lock) else {
+        return false;
+    };
+    lock_body_is_ours(&body) && lock_names_this_machine(lock)
+}
+
+fn mtime_is_older_than(meta: &fs::Metadata, secs: u64) -> bool {
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    let Ok(age) = SystemTime::now().duration_since(modified) else {
+        return false;
+    };
+    age.as_secs() >= secs
+}
+
 fn link_copy_secs() -> u64 {
     #[cfg(test)]
     if let Some(secs) = LINK_COPY_SECS.with(std::cell::Cell::get) {
@@ -2010,6 +2173,7 @@ fn link_copy_secs() -> u64 {
 #[cfg(test)]
 thread_local! {
     static LINK_COPY_SECS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static FILE_COPY_SECS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static HEARTBEAT_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SET_TIMES_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static COPY_BYTES_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2018,6 +2182,15 @@ thread_local! {
     static REPLACE_RENAMES_LEFT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static RELEASE_SWAP: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
     static BEFORE_DEST_REMOVE: std::cell::Cell<Option<fn(&Path)>> =
+        const { std::cell::Cell::new(None) };
+    // After the destination id matches and before that name is removed.
+    static BEFORE_DEST_UNLINK: std::cell::Cell<Option<fn(&Path)>> =
+        const { std::cell::Cell::new(None) };
+    // After the temp id matches and before the destination id is read.
+    static BEFORE_DEST_IDENTITY: std::cell::Cell<Option<fn(&Path)>> =
+        const { std::cell::Cell::new(None) };
+    // After a stale lock has been accepted and before the second check.
+    static STALE_LOCK_SWAP: std::cell::Cell<Option<fn(&Path)>> =
         const { std::cell::Cell::new(None) };
     static BEFORE_RENAME: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
     static HEARTBEAT_SEEN: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
@@ -2031,6 +2204,35 @@ thread_local! {
     static FORCED_BOOT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static FORCED_HOST: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static FORCED_MID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Path ids and open-handle ids both come back missing until this guard
+/// drops. A Windows file id of all zeros is the same `None` in production.
+#[cfg(test)]
+pub(crate) struct HideFileIds {
+    entry: bool,
+    opened: bool,
+    handle: bool,
+}
+
+#[cfg(test)]
+impl HideFileIds {
+    pub(crate) fn arm() -> Self {
+        Self {
+            entry: HIDE_ENTRY_KEYS.with(|slot| slot.replace(true)),
+            opened: HIDE_OPENED_FILE_KEYS.with(|slot| slot.replace(true)),
+            handle: OPEN_HANDLE_ID_HIDDEN.with(|slot| slot.replace(true)),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for HideFileIds {
+    fn drop(&mut self) {
+        HIDE_ENTRY_KEYS.with(|slot| slot.set(self.entry));
+        HIDE_OPENED_FILE_KEYS.with(|slot| slot.set(self.opened));
+        OPEN_HANDLE_ID_HIDDEN.with(|slot| slot.set(self.handle));
+    }
 }
 
 /// The boot token reclaim compares against. Tests pin a string or an integer
@@ -2956,7 +3158,8 @@ pub fn reclaim_link_copies_in(dir: &Path) -> LinkCopyReclaim {
             });
             continue;
         }
-        // `.{name}.aifm-filecopy-aifmv1-{pid}-{n}` plus the lock beside it.
+        // `.{name}.aifm-filecopy-aifmv1-{pid}-{secs}-{n}` plus the lock beside
+        // it. The older `{pid}-{n}` shape is parsed too.
         // The token is this app's marker. A name without it is left alone,
         // even when the pid in it is dead on this computer. A lock that does
         // not name this computer is the link-copy rule: the pid is not used.
@@ -3020,9 +3223,12 @@ struct ParsedFileCopy {
     pid: u32,
 }
 
-/// `.{intended}.aifm-filecopy-aifmv1-{pid}-{n}`. The `aifmv1` token is the
-/// same marker a link-copy name carries. Without it the name is not ours,
-/// so a dead pid in a lookalike is not enough to move the file.
+/// `.{intended}.aifm-filecopy-aifmv1-{pid}-{secs}-{n}`. The older
+/// `.{intended}.aifm-filecopy-aifmv1-{pid}-{n}` shape is still recognized, so
+/// a leftover from before the second was added can be restored. The
+/// `aifmv1` token is the same marker a link-copy name carries. Without it
+/// the name is not ours, so a dead pid in a lookalike is not enough to move
+/// the file.
 fn parse_file_copy_name(file_name: &str) -> Option<ParsedFileCopy> {
     let rest = file_name.strip_prefix('.')?;
     let mark = ".aifm-filecopy-aifmv1-";
@@ -3037,9 +3243,14 @@ fn parse_file_copy_name(file_name: &str) -> Option<ParsedFileCopy> {
     let tail = &rest[idx + mark.len()..];
     let mut parts = tail.split('-');
     let pid = parts.next()?.parse::<u32>().ok()?;
-    let n = parts.next()?;
-    if parts.next().is_some() || n.is_empty() || !n.bytes().all(|byte| byte.is_ascii_digit()) {
+    let second = parts.next()?;
+    if second.is_empty() || !second.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
+    }
+    if let Some(n) = parts.next() {
+        if parts.next().is_some() || n.is_empty() || !n.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
     }
     Some(ParsedFileCopy {
         intended: intended.to_string(),
@@ -3321,6 +3532,15 @@ thread_local! {
 /// including macOS: POSIX has no inode-conditional unlink.
 #[cfg(unix)]
 fn remove_confirmed_name(path: &Path, stamp: &EntryStamp) -> std::io::Result<bool> {
+    remove_confirmed_name_kind(path, stamp, UnlinkKind::File)
+}
+
+#[cfg(unix)]
+fn remove_confirmed_name_kind(
+    path: &Path,
+    stamp: &EntryStamp,
+    kind: UnlinkKind,
+) -> std::io::Result<bool> {
     use std::os::unix::ffi::OsStrExt;
     let Some(name) = path.file_name() else {
         return Ok(false);
@@ -3353,7 +3573,7 @@ fn remove_confirmed_name(path: &Path, stamp: &EntryStamp) -> std::io::Result<boo
     if dirfd < 0 {
         return Err(parent_open_failure(std::io::Error::last_os_error()));
     }
-    let deleted = unlink_name_if_ours(dirfd, &name_c, stamp, path);
+    let deleted = unlink_name_if_ours(dirfd, &name_c, stamp, path, kind);
     // SAFETY: `dirfd` was opened above and is not used again.
     unsafe { libc::close(dirfd) };
     deleted
@@ -3365,18 +3585,151 @@ fn mode_is_file(mode: libc::mode_t) -> bool {
     (mode & libc::S_IFMT) == libc::S_IFREG
 }
 
+#[cfg(unix)]
+fn mode_matches(mode: libc::mode_t, kind: UnlinkKind) -> bool {
+    match kind {
+        UnlinkKind::File => mode_is_file(mode),
+        UnlinkKind::Symlink => (mode & libc::S_IFMT) == libc::S_IFLNK,
+        UnlinkKind::Directory => (mode & libc::S_IFMT) == libc::S_IFDIR,
+    }
+}
+
+/// What [`unlink_matching`] may remove. A symlink is the link, not its target.
+#[derive(Clone, Copy)]
+pub(crate) enum UnlinkKind {
+    /// A regular file. A symlink at the name is left.
+    File,
+    /// The symlink itself. `unlinkat` does not follow it.
+    Symlink,
+    /// A real directory. A symlink at the name is left.
+    Directory,
+}
+
+/// Removes `path` when it is still `stamp`.
+///
+/// Unix opens the parent once and runs `fstatat` twice, then `unlinkat`, all
+/// on that fd. The hook between the two stats is the gap a test fills. A
+/// file that lands there is left. POSIX still has no inode-conditional
+/// unlink after the second stat.
+/// Windows opens `path` with `DELETE` and `FILE_FLAG_OPEN_REPARSE_POINT`,
+/// checks the handle's id, and marks that handle. The path is not what
+/// `remove_file` deletes.
+pub(crate) fn unlink_matching(
+    path: &Path,
+    stamp: &EntryStamp,
+    kind: UnlinkKind,
+) -> std::io::Result<bool> {
+    if !stamp.has_identity() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        remove_confirmed_name_kind(path, stamp, kind)
+    }
+    #[cfg(windows)]
+    {
+        delete_handle_if_stamp(path, stamp, kind)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, kind);
+        Ok(false)
+    }
+}
+
+#[cfg(unix)]
+struct CloseFd(libc::c_int);
+#[cfg(unix)]
+impl Drop for CloseFd {
+    fn drop(&mut self) {
+        // SAFETY: the fd was opened in this function and is not used again.
+        unsafe { libc::close(self.0) };
+    }
+}
+
+#[cfg(unix)]
+fn unlink_flags(kind: UnlinkKind) -> libc::c_int {
+    match kind {
+        UnlinkKind::Directory => libc::AT_REMOVEDIR,
+        UnlinkKind::File | UnlinkKind::Symlink => 0,
+    }
+}
+
+/// Opens a directory when `kind` is [`UnlinkKind::Directory`]. Other kinds
+/// do not need a second fd. The caller closes the fd.
+#[cfg(unix)]
+fn open_directory_fd(
+    dirfd: libc::c_int,
+    name: &std::ffi::CStr,
+    kind: UnlinkKind,
+) -> std::io::Result<Option<libc::c_int>> {
+    if !matches!(kind, UnlinkKind::Directory) {
+        return Ok(None);
+    }
+    // SAFETY: `dirfd` is the open parent and `name` is one component.
+    // `O_DIRECTORY` refuses a file. `O_NOFOLLOW` refuses a symlink.
+    let fd = unsafe {
+        libc::openat(
+            dirfd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(Some(fd))
+}
+
+#[cfg(unix)]
+fn fd_is_stamp(fd: libc::c_int, stamp: &EntryStamp) -> bool {
+    // SAFETY: `libc::stat` is a plain C struct. `fstat` writes it before
+    // any field is read. A failed call leaves it unread.
+    let mut info: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is the directory opened above.
+    let rc = unsafe { libc::fstat(fd, &mut info) };
+    if rc != 0 {
+        return false;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let dev = info.st_dev as u64;
+    #[allow(clippy::unnecessary_cast)]
+    let ino = info.st_ino as u64;
+    stamp.same_dev_ino(dev, ino)
+}
+
+/// The name still has the inode of the fd this process is holding.
+#[cfg(unix)]
+fn name_is_open_fd(dirfd: libc::c_int, name: &std::ffi::CStr, fd: libc::c_int) -> bool {
+    // SAFETY: `libc::stat` is a plain C struct. Both calls write it before
+    // any field is read.
+    let mut named: libc::stat = unsafe { std::mem::zeroed() };
+    let mut held: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dirfd` is the open parent and `name` is one component.
+    // `AT_SYMLINK_NOFOLLOW` stats that name. `fd` is the directory we opened.
+    let named_rc =
+        unsafe { libc::fstatat(dirfd, name.as_ptr(), &mut named, libc::AT_SYMLINK_NOFOLLOW) };
+    let held_rc = unsafe { libc::fstat(fd, &mut held) };
+    named_rc == 0 && held_rc == 0 && named.st_dev == held.st_dev && named.st_ino == held.st_ino
+}
+
 /// `true` when `name` in `dirfd` is still the regular file `stamp` names.
 /// `AT_SYMLINK_NOFOLLOW` stats the name. A symlink is not a regular file,
 /// even when it points at `stamp`.
 #[cfg(unix)]
-fn name_is_our_file(dirfd: libc::c_int, name: &std::ffi::CStr, stamp: &EntryStamp) -> bool {
+fn name_is_our_file(
+    dirfd: libc::c_int,
+    name: &std::ffi::CStr,
+    stamp: &EntryStamp,
+    kind: UnlinkKind,
+) -> bool {
     // SAFETY: `libc::stat` is a plain C struct. `fstatat` writes it before
     // any field is read. A failed call leaves it unread.
     let mut info: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `dirfd` is the open parent and `name` is one component.
     // `AT_SYMLINK_NOFOLLOW` stats that name, not a link target.
     let rc = unsafe { libc::fstatat(dirfd, name.as_ptr(), &mut info, libc::AT_SYMLINK_NOFOLLOW) };
-    if rc != 0 || !mode_is_file(info.st_mode) {
+    if rc != 0 || !mode_matches(info.st_mode, kind) {
         return false;
     }
     // `dev_t` is `u64` on Linux and `i32` on macOS. `as u64` matches
@@ -3395,9 +3748,23 @@ fn unlink_name_if_ours(
     name: &std::ffi::CString,
     stamp: &EntryStamp,
     path: &Path,
+    kind: UnlinkKind,
 ) -> std::io::Result<bool> {
-    if !name_is_our_file(dirfd, name, stamp) {
+    if !name_is_our_file(dirfd, name, stamp, kind) {
         return Ok(false);
+    }
+    // A directory is removed only while this fd still names it. The name can
+    // be replaced by another empty directory after `same_file`; that one is
+    // a different inode and is left.
+    let held = match open_directory_fd(dirfd, name, kind) {
+        Ok(fd) => fd,
+        Err(_) => return Ok(false),
+    };
+    let held_fd = held.map(CloseFd);
+    if let Some(fd) = held_fd.as_ref().map(|guard| guard.0) {
+        if !fd_is_stamp(fd, stamp) {
+            return Ok(false);
+        }
     }
     // The hook is the gap between the two stats. The second stat is what
     // refuses the file the hook just put here.
@@ -3407,22 +3774,29 @@ fn unlink_name_if_ours(
     }
     #[cfg(not(test))]
     let _ = path;
-    if !name_is_our_file(dirfd, name, stamp) {
+    if !name_is_our_file(dirfd, name, stamp, kind) {
         return Ok(false);
+    }
+    if let Some(fd) = held_fd.as_ref().map(|guard| guard.0) {
+        if !name_is_open_fd(dirfd, name, fd) {
+            return Ok(false);
+        }
     }
     #[cfg(test)]
     let forced = UNLINKAT_FAILS.with(|slot| slot.replace(false));
+    let flags = unlink_flags(kind);
     // SAFETY: `dirfd` is the open parent and `name` is one component.
     // `unlinkat` removes that name only. A symlink is the link, not its target.
+    // A directory uses `AT_REMOVEDIR` and only after the open fd still matches.
     // A failure is returned to the caller and logged. It is not ignored.
     #[cfg(test)]
     let rc = if forced {
         -1
     } else {
-        unsafe { libc::unlinkat(dirfd, name.as_ptr(), 0) }
+        unsafe { libc::unlinkat(dirfd, name.as_ptr(), flags) }
     };
     #[cfg(not(test))]
-    let rc = unsafe { libc::unlinkat(dirfd, name.as_ptr(), 0) };
+    let rc = unsafe { libc::unlinkat(dirfd, name.as_ptr(), flags) };
     if rc == 0 {
         return Ok(true);
     }
@@ -3459,19 +3833,88 @@ fn unlinkat_failure(err: std::io::Error) -> std::io::Error {
 /// remaining gap is a platform limit.
 #[cfg(not(unix))]
 fn remove_confirmed_name(path: &Path, stamp: &EntryStamp) -> bool {
+    unlink_matching(path, stamp, UnlinkKind::File).unwrap_or(false)
+}
+
+/// Opens `path` with DELETE and marks that handle when it is still `stamp`.
+/// A symlink is opened as the link (`FILE_FLAG_OPEN_REPARSE_POINT`).
+#[cfg(windows)]
+fn delete_handle_if_stamp(
+    path: &Path,
+    stamp: &EntryStamp,
+    kind: UnlinkKind,
+) -> std::io::Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
     if !stamp.same_file(path) {
-        return false;
+        return Ok(false);
+    }
+    let mut options = fs::OpenOptions::new();
+    options.access_mode(DELETE);
+    options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+    let file = options.open(path)?;
+    if !handle_matches_kind(&file, kind) {
+        return Ok(false);
+    }
+    let Some(opened) = EntryStamp::from_open_file(&file) else {
+        return Ok(false);
+    };
+    if !stamp.same_key(&opened) {
+        return Ok(false);
     }
     #[cfg(test)]
     if let Some(hook) = CONFIRM_REMOVE_SWAP.with(|slot| slot.take()) {
         hook(path);
     }
-    if !stamp.same_file(path) {
+    if !stamp.same_file(path) || !stamp.same_key(&opened) {
+        return Ok(false);
+    }
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    // SAFETY: `file` was opened with DELETE access and still names `stamp`.
+    // The class marks this handle. It does not look the path up again.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            &info as *const FILE_DISPOSITION_INFO as *const core::ffi::c_void,
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(true)
+    }
+}
+
+/// File, symlink, or directory, from the handle. A reparse point is not a
+/// regular file. This is the Windows side of [`mode_matches`].
+#[cfg(windows)]
+fn handle_matches_kind(file: &fs::File, kind: UnlinkKind) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+    // SAFETY: the struct is written by the call before any field is read.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` is open. The call only reads attributes into `info`.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
         return false;
     }
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => fs::remove_file(path).is_ok(),
-        _ => false,
+    let reparse = info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    let directory = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+    match kind {
+        UnlinkKind::File => !reparse && !directory,
+        UnlinkKind::Symlink => reparse,
+        UnlinkKind::Directory => directory && !reparse,
     }
 }
 
@@ -4560,6 +5003,11 @@ impl EntryStamp {
     #[cfg(unix)]
     pub(crate) fn from_open_file(file: &fs::File) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
+        #[cfg(test)]
+        if OPEN_HANDLE_ID_HIDDEN.with(|slot| slot.get()) {
+            let _ = file;
+            return None;
+        }
         let meta = file.metadata().ok()?;
         Some(Self {
             key: Some(EntryKey::DevIno(meta.dev(), meta.ino())),
@@ -4572,6 +5020,11 @@ impl EntryStamp {
     /// that handle, not from looking the path up again.
     #[cfg(windows)]
     pub(crate) fn from_open_file(file: &fs::File) -> Option<Self> {
+        #[cfg(test)]
+        if OPEN_HANDLE_ID_HIDDEN.with(|slot| slot.get()) {
+            let _ = file;
+            return None;
+        }
         let key = file_id_key(file)?;
         let meta = file.metadata().ok();
         Some(Self {
@@ -6899,8 +7352,16 @@ mod listed_entry_tests {
         let dst = tmp.path().join("b.txt");
         fs::write(&src, b"original-bytes").unwrap();
         fs::hard_link(&src, &dst).unwrap();
+        struct PinSecs;
+        impl Drop for PinSecs {
+            fn drop(&mut self) {
+                FILE_COPY_SECS.with(|slot| slot.set(None));
+            }
+        }
+        let _pin = PinSecs;
+        FILE_COPY_SECS.with(|slot| slot.set(Some(1_700_000_000)));
         let occupied = tmp.path().join(format!(
-            ".b.txt.aifm-filecopy-aifmv1-{}-0",
+            ".b.txt.aifm-filecopy-aifmv1-{}-1700000000-0",
             std::process::id()
         ));
         fs::write(&occupied, b"occupied").unwrap();
@@ -6934,6 +7395,134 @@ mod listed_entry_tests {
                     .contains("aifm-filecopy")
             });
         assert!(!leftover, "the temporary name was left behind");
+    }
+
+    fn age_mtime(path: &Path) {
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
+            .unwrap();
+    }
+
+    struct PinFileCopySecs;
+    impl Drop for PinFileCopySecs {
+        fn drop(&mut self) {
+            FILE_COPY_SECS.with(|slot| slot.set(None));
+        }
+    }
+
+    /// Locks named `{pid}-{n}` with no second used to fill every slot this
+    /// process could claim. A new copy uses `{pid}-{secs}-{n}` and still runs.
+    /// The old locks are fresh, so the sweep does not remove them.
+    #[test]
+    fn old_file_copy_locks_without_seconds_do_not_block_a_new_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.txt");
+        let dst = tmp.path().join("b.txt");
+        fs::write(&src, b"original-bytes").unwrap();
+        fs::hard_link(&src, &dst).unwrap();
+        let pid = std::process::id();
+        for n in 0..1000u32 {
+            let lock = tmp
+                .path()
+                .join(format!(".b.txt.aifm-filecopy-aifmv1-{pid}-{n}.lock"));
+            fs::write(&lock, b"fresh-lock").unwrap();
+        }
+        copy_path_recursive(&src, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"original-bytes");
+        assert_eq!(
+            fs::read(
+                tmp.path()
+                    .join(format!(".b.txt.aifm-filecopy-aifmv1-{pid}-0.lock"))
+            )
+            .unwrap(),
+            b"fresh-lock"
+        );
+    }
+
+    /// Stale locks of this computer, at every slot of one second, are removed
+    /// so the copy can claim a name. A lock whose body is not ours stays,
+    /// and a stale temporary file is not deleted: it may be the only bytes.
+    #[test]
+    fn stale_file_copy_locks_do_not_fill_the_name_slots() {
+        let _pin = PinFileCopySecs;
+        FILE_COPY_SECS.with(|slot| slot.set(Some(1_700_000_000)));
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.txt");
+        let dst = tmp.path().join("b.txt");
+        fs::write(&src, b"original-bytes").unwrap();
+        fs::hard_link(&src, &dst).unwrap();
+        let pid = std::process::id();
+        let foreign = tmp.path().join(format!(
+            ".b.txt.aifm-filecopy-aifmv1-{pid}-1700000000-0.lock"
+        ));
+        fs::write(&foreign, b"not-our-body").unwrap();
+        age_mtime(&foreign);
+        let stale_temp = tmp
+            .path()
+            .join(format!(".b.txt.aifm-filecopy-aifmv1-{pid}-1700000000-3"));
+        fs::write(&stale_temp, b"only-copy").unwrap();
+        age_mtime(&stale_temp);
+        for n in 1..1000u32 {
+            if n == 3 {
+                continue;
+            }
+            let lock = tmp.path().join(format!(
+                ".b.txt.aifm-filecopy-aifmv1-{pid}-1700000000-{n}.lock"
+            ));
+            fs::write(&lock, link_lock_body()).unwrap();
+            age_mtime(&lock);
+        }
+        copy_path_recursive(&src, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"original-bytes");
+        assert_eq!(fs::read(&foreign).unwrap(), b"not-our-body");
+        assert_eq!(fs::read(&stale_temp).unwrap(), b"only-copy");
+        assert!(
+            !tmp.path()
+                .join(format!(
+                    ".b.txt.aifm-filecopy-aifmv1-{pid}-1700000000-1.lock"
+                ))
+                .exists(),
+            "a stale lock of ours was left in a name slot"
+        );
+    }
+
+    fn swap_stale_lock(path: &Path) {
+        let _ = fs::write(path, b"not-ours");
+    }
+
+    /// No file id. The second body check still refuses a lock that was
+    /// replaced before the delete. The planted bytes stay.
+    #[test]
+    fn a_no_id_stale_lock_swap_is_not_deleted() {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                STALE_LOCK_SWAP.with(|slot| slot.set(None));
+            }
+        }
+        let _clear = Clear;
+        let _pin = PinFileCopySecs;
+        let _ids = HideFileIds::arm();
+        FILE_COPY_SECS.with(|slot| slot.set(Some(1_700_000_000)));
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.txt");
+        let dst = tmp.path().join("b.txt");
+        fs::write(&src, b"original-bytes").unwrap();
+        fs::hard_link(&src, &dst).unwrap();
+        let pid = std::process::id();
+        let lock = tmp.path().join(format!(
+            ".b.txt.aifm-filecopy-aifmv1-{pid}-1700000000-0.lock"
+        ));
+        fs::write(&lock, link_lock_body()).unwrap();
+        age_mtime(&lock);
+        STALE_LOCK_SWAP.with(|slot| slot.set(Some(swap_stale_lock)));
+        copy_path_recursive(&src, &dst).unwrap();
+        assert_eq!(
+            fs::read(&lock).unwrap(),
+            link_lock_body().as_bytes(),
+            "a lock with no file id was deleted"
+        );
+        assert_eq!(fs::read(&dst).unwrap(), b"original-bytes");
     }
 
     /// Both replacement renames fail after the destination was removed.
@@ -7214,6 +7803,71 @@ mod listed_entry_tests {
             .filter(|path| fs::read(path).ok().as_deref() == Some(b"not-ours".as_slice()))
             .collect();
         assert_eq!(planted.len(), 1, "{planted:?}");
+    }
+
+    fn swap_destination(path: &Path) {
+        let aside = path.with_file_name("dest-aside");
+        fs::rename(path, &aside).unwrap();
+        fs::write(path, b"from-outside").unwrap();
+    }
+
+    /// The destination id matched, then another file took that name before
+    /// the delete. The new file stays. The old bytes stay on the other name.
+    #[test]
+    fn a_destination_swapped_before_unlink_is_not_removed() {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                BEFORE_DEST_UNLINK.with(|slot| slot.set(None));
+            }
+        }
+        let _clear = Clear;
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.txt");
+        let dst = tmp.path().join("b.txt");
+        let bytes = b"original-bytes";
+        fs::write(&src, bytes).unwrap();
+        fs::hard_link(&src, &dst).unwrap();
+        let _fail = RenameFails::times(1);
+        BEFORE_DEST_UNLINK.with(|slot| slot.set(Some(swap_destination)));
+        let err = copy_path_recursive(&src, &dst).unwrap_err();
+        assert!(err.contains("the destination changed"), "{err}");
+        assert_eq!(fs::read(&dst).unwrap(), b"from-outside");
+        assert_eq!(fs::read(&src).unwrap(), bytes);
+        assert_eq!(fs::read(tmp.path().join("dest-aside")).unwrap(), bytes);
+    }
+
+    fn hide_destination_id(path: &Path) {
+        let _ = path;
+        HIDE_ENTRY_KEYS.with(|slot| slot.set(true));
+    }
+
+    /// No file id on the destination. The temp id was already checked, so
+    /// this is the destination branch: a missing id is not a match, and the
+    /// fallback does not delete the name. A Windows file id of all zeros is
+    /// the same missing id.
+    #[test]
+    fn a_destination_with_no_file_id_is_not_removed() {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                BEFORE_DEST_IDENTITY.with(|slot| slot.set(None));
+                HIDE_ENTRY_KEYS.with(|slot| slot.set(false));
+            }
+        }
+        let _clear = Clear;
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.txt");
+        let dst = tmp.path().join("b.txt");
+        let bytes = b"original-bytes";
+        fs::write(&src, bytes).unwrap();
+        fs::hard_link(&src, &dst).unwrap();
+        let _fail = RenameFails::times(1);
+        BEFORE_DEST_IDENTITY.with(|slot| slot.set(Some(hide_destination_id)));
+        let err = copy_path_recursive(&src, &dst).unwrap_err();
+        assert!(err.contains("the destination changed"), "{err}");
+        assert_eq!(fs::read(&dst).unwrap(), bytes);
+        assert_eq!(fs::read(&src).unwrap(), bytes);
     }
 
     /// The file-copy lock is refreshed on the open handle while the bytes
@@ -9158,6 +9812,34 @@ mod listed_entry_tests {
             body.as_bytes()
         );
         assert_eq!(fs::read(&lock).unwrap(), b"planted-user");
+    }
+
+    /// The directory this rollback opened was replaced by another empty
+    /// directory before the name was removed. The new directory stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_empty_directory_is_not_removed() {
+        struct ClearSwap;
+        impl Drop for ClearSwap {
+            fn drop(&mut self) {
+                UNLINK_NAME_SWAP.with(|slot| slot.set(None));
+            }
+        }
+        let _clear = ClearSwap;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("box");
+        fs::create_dir(&dir).unwrap();
+        let stamp = EntryStamp::capture(&dir).unwrap();
+        fn swap(path: &Path) {
+            let aside = path.with_file_name("box-aside");
+            fs::rename(path, &aside).unwrap();
+            fs::create_dir(path).unwrap();
+        }
+        UNLINK_NAME_SWAP.with(|slot| slot.set(Some(swap)));
+        let removed = unlink_matching(&dir, &stamp, UnlinkKind::Directory).unwrap();
+        assert!(!removed);
+        assert!(dir.is_dir(), "the replacement directory was removed");
+        assert!(tmp.path().join("box-aside").is_dir());
     }
 
     /// A symlink whose own identity was stamped is not a regular file.

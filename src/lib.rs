@@ -35,6 +35,7 @@ pub mod tabs_windows;
 #[cfg(all(test, unix))]
 mod test_perm;
 pub mod theme;
+pub mod trash;
 pub mod tty;
 pub mod ui_icons;
 pub mod ui_kit;
