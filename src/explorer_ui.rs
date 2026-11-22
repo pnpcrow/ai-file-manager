@@ -28,6 +28,34 @@ pub fn fkey_bar_shown(enabled: bool, panes: PaneOrientation) -> bool {
     enabled && panes != PaneOrientation::SinglePane
 }
 
+/// Open, Print, and Edit leave the shortcut menu once the selection is larger
+/// than this. Explorer's default for `MultipleInvokePromptMinimum` is 15.
+pub const MULTI_INVOKE_PROMPT_MINIMUM: usize = 15;
+
+/// A folder in the selection. The parent row (`..`) is never a selected item.
+pub fn selection_has_folder(entries: &[FileEntry], selected: &[PathBuf]) -> bool {
+    selected.iter().any(|path| {
+        entries.iter().any(|entry| {
+            entry.path == *path && entry.is_dir && entry.category != FileCategory::ParentDir
+        })
+    })
+}
+
+/// Edit is a document verb. A folder in the set makes it uncommon, and more
+/// than [`MULTI_INVOKE_PROMPT_MINIMUM`] selected items drop it as well.
+pub fn show_edit_verb(clicked_can_edit: bool, selection_has_folder: bool, selected: usize) -> bool {
+    clicked_can_edit
+        && !selection_has_folder
+        && (1..=MULTI_INVOKE_PROMPT_MINIMUM).contains(&selected)
+}
+
+/// A command that applies to files and not to folders. The shortcut menu is
+/// one menu for the whole selection, so the command is absent when a folder
+/// is selected, whichever row was under the pointer.
+pub fn show_file_only_verb(clicked_is_file: bool, selection_has_folder: bool) -> bool {
+    clicked_is_file && !selection_has_folder
+}
+
 /// Icon and colour kind of a file row.
 pub fn file_icon(entry: &FileEntry) -> (VectorIcon, FileKind) {
     let kind = FileKind::of(&entry.name, entry.is_dir);
@@ -861,6 +889,35 @@ mod tests {
             modified: None,
             modified_str: String::new(),
         }
+    }
+
+    #[test]
+    fn edit_stays_for_a_few_text_files_and_leaves_a_mix_or_a_long_selection() {
+        assert!(show_edit_verb(true, false, 1));
+        assert!(show_edit_verb(true, false, MULTI_INVOKE_PROMPT_MINIMUM));
+        assert!(!show_edit_verb(
+            true,
+            false,
+            MULTI_INVOKE_PROMPT_MINIMUM + 1
+        ));
+        assert!(!show_edit_verb(true, true, 2));
+        assert!(!show_edit_verb(false, false, 1));
+        assert!(!show_edit_verb(true, false, 0));
+    }
+
+    #[test]
+    fn a_folder_in_the_selection_drops_a_file_only_verb() {
+        let file = entry("a.txt", false);
+        let folder = entry("sub", true);
+        let entries = [file.clone(), folder.clone()];
+        assert!(!selection_has_folder(&entries, &[file.path.clone()]));
+        assert!(selection_has_folder(
+            &entries,
+            &[file.path.clone(), folder.path.clone()]
+        ));
+        assert!(show_file_only_verb(true, false));
+        assert!(!show_file_only_verb(true, true));
+        assert!(!show_file_only_verb(false, false));
     }
 
     /// The name hit is the icon and 40px of text. The date column is outside it,

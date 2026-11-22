@@ -4851,6 +4851,21 @@ impl AiCommanderApp {
                                         return;
                                     }
                                     tab.prepare_context_row(idx);
+                                    // One menu for the selection. A folder in that set
+                                    // drops file verbs, including when the pointer is on a file.
+                                    let menu_targets = tab.actionable_paths();
+                                    let selection_has_folder =
+                                        crate::explorer_ui::selection_has_folder(
+                                            &tab.entries,
+                                            &menu_targets,
+                                        );
+                                    let clicked_can_edit = !entry.is_dir
+                                        && matches!(
+                                            entry.category,
+                                            FileCategory::Text
+                                                | FileCategory::Code
+                                                | FileCategory::Document
+                                        );
                                     ui.strong(format!(
                                         "{} {}",
                                         entry.category.icon_glyph(),
@@ -4864,14 +4879,11 @@ impl AiCommanderApp {
                                         ui.close_menu();
                                     }
 
-                                    if !entry.is_dir
-                                        && matches!(
-                                            entry.category,
-                                            FileCategory::Text
-                                                | FileCategory::Code
-                                                | FileCategory::Document
-                                        )
-                                        && ui.button(i18n.fn_f4_edit()).clicked()
+                                    if crate::explorer_ui::show_edit_verb(
+                                        clicked_can_edit,
+                                        selection_has_folder,
+                                        menu_targets.len(),
+                                    ) && ui.button(i18n.fn_f4_edit()).clicked()
                                     {
                                         deferred_actions.push(DeferredPaneAction::OpenPreviewEdit(
                                             entry.clone(),
@@ -4880,7 +4892,12 @@ impl AiCommanderApp {
                                     }
 
                                     // Image Quick Edit Menu directly inside the Right-Click Context Menu!
-                                    if entry.category == FileCategory::Image {
+                                    // A folder in the selection makes this a file-only verb, so it
+                                    // stays off whichever selected row was clicked.
+                                    if crate::explorer_ui::show_file_only_verb(
+                                        entry.category == FileCategory::Image,
+                                        selection_has_folder,
+                                    ) {
                                         if let Some(edit_res) =
                                             render_image_context_menu(ui, &entry.path, &i18n, is_ko)
                                         {
@@ -4908,7 +4925,6 @@ impl AiCommanderApp {
                                     }
 
                                     ui.separator();
-                                    let menu_targets = tab.actionable_paths();
                                     if !menu_targets.is_empty()
                                         && ui.button(i18n.menu_copy()).clicked()
                                     {
@@ -5052,7 +5068,10 @@ impl AiCommanderApp {
                                             ));
                                             ui.close_menu();
                                         }
-                                        if !entry.is_dir {
+                                        if crate::explorer_ui::show_file_only_verb(
+                                            !entry.is_dir,
+                                            selection_has_folder,
+                                        ) {
                                             if ui.button(i18n.tool_checksums()).clicked() {
                                                 deferred_actions.push(
                                                     DeferredPaneAction::ShowChecksums(
@@ -14338,6 +14357,179 @@ mod range_selection_tests {
         assert!(!tmp.path().join("files").join("c.txt").exists());
         assert!(!tmp.path().join("files").join("d.txt").exists());
         assert!(tmp.path().join("files").join("a.txt").is_file());
+    }
+
+    fn row_menu_labels(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+    ) -> std::collections::BTreeSet<String> {
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let image = format!("🎨 {}", i18n.image_quick_edit());
+        let wanted = [
+            i18n.fn_preview().to_string(),
+            i18n.fn_f4_edit().to_string(),
+            i18n.menu_copy().to_string(),
+            i18n.menu_cut().to_string(),
+            i18n.menu_paste().to_string(),
+            i18n.menu_copy_to_other_tab().to_string(),
+            i18n.menu_move_to_other_tab().to_string(),
+            i18n.dlg_rename().to_string(),
+            i18n.fn_f8_delete().to_string(),
+            i18n.tty_new_in_current_dir().to_string(),
+            i18n.menu_zip().to_string(),
+            i18n.menu_unzip().to_string(),
+            i18n.menu_combine().to_string(),
+            i18n.tool_checksums().to_string(),
+            i18n.tool_split().to_string(),
+            image,
+        ];
+        let update = tree(app, ctx);
+        update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| {
+                if node.role() != egui::accesskit::Role::Button {
+                    return None;
+                }
+                let name = node.name()?.to_string();
+                wanted.iter().any(|item| item == &name).then_some(name)
+            })
+            .collect()
+    }
+
+    fn mark_only(app: &mut AiCommanderApp, names: &[&str]) {
+        tab_mut(app, 0, 0).marked_paths.clear();
+        mark_names(app, 0, 0, names);
+    }
+
+    fn close_row_menu(app: &mut AiCommanderApp, ctx: &egui::Context) {
+        press(
+            app,
+            ctx,
+            Some(egui::Key::Escape),
+            egui::Modifiers::NONE,
+            false,
+        );
+    }
+
+    /// Files, folders, and a mix each keep their own row menu. A mix is the same
+    /// menu on the file and on the folder: file-only commands stay off.
+    #[test]
+    fn row_menu_items_follow_files_folders_and_a_mix() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let files = tmp.path().join("files");
+        std::fs::create_dir(files.join("sub")).unwrap();
+        std::fs::write(files.join("pic.png"), b"png").unwrap();
+        app.config.layout.show_toolbar = false;
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(false);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let image = format!("🎨 {}", i18n.image_quick_edit());
+        let preview = i18n.fn_preview();
+        let edit = i18n.fn_f4_edit();
+        let copy = i18n.menu_copy();
+        let cut = i18n.menu_cut();
+        let paste = i18n.menu_paste();
+        let rename = i18n.dlg_rename();
+        let delete = i18n.fn_f8_delete();
+        let terminal = i18n.tty_new_in_current_dir();
+        let zip = i18n.menu_zip();
+        let checksums = i18n.tool_checksums();
+        let split = i18n.tool_split();
+
+        let set = |names: &[&str]| -> std::collections::BTreeSet<String> {
+            names.iter().map(|name| (*name).to_string()).collect()
+        };
+        let files_only = set(&[
+            preview, edit, copy, cut, paste, rename, delete, terminal, zip, checksums, split,
+        ]);
+        let image_only = set(&[
+            preview,
+            image.as_str(),
+            copy,
+            cut,
+            paste,
+            rename,
+            delete,
+            terminal,
+            zip,
+            checksums,
+            split,
+        ]);
+        let folders_only = set(&[preview, copy, cut, paste, rename, delete, terminal, zip]);
+        let mixed = set(&[preview, copy, cut, paste, delete, terminal, zip]);
+
+        mark_only(&mut app, &["a.txt"]);
+        right_click_row(&mut app, &ctx, "a.txt");
+        assert_eq!(row_menu_labels(&mut app, &ctx), files_only, "file menu");
+
+        close_row_menu(&mut app, &ctx);
+        mark_only(&mut app, &["pic.png"]);
+        right_click_row(&mut app, &ctx, "pic.png");
+        assert_eq!(row_menu_labels(&mut app, &ctx), image_only, "image menu");
+
+        close_row_menu(&mut app, &ctx);
+        mark_only(&mut app, &["sub"]);
+        right_click_row(&mut app, &ctx, "sub");
+        assert_eq!(row_menu_labels(&mut app, &ctx), folders_only, "folder menu");
+
+        close_row_menu(&mut app, &ctx);
+        mark_only(&mut app, &["a.txt", "sub"]);
+        right_click_row(&mut app, &ctx, "a.txt");
+        let from_file = row_menu_labels(&mut app, &ctx);
+        assert_eq!(from_file, mixed, "mixed menu on the file");
+        close_row_menu(&mut app, &ctx);
+        right_click_row(&mut app, &ctx, "sub");
+        let from_folder = row_menu_labels(&mut app, &ctx);
+        assert_eq!(
+            from_folder, mixed,
+            "mixed menu on the folder differed from the file"
+        );
+        let mut kept = marked(&app, 0, 0);
+        kept.sort();
+        assert_eq!(kept, ["a.txt", "sub"]);
+
+        close_row_menu(&mut app, &ctx);
+        mark_only(&mut app, &["pic.png", "sub"]);
+        right_click_row(&mut app, &ctx, "pic.png");
+        assert_eq!(
+            row_menu_labels(&mut app, &ctx),
+            mixed,
+            "mixed menu on the image"
+        );
+    }
+
+    /// Edit leaves the menu after 15 items, and stays at 15. Copy and delete stay.
+    #[test]
+    fn edit_leaves_the_row_menu_after_fifteen_files() {
+        let edit_at = |count: usize| {
+            let (_tmp, mut app) = many(count);
+            app.config.layout.show_toolbar = false;
+            let ctx = egui::Context::default();
+            warm(&mut app, &ctx);
+            let names: Vec<String> = tab(&app, 0, 0)
+                .entries
+                .iter()
+                .filter(|entry| entry.name != "..")
+                .map(|entry| entry.name.clone())
+                .collect();
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            mark_names(&mut app, 0, 0, &refs);
+            right_click_row(&mut app, &ctx, "0000.txt");
+            let labels = row_menu_labels(&mut app, &ctx);
+            let i18n = crate::i18n::I18n::new(app.config.language);
+            (
+                labels.contains(i18n.fn_f4_edit()),
+                labels.contains(i18n.menu_copy()),
+                labels.contains(i18n.fn_f8_delete()),
+                labels.contains(i18n.dlg_rename()),
+            )
+        };
+        assert_eq!(edit_at(15), (true, true, true, false), "15 text files");
+        assert_eq!(edit_at(16), (false, true, true, false), "16 text files");
     }
 
     /// Ctrl+click on `..` does not toggle or clear the selection, and the focus stays.
