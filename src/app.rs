@@ -277,6 +277,13 @@ enum TrashUndoKind {
     Unrecorded(usize),
 }
 
+/// The file at the first pending original, recorded when that question opens.
+fn occupant_stamp(pending: &[crate::trash::Trashed]) -> Option<crate::fs_engine::EntryStamp> {
+    pending
+        .first()
+        .and_then(|item| crate::fs_engine::EntryStamp::capture(&item.original))
+}
+
 /// Yes may delete `path` only when `stamp` still names that file and the
 /// volume gave an id. Size and modified time are not enough.
 fn confirmed_stamp_matches(stamp: Option<&crate::fs_engine::EntryStamp>, path: &Path) -> bool {
@@ -328,6 +335,9 @@ pub enum ModalDialog {
         pending: Vec<crate::trash::Trashed>,
         /// The place has no trash, so Replace asks before a permanent delete.
         ask_permanent: bool,
+        /// The file at `pending[0].original` when this question opened.
+        /// Replace and a permanent delete proceed only while this id is still there.
+        occupant: Option<crate::fs_engine::EntryStamp>,
     },
     ChecksumsView {
         items: Vec<FileChecksumInfo>,
@@ -1849,6 +1859,7 @@ impl AiCommanderApp {
         let restored = restored_paths.len();
         if !conflicts.is_empty() {
             self.modal = ModalDialog::TrashRestore {
+                occupant: occupant_stamp(&conflicts),
                 pending: conflicts.clone(),
                 ask_permanent: false,
             };
@@ -1907,8 +1918,18 @@ impl AiCommanderApp {
 
     /// Replace sends the file that is there to the trash, then restores.
     /// A volume with no trash does not delete until the caller has confirmed.
-    fn restore_over(&mut self, item: &crate::trash::Trashed, permanent: bool) -> RestoreOver {
+    /// `occupant` is the id recorded when the question opened. A different file,
+    /// or a volume that gives no id, is left in place and is not restored over.
+    fn restore_over(
+        &mut self,
+        item: &crate::trash::Trashed,
+        permanent: bool,
+        occupant: Option<&crate::fs_engine::EntryStamp>,
+    ) -> RestoreOver {
         if path_present(&item.original) {
+            if !confirmed_stamp_matches(occupant, &item.original) {
+                return RestoreOver::Changed;
+            }
             if !permanent && !crate::trash::has_bin(&item.original) {
                 return RestoreOver::NeedPermanent;
             }
@@ -5739,6 +5760,7 @@ impl AiCommanderApp {
                 let ModalDialog::TrashRestore {
                     mut pending,
                     mut ask_permanent,
+                    mut occupant,
                 } = taken
                 else {
                     self.modal = taken;
@@ -5811,14 +5833,20 @@ impl AiCommanderApp {
                     match picked {
                         Some(RestoreChoice::Replace) => {
                             let item = pending.remove(0);
-                            match self.restore_over(&item, ask_permanent) {
+                            match self.restore_over(&item, ask_permanent, occupant.as_ref()) {
                                 RestoreOver::Done => {
                                     ask_permanent = false;
+                                    occupant = occupant_stamp(&pending);
                                     self.status_text = i18n.status_restored(1);
                                 }
                                 RestoreOver::NeedPermanent => {
                                     pending.insert(0, item);
                                     ask_permanent = true;
+                                    occupant = occupant_stamp(&pending);
+                                }
+                                RestoreOver::Changed => {
+                                    pending.insert(0, item);
+                                    self.status_text = i18n.status_delete_not_same(1);
                                 }
                                 RestoreOver::Failed => {
                                     pending.insert(0, item);
@@ -5829,6 +5857,7 @@ impl AiCommanderApp {
                         Some(RestoreChoice::Skip) => {
                             pending.remove(0);
                             ask_permanent = false;
+                            occupant = occupant_stamp(&pending);
                         }
                         Some(RestoreChoice::Back) => ask_permanent = false,
                         Some(RestoreChoice::Cancel) => pending.clear(),
@@ -5840,6 +5869,7 @@ impl AiCommanderApp {
                         self.modal = ModalDialog::TrashRestore {
                             pending,
                             ask_permanent,
+                            occupant,
                         };
                     }
                 }
@@ -6839,6 +6869,9 @@ enum RestoreOver {
     Done,
     /// The place has no trash. Ask before deleting the file that is there.
     NeedPermanent,
+    /// The name is a different file than the one this question recorded.
+    /// Nothing was deleted and nothing was restored.
+    Changed,
     Failed,
 }
 
@@ -15956,6 +15989,117 @@ mod range_selection_tests {
             std::fs::read(&file).unwrap_or_default(),
             original,
             "restore continued after the trash of the occupant failed"
+        );
+    }
+
+    /// The name this question recorded, replaced by a directory the dialog did
+    /// not see. The directory keeps a child so a `remove_dir_all` is obvious.
+    fn plant_unseen_folder(path: &std::path::Path) {
+        let aside = path.with_extension("aside");
+        std::fs::rename(path, &aside).unwrap();
+        std::fs::create_dir(path).unwrap();
+        std::fs::write(path.join("keep.txt"), b"folder").unwrap();
+    }
+
+    fn trash_copy(app: &AiCommanderApp) -> std::path::PathBuf {
+        match &app.modal {
+            ModalDialog::TrashRestore { pending, .. } => pending[0].stored.clone(),
+            other => panic!("the restore question is not open: {other:?}"),
+        }
+    }
+
+    /// The permanent-delete question is open. Replacing the name with a folder
+    /// and pressing Yes leaves that folder and the trash copy.
+    #[test]
+    fn a_yes_after_the_restore_name_is_replaced_does_not_delete_the_new_one() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt"]);
+        let file = tmp.path().join("files").join("a.txt");
+        let original = std::fs::read(&file).unwrap();
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        std::fs::write(&file, b"occupant").unwrap();
+        undo(&mut app, &ctx);
+        let stored = trash_copy(&app);
+        assert_eq!(std::fs::read(&stored).unwrap(), original);
+        let _no_bin = crate::trash::override_no_bin_under(file.clone());
+        click_named(
+            &mut app,
+            &ctx,
+            "바꾸기",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        match &app.modal {
+            ModalDialog::TrashRestore { ask_permanent, .. } => {
+                assert!(*ask_permanent, "the no-bin question did not open");
+            }
+            other => panic!("the restore question closed: {other:?}"),
+        }
+        plant_unseen_folder(&file);
+        click_named(
+            &mut app,
+            &ctx,
+            "예",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(std::fs::read(file.join("keep.txt")).unwrap(), b"folder");
+        assert_eq!(std::fs::read(&stored).unwrap(), original);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        assert_eq!(app.status_text, i18n.status_delete_not_same(1));
+    }
+
+    /// Replace would trash whatever is at the name. A folder that appeared
+    /// after the question opened stays, and so does the trash copy.
+    #[test]
+    fn a_replace_after_the_restore_name_is_replaced_does_not_trash_the_new_one() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt"]);
+        let file = tmp.path().join("files").join("a.txt");
+        let original = std::fs::read(&file).unwrap();
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        std::fs::write(&file, b"occupant").unwrap();
+        undo(&mut app, &ctx);
+        let stored = trash_copy(&app);
+        assert_eq!(std::fs::read(&stored).unwrap(), original);
+        plant_unseen_folder(&file);
+        click_named(
+            &mut app,
+            &ctx,
+            "바꾸기",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(std::fs::read(file.join("keep.txt")).unwrap(), b"folder");
+        assert_eq!(std::fs::read(&stored).unwrap(), original);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        assert_eq!(app.status_text, i18n.status_delete_not_same(1));
+        assert!(
+            matches!(
+                app.modal,
+                ModalDialog::TrashRestore {
+                    ask_permanent: false,
+                    ..
+                }
+            ),
+            "a changed name opened the permanent-delete question: {:?}",
+            app.modal
         );
     }
 
