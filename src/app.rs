@@ -473,6 +473,13 @@ pub struct AiCommanderApp {
     /// The press that may become `list_drag`, or a touch scroll.
     /// Held until the button comes up so a long still press stays a click.
     list_press: Option<ListPress>,
+    /// egui time of the latest primary press. Later presses in the same frame
+    /// sort after earlier ones. Kept after the release, so a later frame can
+    /// tell which button went down first. `PointerGone` does not clear it.
+    primary_press_at: Option<f64>,
+    /// egui time of the latest secondary press. Same ordering as
+    /// [`Self::primary_press_at`].
+    secondary_press_at: Option<f64>,
     /// A refresh changed the list while the button was still down. Releasing
     /// must not apply the band or clear the restored selection.
     list_drag_cancelled: bool,
@@ -814,6 +821,8 @@ impl AiCommanderApp {
             cut_clear_after_apply: None,
             list_drag: None,
             list_press: None,
+            primary_press_at: None,
+            secondary_press_at: None,
             list_drag_cancelled: false,
             saved_click_duration: None,
             live_touch_ids: HashMap::new(),
@@ -4519,6 +4528,8 @@ impl AiCommanderApp {
             let modal_open = self.modal_open();
             // Read before `tab` borrows this window. A later press only needs the bool.
             let finger = self.live_finger(ui.ctx());
+            let primary_press_at = self.primary_press_at;
+            let secondary_press_at = self.secondary_press_at;
             let tab = self.window_mgr.windows[win_idx].panes[pane_idx].active_tab_mut();
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -4807,24 +4818,22 @@ impl AiCommanderApp {
                                 );
                             }
 
-                            // A secondary press, or a secondary button that is still down,
-                            // is a right-click. `clicked` is still set when that press
-                            // resets egui's click timer and the primary button comes
-                            // up. `click_row` would shrink the selection before the
-                            // menu runs, and the gesture's `primary_clicked` skip
-                            // does not see this path.
-                            let secondary_button = ui.input(|input| {
-                                input
-                                    .pointer
-                                    .button_pressed(egui::PointerButton::Secondary)
-                                    || input.pointer.button_down(egui::PointerButton::Secondary)
-                            });
+                            // Skip only a primary that went down before the secondary
+                            // button. A primary press that starts afterwards is a
+                            // new click, even while secondary stays down.
+                            // `PointerGone` leaves egui's down flag set, so that
+                            // flag alone cannot decide.
+                            let older_primary = Self::primary_went_down_before_secondary(
+                                ui,
+                                primary_press_at,
+                                secondary_press_at,
+                            );
                             if resp.clicked() {
                                 // The release hit this row. Leaving `row_clicked`
                                 // false would clear the selection as a background click.
                                 row_clicked = true;
                                 activate_this_pane = true;
-                                if !secondary_button {
+                                if !older_primary {
                                     let mods = ui.input(|i| i.modifiers);
                                     tab.click_row(idx, mods.shift, mods.command);
                                     // A click moves this window's selection. The open preview
@@ -7472,7 +7481,67 @@ impl AiCommanderApp {
     }
 
     /// One frame of the app; [`eframe::App::update`] without the frame handle.
+    /// Remember which button went down first. A later press in this frame
+    /// sorts after an earlier one. Release and `PointerGone` leave the times.
+    fn note_pointer_press_times(&mut self, ctx: &egui::Context) {
+        let mut primary = self.primary_press_at;
+        let mut secondary = self.secondary_press_at;
+        ctx.input(|input| {
+            let mut step = 0.0_f64;
+            for event in &input.events {
+                let egui::Event::PointerButton {
+                    button,
+                    pressed: true,
+                    ..
+                } = event
+                else {
+                    continue;
+                };
+                step += 1.0e-6;
+                let at = input.time + step;
+                match button {
+                    egui::PointerButton::Primary => primary = Some(at),
+                    egui::PointerButton::Secondary => secondary = Some(at),
+                    _ => {}
+                }
+            }
+        });
+        self.primary_press_at = primary;
+        self.secondary_press_at = secondary;
+    }
+
+    /// The primary button went down before the secondary button, and this
+    /// click is that primary coming up or a secondary click. A primary press
+    /// that starts later is a new list click.
+    fn primary_went_down_before_secondary(
+        ui: &egui::Ui,
+        primary_press_at: Option<f64>,
+        secondary_press_at: Option<f64>,
+    ) -> bool {
+        let (secondary_pressed, secondary_down, primary_pressed) = ui.input(|input| {
+            (
+                input
+                    .pointer
+                    .button_pressed(egui::PointerButton::Secondary),
+                input.pointer.button_down(egui::PointerButton::Secondary),
+                input.pointer.button_pressed(egui::PointerButton::Primary),
+            )
+        });
+        if !(secondary_pressed || secondary_down) {
+            return false;
+        }
+        let older = matches!(
+            (primary_press_at, secondary_press_at),
+            (Some(primary), Some(secondary)) if primary < secondary
+        );
+        if primary_pressed {
+            return older;
+        }
+        secondary_pressed || older
+    }
+
     fn frame(&mut self, ctx: &egui::Context) {
+        self.note_pointer_press_times(ctx);
         self.sync_touch_menu_delay(ctx);
         // The built-in light or dark theme follows the system's setting, if chosen.
         let system_change = crate::theme::system_theme_change(&self.config, ctx.system_theme());
@@ -21579,6 +21648,62 @@ mod drag_selection_tests {
             marked(&app),
             ["0000.txt", "0001.txt"],
             "the right-click and primary release reduced the selection"
+        );
+    }
+
+    /// Secondary stays down. A later left click on another row selects that row.
+    #[test]
+    fn a_left_click_while_secondary_is_held_selects_that_row() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        warm(&mut app, &ctx);
+        let other = name_point(row_rect(&mut app, &ctx, "0000.txt"));
+        let (mut time, name) = two_files_held_past_the_abandoned_limit(&mut app, &ctx);
+        time += 0.05;
+        let _ = ctx.run(
+            input_focused(vec![secondary_button(name, true)], time, true),
+            |ctx| app.frame(ctx),
+        );
+        time += 0.05;
+        let update = ctx
+            .run(
+                input_focused(vec![primary_button(name, false)], time, true),
+                |ctx| app.frame(ctx),
+            )
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        assert!(
+            !menu_names(&app, &update).0,
+            "releasing the older primary opened the row menu"
+        );
+        assert_eq!(marked(&app), ["0000.txt", "0001.txt"]);
+        time += 0.05;
+        let update = ctx
+            .run(
+                input_focused(
+                    vec![
+                        egui::Event::PointerMoved(other),
+                        primary_button(other, true),
+                        primary_button(other, false),
+                    ],
+                    time,
+                    true,
+                ),
+                |ctx| app.frame(ctx),
+            )
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on");
+        assert!(
+            !menu_names(&app, &update).0,
+            "the left click while secondary was held opened the row menu"
+        );
+        assert_eq!(
+            marked(&app),
+            ["0000.txt"],
+            "the left click while secondary was held left the old selection"
         );
     }
 
