@@ -473,13 +473,14 @@ pub struct AiCommanderApp {
     /// The press that may become `list_drag`, or a touch scroll.
     /// Held until the button comes up so a long still press stays a click.
     list_press: Option<ListPress>,
-    /// egui time of the latest primary press. Later presses in the same frame
-    /// sort after earlier ones. Kept after the release, so a later frame can
-    /// tell which button went down first. `PointerGone` does not clear it.
-    primary_press_at: Option<f64>,
-    /// egui time of the latest secondary press. Same ordering as
-    /// [`Self::primary_press_at`].
-    secondary_press_at: Option<f64>,
+    /// egui time of the latest primary press, per viewport. Later presses in
+    /// the same frame sort after earlier ones. Kept after the release, so a
+    /// later frame can tell which button went down first. `PointerGone` does
+    /// not clear it. A secondary window does not share the root's times.
+    primary_press_at: HashMap<egui::ViewportId, f64>,
+    /// egui time of the latest secondary press, per viewport. Same ordering
+    /// as [`Self::primary_press_at`].
+    secondary_press_at: HashMap<egui::ViewportId, f64>,
     /// A refresh changed the list while the button was still down. Releasing
     /// must not apply the band or clear the restored selection.
     list_drag_cancelled: bool,
@@ -821,8 +822,8 @@ impl AiCommanderApp {
             cut_clear_after_apply: None,
             list_drag: None,
             list_press: None,
-            primary_press_at: None,
-            secondary_press_at: None,
+            primary_press_at: HashMap::new(),
+            secondary_press_at: HashMap::new(),
             list_drag_cancelled: false,
             saved_click_duration: None,
             live_touch_ids: HashMap::new(),
@@ -4528,8 +4529,9 @@ impl AiCommanderApp {
             let modal_open = self.modal_open();
             // Read before `tab` borrows this window. A later press only needs the bool.
             let finger = self.live_finger(ui.ctx());
-            let primary_press_at = self.primary_press_at;
-            let secondary_press_at = self.secondary_press_at;
+            let viewport = ui.ctx().viewport_id();
+            let primary_press_at = self.primary_press_at.get(&viewport).copied();
+            let secondary_press_at = self.secondary_press_at.get(&viewport).copied();
             let tab = self.window_mgr.windows[win_idx].panes[pane_idx].active_tab_mut();
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -6274,6 +6276,8 @@ impl AiCommanderApp {
         self.abandoned_touch_ids.remove(&viewport);
         self.abandoned_since.remove(&viewport);
         self.pointer_touch_ids.remove(&viewport);
+        self.primary_press_at.remove(&viewport);
+        self.secondary_press_at.remove(&viewport);
     }
 
     /// Secondary viewports that are about to disappear: every closed child,
@@ -6440,6 +6444,9 @@ impl AiCommanderApp {
             ctx.show_viewport_immediate(vp_id, builder, |ctx, _class| {
                 // Focus can arrive in this pass, after the copy above.
                 self.sync_touch_menu_delay(ctx);
+                // This viewport's own input. The root pass already stored its
+                // times and must not be the record this window judges with.
+                self.note_pointer_press_times(ctx);
                 if focus {
                     self.bring_forward(ctx);
                 }
@@ -7481,11 +7488,13 @@ impl AiCommanderApp {
     }
 
     /// One frame of the app; [`eframe::App::update`] without the frame handle.
-    /// Remember which button went down first. A later press in this frame
-    /// sorts after an earlier one. Release and `PointerGone` leave the times.
+    /// Remember which button went down first, for this viewport only.
+    /// A later press in this frame sorts after an earlier one. Release and
+    /// `PointerGone` leave the times.
     fn note_pointer_press_times(&mut self, ctx: &egui::Context) {
-        let mut primary = self.primary_press_at;
-        let mut secondary = self.secondary_press_at;
+        let viewport = ctx.viewport_id();
+        let mut primary = self.primary_press_at.get(&viewport).copied();
+        let mut secondary = self.secondary_press_at.get(&viewport).copied();
         ctx.input(|input| {
             let mut step = 0.0_f64;
             for event in &input.events {
@@ -7506,38 +7515,36 @@ impl AiCommanderApp {
                 }
             }
         });
-        self.primary_press_at = primary;
-        self.secondary_press_at = secondary;
+        if let Some(at) = primary {
+            self.primary_press_at.insert(viewport, at);
+        }
+        if let Some(at) = secondary {
+            self.secondary_press_at.insert(viewport, at);
+        }
     }
 
-    /// The primary button went down before the secondary button, and this
-    /// click is that primary coming up or a secondary click. A primary press
-    /// that starts later is a new list click.
+    /// The primary button went down before the secondary button.
+    /// A primary press that starts later is a new list click.
+    ///
+    /// `clicked()` is a primary click, and every primary press is recorded
+    /// from the same events. A secondary press on this frame is already in
+    /// the time comparison, so it is not a separate reason to skip the click.
     fn primary_went_down_before_secondary(
         ui: &egui::Ui,
         primary_press_at: Option<f64>,
         secondary_press_at: Option<f64>,
     ) -> bool {
-        let (secondary_pressed, secondary_down, primary_pressed) = ui.input(|input| {
-            (
-                input
-                    .pointer
-                    .button_pressed(egui::PointerButton::Secondary),
-                input.pointer.button_down(egui::PointerButton::Secondary),
-                input.pointer.button_pressed(egui::PointerButton::Primary),
-            )
+        let secondary_involved = ui.input(|input| {
+            input.pointer.button_pressed(egui::PointerButton::Secondary)
+                || input.pointer.button_down(egui::PointerButton::Secondary)
         });
-        if !(secondary_pressed || secondary_down) {
+        if !secondary_involved {
             return false;
         }
-        let older = matches!(
+        matches!(
             (primary_press_at, secondary_press_at),
             (Some(primary), Some(secondary)) if primary < secondary
-        );
-        if primary_pressed {
-            return older;
-        }
-        secondary_pressed || older
+        )
     }
 
     fn frame(&mut self, ctx: &egui::Context) {
@@ -21705,6 +21712,380 @@ mod drag_selection_tests {
             ["0000.txt"],
             "the left click while secondary was held left the old selection"
         );
+    }
+
+    fn mark_two_on(app: &mut AiCommanderApp, window: usize) {
+        let tab = app.window_mgr.windows[window].panes[0].active_tab_mut();
+        let first = tab
+            .entries
+            .iter()
+            .position(|entry| entry.name == "0000.txt")
+            .expect("0000.txt");
+        let second = tab
+            .entries
+            .iter()
+            .position(|entry| entry.name == "0001.txt")
+            .expect("0001.txt");
+        tab.click_row(first, false, false);
+        tab.click_row(second, false, true);
+    }
+
+    /// Secondary press, then the primary that was already down comes up.
+    /// The two-file selection in that window stays.
+    #[test]
+    fn a_secondary_window_keeps_both_files_when_the_older_primary_comes_up() {
+        let result = std::thread::spawn(|| {
+            let _guard = secondary_viewport_test_lock();
+            secondary_window_keeps_both_files();
+        })
+        .join();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn secondary_window_keeps_both_files() {
+        use std::sync::{Arc, Mutex};
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        app.open_window(0, None);
+        let probe = Arc::new(Mutex::new(ChildProbe {
+            events: Vec::new(),
+            time: 0.0,
+            focused: true,
+            has_delete: false,
+            has_tab_menu: false,
+            any_touches: false,
+            tab_at: None,
+            pass_duration: 0.0,
+            click_duration: 0.0,
+        }));
+        let delete = crate::i18n::I18n::new(app.config.language)
+            .fn_f8_delete()
+            .to_string();
+        ctx.set_embed_viewports(false);
+        struct RestoreEmbed(egui::Context);
+        impl Drop for RestoreEmbed {
+            fn drop(&mut self) {
+                self.0.set_embed_viewports(true);
+            }
+        }
+        let _restore = RestoreEmbed(ctx.clone());
+        install_child_probe(&probe, delete, String::new());
+        let mut root_time = 1.0;
+        let mut child_time = 1.0;
+        for _ in 0..4 {
+            child_step(
+                &mut app,
+                &ctx,
+                &probe,
+                &mut root_time,
+                &mut child_time,
+                Vec::new(),
+            );
+        }
+        mark_two_on(&mut app, 1);
+        let at = child_row_point(&app, &ctx, "0001.txt");
+        child_step(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![egui::Event::PointerMoved(at), primary_button(at, true)],
+        );
+        child_step(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![secondary_button(at, true)],
+        );
+        child_step(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![primary_button(at, false)],
+        );
+        assert!(
+            !probe.lock().expect("child probe").has_delete,
+            "releasing the older primary in the secondary window opened the menu"
+        );
+        assert_eq!(
+            marked_window(&app, 1),
+            ["0000.txt", "0001.txt"],
+            "the secondary window shrank the selection when primary came up"
+        );
+    }
+
+    /// A primary-before-secondary record on the root does not block a new
+    /// left click in the secondary window.
+    #[test]
+    fn a_root_press_order_does_not_block_a_secondary_window_click() {
+        let result = std::thread::spawn(|| {
+            let _guard = secondary_viewport_test_lock();
+            root_order_does_not_block_the_child();
+        })
+        .join();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn root_order_does_not_block_the_child() {
+        use std::sync::{Arc, Mutex};
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        app.open_window(0, None);
+        let probe = Arc::new(Mutex::new(ChildProbe {
+            events: Vec::new(),
+            time: 0.0,
+            focused: true,
+            has_delete: false,
+            has_tab_menu: false,
+            any_touches: false,
+            tab_at: None,
+            pass_duration: 0.0,
+            click_duration: 0.0,
+        }));
+        let delete = crate::i18n::I18n::new(app.config.language)
+            .fn_f8_delete()
+            .to_string();
+        ctx.set_embed_viewports(false);
+        struct RestoreEmbed(egui::Context);
+        impl Drop for RestoreEmbed {
+            fn drop(&mut self) {
+                self.0.set_embed_viewports(true);
+            }
+        }
+        let _restore = RestoreEmbed(ctx.clone());
+        install_child_probe(&probe, delete, String::new());
+        let mut root_time = 1.0;
+        let mut child_time = 1.0;
+        for _ in 0..4 {
+            child_step(
+                &mut app,
+                &ctx,
+                &probe,
+                &mut root_time,
+                &mut child_time,
+                Vec::new(),
+            );
+        }
+        let root_at = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        root_step_events(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![
+                egui::Event::PointerMoved(root_at),
+                primary_button(root_at, true),
+            ],
+        );
+        root_step_events(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![secondary_button(root_at, true)],
+        );
+        root_step_events(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![
+                primary_button(root_at, false),
+                secondary_button(root_at, false),
+            ],
+        );
+        let child_at = child_row_point(&app, &ctx, "0000.txt");
+        child_step(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![secondary_button(child_at, true)],
+        );
+        child_step(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![
+                egui::Event::PointerMoved(child_at),
+                primary_button(child_at, true),
+                primary_button(child_at, false),
+            ],
+        );
+        assert_eq!(
+            marked_window(&app, 1),
+            ["0000.txt"],
+            "the root press order blocked the secondary window's left click"
+        );
+    }
+
+    /// A primary-before-secondary record in the secondary window does not
+    /// block the root, and does not move the root's own press times.
+    #[test]
+    fn a_secondary_window_press_order_does_not_block_the_root() {
+        let result = std::thread::spawn(|| {
+            let _guard = secondary_viewport_test_lock();
+            child_order_does_not_block_the_root();
+        })
+        .join();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn child_order_does_not_block_the_root() {
+        use std::sync::{Arc, Mutex};
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        app.open_window(0, None);
+        let probe = Arc::new(Mutex::new(ChildProbe {
+            events: Vec::new(),
+            time: 0.0,
+            focused: true,
+            has_delete: false,
+            has_tab_menu: false,
+            any_touches: false,
+            tab_at: None,
+            pass_duration: 0.0,
+            click_duration: 0.0,
+        }));
+        let delete = crate::i18n::I18n::new(app.config.language)
+            .fn_f8_delete()
+            .to_string();
+        ctx.set_embed_viewports(false);
+        struct RestoreEmbed(egui::Context);
+        impl Drop for RestoreEmbed {
+            fn drop(&mut self) {
+                self.0.set_embed_viewports(true);
+            }
+        }
+        let _restore = RestoreEmbed(ctx.clone());
+        install_child_probe(&probe, delete, String::new());
+        let mut root_time = 1.0;
+        let mut child_time = 1.0;
+        for _ in 0..4 {
+            child_step(
+                &mut app,
+                &ctx,
+                &probe,
+                &mut root_time,
+                &mut child_time,
+                Vec::new(),
+            );
+        }
+        mark_two_on(&mut app, 0);
+        let root_at = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        root_step_events(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![
+                egui::Event::PointerMoved(root_at),
+                primary_button(root_at, true),
+            ],
+        );
+        root_step_events(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![secondary_button(root_at, true)],
+        );
+        let child_at = child_row_point(&app, &ctx, "0000.txt");
+        child_step(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![
+                egui::Event::PointerMoved(child_at),
+                primary_button(child_at, true),
+                primary_button(child_at, false),
+            ],
+        );
+        assert_eq!(
+            marked_window(&app, 1),
+            ["0000.txt"],
+            "the secondary window did not take its own left click"
+        );
+        assert_eq!(marked(&app), ["0000.txt", "0001.txt"]);
+        root_step_events(
+            &mut app,
+            &ctx,
+            &probe,
+            &mut root_time,
+            &mut child_time,
+            vec![primary_button(root_at, false)],
+        );
+        assert_eq!(
+            marked(&app),
+            ["0000.txt", "0001.txt"],
+            "the secondary window's press moved the root's press times"
+        );
+    }
+
+    fn child_step(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        probe: &std::sync::Mutex<ChildProbe>,
+        root_time: &mut f64,
+        child_time: &mut f64,
+        events: Vec<egui::Event>,
+    ) {
+        *root_time += 0.05;
+        *child_time += 0.05;
+        {
+            let mut slot = probe.lock().expect("child probe");
+            slot.time = *child_time;
+            slot.focused = true;
+            slot.events = events;
+        }
+        let _ = ctx.run(input_focused(Vec::new(), *root_time, true), |ctx| {
+            app.frame(ctx)
+        });
+    }
+
+    fn root_step_events(
+        app: &mut AiCommanderApp,
+        ctx: &egui::Context,
+        probe: &std::sync::Mutex<ChildProbe>,
+        root_time: &mut f64,
+        child_time: &mut f64,
+        root_events: Vec<egui::Event>,
+    ) {
+        *root_time += 0.05;
+        *child_time += 0.05;
+        {
+            let mut slot = probe.lock().expect("child probe");
+            slot.time = *child_time;
+            slot.focused = true;
+            slot.events.clear();
+        }
+        let _ = ctx.run(input_focused(root_events, *root_time, true), |ctx| {
+            app.frame(ctx)
+        });
     }
 
     /// A secondary click on the row above does not count as this row's click.
