@@ -8,7 +8,9 @@
 
 ## 섞인 선택 메뉴
 
-메뉴는 선택 전체가 아니라 포인터 아래 줄을 많이 봤다. 이미 선택된 줄을 우클릭하면 그 선택이 유지되고, 선택 밖 줄을 우클릭하면 그 줄만 선택이 된다(`prepare_context_row`). 한 창 기준이다.
+이미 선택된 줄을 우클릭하면 그 선택이 유지되고, 선택 밖 줄을 우클릭하면 그 줄만 선택이 된다(`prepare_context_row`). 한 창 기준이다. 아래 표는 고치기 전이다. 지금 동작은 이 절의 「맞춘 것」만 본다.
+
+고치기 전
 
 | 항목 | 파일만 | 폴더만 | 섞임, 파일을 우클릭 | 섞임, 폴더를 우클릭 |
 | --- | --- | --- | --- | --- |
@@ -29,7 +31,7 @@
 
 옆 탭으로 복사·이동은 패널이 둘일 때만 나온다. 같은 섞인 선택이라도 파일을 누르냐 폴더를 누르냐에 따라 편집, 이미지 편집, 체크섬이 생겼다 없어졌다.
 
-탐색기는 고른 항목 전체에 대해 메뉴를 하나 만든다. `IShellFolder::GetUIObjectOf`는 `IContextMenu`를 항목이 여러 개여도 요청할 수 있고, 그 구현은 그 항목들 모두에 대해 객체 하나를 만들 수 있을 때만 성공한다.
+셸 폴더는 여러 항목에 객체 하나를 만들 수 있을 때만 성공한다(문서). `IShellFolder::GetUIObjectOf`는 `IContextMenu`를 항목이 여러 개여도 요청할 수 있다.
 
 https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishellfolder-getuiobjectof
 
@@ -70,9 +72,9 @@ https://learn.microsoft.com/en-us/windows/win32/shell/dfm-invokecommandex
 - F4 편집은 클릭한 줄이 텍스트·코드·문서이고, 선택에 폴더가 없고, 선택이 1개 이상 15개 이하일 때만 나온다. 섞인 선택에서는 빠진다. 16개 이상의 텍스트 파일만 골라도 빠진다.
 - 이미지 간편 편집, 체크섬, 그 아래의 분할·합치기는 선택에 폴더가 있으면 빠진다. 분할·합치기는 원래 선택이 그 파일 하나일 때만이라, 섞인 선택에서는 원래도 없었다. 체크섬은 파일을 우클릭하면 폴더가 섞여 있어도 나왔는데, 이제 빠진다.
 - 복사, 잘라내기, 삭제는 `SFGAO_CANCOPY` / `CANMOVE` / `CANDELETE`가 파일과 폴더 모두에 있어 섞인 선택에서도 활성이다.
-- 열기, 연결 프로그램은 앱에 없는 항목이다. 섞인 선택에서 탐색기도 빼므로 항목이 없는 상태가 그 둘과 같다. 새로 넣지 않았다.
+- 열기, 연결 프로그램은 앱에 없는 항목이다. 새로 넣지 않았다.
 
-시험 `row_menu_items_follow_files_folders_and_a_mix`는 파일만, 폴더만, 섞임(파일 클릭과 폴더 클릭)의 버튼 집합을 본다. `edit_leaves_the_row_menu_after_fifteen_files`는 텍스트 파일 15개에는 편집이 있고 16개에는 없다. `explorer_ui`의 `edit_stays_for_a_few_text_files_and_leaves_a_mix_or_a_long_selection`, `a_folder_in_the_selection_drops_a_file_only_verb`도 통과했다.
+시험 `row_menu_items_follow_files_folders_and_a_mix`는 파일만, 폴더만, 섞임(파일 클릭과 폴더 클릭)의 버튼 집합을 본다. `edit_leaves_the_row_menu_after_fifteen_files`는 텍스트 파일 15개에는 편집이 있고 16개에는 없다. `a_mixed_selection_offers_the_same_other_tab_buttons_on_either_row`는 두 창에서 같은 섞인 선택을 파일 줄과 폴더 줄로 우클릭했을 때 옆 탭 복사·이동 버튼이 각각 1개로 같다. `a_right_click_outside_a_mix_uses_that_row_for_edit_and_checksums`는 섞인 선택 상태에서 선택 밖 텍스트 파일을 우클릭하면 선택이 그 파일로 바뀌고 편집과 체크섬이 돌아온다. `explorer_ui`의 `edit_stays_for_a_few_text_files_and_leaves_a_mix_or_a_long_selection`, `a_folder_in_the_selection_drops_a_file_only_verb`도 통과했다.
 
 ## #88 잔여 우클릭
 
@@ -103,6 +105,8 @@ https://learn.microsoft.com/en-us/windows/win32/shell/dfm-invokecommandex
 
 시험 `a_changed_restore_name_drops_the_permanent_question`은 휴지통이 없는 영구 삭제 질문에서 이름을 폴더로 바꾼 뒤 예를 누른다. `keep.txt`와 휴지통 복사본이 남고, `ask_permanent`는 거짓, `occupant`는 없다. 다시 바꾸기를 눌러도 폴더는 남고 같은 상태다.
 
+시험 `a_changed_name_stays_when_the_queue_skips_or_cancels`는 대기열에 이름을 둘 두고 첫 이름을 폴더로 바꾼 뒤 바꾸기를 누른다. 건너뛰기는 그 폴더와 휴지통 복사본을 남기고 다음 이름으로 넘어가며, 다음 바꾸기는 그 다음 이름만 되돌리고 바뀐 자리는 그대로다. 취소는 질문을 닫고, 바뀐 자리와 휴지통 복사본과 다음 이름의 현재 파일을 그대로 둔다.
+
 ## 변이
 
 변이는 확인만 하고 커밋하지 않았다.
@@ -111,12 +115,24 @@ https://learn.microsoft.com/en-us/windows/win32/shell/dfm-invokecommandex
 - `PaneAction::Cut`이 `perform_copy_or_move`를 호출하게 하면 `one_pane_does_not_count_cut`이 `F6 cut was counted as an other-pane copy or move`로 실패했다. 기존 `one_pane_f5_and_f6_do_not_move_a_file`은 파일이 그대로라서 통과했다.
 - `render_bottom_bars`가 `show_function_key_bar`만 보고 한 창 여부를 빼면 새 시험이 `one pane counted the cut key`로 실패했다. `explorer_ui`의 `the_function_key_bar_is_only_for_commander`는 함수 본문만 보므로 통과했다.
 - Changed에서 `ask_permanent = false`와 `occupant = None` 두 대입을 빼면 `a_changed_restore_name_drops_the_permanent_question`이 `the permanent question stayed after the name changed`로 실패했다. 기존 `a_yes_after_the_restore_name_is_replaced_does_not_delete_the_new_one`과 `a_replace_after_the_restore_name_is_replaced_does_not_trash_the_new_one`은 통과했다.
+- 안쪽 `dismiss_leftover_long_touch`를 지운 뒤, 행 메뉴의 바깥 `leftover_long_touch_without_click` 가드를 빼면 `a_right_click_while_primary_is_held_after_the_abandoned_limit_opens_the_row_menu`가 `the frame after the abandoned-touch limit opened the menu`로 실패했다.
+- 건너뛰기가 다음 항목의 `occupant`를 다시 찍지 않으면 `a_changed_name_stays_when_the_queue_skips_or_cancels`가 `the next replace did not put the second name back`으로 실패했다. 취소가 바뀐 자리의 디렉터리를 지우면 같은 시험이 `keep.txt`를 읽지 못해 실패했다.
+- 옆 탭 복사·이동을 클릭한 줄이 파일일 때만 내면 `a_mixed_selection_offers_the_same_other_tab_buttons_on_either_row`가 파일 `(1, 1)`, 폴더 `(0, 0)`으로 실패했다.
+- `prepare_context_row`를 빼면 `a_right_click_outside_a_mix_uses_that_row_for_edit_and_checksums`가 선택을 `b.txt`로 바꾸지 못하고 `["sub", "a.txt"]`에 머물러 실패했다.
+
+## 사전 점검 반영
+
+- 필수 1: 「맞춘 것」과 「탐색기와 다르게 둔 점」에서 섞인 선택이면 탐색기도 열기·연결 프로그램을 뺀다는 문장을 뺐다. 앱에 그 항목이 없다는 사실만 남겼다. 탐색기가 섞인 선택에서 그 둘을 빼는지는 「확인 못 함」에만 둔다. 2010 Answers 글은 확장자가 다른 파일 이야기라 근거로 쓰지 않는다.
+- 권장 1: 메뉴 표 제목을 「고치기 전」으로 달았다. 지금 동작은 「맞춘 것」만 본다.
+- 권장 2: `GetUIObjectOf`는 셸 폴더가 여러 항목에 객체 하나를 만들 수 있을 때만 성공한다는 문서 범위로 낮췄다. 실기로 못 본 메뉴 모습은 「확인 못 함」에 있다.
+- 권장 3: 바깥 가드 때문에 도달하지 않던 `dismiss_leftover_long_touch` 호출과 그 함수를 지웠다. 클로저 바로 위에 바깥 가드가 메뉴 등록을 막는다는 주석을 남겼다. 가드를 빼는 변이는 위와 같이 새 우클릭 시험을 실패시킨다.
+- 권장 4: Changed 대기열 둘에서 건너뛰기·취소, 두 창 섞인 선택의 옆 탭 버튼 개수, 선택 밖 우클릭이 편집·체크섬을 한 항목으로 되돌리는 시험을 넣었다. 변이는 위와 같이 실패하고 되돌렸다.
 
 ## 시험 숫자
 
-머지 커밋 `4e723086c5a4fcd081ce59fafd2c1a2935fbf75e`에서 `cargo +1.88.0 test --all-targets`는 1771 passed, 0 failed, 8 ignored.
+사전 점검 반영 뒤 `cargo +1.88.0 test --all-targets`는 1774 passed, 0 failed, 8 ignored.
 
-- lib 1479 passed, 5 ignored
+- lib 1482 passed, 5 ignored
 - agent_local 12
 - ai_connection 27
 - classify 30
@@ -132,14 +148,14 @@ https://learn.microsoft.com/en-us/windows/win32/shell/dfm-invokecommandex
 - runtime_process 80 passed, 1 ignored
 - vision_local 10
 
-이름까지 확인한 시험: `drag_selection_tests` 51 passed, `row_menu_items_follow_files_folders_and_a_mix`, `edit_leaves_the_row_menu_after_fifteen_files`, `one_pane_does_not_count_cut`, `a_changed_restore_name_drops_the_permanent_question`, `a_right_click_while_primary_is_held_after_the_abandoned_limit_opens_the_row_menu`.
+이름까지 확인한 시험: `drag_selection_tests` 51 passed, `row_menu_items_follow_files_folders_and_a_mix`, `edit_leaves_the_row_menu_after_fifteen_files`, `a_mixed_selection_offers_the_same_other_tab_buttons_on_either_row`, `a_right_click_outside_a_mix_uses_that_row_for_edit_and_checksums`, `one_pane_does_not_count_cut`, `a_changed_restore_name_drops_the_permanent_question`, `a_changed_name_stays_when_the_queue_skips_or_cancels`, `a_right_click_while_primary_is_held_after_the_abandoned_limit_opens_the_row_menu`.
 
 clippy는 `cargo +1.88.0 clippy --all-targets --message-format=short`의 `generated N warning` 합이다. Linux 730(상한 731), `x86_64-pc-windows-gnu` 719(상한 720). `cargo +1.88.0 check --all-targets --target x86_64-pc-windows-gnu`는 통과했다.
 
 ## 탐색기와 다르게 둔 점
 
 - 속성은 표준 동사 `properties`이고, 파일과 폴더 모두 `SFGAO_HASPROPSHEET`를 가질 수 있어 섞인 선택의 공통 특성으로 남는다. 기본 메뉴 명령 `DFM_CMD_PROPERTIES`도 있다. 앱에는 속성 시트가 없다. 속성 창을 새로 만드는 것은 이 덩어리의 범위를 넘어서, 메뉴 항목은 넣지 않았다.
-- 열기와 연결 프로그램은 파일만, 폴더만 고른 경우에는 탐색기에 있다. 연결 프로그램은 파일이 하나일 때, 열기는 폴더 하나와 같은 종류의 파일에 있다. 앱에는 둘 다 없고, 파일의 기본 동작은 시스템 연결 프로그램이 아니라 미리보기다. 고르는 프로그램 창을 새로 만들지 않았다. 섞인 선택에서는 탐색기도 이 둘을 빼므로, 그 경우만 항목이 없는 상태가 같다.
+- 열기와 연결 프로그램은 앱에 없다. 파일의 기본 동작은 미리보기다. 고르는 프로그램 창은 만들지 않았다.
 - 이름 바꾸기는 선택이 하나보다 많으면 메뉴에서 빠진다. 탐색기가 그때 항목을 회색으로 남기는지, Windows 11이 여러 항목 이름 바꾸기를 켜 두는지는 확인하지 못했다.
 - F4 편집을 텍스트 파일 여러 개(15개 이하)에서 고르면 메뉴에는 나온다. 누르면 선택 전체가 아니라 클릭한 파일만 편집으로 연다. 탐색기의 편집 동사는 고른 문서마다 동작하는 쪽에 가깝다. 동작을 여러 파일로 넓히지는 않았다.
 - 체크박스, 선택 강조, 펜·터치·마우스(0.8초, 2초, 드래그 뒤 메뉴 없음)는 건드리지 않았다.
@@ -148,12 +164,20 @@ clippy는 `cargo +1.88.0 clippy --all-targets --message-format=short`의 `genera
 
 - 이름 바꾸기를 섞인 선택에서 빼는지, 비활성으로 두는지, 여러 항목 이름 바꾸기로 켜 두는지는 문서를 못 찾았다. `SFGAO_CANRENAME`은 항목을 바꿀 수 있다는 공통 특성일 뿐, 메뉴 명령이 둘 이상에서 활성인지는 아니다. `DFM_CMD_RENAME`도 명령 이름만 있다. Windows 11 지원 페이지의 아이콘 줄에 이름 바꾸기가 있지만, 섞인 선택에서 회색인지는 없다. 지금도 선택이 하나일 때만 나오고, 섞이면 빠진다.
 - 붙여넣기를 섞인 선택에서 빼는지는 못 찾았다. Windows 11 지원 페이지는 파일 우클릭의 흔한 동작에 붙여넣기를 넣는다. 클립보드가 비었을 때 빠지는지도 없다. 행 메뉴에는 계속 나온다.
-- 미리보기, 옆 탭으로 복사·이동, 터미널, ZIP 압축, ZIP 풀기는 탐색기 표준 동사가 아니다. 터미널은 폴더를 우클릭하면 그 폴더를, 파일을 우클릭하면 목록의 현재 폴더를 연다. 섞인 선택에서도 그 차이를 그대로 뒀다. ZIP은 파일만, 폴더만, 섞임 모두에서 계속 나온다.
+- 미리보기, 옆 탭으로 복사·이동, ZIP 압축, ZIP 풀기는 탐색기 표준 동사가 아니다. ZIP은 파일만, 폴더만, 섞임 모두에서 계속 나온다.
+- 섞인 선택에서 탐색기가 열기와 연결 프로그램을 빼는지, 비활성으로 두는지는 확인하지 못했다. 2010 Answers 글은 확장자가 다른 파일 이야기라, 파일과 폴더가 섞인 선택의 근거가 아니다.
+- `GetUIObjectOf` 문서는 여러 항목에 객체 하나를 만들 수 있을 때만 성공한다고 할 뿐, 그 메뉴에 어떤 항목이 보이는지는 실기로 확인하지 못했다.
 - 이미지 간편 편집을 폴더 없이 이미지와 다른 파일을 함께 골랐을 때 빼는지는 못 찾았다. 폴더가 없을 때 이미지를 우클릭하면 예전처럼 나온다. `MultiSelectModel = Single`은 셸 동사 한도라, 이 앱 명령에 개수 1을 강제하지 않았다.
 - 체크섬을 폴더 없이 파일을 여러 개 골랐을 때 빼는지는 못 찾았다. 폴더가 없으면 예전처럼 나온다.
 - 확장자가 다른 문서(예를 들면 `.txt`와 `.doc`)만 골랐을 때 편집을 빼는지는 못 찾았다. 지원 엔지니어 글은 그때 열기와 연결 프로그램이 빠진다고 했고, 편집은 말하지 않았다. 둘 다 편집할 수 있는 종류이고 15개 이하이며 폴더가 없으면 편집은 남는다.
 - Windows 11 기본 메뉴가 섞인 선택에서 열기·연결 프로그램·이름 바꾸기·속성·공유를 빼는지 비활성인지는, 위의 지원 페이지가 파일 하나 기준이라 확인하지 못했다. 15개 한도 KB의 적용 대상도 Windows 10이다. 더 많은 옵션의 클래식 메뉴가 그 셸을 쓰므로 편집 한도는 그 메뉴 기준으로 맞췄다.
 - 공유, 바로 가기 만들기, 빠른 실행에 고정, 새 탭에서 열기, 새 창에서 열기는 이 앱 행 메뉴에 없고, 섞인 선택에서 탐색기가 빼는지 비활성인지는 문서에서 확인하지 못했다.
+
+## 스스로 정한 것
+
+- 터미널은 섞인 선택에서도 클릭한 줄 기준이다. 폴더 줄은 그 폴더, 파일 줄은 현재 폴더를 연다. 항목 집합만 선택 전체 기준이다.
+- 키보드 메뉴 키와 Shift+F10으로 행 메뉴를 여는 기능은 앱에 없다. 이번 범위 밖이고, 다음 작업 후보다.
+- F4 키와 하단 F4는 이번에 바꾸지 않았다. 초점 항목을 편집으로 연다. 편집 경계(폴더가 섞임, 16개)는 행 메뉴에만 적용한다. 키와 하단 버튼은 다음 작업 후보다.
 
 ## 남는 틈
 

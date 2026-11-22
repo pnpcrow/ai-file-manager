@@ -4411,14 +4411,8 @@ impl AiCommanderApp {
                         &resp,
                         block_leftover_touch_menu,
                     ) {
+                        // 버려진 긴 터치 프레임은 바깥 가드가 메뉴 등록을 막는다.
                         resp.context_menu(|ui| {
-                            if Self::dismiss_leftover_long_touch(
-                                ui,
-                                &resp,
-                                block_leftover_touch_menu,
-                            ) {
-                                return;
-                            }
                             // One pane has no other pane, so the item is not offered.
                             if self.config.layout.pane_orientation != PaneOrientation::SinglePane
                                 && ui.button(i18n.move_tab_other_pane()).clicked()
@@ -4864,14 +4858,8 @@ impl AiCommanderApp {
                                     block_leftover_touch_menu,
                                 )
                             {
+                                // 버려진 긴 터치 프레임은 바깥 가드가 메뉴 등록을 막는다.
                                 resp.context_menu(|ui| {
-                                    if Self::dismiss_leftover_long_touch(
-                                        ui,
-                                        &resp,
-                                        block_leftover_touch_menu,
-                                    ) {
-                                        return;
-                                    }
                                     tab.prepare_context_row(idx);
                                     // One menu for the selection. A folder in that set
                                     // drops file verbs, including when the pointer is on a file.
@@ -7259,21 +7247,6 @@ impl AiCommanderApp {
         blocked: bool,
     ) -> bool {
         blocked && response.long_touched() && !Self::secondary_click_this_frame(ui, response)
-    }
-
-    /// Close the menu a leftover long-touch just opened. A secondary click
-    /// in the same frame is a real right-click and stays open.
-    fn dismiss_leftover_long_touch(
-        ui: &mut egui::Ui,
-        response: &egui::Response,
-        blocked: bool,
-    ) -> bool {
-        if Self::leftover_long_touch_without_click(ui, response, blocked) {
-            ui.close_menu();
-            true
-        } else {
-            false
-        }
     }
 
     fn secondary_click_this_frame(ui: &egui::Ui, response: &egui::Response) -> bool {
@@ -14547,6 +14520,102 @@ mod range_selection_tests {
         );
     }
 
+    fn menu_button_count(app: &mut AiCommanderApp, ctx: &egui::Context, name: &str) -> usize {
+        let update = tree(app, ctx);
+        update
+            .nodes
+            .iter()
+            .filter(|(_, node)| {
+                node.role() == egui::accesskit::Role::Button && node.name() == Some(name)
+            })
+            .count()
+    }
+
+    /// Two panes offer the other-tab copy and move once, on a file row and on
+    /// a folder row of the same mixed selection.
+    #[test]
+    fn a_mixed_selection_offers_the_same_other_tab_buttons_on_either_row() {
+        let (tmp, mut app) = sample(PaneOrientation::HorizontalDual);
+        let files = tmp.path().join("files");
+        std::fs::create_dir(files.join("sub")).unwrap();
+        let dest = tmp.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        app.window_mgr.windows[0].panes[1]
+            .active_tab_mut()
+            .navigate_to(dest, false);
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(false);
+        app.config.layout.show_toolbar = false;
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let copy = i18n.menu_copy_to_other_tab();
+        let mov = i18n.menu_move_to_other_tab();
+        mark_only(&mut app, &["a.txt", "sub"]);
+        right_click_row(&mut app, &ctx, "a.txt");
+        let file_copy = menu_button_count(&mut app, &ctx, copy);
+        let file_move = menu_button_count(&mut app, &ctx, mov);
+        close_row_menu(&mut app, &ctx);
+        right_click_row(&mut app, &ctx, "sub");
+        let folder_copy = menu_button_count(&mut app, &ctx, copy);
+        let folder_move = menu_button_count(&mut app, &ctx, mov);
+        assert_eq!(
+            (file_copy, file_move),
+            (folder_copy, folder_move),
+            "the other-tab buttons changed with the clicked row"
+        );
+        assert_eq!(
+            (file_copy, file_move),
+            (1, 1),
+            "a mixed selection in two panes did not offer both other-tab buttons"
+        );
+    }
+
+    /// A right-click outside the selection replaces it. Edit and checksums
+    /// follow that one row, even when the old selection was a mix.
+    #[test]
+    fn a_right_click_outside_a_mix_uses_that_row_for_edit_and_checksums() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        std::fs::create_dir(tmp.path().join("files").join("sub")).unwrap();
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .refresh(false);
+        app.config.layout.show_toolbar = false;
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        let edit = i18n.fn_f4_edit();
+        let checksums = i18n.tool_checksums();
+        mark_only(&mut app, &["a.txt", "sub"]);
+        right_click_row(&mut app, &ctx, "a.txt");
+        let mixed = row_menu_labels(&mut app, &ctx);
+        assert!(
+            !mixed.contains(edit),
+            "the mix still offered edit before the outside click"
+        );
+        assert!(
+            !mixed.contains(checksums),
+            "the mix still offered checksums before the outside click"
+        );
+        close_row_menu(&mut app, &ctx);
+        right_click_row(&mut app, &ctx, "b.txt");
+        assert_eq!(
+            marked(&app, 0, 0),
+            ["b.txt"],
+            "the outside right-click kept the mixed selection"
+        );
+        let alone = row_menu_labels(&mut app, &ctx);
+        assert!(
+            alone.contains(edit),
+            "edit did not come back for the one text file"
+        );
+        assert!(
+            alone.contains(checksums),
+            "checksums did not come back for the one file"
+        );
+    }
+
     /// Edit leaves the menu after 15 items, and stays at 15. Copy and delete stay.
     #[test]
     fn edit_leaves_the_row_menu_after_fifteen_files() {
@@ -16372,6 +16441,137 @@ mod range_selection_tests {
             }
             other => panic!("the restore question closed: {other:?}"),
         }
+    }
+
+    fn restore_queue(
+        app: &AiCommanderApp,
+    ) -> (
+        bool,
+        Option<crate::fs_engine::EntryStamp>,
+        Vec<crate::trash::Trashed>,
+    ) {
+        match &app.modal {
+            ModalDialog::TrashRestore {
+                ask_permanent,
+                occupant,
+                pending,
+            } => (*ask_permanent, occupant.clone(), pending.clone()),
+            other => panic!("the restore question is not open: {other:?}"),
+        }
+    }
+
+    /// Two names are waiting. The first name changes, then skip and cancel each
+    /// leave that new file and its trash copy. After skip, replacing the next
+    /// name does not touch the path that changed.
+    #[test]
+    fn a_changed_name_stays_when_the_queue_skips_or_cancels() {
+        fn open_two(tmp: &std::path::Path, app: &mut AiCommanderApp, ctx: &egui::Context) {
+            warm(app, ctx);
+            mark_names(app, 0, 0, &["a.txt", "b.txt"]);
+            press(
+                app,
+                ctx,
+                Some(egui::Key::Delete),
+                egui::Modifiers::NONE,
+                false,
+            );
+            std::fs::write(tmp.join("files").join("a.txt"), b"occ-a").unwrap();
+            std::fs::write(tmp.join("files").join("b.txt"), b"occ-b").unwrap();
+            undo(app, ctx);
+        }
+
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        open_two(tmp.path(), &mut app, &ctx);
+        let (_ask, _occupant, pending) = restore_queue(&app);
+        assert_eq!(pending.len(), 2, "the queue did not hold both names");
+        let first = pending[0].original.clone();
+        let first_copy = pending[0].stored.clone();
+        let first_bytes = std::fs::read(&first_copy).unwrap();
+        let second = pending[1].original.clone();
+        let second_bytes = std::fs::read(&pending[1].stored).unwrap();
+        assert_ne!(first, second);
+        plant_unseen_folder(&first);
+        click_named(
+            &mut app,
+            &ctx,
+            "바꾸기",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        let (ask, occupant, pending) = restore_queue(&app);
+        assert!(!ask, "the changed name kept the permanent question");
+        assert!(occupant.is_none(), "the changed name kept the old id");
+        assert_eq!(pending.len(), 2);
+        assert_eq!(std::fs::read(first.join("keep.txt")).unwrap(), b"folder");
+        assert_eq!(std::fs::read(&first_copy).unwrap(), first_bytes);
+        click_named(
+            &mut app,
+            &ctx,
+            "건너뛰기",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        let (ask, _, pending) = restore_queue(&app);
+        assert!(!ask);
+        assert_eq!(pending.len(), 1, "skip did not move to the next name");
+        assert_eq!(pending[0].original, second);
+        assert_eq!(std::fs::read(first.join("keep.txt")).unwrap(), b"folder");
+        assert_eq!(std::fs::read(&first_copy).unwrap(), first_bytes);
+        click_named(
+            &mut app,
+            &ctx,
+            "바꾸기",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(
+            std::fs::read(&second).unwrap(),
+            second_bytes,
+            "the next replace did not put the second name back"
+        );
+        assert_eq!(
+            std::fs::read(first.join("keep.txt")).unwrap(),
+            b"folder",
+            "the next replace touched the name that had changed"
+        );
+        assert_eq!(std::fs::read(&first_copy).unwrap(), first_bytes);
+
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        open_two(tmp.path(), &mut app, &ctx);
+        let (_, _, pending) = restore_queue(&app);
+        let first = pending[0].original.clone();
+        let first_copy = pending[0].stored.clone();
+        let first_bytes = std::fs::read(&first_copy).unwrap();
+        let second = pending[1].original.clone();
+        let second_occupant = std::fs::read(&second).unwrap();
+        plant_unseen_folder(&first);
+        click_named(
+            &mut app,
+            &ctx,
+            "바꾸기",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        click_named(
+            &mut app,
+            &ctx,
+            "취소",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert!(
+            matches!(app.modal, ModalDialog::None),
+            "cancel left the restore question open"
+        );
+        assert_eq!(std::fs::read(first.join("keep.txt")).unwrap(), b"folder");
+        assert_eq!(std::fs::read(&first_copy).unwrap(), first_bytes);
+        assert_eq!(
+            std::fs::read(&second).unwrap(),
+            second_occupant,
+            "cancel replaced the next name"
+        );
     }
 
     /// Replace would trash whatever is at the name. A folder that appeared
