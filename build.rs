@@ -6,7 +6,7 @@ fn main() {
             let mut res = winresource::WindowsResource::new();
             res.set_icon("assets/app_icon.ico");
             if let Err(e) = res.compile() {
-                println!("cargo:warning=Failed to embed Windows icon resource: {}", e);
+                println!("cargo:warning=Failed to embed Windows icon resource: {e}");
             }
         }
     }
