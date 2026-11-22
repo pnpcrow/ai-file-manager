@@ -4402,55 +4402,69 @@ impl AiCommanderApp {
                     }
 
                     // Tab Right-Click Context Menu (Move Tab between Panes / Windows!)
-                    // A leftover touch is not a finger. Close only its long-touch
-                    // frame. A secondary click still opens this menu.
-                    resp.context_menu(|ui| {
-                        if Self::dismiss_leftover_long_touch(ui, &resp, block_leftover_touch_menu) {
-                            return;
-                        }
-                        // One pane has no other pane, so the item is not offered.
-                        if self.config.layout.pane_orientation != PaneOrientation::SinglePane
-                            && ui.button(i18n.move_tab_other_pane()).clicked()
-                        {
-                            move_tab_other_pane = Some(t_idx);
-                            ui.close_menu();
-                        }
-                        if total_windows > 1 {
-                            ui.menu_button(i18n.move_tab_to_window(), |ui| {
-                                for (w_i, w_title) in &window_titles {
-                                    if *w_i != win_idx && ui.button(w_title).clicked() {
-                                        move_tab_target_win = Some((t_idx, *w_i));
-                                        ui.close_menu();
+                    // A leftover touch is not a finger. Its long-touch frame does
+                    // not register a menu: the popup would still be the top hit
+                    // on the next frame and would swallow a real right-click.
+                    // A secondary click still opens this menu.
+                    if !Self::leftover_long_touch_without_click(
+                        ui,
+                        &resp,
+                        block_leftover_touch_menu,
+                    ) {
+                        resp.context_menu(|ui| {
+                            if Self::dismiss_leftover_long_touch(
+                                ui,
+                                &resp,
+                                block_leftover_touch_menu,
+                            ) {
+                                return;
+                            }
+                            // One pane has no other pane, so the item is not offered.
+                            if self.config.layout.pane_orientation != PaneOrientation::SinglePane
+                                && ui.button(i18n.move_tab_other_pane()).clicked()
+                            {
+                                move_tab_other_pane = Some(t_idx);
+                                ui.close_menu();
+                            }
+                            if total_windows > 1 {
+                                ui.menu_button(i18n.move_tab_to_window(), |ui| {
+                                    for (w_i, w_title) in &window_titles {
+                                        if *w_i != win_idx && ui.button(w_title).clicked() {
+                                            move_tab_target_win = Some((t_idx, *w_i));
+                                            ui.close_menu();
+                                        }
                                     }
-                                }
-                            });
-                        }
-                        if ui.button(i18n.menu_detach_tab()).clicked() {
-                            detach_tab_new_win = Some(t_idx);
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.button(i18n.menu_duplicate_tab()).clicked() {
-                            tab_to_duplicate = Some(tab.current_dir.clone());
-                            ui.close_menu();
-                        }
-                        if ui
-                            .button(if tab.locked {
-                                i18n.menu_unlock_tab()
-                            } else {
-                                i18n.menu_lock_tab()
-                            })
-                            .clicked()
-                        {
-                            tab.locked = !tab.locked;
-                            ui.close_menu();
-                        }
-                        if num_tabs > 1 && !tab.locked && ui.button(i18n.menu_close_tab()).clicked()
-                        {
-                            tab_to_close = Some(t_idx);
-                            ui.close_menu();
-                        }
-                    });
+                                });
+                            }
+                            if ui.button(i18n.menu_detach_tab()).clicked() {
+                                detach_tab_new_win = Some(t_idx);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button(i18n.menu_duplicate_tab()).clicked() {
+                                tab_to_duplicate = Some(tab.current_dir.clone());
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button(if tab.locked {
+                                    i18n.menu_unlock_tab()
+                                } else {
+                                    i18n.menu_lock_tab()
+                                })
+                                .clicked()
+                            {
+                                tab.locked = !tab.locked;
+                                ui.close_menu();
+                            }
+                            if num_tabs > 1
+                                && !tab.locked
+                                && ui.button(i18n.menu_close_tab()).clicked()
+                            {
+                                tab_to_close = Some(t_idx);
+                                ui.close_menu();
+                            }
+                        });
+                    }
                 }
 
                 if explorer_action_button(
@@ -4837,11 +4851,19 @@ impl AiCommanderApp {
                             // and the menu's `prepare_context_row` selects an unselected row.
                             // A touch left behind by focus loss is not that finger. After
                             // the abandoned-touch limit the click duration is finite, and
-                            // the next held frame is a long-touch. That frame is closed
-                            // here. A secondary click still opens this menu.
+                            // the next held frame is a long-touch. That frame does not
+                            // register a menu: the popup would stay the top hit and the
+                            // next right-click, with the primary button still down, would
+                            // miss the row. A secondary click still opens this menu.
                             let menu_blocked = self.list_drag_cancelled
                                 || list_drag_is(&self.list_drag, window_id, pane_idx);
-                            if !menu_blocked {
+                            if !menu_blocked
+                                && !Self::leftover_long_touch_without_click(
+                                    ui,
+                                    &resp,
+                                    block_leftover_touch_menu,
+                                )
+                            {
                                 resp.context_menu(|ui| {
                                     if Self::dismiss_leftover_long_touch(
                                         ui,
@@ -5846,6 +5868,11 @@ impl AiCommanderApp {
                                 }
                                 RestoreOver::Changed => {
                                     pending.insert(0, item);
+                                    // The name is a different file. Drop the
+                                    // permanent question and the old id. Stamping
+                                    // the new file would let the next Yes delete it.
+                                    ask_permanent = false;
+                                    occupant = None;
                                     self.status_text = i18n.status_delete_not_same(1);
                                 }
                                 RestoreOver::Failed => {
@@ -7194,11 +7221,25 @@ impl AiCommanderApp {
     }
 
     /// `any_touches` is still true, and the id the pointer follows is not a
-    /// live finger. Callers still register `context_menu`: that registration
-    /// opens on a long-touch and on a real secondary click. Only the
-    /// long-touch frame is closed, so a right-click keeps working.
+    /// live finger. The long-touch frame of that leftover touch must not
+    /// register `context_menu`. A real secondary click still does.
     fn leftover_touch_blocks_menu(&self, ctx: &egui::Context) -> bool {
         ctx.input(|input| input.any_touches()) && !self.live_finger(ctx)
+    }
+
+    /// The leftover long-touch frame, with no secondary click on it.
+    ///
+    /// Registering the menu on that frame builds a popup. egui hit-tests the
+    /// widgets from the previous frame, so the popup is still on top when the
+    /// primary button is held and the next frame right-clicks the same row.
+    /// `button_clicked` covers a secondary release that did not set
+    /// [`egui::Response::clicked`] on this widget.
+    fn leftover_long_touch_without_click(
+        ui: &egui::Ui,
+        response: &egui::Response,
+        blocked: bool,
+    ) -> bool {
+        blocked && response.long_touched() && !Self::secondary_click_this_frame(ui, response)
     }
 
     /// Close the menu a leftover long-touch just opened. A secondary click
@@ -7208,13 +7249,17 @@ impl AiCommanderApp {
         response: &egui::Response,
         blocked: bool,
     ) -> bool {
-        let right_click = response.clicked_by(egui::PointerButton::Secondary);
-        if blocked && response.long_touched() && !right_click {
+        if Self::leftover_long_touch_without_click(ui, response, blocked) {
             ui.close_menu();
             true
         } else {
             false
         }
+    }
+
+    fn secondary_click_this_frame(ui: &egui::Ui, response: &egui::Response) -> bool {
+        response.clicked_by(egui::PointerButton::Secondary)
+            || ui.input(|input| input.pointer.button_clicked(egui::PointerButton::Secondary))
     }
 
     /// Another viewport still uses the infinite click, so the saved duration
@@ -16057,6 +16102,86 @@ mod range_selection_tests {
         assert_eq!(app.status_text, i18n.status_delete_not_same(1));
     }
 
+    /// Yes on a replaced name closes the permanent question and forgets the old
+    /// id. A second confirm still does not delete the new folder.
+    #[test]
+    fn a_changed_restore_name_drops_the_permanent_question() {
+        let (tmp, mut app) = sample(PaneOrientation::SinglePane);
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        mark_names(&mut app, 0, 0, &["a.txt"]);
+        let file = tmp.path().join("files").join("a.txt");
+        let original = std::fs::read(&file).unwrap();
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::Delete),
+            egui::Modifiers::NONE,
+            false,
+        );
+        std::fs::write(&file, b"occupant").unwrap();
+        undo(&mut app, &ctx);
+        let stored = trash_copy(&app);
+        let _no_bin = crate::trash::override_no_bin_under(file.clone());
+        click_named(
+            &mut app,
+            &ctx,
+            "바꾸기",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        plant_unseen_folder(&file);
+        click_named(
+            &mut app,
+            &ctx,
+            "예",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        match &app.modal {
+            ModalDialog::TrashRestore {
+                ask_permanent,
+                occupant,
+                ..
+            } => {
+                assert!(
+                    !ask_permanent,
+                    "the permanent question stayed after the name changed"
+                );
+                assert!(
+                    occupant.is_none(),
+                    "the old file id stayed after the name changed"
+                );
+            }
+            other => panic!("the restore question closed: {other:?}"),
+        }
+        assert_eq!(std::fs::read(file.join("keep.txt")).unwrap(), b"folder");
+        assert_eq!(std::fs::read(&stored).unwrap(), original);
+        click_named(
+            &mut app,
+            &ctx,
+            "바꾸기",
+            egui::accesskit::Role::Button,
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(std::fs::read(file.join("keep.txt")).unwrap(), b"folder");
+        assert_eq!(std::fs::read(&stored).unwrap(), original);
+        match &app.modal {
+            ModalDialog::TrashRestore {
+                ask_permanent,
+                occupant,
+                ..
+            } => {
+                assert!(!ask_permanent, "the second confirm asked to delete");
+                assert!(
+                    occupant.is_none(),
+                    "the second confirm recorded the new file"
+                );
+            }
+            other => panic!("the restore question closed: {other:?}"),
+        }
+    }
+
     /// Replace would trash whatever is at the name. A folder that appeared
     /// after the question opened stays, and so does the trash copy.
     #[test]
@@ -20623,6 +20748,81 @@ mod drag_selection_tests {
         );
     }
 
+    /// After the abandoned-touch limit the primary button is still down on the
+    /// same row. A right-click opens that row's menu and keeps it open. The
+    /// leftover long-touch frame itself stays closed, and the hold does not
+    /// select the row before the click.
+    #[test]
+    fn a_right_click_while_primary_is_held_after_the_abandoned_limit_opens_the_row_menu() {
+        let (_tmp, mut app) = files();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.input_options.max_click_duration = 0.8);
+        warm(&mut app, &ctx);
+        let name = name_point(row_rect(&mut app, &ctx, "0001.txt"));
+        ctx.enable_accesskit();
+        let mut time = ctx.input(|i| i.time);
+        let mut step =
+            |app: &mut AiCommanderApp, events: Vec<egui::Event>, dt: f64, focused: bool| {
+                time += dt;
+                let update = ctx
+                    .run(input_focused(events, time, focused), |ctx| app.frame(ctx))
+                    .platform_output
+                    .accesskit_update
+                    .expect("AccessKit is on");
+                let (delete, _) = menu_names(app, &update);
+                delete
+            };
+        step(
+            &mut app,
+            vec![
+                touch_at(egui::TouchPhase::Start, name),
+                egui::Event::PointerMoved(name),
+                primary_button(name, true),
+            ],
+            0.05,
+            true,
+        );
+        step(&mut app, Vec::new(), 0.2, false);
+        step(
+            &mut app,
+            vec![egui::Event::PointerMoved(name), primary_button(name, true)],
+            0.05,
+            true,
+        );
+        let cap = step(&mut app, vec![egui::Event::PointerMoved(name)], 2.05, true);
+        assert!(!cap, "the abandoned-touch limit frame opened the menu");
+        let next = step(&mut app, vec![egui::Event::PointerMoved(name)], 0.05, true);
+        assert!(
+            !next,
+            "the frame after the abandoned-touch limit opened the menu"
+        );
+        assert_eq!(marked(&app), Vec::<String>::new());
+        assert!(
+            ctx.input(|input| input.pointer.primary_down()),
+            "the primary button came up before the right-click"
+        );
+        assert!(
+            ctx.input(|input| input.any_touches()),
+            "the leftover touch was cleared before the right-click"
+        );
+        let opened = step(&mut app, secondary_click(name), 0.05, true);
+        assert!(
+            opened,
+            "right-click while primary is held left the row menu closed"
+        );
+        assert_eq!(marked(&app), vec!["0001.txt".to_string()]);
+        assert!(
+            ctx.input(|input| input.pointer.primary_down()),
+            "the right-click released the primary button"
+        );
+        let kept = step(&mut app, vec![egui::Event::PointerMoved(name)], 0.05, true);
+        assert!(
+            kept,
+            "the row menu closed on the frame after the right-click"
+        );
+        assert_eq!(marked(&app), vec!["0001.txt".to_string()]);
+    }
+
     /// A `Start` the app does not follow stays in egui. A right-click still
     /// opens the row menu.
     #[test]
@@ -22057,6 +22257,41 @@ mod single_pane_copy_tests {
             "right-click still offers move to the other tab"
         );
         files_stay(&tmp);
+    }
+
+    /// F6 is cut. One pane does not count it as the other-pane copy or move,
+    /// and the function-key cut button is absent even when that bar is on.
+    /// Two panes still show the button, so an empty tree does not pass.
+    #[test]
+    fn one_pane_does_not_count_cut() {
+        let (tmp, mut app, ctx) = ready(PaneOrientation::SinglePane);
+        let calls = super::copy_or_move_calls();
+        frame(&mut app, &ctx, &[egui::Key::F6]);
+        assert_eq!(
+            super::copy_or_move_calls(),
+            calls,
+            "F6 cut was counted as an other-pane copy or move"
+        );
+        assert!(!app.key_asked_copy, "F6 cut asked to copy");
+        assert!(!app.key_asked_move, "F6 cut asked to move");
+        files_stay(&tmp);
+        app.config.layout.show_function_key_bar = true;
+        let i18n = I18n::new(app.config.language);
+        let update = tree(&mut app, &ctx);
+        assert!(
+            buttons(&update, i18n.fn_f6_cut()).is_empty(),
+            "one pane counted the cut key"
+        );
+
+        let (_dual_tmp, mut dual, dual_ctx) = ready(PaneOrientation::HorizontalDual);
+        dual.config.layout.show_function_key_bar = true;
+        let update = tree(&mut dual, &dual_ctx);
+        let i18n = I18n::new(dual.config.language);
+        assert_eq!(
+            buttons(&update, i18n.fn_f6_cut()).len(),
+            1,
+            "two panes hid the cut key"
+        );
     }
 
     /// The key handler does not enter the other-pane copy while one pane is on screen.
