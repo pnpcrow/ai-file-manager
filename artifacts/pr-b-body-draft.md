@@ -111,7 +111,6 @@ https://learn.microsoft.com/en-us/windows/win32/shell/dfm-invokecommandex
 
 변이는 확인만 하고 커밋하지 않았다.
 
-- `leftover_long_touch_without_click`이 항상 거짓이 되게 하면 `a_right_click_while_primary_is_held_after_the_abandoned_limit_opens_the_row_menu`가 행 메뉴가 닫힌 채로 실패했다.
 - `PaneAction::Cut`이 `perform_copy_or_move`를 호출하게 하면 `one_pane_does_not_count_cut`이 `F6 cut was counted as an other-pane copy or move`로 실패했다. 기존 `one_pane_f5_and_f6_do_not_move_a_file`은 파일이 그대로라서 통과했다.
 - `render_bottom_bars`가 `show_function_key_bar`만 보고 한 창 여부를 빼면 새 시험이 `one pane counted the cut key`로 실패했다. `explorer_ui`의 `the_function_key_bar_is_only_for_commander`는 함수 본문만 보므로 통과했다.
 - Changed에서 `ask_permanent = false`와 `occupant = None` 두 대입을 빼면 `a_changed_restore_name_drops_the_permanent_question`이 `the permanent question stayed after the name changed`로 실패했다. 기존 `a_yes_after_the_restore_name_is_replaced_does_not_delete_the_new_one`과 `a_replace_after_the_restore_name_is_replaced_does_not_trash_the_new_one`은 통과했다.
@@ -130,9 +129,9 @@ https://learn.microsoft.com/en-us/windows/win32/shell/dfm-invokecommandex
 
 ## 시험 숫자
 
-사전 점검 반영 뒤 `cargo +1.88.0 test --all-targets`는 1774 passed, 0 failed, 8 ignored.
+r2 반영 뒤 `cargo +1.88.0 test --all-targets`는 1777 passed, 0 failed, 8 ignored.
 
-- lib 1482 passed, 5 ignored
+- lib 1485 passed, 5 ignored
 - agent_local 12
 - ai_connection 27
 - classify 30
@@ -148,7 +147,7 @@ https://learn.microsoft.com/en-us/windows/win32/shell/dfm-invokecommandex
 - runtime_process 80 passed, 1 ignored
 - vision_local 10
 
-이름까지 확인한 시험: `drag_selection_tests` 51 passed, `row_menu_items_follow_files_folders_and_a_mix`, `edit_leaves_the_row_menu_after_fifteen_files`, `a_mixed_selection_offers_the_same_other_tab_buttons_on_either_row`, `a_right_click_outside_a_mix_uses_that_row_for_edit_and_checksums`, `one_pane_does_not_count_cut`, `a_changed_restore_name_drops_the_permanent_question`, `a_changed_name_stays_when_the_queue_skips_or_cancels`, `a_right_click_while_primary_is_held_after_the_abandoned_limit_opens_the_row_menu`.
+이름까지 확인한 시험: `drag_selection_tests` 54 passed, `row_menu_items_follow_files_folders_and_a_mix`, `edit_leaves_the_row_menu_after_fifteen_files`, `a_mixed_selection_offers_the_same_other_tab_buttons_on_either_row`, `a_right_click_outside_a_mix_uses_that_row_for_edit_and_checksums`, `one_pane_does_not_count_cut`, `a_changed_restore_name_drops_the_permanent_question`, `a_changed_name_stays_when_the_queue_skips_or_cancels`, `a_right_click_while_primary_is_held_after_the_abandoned_limit_opens_the_row_menu`, `a_move_after_the_abandoned_menu_does_not_start_a_drag`, `a_release_after_the_abandoned_menu_keeps_the_selection`, `a_secondary_click_on_another_row_does_not_use_this_rows_exception`.
 
 clippy는 `cargo +1.88.0 clippy --all-targets --message-format=short`의 `generated N warning` 합이다. Linux 730(상한 731), `x86_64-pc-windows-gnu` 719(상한 720). `cargo +1.88.0 check --all-targets --target x86_64-pc-windows-gnu`는 통과했다.
 
@@ -181,9 +180,24 @@ clippy는 `cargo +1.88.0 clippy --all-targets --message-format=short`의 `genera
 
 ## 남는 틈
 
-- 우클릭이 긴 터치와 같은 프레임에 들어오면 egui가 누름 시각을 다시 잡아 긴 터치가 꺼지고, 클릭으로 메뉴가 열린다. 그 겹침을 시험이 직접 재현하지는 않는다. `button_clicked(Secondary)`는 그 프레임을 우클릭으로 남기기 위한 가드다.
+- 우클릭이 긴 터치와 같은 프레임에 들어오면 egui가 누름 시각을 다시 잡아 긴 터치가 꺼지고, 클릭으로 메뉴가 열린다. 그 둘은 같은 프레임에 같이 참이 되지 않아, 그 겹침을 시험이 직접 재현하지는 않는다. `button_clicked(Secondary)`는 포인터가 그 행 안에 있을 때만 이 행의 우클릭이다.
 - 주 버튼이 내려가 있는 동안 egui 메뉴는 `hovered && primary_down`이면 다음 프레임에 닫는다. 이번 재현에서는 우클릭 직후 행이 hovered가 아니어서 메뉴가 유지됐다. 포인터가 행 위에 남고 행이 hovered로 잡히는 배치에서는 한 프레임 뒤에 닫힐 수 있다.
 - 한 창 행 메뉴의 `menu_cut`이 1개여야 하는 쪽은 이번에 세지 않았다. 편집 메뉴 시험이 그 항목을 보고, 행 메뉴 시험은 복사/붙여넣기와 다른 탭 항목만 센다. 이번에 잠근 것은 세면 안 되는 쪽(F6 호출 횟수, 한 창 기능키 버튼)이다.
 - Changed는 창을 닫지 않고 질문을 보통 바꾸기 질문으로 되돌린다. 한 항목이면 사용자가 건너뛰기나 취소를 눌러야 창이 닫힌다.
 
-이 파일 `artifacts/pr-b-body-draft.md`는 PR을 머지하기 전에 지울 예정이다.
+이 파일 `artifacts/pr-b-body-draft.md`는 PR을 머지하기 전에 지울 예정이다. 이번 r2에서는 본문만 고쳤고, 지우기는 본문을 PR로 옮긴 뒤에 한다.
+
+## r2 (히나타 r1 권장 4건)
+
+- 버려진 터치 뒤에 우클릭으로 행 메뉴가 열리면, 그 누름의 `list_press`를 그 프레임에 끝낸다. 메뉴가 열린 누름이 목록 드래그나 `click_row`로 이어지지 않는다. 손가락을 2초 누르고 움직이는 경우는 우클릭이 아니라 긴 터치라 `list_press`를 지우지 않는다. 그 시험은 그대로 통과했다.
+- `secondary_click_this_frame`은 포인터가 그 행 `Response` 안에 있을 때만 참이다. 밖에 있으면 프레임 전체의 `button_clicked(Secondary)`로 이 행의 예외가 되지 않고, 이 행은 메뉴를 등록하지 않는다.
+- 영어 주석 두 곳(툴바 메뉴를 막는 곳, `sync_touch_menu_delay` 설명)은 지운 안쪽 dismiss를 말하지 않는다. 그 프레임에는 메뉴를 등록하지 않는다고 적었다.
+- 변이 목록의 옛 항목(메뉴가 닫힌 채로 실패)은 지웠다. 가드를 빼면 `the frame after the abandoned-touch limit opened the menu`로 실패한다는 항목만 남겼다.
+
+시험 세 개. 변이는 확인만 하고 되돌렸다.
+
+- `a_move_after_the_abandoned_menu_does_not_start_a_drag`: 메뉴가 열린 뒤 8px을 움직여도 메뉴가 유지되고 드래그가 시작되지 않는다. 다음 프레임도 메뉴가 열려 있다. `list_press = None`을 빼면 `the move past 6px started a list drag`로 실패했다.
+- `a_release_after_the_abandoned_menu_keeps_the_selection`: 6px 안에서 떼도 선택이 `0000.txt`와 `0001.txt`로 남는다. 우클릭 직후 프레임의 떼기는 egui가 `primary_clicked`로 봐서 `click_row`에 닿지 않는다. 시험은 클릭 시간(0.8초)이 지난 프레임에 주 버튼을 떼어, `click_row`에 닿는 떼기를 잠근다. 긴 터치가 먼저 오지 않게, 새 누름으로 시간을 다시 잡고 그 시간이 끝나는 프레임에 떼었다. `list_press = None`을 빼면 선택이 `["0001.txt"]`로 줄며 실패했다.
+- `a_secondary_click_on_another_row_does_not_use_this_rows_exception`: 누름은 `0001.txt` 맨 위 1px, 우클릭은 6px 위라 윗줄 위이고 클릭 거리 안이다. 이 행은 메뉴를 열지 않고 선택도 비어 있다. 포인터가 행 안에 있는지를 보지 않으면 `this row opened its menu for a secondary click on the row above`로 실패했다.
+
+`cargo +1.88.0 test --all-targets`는 1777 passed, 0 failed, 8 ignored. lib 1485 passed, 5 ignored. clippy `generated N warning` 합은 Linux 730, `x86_64-pc-windows-gnu` 719. 둘 다 늘지 않았다.
