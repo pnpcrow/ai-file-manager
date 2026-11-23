@@ -20,7 +20,8 @@
 //! `{"ok":false,"error":"…","v":2}`.
 //! A folder whose name is not Unicode omits `dir` and sends `dir_hex` instead:
 //! hex of the path bytes. The Unix socket stored in `endpoint` is that same
-//! byte hex. A Windows pipe name stays an ASCII string.
+//! byte hex with a `hex:` prefix, so a name that is itself hex is not decoded.
+//! A Windows pipe name stays an ASCII string.
 //!
 //! Lock order across the app: instance, then runtime, then install.
 
@@ -141,6 +142,8 @@ pub enum Refusal {
     OtherVersion { theirs: u32 },
     /// It answered with an error.
     Rejected(String),
+    /// This launch could not build the line, so nothing was sent.
+    Unsent(String),
     /// It runs with other rights (elevated or not on Windows, another user on Unix):
     /// its channel cannot be reached, and a second main process must not start.
     OtherPrivileges,
@@ -172,6 +175,12 @@ impl Refusal {
             }
             (Refusal::Rejected(why), false) => {
                 format!("The app that is already running refused the request: {}", why)
+            }
+            (Refusal::Unsent(why), true) => {
+                format!("이쪽에서 보낼 요청을 만들지 못했습니다: {why}")
+            }
+            (Refusal::Unsent(why), false) => {
+                format!("This launch could not build the request to send: {why}")
             }
             (Refusal::OtherPrivileges, true) => {
                 "이미 실행 중인 앱이 다른 권한(관리자/일반 또는 다른 사용자)으로 실행 중입니다. 그 앱을 쓰거나, 닫은 뒤 다시 실행하세요."
@@ -318,7 +327,7 @@ fn forward_once(layout: &Layout, cmd: &Command, deadline: Instant) -> Result<(),
     // JSON null, which the main process would answer as another protocol.
     let line = match request_line(&info.token, cmd) {
         Ok(line) => line,
-        Err(why) => return Err(Attempt::Final(Refusal::Rejected(why))),
+        Err(why) => return Err(Attempt::Final(Refusal::Unsent(why))),
     };
     // The exchange runs on its own thread so that a main process that never answers
     // cannot hold this launch past the deadline (Windows pipes have no read timeout).
@@ -523,8 +532,8 @@ pub fn privilege() -> String {
 
 /// Filesystem path of a Unix socket named by [`InstanceInfo::endpoint`].
 ///
-/// The file stores hex of the socket's bytes. A value that is not hex is the
-/// path itself, so a hand-written endpoint still connects.
+/// The file stores `hex:` and the hex of the socket's bytes. A value without
+/// that prefix is the path as written.
 #[cfg(unix)]
 #[doc(hidden)]
 pub fn unix_endpoint_path(endpoint: &str) -> PathBuf {
@@ -1050,25 +1059,38 @@ mod imp {
         (rc == 0).then_some(uid)
     }
 
-    /// Connects without waiting past `until`. A plain connect waits as long as the
-    /// other side's queue of connections is full, which a stuck or hostile process can
-    /// keep it.
+    /// Prefix on a hex endpoint. A bare name such as `cafe` is valid hex, so the
+    /// prefix is what says the value is bytes and not the path text.
+    const ENDPOINT_HEX: &str = "hex:";
+
     /// Hex of a socket path's bytes, stored in [`InstanceInfo::endpoint`].
+    /// Every path is stored this way, including one whose text is Unicode.
     pub(super) fn wire_endpoint(path: &Path) -> String {
         use std::os::unix::ffi::OsStrExt;
-        hex::encode(path.as_os_str().as_bytes())
+        let encoded = hex::encode(path.as_os_str().as_bytes());
+        format!("{ENDPOINT_HEX}{encoded}")
     }
 
-    /// Inverse of [`wire_endpoint`]. A value that is not hex is used as a path.
+    /// Inverse of [`wire_endpoint`].
+    ///
+    /// Only a value that starts with [`ENDPOINT_HEX`] is decoded. A value
+    /// without the prefix is the path as written: `cafe` stays the relative
+    /// name, not the two bytes `0xca 0xfe`. A prefixed value that is not hex
+    /// is left as the whole string, so a broken value is not turned into bytes.
     pub(super) fn endpoint_path(endpoint: &str) -> PathBuf {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
-        match hex::decode(endpoint) {
-            Ok(bytes) => PathBuf::from(OsStr::from_bytes(&bytes)),
-            Err(_) => PathBuf::from(endpoint),
+        if let Some(rest) = endpoint.strip_prefix(ENDPOINT_HEX) {
+            if let Ok(bytes) = hex::decode(rest) {
+                return PathBuf::from(OsStr::from_bytes(&bytes));
+            }
         }
+        PathBuf::from(endpoint)
     }
 
+    /// Connects without waiting past `until`. A plain connect waits as long as the
+    /// other side's queue of connections is full, which a stuck or hostile process can
+    /// keep it.
     pub fn connect_within(path: &Path, until: Instant) -> std::io::Result<UnixStream> {
         use std::io::{Error, ErrorKind};
         use std::os::unix::ffi::OsStrExt;
@@ -1761,8 +1783,11 @@ mod tests {
         let endpoint = info(&layout).endpoint;
         let sock = imp::socket_path_in(&layout, None).unwrap();
         assert!(sock.to_str().is_none(), "{}", sock.display());
+        let digits = endpoint
+            .strip_prefix("hex:")
+            .unwrap_or_else(|| panic!("endpoint is not hex: {endpoint}"));
         assert!(
-            endpoint.bytes().all(|b| b.is_ascii_hexdigit()) && endpoint.len() % 2 == 0,
+            digits.bytes().all(|b| b.is_ascii_hexdigit()) && digits.len() % 2 == 0,
             "{endpoint}"
         );
         assert_eq!(imp::endpoint_path(&endpoint), sock);
@@ -1771,6 +1796,41 @@ mod tests {
             Start::Forwarded
         ));
         assert_eq!(p.recv_timeout(Duration::from_secs(2)), Some(open(abs())));
+    }
+
+    /// `cafe` is even-length hex. Without a prefix those four letters would
+    /// become the bytes `0xca 0xfe` instead of the relative name.
+    #[cfg(unix)]
+    #[test]
+    fn a_hex_looking_name_stays_the_endpoint_name() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        assert_eq!(imp::endpoint_path("cafe"), PathBuf::from("cafe"));
+        let as_bytes = PathBuf::from(OsStr::from_bytes(&hex::decode("cafe").unwrap()));
+        assert_ne!(imp::endpoint_path("cafe"), as_bytes);
+        let wired = imp::wire_endpoint(Path::new("cafe"));
+        let encoded = hex::encode(b"cafe");
+        assert_eq!(wired, format!("hex:{encoded}"));
+        assert_eq!(imp::endpoint_path(&wired), PathBuf::from("cafe"));
+    }
+
+    /// A Unicode socket path is still stored as prefixed hex, not as the path text.
+    #[cfg(unix)]
+    #[test]
+    fn a_utf8_socket_is_stored_as_prefixed_hex() {
+        let (_tmp, layout) = layout();
+        let _p = primary(&layout);
+        let endpoint = info(&layout).endpoint;
+        let sock = imp::socket_path(&layout).unwrap();
+        assert!(sock.to_str().is_some(), "{}", sock.display());
+        let digits = endpoint
+            .strip_prefix("hex:")
+            .unwrap_or_else(|| panic!("endpoint is not hex: {endpoint}"));
+        assert!(
+            digits.bytes().all(|b| b.is_ascii_hexdigit()) && digits.len() % 2 == 0,
+            "{endpoint}"
+        );
+        assert_eq!(imp::endpoint_path(&endpoint), sock);
     }
 
     /// Holds off `$XDG_RUNTIME_DIR` for one test, including when that test panics.
@@ -1856,12 +1916,20 @@ mod tests {
                 theirs: PROTOCOL + 1,
             },
             Refusal::Rejected("x".into()),
+            Refusal::Unsent(BAD_PATH.into()),
         ] {
             assert_ne!(r.message(true), r.message(false));
         }
         assert!(Refusal::NotAnswering { pid: Some(42) }
             .message(false)
             .contains("pid 42"));
+        let local = Refusal::Unsent(BAD_PATH.into());
+        let remote = Refusal::Rejected(BAD_PATH.into());
+        assert!(local.message(false).contains("could not build the request"));
+        assert!(!local.message(false).contains("refused the request"));
+        assert!(local.message(true).contains("만들지 못했습니다"));
+        assert!(remote.message(false).contains("refused the request"));
+        assert!(remote.message(true).contains("거절했습니다"));
     }
 
     #[cfg(unix)]
