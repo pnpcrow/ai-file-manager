@@ -1056,26 +1056,23 @@ impl AiCommanderApp {
         }
     }
 
-    /// The folder and listing the organize window plans from.
+    /// The window, folder, and listing the organize window plans from.
     ///
     /// That is the window that opened it. With no opener, it is the root
     /// window, which is what a plan opened from the root already used.
-    fn organize_window_view(&self) -> (PathBuf, Vec<FileEntry>) {
-        let from_opener = self.needle3.modal_opener().and_then(|opener| {
-            self.window_mgr
-                .windows
-                .iter()
-                .find(|win| win.open && win.window_id == opener)
-                .map(|win| {
-                    let tab = win.active_pane().active_tab();
-                    (tab.current_dir.clone(), tab.entries.clone())
-                })
-        });
-        if let Some(pair) = from_opener {
-            return pair;
-        }
-        let tab = self.window_mgr.windows[0].active_pane().active_tab();
-        (tab.current_dir.clone(), tab.entries.clone())
+    fn organize_window_view(&self) -> (usize, PathBuf, Vec<FileEntry>) {
+        let opener = self.needle3.modal_opener();
+        let idx = opener
+            .and_then(|id| {
+                self.window_mgr
+                    .windows
+                    .iter()
+                    .position(|win| win.open && win.window_id == id)
+            })
+            .unwrap_or(0);
+        let win = &self.window_mgr.windows[idx];
+        let tab = win.active_pane().active_tab();
+        (win.window_id, tab.current_dir.clone(), tab.entries.clone())
     }
 
     /// Drops a plan whose window is gone or whose folder is no longer active.
@@ -1602,6 +1599,9 @@ impl AiCommanderApp {
 
         let queued = conflicts.len();
         if !conflicts.is_empty() {
+            for item in &mut conflicts {
+                item.from_transfer = true;
+            }
             self.needle3.pending_conflicts = conflicts;
             if let Some(id) = opener {
                 self.needle3.note_modal_opener(id);
@@ -7812,7 +7812,8 @@ impl AiCommanderApp {
         // Local organize tools window (rule-based). The folder is the one
         // that opened the window, not whichever window is now at index 0.
         self.reconcile_organize_pin();
-        let (organize_dir, organize_entries) = self.organize_window_view();
+        let (organize_id, organize_dir, organize_entries) = self.organize_window_view();
+        self.needle3.note_drawing_window(organize_id);
         if self.needle3.render_window(
             ctx,
             &organize_dir,
@@ -24401,7 +24402,11 @@ mod single_pane_copy_tests {
 #[cfg(test)]
 mod organize_window_pin_tests {
     use super::AiCommanderApp;
-    use crate::config::{AppConfig, PaneOrientation, ToolbarActionKind};
+    use crate::ai_needle3::{
+        ConflictDecision, Needle3Engine, OrganizeStrategy, RenameProposal, SmartRenameMode,
+    };
+    use crate::config::{AiConfig, AppConfig, NoticeHide, PaneOrientation, ToolbarActionKind};
+    use crate::fs_engine::FileEntry;
     use eframe::egui;
     use std::path::{Path, PathBuf};
 
@@ -24568,7 +24573,7 @@ mod organize_window_pin_tests {
 
         // What the in-window button plans from: the folder `render_window`
         // is given, which is the opener's active folder.
-        let (dir, entries) = app.organize_window_view();
+        let (_id, dir, entries) = app.organize_window_view();
         app.needle3.generate_organize_plan(&dir, &entries, true);
         run(&mut app, &ctx, &[]);
 
@@ -24778,5 +24783,562 @@ mod organize_window_pin_tests {
         assert!(app.needle3.rename_proposals.is_empty());
         assert!(app.needle3.open_modal);
         assert_eq!(app.needle3.active_tab, 2);
+    }
+
+    fn transfer_conflict(src: &Path, dst: &Path) -> crate::ai_needle3::ConflictItemAnalysis {
+        let mut item = Needle3Engine::analyze_conflict(src, dst, true, true);
+        item.from_transfer = true;
+        item.chosen_decision = ConflictDecision::OverwriteWithSource;
+        item
+    }
+
+    fn render_engine(engine: &mut Needle3Engine, dir: &Path, entries: &[FileEntry]) {
+        let ctx = egui::Context::default();
+        let mut ai = AiConfig::default();
+        let mut search = crate::search::models::SearchConfig::default();
+        let i18n = crate::i18n::I18n::new(crate::config::Language::Korean);
+        let _ = ctx.run(Default::default(), |ctx| {
+            let _ = engine.render_window(
+                ctx,
+                dir,
+                entries,
+                &mut ai,
+                &mut search,
+                &i18n,
+                false,
+                &NoticeHide::default(),
+            );
+        });
+    }
+
+    fn label_names(app: &mut AiCommanderApp, ctx: &egui::Context) -> Vec<String> {
+        ctx.enable_accesskit();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 1000.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.frame(ctx),
+        );
+        out.platform_output
+            .accesskit_update
+            .expect("AccessKit is on")
+            .nodes
+            .into_iter()
+            .filter_map(|(_, node)| node.name().map(|name| name.to_string()))
+            .collect()
+    }
+
+    /// Closing the opener while a copy or move conflict is waiting clears the
+    /// plan. The next frame opens the modal again and binds it to the window
+    /// whose folder is on screen, which is the root after the child is gone.
+    #[test]
+    fn closing_the_opener_with_a_pending_conflict_rebinds_the_modal() {
+        let folders = folders();
+        let mut app = dual(&folders);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        let root_id = app.window_mgr.windows[0].window_id;
+        let child_id = app.window_mgr.windows[1].window_id;
+        app.execute_toolbar_action(ToolbarActionKind::AiOrganize, &ctx, 1);
+        run(&mut app, &ctx, &[]);
+        app.needle3.pending_conflicts = vec![transfer_conflict(
+            &folders.a.join("a.txt"),
+            &folders.root.join("root.txt"),
+        )];
+
+        run(
+            &mut app,
+            &ctx,
+            &[AiCommanderApp::secondary_viewport(child_id)],
+        );
+
+        assert!(app.needle3.organize_proposals.is_empty());
+        assert!(!app.needle3.organize_classifying());
+        assert!(!app.needle3.open_modal);
+        assert!(app.needle3.modal_opener().is_none());
+        assert_eq!(app.needle3.pending_conflicts.len(), 1);
+        assert!(app.needle3.pending_conflicts[0].from_transfer);
+
+        run(&mut app, &ctx, &[]);
+        assert!(app.needle3.open_modal, "the conflict list did not reopen");
+        assert_eq!(app.needle3.modal_opener(), Some(root_id));
+        assert!(
+            app.needle3.organize_proposals.is_empty(),
+            "reopening wrote a plan before generate"
+        );
+        assert_eq!(app.needle3.pending_conflicts.len(), 1);
+        let _ = folders.tmp;
+    }
+
+    /// The repro: generate on the rebound window, change its folder, execute.
+    /// The old root file stays where it was.
+    #[test]
+    fn executing_after_the_folder_change_does_not_move_the_old_plan() {
+        let folders = folders();
+        let mut app = dual(&folders);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        let root_id = app.window_mgr.windows[0].window_id;
+        let child_id = app.window_mgr.windows[1].window_id;
+        app.execute_toolbar_action(ToolbarActionKind::AiOrganize, &ctx, 1);
+        run(&mut app, &ctx, &[]);
+        app.needle3.pending_conflicts = vec![transfer_conflict(
+            &folders.a.join("a.txt"),
+            &folders.root.join("root.txt"),
+        )];
+        run(
+            &mut app,
+            &ctx,
+            &[AiCommanderApp::secondary_viewport(child_id)],
+        );
+        run(&mut app, &ctx, &[]);
+        assert_eq!(app.needle3.modal_opener(), Some(root_id));
+
+        app.needle3.organize_strategy = OrganizeStrategy::ByFileCategory;
+        let (id, dir, entries) = app.organize_window_view();
+        assert_eq!(id, root_id);
+        app.needle3.generate_organize_plan(&dir, &entries, true);
+        assert!(
+            organize_names(&app).iter().any(|name| name == "root.txt"),
+            "generate did not plan the root: {}",
+            organize_names(&app).join(", ")
+        );
+
+        app.window_mgr.windows[0].panes[0]
+            .active_tab_mut()
+            .navigate_to(folders.b.clone(), false);
+        run(&mut app, &ctx, &[]);
+        assert!(
+            app.needle3
+                .organize_proposals
+                .iter()
+                .all(|p| !under(&p.source_path, &folders.root)),
+            "the root plan survived the folder change: {}",
+            organize_names(&app).join(", ")
+        );
+        assert_eq!(app.needle3.execute_organize_plan(true), 0);
+        assert!(
+            folders.root.join("root.txt").is_file(),
+            "root.txt was moved"
+        );
+        assert_eq!(
+            std::fs::read(folders.root.join("root.txt")).unwrap(),
+            b"root"
+        );
+        let _ = folders.tmp;
+    }
+
+    /// The last check, with the hint already on B and the old rows still in hand.
+    /// Nothing is moved, the rows are dropped, and a notice is the only result.
+    #[test]
+    fn execute_refuses_a_plan_whose_files_are_outside_the_hint_folder() {
+        let folders = folders();
+        let mut engine = Needle3Engine::default();
+        engine.note_modal_opener(1);
+        engine.open_modal = true;
+        engine.organize_strategy = OrganizeStrategy::ByFileCategory;
+        let root_file = FileEntry::from_path(folders.root.join("root.txt")).unwrap();
+        engine.generate_organize_plan(&folders.root, &[root_file], true);
+        assert!(organize_names_of(&engine).contains(&"root.txt".to_string()));
+        let b_file = FileEntry::from_path(folders.b.join("b.txt")).unwrap();
+        render_engine(&mut engine, &folders.b, &[b_file]);
+        assert!(
+            organize_names_of(&engine).contains(&"root.txt".to_string()),
+            "drawing the hint cleared the rows before execute"
+        );
+        assert_eq!(engine.execute_organize_plan(true), 0);
+        assert!(folders.root.join("root.txt").is_file());
+        assert!(engine.organize_proposals.is_empty());
+        assert!(engine
+            .queued_notice_texts()
+            .iter()
+            .any(|text| text.contains("옮기지 않았습니다")));
+        let renamed = RenameProposal {
+            original_path: folders.b.join("b.txt"),
+            original_name: "b.txt".into(),
+            proposed_name: "b-new.txt".into(),
+            proposed_path: folders.b.join("b-new.txt"),
+            confidence: 1.0,
+            reason: "test".into(),
+            selected: true,
+            never_overwrite: false,
+            prior_step_changed: false,
+        };
+        engine.open_modal = true;
+        engine.note_modal_opener(1);
+        engine.rename_proposals = vec![renamed];
+        engine.generate_rename_plan(
+            &[FileEntry::from_path(folders.root.join("root.txt")).unwrap()],
+            true,
+        );
+        render_engine(&mut engine, &folders.b, &[]);
+        engine.rename_proposals = vec![RenameProposal {
+            original_path: folders.root.join("root.txt"),
+            original_name: "root.txt".into(),
+            proposed_name: "root-new.txt".into(),
+            proposed_path: folders.root.join("root-new.txt"),
+            confidence: 1.0,
+            reason: "test".into(),
+            selected: true,
+            never_overwrite: false,
+            prior_step_changed: false,
+        }];
+        assert_eq!(engine.execute_rename_plan(true), 0);
+        assert!(folders.root.join("root.txt").is_file());
+        assert!(!folders.root.join("root-new.txt").exists());
+        let _ = folders.tmp;
+    }
+
+    fn organize_names_of(engine: &Needle3Engine) -> Vec<String> {
+        engine
+            .organize_proposals
+            .iter()
+            .map(|p| p.file_name.clone())
+            .collect()
+    }
+
+    /// `render_window` is given the opener's folder. After the pane changes,
+    /// that is B, not the root at index 0.
+    #[test]
+    fn render_window_is_given_the_openers_folder() {
+        let folders = folders();
+        let mut app = dual(&folders);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        app.execute_toolbar_action(ToolbarActionKind::AiOrganize, &ctx, 1);
+        run(&mut app, &ctx, &[]);
+        assert_eq!(
+            app.needle3.shown_folder(),
+            Some(folders.a.as_path()),
+            "the organize window was drawn with another folder"
+        );
+        app.window_mgr.windows[1].active_pane = 1;
+        run(&mut app, &ctx, &[]);
+        assert_eq!(app.needle3.shown_folder(), Some(folders.b.as_path()));
+        let _ = folders.tmp;
+    }
+
+    /// The hint line is the folder passed into `render_window`, not a fixed label.
+    #[test]
+    fn the_hint_names_the_folder_render_window_was_given() {
+        let folders = folders();
+        let hint_dir = folders.tmp.path().join("hint-only");
+        std::fs::create_dir(&hint_dir).unwrap();
+        let mut engine = Needle3Engine::default();
+        engine.open_modal = true;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut ai = AiConfig::default();
+        let mut search = crate::search::models::SearchConfig::default();
+        let i18n = crate::i18n::I18n::new(crate::config::Language::Korean);
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 1000.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = engine.render_window(
+                    ctx,
+                    &hint_dir,
+                    &[],
+                    &mut ai,
+                    &mut search,
+                    &i18n,
+                    false,
+                    &NoticeHide::default(),
+                );
+            },
+        );
+        let names: Vec<String> = out
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit is on")
+            .nodes
+            .into_iter()
+            .filter_map(|(_, node)| node.name().map(|name| name.to_string()))
+            .collect();
+        let shown = hint_dir.display().to_string();
+        assert!(
+            names.iter().any(|name| name == &shown),
+            "the hint did not name {shown}: {names:?}"
+        );
+        let _ = folders.tmp;
+    }
+
+    /// A listing that mixes in another folder does not put that folder in the plan.
+    #[test]
+    fn organize_plan_skips_entries_whose_parent_is_not_the_pinned_folder() {
+        let folders = folders();
+        let mut engine = Needle3Engine::default();
+        engine.note_modal_opener(1);
+        engine.organize_strategy = OrganizeStrategy::ByFileCategory;
+        let entries = vec![
+            FileEntry::from_path(folders.a.join("a.txt")).unwrap(),
+            FileEntry::from_path(folders.root.join("root.txt")).unwrap(),
+        ];
+        engine.generate_organize_plan(&folders.a, &entries, true);
+        assert!(organize_names_of(&engine).contains(&"a.txt".to_string()));
+        assert!(
+            !organize_names_of(&engine).contains(&"root.txt".to_string()),
+            "the other folder was planned: {:?}",
+            organize_names_of(&engine)
+        );
+        assert_eq!(engine.plan_pin(), Some((1, folders.a.clone())));
+        let _ = folders.tmp;
+    }
+
+    /// A finished image name does not rebuild a plan that was already dropped.
+    #[test]
+    fn a_dropped_plan_is_not_rebuilt_when_an_image_name_arrives() {
+        let folders = folders();
+        let mut engine = Needle3Engine::default();
+        engine.note_modal_opener(4);
+        engine.open_modal = true;
+        engine.rename_mode = SmartRenameMode::ImageContent;
+        let a_file = FileEntry::from_path(folders.a.join("a.txt")).unwrap();
+        engine.generate_rename_plan(std::slice::from_ref(&a_file), true);
+        assert!(!engine.rename_proposals.is_empty());
+        engine.break_pin_if_folder_changed(4, &folders.b);
+        assert!(engine.rename_proposals.is_empty());
+        let picture = folders.b.join("pic.png");
+        std::fs::write(&picture, b"png").unwrap();
+        engine.plant_image_name(4, picture.clone(), "Cat");
+        engine.open_modal = true;
+        engine.rename_mode = SmartRenameMode::ImageContent;
+        let b_file = FileEntry::from_path(picture).unwrap();
+        render_engine(&mut engine, &folders.b, &[b_file]);
+        assert!(
+            engine.rename_proposals.is_empty(),
+            "the image result rebuilt the dropped plan: {:?}",
+            engine
+                .rename_proposals
+                .iter()
+                .map(|p| p.original_name.clone())
+                .collect::<Vec<_>>()
+        );
+        let _ = folders.tmp;
+    }
+
+    /// Breaking the pin cancels an image naming that is still in hand.
+    #[test]
+    fn breaking_the_pin_cancels_image_naming() {
+        let folders = folders();
+        let mut engine = Needle3Engine::default();
+        engine.note_modal_opener(4);
+        engine.organize_strategy = OrganizeStrategy::ByFileCategory;
+        let a_file = FileEntry::from_path(folders.a.join("a.txt")).unwrap();
+        engine.generate_organize_plan(&folders.a, &[a_file], true);
+        let picture = folders.a.join("pic.png");
+        std::fs::write(&picture, b"png").unwrap();
+        engine.plant_image_name(9, picture.clone(), "Cat");
+        assert!(engine.naming_images());
+        engine.break_pin_if_folder_changed(4, &folders.b);
+        assert!(
+            !engine.naming_images(),
+            "the image naming was still running"
+        );
+        assert!(engine.image_name(&picture).is_none());
+        let _ = folders.tmp;
+    }
+
+    /// The undo button names the folder the files return to, after the pane moved.
+    #[test]
+    fn the_undo_button_names_the_folder_that_will_be_restored() {
+        let folders = folders();
+        let mut app = dual(&folders);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        app.execute_toolbar_action(ToolbarActionKind::AiOrganize, &ctx, 1);
+        run(&mut app, &ctx, &[]);
+        app.needle3.organize_strategy = OrganizeStrategy::ByFileCategory;
+        let (_id, dir, entries) = app.organize_window_view();
+        app.needle3.generate_organize_plan(&dir, &entries, true);
+        assert!(app.needle3.execute_organize_plan(true) > 0);
+        assert!(!folders.a.join("a.txt").is_file());
+        app.window_mgr.windows[1].active_pane = 1;
+        let names = label_names(&mut app, &ctx);
+        let restore = folders.a.display().to_string();
+        assert!(
+            names
+                .iter()
+                .any(|name| name.contains(&restore) && name.contains("실행 취소")),
+            "the undo button did not name {restore}: {names:?}"
+        );
+        let hint = folders.b.display().to_string();
+        assert!(
+            names.iter().any(|name| name == &hint),
+            "the hint did not follow the pane to {hint}"
+        );
+        let _ = folders.tmp;
+    }
+
+    /// A folder scan replaces its own rows and leaves a waiting copy or move.
+    #[test]
+    fn a_folder_scan_keeps_a_pending_copy_or_move() {
+        let folders = folders();
+        let mut engine = Needle3Engine::default();
+        engine.pending_conflicts = vec![transfer_conflict(
+            &folders.a.join("a.txt"),
+            &folders.root.join("root.txt"),
+        )];
+        engine.scan_folder_for_conflicts(&[], true);
+        assert_eq!(engine.pending_conflicts.len(), 1);
+        assert!(engine.pending_conflicts[0].from_transfer);
+        assert_eq!(
+            engine.pending_conflicts[0].chosen_decision,
+            ConflictDecision::OverwriteWithSource
+        );
+        assert!(engine
+            .queued_notice_texts()
+            .iter()
+            .any(|text| text.contains("발견되지 않았습니다")));
+        let _ = folders.tmp;
+    }
+
+    /// Ctrl+Z undoes the organize, which is newer than the rename, because
+    /// the organize pushed its own undo sequence number.
+    #[test]
+    fn ctrl_z_undoes_organize_ahead_of_an_older_rename() {
+        let folders = folders();
+        let mut app = dual(&folders);
+        let stay = folders.a.join("stay.txt");
+        let renamed = folders.a.join("stay-renamed.txt");
+        std::fs::write(&stay, b"stay").unwrap();
+        app.needle3.rename_proposals = vec![RenameProposal {
+            original_path: stay.clone(),
+            original_name: "stay.txt".into(),
+            proposed_name: "stay-renamed.txt".into(),
+            proposed_path: renamed.clone(),
+            confidence: 1.0,
+            reason: "test".into(),
+            selected: true,
+            never_overwrite: false,
+            prior_step_changed: false,
+        }];
+        assert_eq!(app.needle3.execute_rename_plan(true), 1);
+        assert_eq!(app.needle3.rename_undo_stack.len(), 1);
+        assert!(renamed.is_file());
+
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        app.execute_toolbar_action(ToolbarActionKind::AiOrganize, &ctx, 1);
+        run(&mut app, &ctx, &[]);
+        app.needle3.organize_strategy = OrganizeStrategy::ByFileCategory;
+        let (_id, dir, entries) = app.organize_window_view();
+        app.needle3.generate_organize_plan(&dir, &entries, true);
+        assert!(app.needle3.execute_organize_plan(true) > 0);
+        assert!(!folders.a.join("a.txt").is_file());
+        assert_eq!(app.needle3.organize_undo_stack.len(), 1);
+
+        app.undo_latest_file_op();
+        assert!(
+            folders.a.join("a.txt").is_file(),
+            "Ctrl+Z did not put the organized file back"
+        );
+        assert!(
+            app.needle3.organize_undo_stack.is_empty(),
+            "Ctrl+Z did not consume the organize undo"
+        );
+        assert_eq!(
+            app.needle3.rename_undo_stack.len(),
+            1,
+            "Ctrl+Z undid the older rename instead of the organize"
+        );
+        let _ = folders.tmp;
+    }
+
+    /// The in-window generate button plans the folder `render_window` was given.
+    #[test]
+    fn the_generate_button_plans_the_folder_render_window_shows() {
+        let folders = folders();
+        let mut app = dual(&folders);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        run(&mut app, &ctx, &[]);
+        app.execute_toolbar_action(ToolbarActionKind::AiOrganize, &ctx, 1);
+        run(&mut app, &ctx, &[]);
+        app.window_mgr.windows[1].active_pane = 1;
+        run(&mut app, &ctx, &[]);
+        assert!(app.needle3.organize_proposals.is_empty());
+        let clicked = click_button(&mut app, &ctx, "현재 폴더 분석 및 분류 계획 생성");
+        assert!(clicked, "the generate button was not in the window");
+        let b = pane_dir(&app, 1, 1);
+        assert!(
+            app.needle3
+                .organize_proposals
+                .iter()
+                .any(|p| p.file_name == "b.txt"),
+            "the button did not plan B: {}",
+            organize_names(&app).join(", ")
+        );
+        assert!(app
+            .needle3
+            .organize_proposals
+            .iter()
+            .all(|p| under(&p.target_path, &b)));
+        assert!(!organize_names(&app).iter().any(|name| name == "root.txt"));
+        let _ = folders.tmp;
+    }
+
+    fn click_button(app: &mut AiCommanderApp, ctx: &egui::Context, name: &str) -> bool {
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 1000.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.frame(ctx),
+        );
+        let Some(update) = out.platform_output.accesskit_update else {
+            return false;
+        };
+        let Some(at) = update.nodes.iter().find_map(|(_, node)| {
+            if node.role() != egui::accesskit::Role::Button || node.name() != Some(name) {
+                return None;
+            }
+            let bounds = node.bounds()?;
+            Some(egui::pos2(
+                ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                ((bounds.y0 + bounds.y1) / 2.0) as f32,
+            ))
+        }) else {
+            return false;
+        };
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut time = ctx.input(|input| input.time);
+        for (step, event) in [egui::Event::PointerMoved(at), button(true), button(false)]
+            .into_iter()
+            .enumerate()
+        {
+            time += if step == 0 { 0.5 } else { 0.05 };
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1600.0, 1000.0),
+                    )),
+                    time: Some(time),
+                    predicted_dt: 1.0 / 60.0,
+                    events: vec![event],
+                    ..Default::default()
+                },
+                |ctx| app.frame(ctx),
+            );
+        }
+        true
     }
 }
