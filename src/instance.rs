@@ -15,9 +15,12 @@
 //! which have the same rights anyway.
 //!
 //! Protocol, one JSON line each way (at most [`MAX_LINE`] bytes):
-//! `{"v":1,"token":"…","cmd":"open_window","dir":"/abs/path","args":[]}` or
-//! `{"v":1,"token":"…","cmd":"ping"}`, answered with `{"ok":true,"v":1}` or
-//! `{"ok":false,"error":"…","v":1}`.
+//! `{"v":2,"token":"…","cmd":"open_window","dir":"/abs/path","args":[]}` or
+//! `{"v":2,"token":"…","cmd":"ping"}`, answered with `{"ok":true,"v":2}` or
+//! `{"ok":false,"error":"…","v":2}`.
+//! A folder whose name is not Unicode omits `dir` and sends `dir_hex` instead:
+//! hex of the path bytes. The Unix socket stored in `endpoint` is that same
+//! byte hex. A Windows pipe name stays an ASCII string.
 //!
 //! Lock order across the app: instance, then runtime, then install.
 
@@ -35,7 +38,7 @@ use crate::llm::lock::try_lock_path;
 use crate::llm::store::Layout;
 
 /// The protocol version spoken here.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 /// The longest request or answer line, in bytes.
 pub const MAX_LINE: usize = 64 * 1024;
 /// How long a second launch keeps trying to reach the main process.
@@ -112,6 +115,8 @@ pub const BAD_TOKEN: &str = "wrong token";
 pub const BAD_VERSION: &str = "other protocol version";
 pub const TOO_LONG: &str = "request too long";
 pub const NOT_ABSOLUTE: &str = "the folder must be an absolute path";
+/// Hex that is not a path, or a path this process could not put on the line.
+pub const BAD_PATH: &str = "the folder path could not be read";
 /// The main process is ending: try again, then become the main process.
 pub const CLOSING: &str = "busy, closing";
 
@@ -269,15 +274,34 @@ enum Attempt {
     Final(Refusal),
 }
 
+/// How a failed read of `instance.json` is retried.
+///
+/// Windows can return [`std::io::ErrorKind::PermissionDenied`] while a delete of
+/// that file is still pending, so the launch tries again. A pipe whose server
+/// pid is not the one in the file is not this read: the exchange reports it and
+/// the launch still ends at [`Refusal::NotAnswering`]. On Unix the same error
+/// is another user's file, mode `000` included, and it is final.
+fn classify_instance_read(error: &std::io::Error) -> Attempt {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        permission_denied_reading_instance()
+    } else {
+        Attempt::Again(None)
+    }
+}
+
+#[cfg(windows)]
+fn permission_denied_reading_instance() -> Attempt {
+    Attempt::Again(None)
+}
+
+#[cfg(not(windows))]
+fn permission_denied_reading_instance() -> Attempt {
+    Attempt::Final(Refusal::OtherPrivileges)
+}
+
 fn forward_once(layout: &Layout, cmd: &Command, deadline: Instant) -> Result<(), Attempt> {
-    let text = std::fs::read_to_string(layout.instance_info_file()).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::PermissionDenied {
-            // Written by a main process of another user, or elevated.
-            Attempt::Final(Refusal::OtherPrivileges)
-        } else {
-            Attempt::Again(None)
-        }
-    })?;
+    let text = std::fs::read_to_string(layout.instance_info_file())
+        .map_err(|e| classify_instance_read(&e))?;
     let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| Attempt::Again(None))?;
     let theirs = value.get("v").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
     let pid = value.get("pid").and_then(|v| v.as_u64()).map(|p| p as u32);
@@ -290,7 +314,12 @@ fn forward_once(layout: &Layout, cmd: &Command, deadline: Instant) -> Result<(),
         }
     }
     let info: InstanceInfo = serde_json::from_value(value).map_err(|_| Attempt::Again(pid))?;
-    let line = request_line(&info.token, cmd);
+    // A path that cannot be written on the line stops here. It is not sent as
+    // JSON null, which the main process would answer as another protocol.
+    let line = match request_line(&info.token, cmd) {
+        Ok(line) => line,
+        Err(why) => return Err(Attempt::Final(Refusal::Rejected(why))),
+    };
     // The exchange runs on its own thread so that a main process that never answers
     // cannot hold this launch past the deadline (Windows pipes have no read timeout).
     let left = deadline.saturating_duration_since(Instant::now());
@@ -319,15 +348,103 @@ fn forward_once(layout: &Layout, cmd: &Command, deadline: Instant) -> Result<(),
     }
 }
 
-fn request_line(token: &str, cmd: &Command) -> String {
-    let mut v = serde_json::to_value(cmd).unwrap_or_default();
-    if let Some(o) = v.as_object_mut() {
-        o.insert("v".into(), PROTOCOL.into());
-        o.insert("token".into(), token.into());
+fn request_line(token: &str, cmd: &Command) -> Result<String, String> {
+    let mut obj = serde_json::Map::new();
+    obj.insert("v".into(), PROTOCOL.into());
+    obj.insert("token".into(), token.into());
+    match cmd {
+        Command::Ping => {
+            obj.insert("cmd".into(), "ping".into());
+        }
+        Command::OpenWindow { dir, args } => {
+            obj.insert("cmd".into(), "open_window".into());
+            if let Some(dir) = dir {
+                // Unicode stays in `dir`. Anything else is hex, and `dir` is omitted,
+                // so a byte that is not UTF-8 is not replaced with U+FFFD.
+                match dir.to_str() {
+                    Some(text) => {
+                        obj.insert("dir".into(), text.into());
+                    }
+                    None => {
+                        obj.insert("dir_hex".into(), path_hex(dir)?.into());
+                    }
+                }
+            }
+            obj.insert(
+                "args".into(),
+                serde_json::to_value(args).map_err(|e| e.to_string())?,
+            );
+        }
     }
-    let mut line = v.to_string();
+    let mut line = serde_json::Value::Object(obj).to_string();
     line.push('\n');
-    line
+    Ok(line)
+}
+
+/// Hex of the path's own bytes. See [`path_from_hex`].
+fn path_hex(path: &Path) -> Result<String, String> {
+    #[cfg(any(unix, windows))]
+    {
+        Ok(hex::encode(raw_path_bytes(path)))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(BAD_PATH.to_string())
+    }
+}
+
+/// Restores a folder from `dir_hex`. An odd number of hex digits does not
+/// decode, on either platform. On Windows an odd number of bytes after a
+/// successful decode is also refused: a `u16` was split.
+fn path_from_hex(text: &str) -> Result<PathBuf, ()> {
+    let bytes = hex::decode(text).map_err(|_| ())?;
+    #[cfg(any(unix, windows))]
+    {
+        path_from_raw(&bytes)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = bytes;
+        Err(())
+    }
+}
+
+#[cfg(unix)]
+fn raw_path_bytes(path: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(unix)]
+fn path_from_raw(bytes: &[u8]) -> Result<PathBuf, ()> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    Ok(PathBuf::from(OsStr::from_bytes(bytes)))
+}
+
+#[cfg(windows)]
+fn raw_path_bytes(path: &Path) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut bytes = Vec::new();
+    for unit in path.as_os_str().encode_wide() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+#[cfg(windows)]
+fn path_from_raw(bytes: &[u8]) -> Result<PathBuf, ()> {
+    if bytes.len() % 2 != 0 {
+        return Err(());
+    }
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+        .collect();
+    Ok(PathBuf::from(OsString::from_wide(&units)))
 }
 
 /// Checks one request line against `token`.
@@ -347,14 +464,42 @@ pub fn parse_request(line: &[u8], token: &str) -> Result<Command, Reply> {
     {
         return Err(Reply::error(BAD_TOKEN));
     }
-    let cmd: Command =
-        serde_json::from_value(v).map_err(|e| Reply::error(&format!("bad request: {}", e)))?;
-    if let Command::OpenWindow { dir: Some(d), .. } = &cmd {
-        if !d.is_absolute() {
+    match v.get("cmd").and_then(|c| c.as_str()) {
+        Some("ping") => Ok(Command::Ping),
+        Some("open_window") => open_window(&v),
+        _ => Err(Reply::error("bad request: unknown command")),
+    }
+}
+
+fn open_window(v: &serde_json::Value) -> Result<Command, Reply> {
+    let args = match v.get("args") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(args) => serde_json::from_value(args.clone())
+            .map_err(|e| Reply::error(&format!("bad request: {e}")))?,
+    };
+    let dir = folder_of(v)?;
+    if let Some(dir) = &dir {
+        if !dir.is_absolute() {
             return Err(Reply::error(NOT_ABSOLUTE));
         }
     }
-    Ok(cmd)
+    Ok(Command::OpenWindow { dir, args })
+}
+
+/// `dir_hex` when it is present, otherwise the `dir` string. Both together use
+/// `dir_hex`: that is the lossless one. Hex that does not decode is [`BAD_PATH`].
+fn folder_of(v: &serde_json::Value) -> Result<Option<PathBuf>, Reply> {
+    if let Some(hex) = v.get("dir_hex").filter(|value| !value.is_null()) {
+        let text = hex.as_str().ok_or_else(|| Reply::error(BAD_PATH))?;
+        return path_from_hex(text)
+            .map(Some)
+            .map_err(|_| Reply::error(BAD_PATH));
+    }
+    match v.get("dir") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(text)) => Ok(Some(PathBuf::from(text))),
+        Some(_) => Err(Reply::error("bad request: dir")),
+    }
 }
 
 /// Compares tokens in a time that does not depend on where they differ. `black_box`
@@ -374,6 +519,16 @@ fn same_token(a: &str, b: &str) -> bool {
 /// elevated one, and the other way round must not start a second main process).
 pub fn privilege() -> String {
     imp::privilege()
+}
+
+/// Filesystem path of a Unix socket named by [`InstanceInfo::endpoint`].
+///
+/// The file stores hex of the socket's bytes. A value that is not hex is the
+/// path itself, so a hand-written endpoint still connects.
+#[cfg(unix)]
+#[doc(hidden)]
+pub fn unix_endpoint_path(endpoint: &str) -> PathBuf {
+    imp::endpoint_path(endpoint)
 }
 
 /// Reads one line of at most [`MAX_LINE`] bytes; `None` when longer or cut off.
@@ -772,11 +927,23 @@ mod imp {
         Ok(())
     }
 
+    #[cfg(test)]
+    thread_local! {
+        /// When set, `socket_path` skips `$XDG_RUNTIME_DIR` so a test can put the
+        /// socket under a data folder whose name is not Unicode.
+        pub(super) static IGNORE_RUNTIME_DIR: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
+
     /// Where the socket goes: `$XDG_RUNTIME_DIR/ai-file-manager/` (Linux), else
     /// `state/ipc/instance.sock`, else a private folder in the temp dir when that path
     /// is too long for a socket. Only these own folders are made private, never the
     /// data folder's `state`.
     pub fn socket_path(layout: &Layout) -> Result<PathBuf, String> {
+        #[cfg(test)]
+        if IGNORE_RUNTIME_DIR.with(std::cell::Cell::get) {
+            return socket_path_in(layout, None);
+        }
         let run = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty());
         socket_path_in(
             layout,
@@ -827,7 +994,9 @@ mod imp {
         let listener = UnixListener::bind(&path)
             .map_err(|e| format!("Cannot listen on {}: {}", path.display(), e))?;
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        let endpoint = path.display().to_string();
+        // Hex of the bound path, not `display()`: a byte that is not UTF-8 would
+        // become U+FFFD and the next launch would connect to a different file.
+        let endpoint = wire_endpoint(&path);
         let thread = std::thread::Builder::new()
             .name("instance-channel".into())
             .spawn(move || {
@@ -884,11 +1053,28 @@ mod imp {
     /// Connects without waiting past `until`. A plain connect waits as long as the
     /// other side's queue of connections is full, which a stuck or hostile process can
     /// keep it.
-    pub fn connect_within(path: &str, until: Instant) -> std::io::Result<UnixStream> {
+    /// Hex of a socket path's bytes, stored in [`InstanceInfo::endpoint`].
+    pub(super) fn wire_endpoint(path: &Path) -> String {
+        use std::os::unix::ffi::OsStrExt;
+        hex::encode(path.as_os_str().as_bytes())
+    }
+
+    /// Inverse of [`wire_endpoint`]. A value that is not hex is used as a path.
+    pub(super) fn endpoint_path(endpoint: &str) -> PathBuf {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        match hex::decode(endpoint) {
+            Ok(bytes) => PathBuf::from(OsStr::from_bytes(&bytes)),
+            Err(_) => PathBuf::from(endpoint),
+        }
+    }
+
+    pub fn connect_within(path: &Path, until: Instant) -> std::io::Result<UnixStream> {
         use std::io::{Error, ErrorKind};
+        use std::os::unix::ffi::OsStrExt;
         use std::os::unix::io::FromRawFd;
         let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-        let bytes = path.as_bytes();
+        let bytes = path.as_os_str().as_bytes();
         if bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
             return Err(ErrorKind::InvalidInput.into());
         }
@@ -1001,7 +1187,7 @@ mod imp {
 
     pub fn exchange(info: &InstanceInfo, line: &str, limit: Duration) -> std::io::Result<String> {
         let until = Instant::now() + limit;
-        let conn = connect_within(&info.endpoint, until)?;
+        let conn = connect_within(&endpoint_path(&info.endpoint), until)?;
         let mut conn = Timed { conn: &conn, until };
         conn.write_all(line.as_bytes())?;
         match read_line(&mut conn)? {
@@ -1014,11 +1200,11 @@ mod imp {
     const WAKE_LIMIT: Duration = Duration::from_millis(50);
 
     pub fn wake(endpoint: &str) {
-        let _ = connect_within(endpoint, Instant::now() + WAKE_LIMIT);
+        let _ = connect_within(&endpoint_path(endpoint), Instant::now() + WAKE_LIMIT);
     }
 
     pub fn remove(endpoint: &str) {
-        let _ = std::fs::remove_file(endpoint);
+        let _ = std::fs::remove_file(endpoint_path(endpoint));
     }
 }
 
@@ -1354,7 +1540,9 @@ mod tests {
     #[test]
     fn requests_are_checked() {
         let line = |v: serde_json::Value| v.to_string().into_bytes();
-        let ok = line(serde_json::json!({"v":1,"token":"t","cmd":"open_window","dir":abs()}));
+        let here = PROTOCOL;
+        let other = PROTOCOL + 1;
+        let ok = line(serde_json::json!({"v":here,"token":"t","cmd":"open_window","dir":abs()}));
         assert_eq!(
             parse_request(&ok, "t"),
             Ok(Command::OpenWindow {
@@ -1364,33 +1552,90 @@ mod tests {
         );
         assert_eq!(
             parse_request(
-                &line(serde_json::json!({"v":1,"token":"t","cmd":"ping"})),
+                &line(serde_json::json!({"v":here,"token":"t","cmd":"ping"})),
                 "t"
             ),
             Ok(Command::Ping)
         );
         let err = |l: &[u8]| parse_request(l, "t").unwrap_err().error.unwrap();
         assert_eq!(
-            err(&line(serde_json::json!({"v":1,"token":"x","cmd":"ping"}))),
+            err(&line(
+                serde_json::json!({"v":here,"token":"x","cmd":"ping"})
+            )),
             BAD_TOKEN
         );
         assert_eq!(
-            err(&line(serde_json::json!({"v":2,"token":"t","cmd":"ping"}))),
+            err(&line(
+                serde_json::json!({"v":other,"token":"t","cmd":"ping"})
+            )),
             BAD_VERSION
         );
         assert_eq!(
             err(&line(
-                serde_json::json!({"v":1,"token":"t","cmd":"open_window","dir":"rel/dir"})
+                serde_json::json!({"v":here,"token":"t","cmd":"open_window","dir":"rel/dir"})
             )),
             NOT_ABSOLUTE
         );
         assert!(err(&line(
-            serde_json::json!({"v":1,"token":"t","cmd":"format_disk"})
+            serde_json::json!({"v":here,"token":"t","cmd":"format_disk"})
         ))
         .starts_with("bad request"));
         assert_eq!(err(&vec![b' '; MAX_LINE + 1]), TOO_LONG);
         // Every refusal names the version spoken here.
         assert_eq!(parse_request(b"{}", "t").unwrap_err().v, PROTOCOL);
+    }
+
+    #[test]
+    fn a_bad_hex_folder_is_refused() {
+        let line = |hex: &str| {
+            serde_json::json!({
+                "v": PROTOCOL,
+                "token": "t",
+                "cmd": "open_window",
+                "dir_hex": hex,
+                "args": []
+            })
+            .to_string()
+            .into_bytes()
+        };
+        let err = |hex: &str| parse_request(&line(hex), "t").unwrap_err().error.unwrap();
+        // Odd number of digits: not a path with a missing nibble.
+        assert_eq!(err("abc"), BAD_PATH);
+        assert_eq!(err("zz"), BAD_PATH);
+        // One decoded byte. Windows refuses a split `u16`. Unix keeps the byte.
+        #[cfg(windows)]
+        assert_eq!(err("2f"), BAD_PATH);
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            assert_eq!(
+                parse_request(&line("2f"), "t").unwrap(),
+                Command::OpenWindow {
+                    dir: Some(PathBuf::from(OsStr::from_bytes(b"/"))),
+                    args: vec![]
+                }
+            );
+            // The absolute check runs on the decoded path.
+            assert_eq!(err("72656c"), NOT_ABSOLUTE);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_wide_folder_round_trips_as_dir_hex() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        // `C:\` plus an unpaired surrogate, which `to_str` cannot hold.
+        let dir = PathBuf::from(OsString::from_wide(&[0x43, 0x3A, 0x5C, 0xD800]));
+        let cmd = Command::OpenWindow {
+            dir: Some(dir),
+            args: vec![],
+        };
+        let line = request_line("t", &cmd).unwrap();
+        assert!(line.contains("dir_hex"), "{line}");
+        assert!(!line.contains("\"dir\""), "{line}");
+        assert_eq!(parse_request(line.trim_end().as_bytes(), "t").unwrap(), cmd);
     }
 
     fn abs() -> &'static str {
@@ -1444,7 +1689,7 @@ mod tests {
         drop(p);
         assert!(!layout.instance_info_file().exists());
         #[cfg(unix)]
-        assert!(!Path::new(&endpoint).exists());
+        assert!(!imp::endpoint_path(&endpoint).exists());
         let again = primary(&layout);
         assert_ne!(info(&layout).token, token, "a new token each run");
         drop(again);
@@ -1469,21 +1714,125 @@ mod tests {
         );
     }
 
+    /// A folder argument whose bytes are not UTF-8 is delivered whole. Before the
+    /// hex path, this came back as [`Refusal::Rejected`] of [`BAD_VERSION`] in
+    /// under a second, not as [`Refusal::OtherVersion`].
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_folder_is_forwarded_to_this_protocols_primary() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let (_tmp, layout) = layout();
+        let p = primary(&layout);
+        let dir = PathBuf::from(OsStr::from_bytes(b"/tmp/caf\xe9"));
+        let cmd = Command::OpenWindow {
+            dir: Some(dir),
+            args: vec![],
+        };
+        match start(Some(&layout), &cmd) {
+            Start::Forwarded => {}
+            Start::Refused(why) => panic!("refused: {why:?}"),
+            Start::Primary(_) => panic!("became the main process"),
+            Start::Unlocked(why) => panic!("unlocked: {why}"),
+        }
+        assert_eq!(p.recv_timeout(Duration::from_secs(2)), Some(cmd));
+    }
+
+    /// The socket lives under the data folder, whose name is not Unicode, and the
+    /// second launch still reaches the main process.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_data_directory_still_forwards() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut bytes = tmp.path().as_os_str().as_bytes().to_vec();
+        bytes.extend_from_slice(b"/caf\xe9");
+        let root = PathBuf::from(OsStr::from_bytes(&bytes));
+        std::fs::create_dir_all(&root).unwrap();
+        let layout = Layout::new(root);
+        let _ignore = IgnoreRuntimeDir::enter();
+        let Start::Primary(p) = start(Some(&layout), &Command::Ping) else {
+            panic!("not the main process");
+        };
+        if let Some(err) = &p.channel_error {
+            panic!("the channel did not open: {err}");
+        }
+        let endpoint = info(&layout).endpoint;
+        let sock = imp::socket_path_in(&layout, None).unwrap();
+        assert!(sock.to_str().is_none(), "{}", sock.display());
+        assert!(
+            endpoint.bytes().all(|b| b.is_ascii_hexdigit()) && endpoint.len() % 2 == 0,
+            "{endpoint}"
+        );
+        assert_eq!(imp::endpoint_path(&endpoint), sock);
+        assert!(matches!(
+            start(Some(&layout), &open(abs())),
+            Start::Forwarded
+        ));
+        assert_eq!(p.recv_timeout(Duration::from_secs(2)), Some(open(abs())));
+    }
+
+    /// Holds off `$XDG_RUNTIME_DIR` for one test, including when that test panics.
+    #[cfg(unix)]
+    struct IgnoreRuntimeDir;
+
+    #[cfg(unix)]
+    impl IgnoreRuntimeDir {
+        fn enter() -> Self {
+            imp::IGNORE_RUNTIME_DIR.with(|flag| flag.set(true));
+            Self
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for IgnoreRuntimeDir {
+        fn drop(&mut self) {
+            imp::IGNORE_RUNTIME_DIR.with(|flag| flag.set(false));
+        }
+    }
+
     #[test]
     fn another_protocol_version_is_reported_at_once() {
         let (_tmp, layout) = layout();
         let _held = lock_only(&layout).unwrap().unwrap();
+        let other = PROTOCOL + 1;
         std::fs::write(
             layout.instance_info_file(),
-            r#"{"v":2,"pid":7,"something":"new"}"#,
+            format!(r#"{{"v":{other},"pid":7,"something":"new"}}"#),
         )
         .unwrap();
         let t = Instant::now();
         assert!(matches!(
             start(Some(&layout), &open(abs())),
-            Start::Refused(Refusal::OtherVersion { theirs: 2 })
+            Start::Refused(Refusal::OtherVersion { theirs }) if theirs == other
         ));
         assert!(t.elapsed() < Duration::from_secs(1));
+    }
+
+    /// A file still speaking version 1 is another version. This build does not
+    /// open a window for it.
+    #[test]
+    fn a_v1_instance_file_is_another_version_and_opens_no_window() {
+        let (_tmp, layout) = layout();
+        let p = primary(&layout);
+        let mut stale = info(&layout);
+        stale.v = 1;
+        std::fs::write(
+            layout.instance_info_file(),
+            serde_json::to_vec(&stale).unwrap(),
+        )
+        .unwrap();
+        let t = Instant::now();
+        match start(Some(&layout), &open(abs())) {
+            Start::Refused(Refusal::OtherVersion { theirs: 1 }) => {}
+            Start::Refused(why) => panic!("refused: {why:?}"),
+            Start::Forwarded => panic!("forwarded"),
+            Start::Primary(_) => panic!("became the main process"),
+            Start::Unlocked(why) => panic!("unlocked: {why}"),
+        }
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        assert_eq!(p.recv_timeout(Duration::from_millis(200)), None);
     }
 
     #[test]
@@ -1503,7 +1852,9 @@ mod tests {
     fn refusals_have_messages_in_both_languages() {
         for r in [
             Refusal::NotAnswering { pid: Some(42) },
-            Refusal::OtherVersion { theirs: 2 },
+            Refusal::OtherVersion {
+                theirs: PROTOCOL + 1,
+            },
             Refusal::Rejected("x".into()),
         ] {
             assert_ne!(r.message(true), r.message(false));
@@ -1516,7 +1867,7 @@ mod tests {
     #[cfg(unix)]
     fn raw(endpoint: &str, bytes: &[u8]) -> Reply {
         use std::os::unix::net::UnixStream;
-        let mut c = UnixStream::connect(endpoint).unwrap();
+        let mut c = UnixStream::connect(imp::endpoint_path(endpoint)).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let _ = c.write_all(bytes);
         let line = read_line(&mut c).unwrap().unwrap();
@@ -1530,8 +1881,8 @@ mod tests {
         let p = primary(&layout);
         let i = info(&layout);
         let bad = format!(
-            "{{\"v\":1,\"token\":\"{}x\",\"cmd\":\"open_window\"}}\n",
-            i.token
+            "{{\"v\":{},\"token\":\"{}x\",\"cmd\":\"open_window\"}}\n",
+            PROTOCOL, i.token
         );
         assert_eq!(
             raw(&i.endpoint, bad.as_bytes()).error.as_deref(),
@@ -1545,8 +1896,8 @@ mod tests {
         assert_eq!(raw(&i.endpoint, &long).error.as_deref(), Some(TOO_LONG));
         assert_eq!(p.recv_timeout(Duration::from_millis(200)), None);
         let good = format!(
-            "{{\"v\":1,\"token\":\"{}\",\"cmd\":\"open_window\"}}\n",
-            i.token
+            "{{\"v\":{},\"token\":\"{}\",\"cmd\":\"open_window\"}}\n",
+            PROTOCOL, i.token
         );
         assert!(raw(&i.endpoint, good.as_bytes()).ok);
         assert_eq!(
@@ -1686,6 +2037,9 @@ mod tests {
             let endpoint = p.endpoint.clone().expect("the channel is open");
             let (entered_tx, entered_rx) = mpsc::channel();
             p.set_before_reply(move || {
+                #[cfg(unix)]
+                let _ = std::fs::remove_file(imp::endpoint_path(&endpoint));
+                #[cfg(not(unix))]
                 let _ = std::fs::remove_file(&endpoint);
                 let _ = entered_tx.send(());
                 std::thread::sleep(Duration::from_secs(5));
@@ -1737,7 +2091,7 @@ mod tests {
         let _p = primary(&layout);
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&layout.instance_info_file()), 0o600);
-        let sock = PathBuf::from(info(&layout).endpoint);
+        let sock = imp::endpoint_path(&info(&layout).endpoint);
         assert_eq!(mode(&sock), 0o600);
         assert_eq!(mode(sock.parent().unwrap()), 0o700);
     }
@@ -1878,9 +2232,36 @@ mod tests {
         ) {
             return;
         }
+        let t = Instant::now();
         assert!(matches!(
             start(Some(&layout), &open(abs())),
             Start::Refused(Refusal::OtherPrivileges)
+        ));
+        assert!(
+            t.elapsed() < Duration::from_secs(1),
+            "mode 000 waited {:?}",
+            t.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_permission_denied_instance_file_is_classified() {
+        let err = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let attempt = classify_instance_read(&err);
+        #[cfg(windows)]
+        assert!(
+            matches!(attempt, Attempt::Again(None)),
+            "windows retries a delete that is still pending"
+        );
+        #[cfg(not(windows))]
+        assert!(
+            matches!(attempt, Attempt::Final(Refusal::OtherPrivileges)),
+            "unix treats a refused read as another user's file"
+        );
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert!(matches!(
+            classify_instance_read(&missing),
+            Attempt::Again(None)
         ));
     }
 
@@ -1973,7 +2354,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn fake_main(layout: &Layout, reply: &'static str) -> std::thread::JoinHandle<Vec<u8>> {
+    fn fake_main(layout: &Layout, reply: String) -> std::thread::JoinHandle<Vec<u8>> {
         let sock = layout.root.join("fake.sock");
         std::fs::create_dir_all(&layout.root).unwrap();
         let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
@@ -2004,11 +2385,15 @@ mod tests {
     fn a_reply_in_another_version_is_reported() {
         let (_tmp, layout) = layout();
         let _held = lock_only(&layout).unwrap().unwrap();
-        let fake = fake_main(&layout, "{\"ok\":false,\"error\":\"x\",\"v\":2}\n");
+        let other = PROTOCOL + 1;
+        let fake = fake_main(
+            &layout,
+            format!("{{\"ok\":false,\"error\":\"x\",\"v\":{other}}}\n"),
+        );
         let t = Instant::now();
         assert!(matches!(
             start(Some(&layout), &open(abs())),
-            Start::Refused(Refusal::OtherVersion { theirs: 2 })
+            Start::Refused(Refusal::OtherVersion { theirs }) if theirs == other
         ));
         assert!(t.elapsed() < Duration::from_secs(1));
         let asked: serde_json::Value = serde_json::from_slice(&fake.join().unwrap()).unwrap();
@@ -2051,11 +2436,12 @@ mod tests {
         let p = Primary::open_with(&layout, lock, Some(imp::euid() + 1));
         assert_eq!(p.channel_error, None);
         let i = info(&layout);
-        let mut c = std::os::unix::net::UnixStream::connect(&i.endpoint).unwrap();
+        let mut c =
+            std::os::unix::net::UnixStream::connect(imp::endpoint_path(&i.endpoint)).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let good = format!(
-            "{{\"v\":1,\"token\":\"{}\",\"cmd\":\"open_window\"}}\n",
-            i.token
+            "{{\"v\":{},\"token\":\"{}\",\"cmd\":\"open_window\"}}\n",
+            PROTOCOL, i.token
         );
         let _ = c.write_all(good.as_bytes());
         assert!(matches!(read_line(&mut c), Ok(None) | Err(_)), "answered");
@@ -2068,7 +2454,7 @@ mod tests {
         let (_tmp, layout) = layout();
         let p = primary(&layout);
         let i = info(&layout);
-        let c = std::os::unix::net::UnixStream::connect(&i.endpoint).unwrap();
+        let c = std::os::unix::net::UnixStream::connect(imp::endpoint_path(&i.endpoint)).unwrap();
         let t = Instant::now();
         let mut w = c.try_clone().unwrap();
         let dribble = std::thread::spawn(move || {
@@ -2104,7 +2490,7 @@ mod tests {
         drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
         assert!(sock.exists());
         let p = primary(&layout);
-        assert_eq!(PathBuf::from(info(&layout).endpoint), sock);
+        assert_eq!(imp::endpoint_path(&info(&layout).endpoint), sock);
         assert!(matches!(
             start(Some(&layout), &Command::Ping),
             Start::Forwarded
@@ -2122,13 +2508,12 @@ mod tests {
 
     /// A listener whose queue of connections is full and that never takes one.
     #[cfg(unix)]
-    fn full_listener(dir: &Path) -> (std::os::unix::net::UnixListener, String) {
+    fn full_listener(dir: &Path) -> (std::os::unix::net::UnixListener, PathBuf) {
         use std::os::unix::io::AsRawFd;
         let path = dir.join("full.sock");
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         // SAFETY: the descriptor is open; this only shortens its queue.
         assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
-        let path = path.to_string_lossy().into_owned();
         let mut queued = Vec::new();
         loop {
             match imp::connect_within(&path, Instant::now() + Duration::from_millis(200)) {
@@ -2165,12 +2550,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (_listener, path) = full_listener(tmp.path());
         let info = InstanceInfo {
-            v: 1,
+            v: PROTOCOL,
             pid: 1,
             started: 0,
             exe: String::new(),
             token: String::new(),
-            endpoint: path,
+            endpoint: path.to_string_lossy().into_owned(),
             privilege: String::new(),
         };
         let (res, took) = within(Duration::from_secs(10), move || {
@@ -2186,8 +2571,10 @@ mod tests {
     fn a_full_connection_queue_does_not_hold_up_a_wake() {
         let tmp = tempfile::tempdir().unwrap();
         let (_listener, path) = full_listener(tmp.path());
-        let ((), took) = within(Duration::from_secs(10), move || imp::wake(&path))
-            .expect("the wake waited for the full queue");
+        let ((), took) = within(Duration::from_secs(10), move || {
+            imp::wake(&path.to_string_lossy())
+        })
+        .expect("the wake waited for the full queue");
         assert!(took < Duration::from_secs(1), "{took:?}");
     }
 
@@ -2206,7 +2593,7 @@ mod tests {
         });
         let path = path.to_string_lossy().into_owned();
         let info = InstanceInfo {
-            v: 1,
+            v: PROTOCOL,
             pid: 1,
             started: 0,
             exe: String::new(),
@@ -2217,11 +2604,12 @@ mod tests {
         let reply = imp::exchange(&info, "hello\n", Duration::from_secs(5)).unwrap();
         assert_eq!(reply.trim_end(), "HELLO");
         server.join().unwrap();
-        let gone = tmp.path().join("none.sock").to_string_lossy().into_owned();
+        let gone = tmp.path().join("none.sock");
         let err = imp::connect_within(&gone, Instant::now() + Duration::from_secs(1)).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
         let long = "x".repeat(4096);
-        let err = imp::connect_within(&long, Instant::now() + Duration::from_secs(1)).unwrap_err();
+        let err = imp::connect_within(Path::new(&long), Instant::now() + Duration::from_secs(1))
+            .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 
@@ -2234,7 +2622,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("ok.sock");
         let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        let path = path.to_string_lossy().into_owned();
         let conn = imp::connect_within(&path, Instant::now() + Duration::from_secs(1)).unwrap();
         let fd = conn.as_raw_fd();
         // SAFETY: reading the flags of a descriptor `conn` owns.
