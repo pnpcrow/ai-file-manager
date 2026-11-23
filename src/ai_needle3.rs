@@ -705,6 +705,18 @@ pub struct Needle3Engine {
     notice_backup_error: Option<String>,
     /// The window the next organize or image-name request belongs to.
     origin: Option<usize>,
+    /// The window that opened this modal. `None` when a test raised the flag
+    /// with no window. A different window replaces it and drops the old plan.
+    modal_opener: Option<usize>,
+    /// `(window_id, folder)` the organize and rename plans were built from.
+    /// Cleared when that window's active folder changes, until the next generate.
+    plan_pin: Option<(usize, PathBuf)>,
+    /// The plan was dropped. An image-name result must not rebuild it onto
+    /// whatever folder is on screen now.
+    plan_dropped: bool,
+    /// The folder `render_window` was asked to show. Rename generate uses it
+    /// when the listing has no file to take a parent from.
+    shown_folder: Option<PathBuf>,
     /// The app sets this while a child window can still press ✕ later in the
     /// frame. A finished result is held, then shown or dropped after that press.
     pub(crate) postpone_screen: bool,
@@ -799,6 +811,10 @@ impl Default for Needle3Engine {
             notice_ko: true,
             notice_backup_error: None,
             origin: None,
+            modal_opener: None,
+            plan_pin: None,
+            plan_dropped: false,
+            shown_folder: None,
             postpone_screen: false,
             held_classify: None,
             held_images: None,
@@ -822,6 +838,93 @@ impl Needle3Engine {
     /// The window the next organize or image-name request belongs to.
     pub fn set_origin(&mut self, window_id: usize) {
         self.origin = Some(window_id);
+    }
+
+    /// The window that opened the organize modal, when one did.
+    pub fn modal_opener(&self) -> Option<usize> {
+        self.modal_opener
+    }
+
+    /// The window and folder the current organize and rename plans belong to.
+    pub fn plan_pin(&self) -> Option<(usize, PathBuf)> {
+        self.plan_pin.clone()
+    }
+
+    /// `open_modal` is about to become true for `window_id`.
+    ///
+    /// Opening again from another window drops the previous plan. Copy and
+    /// move conflicts, undo, and the notice queue stay.
+    pub fn note_modal_opener(&mut self, window_id: usize) {
+        if self.modal_opener == Some(window_id) {
+            return;
+        }
+        if self.modal_opener.is_some() {
+            self.clear_pair_results();
+        }
+        self.modal_opener = Some(window_id);
+    }
+
+    /// The opener's active folder is no longer the folder the plan was built from.
+    /// The proposals are dropped. The modal stays, so the user can generate again.
+    pub fn break_pin_if_folder_changed(&mut self, window_id: usize, folder: &Path) {
+        let stale = self
+            .plan_pin
+            .as_ref()
+            .is_some_and(|(id, pinned)| *id != window_id || !paths_equal(pinned, folder));
+        if stale {
+            self.clear_pair_results();
+        }
+    }
+
+    /// The window that opened the modal is gone.
+    pub fn drop_modal_for_closed_opener(&mut self) {
+        self.clear_pair_results();
+        self.open_modal = false;
+        self.modal_opener = None;
+    }
+
+    /// Drops the organize and rename plans. Undo, notices, conflicts, and the
+    /// rename step stack stay: those are not this plan.
+    fn clear_pair_results(&mut self) {
+        self.organize_proposals.clear();
+        self.rename_proposals.clear();
+        self.rename_apply_armed = false;
+        self.organize_note = None;
+        self.organize_install_hint = false;
+        self.organize_consent_revoked = false;
+        self.cancel_organize_classify();
+        self.held_classify = None;
+        self.plan_pin = None;
+        self.plan_dropped = true;
+    }
+
+    fn pin_plan(&mut self, folder: &Path) {
+        let Some(window_id) = self.modal_opener else {
+            return;
+        };
+        self.plan_pin = Some((window_id, folder.to_path_buf()));
+        self.plan_dropped = false;
+    }
+
+    fn pin_from_entries(&mut self, entries: &[FileEntry]) {
+        let folder = folder_of_entries(entries)
+            .map(Path::to_path_buf)
+            .or_else(|| self.shown_folder.clone());
+        if let Some(folder) = folder {
+            self.pin_plan(&folder);
+        }
+    }
+
+    /// A finished image naming may refresh the rename preview only while the
+    /// plan is still the pinned folder. A dropped plan is not rebuilt here.
+    fn auto_rename_refresh_allowed(&self, entries: &[FileEntry]) -> bool {
+        if self.plan_dropped {
+            return false;
+        }
+        let Some((_, folder)) = &self.plan_pin else {
+            return self.modal_opener.is_none();
+        };
+        folder_of_entries(entries).is_some_and(|dir| paths_equal(dir, folder))
     }
 
     /// Windows that are still open. A tagged result is shown only when its
@@ -1273,6 +1376,13 @@ impl Needle3Engine {
             if entry.is_dir || entry.category == FileCategory::ParentDir {
                 continue;
             }
+            // Only this folder. A listing from another window is not a plan row.
+            let Some(parent) = entry.path.parent() else {
+                continue;
+            };
+            if !paths_equal(parent, dir) {
+                continue;
+            }
             let (subfolder, confidence, reason) =
                 if self.organize_strategy == OrganizeStrategy::TemplateRules {
                     // Template rules first; anything they do not cover falls back to the
@@ -1305,9 +1415,10 @@ impl Needle3Engine {
             self.organize_pending = Some(PendingClassify {
                 files,
                 dir: dir.to_path_buf(),
-                window_id: self.origin,
+                window_id: self.modal_opener.or(self.origin),
             });
         }
+        self.pin_plan(dir);
     }
 
     /// The classification is running, or its answer is held and not on the plan yet.
@@ -1582,7 +1693,8 @@ impl Needle3Engine {
         }
 
         if !moved_pairs.is_empty() {
-            self.organize_undo_seq.push(crate::fs_engine::next_undo_seq());
+            self.organize_undo_seq
+                .push(crate::fs_engine::next_undo_seq());
             self.organize_undo_stack.push(moved_pairs);
         }
         self.organize_proposals.clear();
@@ -1682,6 +1794,7 @@ impl Needle3Engine {
             self.rename_proposals =
                 image_name_plan(entries, &self.image_names, &self.rename_proposals, is_ko);
             self.stamp_session_priors();
+            self.pin_from_entries(entries);
             return;
         }
         self.rename_proposals.clear();
@@ -1738,6 +1851,7 @@ impl Needle3Engine {
                 prior_step_changed,
             });
         }
+        self.pin_from_entries(entries);
     }
 
     /// The steps a preview folds: the bar, or the stored list, and never more
@@ -2043,7 +2157,12 @@ impl Needle3Engine {
         self.image_names_note = out.note;
         self.image_names_install_hint = out.install_hint;
         // A stack is not replaced by image names when a run finishes.
-        if self.rename_steps.is_empty() && self.rename_mode == SmartRenameMode::ImageContent {
+        // A plan that was dropped (the pane changed, or the opener closed) is
+        // not rebuilt from the entries of whatever folder is on screen now.
+        if self.rename_steps.is_empty()
+            && self.rename_mode == SmartRenameMode::ImageContent
+            && self.auto_rename_refresh_allowed(entries)
+        {
             self.generate_rename_plan(entries, is_ko);
         }
     }
@@ -2975,6 +3094,7 @@ impl Needle3Engine {
         notices: &NoticeHide,
     ) -> bool {
         let is_ko = i18n.is_ko();
+        self.shown_folder = Some(current_dir.to_path_buf());
         if !self.open_modal {
             // Closed: a running classification is stale.
             self.cancel_organize_classify();
@@ -2987,6 +3107,8 @@ impl Needle3Engine {
             return false;
         }
         if !self.pending_conflicts.is_empty() && !self.open_modal {
+            // The opener was stored when the conflict was queued. Do not
+            // substitute the window at index 0.
             self.open_modal = true;
             self.active_tab = 2;
         }
@@ -4882,6 +5004,14 @@ fn rename_orphan_status(is_ko: bool, report: &OrphanReclaim) -> String {
             }
         }
     }
+}
+
+/// The folder a listing was read from. `..` is not that folder.
+fn folder_of_entries(entries: &[FileEntry]) -> Option<&Path> {
+    entries
+        .iter()
+        .find(|entry| entry.category != FileCategory::ParentDir)
+        .and_then(|entry| entry.path.parent())
 }
 
 /// Same file. Windows paths compare case-insensitively; other platforms do not.

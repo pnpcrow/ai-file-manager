@@ -389,8 +389,10 @@ enum DeferredPaneAction {
         sources: Vec<PathBuf>,
     },
     /// Ctrl+V. `dest` is the folder of the pane the menu was opened on.
+    /// `opener` is that window, recorded if the paste opens the conflict list.
     PasteInto {
         dest: PathBuf,
+        opener: usize,
     },
     StartRename(PathBuf, String),
     /// Menu Delete. One clicked row keeps that path. Several files, or `..`,
@@ -1047,6 +1049,69 @@ impl AiCommanderApp {
         }
     }
 
+    /// Records `win_idx` as the window that is opening the organize modal.
+    fn remember_modal_opener(&mut self, win_idx: usize) {
+        if let Some(id) = self.window_mgr.windows.get(win_idx).map(|w| w.window_id) {
+            self.needle3.note_modal_opener(id);
+        }
+    }
+
+    /// The folder and listing the organize window plans from.
+    ///
+    /// That is the window that opened it. With no opener, it is the root
+    /// window, which is what a plan opened from the root already used.
+    fn organize_window_view(&self) -> (PathBuf, Vec<FileEntry>) {
+        let from_opener = self.needle3.modal_opener().and_then(|opener| {
+            self.window_mgr
+                .windows
+                .iter()
+                .find(|win| win.open && win.window_id == opener)
+                .map(|win| {
+                    let tab = win.active_pane().active_tab();
+                    (tab.current_dir.clone(), tab.entries.clone())
+                })
+        });
+        if let Some(pair) = from_opener {
+            return pair;
+        }
+        let tab = self.window_mgr.windows[0].active_pane().active_tab();
+        (tab.current_dir.clone(), tab.entries.clone())
+    }
+
+    /// Drops a plan whose window is gone or whose folder is no longer active.
+    /// Does not build a new plan for the folder that is active now.
+    fn reconcile_organize_pin(&mut self) {
+        let Some(opener) = self.needle3.modal_opener() else {
+            return;
+        };
+        let Some(folder) = self
+            .window_mgr
+            .windows
+            .iter()
+            .find(|win| win.open && win.window_id == opener)
+            .map(|win| win.active_pane().active_tab().current_dir.clone())
+        else {
+            self.needle3.drop_modal_for_closed_opener();
+            return;
+        };
+        self.needle3.break_pin_if_folder_changed(opener, &folder);
+    }
+
+    /// A window closed later in this frame, after the plan was drawn.
+    fn drop_organize_if_opener_gone(&mut self) {
+        let Some(opener) = self.needle3.modal_opener() else {
+            return;
+        };
+        let alive = self
+            .window_mgr
+            .windows
+            .iter()
+            .any(|win| win.open && win.window_id == opener);
+        if !alive {
+            self.needle3.drop_modal_for_closed_opener();
+        }
+    }
+
     pub fn active_dir(&self, win_idx: usize) -> PathBuf {
         self.window_mgr
             .windows
@@ -1377,7 +1442,12 @@ impl AiCommanderApp {
         else {
             return;
         };
-        let _ = self.transfer_into(is_move, sources, dst_dir);
+        let opener = self
+            .window_mgr
+            .windows
+            .get(win_idx)
+            .map(|win| win.window_id);
+        let _ = self.transfer_into(is_move, sources, dst_dir, opener);
     }
 
     /// F5 / Ctrl+C, or F6 / Ctrl+X. An empty selection leaves the clipboard as it is.
@@ -1407,14 +1477,18 @@ impl AiCommanderApp {
 
     /// Ctrl+V. Files land in the active pane's folder.
     fn paste_into_active(&mut self, win_idx: usize) {
-        let Some(win) = self.window_mgr.windows.get(win_idx) else {
+        let Some((dest, opener)) = self.window_mgr.windows.get(win_idx).map(|win| {
+            (
+                win.active_pane().active_tab().current_dir.clone(),
+                win.window_id,
+            )
+        }) else {
             return;
         };
-        let dest = win.active_pane().active_tab().current_dir.clone();
-        self.paste_into(dest);
+        self.paste_into(dest, Some(opener));
     }
 
-    fn paste_into(&mut self, dest: PathBuf) {
+    fn paste_into(&mut self, dest: PathBuf, opener: Option<usize>) {
         let i18n = I18n::new(self.config.language);
         let files = match file_clipboard::files() {
             Ok(Some(files)) => files,
@@ -1429,7 +1503,7 @@ impl AiCommanderApp {
         };
         let is_cut = files.op == ClipboardOp::Cut;
         let paths = files.paths.clone();
-        let counts = self.transfer_into(is_cut, files.paths, dest);
+        let counts = self.transfer_into(is_cut, files.paths, dest, opener);
         match file_clipboard::cut_clipboard_after(is_cut, counts) {
             file_clipboard::CutClipboard::ClearNow => {
                 self.cut_clear_after_apply = None;
@@ -1482,6 +1556,7 @@ impl AiCommanderApp {
         is_move: bool,
         sources: Vec<PathBuf>,
         dst_dir: PathBuf,
+        opener: Option<usize>,
     ) -> file_clipboard::TransferCounts {
         let is_ko = self.config.language == Language::Korean;
         let plan = file_clipboard::paste_plan(&sources, &dst_dir);
@@ -1528,6 +1603,9 @@ impl AiCommanderApp {
         let queued = conflicts.len();
         if !conflicts.is_empty() {
             self.needle3.pending_conflicts = conflicts;
+            if let Some(id) = opener {
+                self.needle3.note_modal_opener(id);
+            }
             self.needle3.open_modal = true;
             self.needle3.active_tab = 2;
         }
@@ -2639,6 +2717,7 @@ impl AiCommanderApp {
                 // Opening organize from the toolbar or the sidebar would
                 // rebuild that plan in the same gap execute is already blocked.
                 if !self.needle3.organize_answer_held() {
+                    self.remember_modal_opener(win_idx);
                     let dir = self.active_dir(win_idx);
                     let entries = self.window_mgr.windows[win_idx]
                         .active_pane()
@@ -2651,6 +2730,7 @@ impl AiCommanderApp {
                 }
             }
             ToolbarActionKind::AiRename => {
+                self.remember_modal_opener(win_idx);
                 let entries = self.window_mgr.windows[win_idx]
                     .active_pane()
                     .active_tab()
@@ -2661,10 +2741,12 @@ impl AiCommanderApp {
                 self.needle3.active_tab = 1;
             }
             ToolbarActionKind::AiConflict => {
+                self.remember_modal_opener(win_idx);
                 self.needle3.open_modal = true;
                 self.needle3.active_tab = 2;
             }
             ToolbarActionKind::AiModelHub => {
+                self.remember_modal_opener(win_idx);
                 self.needle3.open_modal = true;
                 self.needle3.active_tab = 3;
             }
@@ -4532,6 +4614,7 @@ impl AiCommanderApp {
             let viewport = ui.ctx().viewport_id();
             let primary_press_at = self.primary_press_at.get(&viewport).copied();
             let secondary_press_at = self.secondary_press_at.get(&viewport).copied();
+            let opener_id = self.window_mgr.windows[win_idx].window_id;
             let tab = self.window_mgr.windows[win_idx].panes[pane_idx].active_tab_mut();
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -4842,8 +4925,7 @@ impl AiCommanderApp {
                                     // follows only the window that opened it.
                                     // `opener` is already cleared on close; `open` stays so a close that
                                     // forgets the id still cannot load a file.
-                                    if self.preview.open && self.preview.opener == Some(window_id)
-                                    {
+                                    if self.preview.open && self.preview.opener == Some(window_id) {
                                         self.preview.load_entry(ctx, entry, false);
                                     }
                                 }
@@ -4883,9 +4965,7 @@ impl AiCommanderApp {
                             // A secondary click on another row is that row's click.
                             // Registering this menu would let this row take it.
                             let secondary_click = ui.input(|input| {
-                                input
-                                    .pointer
-                                    .button_clicked(egui::PointerButton::Secondary)
+                                input.pointer.button_clicked(egui::PointerButton::Secondary)
                             });
                             let click_on_another_row = secondary_click && !secondary_on_row;
                             if !(menu_blocked
@@ -5001,6 +5081,7 @@ impl AiCommanderApp {
                                     if ui.button(i18n.menu_paste()).clicked() {
                                         deferred_actions.push(DeferredPaneAction::PasteInto {
                                             dest: current_dir_clone.clone(),
+                                            opener: opener_id,
                                         });
                                         ui.close_menu();
                                     }
@@ -5341,7 +5422,9 @@ impl AiCommanderApp {
                 DeferredPaneAction::CutToClipboard { sources } => {
                     self.put_paths_on_clipboard(ClipboardOp::Cut, sources);
                 }
-                DeferredPaneAction::PasteInto { dest } => self.paste_into(dest),
+                DeferredPaneAction::PasteInto { dest, opener } => {
+                    self.paste_into(dest, Some(opener))
+                }
                 DeferredPaneAction::StartRename(path, name) => {
                     self.modal = ModalDialog::RenameSingle {
                         target_path: path,
@@ -7726,16 +7809,14 @@ impl AiCommanderApp {
         // is dropped. A preview opened from anywhere but the root leaves index 0 alone.
         self.apply_quick_look_cursor(ctx);
 
-        // Local organize tools window (rule-based)
-        let entries_snapshot = self.window_mgr.windows[0]
-            .active_pane()
-            .active_tab()
-            .entries
-            .clone();
+        // Local organize tools window (rule-based). The folder is the one
+        // that opened the window, not whichever window is now at index 0.
+        self.reconcile_organize_pin();
+        let (organize_dir, organize_entries) = self.organize_window_view();
         if self.needle3.render_window(
             ctx,
-            &active_dir_0,
-            &entries_snapshot,
+            &organize_dir,
+            &organize_entries,
             &mut self.config.ai,
             &mut self.config.search,
             &i18n,
@@ -7790,11 +7871,13 @@ impl AiCommanderApp {
         self.sync_touch_menu_delay(ctx);
         // A child closed in that pass is gone now. If it opened Quick Look, close that too.
         self.close_quick_look_if_opener_gone();
+        // The organize window's opener may be the child that just closed.
+        self.drop_organize_if_opener_gone();
         // A result that arrived while that child was closing — by the window
         // chrome or by ✕, which only clears `open` — is judged now, after the
         // window is gone, and is not put on the screen. Records already made
         // by the run stay.
-        self.poll_ai_results(ctx, &entries_snapshot);
+        self.poll_ai_results(ctx, &organize_entries);
 
         // Chromeless Window Outer Border & Edge/Corner Resize Handles
         ThemeEngine::render_chromeless_window_frame(
@@ -18602,7 +18685,7 @@ mod range_selection_tests {
         let mut app = panes_at(&left, &right);
         app.status_text.clear();
         app.config.language = crate::config::Language::Korean;
-        let counts = app.transfer_into(false, vec![src], blocked.clone());
+        let counts = app.transfer_into(false, vec![src], blocked.clone(), None);
         assert_eq!(counts.completed, 0);
         assert_eq!(counts.failed, 1);
         let phrase = crate::i18n::I18n::new(crate::config::Language::Korean)
@@ -24312,5 +24395,388 @@ mod single_pane_copy_tests {
             show_in_toolbar: true,
             command: CustomMenuCommandType::BuiltInAction(action),
         }
+    }
+}
+
+#[cfg(test)]
+mod organize_window_pin_tests {
+    use super::AiCommanderApp;
+    use crate::config::{AppConfig, PaneOrientation, ToolbarActionKind};
+    use eframe::egui;
+    use std::path::{Path, PathBuf};
+
+    struct Folders {
+        tmp: tempfile::TempDir,
+        root: PathBuf,
+        a: PathBuf,
+        b: PathBuf,
+    }
+
+    fn folders() -> Folders {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let a = tmp.path().join("folder-a");
+        let b = tmp.path().join("folder-b");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        std::fs::write(root.join("root.txt"), b"root").unwrap();
+        std::fs::write(a.join("a.txt"), b"a").unwrap();
+        std::fs::write(b.join("b.txt"), b"b").unwrap();
+        Folders { tmp, root, a, b }
+    }
+
+    /// Two panes, so the child can show folder A and folder B.
+    fn dual(folders: &Folders) -> AiCommanderApp {
+        let mut config = AppConfig::default();
+        config.layout.pane_orientation = PaneOrientation::HorizontalDual;
+        let mut app = AiCommanderApp::with_config(folders.root.clone(), config);
+        let child = app.open_window(0, Some(folders.a.clone()));
+        assert_eq!(child, 1);
+        {
+            let win = &mut app.window_mgr.windows[child];
+            win.single_pane = false;
+            win.active_pane = 0;
+            win.panes[1]
+                .active_tab_mut()
+                .navigate_to(folders.b.clone(), false);
+        }
+        app
+    }
+
+    fn run(app: &mut AiCommanderApp, ctx: &egui::Context, close: &[egui::ViewportId]) {
+        assert!(ctx.embed_viewports());
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1600.0, 1000.0),
+            )),
+            ..Default::default()
+        };
+        for id in close {
+            input
+                .viewports
+                .entry(*id)
+                .or_default()
+                .events
+                .push(egui::ViewportEvent::Close);
+        }
+        let _ = ctx.run(input, |ctx| app.frame(ctx));
+    }
+
+    fn organize_names(app: &AiCommanderApp) -> Vec<String> {
+        app.needle3
+            .organize_proposals
+            .iter()
+            .map(|p| p.file_name.clone())
+            .collect()
+    }
+
+    fn pane_dir(app: &AiCommanderApp, window: usize, pane: usize) -> PathBuf {
+        app.window_mgr.windows[window].panes[pane]
+            .active_tab()
+            .current_dir
+            .clone()
+    }
+
+    fn under(path: &Path, folder: &Path) -> bool {
+        path.starts_with(folder)
+    }
+
+    /// Folder A on the child. The root's file is not in the plan, including
+    /// after a frame that draws the organize window.
+    #[test]
+    fn organize_opened_from_a_child_does_not_list_the_root() {
+        let folders = folders();
+        let mut app = dual(&folders);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        let child_id = app.window_mgr.windows[1].window_id;
+        app.execute_toolbar_action(ToolbarActionKind::AiOrganize, &ctx, 1);
+        run(&mut app, &ctx, &[]);
+
+        let names = organize_names(&app);
+        assert!(names.iter().any(|name| name == "a.txt"), "{names:?}");
+        assert!(
+            !names.iter().any(|name| name == "root.txt"),
+            "root entries entered the child's plan: {names:?}"
+        );
+        let a = pane_dir(&app, 1, 0);
+        assert!(
+            app.needle3
+                .organize_proposals
+                .iter()
+                .all(|p| { under(&p.source_path, &a) && under(&p.target_path, &a) }),
+            "a plan entry is outside {a:?}"
+        );
+        assert_eq!(app.needle3.modal_opener(), Some(child_id));
+        assert_eq!(app.needle3.plan_pin(), Some((child_id, a)));
+        assert_eq!(app.window_mgr.windows[1].window_id, child_id);
+        let _ = folders.tmp;
+    }
+
+    /// The active pane leaves folder A. The old plan is dropped and folder B
+    /// is not written into it. The window stays open.
+    #[test]
+    fn switching_the_openers_pane_clears_the_plan_and_leaves_b_out() {
+        let folders = folders();
+        let mut app = dual(&folders);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        app.execute_toolbar_action(ToolbarActionKind::AiOrganize, &ctx, 1);
+        run(&mut app, &ctx, &[]);
+        assert!(!app.needle3.organize_proposals.is_empty());
+
+        app.window_mgr.windows[1].active_pane = 1;
+        let b = pane_dir(&app, 1, 1);
+        run(&mut app, &ctx, &[]);
+
+        assert!(
+            app.needle3.organize_proposals.is_empty(),
+            "the plan still names {}",
+            organize_names(&app).join(", ")
+        );
+        assert!(app
+            .needle3
+            .organize_proposals
+            .iter()
+            .all(|p| !under(&p.source_path, &b) && !under(&p.target_path, &b)));
+        assert!(
+            app.needle3.open_modal,
+            "the organize window closed when the pane changed"
+        );
+        assert_eq!(
+            app.needle3.modal_opener(),
+            Some(app.window_mgr.windows[1].window_id)
+        );
+        assert!(app.needle3.plan_pin().is_none());
+        assert_eq!(app.window_mgr.windows[1].active_pane, 1);
+    }
+
+    /// Generate again after the pane change. The plan's targets are under B,
+    /// which is the opener's folder, not the root.
+    #[test]
+    fn generating_again_pins_the_openers_new_folder() {
+        let folders = folders();
+        let mut app = dual(&folders);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        app.execute_toolbar_action(ToolbarActionKind::AiOrganize, &ctx, 1);
+        run(&mut app, &ctx, &[]);
+        app.window_mgr.windows[1].active_pane = 1;
+        run(&mut app, &ctx, &[]);
+
+        // What the in-window button plans from: the folder `render_window`
+        // is given, which is the opener's active folder.
+        let (dir, entries) = app.organize_window_view();
+        app.needle3.generate_organize_plan(&dir, &entries, true);
+        run(&mut app, &ctx, &[]);
+
+        let b = pane_dir(&app, 1, 1);
+        assert!(
+            !app.needle3.organize_proposals.is_empty(),
+            "generate produced no rows"
+        );
+        assert!(
+            app.needle3
+                .organize_proposals
+                .iter()
+                .all(|p| under(&p.target_path, &b)),
+            "targets are not under {b:?}: {:?}",
+            app.needle3
+                .organize_proposals
+                .iter()
+                .map(|p| p.target_path.clone())
+                .collect::<Vec<_>>()
+        );
+        assert!(organize_names(&app).iter().any(|name| name == "b.txt"));
+        assert!(!organize_names(&app).iter().any(|name| name == "root.txt"));
+        assert_eq!(
+            app.needle3.plan_pin(),
+            Some((app.window_mgr.windows[1].window_id, b))
+        );
+    }
+
+    /// Closing the window that opened organize drops the plan, the classify
+    /// job, and the modal. Undo and the notice queue stay.
+    #[test]
+    fn closing_the_opener_clears_the_plan_the_classify_job_and_the_modal() {
+        let folders = folders();
+        let mut app = dual(&folders);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        let child_id = app.window_mgr.windows[1].window_id;
+        app.execute_toolbar_action(ToolbarActionKind::AiOrganize, &ctx, 1);
+        app.needle3
+            .organize_undo_stack
+            .push(vec![(folders.a.join("a.txt"), folders.a.join("a.txt"))]);
+        app.needle3.show_result_notice("KEEP-NOTICE".into());
+        app.needle3
+            .plant_classify_answer(child_id, "FromAi", "AI-NOTE");
+        assert!(app.needle3.organize_classifying());
+
+        run(
+            &mut app,
+            &ctx,
+            &[AiCommanderApp::secondary_viewport(child_id)],
+        );
+
+        assert!(
+            app.needle3.organize_proposals.is_empty(),
+            "proposals stayed: {}",
+            organize_names(&app).join(", ")
+        );
+        assert!(
+            !app.needle3.organize_classifying(),
+            "the classify job was still running"
+        );
+        assert!(app.needle3.organize_note.is_none());
+        assert!(!app.needle3.open_modal, "the modal stayed open");
+        assert!(app.needle3.modal_opener().is_none());
+        assert!(app.needle3.plan_pin().is_none());
+        run(&mut app, &ctx, &[]);
+        assert!(
+            app.needle3.organize_proposals.is_empty(),
+            "the next frame put the plan back"
+        );
+        assert!(!app.needle3.open_modal, "the next frame reopened the modal");
+        assert!(app
+            .window_mgr
+            .windows
+            .iter()
+            .all(|w| w.window_id != child_id));
+        assert_eq!(
+            app.needle3.organize_undo_stack.len(),
+            1,
+            "closing the opener cleared organize undo"
+        );
+        assert!(
+            app.needle3
+                .queued_notice_texts()
+                .iter()
+                .any(|text| text == "KEEP-NOTICE"),
+            "closing the opener dropped a notice: {:?}",
+            app.needle3.queued_notice_texts()
+        );
+    }
+
+    /// Rename is pinned to the same window and folder as organize.
+    #[test]
+    fn rename_uses_the_same_window_pin() {
+        let folders = folders();
+        let mut app = dual(&folders);
+        let ctx = egui::Context::default();
+        run(&mut app, &ctx, &[]);
+        app.execute_toolbar_action(ToolbarActionKind::AiRename, &ctx, 1);
+        run(&mut app, &ctx, &[]);
+
+        let a = pane_dir(&app, 1, 0);
+        let root = pane_dir(&app, 0, 0);
+        assert!(!app.needle3.rename_proposals.is_empty());
+        assert!(
+            app.needle3
+                .rename_proposals
+                .iter()
+                .all(|p| under(&p.original_path, &a)),
+            "rename was not folder A"
+        );
+        assert!(
+            app.needle3
+                .rename_proposals
+                .iter()
+                .all(|p| !under(&p.original_path, &root)),
+            "rename listed the root"
+        );
+
+        app.window_mgr.windows[1].active_pane = 1;
+        run(&mut app, &ctx, &[]);
+        assert!(
+            app.needle3.rename_proposals.is_empty(),
+            "the pane change left the rename plan"
+        );
+        assert!(app.needle3.organize_proposals.is_empty());
+
+        app.execute_toolbar_action(ToolbarActionKind::AiRename, &ctx, 1);
+        run(&mut app, &ctx, &[]);
+        let b = pane_dir(&app, 1, 1);
+        assert!(
+            app.needle3
+                .rename_proposals
+                .iter()
+                .any(|p| p.original_name == "b.txt"),
+            "rename did not list B"
+        );
+        assert!(
+            app.needle3
+                .rename_proposals
+                .iter()
+                .all(|p| under(&p.original_path, &b)),
+            "rename targets left folder B"
+        );
+        assert!(app
+            .needle3
+            .rename_proposals
+            .iter()
+            .all(|p| !under(&p.original_path, &root)));
+        assert_eq!(
+            app.needle3.plan_pin(),
+            Some((app.window_mgr.windows[1].window_id, b))
+        );
+        assert_eq!(
+            app.needle3.modal_opener(),
+            Some(app.window_mgr.windows[1].window_id)
+        );
+    }
+
+    /// The root window is the opener. A later frame does not retarget or close it.
+    #[test]
+    fn organize_opened_from_the_root_still_plans_the_root() {
+        let folders = folders();
+        let mut config = AppConfig::default();
+        config.layout.pane_orientation = PaneOrientation::HorizontalDual;
+        let mut app = AiCommanderApp::with_config(folders.root.clone(), config);
+        let ctx = egui::Context::default();
+        app.execute_toolbar_action(ToolbarActionKind::AiOrganize, &ctx, 0);
+        run(&mut app, &ctx, &[]);
+
+        let root = pane_dir(&app, 0, 0);
+        let names = organize_names(&app);
+        assert!(names.iter().any(|name| name == "root.txt"), "{names:?}");
+        assert!(app.needle3.open_modal);
+        assert!(app
+            .needle3
+            .organize_proposals
+            .iter()
+            .all(|p| under(&p.target_path, &root)));
+
+        run(&mut app, &ctx, &[]);
+        let names = organize_names(&app);
+        assert!(names.iter().any(|name| name == "root.txt"), "{names:?}");
+        assert!(app.needle3.open_modal);
+        assert!(app
+            .needle3
+            .organize_proposals
+            .iter()
+            .all(|p| under(&p.target_path, &root)));
+    }
+
+    /// Opening the same modal from another window drops the previous plan.
+    #[test]
+    fn opening_from_another_window_drops_the_previous_plan() {
+        let folders = folders();
+        let mut app = dual(&folders);
+        let ctx = egui::Context::default();
+        app.execute_toolbar_action(ToolbarActionKind::AiOrganize, &ctx, 1);
+        assert!(organize_names(&app).iter().any(|name| name == "a.txt"));
+
+        app.execute_toolbar_action(ToolbarActionKind::AiConflict, &ctx, 0);
+        assert!(
+            app.needle3.organize_proposals.is_empty(),
+            "the child's plan stayed after the root opened the modal: {}",
+            organize_names(&app).join(", ")
+        );
+        assert!(app.needle3.rename_proposals.is_empty());
+        assert!(app.needle3.open_modal);
+        assert_eq!(app.needle3.active_tab, 2);
     }
 }
