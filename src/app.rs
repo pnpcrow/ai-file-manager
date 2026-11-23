@@ -546,6 +546,11 @@ pub struct AiCommanderApp {
     /// The other-pane move key passed. Tests read this.
     #[cfg(test)]
     key_asked_move: bool,
+    /// This frame's shortcut pass consumed the Menu key for its window.
+    /// The end-of-frame clear also empties the slot, so tests read this
+    /// instead of looking at the slot after the frame.
+    #[cfg(test)]
+    menu_key_taken: bool,
     /// Trash moves, newest last. Ctrl+Z restores the newest file operation.
     trash_undo: Vec<TrashUndoBatch>,
     /// The open delete dialog warns that these paths have no trash.
@@ -890,6 +895,8 @@ impl AiCommanderApp {
             key_asked_copy: false,
             #[cfg(test)]
             key_asked_move: false,
+            #[cfg(test)]
+            menu_key_taken: false,
             trash_undo: Vec::new(),
             no_bin_delete: false,
             pending_trash: Vec::new(),
@@ -1726,6 +1733,10 @@ impl AiCommanderApp {
         };
         if self.menu_key_window == Some(id) {
             self.menu_key_window = None;
+            #[cfg(test)]
+            {
+                self.menu_key_taken = true;
+            }
             true
         } else {
             false
@@ -2390,6 +2401,7 @@ impl AiCommanderApp {
             self.pane_after_key_clamp = None;
             self.key_asked_copy = false;
             self.key_asked_move = false;
+            self.menu_key_taken = false;
         }
         // Taken even when a text field or a dialog has the key, so the press
         // does not open the menu on a later frame.
@@ -15655,6 +15667,16 @@ mod range_selection_tests {
         );
         app.note_menu_key(app.window_mgr.windows[0].window_id);
         press(&mut app, &ctx, None, egui::Modifiers::NONE, false);
+        // Read this before another frame. Counting buttons runs one, and that
+        // pass clears the flag again.
+        assert!(
+            app.menu_key_taken,
+            "the text field did not consume the Menu key"
+        );
+        assert!(
+            app.menu_key_window.is_none(),
+            "the Menu key was still waiting after the text field"
+        );
         assert_eq!(
             menu_button_count(&mut app, &ctx, i18n.menu_paste()),
             0,
@@ -15698,7 +15720,8 @@ mod range_selection_tests {
         );
     }
 
-    /// Shift+F10 and the Menu key in one frame open one menu, not two.
+    /// The Menu key alone opens the row menu. In the same frame as Shift+F10
+    /// it still opens one menu, and that frame consumes the Menu key.
     #[test]
     fn the_menu_key_and_shift_f10_open_one_menu() {
         let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
@@ -15708,12 +15731,25 @@ mod range_selection_tests {
         click_row(&mut app, &ctx, "a.txt", egui::Modifiers::NONE);
         let i18n = crate::i18n::I18n::new(app.config.language);
         app.note_menu_key(app.window_mgr.windows[0].window_id);
+        press(&mut app, &ctx, None, egui::Modifiers::NONE, false);
+        assert!(app.menu_key_taken, "the Menu key alone was not consumed");
+        assert_eq!(
+            menu_button_count(&mut app, &ctx, i18n.fn_f8_delete()),
+            1,
+            "the Menu key alone did not open the row menu"
+        );
+        close_row_menu(&mut app, &ctx);
+        app.note_menu_key(app.window_mgr.windows[0].window_id);
         press(
             &mut app,
             &ctx,
             Some(egui::Key::F10),
             egui::Modifiers::SHIFT,
             false,
+        );
+        assert!(
+            app.menu_key_taken,
+            "the shared frame did not consume the Menu key"
         );
         assert_eq!(
             menu_button_count(&mut app, &ctx, i18n.fn_f8_delete()),

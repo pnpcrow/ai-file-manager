@@ -132,6 +132,84 @@ pub fn x11_menu_transition(was_down: bool, event: X11MenuEvent) -> (bool, bool) 
     }
 }
 
+/// One X window and the windows reparented under it. A frame's children are
+/// the real clients. The frame itself has no `_NET_WM_PID`.
+#[cfg_attr(not(any(test, all(unix, not(target_os = "macos")))), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct X11WindowNode {
+    pub id: u32,
+    pub children: Vec<X11WindowNode>,
+}
+
+/// `_NET_CLIENT_LIST` names real clients. A frame is not on that list.
+/// An empty list, a list that is only the root, or no list at all is not a
+/// client list: the tree has to be walked instead.
+#[cfg_attr(not(any(test, all(unix, not(target_os = "macos")))), allow(dead_code))]
+pub fn x11_client_list_is_usable(root_xid: u32, client_list: Option<&[u32]>) -> bool {
+    client_list.is_some_and(|ids| ids.iter().any(|id| *id != root_xid))
+}
+
+/// Windows worth matching to an app window.
+///
+/// The usable client list is the window manager's list of real windows, so a
+/// frame between the root and the client is not what gets bound. Without that
+/// list, every window under `tree` is a candidate. The root is never one.
+#[cfg_attr(not(any(test, all(unix, not(target_os = "macos")))), allow(dead_code))]
+pub fn x11_client_candidates(
+    root_xid: u32,
+    client_list: Option<&[u32]>,
+    tree: &[X11WindowNode],
+) -> Vec<u32> {
+    if x11_client_list_is_usable(root_xid, client_list) {
+        return client_list
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|id| *id != root_xid)
+            .collect();
+    }
+    let mut out = Vec::new();
+    fn walk(nodes: &[X11WindowNode], root_xid: u32, out: &mut Vec<u32>) {
+        for node in nodes {
+            if node.id != root_xid {
+                out.push(node.id);
+            }
+            walk(&node.children, root_xid, out);
+        }
+    }
+    walk(tree, root_xid, &mut out);
+    out
+}
+
+/// A window stays selected only after `change_window_attributes` succeeds.
+/// A failure leaves it clear, so the next scan tries again.
+#[cfg_attr(not(any(test, all(unix, not(target_os = "macos")))), allow(dead_code))]
+pub fn x11_selection_sticks(already_selected: bool, attributes_ok: bool) -> bool {
+    already_selected || attributes_ok
+}
+
+/// What the listener does after the X socket dies.
+///
+/// One reconnect. A new socket covers a server that came back. A failed
+/// connect stays off, so a dead display is not dialed on every frame, and
+/// nothing panics.
+#[cfg_attr(not(any(test, all(unix, not(target_os = "macos")))), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum X11Link {
+    Live,
+    Off,
+}
+
+/// `reconnected` is whether a fresh `connect` returned a listener.
+#[cfg_attr(not(any(test, all(unix, not(target_os = "macos")))), allow(dead_code))]
+pub fn x11_link_after_error(reconnected: bool) -> X11Link {
+    if reconnected {
+        X11Link::Live
+    } else {
+        X11Link::Off
+    }
+}
+
 /// Read a menu-key press for one of `windows`. The first entry is the root
 /// viewport. Returns that window's id, once.
 pub fn poll(frame: &eframe::Frame, windows: &[(usize, &str)]) -> Option<usize> {
@@ -321,12 +399,17 @@ mod windows_os {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 mod x11 {
-    use super::{x11_autorepeat, x11_keycode_is_menu, x11_menu_transition, X11MenuEvent};
+    use super::{
+        x11_autorepeat, x11_client_candidates, x11_client_list_is_usable, x11_keycode_is_menu,
+        x11_link_after_error, x11_menu_transition, x11_selection_sticks, X11Link, X11MenuEvent,
+        X11WindowNode,
+    };
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
     use x11rb::connection::Connection;
+    use x11rb::errors::{ConnectionError, ReplyError};
     use x11rb::protocol::xproto::{
         AtomEnum, ChangeWindowAttributesAux, ConnectionExt, EventMask, Window,
     };
@@ -346,6 +429,7 @@ mod x11 {
         conn: RustConnection,
         screen_root: Window,
         pid_atom: u32,
+        net_client_list: u32,
         net_wm_name: u32,
         utf8: u32,
         min_keycode: u8,
@@ -378,14 +462,34 @@ mod x11 {
                 Surface::X(_) => *state = Some(connect().unwrap_or(Mode::Off)),
             }
         }
-        let Mode::Live(listener) = state.as_mut()? else {
-            return None;
+        let outcome = live_poll(state.as_mut()?, frame, windows);
+        match outcome {
+            Ok(found) => found,
+            // The socket died. One new connection, then off if that fails.
+            Err(_) => {
+                let fresh = connect();
+                *state = Some(match (x11_link_after_error(fresh.is_some()), fresh) {
+                    (X11Link::Live, Some(mode)) => mode,
+                    _ => Mode::Off,
+                });
+                None
+            }
+        }
+    }
+
+    fn live_poll(
+        mode: &mut Mode,
+        frame: &eframe::Frame,
+        windows: &[(usize, &str)],
+    ) -> Result<Option<usize>, ConnectionError> {
+        let Mode::Live(listener) = mode else {
+            return Ok(None);
         };
         if let Surface::X(xid) = surface(frame) {
             if let Some((id, _)) = windows.first() {
-                listener.bind(xid, *id);
+                listener.bind(xid, *id)?;
             }
-            listener.maybe_scan(xid, windows);
+            listener.maybe_scan(xid, windows)?;
         }
         listener.drain()
     }
@@ -413,12 +517,14 @@ mod x11 {
         let screen_root = conn.setup().roots.get(screen)?.root;
         let (min_keycode, keysyms_per, keysyms) = load_keysyms(&conn)?;
         let pid_atom = intern(&conn, b"_NET_WM_PID")?;
+        let net_client_list = intern(&conn, b"_NET_CLIENT_LIST")?;
         let net_wm_name = intern(&conn, b"_NET_WM_NAME")?;
         let utf8 = intern(&conn, b"UTF8_STRING")?;
         Some(Mode::Live(Box::new(Listener {
             conn,
             screen_root,
             pid_atom,
+            net_client_list,
             net_wm_name,
             utf8,
             min_keycode,
@@ -451,44 +557,56 @@ mod x11 {
     }
 
     impl Listener {
-        fn bind(&mut self, window: Window, app_id: usize) {
+        fn bind(&mut self, window: Window, app_id: usize) -> Result<(), ConnectionError> {
             self.bound.insert(window, app_id);
-            if !self.selected.insert(window) {
-                return;
+            if self.selected.contains(&window) {
+                return Ok(());
             }
             let mut aux = ChangeWindowAttributesAux::new();
             aux.event_mask =
                 Some(EventMask::KEY_PRESS | EventMask::KEY_RELEASE | EventMask::STRUCTURE_NOTIFY);
-            if let Ok(cookie) = self.conn.change_window_attributes(window, &aux) {
-                cookie.ignore_error();
+            let cookie = self.conn.change_window_attributes(window, &aux)?;
+            // Remember the window only after the server accepts the mask.
+            // A refused request stays out of `selected`, so the next scan
+            // sends it again.
+            let attributes_ok = match cookie.check() {
+                Ok(()) => true,
+                Err(ReplyError::X11Error(_)) => false,
+                Err(ReplyError::ConnectionError(err)) => return Err(err),
+            };
+            if x11_selection_sticks(false, attributes_ok) {
+                self.selected.insert(window);
             }
-            let _ = self.conn.flush();
+            Ok(())
         }
 
-        fn maybe_scan(&mut self, root_xid: Window, windows: &[(usize, &str)]) {
+        fn maybe_scan(
+            &mut self,
+            root_xid: Window,
+            windows: &[(usize, &str)],
+        ) -> Result<(), ConnectionError> {
             if windows.len() < 2 {
-                return;
+                return Ok(());
             }
             let ids: Vec<usize> = windows.iter().map(|(id, _)| *id).collect();
             let due = self
                 .last_scan
                 .is_none_or(|at| at.elapsed() >= Duration::from_secs(1));
             if ids == self.last_ids && !due {
-                return;
+                return Ok(());
             }
             self.last_ids = ids;
             self.last_scan = Some(Instant::now());
-            self.scan(root_xid, windows);
+            self.scan(root_xid, windows)
         }
 
-        fn scan(&mut self, root_xid: Window, windows: &[(usize, &str)]) {
-            let Ok(cookie) = self.conn.query_tree(self.screen_root) else {
-                return;
-            };
-            let Ok(tree) = cookie.reply() else {
-                return;
-            };
-            let mine = self.our_windows(root_xid, &tree.children);
+        fn scan(
+            &mut self,
+            root_xid: Window,
+            windows: &[(usize, &str)],
+        ) -> Result<(), ConnectionError> {
+            let candidates = self.candidate_windows(root_xid)?;
+            let mine = self.our_windows(root_xid, &candidates);
             for (id, title) in windows.iter().skip(1) {
                 if title.is_empty() {
                     continue;
@@ -503,8 +621,79 @@ mod x11 {
                 if hits.next().is_some() {
                     continue;
                 }
-                self.bind(window, *id);
+                self.bind(window, *id)?;
             }
+            Ok(())
+        }
+
+        /// `_NET_CLIENT_LIST` first: those are the real clients, not the
+        /// frame the window manager put under the root. No usable list means
+        /// walk every descendant, so the client under that frame is still found.
+        fn candidate_windows(&self, root_xid: Window) -> Result<Vec<Window>, ConnectionError> {
+            let listed = self.read_client_list()?;
+            if x11_client_list_is_usable(root_xid, listed.as_deref()) {
+                return Ok(x11_client_candidates(root_xid, listed.as_deref(), &[]));
+            }
+            let mut seen = HashSet::new();
+            let tree = self.read_descendants(self.screen_root, &mut seen)?;
+            Ok(x11_client_candidates(root_xid, None, &tree))
+        }
+
+        /// `None` when the root has no client list. `Some` is the raw ids,
+        /// which may be empty.
+        fn read_client_list(&self) -> Result<Option<Vec<Window>>, ConnectionError> {
+            let reply = match self.conn.get_property(
+                false,
+                self.screen_root,
+                self.net_client_list,
+                0u32,
+                0,
+                4096,
+            ) {
+                Ok(cookie) => match cookie.reply() {
+                    Ok(reply) => reply,
+                    Err(ReplyError::ConnectionError(err)) => return Err(err),
+                    Err(ReplyError::X11Error(_)) => return Ok(None),
+                },
+                Err(err) => return Err(err),
+            };
+            if reply.format != 32 || reply.value.is_empty() {
+                return Ok(None);
+            }
+            let ids = reply
+                .value
+                .chunks_exact(4)
+                .filter_map(|bytes| bytes.try_into().ok())
+                .map(u32::from_ne_bytes)
+                .collect();
+            Ok(Some(ids))
+        }
+
+        fn read_descendants(
+            &self,
+            window: Window,
+            seen: &mut HashSet<Window>,
+        ) -> Result<Vec<X11WindowNode>, ConnectionError> {
+            if !seen.insert(window) {
+                return Ok(Vec::new());
+            }
+            let reply = match self.conn.query_tree(window) {
+                Ok(cookie) => match cookie.reply() {
+                    Ok(reply) => reply,
+                    Err(ReplyError::ConnectionError(err)) => return Err(err),
+                    Err(ReplyError::X11Error(_)) => return Ok(Vec::new()),
+                },
+                Err(err) => return Err(err),
+            };
+            let mut nodes = Vec::with_capacity(reply.children.len());
+            for child in reply.children {
+                let children = self.read_descendants(child, seen)?;
+                nodes.push(X11WindowNode {
+                    id: child,
+                    children,
+                });
+            }
+            Ok(nodes)
         }
 
         fn our_windows(&self, root_xid: Window, children: &[Window]) -> Vec<(Window, String)> {
@@ -566,19 +755,24 @@ mod x11 {
             }
         }
 
-        fn drain(&mut self) -> Option<usize> {
+        fn drain(&mut self) -> Result<Option<usize>, ConnectionError> {
             let mut found = None;
-            while let Ok(Some(event)) = self.conn.poll_for_event() {
-                if let Some(id) = self.handle(event) {
-                    found.get_or_insert(id);
+            loop {
+                match self.conn.poll_for_event() {
+                    Ok(Some(event)) => {
+                        if let Some(id) = self.handle(event)? {
+                            found.get_or_insert(id);
+                        }
+                    }
+                    Ok(None) => return Ok(found),
+                    Err(err) => return Err(err),
                 }
             }
-            found
         }
 
-        fn handle(&mut self, event: Event) -> Option<usize> {
+        fn handle(&mut self, event: Event) -> Result<Option<usize>, ConnectionError> {
             match event {
-                Event::KeyPress(press) => self.press(press.detail, press.event),
+                Event::KeyPress(press) => Ok(self.press(press.detail, press.event)),
                 Event::KeyRelease(release) if self.is_menu_code(release.detail) => {
                     self.release(release.detail, release.time)
                 }
@@ -588,36 +782,37 @@ mod x11 {
                         self.keysyms_per = per;
                         self.keysyms = syms;
                     }
-                    None
+                    Ok(None)
                 }
                 Event::DestroyNotify(gone) => {
                     self.bound.remove(&gone.window);
                     self.selected.remove(&gone.window);
-                    None
+                    Ok(None)
                 }
-                _ => None,
+                _ => Ok(None),
             }
         }
 
         /// A KeyRelease of the Menu key. A same-time KeyPress after it is
         /// either auto-repeat or the XTest form of the first press.
-        fn release(&mut self, code: u8, time: u32) -> Option<usize> {
+        fn release(&mut self, code: u8, time: u32) -> Result<Option<usize>, ConnectionError> {
             match self.conn.poll_for_event() {
                 Ok(Some(Event::KeyPress(press)))
                     if x11_autorepeat(code, time, press.detail, press.time) =>
                 {
-                    self.transition(X11MenuEvent::RepeatPair, press.event)
+                    Ok(self.transition(X11MenuEvent::RepeatPair, press.event))
                 }
                 Ok(Some(next)) => {
                     let (held, _) = x11_menu_transition(self.held, X11MenuEvent::Release);
                     self.held = held;
                     self.handle(next)
                 }
-                _ => {
+                Ok(None) => {
                     let (held, _) = x11_menu_transition(self.held, X11MenuEvent::Release);
                     self.held = held;
-                    None
+                    Ok(None)
                 }
+                Err(err) => Err(err),
             }
         }
 
@@ -648,9 +843,10 @@ mod x11 {
 mod tests {
     use super::{
         context_menu_from_keyboard, windows_context_menu, windows_keydown,
-        windows_message_is_menu_key, x11_autorepeat, x11_keycode_is_menu, x11_keysym_is_menu,
-        x11_menu_transition, WindowsMessage, X11MenuEvent, CONTEXT_MENU_KEYBOARD_COORD, VK_APPS,
-        XK_MENU,
+        windows_message_is_menu_key, x11_autorepeat, x11_client_candidates,
+        x11_client_list_is_usable, x11_keycode_is_menu, x11_keysym_is_menu, x11_link_after_error,
+        x11_menu_transition, x11_selection_sticks, WindowsMessage, X11Link, X11MenuEvent,
+        X11WindowNode, CONTEXT_MENU_KEYBOARD_COORD, VK_APPS, XK_MENU,
     };
 
     #[test]
@@ -717,5 +913,48 @@ mod tests {
         assert!(down && open);
         let (down, open) = x11_menu_transition(true, X11MenuEvent::Release);
         assert!(!down && !open);
+    }
+
+    /// A window manager puts a frame under the root and the real window under
+    /// the frame. The frame has no pid. The root's children are only the frame.
+    #[test]
+    fn a_client_under_a_frame_is_a_menu_window() {
+        let root = 1;
+        let frame = 2;
+        let client = 3;
+        let tree = vec![X11WindowNode {
+            id: frame,
+            children: vec![X11WindowNode {
+                id: client,
+                children: vec![],
+            }],
+        }];
+        let root_children: Vec<u32> = tree.iter().map(|node| node.id).collect();
+        assert_eq!(root_children, vec![frame]);
+        let walked = x11_client_candidates(root, None, &tree);
+        assert!(
+            walked.contains(&client),
+            "the client under the frame was missed"
+        );
+        assert!(x11_client_list_is_usable(root, Some(&[client])));
+        assert_eq!(
+            x11_client_candidates(root, Some(&[client]), &tree),
+            vec![client]
+        );
+        assert!(!x11_client_list_is_usable(root, Some(&[])));
+        assert!(x11_client_candidates(root, Some(&[]), &tree).contains(&client));
+    }
+
+    #[test]
+    fn a_failed_select_is_not_remembered() {
+        assert!(!x11_selection_sticks(false, false));
+        assert!(x11_selection_sticks(false, true));
+        assert!(x11_selection_sticks(true, false));
+    }
+
+    #[test]
+    fn a_dead_x_connection_reconnects_once_or_turns_off() {
+        assert_eq!(x11_link_after_error(true), X11Link::Live);
+        assert_eq!(x11_link_after_error(false), X11Link::Off);
     }
 }
