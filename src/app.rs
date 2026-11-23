@@ -499,6 +499,11 @@ pub struct AiCommanderApp {
     keyboard_row_menu: Option<KeyboardRowMenu>,
     /// Shift+F10 with nothing selected. Opens the folder background menu.
     keyboard_background_menu: Option<KeyboardBackgroundMenu>,
+    /// The app window whose Menu key the OS reported. The matching window
+    /// consumes it on the Shift+F10 path, and only while that window is focused
+    /// and no text field wants the key. One slot, so the key and Shift+F10 in
+    /// the same frame still open one menu.
+    menu_key_window: Option<usize>,
     /// The list whose folder background menu is open. That list keeps painting
     /// it. Cleared when egui closes the menu.
     open_background_menu: Option<KeyboardBackgroundMenu>,
@@ -869,6 +874,7 @@ impl AiCommanderApp {
             suppress_primary_release: HashSet::new(),
             keyboard_row_menu: None,
             keyboard_background_menu: None,
+            menu_key_window: None,
             open_background_menu: None,
             list_drag_cancelled: false,
             saved_click_duration: None,
@@ -1700,6 +1706,32 @@ impl AiCommanderApp {
         });
     }
 
+    /// Remember a Menu key for this app window. A second press in the same
+    /// frame does not stack another open.
+    fn note_menu_key(&mut self, window_id: usize) {
+        if self.menu_key_window.is_none() {
+            self.menu_key_window = Some(window_id);
+        }
+    }
+
+    /// The Menu key for this window, once. Another window's key stays put.
+    fn take_menu_key(&mut self, win_idx: usize) -> bool {
+        let Some(id) = self
+            .window_mgr
+            .windows
+            .get(win_idx)
+            .map(|win| win.window_id)
+        else {
+            return false;
+        };
+        if self.menu_key_window == Some(id) {
+            self.menu_key_window = None;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Folder menu for an empty selection. It does not select a row.
     /// The widget is one pixel at the clip corner so it does not cover a row.
     /// An already open menu keeps painting until egui closes it.
@@ -2359,6 +2391,9 @@ impl AiCommanderApp {
             self.key_asked_copy = false;
             self.key_asked_move = false;
         }
+        // Taken even when a text field or a dialog has the key, so the press
+        // does not open the menu on a later frame.
+        let menu_key = self.take_menu_key(win_idx);
         if self.shortcuts_blocked(ctx) {
             return;
         }
@@ -2419,17 +2454,21 @@ impl AiCommanderApp {
             // Shift+F10 opens the shortcut menu for the selected item, or the
             // folder background menu when nothing is selected. Plain F10 does
             // not: in Explorer it activates the menu bar.
-            // The menu (Apps) key is the same command. egui 0.29 through 0.34.3
-            // never report it (`Key` has no menu key, and egui-winit returns
-            // None for `NamedKey::ContextMenu`). egui 0.34's MSRV is 1.92.
+            // The Menu (Apps) key is the same command. egui never reports it
+            // here, so the OS listener delivers it and this pass handles both.
+            // One flag, so Shift+F10 and the Menu key in one frame open once.
             // https://support.microsoft.com/en-us/windows/keyboard-shortcuts-in-windows-dcc61a57-8ff0-cffe-9796-cb9706c75eec
             let focused = i.viewport().focused;
-            if (focused == Some(true) || (win_idx == 0 && focused.is_none()))
+            let window_focused = focused == Some(true) || (win_idx == 0 && focused.is_none());
+            if window_focused
                 && i.modifiers.shift
                 && !i.modifiers.command
                 && !i.modifiers.alt
                 && i.key_pressed(egui::Key::F10)
             {
+                trigger_row_menu = true;
+            }
+            if window_focused && menu_key {
                 trigger_row_menu = true;
             }
             if file_action.is_none() {
@@ -7509,7 +7548,20 @@ impl eframe::App for AiCommanderApp {
         self.finish_exit(crate::llm::supervisor::shutdown_all, relaunch_for);
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let pressed = {
+            let windows: Vec<(usize, &str)> = self
+                .window_mgr
+                .windows
+                .iter()
+                .filter(|win| win.open)
+                .map(|win| (win.window_id, win.title.as_str()))
+                .collect();
+            crate::menu_key::poll(frame, &windows)
+        };
+        if let Some(window_id) = pressed {
+            self.note_menu_key(window_id);
+        }
         self.frame(ctx);
     }
 }
@@ -8233,6 +8285,8 @@ impl AiCommanderApp {
             self.list_press = None;
             self.list_drag_cancelled = false;
         }
+        // A Menu key whose window was not drawn does not open on a later frame.
+        self.menu_key_window = None;
     }
 }
 
@@ -15503,6 +15557,209 @@ mod range_selection_tests {
             other => panic!("new folder did not open: {other:?}"),
         }
         assert!(marked(&app, 0, 0).is_empty(), "new folder selected a row");
+    }
+
+    fn run_with_focus(app: &mut AiCommanderApp, ctx: &egui::Context, focused: Option<bool>) {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            predicted_dt: 1.0 / 60.0,
+            ..Default::default()
+        };
+        if let Some(value) = focused {
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .focused = Some(value);
+        }
+        let _ = ctx.run(input, |ctx| app.frame(ctx));
+    }
+
+    fn click_labeled(app: &mut AiCommanderApp, ctx: &egui::Context, name: &str) {
+        let update = tree(app, ctx);
+        let mut at: Vec<egui::Pos2> = update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| {
+                if node.name() != Some(name) {
+                    return None;
+                }
+                let bounds = node.bounds()?;
+                Some(egui::pos2(
+                    ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                    ((bounds.y0 + bounds.y1) / 2.0) as f32,
+                ))
+            })
+            .collect();
+        assert!(!at.is_empty(), "no control named {name}");
+        at.sort_by(|left, right| left.x.total_cmp(&right.x));
+        click_at(app, ctx, at[0], egui::Modifiers::NONE);
+    }
+
+    /// The Menu key uses the Shift+F10 path: a selection opens that row.
+    #[test]
+    fn the_menu_key_opens_the_highlighted_rows_menu() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        app.config.layout.show_toolbar = false;
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        click_row(&mut app, &ctx, "a.txt", egui::Modifiers::NONE);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        app.note_menu_key(app.window_mgr.windows[0].window_id);
+        press(&mut app, &ctx, None, egui::Modifiers::NONE, false);
+        assert_eq!(
+            menu_button_count(&mut app, &ctx, i18n.fn_f8_delete()),
+            1,
+            "the Menu key did not open the row menu"
+        );
+    }
+
+    /// Nothing selected: the Menu key opens the current folder, not a row.
+    #[test]
+    fn the_menu_key_on_an_empty_folder_opens_its_background_menu() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        app.config.layout.show_toolbar = false;
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        app.note_menu_key(app.window_mgr.windows[0].window_id);
+        press(&mut app, &ctx, None, egui::Modifiers::NONE, false);
+        assert!(
+            marked(&app, 0, 0).is_empty(),
+            "the folder menu selected a row"
+        );
+        assert_eq!(
+            menu_button_count(&mut app, &ctx, i18n.menu_paste()),
+            1,
+            "the Menu key did not open the folder menu"
+        );
+        assert_eq!(
+            menu_button_count(&mut app, &ctx, i18n.fn_f8_delete()),
+            0,
+            "the folder menu offered delete"
+        );
+    }
+
+    /// A text field has the key, so the Menu key does not open a menu.
+    #[test]
+    fn the_menu_key_does_nothing_while_a_text_field_has_the_key() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        app.config.layout.show_toolbar = false;
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        click_labeled(&mut app, &ctx, i18n.search_in_folder());
+        assert!(
+            ctx.wants_keyboard_input(),
+            "the search field did not take the key"
+        );
+        app.note_menu_key(app.window_mgr.windows[0].window_id);
+        press(&mut app, &ctx, None, egui::Modifiers::NONE, false);
+        assert_eq!(
+            menu_button_count(&mut app, &ctx, i18n.menu_paste()),
+            0,
+            "the Menu key opened a menu while a text field had the key"
+        );
+        assert_eq!(
+            menu_button_count(&mut app, &ctx, i18n.fn_f8_delete()),
+            0,
+            "the Menu key opened a row menu while a text field had the key"
+        );
+        press(&mut app, &ctx, None, egui::Modifiers::NONE, false);
+        assert_eq!(
+            menu_button_count(&mut app, &ctx, i18n.menu_paste()),
+            0,
+            "the Menu key opened on the frame after the text field"
+        );
+    }
+
+    /// The window that does not have focus ignores the Menu key, and the press
+    /// does not open on a later focused frame.
+    #[test]
+    fn the_menu_key_does_nothing_when_the_window_is_not_focused() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        app.config.layout.show_toolbar = false;
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        click_row(&mut app, &ctx, "a.txt", egui::Modifiers::NONE);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        app.note_menu_key(app.window_mgr.windows[0].window_id);
+        run_with_focus(&mut app, &ctx, Some(false));
+        assert_eq!(
+            menu_button_count(&mut app, &ctx, i18n.fn_f8_delete()),
+            0,
+            "the Menu key opened in a window that was not focused"
+        );
+        run_with_focus(&mut app, &ctx, Some(true));
+        assert_eq!(
+            menu_button_count(&mut app, &ctx, i18n.fn_f8_delete()),
+            0,
+            "an unfocused Menu key opened after the window gained focus"
+        );
+    }
+
+    /// Shift+F10 and the Menu key in one frame open one menu, not two.
+    #[test]
+    fn the_menu_key_and_shift_f10_open_one_menu() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        app.config.layout.show_toolbar = false;
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        click_row(&mut app, &ctx, "a.txt", egui::Modifiers::NONE);
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        app.note_menu_key(app.window_mgr.windows[0].window_id);
+        press(
+            &mut app,
+            &ctx,
+            Some(egui::Key::F10),
+            egui::Modifiers::SHIFT,
+            false,
+        );
+        assert_eq!(
+            menu_button_count(&mut app, &ctx, i18n.fn_f8_delete()),
+            1,
+            "Shift+F10 and the Menu key opened more than one menu"
+        );
+        close_row_menu(&mut app, &ctx);
+        press(&mut app, &ctx, None, egui::Modifiers::NONE, false);
+        assert_eq!(
+            menu_button_count(&mut app, &ctx, i18n.fn_f8_delete()),
+            0,
+            "the Menu key opened again on the next frame"
+        );
+    }
+
+    /// The key names one window. The other window, even with a selection, stays
+    /// closed. The named window opens its own folder menu.
+    #[test]
+    fn the_menu_key_opens_only_in_the_window_that_received_it() {
+        let (_tmp, mut app) = sample(PaneOrientation::SinglePane);
+        app.config.layout.show_toolbar = false;
+        let ctx = egui::Context::default();
+        warm(&mut app, &ctx);
+        click_row(&mut app, &ctx, "a.txt", egui::Modifiers::NONE);
+        let child = app.open_window(0, None);
+        assert!(marked(&app, child, 0).is_empty());
+        for _ in 0..3 {
+            run_with_focus(&mut app, &ctx, Some(true));
+        }
+        let i18n = crate::i18n::I18n::new(app.config.language);
+        app.note_menu_key(app.window_mgr.windows[child].window_id);
+        run_with_focus(&mut app, &ctx, Some(true));
+        assert_eq!(
+            menu_button_count(&mut app, &ctx, i18n.fn_f8_delete()),
+            0,
+            "the other window's Menu key opened the focused selection"
+        );
+        assert_eq!(
+            menu_button_count(&mut app, &ctx, i18n.menu_paste()),
+            1,
+            "the window that received the Menu key did not open its folder menu"
+        );
+        assert_eq!(
+            app.open_background_menu.map(|place| place.window_id),
+            Some(app.window_mgr.windows[child].window_id)
+        );
     }
 
     /// The pointer is on a lower row with the left button down. Shift+F10 still

@@ -20,6 +20,7 @@ pub mod image_editor;
 pub mod instance;
 pub mod llm;
 pub mod lucide;
+mod menu_key;
 pub mod model_download;
 pub mod notice_queue;
 pub mod notices;

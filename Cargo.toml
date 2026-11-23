@@ -48,10 +48,19 @@ quick-xml = "0.41"
 notify = "8.2"
 notify-debouncer-full = "0.7"
 jiff = "0.2"
+# The window handle eframe already holds. Already in the lock through eframe.
+raw-window-handle = "0.6"
 
 [target.'cfg(unix)'.dependencies]
 # statvfs for free disk space; signals and parent-death signals for llama-server.
 libc = "0.2"
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+# Menu key on X11. x11rb 0.13.2 is already in the lock through winit, so this
+# adds no crate. default-features = false adds no feature winit does not
+# already enable. The listener opens its own connection: a second client's
+# event mask is OR'd with winit's, so KeyPress is not taken off winit's socket.
+x11rb = { version = "0.13.2", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Finder's "open documents" Apple Event (see src/open_documents.rs) and
