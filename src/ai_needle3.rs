@@ -341,6 +341,41 @@ impl ConflictDecision {
     }
 }
 
+/// Where a conflict row came from.
+///
+/// A scan and a copy or move are one value. A row cannot be both, and a copy
+/// or move cannot forget the window that queued it. Closing that window drops
+/// the row and does not move the file. A scan drops its own rows and leaves
+/// the copy or move rows, including after the pin breaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictTag {
+    /// A pair recorded by [`Needle3Engine::scan_folder_for_conflicts`].
+    Scan,
+    /// Queued by a copy or move.
+    ///
+    /// `queued_by` is the window that started it. `None` was not opened from
+    /// a window, so closing a window does not drop it.
+    CopyMove { queued_by: Option<usize> },
+}
+
+impl ConflictTag {
+    pub fn is_copy_move(self) -> bool {
+        matches!(self, Self::CopyMove { .. })
+    }
+
+    pub fn is_scan(self) -> bool {
+        matches!(self, Self::Scan)
+    }
+
+    /// The window that queued a copy or move. A scan row has none.
+    pub fn queued_by(self) -> Option<usize> {
+        match self {
+            Self::CopyMove { queued_by } => queued_by,
+            Self::Scan => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ConflictItemAnalysis {
     pub source_path: PathBuf,
@@ -366,15 +401,12 @@ pub struct ConflictItemAnalysis {
     pub chosen_decision: ConflictDecision,
     pub confidence: f32,
     pub explanation: String,
-    /// Queued by a copy or move. A folder scan drops its own rows and leaves these.
-    pub from_transfer: bool,
-    /// The window that queued this copy or move.
+    /// Scan, or a copy or move and the window that queued it.
     ///
-    /// `None` is a scan row, or a transfer that was not opened from a window.
-    /// Closing the window drops a tagged row and does not move the file.
-    /// A row with no window is left alone: guessing which window owned it
-    /// could drop another window's conflict.
-    pub queued_by: Option<usize>,
+    /// The window is part of the copy-or-move value. Closing that window drops
+    /// the row and does not move the file. A scan cannot carry a window, and a
+    /// copy or move cannot be mistaken for a scan row.
+    pub tag: ConflictTag,
 }
 
 /// Why apply will not move or copy this conflict.
@@ -909,7 +941,7 @@ impl Needle3Engine {
     pub fn drop_transfer_conflicts_for_closed_windows(&mut self, open: &[usize], is_ko: bool) {
         let mut dropped = 0usize;
         self.pending_conflicts.retain(|item| {
-            let gone = item.from_transfer && item.queued_by.is_some_and(|id| !open.contains(&id));
+            let gone = item.tag.queued_by().is_some_and(|id| !open.contains(&id));
             if gone {
                 dropped += 1;
             }
@@ -2682,8 +2714,7 @@ impl Needle3Engine {
                 chosen_decision: ConflictDecision::Skip,
                 confidence: 0.99,
                 explanation,
-                from_transfer: false,
-                queued_by: None,
+                tag: ConflictTag::Scan,
             };
         }
 
@@ -2773,8 +2804,7 @@ impl Needle3Engine {
             chosen_decision: recommended,
             confidence,
             explanation,
-            from_transfer: false,
-            queued_by: None,
+            tag: ConflictTag::Scan,
         }
     }
 
@@ -2804,12 +2834,49 @@ impl Needle3Engine {
             .unwrap_or(0)
     }
 
+    /// A scan overwrite whose destination is not under the live pin.
+    ///
+    /// A copy or move already named its own destination, so it is not this
+    /// check. With no window and no broken pin, an overwrite keeps the
+    /// previous behavior.
+    fn scan_overwrite_outside_pin(&self, item: &ConflictItemAnalysis) -> bool {
+        if !item.tag.is_scan() {
+            return false;
+        }
+        match &self.plan_pin {
+            Some((id, folder)) if self.modal_opener == Some(*id) => {
+                !path_is_under(&item.dest_path, folder)
+            }
+            Some(_) => true,
+            None => self.modal_opener.is_some() || self.plan_dropped,
+        }
+    }
+
+    fn notice_overwrite_left_alone(&mut self, i18n: &I18n) {
+        self.post_notice(Post {
+            kind: NoticeKind::ConflictResolved,
+            class: NoticeClass::Attention,
+            persist: false,
+            text: if i18n.is_ko() {
+                "덮어쓰지 않았습니다. 대상이 이 창의 폴더 밖이거나 폴더가 바뀌었습니다. 파일은 그대로입니다."
+                    .to_string()
+            } else {
+                "Nothing was overwritten. The file is outside this window's folder, or the folder changed. The files were left as they are."
+                    .to_string()
+            },
+            dedup: Dedup::WhileSameText,
+            suppress: false,
+        });
+    }
+
     pub fn apply_conflict_resolutions(&mut self, i18n: &I18n) -> usize {
         let mut resolved = 0usize;
         let mut skipped_changed = 0usize;
         let mut skipped_unidentified = 0usize;
         let mut failed_names = Vec::new();
         let mut failures = Vec::new();
+        let mut put_back = Vec::new();
+        let mut refused_pin = 0usize;
         let items = std::mem::take(&mut self.pending_conflicts);
 
         for item in items {
@@ -2845,6 +2912,14 @@ impl Needle3Engine {
                     resolved += 1;
                 }
                 ConflictDecision::OverwriteWithSource => {
+                    // A scan has no undo. The copy must not land outside the
+                    // pinned folder, including after the pin breaks. Checked
+                    // immediately before the write.
+                    if self.scan_overwrite_outside_pin(&item) {
+                        refused_pin += 1;
+                        put_back.push(item);
+                        continue;
+                    }
                     let res = if item.is_move_op {
                         move_path(&item.source_path, &item.dest_path)
                     } else {
@@ -2899,6 +2974,23 @@ impl Needle3Engine {
             }
         }
 
+        // Every row was a scan overwrite the pin would not allow. Nothing was
+        // copied or moved, and the rows stay so the choice is still visible.
+        if refused_pin > 0
+            && resolved == 0
+            && skipped_changed == 0
+            && skipped_unidentified == 0
+            && failures.is_empty()
+        {
+            self.pending_conflicts = put_back;
+            self.notice_overwrite_left_alone(i18n);
+            return 0;
+        }
+
+        self.pending_conflicts = put_back;
+        if refused_pin > 0 {
+            self.notice_overwrite_left_alone(i18n);
+        }
         self.last_conflict = Some(ConflictOutcome {
             resolved,
             skipped_changed,
@@ -3137,18 +3229,71 @@ impl Needle3Engine {
         });
     }
 
+    /// Adds copy or move conflicts behind the rows already waiting.
+    ///
+    /// The same source and destination are not added twice. The row that was
+    /// already there keeps its decision and the window that queued it.
+    /// Returns how many rows were added.
+    pub fn queue_copy_move_conflicts(
+        &mut self,
+        items: Vec<ConflictItemAnalysis>,
+        opener: Option<usize>,
+    ) -> usize {
+        let mut added = 0usize;
+        for mut item in items {
+            item.tag = ConflictTag::CopyMove { queued_by: opener };
+            let already = self.pending_conflicts.iter().any(|old| {
+                paths_equal(&old.source_path, &item.source_path)
+                    && paths_equal(&old.dest_path, &item.dest_path)
+            });
+            if already {
+                continue;
+            }
+            self.pending_conflicts.push(item);
+            added += 1;
+        }
+        added
+    }
+
+    /// The folder a scan from a window is allowed to record.
+    ///
+    /// A live pin wins, so a listing that also contains another window's files
+    /// does not become part of the result. With no pin yet, the folder on
+    /// screen is pinned. A scan that was not opened from a window is not pinned.
+    fn folder_for_conflict_scan(&mut self, entries: &[FileEntry]) -> Option<PathBuf> {
+        if let Some((id, folder)) = self.plan_pin.clone() {
+            if self.modal_opener == Some(id) {
+                return Some(folder);
+            }
+        }
+        self.modal_opener?;
+        let folder = self
+            .shown_folder
+            .clone()
+            .or_else(|| folder_of_entries(entries).map(Path::to_path_buf))?;
+        self.pin_plan(&folder);
+        Some(folder)
+    }
+
     pub fn scan_folder_for_conflicts(&mut self, entries: &[FileEntry], is_ko: bool) {
         // Copy and move rows stay. The scan replaces only the rows it found itself.
         // The template below is applied to the scan rows, then the copy and move
         // rows are put back, so the template does not rewrite their decision.
-        let kept_transfers: Vec<_> = self
+        // Breaking the pin does not come through here; those rows are not in the plan.
+        let kept_copy_moves: Vec<_> = self
             .pending_conflicts
             .drain(..)
-            .filter(|item| item.from_transfer)
+            .filter(|item| item.tag.is_copy_move())
             .collect();
+        let folder = self.folder_for_conflict_scan(entries);
         let files: Vec<&FileEntry> = entries
             .iter()
-            .filter(|e| e.category != FileCategory::ParentDir && !e.is_dir)
+            .filter(|entry| entry.category != FileCategory::ParentDir && !entry.is_dir)
+            .filter(|entry| {
+                folder
+                    .as_ref()
+                    .is_none_or(|folder| entry_in_folder(entry, folder))
+            })
             .collect();
 
         let re_copy_suffix = Regex::new(r"(?i)(\s*\(\d+\)|\s*-\s*복사본|_복사본|^copy of\s+)").ok();
@@ -3242,7 +3387,7 @@ impl Needle3Engine {
         // Copy and move rows are not part of that count and are not retargeted.
         let tpl_idx = self.active_conflict_template_idx;
         self.apply_conflict_template(tpl_idx, is_ko);
-        self.pending_conflicts.extend(kept_transfers);
+        self.pending_conflicts.extend(kept_copy_moves);
     }
 
     /// Renders the local organize tools window (rule-based organize, rename, conflict resolver, model downloads)
@@ -3278,13 +3423,10 @@ impl Needle3Engine {
             self.open_modal = true;
             self.active_tab = 2;
             if self.modal_opener.is_none() {
-                let owner = self.pending_conflicts.iter().find_map(|item| {
-                    if item.from_transfer {
-                        item.queued_by
-                    } else {
-                        None
-                    }
-                });
+                let owner = self
+                    .pending_conflicts
+                    .iter()
+                    .find_map(|item| item.tag.queued_by());
                 if let Some(id) = owner.or(self.drawing_window) {
                     self.note_modal_opener(id);
                 }
@@ -5195,6 +5337,21 @@ fn folder_of_entries(entries: &[FileEntry]) -> Option<&Path> {
         .iter()
         .find(|entry| entry.category != FileCategory::ParentDir)
         .and_then(|entry| entry.path.parent())
+}
+
+/// `path` is a file or folder inside `folder`, not `folder` itself.
+fn path_is_under(path: &Path, folder: &Path) -> bool {
+    path.ancestors()
+        .skip(1)
+        .any(|ancestor| paths_equal(ancestor, folder))
+}
+
+/// The file sits directly in `folder`. A scan looks at one folder's listing.
+fn entry_in_folder(entry: &FileEntry, folder: &Path) -> bool {
+    entry
+        .path
+        .parent()
+        .is_some_and(|parent| paths_equal(parent, folder))
 }
 
 /// Same file. Windows paths compare case-insensitively; other platforms do not.
