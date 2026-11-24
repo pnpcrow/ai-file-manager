@@ -195,6 +195,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "pdf-extract",
  "quick-xml 0.41.0",
+ "raw-window-handle",
  "regex",
  "serde",
  "serde_json",
@@ -210,6 +211,7 @@ dependencies = [
  "windows",
  "windows-sys 0.59.0",
  "winresource",
+ "x11rb",
  "zeroize",
  "zip",
 ]
