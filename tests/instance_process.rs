@@ -8,8 +8,6 @@ use ai_file_manager::instance::{self, Command, InstanceInfo, Start};
 use ai_file_manager::llm::store::Layout;
 use std::collections::BTreeSet;
 use std::io::BufRead;
-#[cfg(unix)]
-use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
 use std::sync::{mpsc, Mutex};
@@ -320,7 +318,7 @@ fn after_a_crash_the_next_launch_is_the_main_process_even_with_a_child_left() {
     assert_eq!(new.pid, b_pid);
     assert_ne!(new.token, old.token);
     #[cfg(unix)]
-    assert!(Path::new(&new.endpoint).exists());
+    assert!(instance::unix_endpoint_path(&new.endpoint).exists());
     let c = Launch::new(&w, "any", Some(&dir("after")), 0);
     let (lines, _) = c.finish(Duration::from_secs(10));
     assert!(has(&lines, "FORWARDED"), "{:?}", lines);
